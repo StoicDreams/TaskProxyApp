@@ -800,6 +800,13 @@ webui-nav-link.theme-active > a[aria-current="page"]:is(:link, :visited) {
     --theme-color: var(--color-shade);
     --theme-color-offset: var(--color-active-text, var(--color-shade-offset));
 }
+/*
+ * The current page's link goes nowhere, so hovering it keeps its shade. Web UI's see-through hover tint showed the solid
+ * active color around it, behind a name in that same color.
+ */
+webui-nav-link.theme-active > a[aria-current="page"]:is(:link, :visited):hover {
+    background-color: var(--color-shade);
+}
 
 /*
  * Themes for webui-theme-selector in the header (index.html). The default is Web UI's own dark theme. Each other theme
