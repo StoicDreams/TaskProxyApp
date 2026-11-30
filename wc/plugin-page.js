@@ -589,6 +589,7 @@
             content.replaceChildren(t.build(node));
             t.arrive();
             t.syncToggles(content);
+            t.markShown();
             // A reorder list moved from the keyboard keeps focus on the item that moved, after the plugin redraws.
             const refocus = t._refocus;
             t._refocus = null;
@@ -807,6 +808,9 @@
                 // A themed row is tinted, as Jira's bugs are, over its stripe.
                 const tr = el('tr', { 'data-theme': theme(row.theme) || null });
                 (row.cells || []).forEach(cell => tr.appendChild(el('td')).appendChild(t.build(cell)));
+                // What the row opens: its own action, or else its first link's, as an issue's key (markShown).
+                const opens = row.action || (row.cells || []).find(cell => cell?.type === 'link')?.action;
+                if (opens) tr._opens = opens.params || {};
                 if (row.action) {
                     tr.classList.add('plugin-clickable');
                     makeButton(tr, row.action.label);
@@ -1283,6 +1287,7 @@
             if (typeof cover === 'boolean') t._split.cover = cover;
             t._split.split.toggleAttribute('single', t._split.cover);
             t.saveSide(t.sideState());
+            t.markShown();
             t._split.split.setAttribute('end-label', t.pageName(page));
             t.focusSplit('side');
         },
@@ -1348,6 +1353,26 @@
             t._split = null;
             t.classList.remove('plugin-split-on');
             t.replaceChildren(...split.main.childNodes);
+            t.markShown();
+        },
+        /**
+         * Marks the rows of this page's tables that open the page shown beside it: those whose action, or first link's
+         * action, has every param of the page beside, as an issue's row has its key. Nothing beside, nothing is marked.
+         */
+        markShown() {
+            const t = this;
+            if (t._sideOf) return;
+            const shown = Object.entries(t._split?.page._sideParams || {});
+            const root = t._split ? t._split.main : t;
+            root.querySelectorAll('.plugin-table tbody tr').forEach(tr => {
+                // Rows of a page beside this one belong to that page.
+                if (tr.closest('app-plugin-page') !== t) return;
+                const opens = tr._opens || {};
+                const on = shown.length > 0 && shown.every(([key, value]) => `${opens[key] ?? ''}` === value);
+                tr.classList.toggle('plugin-row-shown', on);
+                if (on) tr.setAttribute('aria-current', 'true');
+                else tr.removeAttribute('aria-current');
+            });
         },
         /** The page beside this one as it is remembered: {page, params}, and cover while it covers this one. */
         sideState() {

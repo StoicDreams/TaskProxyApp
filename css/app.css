@@ -287,6 +287,12 @@ app-plugin-page.plugin-split-on {
     background-color: color-mix(in srgb, currentColor 8%, transparent);
 }
 
+/* The row whose page is shown beside the table, such as the issue open beside a list of issues. */
+.plugin-table tbody tr.plugin-row-shown {
+    background-color: color-mix(in srgb, var(--color-active) 22%, transparent);
+    box-shadow: inset 4px 0 0 var(--color-active);
+}
+
 .plugin-table-wrap {
     max-width: 100%;
     overflow-x: auto;

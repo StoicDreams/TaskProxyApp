@@ -119,6 +119,24 @@ test.describe('a page beside another', () => {
         await expect(split(page)).toHaveCount(1);
     });
 
+    test('the row whose page is beside the list is marked, and the mark follows what is shown there', async ({ page }) => {
+        await openBeside(page);
+        const row = key => split(page).locator('[slot="start"] tbody tr', { hasText: key });
+        await expect(row('P-1')).toHaveAttribute('aria-current', 'true');
+        await expect(row('P-2')).not.toHaveAttribute('aria-current');
+        await link(page, 'P-2').click();
+        await expect(side(page)).toContainText('Item P-2');
+        await expect(row('P-2')).toHaveAttribute('aria-current', 'true');
+        await expect(row('P-1')).not.toHaveAttribute('aria-current');
+        // Drawn again, as after a refresh, the list keeps the mark.
+        await page.locator('app-plugin-page').first().evaluate(list => list.load({ fresh: true }));
+        await expect(row('P-2')).toHaveAttribute('aria-current', 'true');
+        // Closed, nothing is beside it, so nothing is marked.
+        await split(page).getByRole('button', { name: 'Close' }).click();
+        await expect(page.locator('app-plugin-page tbody tr[aria-current]')).toHaveCount(0);
+        await expect(page.locator('app-plugin-page tbody tr')).toHaveCount(2);
+    });
+
     test('with cover, the page beside covers this one at any width, and a result can switch it back', async ({ page }) => {
         await page.setViewportSize({ width: 1400, height: 800 });
         const withSwitch = { type: 'stack', children: [{ type: 'button', action: action('split', 'Split view'), on: false }, list] };
