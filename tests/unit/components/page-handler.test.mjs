@@ -245,10 +245,12 @@ test.describe('page scripts', () => {
         await expect(page.locator('webui-code').filter({ hasText: 'abc***jkl' })).toBeVisible();
         await expect.poll(() => page.locator('app-page-handler').evaluate(el => el.innerText)).not.toContain('abcdefghijkl');
     });
-    test('tokens are not injected', async ({ page }) => {
-        await openPage(page, scriptPage("$git_pat = 'placeholder'"), { data: { git_pat: 'SECRETTOKEN' } });
+    test('the global Git PAT is filled in when the script runs, and masked in the preview', async ({ page }) => {
+        await openPage(page, scriptPage("$git_pat = ''"), { appData: { git_pat: 'SECRETTOKEN' }, appVariables: ['git_pat|secret|'] });
+        await expect(page.locator('webui-code').filter({ hasText: "$git_pat = 'SEC***KEN'" })).toBeVisible();
+        await expect.poll(() => page.locator('app-page-handler').evaluate(el => el.innerText)).not.toContain('SECRETTOKEN');
         const script = await runScript(page);
-        expect(script).toContain("$git_pat = 'placeholder'");
+        expect(script).toContain("$git_pat = 'SECRETTOKEN'");
     });
     // A script's own variables must not pick up framework settings or project fields that share a name.
     for (const name of ['name', 'version', 'path', 'id', 'data', 'docs', 'navigation', 'variables', 'domain', 'api']) {

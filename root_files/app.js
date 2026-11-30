@@ -2010,14 +2010,14 @@ function parseScriptParams(script) {
 }
 /**
  * A page script's parameters: the variables it sets, as `$name = 'default'`, which Rust fills from the page, project,
- * and global values (services/page_scripts.rs). App state and tokens are never filled, so they are left out.
+ * and global values (services/page_scripts.rs). App state is never filled, so it is left out.
  */
 function pageScriptParams(script) {
     const names = [];
     for (const found of `${script || ''}`.matchAll(/\$([a-zA-Z_][a-zA-Z0-9_]*)\s*=(?!=)/g)) {
         const name = found[1];
         const snake = webui.toSnake(name, '-');
-        if (['git_pat', 'github_pat'].includes(name) || /^(app|session|page)-/.test(snake)) continue;
+        if (/^(app|session|page)-/.test(snake)) continue;
         if (['null', 'true', 'false', '_'].includes(name.toLowerCase())) continue;
         if (!names.includes(name)) names.push(name);
     }

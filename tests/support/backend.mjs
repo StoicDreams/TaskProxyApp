@@ -555,7 +555,7 @@ export function setup(state) {
     const pageScripts = {
         toSnake: (text, sep) => text.trim().replace(/[A-Z]/g, c => `${sep}${c.toLowerCase()}`).replace(/[-_ ]+/g, sep),
         neverFilled(name) {
-            return ['git_pat', 'github_pat'].includes(name) || /^(app|session|page)-/.test(this.toSnake(name, '-'));
+            return /^(app|session|page)-/.test(this.toSnake(name, '-'));
         },
         enabled: (global, key) => !(key in global) || !!global[key],
         lookup(name, page, project, global) {

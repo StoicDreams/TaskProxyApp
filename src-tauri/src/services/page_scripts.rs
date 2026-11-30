@@ -12,8 +12,6 @@ use crate::services::secrets;
 use regex::Regex;
 use serde_json::Map;
 
-/// Variables that hold git tokens, which scripts never get.
-const TOKEN_KEYS: [&str; 2] = ["git_pat", "github_pat"];
 /// `$null`, `$true`, `$false` and `$_` are PowerShell's own.
 const POWERSHELL_VARIABLES: [&str; 4] = ["null", "true", "false", "_"];
 pub(crate) const TRUSTED_PROJECTS: &str = "app-trusted-projects";
@@ -49,11 +47,9 @@ pub(crate) fn to_snake(text: &str, sep: &str) -> String {
     out
 }
 
-/// Names a script cannot be given a value for: tokens, and app state such as `app-name`.
+/// Names a script cannot be given a value for: app state such as `app-name`. The Git PAT is filled like any other
+/// secret, since only a trusted project's scripts run.
 fn never_filled(name: &str) -> bool {
-    if TOKEN_KEYS.contains(&name) {
-        return true;
-    }
     let snake = to_snake(name, "-");
     ["app-", "session-", "page-"]
         .iter()
@@ -472,20 +468,37 @@ mod tests {
     }
 
     #[test]
-    fn tokens_are_never_injected() {
+    fn git_tokens_are_filled_and_masked_like_other_secrets() {
         for key in ["git_pat", "github_pat"] {
-            let script = format!("${} = 'placeholder'", key);
-            assert_eq!(run_with(&script, json!({ key: "SECRETTOKEN" })), script);
+            let script = format!("${} = ''", key);
             assert_eq!(
                 filled(
                     &script,
-                    json!({ key: "SECRET" }),
                     json!({}),
-                    json!({ key: "SECRET" }),
+                    json!({}),
+                    json!({ key: "GLOBALTOKEN" }),
                     false
                 ),
-                script
+                format!("${} = 'GLOBALTOKEN'", key)
             );
+            assert_eq!(
+                filled(
+                    &script,
+                    json!({}),
+                    json!({ key: "PROJECTTOKEN" }),
+                    json!({ key: "GLOBALTOKEN" }),
+                    false
+                ),
+                format!("${} = 'PROJECTTOKEN'", key)
+            );
+            let masked = filled(
+                &script,
+                json!({}),
+                json!({}),
+                json!({ key: "GLOBALTOKEN" }),
+                true,
+            );
+            assert!(!masked.contains("GLOBALTOKEN"), "{}", masked);
         }
     }
 
