@@ -5,7 +5,9 @@ import { existsSync } from 'node:fs';
 
 // Playwright does not provide browser builds for every Linux distribution, so prefer a
 // system Chromium there. On other systems run: npx playwright install chromium
-const systemChromium = process.platform === 'linux' && existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined;
+// Not on GitHub's runners: their /usr/bin/chromium is an open-source Chromium snapshot that can't decode H.264, so
+// runs there use Playwright's own build, which the deploy workflow installs.
+const systemChromium = process.platform === 'linux' && !process.env.GITHUB_ACTIONS && existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined;
 const executablePath = process.env.PW_CHROMIUM_PATH || systemChromium;
 
 // PW_NICE, a machine setting, lowers the priority of the test run and the browsers it starts: 1 to 19, or idle for

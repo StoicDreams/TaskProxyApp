@@ -43,6 +43,8 @@ pub(crate) const DESKTOP_ONLY: &[&str] = &[
     "greet",
     // Previews stream from 127.0.0.1, which a browser elsewhere can't reach.
     "get_file_server_base",
+    // Opens the desktop's own file manager.
+    "explorer_reveal",
     // Opens a page in the desktop's browser. A remote browser opens links itself.
     "open_url",
     // The desktop's own clipboard.
@@ -148,6 +150,20 @@ remote_commands! {
     View ai_settings => crate::services::ai::ai_settings(app.clone()).await.map(crate::services::ai::for_browser);
     View plan_page_folder => crate::services::page_import::plan_page_folder(app.state(), a.get("folder")?).await;
     View search_project_files => projects::search_project_files(app.state(), a.get("filter")?, a.get("display")?).await;
+    View explorer_list => crate::services::explorer::explorer_list(app.state(), a.get("dir")?).await;
+    View explorer_read => crate::services::explorer::explorer_read(app.state(), a.get("path")?).await;
+    // Highlighting only reads back the text the browser itself sent.
+    // Each browser's documents are its own, so one can't change, close, or push out another's.
+    View highlight_open => crate::services::highlight::open(
+        crate::services::highlight::browser_owner(&caller.key), a.get("docId")?, a.get("path")?, a.get("text")?,
+    ).await;
+    View highlight_edit => crate::services::highlight::edit(
+        crate::services::highlight::browser_owner(&caller.key), a.get("docId")?, a.get("fromLine")?, a.get("toLine")?, a.get("lines")?,
+    ).await;
+    View highlight_lines => crate::services::highlight::lines(
+        crate::services::highlight::browser_owner(&caller.key), a.get("docId")?, a.get("from")?, a.get("to")?,
+    ).await;
+    View highlight_close => crate::services::highlight::close(crate::services::highlight::browser_owner(&caller.key), a.get("docId")?).await;
     View get_scripts => script_controller::get_scripts(app.state()).await;
     View get_runs => runs::get_runs(app.state());
     View get_run_output => runs::get_run_output(
@@ -204,6 +220,11 @@ remote_commands! {
         app.state(), app.state(), a.get("project")?, a.get("icon")?,
     ).await;
     Work save_project_file => projects::save_project_file(app.state(), a.get("filePath")?, a.get("contents")?).await;
+    Work explorer_save => crate::services::explorer::explorer_save(
+        app.state(), a.get("path")?, a.get("contents")?, a.get("baseHash")?, a.get("force")?,
+    ).await;
+    Work explorer_create => crate::services::explorer::explorer_create(app.state(), a.get("path")?, a.get("dir")?).await;
+    Work explorer_rename => crate::services::explorer::explorer_rename(app.state(), a.get("from")?, a.get("to")?).await;
     // AI drafts read the project and send it to the provider set up on the computer. A command provider runs a program
     // in the project's folder, which can do anything a script there can, so these stay at Work level.
     Work ai_write => crate::services::ai::ai_write(app.clone(), app.state(), a.get("request")?).await;
@@ -287,6 +308,7 @@ remote_commands! {
     Commit git_stash_pop => git_controller::git_stash_pop(a.get("repo")?, app.state()).await;
     Commit git_restore_file => git_controller::git_restore_file(a.get("repo")?, a.get("file")?, app.state()).await;
     Commit git_delete_file => git_controller::git_delete_file(a.get("repo")?, a.get("file")?, app.state()).await;
+    Commit explorer_delete => crate::services::explorer::explorer_delete(app.state(), a.get("path")?).await;
     Commit git_restore_all => git_controller::git_restore_all(a.get("repo")?, app.state()).await;
 }
 
@@ -655,6 +677,16 @@ mod tests {
         "git_stash_pop",
         "git_restore_file",
         "git_delete_file",
+        "explorer_list",
+        "explorer_read",
+        "explorer_save",
+        "explorer_create",
+        "explorer_rename",
+        "explorer_delete",
+        "highlight_open",
+        "highlight_edit",
+        "highlight_lines",
+        "highlight_close",
         "git_restore_all",
     ];
 

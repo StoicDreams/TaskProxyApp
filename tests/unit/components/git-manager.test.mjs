@@ -1559,3 +1559,41 @@ test.describe('Ignore tab', () => {
         await expect(manager(page).locator('.ignore-result')).toHaveText('kept.log matches a pattern, but git already tracks it, so it stays in the repo.');
     });
 });
+
+test('Open in Files opens the file shown in Files, with its folders open', async ({ page }) => {
+    await open(page, { changes: ['M  src/a.txt'] }, { files: { 'src/a.txt': 'one' } });
+    await manager(page).locator('.files button.file').first().click();
+    const button = manager(page).locator('button.open-in-files');
+    await expect(button).toBeVisible();
+    await button.click();
+    const explorer = page.locator('app-file-explorer');
+    await expect(explorer.locator('.tabs .tab[data-path="src/a.txt"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(explorer.locator('.tree .row[data-path="src/a.txt"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(explorer.locator('app-code-editor textarea')).toHaveValue('one');
+});
+
+test('Open in Files is only offered for the file shown', async ({ page }) => {
+    await open(page, { changes: ['M  a.txt', '?? newdir/'] });
+    const button = manager(page).locator('button.open-in-files');
+    await manager(page).locator('.files button.file[title="a.txt"]').click();
+    await expect(button).toBeVisible();
+    // A new folder has nothing to open.
+    await manager(page).locator('.files button.file[title="newdir/"]').click();
+    await expect(button).toBeHidden();
+    await manager(page).locator('.files button.file[title="a.txt"]').click();
+    await expect(button).toBeVisible();
+    // Once nothing has changes, nothing is shown, and nothing is offered.
+    await page.evaluate(() => { window.__backend.handlers.get_git_changes = () => []; });
+    await manager(page).locator('webui-button[label="Refresh"]').click();
+    await expect(manager(page).locator('.files button.file')).toHaveCount(0);
+    await expect(button).toBeHidden();
+});
+
+test('Open in Files opens a file of a nested repo named with backslashes on its tree path', async ({ page }) => {
+    await open(page, { repos: ['libs\\api'], changes: ['M  x.rs'] }, { files: { 'libs/api/x.rs': 'fn x() {}' } });
+    await manager(page).locator('.files button.file').first().click();
+    await manager(page).locator('button.open-in-files').click();
+    const explorer = page.locator('app-file-explorer');
+    await expect(explorer.locator('.tabs .tab[data-path="libs/api/x.rs"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(explorer.locator('.tree .row[data-path="libs/api/x.rs"]')).toHaveAttribute('aria-selected', 'true');
+});

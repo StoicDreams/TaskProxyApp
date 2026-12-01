@@ -3,7 +3,9 @@ import { existsSync } from 'node:fs';
 
 // Captures the website's screenshots and videos. Run with: npm run capture
 // It is kept apart from the tests, so `npm test` never runs it.
-const systemChromium = process.platform === 'linux' && existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined;
+// Not on GitHub's runners: their /usr/bin/chromium is an open-source Chromium snapshot that can't decode H.264, so
+// runs there use Playwright's own build, which the deploy workflow installs.
+const systemChromium = process.platform === 'linux' && !process.env.GITHUB_ACTIONS && existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined;
 const executablePath = process.env.PW_CHROMIUM_PATH || systemChromium;
 
 export default defineConfig({

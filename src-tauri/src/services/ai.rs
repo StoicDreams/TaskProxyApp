@@ -1911,10 +1911,24 @@ async fn run_command_capped(
                 .code()
                 .map(|code| format!(" (exit code {})", code))
                 .unwrap_or_default(),
-            detail.chars().take(500).collect::<String>()
+            error_detail(detail)
         ));
     }
     Ok(stdout)
+}
+
+/// What a command printed when it failed, kept short. A long one keeps its start and its end, since tools often end
+/// with why they failed, as a crash report does after its header.
+fn error_detail(text: &str) -> String {
+    const MOST: usize = 600;
+    const START: usize = 150;
+    let count = text.chars().count();
+    if count <= MOST {
+        return text.to_string();
+    }
+    let start: String = text.chars().take(START).collect();
+    let end: String = text.chars().skip(count - (MOST - START)).collect();
+    format!("{} … {}", start.trim_end(), end.trim_start())
 }
 
 /// The reply without what models often wrap it in: a code fence around all of it, or a line introducing it.
@@ -4171,6 +4185,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, "Test printed more than 64 KB.");
         assert_eq!(size_text(BODY_LIMIT), "16 MB");
+    }
+
+    #[test]
+    fn a_long_error_keeps_its_start_and_why_it_ended() {
+        let crash = format!(
+            "{}\nBun v1.4.4\n{}\npanic(main thread): Segmentation fault at address 0x5\nhttps://bun.report/x",
+            "=".repeat(60),
+            "Builtins: \"node:fs\" ".repeat(60)
+        );
+        let detail = error_detail(&crash);
+        assert!(detail.starts_with("===="), "{detail}");
+        assert!(
+            detail.contains("panic(main thread): Segmentation fault"),
+            "{detail}"
+        );
+        assert!(detail.ends_with("https://bun.report/x"), "{detail}");
+        assert!(detail.chars().count() <= 610, "{detail}");
+        assert_eq!(error_detail("short"), "short");
     }
 
     #[tokio::test]

@@ -1,0 +1,117 @@
+%YAML 1.2
+---
+# PowerShell for the File Explorer's editor (src/services/highlight.rs). bat's own PowerShell syntax needs the C
+# Oniguruma regex library, so this one is written for syntect's pure-Rust regex. It names scopes the way Sublime
+# Text's syntaxes do, which highlight.rs sorts into its few classes.
+name: PowerShell
+file_extensions: [ps1, psm1, psd1]
+first_line_match: '^#!.*\bpwsh\b'
+scope: source.powershell
+
+variables:
+  name: '[A-Za-z_][A-Za-z0-9_]*'
+
+contexts:
+  main:
+    - include: comments
+    - include: strings
+    - include: variables
+    - match: '\[(?=[A-Za-z_][A-Za-z0-9_.,\[\] ]*\])'
+      scope: punctuation.section.brackets.begin.powershell
+      push: type
+    - match: '(?i)\b(if|elseif|else|switch|foreach|for|while|do|until|break|continue|return|function|filter|workflow|param|begin|process|end|clean|try|catch|finally|throw|trap|exit|in|class|enum|using|dynamicparam|data)\b'
+      scope: keyword.control.powershell
+    - match: '(?i)(?<![\w-])-(eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|replace|split|join|is|isnot|as|and|or|xor|not|band|bor|bxor|bnot|shl|shr|f|ieq|ine|ceq|cne|ilike|clike|imatch|cmatch|ireplace|creplace)\b'
+      scope: keyword.operator.word.powershell
+    - match: '(?i)\$(true|false|null)\b'
+      scope: constant.language.powershell
+    - match: '\b(0x[0-9A-Fa-f]+|\d+(\.\d+)?([eE][+-]?\d+)?)([kKmMgGtTpP][bB])?\b'
+      scope: constant.numeric.powershell
+    - match: '\b[A-Za-z]+-[A-Za-z][A-Za-z0-9]*\b'
+      scope: support.function.powershell
+    - match: '(?<![\w$])-{{name}}'
+      scope: variable.parameter.powershell
+    - match: '(\+\+|--|[-+*/%]=?|=|!|\||&&|\|\||>>?|2>&1|\.\.|::)'
+      scope: keyword.operator.powershell
+    - match: '[{}()\[\];,.]'
+      scope: punctuation.powershell
+
+  comments:
+    - match: '<#'
+      scope: punctuation.definition.comment.begin.powershell
+      push:
+        - meta_scope: comment.block.powershell
+        - match: '#>'
+          scope: punctuation.definition.comment.end.powershell
+          pop: true
+    - match: '#.*$'
+      scope: comment.line.powershell
+
+  variables:
+    - match: '\$\{[^}]*\}'
+      scope: variable.other.readwrite.powershell
+    - match: '(?i)\$(env|global|local|script|private|using|function|variable):{{name}}'
+      scope: variable.other.readwrite.powershell
+    - match: '\$(\$|\?|\^|_|{{name}})'
+      scope: variable.other.readwrite.powershell
+    - match: '@{{name}}'
+      scope: variable.other.readwrite.powershell
+
+  strings:
+    - match: '@"\s*$'
+      scope: punctuation.definition.string.begin.powershell
+      push:
+        - meta_scope: string.quoted.double.heredoc.powershell
+        - match: '^"@'
+          scope: punctuation.definition.string.end.powershell
+          pop: true
+        - include: interpolation
+    - match: "@'\\s*$"
+      scope: punctuation.definition.string.begin.powershell
+      push:
+        - meta_scope: string.quoted.single.heredoc.powershell
+        - match: "^'@"
+          scope: punctuation.definition.string.end.powershell
+          pop: true
+    - match: '"'
+      scope: punctuation.definition.string.begin.powershell
+      push:
+        - meta_scope: string.quoted.double.powershell
+        - match: '""'
+          scope: constant.character.escape.powershell
+        - match: '"'
+          scope: punctuation.definition.string.end.powershell
+          pop: true
+        - include: interpolation
+    - match: "'"
+      scope: punctuation.definition.string.begin.powershell
+      push:
+        - meta_scope: string.quoted.single.powershell
+        - match: "''"
+          scope: constant.character.escape.powershell
+        - match: "'"
+          scope: punctuation.definition.string.end.powershell
+          pop: true
+
+  interpolation:
+    - match: '`.'
+      scope: constant.character.escape.powershell
+    - match: '\$\('
+      scope: punctuation.section.interpolation.begin.powershell
+      push:
+        - clear_scopes: 1
+        - meta_scope: meta.interpolation.powershell
+        - match: '\)'
+          scope: punctuation.section.interpolation.end.powershell
+          pop: true
+        - include: main
+    - include: variables
+
+  type:
+    - match: '\]'
+      scope: punctuation.section.brackets.end.powershell
+      pop: true
+    - match: '[A-Za-z_][A-Za-z0-9_.]*'
+      scope: storage.type.powershell
+    - match: '[\[\],]'
+      scope: punctuation.powershell

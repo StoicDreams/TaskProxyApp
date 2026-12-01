@@ -447,62 +447,25 @@
     const includeStates = { include: '1', exclude: '0', ignore: '2' };
     const includeTitle = 'Include: commit this file. Exclude: leave it out of this commit. Ignore: always leave it out.';
     const changeClasses = { Modify: 'modify', Add: 'add', Delete: 'delete', Conflict: 'conflict' };
-    /** Video and audio, which are never text, so they go straight to the preview. */
-    const mediaFile = /\.(mp4|m4v|mov|webm|mkv|avi|wmv|mpe?g|ogv|3gp|3g2|mp3|m4a|wav|flac|aac|ogg|oga|opus|weba|aiff?)$/i;
-    /** Text files that show something when drawn, which the preview can show drawn or as written. */
-    function renderKind(name, text) {
-        if (/\.(md|markdown)$/i.test(name)) return 'markdown';
-        if (/\.html?$/i.test(name)) return 'html';
-        if (/\.svg$/i.test(name)) return 'svg';
-        if (/\.webui$/i.test(name) && `${text ?? ''}`.startsWith('WEBUI-ICON-')) return 'icon';
-        return '';
+    /**
+     * Opens a file of the project in Files (wc/file-explorer.js), with the folders holding it open, by leaving it as
+     * the file shown in the explorer's state.
+     */
+    function openInFiles(path) {
+        if (!path || !webui.projectData?.data) return;
+        const state = webui.projectData.data._explorer ??= { open: [], active: '', expanded: [] };
+        if (!state.open.includes(path)) state.open.push(path);
+        state.active = path;
+        const parts = path.split('/');
+        for (let at = 1; at < parts.length; at++) {
+            const dir = parts.slice(0, at).join('/');
+            if (!state.expanded.includes(dir)) state.expanded.push(dir);
+        }
+        webui.proxy.syncProjectData();
+        webui.navigateTo('/files');
     }
     /** Shown as written or drawn, kept while switching files. */
     let renderMode = 'raw';
-    /**
-     * A page for the sandboxed preview frame. The frame runs no scripts and the page allows none, so nothing in a
-     * project's file can reach Task Proxy. Markdown and HTML are also sanitized, Web UI components show as their
-     * content, and only images and videos inside the file or on websites load.
-     */
-    function previewDocument(kind, text) {
-        const policy = "default-src 'none'; img-src data: https:; media-src https:; style-src 'unsafe-inline' https://cdn.myfi.ws; font-src data: https://cdn.myfi.ws";
-        const style = `
-            :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
-            body { margin: 0; padding: 1rem; overflow-wrap: anywhere; }
-            img, svg, video { max-width: 100%; height: auto; }
-            pre { overflow: auto; padding: 0.5rem; background: color-mix(in srgb, currentColor 8%, transparent); }
-            code { font-family: ui-monospace, monospace; }
-            table { border-collapse: collapse; }
-            th, td { border: 1px solid color-mix(in srgb, currentColor 25%, transparent); padding: 0.25rem 0.5rem; }
-            [class^="webui-"], webui-page-segment, webui-paper, webui-flex, webui-grid, webui-cards, webui-card, webui-tabs,
-            webui-content, webui-alert, webui-quote, webui-code, webui-data { display: block; }
-            webui-page-segment, webui-paper, webui-card, webui-alert { padding: 0.5rem 1rem; margin: 0.5rem 0;
-                border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 6px; }
-            webui-data { display: none; }
-            .svg { display: grid; place-items: center; min-height: calc(100vh - 2rem);
-                background: repeating-conic-gradient(#8882 0 25%, transparent 0 50%) 0 0 / 20px 20px; }`;
-        let body;
-        switch (kind) {
-            case 'markdown':
-                body = sanitizeProjectHtml(webui.parseMarkdown(`${text ?? ''}`));
-                break;
-            case 'html':
-                body = sanitizeProjectHtml(`${text ?? ''}`);
-                break;
-            case 'svg': {
-                // As an image, an SVG's scripts and links never run.
-                const bytes = new TextEncoder().encode(`${text ?? ''}`);
-                let binary = '';
-                for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-                const data = btoa(binary);
-                body = `<div class="svg"><img alt="" src="data:image/svg+xml;base64,${data}"></div>`;
-                break;
-            }
-            default:
-                body = '';
-        }
-        return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><style>${style}</style></head><body>${body}</body></html>`;
-    }
     /**
      * Waits for a Web UI element's definition. Elements in a template that has not joined the page yet
      * do not upgrade when the definition arrives, so upgrade them directly.
@@ -621,6 +584,13 @@
             t._filesContainer = t.template.querySelector('.files');
             t._diffViewer = t.template.querySelector('webui-content-compare');
             t._renderToggle = t.template.querySelector('.render-toggle');
+            t._openInFiles = t.template.querySelector('button.open-in-files');
+            // Opens the file selected now, never one the button was shown for before.
+            t._openInFiles.addEventListener('click', () => {
+                const path = t._openInFiles.dataset.path;
+                const selected = (t._selectedRepo ? `${t._selectedRepo}/${t._selectedFile}` : `${t._selectedFile ?? ''}`).replace(/\\/g, '/');
+                if (path && path === selected) openInFiles(path);
+            });
             t._renderFrame = t.template.querySelector('iframe.rendered');
             t._iconPreview = t.template.querySelector('.icon-preview');
             t._renderToggle.querySelectorAll('button').forEach(button => button.addEventListener('click', () => {
@@ -1441,6 +1411,7 @@
             const showError = msg => t.setAlert(msg, 'warning');
             await customElements.whenDefined('webui-content-compare');
             t._fileName.innerHTML = `<em>Loading</em> ${changeDetail.display}`;
+            t.setOpenInFiles(null);
             t._diffViewer.clear?.();
             t.showFilePreview(false);
             // The same file loading again, as after a refresh, keeps its switch, so a click on it is not lost.
@@ -1451,14 +1422,17 @@
             await whenProxyReady();
             let data = { change: changeDetail.change, isCompare: false };
             let fullFilePath = changeDetail.repo === '' ? changeDetail.fileName : `${changeDetail.repo}/${changeDetail.fileName}`;
+            // A deleted file has nothing left to open. Files names paths with slashes, and Windows names nested
+            // repos with backslashes.
+            t.setOpenInFiles(changeDetail.change === 'Delete' ? null : fullFilePath.replace(/\\/g, '/'));
             // Files that are not text are previewed as they are. Reading or diffing them as text first would load all
             // of a large file, such as a video, into memory for nothing.
             // Which files are binary comes with the line counts, which a file selected as the list loads waits for.
-            if (t._lineStats === undefined && t._lineStatsLoad && !mediaFile.test(changeDetail.fileName)) {
+            if (t._lineStats === undefined && t._lineStatsLoad && !isMediaFile(changeDetail.fileName)) {
                 await t._lineStatsLoad;
                 if (t._diffRequest !== request) return;
             }
-            const knownBinary = !!t._lineStats?.get(changeDetail.fileName)?.binary || mediaFile.test(changeDetail.fileName);
+            const knownBinary = !!t._lineStats?.get(changeDetail.fileName)?.binary || isMediaFile(changeDetail.fileName);
             if (knownBinary) {
                 if (changeDetail.change === 'Delete') {
                     t._fileName.innerHTML = changeDetail.display;
@@ -1515,10 +1489,16 @@
             }
             t._fileName.innerHTML = changeDetail.display;
         },
+        /** Shows Open in Files for the file shown, or hides it with none. */
+        setOpenInFiles(path) {
+            const t = this;
+            t._openInFiles.hidden = !path;
+            t._openInFiles.dataset.path = path || '';
+        },
         /** Offers to show a file drawn, for files that show something, such as markdown, HTML, SVG, and Web UI icons. */
         setRenderable(name, text) {
             const t = this;
-            const kind = text === undefined ? '' : renderKind(name, text);
+            const kind = text === undefined ? '' : fileRenderKind(name, text);
             t._render = kind ? { kind, text, name } : null;
             t._renderToggle.hidden = !kind;
             t.drawRender();
@@ -1544,27 +1524,11 @@
                 return;
             }
             if (icon) {
-                // Only the icon's paths are used, set as attributes by the icon component, never as markup.
-                const sizes = ['1.5rem', '3rem', '6rem', '10rem'];
-                // An icon name would load another icon over this one, so the looks are themes alone.
-                const looks = ['', 'primary', 'success'];
-                const rows = looks.map(look => {
-                    const row = document.createElement('div');
-                    row.className = 'icon-row';
-                    sizes.forEach(size => {
-                        const icon = webui.create('webui-icon', look ? { theme: look } : {});
-                        icon.style.fontSize = size;
-                        const draw = () => icon.setIconDefinition?.(t._render?.text);
-                        customElements.whenDefined('webui-icon').then(() => setTimeout(draw, 50));
-                        row.appendChild(icon);
-                    });
-                    return row;
-                });
-                t._iconPreview.replaceChildren(...rows);
+                drawIconPreview(t._iconPreview, () => t._render?.text);
                 return;
             }
             // Setting the same page again would reload the frame, as when the same file loads again after a refresh.
-            const page = previewDocument(t._render.kind, t._render.text);
+            const page = filePreviewDocument(t._render.kind, t._render.text);
             if (t._renderFrame.getAttribute('srcdoc') !== page) t._renderFrame.srcdoc = page;
         },
         /** Shows the file preview in place of the comparison, or the comparison again. */
@@ -1651,6 +1615,7 @@
             if (index === -1) {
                 t._selectedFile = undefined;
                 t._fileName.innerHTML = '';
+                t.setOpenInFiles(null);
                 t._diffViewer.clear?.();
                 t.showFilePreview(false);
             } else {
@@ -2605,6 +2570,18 @@ button.revert {
     background: var(--color-info);
     color: var(--color-info-offset);
 }
+.open-in-files {
+    flex: none;
+    padding: 0.2rem 0.75rem;
+    border: 1px solid var(--color-info);
+    border-radius: var(--corners);
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+.open-in-files[hidden] {
+    display: none;
+}
 .preview iframe.rendered {
     flex: 1;
     min-height: 0;
@@ -2704,6 +2681,7 @@ button.revert {
                         <button type="button" data-mode="raw" title="Show the changes as written">Raw</button>
                         <button type="button" data-mode="preview" title="Show the file drawn, in a sandbox that runs nothing from it">Preview</button>
                     </div>
+                    <button type="button" class="open-in-files" title="Open this file in Files, to view or edit all of it" hidden>Open in Files</button>
                 </div>
                 <webui-content-compare></webui-content-compare>
                 <iframe class="rendered" sandbox="" referrerpolicy="no-referrer" title="Preview of the file" hidden></iframe>

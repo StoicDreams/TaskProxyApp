@@ -355,6 +355,9 @@ export function demoState(overrides = {}) {
         },
         docs: ['README.md', 'docs/architecture.md', 'docs/contributing.md'],
         scripts: ['.taskproxy/scripts/test.ps1', '.taskproxy/scripts/deploy.ps1', '.taskproxy/scripts/clean.ps1'],
+        // For Files, which shows what a .gitignore leaves out dimmed.
+        folders: ['node_modules', 'dist'],
+        ignoredFiles: ['node_modules', 'dist'],
         files: {
             [`.taskproxy/pages/${pages.onboarding}.md`]: onboardingPage,
             [`.taskproxy/pages/${pages.release}.md`]: releasePage,

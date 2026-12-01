@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.3.10"
+version = "0.3.11"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -82,6 +82,12 @@ str0m = { version = "0.25", default-features = false, features = ["openssl", "ve
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 # Reads the images copied, in more formats than arboard's own PNG.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# The File Explorer's editor: highlighting from Sublime Text syntaxes, with bat's set of them (two-face), which adds
+# PowerShell, TypeScript, TOML and others. Pure-Rust regex, so no C library is built.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "yaml-load"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+# The File Explorer deletes to the system's trash.
+trash = "5.4"
 
 [dev-dependencies]
 tempfile = "3"
@@ -95,8 +101,9 @@ webkit2gtk = { version = "2.0", features = ["v2_40"] }
 
 [target.'cfg(windows)'.dependencies]
 # Limits the scripts Task Proxy runs to the CPU threads and priority chosen in Settings (services/performance.rs).
-# Also ends what an AI command leaves running, in a job object (services/ai.rs).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# Also ends what an AI command leaves running, in a job object (services/ai.rs), and renames without replacing
+# what is there (services/explorer.rs).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-positioner = { version = "2.0.0", features = ["tray-icon"] }

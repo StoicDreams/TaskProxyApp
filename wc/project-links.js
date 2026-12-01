@@ -29,6 +29,7 @@
 <webui-nav-link icon="circle_book-open|fill|theme:success|inverted" url="/docs" title="Docs Manager"></webui-nav-link>
 <webui-nav-link icon="circle_code|fill|bordered|theme:success|backing" url="/script-manager" title="Script Manager"></webui-nav-link>
 <webui-nav-link icon="circle_git|fill|theme:success|inverted" url="/git-controller" title="Git Controller"></webui-nav-link>
+<webui-nav-link icon="circle_folder-tree|fill|bordered|theme:success|backing" url="/files" title="Files"></webui-nav-link>
 <style type="text/css">
 :host {
 display:none;

@@ -6,6 +6,12 @@
  * - projects: the saved project list.
  * - files: { 'relative/path': 'contents' }, which get_project_file reads and save_project_file writes.
  * - binaryFiles: { 'relative/path': 'base64' }, files that are not text, which get_project_file cannot read.
+ * - folders: ['relative/path'], empty folders, for the File Explorer, whose tree is the folders of files, binaryFiles
+ *   and these. ignoredFiles: ['path'], the files and folders a .gitignore leaves out (everything below an ignored
+ *   folder is too). The explorer's commands read, write, make, move and delete these as services/explorer.rs does,
+ *   with each file's hash its text's (`hash:<text>`), and deleting records what went to the trash as
+ *   `window.__backend.trashed`. Highlighting (highlight_*) keeps each document's lines, and calls `fn`, `let`,
+ *   `const`, `function` and `return` keywords, and anything in double quotes a string.
  *   files and binaryFiles are also served at the file server addresses the file preview loads (see openApp).
  * - data, variables, navigation, docs, currentPage: fields of the open project.
  * - appData, appVariables: saved global values and their definitions.
@@ -89,8 +95,142 @@ export function installBackend(page, state) {
 /* Runs in the page, so it can use nothing from this module. The unit tests (tests/unit/support/app.mjs) run it too. */
 export function setup(state) {
     const project = state.project === null ? null : (state.project || { name: 'Repo', path: '/repo' });
-    const files = { ...(state.files || {}) };
-    const binaryFiles = { ...(state.binaryFiles || {}) };
+    // Without a prototype, so a file named `__proto__` or `constructor` is a file like any other.
+    const files = Object.assign(Object.create(null), state.files || {});
+    const binaryFiles = Object.assign(Object.create(null), state.binaryFiles || {});
+    const folders = new Set(state.folders || []);
+    /** The File Explorer's files, as services/explorer.rs keeps them, over files, binaryFiles and folders. */
+    const explorer = {
+        bad(path) {
+            const parts = `${path ?? ''}`.replace(/\\/g, '/').split('/');
+            return `${path}`.startsWith('/') || parts.includes('..');
+        },
+        clean: path => `${path ?? ''}`.replace(/\\/g, '/').split('/').filter(part => part && part !== '.').join('/'),
+        isGit: path => path.split('/').some(part => part.toLowerCase() === '.git'),
+        allFiles: () => [...Object.keys(files), ...Object.keys(binaryFiles)],
+        allFolders() {
+            const result = new Set(folders);
+            for (const path of [...this.allFiles(), ...folders]) {
+                const parts = path.split('/');
+                for (let at = 1; at < parts.length; at++) result.add(parts.slice(0, at).join('/'));
+            }
+            return result;
+        },
+        exists(path) {
+            return Object.hasOwn(files, path) || Object.hasOwn(binaryFiles, path) || this.allFolders().has(path);
+        },
+        ignored(path) {
+            return (state.ignoredFiles || []).some(item => path === item || path.startsWith(`${item}/`));
+        },
+        hash: text => `hash:${text}`,
+        list(dir) {
+            dir = this.clean(dir);
+            if (this.bad(dir)) throw `Files: Invalid path: ${dir}`;
+            if (dir && !this.allFolders().has(dir)) throw `Files: Folder not found: ${dir}`;
+            const children = new Map();
+            const prefix = dir ? `${dir}/` : '';
+            for (const path of [...this.allFiles(), ...this.allFolders()]) {
+                if (!path.startsWith(prefix) || path === dir) continue;
+                const name = path.slice(prefix.length).split('/')[0];
+                const child = prefix + name;
+                if (name.toLowerCase() === '.git') continue;
+                const isDir = this.allFolders().has(child);
+                children.set(child, { name, path: child, dir: isDir, size: isDir ? 0 : this.size(child), modified: 0, ignored: this.ignored(child), link: false });
+            }
+            return [...children.values()].sort((a, b) => (b.dir - a.dir) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+        },
+        size(path) {
+            if (Object.hasOwn(binaryFiles, path)) return atob(binaryFiles[path]).length;
+            return new TextEncoder().encode(files[path] ?? '').length;
+        },
+        read(path) {
+            path = this.clean(path);
+            if (this.bad(path)) throw `Files: Invalid path: ${path}`;
+            if (Object.hasOwn(binaryFiles, path)) return { text: null, binary: true, large: false, size: this.size(path), hash: `hash-binary:${path}`, eol: 'lf' };
+            if (!(Object.hasOwn(files, path))) throw 'Files: File not found';
+            const text = files[path];
+            const eol = /\r\n/.test(text.split('\n')[0] + '\n') && text.includes('\r\n') ? 'crlf' : 'lf';
+            return { text, binary: false, large: false, size: this.size(path), hash: this.hash(text), eol };
+        },
+        save(path, contents, baseHash, force) {
+            path = this.clean(path);
+            if (this.bad(path) || this.isGit(path)) throw `Files: Invalid path: ${path}`;
+            if (!(Object.hasOwn(files, path))) throw 'Files: File not found';
+            if (!force && this.hash(files[path]) !== baseHash) throw 'Files: Changed on disk since it was opened.';
+            files[path] = contents;
+            return this.hash(contents);
+        },
+        create(path, dir) {
+            path = this.clean(path);
+            if (this.bad(path) || this.isGit(path)) throw `Files: Invalid path: ${path}`;
+            if (this.exists(path)) throw `Files: ${path} already exists.`;
+            if (dir) folders.add(path);
+            else files[path] = '';
+        },
+        rename(from, to) {
+            from = this.clean(from);
+            to = this.clean(to);
+            if ([from, to].some(path => this.bad(path) || this.isGit(path))) throw 'Files: Invalid path';
+            if (to === from || to.startsWith(`${from}/`)) throw 'Files: A folder can\'t move into itself.';
+            if (!this.exists(from)) throw `Files: ${from} doesn't exist.`;
+            if (this.exists(to)) throw `Files: ${to} already exists.`;
+            const move = path => path === from ? to : path.startsWith(`${from}/`) ? to + path.slice(from.length) : path;
+            for (const store of [files, binaryFiles]) {
+                for (const path of Object.keys(store)) {
+                    const next = move(path);
+                    if (next !== path) {
+                        store[next] = store[path];
+                        delete store[path];
+                    }
+                }
+            }
+            for (const path of [...folders]) {
+                if (move(path) !== path) {
+                    folders.delete(path);
+                    folders.add(move(path));
+                }
+            }
+        },
+        remove(path) {
+            path = this.clean(path);
+            if (this.bad(path) || this.isGit(path)) throw `Files: Invalid path: ${path}`;
+            if (!this.exists(path)) throw `Files: ${path} doesn't exist.`;
+            const gone = other => other === path || other.startsWith(`${path}/`);
+            for (const store of [files, binaryFiles]) for (const other of Object.keys(store)) if (gone(other)) delete store[other];
+            for (const other of [...folders]) if (gone(other)) folders.delete(other);
+            (backend.trashed ??= []).push(path);
+        },
+    };
+    /** Highlighting, as services/highlight.rs gives it, with a few keywords and double-quoted strings. */
+    const highlighter = {
+        docs: new Map(),
+        open(docId, path, text) {
+            this.docs.set(docId, `${text}`.split('\n'));
+            const extension = `${path}`.split('.').pop().toLowerCase();
+            return { rs: 'Rust', js: 'JavaScript', ps1: 'PowerShell', md: 'Markdown' }[extension] || 'Plain Text';
+        },
+        edit(docId, fromLine, toLine, lines) {
+            const doc = this.docs.get(docId);
+            if (!doc) throw 'Highlighting: The document isn\'t open.';
+            doc.splice(fromLine, Math.min(toLine, doc.length) - fromLine, ...lines);
+        },
+        lines(docId, from, to) {
+            const doc = this.docs.get(docId);
+            if (!doc) throw 'Highlighting: The document isn\'t open.';
+            return doc.slice(from, to).map(line => {
+                const runs = [];
+                const pattern = /\b(fn|let|const|function|return)\b|"[^"]*"/g;
+                let at = 0;
+                for (const match of line.matchAll(pattern)) {
+                    if (match.index > at) runs.push([match.index - at, '']);
+                    runs.push([match[0].length, match[1] ? 'keyword' : 'string']);
+                    at = match.index + match[0].length;
+                }
+                if (at < line.length) runs.push([line.length - at, '']);
+                return runs;
+            });
+        },
+    };
     const exportedFile = (bytes, options) => {
         const headers = options?.headers || {};
         const kind = headers['x-export-kind'];
@@ -712,8 +852,8 @@ export function setup(state) {
                 return results;
             },
             get_project_file: ({ filePath }) => {
-                if (filePath in binaryFiles) throw 'Failed to load file: stream did not contain valid UTF-8';
-                if (filePath in files) return files[filePath];
+                if (Object.hasOwn(binaryFiles, filePath)) throw 'Failed to load file: stream did not contain valid UTF-8';
+                if (Object.hasOwn(files, filePath)) return files[filePath];
                 throw 'Get Project File: File not found';
             },
             // openApp serves this address from files and binaryFiles, as the backend's file server does.
@@ -733,8 +873,8 @@ export function setup(state) {
             },
             export_copy_file: (bytes, options) => { backend.clipboard = { file: exportedFile(bytes, options) }; },
             get_project_file_size: ({ filePath }) => {
-                if (filePath in binaryFiles) return atob(binaryFiles[filePath]).length;
-                if (filePath in files) return new TextEncoder().encode(files[filePath]).length;
+                if (Object.hasOwn(binaryFiles, filePath)) return atob(binaryFiles[filePath]).length;
+                if (Object.hasOwn(files, filePath)) return new TextEncoder().encode(files[filePath]).length;
                 throw 'Get Project File: File not found';
             },
             // Folder imports add one page per entry of state.folderImport (default one page), as page_import.rs would.
@@ -843,9 +983,20 @@ export function setup(state) {
             ai_cancel: () => true,
             // The page segments page_import.rs would make of a file, from state.fileImports.
             import_page_file: ({ file }) => {
-                if (state.fileImports && file in state.fileImports) return state.fileImports[file];
+                if (state.fileImports && Object.hasOwn(state.fileImports, file)) return state.fileImports[file];
                 throw `Import Failed: The project has no file '${file}'.`;
             },
+            explorer_list: ({ dir }) => explorer.list(dir),
+            explorer_read: ({ path }) => explorer.read(path),
+            explorer_save: ({ path, contents, baseHash, force }) => explorer.save(path, contents, baseHash, force),
+            explorer_create: ({ path, dir }) => explorer.create(path, dir),
+            explorer_rename: ({ from, to }) => explorer.rename(from, to),
+            explorer_delete: ({ path }) => explorer.remove(path),
+            explorer_reveal: () => true,
+            highlight_open: ({ docId, path, text }) => highlighter.open(docId, path, text),
+            highlight_edit: ({ docId, fromLine, toLine, lines }) => highlighter.edit(docId, fromLine, toLine, lines),
+            highlight_lines: ({ docId, from, to }) => highlighter.lines(docId, from, to),
+            highlight_close: ({ docId }) => { highlighter.docs.delete(docId); },
             save_project_file: ({ filePath, contents }) => {
                 files[filePath] = contents;
                 return 'File saved';

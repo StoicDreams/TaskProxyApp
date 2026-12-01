@@ -205,6 +205,29 @@ test.describe('tutorials', () => {
         });
     });
 
+    test('files', async ({ page }) => {
+        await open(page, '/files');
+        const files = page.locator('app-file-explorer');
+        const row = path => files.locator(`.tree .row[data-path="${path}"]`);
+        await row('src').waitFor();
+        await settle(page);
+        await loop(page, 'files', async () => {
+            await clickOn(page, row('src'), { after: 500 });
+            await clickOn(page, row('src/cart.js'), { after: 1000 });
+            const editor = files.locator('app-code-editor textarea');
+            await clickOn(page, editor, { after: 200 });
+            await page.keyboard.press('ControlOrMeta+End');
+            await page.keyboard.type('\nexport const FREE_SHIPPING = 50;', { delay: 35 });
+            await page.waitForTimeout(500);
+            await page.keyboard.press('ControlOrMeta+f');
+            await page.keyboard.type('total', { delay: 60 });
+            await page.waitForTimeout(900);
+            await page.keyboard.press('Enter');
+            await page.waitForTimeout(700);
+            await clickOn(page, files.locator('button.save'), { after: 1500 });
+        });
+    });
+
     test('project variables and environments', async ({ page }) => {
         await open(page, `/${PAGE_IDS.onboarding}`);
         await page.locator('app-page-handler > webui-reorder > app-markdown-segment').first().waitFor();

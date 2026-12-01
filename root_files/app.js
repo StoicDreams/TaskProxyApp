@@ -305,6 +305,40 @@
             info: err => tauri.core.invoke('script_performance_info').catch(err ?? defaultErrHandler),
         };
         /**
+         * The open project's files, for the File Explorer (wc/file-explorer.js, services/explorer.rs). Paths are relative
+         * to the project's root, with `/` between folders.
+         */
+        explorer = {
+            /** A folder's entries, `''` for the root: `[{name, path, dir, size, modified, ignored, link}]`, folders first. */
+            list: (dir, err) => tauri.core.invoke('explorer_list', { dir: dir || '' }).catch(err ?? defaultErrHandler),
+            /** `{text, binary, large, size, hash, eol}`: text only for UTF-8 files up to 20 MB. */
+            read: (path, err) => tauri.core.invoke('explorer_read', { path }).catch(err ?? defaultErrHandler),
+            /** Writes exactly `contents`, refused with "Changed on disk" when the file isn't the one `baseHash` was read from, unless `force`. Resolves to the new hash. */
+            save: (path, contents, baseHash, force, err) => tauri.core.invoke('explorer_save', { path, contents, baseHash, force: !!force }).catch(err ?? defaultErrHandler),
+            /** Makes an empty file, or a folder with `dir`. Resolves to true once made. */
+            create: (path, dir, err) => tauri.core.invoke('explorer_create', { path, dir: !!dir }).then(() => true).catch(err ?? defaultErrHandler),
+            /** Renames or moves within the project. Resolves to true once moved. */
+            rename: (from, to, err) => tauri.core.invoke('explorer_rename', { from, to }).then(() => true).catch(err ?? defaultErrHandler),
+            /** Moves to the system's trash. Resolves to true once moved. */
+            remove: (path, err) => tauri.core.invoke('explorer_delete', { path }).then(() => true).catch(err ?? defaultErrHandler),
+            /** Shows it in the system's file manager. */
+            reveal: (path, err) => tauri.core.invoke('explorer_reveal', { path }).then(() => true).catch(err ?? defaultErrHandler),
+        };
+        /**
+         * Highlighting for the code editor (wc/code-editor.js, services/highlight.rs). Quiet: a failure leaves the text
+         * plain, which is still usable.
+         */
+        highlight = {
+            /** Opens a document by id with its text. Resolves to the syntax's name. */
+            open: (docId, path, text) => tauri.core.invoke('highlight_open', { docId, path, text }).catch(() => undefined),
+            /** Lines `fromLine..toLine` were replaced with `lines`. */
+            /** Resolves to whether Rust took the edit. One refused closes the document there. */
+            edit: (docId, fromLine, toLine, lines) => tauri.core.invoke('highlight_edit', { docId, fromLine, toLine, lines }).then(() => true).catch(() => false),
+            /** The tokens of lines `from..to`, each line's runs of `[length, class]`. */
+            lines: (docId, from, to) => tauri.core.invoke('highlight_lines', { docId, from, to }).catch(() => undefined),
+            close: (docId) => tauri.core.invoke('highlight_close', { docId }).catch(() => undefined),
+        };
+        /**
          * A project's icon: an image in its repo, chosen in Settings and saved in its .taskproxy/Project.json
          * (services/project_icons.rs). Icons come back as data URIs.
          */
@@ -2293,6 +2327,86 @@ function projectMediaUrl(src, from, base) {
     return parts.length ? `${base}/${encodeURIComponent(parts.join('/'))}` : null;
 }
 
+/** Video and audio, which are never text, so they go straight to the preview. */
+const mediaFileName = /\.(mp4|m4v|mov|webm|mkv|avi|wmv|mpe?g|ogv|3gp|3g2|mp3|m4a|wav|flac|aac|ogg|oga|opus|weba|aiff?)$/i;
+function isMediaFile(name) {
+    return mediaFileName.test(`${name ?? ''}`);
+}
+/** Text files that show something when drawn, which the preview can show drawn or as written. */
+function fileRenderKind(name, text) {
+    if (/\.(md|markdown)$/i.test(name)) return 'markdown';
+    if (/\.html?$/i.test(name)) return 'html';
+    if (/\.svg$/i.test(name)) return 'svg';
+    if (/\.webui$/i.test(name) && `${text ?? ''}`.startsWith('WEBUI-ICON-')) return 'icon';
+    return '';
+}
+/**
+ * A page for the sandboxed preview frame. The frame runs no scripts and the page allows none, so nothing in a
+ * project's file can reach Task Proxy. Markdown and HTML are also sanitized, Web UI components show as their
+ * content, and only images and videos inside the file or on websites load.
+ */
+function filePreviewDocument(kind, text) {
+    const policy = "default-src 'none'; img-src data: https:; media-src https:; style-src 'unsafe-inline' https://cdn.myfi.ws; font-src data: https://cdn.myfi.ws";
+    const style = `
+        :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+        body { margin: 0; padding: 1rem; overflow-wrap: anywhere; }
+        img, svg, video { max-width: 100%; height: auto; }
+        pre { overflow: auto; padding: 0.5rem; background: color-mix(in srgb, currentColor 8%, transparent); }
+        code { font-family: ui-monospace, monospace; }
+        table { border-collapse: collapse; }
+        th, td { border: 1px solid color-mix(in srgb, currentColor 25%, transparent); padding: 0.25rem 0.5rem; }
+        [class^="webui-"], webui-page-segment, webui-paper, webui-flex, webui-grid, webui-cards, webui-card, webui-tabs,
+        webui-content, webui-alert, webui-quote, webui-code, webui-data { display: block; }
+        webui-page-segment, webui-paper, webui-card, webui-alert { padding: 0.5rem 1rem; margin: 0.5rem 0;
+            border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 6px; }
+        webui-data { display: none; }
+        .svg { display: grid; place-items: center; min-height: calc(100vh - 2rem);
+            background: repeating-conic-gradient(#8882 0 25%, transparent 0 50%) 0 0 / 20px 20px; }`;
+    let body;
+    switch (kind) {
+        case 'markdown':
+            body = sanitizeProjectHtml(webui.parseMarkdown(`${text ?? ''}`));
+            break;
+        case 'html':
+            body = sanitizeProjectHtml(`${text ?? ''}`);
+            break;
+        case 'svg': {
+            // As an image, an SVG's scripts and links never run.
+            const bytes = new TextEncoder().encode(`${text ?? ''}`);
+            let binary = '';
+            for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+            const data = btoa(binary);
+            body = `<div class="svg"><img alt="" src="data:image/svg+xml;base64,${data}"></div>`;
+            break;
+        }
+        default:
+            body = '';
+    }
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><style>${style}</style></head><body>${body}</body></html>`;
+}
+/**
+ * Draws a Web UI icon file (`.webui`) in `container` at four sizes and three looks. Only the icon's paths are used,
+ * set as attributes by the icon component, never as markup. `text` gives the file's text when each icon is drawn,
+ * so one replaced in the meantime draws the newer file.
+ */
+function drawIconPreview(container, text) {
+    const sizes = ['1.5rem', '3rem', '6rem', '10rem'];
+    // An icon name would load another icon over this one, so the looks are themes alone.
+    const looks = ['', 'primary', 'success'];
+    const rows = looks.map(look => {
+        const row = document.createElement('div');
+        row.className = 'icon-row';
+        sizes.forEach(size => {
+            const icon = webui.create('webui-icon', look ? { theme: look } : {});
+            icon.style.fontSize = size;
+            const draw = () => icon.setIconDefinition?.(text());
+            customElements.whenDefined('webui-icon').then(() => setTimeout(draw, 50));
+            row.appendChild(icon);
+        });
+        return row;
+    });
+    container.replaceChildren(...rows);
+}
 /**
  * Clean HTML built from project files before it reaches the DOM. Those files come from
  * repositories, and scripts running in this window could reach every app command.

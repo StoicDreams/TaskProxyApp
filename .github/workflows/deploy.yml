@@ -6,7 +6,7 @@ on:
       - main
 
 env:
-  VERSION: 0.3.10
+  VERSION: 0.3.11
 
 jobs:
   test:
@@ -48,7 +48,8 @@ jobs:
       - name: install UI test tools
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          # No --with-deps: it runs apt, which fails when Ubuntu's mirrors are down. The runner image already has the libraries Chromium needs.
+          npx playwright install chromium
       # The unit tests, then the browser tests, both on the minified files the app loads.
       - name: run UI tests
         run: npm run test:min
