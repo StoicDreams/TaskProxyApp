@@ -1228,22 +1228,35 @@ async fn server_for(
             ..Default::default()
         })
     };
-    let program = super::languages::find_server(pack).ok_or_else(|| {
-        failed(
-            "missing",
-            format!(
-                "{} wasn't found. Install it from Languages, in the Plugins tool.",
-                pack.server.command
-            ),
-        )
-    })?;
+    let program = match super::languages::check_server(pack) {
+        Ok(program) => program,
+        Err(super::languages::ServerProblem::Missing) => {
+            return Err(failed(
+                "missing",
+                format!(
+                    "{} wasn't found. Install it from Languages, in the Plugins tool.",
+                    pack.server.command
+                ),
+            ));
+        }
+        Err(super::languages::ServerProblem::Fails(why)) => {
+            return Err(failed(
+                "missing",
+                format!(
+                    "{} was found, but doesn't run: {} Install it from Languages, in the Plugins tool.",
+                    pack.server.command,
+                    with_stop(&why)
+                ),
+            ));
+        }
+    };
     let mut command = create_command(&program.to_string_lossy());
     command
         .args(&pack.server.args)
         .current_dir(root)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     let mut child = command.spawn().map_err(|err| {
         failed(
             "failed",
@@ -1257,6 +1270,22 @@ async fn server_for(
             format!("{} couldn't start.", pack.server.command),
         ));
     };
+    // What the server prints about itself, read as it comes so its pipe never fills, keeping the last lines to say
+    // why it stopped.
+    let said = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let said = said.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut lines) = said.lock() {
+                    if lines.len() >= 20 {
+                        lines.pop_front();
+                    }
+                    lines.push_back(line);
+                }
+            }
+        });
+    }
     let root_text = root.to_string_lossy().replace('\\', "/");
     let notify_app = app.clone();
     let notify_root = root.to_path_buf();
@@ -1311,9 +1340,16 @@ async fn server_for(
         Err(err) => {
             let _ = child.kill();
             let _ = child.wait();
+            let last = said.lock().ok().and_then(|lines| {
+                super::languages::last_line(&lines.iter().cloned().collect::<Vec<_>>().join("\n"))
+            });
+            let why = match last {
+                Some(line) => format!("{} It said: {}", with_stop(&err), with_stop(line.trim())),
+                None => with_stop(&err),
+            };
             return Err(failed(
                 "failed",
-                format!("{} didn't start: {}", pack.server.command, err),
+                format!("{} didn't start. {}", pack.server.command, why),
             ));
         }
     };
@@ -1325,6 +1361,16 @@ async fn server_for(
         servers.insert(key(root, &pack.id), server.clone());
     }
     Ok(server)
+}
+
+/// Text ending in a full stop, to put another sentence after.
+fn with_stop(text: &str) -> String {
+    let text = text.trim();
+    if text.ends_with(['.', '!', '?']) {
+        text.to_string()
+    } else {
+        format!("{}.", text)
+    }
 }
 
 /// Stops the servers of every project but `keep`, as a project closes.

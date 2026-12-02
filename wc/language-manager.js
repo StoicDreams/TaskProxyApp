@@ -79,7 +79,9 @@
             const server = el('p', { class: pack.server ? 'server found' : 'server missing' });
             server.textContent = pack.server
                 ? `Its server, ${pack.command}, is at ${pack.server}.`
-                : `Its server, ${pack.command}, wasn't found. Install it with the steps below, then check again.`;
+                : pack.problem
+                    ? `Its server, ${pack.command}, was found but doesn't run: ${pack.problem} Install it with the steps below, then check again.`
+                    : `Its server, ${pack.command}, wasn't found. Install it with the steps below, then check again.`;
             card.append(server);
             if (!pack.server && pack.install?.length) card.append(t.steps(pack.install, `Install ${pack.name}`));
             if (pack.server && pack.update?.length) {

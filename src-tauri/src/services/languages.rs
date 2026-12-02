@@ -45,6 +45,11 @@ pub(crate) struct PackServer {
     /// Answers the server's `workspace/configuration` questions.
     #[serde(default)]
     pub settings: Option<Value>,
+    /// Arguments that run the program to check the server works, such as `--version`: a program can be found and
+    /// still not be the server, as rustup's rust-analyzer before its component is added, or `pwsh` before PowerShell
+    /// Editor Services is downloaded. Empty checks only that it is found.
+    #[serde(default)]
+    pub check: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -287,6 +292,116 @@ pub(crate) fn find_server(pack: &LanguagePack) -> Option<PathBuf> {
     std::env::split_paths(&path).find_map(|folder| executable(&folder.join(command)))
 }
 
+/// Why a pack's server can't be used.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ServerProblem {
+    Missing,
+    /// Found, but its check failed: what it said, or how it ended.
+    Fails(String),
+}
+
+/// How long a server's check may take.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Finds the pack's server, and runs its check when it has one.
+pub(crate) fn check_server(pack: &LanguagePack) -> Result<PathBuf, ServerProblem> {
+    let program = find_server(pack).ok_or(ServerProblem::Missing)?;
+    if pack.server.check.is_empty() {
+        return Ok(program);
+    }
+    let mut child = create_command(&program.to_string_lossy())
+        .args(&pack.server.check)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| ServerProblem::Fails(err.to_string()))?;
+    // Read as it runs, so a check that prints a lot can't fill its pipe and wait forever.
+    let read = |pipe: Option<Box<dyn io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            text
+        })
+    };
+    let out = read(
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn io::Read + Send>),
+    );
+    let err = read(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn io::Read + Send>),
+    );
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < CHECK_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ServerProblem::Fails(format!(
+                    "{} took too long to answer its check.",
+                    pack.server.command
+                )));
+            }
+        }
+    };
+    let (out, err) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    if status.success() {
+        return Ok(program);
+    }
+    let said = last_line(&err).or_else(|| last_line(&out));
+    Err(ServerProblem::Fails(said.unwrap_or_else(
+        || match status.code() {
+            Some(code) => format!("{} ended with exit code {}.", pack.server.command, code),
+            None => format!("{} was stopped.", pack.server.command),
+        },
+    )))
+}
+
+/// The last line of a program's output with something on it, without the codes that color terminal text.
+pub(crate) fn last_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(|line| without_colors(line).trim().to_string())
+        .rfind(|line| !line.is_empty())
+}
+
+/// Text without ANSI escape sequences, such as the colors PowerShell puts on its errors.
+pub(crate) fn without_colors(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            // Parameters and intermediates, up to the final letter.
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            chars.next();
+        }
+    }
+    out
+}
+
 /* ---- Downloads ---- */
 
 async fn download(url: &str) -> Result<Vec<u8>, String> {
@@ -321,13 +436,21 @@ pub(crate) struct InstalledLanguage {
     pub homepage: String,
     pub extensions: Vec<String>,
     pub command: String,
-    /// Where its server was found, or None when it wasn't.
+    /// Where its server was found, or None when it wasn't, or it doesn't run.
     pub server: Option<String>,
+    /// Why a server that was found doesn't run, from its check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
     pub install: Vec<PackStep>,
     pub update: Vec<PackStep>,
 }
 
 fn shown(pack: &LanguagePack) -> InstalledLanguage {
+    let (server, problem) = match check_server(pack) {
+        Ok(path) => (Some(path.to_string_lossy().into_owned()), None),
+        Err(ServerProblem::Missing) => (None, None),
+        Err(ServerProblem::Fails(why)) => (None, Some(why)),
+    };
     InstalledLanguage {
         id: pack.id.clone(),
         name: pack.name.clone(),
@@ -346,7 +469,8 @@ fn shown(pack: &LanguagePack) -> InstalledLanguage {
             })
             .collect(),
         command: pack.server.command.clone(),
-        server: find_server(pack).map(|path| path.to_string_lossy().into_owned()),
+        server,
+        problem,
         install: pack.install.for_this_os(),
         update: pack.update.for_this_os(),
     }
@@ -494,6 +618,56 @@ mod tests {
         pack.server.paths.clear();
         assert_eq!(find_server(&pack), None);
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn what_a_server_says_is_read_without_its_colors() {
+        assert_eq!(
+            last_line("\u{1b}[31;1mWrite-Error: \u{1b}[31;1mNot downloaded yet.\u{1b}[0m\n\n")
+                .as_deref(),
+            Some("Write-Error: Not downloaded yet.")
+        );
+        assert_eq!(last_line(" \n\t\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_is_found_but_fails_its_check_says_why() {
+        // The shell stands in for a server, so no test writes a program and runs it, which a process another test
+        // starts at that moment can make fail with "Text file busy".
+        let mut pack = LanguagePack::parse(&pack()).unwrap();
+        pack.server.command = String::from("no-such-language-server-anywhere");
+        pack.server.paths = vec![String::from("/bin/sh")];
+        let shell = PathBuf::from("/bin/sh");
+        // Without a check, being found is enough.
+        assert_eq!(check_server(&pack), Ok(shell.clone()));
+        // As rustup's proxy says for a component that isn't installed.
+        pack.server.check = vec![
+            String::from("-c"),
+            String::from("echo starting; echo \"error: Unknown binary 'proxy-ls'\" >&2; exit 1"),
+        ];
+        assert_eq!(
+            check_server(&pack),
+            Err(ServerProblem::Fails(String::from(
+                "error: Unknown binary 'proxy-ls'"
+            )))
+        );
+        assert_eq!(shown(&pack).server, None);
+        assert_eq!(
+            shown(&pack).problem.as_deref(),
+            Some("error: Unknown binary 'proxy-ls'")
+        );
+        pack.server.check = vec![String::from("-c"), String::from("echo 'proxy-ls 1.0'")];
+        assert_eq!(check_server(&pack), Ok(shell));
+        pack.server.check = vec![String::from("-c"), String::from("exit 3")];
+        assert_eq!(
+            check_server(&pack),
+            Err(ServerProblem::Fails(String::from(
+                "no-such-language-server-anywhere ended with exit code 3."
+            )))
+        );
+        pack.server.paths = vec![String::from("/no/such/folder/proxy-ls")];
+        assert_eq!(check_server(&pack), Err(ServerProblem::Missing));
     }
 
     #[test]

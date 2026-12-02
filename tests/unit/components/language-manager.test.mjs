@@ -29,6 +29,13 @@ test('an installed pack says where its server is, and a missing server shows the
         .toEqual([['Install PowerShell', 'rustup component add rust-analyzer']]);
 });
 
+test('a server that is found but fails its check says why, with its install steps', async ({ page }) => {
+    const manager = await languages(page, { languages: [{ ...rust, server: null, problem: "error: Unknown binary 'rust-analyzer' in official toolchain 'stable'." }] });
+    const card = manager.locator('.languages-installed [data-pack="rust"]');
+    await expect(card.locator('.server')).toHaveText("Its server, rust-analyzer, was found but doesn't run: error: Unknown binary 'rust-analyzer' in official toolchain 'stable'. Install it with the steps below, then check again.");
+    await expect(card.locator('ol.steps li')).toHaveCount(1);
+});
+
 test('a pack from the catalog is installed, and an installed one removed', async ({ page }) => {
     const manager = await languages(page, { languages: [rust], languageCatalog: [{ ...rust, pack: 'x', packSignature: 'y' }, { ...csharp, installs: { ...csharp, command: 'csharp-ls' } }] });
     const available = manager.locator('.languages-available [data-pack="csharp"]');

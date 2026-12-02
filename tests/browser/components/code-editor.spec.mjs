@@ -15,7 +15,7 @@ const show = async (page, text, path = 'notes.txt') => {
 /** The point on screen of `ch` on line `number` (from 1), at the middle of the line's height. */
 const pointAt = async (page, number, ch) => {
     const box = await line(page, number).boundingBox();
-    const width = await editor(page).locator('.probe').evaluate(el => el.getBoundingClientRect().width / 10);
+    const width = await editor(page).evaluate(el => el.metrics().char);
     return { x: box.x + ch * width + 1, y: box.y + box.height / 2 };
 };
 
@@ -125,4 +125,24 @@ test('a completion is chosen with the mouse', async ({ page }) => {
     await expect(item).toBeInViewport();
     await item.click();
     await expect.poll(() => value(page)).toBe('x.length()');
+});
+
+test('a click far down a long file puts the caret on the line clicked, and draws it there', async ({ page }) => {
+    // Far enough down that rows placed even a fraction of a pixel off from the rows drawn miss by a line or more.
+    const text = Array.from({ length: 3000 }, (_, at) => `line ${at + 1}`).join('\n');
+    await show(page, text);
+    await editor(page).locator('.scroller').click();
+    await page.keyboard.press('Control+g');
+    await editor(page).getByLabel('Go to line').fill('2500');
+    await editor(page).getByLabel('Go to line').press('Enter');
+    for (const number of [2496, 2498, 2500]) {
+        await expect(line(page, number)).toBeInViewport();
+        const box = await line(page, number).boundingBox();
+        await page.mouse.click(box.x + 2, box.y + box.height / 2);
+        await expect.poll(() => editor(page).evaluate(el => el.selections.map(sel => sel.head.line))).toEqual([number - 1]);
+        // The caret drawn is on that line: inside its box, as the text is.
+        const caret = await editor(page).locator('.cursors .caret.primary').boundingBox();
+        const center = caret.y + caret.height / 2;
+        expect(center > box.y && center < box.y + box.height).toBe(true);
+    }
 });

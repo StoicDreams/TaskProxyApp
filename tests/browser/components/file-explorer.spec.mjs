@@ -38,3 +38,26 @@ test('with many files open, every tab is in view and can be clicked', async ({ p
     await expect(tab(names[0])).toHaveAttribute('aria-selected', 'true');
     await expect.poll(() => explorer(page).locator('app-code-editor').evaluate(el => el.value)).toBe(`text of ${names[0]}`);
 });
+
+for (const colorScheme of ['light', 'dark']) {
+    test(`a markdown preview is readable on its own background, in a ${colorScheme} color scheme`, async ({ page }) => {
+        await page.emulateMedia({ colorScheme });
+        await openApp(page, { currentPage: '/files', files: { 'README.md': '# Title\n\nSome words.' } }, '/files');
+        await row(page, 'README.md').click();
+        await explorer(page).locator('.render-toggle button[data-mode="preview"]').click();
+        const frame = explorer(page).locator('iframe.rendered').contentFrame();
+        await expect(frame.locator('p')).toHaveText('Some words.');
+        // Text and the page behind it, as rendered: the page paints its own background, so neither depends on the app.
+        const contrast = await frame.locator('p').evaluate(el => {
+            const rgb = text => text.match(/[\d.]+/g).slice(0, 3).map(Number);
+            const luminance = ([r, g, b]) => [r, g, b].map(v => v / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+                .reduce((sum, v, at) => sum + v * [0.2126, 0.7152, 0.0722][at], 0);
+            const background = getComputedStyle(document.documentElement).backgroundColor;
+            const alpha = Number((background.match(/[\d.]+/g) || [])[3] ?? 1);
+            if (alpha < 1) return 0;
+            const [a, b] = [luminance(rgb(getComputedStyle(el).color)), luminance(rgb(background))].sort((x, y) => y - x);
+            return (a + 0.05) / (b + 0.05);
+        });
+        expect(contrast).toBeGreaterThanOrEqual(4.5);
+    });
+}

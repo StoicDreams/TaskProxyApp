@@ -299,8 +299,19 @@
         connected() {
             const t = this;
             if (!t._resize && typeof ResizeObserver === 'function') {
-                t._resize = new ResizeObserver(() => t.draw());
+                t._resize = new ResizeObserver(entries => {
+                    // The sample text changes size when a font loads or the text size or theme changes: measure again.
+                    const probe = entries.find(entry => entry.target === t._probe);
+                    if (probe) {
+                        const rect = t._probe.getBoundingClientRect();
+                        if (`${rect.width}x${rect.height}` === t._probeSize && entries.length === 1) return;
+                        t._metrics = null;
+                        t.layoutRows();
+                    }
+                    t.draw();
+                });
                 t._resize.observe(t._scroller);
+                t._resize.observe(t._probe);
             }
             document.addEventListener('app-lsp-diagnostics', t._onDiagnostics);
             t.draw();
@@ -1277,15 +1288,26 @@
             t._sizer.style.height = `${t.rowCount() * metrics.line + metrics.pad * 2}px`;
             t._sizer.style.width = `${(t._longest + 4) * metrics.char + metrics.pad * 2}px`;
         },
-        /** The height of a line and width of a character, measured once drawn. jsdom has no sizes, so it has defaults. */
+        /**
+         * The height of a line and width of a character, measured from the sample text once drawn, and again when it
+         * changes size. jsdom has no sizes, so it has defaults.
+         */
         metrics() {
             const t = this;
             if (t._metrics?.line) return t._metrics;
             const rect = t._probe.getBoundingClientRect?.();
-            const line = rect?.height || 0;
-            const char = rect?.width ? rect.width / 10 : 0;
+            // Rows are a whole number of pixels, set on every row the editor draws (--code-row). A row's height in
+            // em is rounded by the browser's layout, so rows placed by multiplying drifted from the rows drawn, a
+            // line or more by a few thousand lines down.
+            const line = rect?.height ? Math.round(rect.height) : 0;
+            // Measured over 100 characters, so a column far along a line lands where its character is drawn.
+            const char = rect?.width ? rect.width / 100 : 0;
             const result = { line: line || 20, char: char || 8, pad: 8 };
-            if (line) t._metrics = result;
+            if (line) {
+                t._metrics = result;
+                t._probeSize = `${rect.width}x${rect.height}`;
+                if (t.style.getPropertyValue('--code-row') !== `${line}px`) t.style.setProperty('--code-row', `${line}px`);
+            }
             return result;
         },
         /** The rows in view, plus `margin` rows either side. */
@@ -1325,14 +1347,26 @@
             t._drawn = { first, last };
             const rows = [];
             let missing = false;
+            // Lines drawn before with the same text, tokens and fold are kept, so a redraw for scrolling or newly
+            // arrived highlighting only builds the lines that changed.
+            const drawn = new Map([...t._layer.children].map(el => [el._key, el]));
             for (let row = first; row < last; row++) {
                 const index = t.lineOfRow(row);
                 const text = t._lines[index] ?? '';
+                const runs = t._tokens.get(index);
+                if (!runs) missing = true;
+                const fold = t._folds.find(item => item.start === index);
+                const key = `${index}\u0000${text}\u0000${runs ? runs.join(';') : '-'}\u0000${fold ? fold.end : ''}`;
+                const kept = drawn.get(key);
+                if (kept) {
+                    drawn.delete(key);
+                    rows.push(kept);
+                    continue;
+                }
                 const el = document.createElement('div');
                 el.className = 'line';
                 el.dataset.line = `${index + 1}`;
-                const runs = t._tokens.get(index);
-                if (!runs) missing = true;
+                el._key = key;
                 if (runs && runs.length) {
                     let at = 0;
                     for (const [length, kind] of runs) {
@@ -1351,7 +1385,6 @@
                 } else {
                     el.textContent = text;
                 }
-                const fold = t._folds.find(item => item.start === index);
                 if (fold) {
                     const mark = document.createElement('span');
                     mark.className = 'fold-mark';
@@ -2492,10 +2525,11 @@ padding-left:8px;
 will-change:transform;
 }
 .gutter-row {
+line-height:var(--code-row, 1.5);
 display:flex;
 align-items:center;
 gap:2px;
-height:1.5em;
+height:var(--code-row, 1.5em);
 white-space:pre;
 }
 .gutter-row .number {
@@ -2542,7 +2576,7 @@ font-variant-ligatures:none;
 textarea.input {
 position:absolute;
 width:1em;
-height:1.5em;
+height:var(--code-row, 1.5em);
 padding:0;
 margin:0;
 border:0;
@@ -2567,7 +2601,8 @@ z-index:2;
 }
 .line {
 white-space:pre;
-height:1.5em;
+height:var(--code-row, 1.5em);
+line-height:var(--code-row, 1.5);
 }
 .marks, .cursors {
 position:absolute;
@@ -2584,18 +2619,18 @@ z-index:3;
 position:absolute;
 left:0;
 right:0;
-height:1.5em;
+height:var(--code-row, 1.5em);
 background:color-mix(in srgb, currentColor 6%, transparent);
 }
 .selection {
 position:absolute;
-height:1.5em;
+height:var(--code-row, 1.5em);
 background:color-mix(in srgb, var(--color-info, #3a76f0) 40%, transparent);
 }
 .caret {
 position:absolute;
 width:2px !important;
-height:1.5em;
+height:var(--code-row, 1.5em);
 margin-left:-1px;
 background:var(--code-text);
 opacity:0.55;
@@ -2612,7 +2647,7 @@ animation:blink 1.1s steps(1) infinite;
 }
 .bracket {
 position:absolute;
-height:1.5em;
+height:var(--code-row, 1.5em);
 box-sizing:border-box;
 border:1px solid color-mix(in srgb, currentColor 60%, transparent);
 border-radius:2px;
@@ -2630,6 +2665,10 @@ cursor:pointer;
 position:absolute;
 visibility:hidden;
 white-space:pre;
+/* A block, so its height is the line height the text is drawn with. An inline box is only the font's own height,
+   which put carets, selections and clicks a little higher on each line down the file. */
+display:block;
+width:max-content;
 }
 .status {
 padding:2px 8px;
@@ -2646,7 +2685,7 @@ z-index:2;
 }
 .squiggle {
 position:absolute;
-height:1.5em;
+height:var(--code-row, 1.5em);
 box-sizing:border-box;
 border-bottom:2px wavy var(--color-danger, #e5534b);
 }
@@ -2790,7 +2829,7 @@ text-align:left;
 <div class="layer" aria-hidden="true"></div>
 <div class="cursors" aria-hidden="true"></div>
 <textarea class="input" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-label="File text" aria-multiline="true"></textarea>
-<span class="probe" aria-hidden="true">0123456789</span>
+<span class="probe" aria-hidden="true">0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789</span>
 <div class="popup completion" role="listbox" aria-label="Suggestions" hidden></div>
 <div class="popup hover" role="tooltip" hidden></div>
 <div class="popup signature" role="tooltip" hidden></div>

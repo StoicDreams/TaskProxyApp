@@ -2461,6 +2461,9 @@ function filePreviewDocument(kind, text) {
     const policy = "default-src 'none'; img-src data: https:; media-src https:; style-src 'unsafe-inline' https://cdn.myfi.ws; font-src data: https://cdn.myfi.ws";
     const style = `
         :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+        /* The page paints its own background to go with its text: left transparent, a dark scheme's light text
+           showed on whatever was behind the frame, which was white. */
+        html { background: Canvas; color: CanvasText; }
         body { margin: 0; padding: 1rem; overflow-wrap: anywhere; }
         img, svg, video { max-width: 100%; height: auto; }
         pre { overflow: auto; padding: 0.5rem; background: color-mix(in srgb, currentColor 8%, transparent); }
