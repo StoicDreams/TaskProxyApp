@@ -616,7 +616,7 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
             config.join("50-tool.conf"),
-            "TASKPROXY_TEST_TOOL=/opt/tool\nPATH=/opt/tool/bin:${PATH}\n",
+            "TASKPROXY_TEST_TOOL=/opt/tool\nTASKPROXY_TEST_PATH=/opt/tool/bin:${TASKPROXY_TEST_PATH}\n",
         )
         .unwrap();
         let base = vars(&[
@@ -626,10 +626,13 @@ mod tests {
                 home.path().join(".config").to_str().unwrap(),
             ),
             ("PATH", "/usr/bin:/bin"),
+            ("TASKPROXY_TEST_PATH", "/usr/bin:/bin"),
             ("SHELL", "/bin/sh"),
         ]);
         // environment.d alone: a machine's login profile may set PATH outright afterwards (as GitHub's runners'
-        // /etc/profile does), which the login shell's own test covers
+        // /etc/profile does), which the login shell's own test covers. A list of the test's own is extended in place
+        // of PATH, which the machine's files may set outright too (Ubuntu reads /etc/environment as
+        // 99-environment.conf, after the test's file).
         let fresh = with_vars(&base, environment_d(&base));
         let get = |name: &str| {
             fresh
@@ -639,11 +642,7 @@ mod tests {
                 .map(|(_, v)| v.as_str())
         };
         assert_eq!(get("TASKPROXY_TEST_TOOL"), Some("/opt/tool"));
-        assert!(
-            get("PATH").unwrap().starts_with("/opt/tool/bin:"),
-            "{:?}",
-            get("PATH")
-        );
+        assert_eq!(get("TASKPROXY_TEST_PATH"), Some("/opt/tool/bin:/usr/bin:/bin"));
     }
 
     #[cfg(unix)]
