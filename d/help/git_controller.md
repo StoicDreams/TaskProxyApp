@@ -18,7 +18,7 @@
         - **Switching Branches**: Locate the target branch in the Branches table and click **Switch**. Uncommitted changes must be stashed or committed first.
         - **Creating Branches**: Click **New** next to an existing branch to branch off of it.
         - **Merging**: Click **Merge** on a target branch to merge its changes into your currently active branch.
-        - **Deleting**: Click **Delete** to remove a local branch. This only cleans up your local environment and will **not** delete the branch from the remote repository.
+        - **Deleting**: Click **Delete** to remove a local branch. This only cleans up your local environment and will **not** delete the branch from the remote repository. A branch with commits no other branch has asks again first, since deleting it loses them.
         </webui-page-segment>
     </webui-content>
     <webui-button slot="tabs">Stashing & Reverting</webui-button>
@@ -26,14 +26,14 @@
         <webui-page-segment>
         - **Stashing**: Click **Stash** to temporarily save your uncommitted modifications and clean your working directory.
         - **Pop Stash**: Click **Pop Stash** to restore the most recently stashed changes back into your working directory.
-        - **Revert All**: Click **Revert All** to permanently discard all uncommitted changes, modified tracked files, and untracked additions.
+        - **Revert All**: Click **Revert All** to permanently discard all uncommitted changes, modified tracked files, and untracked additions. Files you always leave out of commits, and other repositories inside this one, are kept.
         - **Revert Single File**: Click the trash can icon next to any pending file change to discard modifications for that specific file.
         </webui-page-segment>
     </webui-content>
     <webui-button slot="tabs">Authentication</webui-button>
     <webui-content slot="content" nodetach>
         <webui-page-segment>
-        - **Setting a PAT**: Enter your Personal Access Token in the Auth tab to enable remote operations (Push, Pull, Fetch).
+        - **Setting a PAT**: Enter your Personal Access Token in the Auth tab to enable remote operations (Push, Pull, Fetch). Set **Server** to the server it is for, such as `gitlab.example.com`; it is github.com when left empty. The token is only ever sent to that server, and only over https, so a repo whose remote names another server never receives it.
         - **Scoping**: Choose **Project Level** to apply the token only to the current project, or **Global Level** to use it across all Task Proxy projects.
         - **Deleting a PAT**: Click **Delete Token** to remove the token saved at the scope chosen. It is off when that scope has none.
         </webui-page-segment>

@@ -366,3 +366,29 @@ test.describe('Write with AI', () => {
         await expect(el.locator('#ai-script')).toBeHidden();
     });
 });
+
+test('a project that isn\'t trusted is asked about before its script runs, as Rust refuses it until then', async ({ page }) => {
+    const el = await runner(page);
+    // As services/runs.rs does: a project's own script file runs only once the project is trusted.
+    await page.evaluate(() => {
+        const handlers = window.__backend.handlers;
+        const run = handlers.run_script;
+        handlers.run_script = args => (webui.taskProxyData.data['app-trusted-projects'] || []).includes(webui.projectData.path)
+            ? run(args) : Promise.reject('Trust Repo before running its scripts.');
+    });
+    await setScript(el, 'a.ps1', 'Write-Host hi');
+    await click(el, 'Run');
+    await expect(openDialog(page)).toContainText('Write-Host hi');
+    await dialogButton(page, 'Trust Project & Run').click();
+    await expect.poll(async () => (await calls(page, 'spawn_script')).map(call => call.terminalId)).toEqual(['a.ps1']);
+});
+
+test('a script is not run when trusting its project is cancelled', async ({ page }) => {
+    const el = await runner(page);
+    await page.evaluate(() => { window.__backend.handlers.run_script = () => Promise.reject('Trust Repo before running its scripts.'); });
+    await setScript(el, 'a.ps1', 'Write-Host hi');
+    await click(el, 'Run');
+    await dialogButton(page, 'Cancel').click();
+    await expect(actionNote(el, 'isn\'t trusted')).toHaveCount(1);
+    expect(await calls(page, 'spawn_script')).toEqual([]);
+});

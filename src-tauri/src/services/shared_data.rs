@@ -73,13 +73,42 @@ impl DataRevs {
     }
 }
 
+/// Data with values by key, which most patches change alone.
+pub(crate) trait Values {
+    fn values(&mut self) -> &mut HashMap<String, Value>;
+}
+impl Values for ProjectData {
+    fn values(&mut self) -> &mut HashMap<String, Value> {
+        &mut self.data
+    }
+}
+impl Values for TaskProxyData {
+    fn values(&mut self) -> &mut HashMap<String, Value> {
+        &mut self.data
+    }
+}
+
 /// Applies a patch to `target`, whose `data` holds the values. Fields it does not have, and `fixed` ones, are
 /// ignored, and a field of the wrong type is refused, leaving `target` unchanged.
-pub(crate) fn apply_patch<T: Serialize + DeserializeOwned>(
+pub(crate) fn apply_patch<T: Serialize + DeserializeOwned + Values>(
     target: &mut T,
     patch: &DataPatch,
     fixed: &[&str],
 ) -> Result<(), String> {
+    // Most patches only set and remove values, which change in place: turning all of the data into JSON and back
+    // for each one took time that grew with every value kept, drafts included.
+    if patch.fields.is_empty() {
+        let data = target.values();
+        for key in &patch.remove {
+            data.remove(key);
+        }
+        for (key, item) in &patch.set {
+            if let Some(item) = secrets::restore_markers(item, data.get(key)) {
+                data.insert(key.clone(), item);
+            }
+        }
+        return Ok(());
+    }
     let mut value = serde_json::to_value(&*target).map_err(|err| err.to_string())?;
     let object = value
         .as_object_mut()
@@ -113,7 +142,8 @@ pub(crate) fn apply_patch<T: Serialize + DeserializeOwned>(
 
 /// Sends a change to every screen. Devices get it with its secrets replaced by the marker, judged by the variable
 /// definitions in force after it.
-fn send_changed(app: &AppHandle, changed: DataChanged) {
+/// `from_window` names the desktop window that made the change, which isn't sent it back.
+fn send_changed(app: &AppHandle, changed: DataChanged, from_window: Option<&str>) {
     let for_devices = || {
         let globals = app.state::<SharedAppData>().lock().ok()?.variables.clone();
         let project = app.state::<CurrentProject>().lock().ok()?.variables.clone();
@@ -122,17 +152,45 @@ fn send_changed(app: &AppHandle, changed: DataChanged) {
             secrets::redact_patch(&changed.patch, changed.scope == "app", &project, &globals);
         serde_json::to_value(redacted).ok()
     };
-    crate::remote::hub::broadcast_redacted(app, "data-changed", changed.clone(), for_devices);
+    match from_window {
+        Some(label) => crate::remote::hub::broadcast_redacted_except(
+            app,
+            "data-changed",
+            changed.clone(),
+            for_devices,
+            label,
+        ),
+        None => crate::remote::hub::broadcast_redacted(
+            app,
+            "data-changed",
+            changed.clone(),
+            for_devices,
+        ),
+    }
 }
 
-/// Applies a screen's change to app data, and sends it to every other screen. Returns the new revision.
+/// Applies a screen's change to app data, and sends it to every other screen. Returns the new revision. Async, so
+/// it runs off the window's main thread.
 #[tauri::command]
-pub(crate) fn patch_app_data(
+pub(crate) async fn patch_app_data(
+    window: tauri::WebviewWindow,
     app_handle: AppHandle,
     state: State<'_, SharedAppData>,
     revs: State<'_, DataRevs>,
     patch: DataPatch,
     screen: String,
+) -> Result<u64, String> {
+    apply_app_patch(app_handle, state, revs, patch, screen, Some(window.label())).await
+}
+
+/// Applies a change to app data from a screen: the desktop window labeled `from_window`, or a remote browser.
+pub(crate) async fn apply_app_patch(
+    app_handle: AppHandle,
+    state: State<'_, SharedAppData>,
+    revs: State<'_, DataRevs>,
+    patch: DataPatch,
+    screen: String,
+    from_window: Option<&str>,
 ) -> Result<u64, String> {
     let rev = {
         let mut app_data = state
@@ -149,20 +207,46 @@ pub(crate) fn patch_app_data(
             screen,
             patch,
         },
+        from_window,
     );
     Ok(rev)
 }
 
 /// Applies a screen's change to the open project's data, and sends it to every other screen. A change for a
-/// project that is no longer open is dropped, and returns 0. Returns the new revision.
+/// project that is no longer open is dropped, and returns 0, which the window says. Returns the new revision. Async,
+/// so it runs off the window's main thread.
 #[tauri::command]
-pub(crate) fn patch_project_data(
+pub(crate) async fn patch_project_data(
+    window: tauri::WebviewWindow,
     app_handle: AppHandle,
     state: State<'_, CurrentProject>,
     revs: State<'_, DataRevs>,
     id: String,
     patch: DataPatch,
     screen: String,
+) -> Result<u64, String> {
+    apply_project_patch(
+        app_handle,
+        state,
+        revs,
+        id,
+        patch,
+        screen,
+        Some(window.label()),
+    )
+    .await
+}
+
+/// Applies a change to the open project's data from a screen: the desktop window labeled `from_window`, or a
+/// remote browser.
+pub(crate) async fn apply_project_patch(
+    app_handle: AppHandle,
+    state: State<'_, CurrentProject>,
+    revs: State<'_, DataRevs>,
+    id: String,
+    patch: DataPatch,
+    screen: String,
+    from_window: Option<&str>,
 ) -> Result<u64, String> {
     let rev = {
         let mut project = state
@@ -183,8 +267,21 @@ pub(crate) fn patch_project_data(
             screen,
             patch,
         },
+        from_window,
     );
     Ok(rev)
+}
+
+/// Set by the window once it has sent everything it changed, so closing saves it all (`close_ready`).
+pub(crate) static CLOSE_READY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// How long closing waits for the window to send what it changed.
+pub(crate) const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The window has sent what it changed, as it is closing, so the data can be saved.
+#[tauri::command]
+pub(crate) fn close_ready() {
+    CLOSE_READY.notify_one();
 }
 
 #[cfg(test)]

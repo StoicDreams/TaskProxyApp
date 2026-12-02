@@ -121,6 +121,127 @@ pub(crate) fn redact_project_data(
     redacted
 }
 
+/// Values too short to stand for a secret on their own, such as `on`, are never masked in output: masking them would
+/// hide ordinary words.
+const SHORTEST_MASKED: usize = 4;
+/// How many filled secret values are remembered for masking run output, newest first.
+const MOST_FILLED: usize = 256;
+
+static FILLED: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Remembers secret values filled into a script that runs, so its output never shows them to a remote device,
+/// whichever project they came from.
+pub(crate) fn remember_filled(values: impl IntoIterator<Item = String>) {
+    let Ok(mut filled) = FILLED.lock() else {
+        return;
+    };
+    for value in values {
+        if value.chars().count() < SHORTEST_MASKED {
+            continue;
+        }
+        filled.retain(|known| known != &value);
+        filled.insert(0, value);
+    }
+    filled.truncate(MOST_FILLED);
+}
+
+/// A value as text, for masking: strings, numbers and flags.
+fn value_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+    .filter(|text| text.chars().count() >= SHORTEST_MASKED)
+}
+
+/// The secret values a remote device must never see in output from the global and project values given: every global
+/// variable's, the tokens wherever they are set, and the project's secret variables.
+fn secret_values(
+    global: &HashMap<String, Value>,
+    global_definitions: &[String],
+    project: &HashMap<String, Value>,
+    project_definitions: &[String],
+) -> Vec<String> {
+    let mut values: Vec<String> = global
+        .iter()
+        .filter(|(key, _)| !is_app_key(key))
+        .filter_map(|(_, value)| value_text(value))
+        .collect();
+    let secret = secret_keys(project_definitions, global_definitions);
+    values.extend(
+        project
+            .iter()
+            .filter(|(key, _)| secret.contains(*key))
+            .filter_map(|(_, value)| value_text(value)),
+    );
+    for environment in project
+        .get(ENVIRONMENTS_KEY)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for (key, value) in environment
+            .get("variables")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if secret.contains(key)
+                && let Some(text) = value_text(value)
+            {
+                values.push(text);
+            }
+        }
+    }
+    values
+}
+
+/// Every secret value to mask, the longest first, so one that holds another is masked whole.
+fn longest_first(mut values: Vec<String>) -> Vec<String> {
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    values
+}
+
+/// Output as a remote device is sent it: each secret value in it replaced by `***`.
+pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
+    let mut redacted = text.to_string();
+    for secret in secrets {
+        if redacted.contains(secret.as_str()) {
+            redacted = redacted.replace(secret.as_str(), "***");
+        }
+    }
+    redacted
+}
+
+/// The secret values the app knows now, for masking output sent to remote devices: those filled into scripts, and
+/// those in app data and the open project. Each lock is held alone, and nothing whole is copied.
+pub(crate) fn known_values_now(app: &AppHandle) -> Vec<String> {
+    let mut values: Vec<String> = FILLED
+        .lock()
+        .map(|filled| filled.clone())
+        .unwrap_or_default();
+    let (global, global_definitions) = match app.state::<SharedAppData>().lock() {
+        Ok(data) => (
+            secret_values(&data.data, &data.variables, &HashMap::new(), &[]),
+            data.variables.clone(),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
+    values.extend(global);
+    if let Ok(project) = app.state::<CurrentProject>().lock() {
+        values.extend(secret_values(
+            &HashMap::new(),
+            &global_definitions,
+            &project.data,
+            &project.variables,
+        ));
+    }
+    longest_first(values)
+}
+
 /// A change to app or project data as a remote device is sent it. `project_definitions` and
 /// `global_definitions` are those in force after the change.
 pub(crate) fn redact_patch(
@@ -208,6 +329,38 @@ pub(crate) fn restore_markers(incoming: &Value, current: Option<&Value>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_for_devices_hides_every_secret_value_known() {
+        let global = HashMap::from([
+            ("deploy_key".to_string(), json!("global-secret-1")),
+            ("app-theme".to_string(), json!("dark-theme-name")),
+            ("short".to_string(), json!("on")),
+        ]);
+        let project = HashMap::from([
+            ("git_pat".to_string(), json!("ghp_tokenvalue")),
+            ("api_key".to_string(), json!("project-secret-2")),
+            ("color".to_string(), json!("not-a-secret")),
+            (
+                "_environments".to_string(),
+                json!([{ "variables": { "api_key": "staging-secret-3" } }]),
+            ),
+        ]);
+        let secrets = longest_first(secret_values(
+            &global,
+            &["deploy_key|text|".into()],
+            &project,
+            &["api_key|secret|".into()],
+        ));
+        remember_filled(["filled-from-elsewhere".to_string(), "on".to_string()]);
+        let mut all = secrets.clone();
+        all.extend(FILLED.lock().unwrap().clone());
+        let output = "global-secret-1 ghp_tokenvalue project-secret-2 staging-secret-3 filled-from-elsewhere not-a-secret dark-theme-name on";
+        assert_eq!(
+            redact_text(output, &longest_first(all)),
+            "*** *** *** *** *** not-a-secret dark-theme-name on"
+        );
+    }
     use serde_json::json;
 
     const SECRETS: [&str; 5] = [

@@ -11,7 +11,9 @@
 
 use super::browsers::Level;
 use crate::prelude::*;
-use crate::services::secrets::{keeps_secrets, redact_app_data, redact_project_data, secret_keys};
+use crate::services::secrets::{
+    self, keeps_secrets, redact_app_data, redact_project_data, secret_keys,
+};
 use crate::services::shared_data::DataPatch;
 use crate::services::{
     ci_status, commit_queue, emojis, favorites, git_controller, myfi, page_scripts, performance,
@@ -41,6 +43,8 @@ pub(crate) const DESKTOP_ONLY: &[&str] = &[
     "remove_project",
     "clear_current_project",
     "greet",
+    // The desktop window says it has sent its changes, as it closes.
+    "close_ready",
     // Previews stream from 127.0.0.1, which a browser elsewhere can't reach.
     "get_file_server_base",
     // Opens the desktop's own file manager.
@@ -165,10 +169,17 @@ remote_commands! {
     ).await;
     View highlight_close => crate::services::highlight::close(crate::services::highlight::browser_owner(&caller.key), a.get("docId")?).await;
     View get_scripts => script_controller::get_scripts(app.state()).await;
-    View get_runs => runs::get_runs(app.state());
+    // What scripts printed, and what they ran with, never show a secret value to a browser.
+    View get_runs => runs::get_runs(app.state()).map(|list| {
+        let secrets = secrets::known_values_now(app);
+        list.iter().map(|info| runs::info_for_devices(info, &secrets)).collect::<Vec<_>>()
+    });
     View get_run_output => runs::get_run_output(
         app.state(), app.state(), a.get("terminalId")?, a.get("projectId")?, a.get("run")?, a.get("since")?,
-    );
+    ).map(|output| output.map(|mut output| {
+        output.data = secrets::redact_text(&output.data, &secrets::known_values_now(app));
+        output
+    }));
     View commit_jobs => commit_queue::commit_jobs(app.state());
     View page_script_preview => page_scripts::page_script_preview(app.state(), app.state(), a.get("script")?, a.get("pageValues")?);
     View get_git_changes => git_controller::get_git_changes(a.get("path")?, a.get("project")?, app.state(), app.state()).await;
@@ -209,12 +220,12 @@ remote_commands! {
     Work patch_app_data => {
         let patch: DataPatch = a.get("patch")?;
         check_app_patch(app, &patch)?;
-        shared_data::patch_app_data(app.clone(), app.state(), app.state(), patch, screen(caller, a)?)
+        shared_data::apply_app_patch(app.clone(), app.state(), app.state(), patch, screen(caller, a)?, None).await
     };
     Work patch_project_data => {
         let patch: DataPatch = a.get("patch")?;
         check_project_patch(app, &patch)?;
-        shared_data::patch_project_data(app.clone(), app.state(), app.state(), a.get("id")?, patch, screen(caller, a)?)
+        shared_data::apply_project_patch(app.clone(), app.state(), app.state(), a.get("id")?, patch, screen(caller, a)?, None).await
     };
     Work set_project_icon => crate::services::project_icons::set_project_icon(
         app.state(), app.state(), a.get("project")?, a.get("icon")?,
@@ -236,18 +247,26 @@ remote_commands! {
     Work rename_project => projects::rename_project(
         app.clone(), app.state(), &a.get::<String>("path")?, &a.get::<String>("newName")?,
     ).await;
+    // A browser runs only the project's own scripts, never text it sends: a script file of the project, which
+    // runs from disk, or a block on one of its pages.
     Work run_script => {
         let project: Option<String> = a.get("project")?;
         require_trusted(app, project.as_deref())?;
+        let terminal_id: String = a.get("terminalId")?;
+        require_script_file(app, project.as_deref(), &terminal_id)?;
         runs::run_script(
             app.clone(), app.state(), app.state(), app.state(),
-            a.get("terminalId")?, a.get("scriptContent")?, a.get::<Option<Vec<String>>>("args")?.unwrap_or_default(),
-            false, a.get("cols")?, a.get("rows")?, project, a.get("queue")?, a.get("isPageScript")?, a.get("displayScript")?,
+            terminal_id, String::new(), a.get::<Option<Vec<String>>>("args")?.unwrap_or_default(),
+            false, a.get("cols")?, a.get("rows")?, project, a.get("queue")?, Some(false), None,
         ).await
     };
-    Work run_page_script => page_scripts::run_page_script(
-        app.clone(), app.state(), app.state(), app.state(), a.get("terminalId")?, a.get("script")?, a.get("pageValues")?,
-    ).await;
+    Work run_page_script => {
+        let script: String = a.get("script")?;
+        require_page_block(app, &script).await?;
+        page_scripts::run_page_script(
+            app.clone(), app.state(), app.state(), app.state(), a.get("terminalId")?, script, a.get("pageValues")?,
+        ).await
+    };
     View favorite_candidates => favorites::favorite_candidates(app.state(), a.get("page")?).await;
     View favorite_script => favorites::favorite_script(app.state(), a.get("project")?, a.get("source")?).await;
     Work run_favorite => favorites::run_favorite(app.clone(), app.state(), app.state(), app.state(), a.get("favorite")?).await;
@@ -282,9 +301,15 @@ remote_commands! {
     // Commit: change git, the repository's files, and branches.
     Commit commit_enqueue => {
         let project: Option<String> = a.get("project")?;
-        let script: Option<commit_queue::JobScript> = a.get("script")?;
-        if script.as_ref().is_some_and(|script| !script.content.trim().is_empty()) {
+        let mut script: Option<commit_queue::JobScript> = a.get("script")?;
+        if let Some(job) = script.as_mut().filter(|script| !script.content.trim().is_empty()) {
             require_trusted(app, project.as_deref())?;
+            // Only the Git Controller's call of the project's own script file, with its parameters, runs from here,
+            // never other text the browser sent.
+            require_script_file(app, project.as_deref(), &job.path)?;
+            if !commit_queue::is_script_call(&job.content, &job.path) {
+                return Err(String::from("Only the project's own Run Before Commit script can run from here."));
+            }
         }
         commit_queue::commit_enqueue(
             app.clone(), app.state(), app.state(), app.state(), project, a.get("repo")?, a.get("message")?,
@@ -302,14 +327,14 @@ remote_commands! {
     Commit git_create_branch => git_controller::git_create_branch(
         a.get("repo")?, a.get("branch")?, a.get::<Option<String>>("baseBranch")?.unwrap_or_default(), app.state(),
     ).await;
-    Commit git_delete_branch => git_controller::git_delete_branch(a.get("repo")?, a.get("branch")?, app.state(), app.clone()).await;
+    Commit git_delete_branch => git_controller::git_delete_branch(a.get("repo")?, a.get("branch")?, a.get("force")?, app.state(), app.clone()).await;
     Commit git_merge_branch => git_controller::git_merge_branch(a.get("repo")?, a.get("branch")?, app.state()).await;
     Commit git_stash => git_controller::git_stash(a.get("repo")?, a.get::<Option<String>>("message")?.unwrap_or_default(), app.state()).await;
     Commit git_stash_pop => git_controller::git_stash_pop(a.get("repo")?, app.state()).await;
     Commit git_restore_file => git_controller::git_restore_file(a.get("repo")?, a.get("file")?, app.state()).await;
     Commit git_delete_file => git_controller::git_delete_file(a.get("repo")?, a.get("file")?, app.state()).await;
     Commit explorer_delete => crate::services::explorer::explorer_delete(app.state(), a.get("path")?).await;
-    Commit git_restore_all => git_controller::git_restore_all(a.get("repo")?, app.state()).await;
+    Commit git_restore_all => git_controller::git_restore_all(a.get("repo")?, a.get("kept")?, app.state()).await;
 }
 
 /// Whether a browser at `level` may send `cmd`, and the level it needs.
@@ -387,6 +412,55 @@ fn require_trusted(app: &AppHandle, project: Option<&str>) -> Result<(), String>
         Err(format!(
             "Trust {} on the computer before running its scripts from here.",
             target.project_name
+        ))
+    }
+}
+
+/// The project's script file at `path`: a `.ps1` file inside it and outside `.git`.
+fn script_file(app: &AppHandle, project: Option<&str>, path: &str) -> Result<PathBuf, String> {
+    let target = runs::run_target(
+        &app.state::<CurrentProject>(),
+        &app.state::<SharedProjects>(),
+        project,
+    )?;
+    let refused = || {
+        format!(
+            "Only the project's own script files can run from here, and {} isn't one.",
+            path
+        )
+    };
+    let relative = safe_relative_path(path).map_err(|_| refused())?;
+    let root = PathBuf::from(&target.project_path);
+    let file = root.join(&relative);
+    let is_script = relative
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ps1"));
+    if !is_script
+        || targets_git_dir(&relative)
+        || !file.is_file()
+        || ensure_inside_root(&root, &file).is_err()
+    {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
+fn require_script_file(app: &AppHandle, project: Option<&str>, path: &str) -> Result<(), String> {
+    script_file(app, project, path).map(|_| ())
+}
+
+/// Refuses a script that isn't a block on one of the open project's pages.
+async fn require_page_block(app: &AppHandle, script: &str) -> Result<(), String> {
+    let root = PathBuf::from(lock(&app.state::<CurrentProject>())?.path.clone());
+    let script = script.to_string();
+    let found = task::spawn_blocking(move || page_scripts::page_has_block(&root, &script))
+        .await
+        .map_err(|err| err.to_string())?;
+    if found {
+        Ok(())
+    } else {
+        Err(String::from(
+            "Only the scripts on the project's own pages can run from here.",
         ))
     }
 }

@@ -600,6 +600,18 @@ pub(crate) fn remove_stale_temp_scripts(app_handle: &AppHandle) {
     }
 }
 
+/// Text as a POSIX shell single-quoted word, in which the shell expands nothing.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Text as an AppleScript string literal.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn applescript_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// The name and value pairs of an environment, for a command that takes them as borrowed strings. macOS opens
 /// scripts in Terminal, which starts its own shell, so only the other systems use this.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -691,11 +703,11 @@ pub(crate) async fn spawn_script(
         let mut child_opt = None;
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = AsyncCommand::new("cmd.exe");
-            cmd.arg("/c")
-                .arg("start")
-                .arg("")
-                .arg(&executable)
+            // PowerShell starts in a console of its own, rather than through `cmd /c start`, where cmd would read
+            // `&` or `|` in a parameter's value as its own commands.
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            let mut cmd = AsyncCommand::new(&executable);
+            cmd.creation_flags(CREATE_NEW_CONSOLE)
                 .arg("-NoExit")
                 .arg("-ExecutionPolicy")
                 .arg("Bypass")
@@ -772,15 +784,21 @@ pub(crate) async fn spawn_script(
         }
         #[cfg(target_os = "macos")]
         {
-            let work_dir_str = working_dir.to_string_lossy().replace("'", "'\\''");
-            let script_str = script_path.to_string_lossy().replace("'", "'\\''");
-            let mut escaped_args = String::new();
+            // Every part of the shell command is single-quoted, where the shell expands nothing, and the command is
+            // then written as an AppleScript string.
+            let mut command = format!(
+                "cd {} && {} -NoExit -ExecutionPolicy Bypass -File {}",
+                shell_quote(&working_dir.to_string_lossy()),
+                shell_quote(&executable),
+                shell_quote(&script_path.to_string_lossy())
+            );
             for arg in &args {
-                escaped_args.push_str(&format!(" \\\"{}\\\"", arg.replace("\"", "\\\"")));
+                command.push(' ');
+                command.push_str(&shell_quote(arg));
             }
             let apple_script = format!(
-                "tell application \"Terminal\"\n\tactivate\n\tdo script \"cd '{}' && '{}' -NoExit -ExecutionPolicy Bypass -File '{}'{}\"\nend tell",
-                work_dir_str, executable, script_str, escaped_args
+                "tell application \"Terminal\"\n\tactivate\n\tdo script {}\nend tell",
+                applescript_string(&command)
             );
             let mut cmd = AsyncCommand::new("osascript");
             cmd.arg("-e").arg(&apple_script);
@@ -1089,6 +1107,13 @@ pub(crate) async fn shutdown(processes: ProcessMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_macos_window_command_expands_nothing_from_its_parts() {
+        let quoted = shell_quote("it's $(rm -rf ~) `x` \\ \"q\"");
+        assert_eq!(quoted, "'it'\\''s $(rm -rf ~) `x` \\ \"q\"'");
+        assert_eq!(applescript_string("a \"b\" \\c"), "\"a \\\"b\\\" \\\\c\"");
+    }
 
     /// Runs reads through the startup filter, giving what was passed on and how many answers were sent.
     fn startup_filtered(watching: bool, reads: &[&[u8]]) -> (Vec<u8>, usize) {

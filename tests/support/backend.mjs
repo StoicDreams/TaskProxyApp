@@ -788,6 +788,8 @@ export function setup(state) {
                 return dataRev;
             },
             get_version: () => '1.2.3',
+            // The window has sent its changes as it closes (lib.rs).
+            close_ready: () => undefined,
             has_securitykey: () => state.hasKey !== false,
             set_securitykey: () => { state.hasKey = true; return 'Security Key Saved!'; },
             delete_securitykey: () => { state.hasKey = false; return 'Security Key Deleted!'; },

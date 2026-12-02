@@ -472,6 +472,9 @@ pub(crate) async fn run_favorite(
                 overrides: Some(&overrides),
                 ..data
             };
+            // Its global values and tokens are secret. A project's own secret variables are as well, but only the
+            // open project's definitions are at hand, so those of another project aren't masked in output.
+            secrets::remember_filled(page_scripts::secret_fills(&script, &values, &[]));
             RunRequest {
                 terminal_id: terminal,
                 script_content: fill_script(&script, &values, false),

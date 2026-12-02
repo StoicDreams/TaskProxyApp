@@ -118,7 +118,7 @@ fn nice_for(priority: Priority) -> Option<i32> {
 }
 
 /// What the Performance tab shows about this computer.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn script_performance_info() -> PerformanceInfo {
     PerformanceInfo {
         threads: allowed_cpus().len(),

@@ -200,12 +200,30 @@ impl CallContext {
             .as_ref()
             .ok_or_else(|| String::from("No project is open."))?;
         let relative = safe_relative_path(path)?;
-        if relative.as_os_str().is_empty() {
+        if relative.as_os_str().is_empty() || targets_git_dir(&relative) {
             return Err(format!("Invalid path: {}", path));
         }
-        Ok(root
-            .join(plugin_project_folder(&self.manifest.id))
-            .join(relative))
+        let folder = root.join(plugin_project_folder(&self.manifest.id));
+        let file = folder.join(relative);
+        // A repo can hold links: the plugin's folder, and anything on the way to it, must be the real folder, and the
+        // file must stay inside it, or a link could send the plugin's files anywhere in the project, or into .git.
+        let real_root = fs::canonicalize(root).map_err(|err| err.to_string())?;
+        let mut existing = folder.as_path();
+        while fs::symlink_metadata(existing).is_err() {
+            existing = existing.parent().unwrap_or(root);
+        }
+        let resolved = fs::canonicalize(existing).map_err(|err| err.to_string())?;
+        let expected = real_root.join(existing.strip_prefix(root).map_err(|err| err.to_string())?);
+        if resolved != expected {
+            return Err(format!(
+                "{} can't use a linked folder for its files.",
+                self.manifest.name
+            ));
+        }
+        if folder.exists() {
+            ensure_inside_root(&folder, &file)?;
+        }
+        Ok(file)
     }
 
     fn check_url(&self, url: &str) -> Result<(), String> {
@@ -429,6 +447,34 @@ pub(crate) mod tests {
         let request = json!({ "page": "home", "action": "call", "params": params });
         let answer = call(&setup.compiled, "action", &request, setup.context.clone()).unwrap();
         answer["ui"]["text"].as_str().unwrap().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plugins_files_stay_in_its_real_folder() {
+        let setup = setup();
+        let root = setup.context.project_root.clone().unwrap();
+        let folder = root.join(plugin_project_folder(&setup.context.manifest.id));
+        // Its own folder, real, works.
+        fs::create_dir_all(&folder).unwrap();
+        assert_eq!(
+            setup.context.project_file("data.json").unwrap(),
+            folder.join("data.json")
+        );
+        assert!(setup.context.project_file(".git/config").is_err());
+        // A repo's link from the plugin's folder to the project, or into .git, is refused.
+        fs::remove_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&root, &folder).unwrap();
+        assert!(setup.context.project_file("data.json").is_err());
+        fs::remove_file(&folder).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), &folder).unwrap();
+        assert!(setup.context.project_file("config").is_err());
+        // A link on the way to it is refused too.
+        fs::remove_file(&folder).unwrap();
+        fs::remove_dir_all(root.join(".taskproxy")).unwrap();
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join(".taskproxy")).unwrap();
+        assert!(setup.context.project_file("data.json").is_err());
     }
 
     #[test]

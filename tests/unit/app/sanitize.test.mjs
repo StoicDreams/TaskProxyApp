@@ -41,6 +41,28 @@ test.describe('sanitizeProjectHtml', () => {
             + '<webui-loop-video src="https://example.com/b.mp4" poster="https://example.com/b.png"></webui-loop-video>';
         expect(await clean(page, html)).toBe(html);
     });
+    for (const [name, html] of [
+        ['noscript', '<noscript><p title="</noscript><img src=x onerror=alert(1)>"></p></noscript>'],
+        ['xmp', '<xmp><img src=x onerror=alert(1)></xmp>'], ['noembed', '<noembed><img src=x onerror=alert(1)></noembed>'],
+        ['forms', '<form action="https://x"><button>go</button></form>'],
+    ]) {
+        test(`removes ${name}, whose content reads differently when parsed again`, async ({ page }) => {
+            const result = await clean(page, `a${html}b`);
+            expect(result).not.toMatch(/<(noscript|xmp|noembed|form)/i);
+            expect(result).not.toMatch(/onerror/i);
+            // What it returns is what it checked: cleaning it again changes nothing.
+            expect(await clean(page, result)).toBe(result);
+        });
+    }
+    test('leaves out data attributes that would change the app\'s own state', async ({ page }) => {
+        const html = '<webui-data data-page-title="Readme" data-app-trusted-projects=\'["/home/u/repo"]\' data-session-theme="x" data-page-path="/x"></webui-data>'
+            + '<input data-bind="app-favorite-scripts"><input data-trigger="name|session-x"><input data-bind="my-value">';
+        expect(await clean(page, html)).toBe('<webui-data data-page-title="Readme"></webui-data><input><input><input data-bind="my-value">');
+    });
+    test('pages show variables, but never the app\'s own values', async ({ page }) => {
+        expect(await page.evaluate(() => withoutAppTokens('{MY_VAR} {APP_TRUSTED_PROJECTS} {SESSION_THEME} {PAGE_PATH} {PAGE_TITLE}')))
+            .toBe('{MY_VAR} &#123;APP_TRUSTED_PROJECTS&#125; &#123;SESSION_THEME&#125; &#123;PAGE_PATH&#125; {PAGE_TITLE}');
+    });
     test('returns nothing for values that are not text', async ({ page }) => {
         expect(await page.evaluate(() => [sanitizeProjectHtml(null), sanitizeProjectHtml(5)])).toEqual(['', '']);
     });
@@ -64,5 +86,13 @@ test.describe('the content security policy', () => {
         }
         expect(csp['object-src']).toBe("'none'");
         expect(csp['frame-src']).toBe("'none'");
+    });
+});
+
+test.describe('the window\'s permissions', () => {
+    const capabilities = ['default', 'desktop'].map(name => JSON.parse(readFileSync(new URL(`../../../src-tauri/capabilities/${name}.json`, import.meta.url), 'utf8')));
+    test('give the window no file system access of its own: files are read and written only through Task Proxy\'s commands', () => {
+        const granted = capabilities.flatMap(capability => capability.permissions.map(permission => typeof permission === 'string' ? permission : permission.identifier));
+        expect(granted.filter(permission => permission.startsWith('fs:'))).toEqual([]);
     });
 });

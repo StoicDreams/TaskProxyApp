@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use tauri_plugin_updater::UpdaterExt;
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn get_version(app: tauri::AppHandle, window: tauri::WebviewWindow) -> String {
     let version = app.package_info().version.to_string();
     let _ = window.set_title(&format!("Task Proxy - v{}", version));

@@ -6,7 +6,7 @@
 //! and a request in `CiServer::fetch`.
 use crate::prelude::*;
 use crate::services::git_controller::{
-    credentials_for, find_git_repos, other_project_values, selected_repo,
+    Pat, credentials_for, find_git_repos, other_project_values, selected_repo,
 };
 use git2::Repository;
 use std::sync::LazyLock;
@@ -47,6 +47,14 @@ enum CiServer {
 }
 
 impl CiServer {
+    /// The Git server the repo is on, which a token must be for to be sent to its CI.
+    fn host(&self) -> &str {
+        match self {
+            CiServer::GitHub { .. } => "github.com",
+            CiServer::GitLab { host, .. } => host,
+        }
+    }
+
     fn from_remote_url(url: &str) -> Option<Self> {
         let (host, path) = host_and_path(url)?;
         let host = host.to_ascii_lowercase();
@@ -304,12 +312,14 @@ fn pushed_commit(path: &Path) -> Option<(CiServer, String)> {
 async fn repo_ci_status(
     root: PathBuf,
     repo: String,
-    token: impl Fn() -> Option<String>,
+    token: impl Fn() -> Option<Pat>,
 ) -> Option<CiStatus> {
     let found = task::spawn_blocking(move || pushed_commit(&root.join(repo)))
         .await
         .ok()??;
-    cached_status(&found.0, &found.1, token()).await
+    // The token goes only to the server it is for: a repo's remote can name any server, gitlab.anything included.
+    let token = token().and_then(|pat| pat.for_host(found.0.host()));
+    cached_status(&found.0, &found.1, token).await
 }
 
 /// The CI result for each saved project's selected repo, by project path. Projects with no result are left out.
@@ -324,44 +334,56 @@ pub(crate) async fn get_project_ci_status(
         .lock()
         .map_err(|err| format!("State failure: {}", err))?
         .clone();
-    let (current_path, current_data) = {
+    let (current_path, current_selected) = {
         let current = state
             .lock()
             .map_err(|err| format!("State failure: {}", err))?;
-        (current.path.replace('\\', "/"), current.data.clone())
+        (
+            current.path.replace('\\', "/"),
+            selected_repo(&current.data),
+        )
     };
-    let mut statuses = HashMap::new();
+    let mut checks = tokio::task::JoinSet::new();
+    let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     for project in known {
         let path = project.path.replace('\\', "/");
         let other = other_project_values(&app_handle, &state, Some(&path)).await?;
         let selected = if path == current_path {
-            current_repo
-                .clone()
-                .or_else(|| selected_repo(&current_data))
+            current_repo.clone().or_else(|| current_selected.clone())
         } else {
-            other.as_ref().and_then(selected_repo)
-        };
-        let root = PathBuf::from(&path);
-        let repos = {
-            let root = root.clone();
-            task::spawn_blocking(move || find_git_repos(&root))
-                .await
-                .map_err(|err| format!("{}", err))?
-        };
-        // As the Git Controller does: the selected repo, or the first when none is chosen or it is gone.
-        let Some(repo) = selected
-            .filter(|selected| repos.contains(selected))
-            .or_else(|| repos.first().cloned())
-        else {
-            continue;
+            other.as_deref().and_then(selected_repo)
         };
         let token = credentials_for(app_handle.clone(), other);
-        if let Some(status) = repo_ci_status(root, repo, token).await {
-            statuses.insert(project.path, status);
+        let limit = limit.clone();
+        // Projects are asked about a few at a time: one after another, the list waited for all of them in turn.
+        checks.spawn(async move {
+            let _turn = limit.acquire_owned().await.ok()?;
+            let root = PathBuf::from(&path);
+            let repos = {
+                let root = root.clone();
+                task::spawn_blocking(move || find_git_repos(&root))
+                    .await
+                    .ok()?
+            };
+            // As the Git Controller does: the selected repo, or the first when none is chosen or it is gone.
+            let repo = selected
+                .filter(|selected| repos.contains(selected))
+                .or_else(|| repos.first().cloned())?;
+            let status = repo_ci_status(root, repo, token).await?;
+            Some((project.path, status))
+        });
+    }
+    let mut statuses = HashMap::new();
+    while let Some(done) = checks.join_next().await {
+        if let Ok(Some((path, status))) = done {
+            statuses.insert(path, status);
         }
     }
     Ok(statuses)
 }
+
+/// How many projects or repos are asked about at once.
+const AT_ONCE: usize = 4;
 
 /// The CI result for each repo in the open project, by repo. Repos with no result are left out.
 #[tauri::command]
@@ -384,10 +406,20 @@ pub(crate) async fn get_git_repo_ci_status(
             .await
             .map_err(|err| format!("{}", err))?
     };
-    let mut statuses = HashMap::new();
+    let mut checks = tokio::task::JoinSet::new();
+    let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     for repo in repos {
         let token = credentials_for(app_handle.clone(), None);
-        if let Some(status) = repo_ci_status(root.clone(), repo.clone(), token).await {
+        let (root, limit) = (root.clone(), limit.clone());
+        checks.spawn(async move {
+            let _turn = limit.acquire_owned().await.ok()?;
+            let status = repo_ci_status(root, repo.clone(), token).await?;
+            Some((repo, status))
+        });
+    }
+    let mut statuses = HashMap::new();
+    while let Some(done) = checks.join_next().await {
+        if let Ok(Some((repo, status))) = done {
             statuses.insert(repo, status);
         }
     }

@@ -74,9 +74,12 @@
                 let form = Object.fromEntries(data);
                 const dataComponent = `<webui-data data-page-title="${webui.escapeForHTML(form.pageTitle || '')}" data-page-subtitle="${webui.escapeForHTML(form.pageSubtitle || '')}"></webui-data>`;
                 const file = myFile;
+                // What is sent, so changes made while it saves stay changes.
+                const sentSegments = pageSegments().map(segment => [segment, segment.getMarkdown()]);
+                const sentMd = [dataComponent, ...sentSegments.map(([, md]) => md).filter(Boolean)].join('\n\n').trim();
                 if (file) {
                     // Why it couldn't be saved is said in the dialog, which stays open, and the title is left as it was.
-                    const saved = await webui.proxy.saveProjectFile(file, [dataComponent, ...currentSegmentsMarkdown()].join('\n\n').trim(), msg => content.alert(webui.escapeForHTML(`${msg}`), 'danger'));
+                    const saved = await webui.proxy.saveProjectFile(file, sentMd, msg => content.alert(webui.escapeForHTML(`${msg}`), 'danger'));
                     if (!saved) return false;
                     // Saved to the page it was opened on, so another page shown since keeps its own title. The
                     // dialog closes and that page's title is gone, so nothing is left near to say it by.
@@ -88,8 +91,8 @@
                 webui.setData('page-title', form.pageTitle || '');
                 webui.setData('page-subtitle', form.pageSubtitle || '');
                 pageDataComponent = dataComponent;
-                // The page was saved with every change in it.
-                if (file) markSaved();
+                // The page was saved with every change in it, as it was when sent.
+                if (file) markSaved({ file, md: sentMd, segments: sentSegments });
                 return true;
             }
         });
@@ -165,8 +168,29 @@
         } else {
             return;
         }
-        webui.proxy.syncProjectData();
+        syncDraftSoon();
     }
+    /**
+     * The draft is in the project's data at once, and sent to Rust once typing pauses: sending it on every
+     * keystroke turned the whole project into JSON each time. Leaving the page, or the app closing, sends it at once.
+     */
+    let draftSync = 0;
+    let draftProject = null;
+    function syncDraftSoon() {
+        clearTimeout(draftSync);
+        draftProject = pageProject;
+        draftSync = setTimeout(syncDraftNow, 400);
+    }
+    function syncDraftNow() {
+        clearTimeout(draftSync);
+        draftSync = 0;
+        const project = draftProject;
+        draftProject = null;
+        if (!project?.id) return;
+        if (project === webui.projectData) webui.proxy.syncProjectData();
+        else webui.proxy.saveProjectData(undefined, project);
+    }
+    window.addEventListener('taskproxy-closing', syncDraftNow);
     /** Shows whether the page has changes to save: Save enabled, Revert shown, and a warning by Save. */
     function refreshPending() {
         if (savedPage === null) return;
@@ -184,22 +208,30 @@
         }
         keepDraft();
     }
-    /** The page as it is now is its file: nothing left to save or revert. */
-    function markSaved() {
-        savedPage = pageMarkdown();
+    /** The page as it is now, to save: its markdown, and each segment's, as they were when it was sent. */
+    function pageSnapshot() {
+        return { file: myFile, md: pageMarkdown(), segments: pageSegments().map(segment => [segment, segment.getMarkdown()]) };
+    }
+    /**
+     * `sent` is the page's file now: what was sent is what is saved. Anything changed while it saved stays a change
+     * to save, and a page shown since then is left alone.
+     */
+    function markSaved(sent = pageSnapshot()) {
+        if (sent.file !== myFile) return;
+        savedPage = sent.md;
         draftBase = null;
-        pageSegments().forEach(segment => { segment.setSavedMarkdown(segment.getMarkdown()); });
+        sent.segments.forEach(([segment, md]) => { if (segment.isConnected) segment.setSavedMarkdown(md); });
         refreshPending();
     }
     /** Saves the page. Why it couldn't be saved is said by `button`, and resolves to whether it was saved. */
     async function savePage(button) {
         if (!myFile) return false;
         clearActionNote(button);
-        const md = pageMarkdown();
-        const result = await webui.proxy.saveProjectFile(myFile, md, err => actionNote(button, err, 'danger'));
+        const sent = pageSnapshot();
+        const result = await webui.proxy.saveProjectFile(sent.file, sent.md, err => actionNote(button, err, 'danger'));
         if (!result) return false;
-        markSaved();
-        actionNote(button, result, 'success');
+        markSaved(sent);
+        if (sent.file === myFile) actionNote(button, result, 'success');
         return true;
     }
     /** Puts the page back as its file has it, after asking, since the changes can't be brought back. */
@@ -236,10 +268,10 @@
             confirm: 'Save and Leave',
             cancel: 'Stay on Page',
             onconfirm: async (data, content) => {
-                const file = myFile;
-                const saved = await webui.proxy.saveProjectFile(file, pageMarkdown(), err => content.alert(webui.escapeForHTML(`${err}`), 'danger'));
+                const sent = pageSnapshot();
+                const saved = await webui.proxy.saveProjectFile(sent.file, sent.md, err => content.alert(webui.escapeForHTML(`${err}`), 'danger'));
                 if (!saved) return false;
-                if (myFile === file) markSaved();
+                markSaved(sent);
                 choice = 'save';
                 go();
                 return true;
@@ -1052,6 +1084,7 @@
         },
         disconnected() {
             const t = this;
+            if (draftSync) syncDraftNow();
             // Leaving for a page this handler doesn't draw, such as Settings, leaves no page variables.
             if (!document.querySelector('app-page-handler')) {
                 webui.currentPageVariables = [];

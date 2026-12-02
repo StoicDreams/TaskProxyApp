@@ -72,28 +72,125 @@ fn get_project_repo_path(
 }
 
 const PAT_KEYS: [&str; 2] = ["git_pat", "github_pat"];
+/// The server a token is for, saved beside it in the same scope. A token with none set is for github.com.
+pub(crate) const PAT_HOST_KEY: &str = "git_pat_host";
+const DEFAULT_PAT_HOST: &str = "github.com";
 
-/// The first token saved under one of the token variables.
-fn token_in(data: &HashMap<String, Value>) -> Option<String> {
-    PAT_KEYS.iter().find_map(|key| {
+/// A Git token, and the one server it may be sent to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pat {
+    pub token: String,
+    pub host: String,
+}
+
+/// A host as compared: lower case, without a `www.` in front.
+fn plain_host(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host.strip_prefix("www.").map(String::from).unwrap_or(host)
+}
+
+impl Pat {
+    /// The token for a server named `host`, when it is the server the token is for.
+    pub(crate) fn for_host(&self, host: &str) -> Option<String> {
+        (plain_host(host) == plain_host(&self.host)).then(|| self.token.clone())
+    }
+
+    /// The token for a remote at `url`: only over https, and only to the server the token is for. Sending it to any
+    /// server that asked would give it to whoever a repo's remote names.
+    pub(crate) fn for_url(&self, url: &str) -> Result<String, String> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| format!("{} isn't an address a token can be sent to.", url))?;
+        let host = parsed.host_str().unwrap_or_default();
+        if parsed.scheme() != "https" {
+            return Err(format!(
+                "The Git token is only sent over https, so it wasn't sent to {}. Use the repo's https address.",
+                host
+            ));
+        }
+        self.for_host(host).ok_or_else(|| {
+            format!(
+                "The Git token is for {}, so it wasn't sent to {}. To use a token there, save one with its server set to {} in the Git Controller's Git Auth tab.",
+                self.host, host, host
+            )
+        })
+    }
+}
+
+/// The first token saved under one of the token variables, with the server saved for it.
+fn token_in(data: &HashMap<String, Value>) -> Option<Pat> {
+    let token = PAT_KEYS.iter().find_map(|key| {
         data.get(*key)
             .and_then(|value| value.as_str())
             .filter(|token| !token.is_empty())
             .map(String::from)
-    })
+    })?;
+    let host = data
+        .get(PAT_HOST_KEY)
+        .and_then(|value| value.as_str())
+        .map(plain_host)
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| String::from(DEFAULT_PAT_HOST));
+    Some(Pat { token, host })
 }
 
-fn global_git_credentials(app_handle: &AppHandle) -> Option<String> {
+fn global_git_credentials(app_handle: &AppHandle) -> Option<Pat> {
     crate::appdata::get_state_data::<TaskProxyData>(app_handle)
         .ok()
         .and_then(|global| token_in(&global.data))
 }
 
-fn get_git_credentials(app_handle: &AppHandle) -> Option<String> {
+fn get_git_credentials(app_handle: &AppHandle) -> Option<Pat> {
     crate::appdata::get_state_data::<ProjectData>(app_handle)
         .ok()
         .and_then(|project| token_in(&project.data))
         .or_else(|| global_git_credentials(app_handle))
+}
+
+/// Saved values of projects that aren't open, by path, with the file's modified time and size they were read at.
+type SavedValues = (
+    Option<std::time::SystemTime>,
+    u64,
+    Arc<HashMap<String, Value>>,
+);
+static SAVED_VALUES: std::sync::LazyLock<Mutex<HashMap<String, SavedValues>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A saved project's values, as last saved. Read and decrypted again only once its file has changed: the project
+/// list asks for every project's every 30 seconds, and decrypting each one each time was slow with many projects.
+pub(crate) async fn saved_project_values(
+    app_handle: &AppHandle,
+    path: &str,
+) -> Option<Arc<HashMap<String, Value>>> {
+    let file_name = format!("{}.enc", get_hash_code(path));
+    let file = app_data_dir(app_handle).ok()?.join(&file_name);
+    let metadata = fs::metadata(&file).ok();
+    let stamp = (
+        metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok()),
+        metadata
+            .as_ref()
+            .map(|metadata| metadata.len())
+            .unwrap_or(0),
+    );
+    if let Ok(cache) = SAVED_VALUES.lock()
+        && let Some((modified, len, values)) = cache.get(path)
+        && (*modified, *len) == stamp
+        && stamp.0.is_some()
+    {
+        return Some(values.clone());
+    }
+    let values = Arc::new(
+        get_data_from_local_storage(app_handle, &file_name)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HashMap<String, Value>>(&bytes).ok())
+            .unwrap_or_default(),
+    );
+    if let Ok(mut cache) = SAVED_VALUES.lock() {
+        cache.insert(path.to_string(), (stamp.0, stamp.1, values.clone()));
+    }
+    Some(values)
 }
 
 /// The saved variable values of the project a command names, when that is not the open project.
@@ -101,7 +198,7 @@ pub(crate) async fn other_project_values(
     app_handle: &AppHandle,
     state: &State<'_, CurrentProject>,
     project: Option<&str>,
-) -> Result<Option<HashMap<String, Value>>, String> {
+) -> Result<Option<Arc<HashMap<String, Value>>>, String> {
     let Some(project) = project.map(|path| path.replace('\\', "/")) else {
         return Ok(None);
     };
@@ -113,20 +210,18 @@ pub(crate) async fn other_project_values(
     if current == project {
         return Ok(None);
     }
-    let values =
-        get_data_from_local_storage(app_handle, &format!("{}.enc", get_hash_code(&project)))
+    Ok(Some(
+        saved_project_values(app_handle, &project)
             .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HashMap<String, Value>>(&bytes).ok())
-            .unwrap_or_default();
-    Ok(Some(values))
+            .unwrap_or_default(),
+    ))
 }
 
 /// Finds the token for a command: the named project's own token, or the open project's, then the global one.
 pub(crate) fn credentials_for(
     app_handle: AppHandle,
-    other_project: Option<HashMap<String, Value>>,
-) -> impl Fn() -> Option<String> {
+    other_project: Option<Arc<HashMap<String, Value>>>,
+) -> impl Fn() -> Option<Pat> + Send + 'static {
     move || match &other_project {
         Some(values) => token_in(values).or_else(|| global_git_credentials(&app_handle)),
         None => get_git_credentials(&app_handle),
@@ -134,19 +229,21 @@ pub(crate) fn credentials_for(
 }
 
 /// Helper to construct Git2 remote callbacks for authentication injections.
-fn create_remote_callbacks<'a>(token: impl Fn() -> Option<String> + 'a) -> RemoteCallbacks<'a> {
+fn create_remote_callbacks<'a>(token: impl Fn() -> Option<Pat> + 'a) -> RemoteCallbacks<'a> {
     let mut callbacks = RemoteCallbacks::new();
     // libgit2 asks again when a server rejects a credential, so a second request means it failed.
     let mut already_tried = false;
-    callbacks.credentials(move |_url, username_from_url, _allowed_types| {
+    callbacks.credentials(move |url, username_from_url, _allowed_types| {
         if already_tried {
             return Err(git2::Error::from_str(CREDENTIALS_ERROR));
         }
         already_tried = true;
-        if let Some(token) = token() {
-            Cred::userpass_plaintext(username_from_url.unwrap_or("git"), &token)
-        } else {
-            Err(git2::Error::from_str(CREDENTIALS_ERROR))
+        match token() {
+            Some(pat) => match pat.for_url(url) {
+                Ok(token) => Cred::userpass_plaintext(username_from_url.unwrap_or("git"), &token),
+                Err(why) => Err(git2::Error::from_str(&why)),
+            },
+            None => Err(git2::Error::from_str(CREDENTIALS_ERROR)),
         }
     });
     callbacks
@@ -252,11 +349,73 @@ fn merge_and_commit(
 }
 
 /// Integrate the fetched remote branch into the current branch.
+/// The remote and the branch on it that a local branch tracks, as Git's config says: `branch.<name>.remote` and
+/// `branch.<name>.merge`. None when it tracks nothing.
+fn upstream_of(repository: &Repository, branch_name: &str) -> Option<(String, String)> {
+    let refname = format!("refs/heads/{}", branch_name);
+    let remote = repository
+        .branch_upstream_remote(&refname)
+        .ok()?
+        .as_str()?
+        .to_string();
+    let merge = repository
+        .config()
+        .ok()?
+        .get_string(&format!("branch.{}.merge", branch_name))
+        .ok()?;
+    let merge = merge
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&merge)
+        .to_string();
+    Some((remote, merge))
+}
+
+/// Fetches the branch a local branch tracks, from the remote it tracks it on. Returns the reference it was
+/// fetched to, such as `refs/remotes/origin/main`.
+fn fetch_upstream(
+    repository: &Repository,
+    branch_name: &str,
+    token: impl Fn() -> Option<Pat>,
+) -> Result<Option<String>, String> {
+    let Some((remote_name, merge)) = upstream_of(repository, branch_name) else {
+        return Ok(None);
+    };
+    let mut remote = repository
+        .find_remote(&remote_name)
+        .map_err(|e| e.to_string())?;
+    let tracking = format!("refs/remotes/{}/{}", remote_name, merge);
+    let mut fetch_options = FetchOptions::new();
+    fetch_options.remote_callbacks(create_remote_callbacks(token));
+    remote
+        .fetch(
+            &[&format!("+refs/heads/{}:{}", merge, tracking)],
+            Some(&mut fetch_options),
+            None,
+        )
+        .map_err(remote_error)?;
+    Ok(Some(tracking))
+}
+
+/// Brings origin's branch of the same name into a local branch, as the tests set repos up.
+#[cfg(test)]
 fn integrate_remote_branch(repository: &Repository, branch_name: &str) -> Result<String, String> {
-    let remote_ref_name = format!("refs/remotes/origin/{}", branch_name);
+    integrate_from(
+        repository,
+        branch_name,
+        &format!("refs/remotes/origin/{}", branch_name),
+    )
+}
+
+/// Brings the commits at `tracking`, the reference the branch's upstream was just fetched to, into the local
+/// branch. Never `FETCH_HEAD`, which another fetch can have left pointing somewhere else.
+fn integrate_from(
+    repository: &Repository,
+    branch_name: &str,
+    tracking: &str,
+) -> Result<String, String> {
+    let remote_ref_name = tracking.to_string();
     let fetch_head = repository
         .find_reference(&remote_ref_name)
-        .or_else(|_| repository.find_reference("FETCH_HEAD"))
         .map_err(|e| e.to_string())?;
     let fetch_commit = repository
         .reference_to_annotated_commit(&fetch_head)
@@ -275,8 +434,9 @@ fn integrate_remote_branch(repository: &Repository, branch_name: &str) -> Result
         Ok(String::from("Fast-forward pull successful."))
     } else if analysis.0.is_normal() {
         let message = format!(
-            "Merge remote-tracking branch 'origin/{}' into {}",
-            branch_name, branch_name
+            "Merge remote-tracking branch '{}' into {}",
+            remote_ref_name.trim_start_matches("refs/remotes/"),
+            branch_name
         );
         merge_and_commit(
             repository,
@@ -294,15 +454,24 @@ fn merge_branch_into_head(repository: &Repository, branch: &str) -> Result<Strin
     let mut reference = repository
         .resolve_reference_from_short_name(branch)
         .map_err(|e| e.to_string())?;
+    // A local branch behind its remote is merged as the remote, which has all of it. One that has moved on its own
+    // is merged as it is, and one that has diverged from its remote is refused, since either choice would leave
+    // commits out without a word.
     if !branch.contains('/') {
         let remote_branch_name = format!("origin/{}", branch);
         if let Ok(remote_ref) = repository.resolve_reference_from_short_name(&remote_branch_name)
             && let (Some(local_oid), Some(remote_oid)) = (reference.target(), remote_ref.target())
             && local_oid != remote_oid
-            && let Ok((_ahead, behind)) = repository.graph_ahead_behind(local_oid, remote_oid)
-            && behind > 0
+            && let Ok((ahead, behind)) = repository.graph_ahead_behind(local_oid, remote_oid)
         {
-            reference = remote_ref;
+            if ahead > 0 && behind > 0 {
+                return Err(format!(
+                    "{branch} and {remote_branch_name} have both changed since they last matched. Switch to {branch} and pull, then merge it."
+                ));
+            }
+            if behind > 0 {
+                reference = remote_ref;
+            }
         }
     }
     let annotated_commit = repository
@@ -445,7 +614,7 @@ pub(crate) fn file_diff(repository: &Repository, file: &str) -> Result<String, S
 fn push_refspec(
     remote: &mut git2::Remote,
     refspec: &str,
-    token: impl Fn() -> Option<String>,
+    token: impl Fn() -> Option<Pat>,
 ) -> Result<(), String> {
     let rejections = Arc::new(Mutex::new(Vec::new()));
     let recorded = rejections.clone();
@@ -592,30 +761,15 @@ pub(crate) async fn git_pull(
     let token = credentials_for(app_handle, other_project);
     let result = task::spawn_blocking(move || {
         let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
-        let mut remote = repository
-            .find_remote("origin")
-            .map_err(|e| e.to_string())?;
         let head = repository.head().map_err(|e| e.to_string())?;
         let branch_name = head.shorthand().ok_or("Invalid branch name")?;
-        let local_branch = repository
-            .find_branch(branch_name, git2::BranchType::Local)
-            .map_err(|e| e.to_string())?;
-        if local_branch.upstream().is_err() {
+        // The branch it tracks, wherever that is, as Git would pull: not always origin's branch of the same name.
+        let Some(tracking) = fetch_upstream(&repository, branch_name, token)? else {
             return Ok(String::from(
                 "No remote tracking branch set. Skipping pull.",
             ));
-        }
-        let callbacks = create_remote_callbacks(token);
-        let mut fetch_options = FetchOptions::new();
-        fetch_options.remote_callbacks(callbacks);
-        let refspec = format!(
-            "+refs/heads/{}:refs/remotes/origin/{}",
-            branch_name, branch_name
-        );
-        remote
-            .fetch(&[&refspec], Some(&mut fetch_options), None)
-            .map_err(remote_error)?;
-        integrate_remote_branch(&repository, branch_name)
+        };
+        integrate_from(&repository, branch_name, &tracking)
     })
     .await;
     result.map_err(|err| format!("{}", err))?
@@ -631,32 +785,18 @@ pub(crate) async fn git_pull_overwrite(
     let app_handle_clone = app_handle.clone();
     let result = task::spawn_blocking(move || {
         let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
-        let mut remote = repository
-            .find_remote("origin")
-            .map_err(|e| e.to_string())?;
         let head = repository.head().map_err(|e| e.to_string())?;
         let branch_name = head.shorthand().ok_or("Invalid branch name")?;
-        let local_branch = repository
-            .find_branch(branch_name, git2::BranchType::Local)
-            .map_err(|e| e.to_string())?;
-        if local_branch.upstream().is_err() {
+        let Some(tracking) = fetch_upstream(&repository, branch_name, || {
+            get_git_credentials(&app_handle_clone)
+        })?
+        else {
             return Ok(String::from(
                 "No remote tracking branch set. Skipping pull overwrite.",
             ));
-        }
-        let callbacks = create_remote_callbacks(|| get_git_credentials(&app_handle_clone));
-        let mut fetch_options = FetchOptions::new();
-        fetch_options.remote_callbacks(callbacks);
-        let refspec = format!(
-            "+refs/heads/{}:refs/remotes/origin/{}",
-            branch_name, branch_name
-        );
-        remote
-            .fetch(&[&refspec], Some(&mut fetch_options), None)
-            .map_err(remote_error)?;
-        let fetch_head_name = format!("refs/remotes/origin/{}", branch_name);
+        };
         let fetch_commit = repository
-            .find_reference(&fetch_head_name)
+            .find_reference(&tracking)
             .map_err(|e| e.to_string())?
             .peel_to_commit()
             .map_err(|e| e.to_string())?;
@@ -877,40 +1017,64 @@ pub(crate) async fn get_project_git_status(
         .lock()
         .map_err(|err| format!("State failure: {}", err))?
         .clone();
-    let (current_path, current_data) = {
+    // Only what the status needs is taken from the open project, not all of its values.
+    let (current_path, current_selected, current_ignored) = {
         let current = state
             .lock()
             .map_err(|err| format!("State failure: {}", err))?;
-        (current.path.replace('\\', "/"), current.data.clone())
+        (
+            current.path.replace('\\', "/"),
+            selected_repo(&current.data),
+            ignored_files(&current.data),
+        )
     };
-    let mut statuses = HashMap::new();
+    let mut jobs = Vec::new();
     for project in known {
         let path = project.path.replace('\\', "/");
         // The open project's settings can be newer than what is saved.
-        let data = if path == current_path {
-            Some(current_data.clone())
+        let (selected, ignored) = if path == current_path {
+            (
+                current_repo.clone().or_else(|| current_selected.clone()),
+                current_ignored.clone(),
+            )
         } else {
-            get_data_from_local_storage(&app_handle, &format!("{}.enc", get_hash_code(&path)))
-                .await
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<HashMap<String, Value>>(&bytes).ok())
+            let data = saved_project_values(&app_handle, &path).await;
+            (
+                data.as_deref().and_then(selected_repo),
+                data.as_deref().map(ignored_files).unwrap_or_default(),
+            )
         };
-        let selected = if path == current_path && current_repo.is_some() {
-            current_repo.clone()
-        } else {
-            data.as_ref().and_then(selected_repo)
-        };
-        let ignored = data.map(|data| ignored_files(&data)).unwrap_or_default();
         let root = PathBuf::from(&path);
-        let status =
-            task::spawn_blocking(move || project_git_status(&root, &ignored, selected.as_deref()))
-                .await
-                .map_err(|err| format!("{}", err))?;
-        if let Some(status) = status {
-            statuses.insert(project.path, status);
+        jobs.push((project.path, move || {
+            project_git_status(&root, &ignored, selected.as_deref())
+        }));
+    }
+    Ok(run_together(jobs).await)
+}
+
+/// Runs blocking jobs a few at a time, each on its own thread, and gives back what each returned, by key. The
+/// projects' statuses were read one after another, so the list waited for the slowest sum of them.
+pub(crate) async fn run_together<T: Send + 'static>(
+    jobs: Vec<(String, impl FnOnce() -> Option<T> + Send + 'static)>,
+) -> HashMap<String, T> {
+    const AT_ONCE: usize = 4;
+    let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
+    let mut running = tokio::task::JoinSet::new();
+    for (key, job) in jobs {
+        let limit = limit.clone();
+        running.spawn(async move {
+            let _turn = limit.acquire_owned().await.ok()?;
+            let value = task::spawn_blocking(job).await.ok()??;
+            Some((key, value))
+        });
+    }
+    let mut results = HashMap::new();
+    while let Some(done) = running.join_next().await {
+        if let Ok(Some((key, value))) = done {
+            results.insert(key, value);
         }
     }
-    Ok(statuses)
+    results
 }
 
 /// Changed files and commits ahead of and behind the last fetch for each repo in the open project,
@@ -956,20 +1120,20 @@ pub(crate) async fn fetch_project_remotes(
         .lock()
         .map_err(|err| format!("State failure: {}", err))?
         .clone();
-    let mut fetched = 0;
+    let mut jobs = Vec::new();
     for project in known {
         let other_project = other_project_values(&app_handle, &state, Some(&project.path)).await?;
         let token = credentials_for(app_handle.clone(), other_project);
         let root = PathBuf::from(&project.path);
-        fetched += task::spawn_blocking(move || fetch_project_repos(&root, token))
-            .await
-            .map_err(|err| format!("{}", err))?;
+        jobs.push((project.path, move || {
+            Some(fetch_project_repos(&root, token))
+        }));
     }
-    Ok(fetched)
+    Ok(run_together(jobs).await.values().sum())
 }
 
 /// Fetches each repo in a project that has an origin. Returns how many fetched.
-fn fetch_project_repos(root: &Path, token: impl Fn() -> Option<String>) -> usize {
+fn fetch_project_repos(root: &Path, token: impl Fn() -> Option<Pat>) -> usize {
     if !root.is_dir() {
         return 0;
     }
@@ -1381,6 +1545,7 @@ pub(crate) fn create_branch(
 pub(crate) async fn git_delete_branch(
     repo: String,
     branch: String,
+    force: Option<bool>,
     state: State<'_, CurrentProject>,
     app_handle: AppHandle,
 ) -> Result<String, String> {
@@ -1389,6 +1554,19 @@ pub(crate) async fn git_delete_branch(
     let result = task::spawn_blocking(move || {
         let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
         if let Ok(mut local_branch) = repository.find_branch(&branch, git2::BranchType::Local) {
+            // As `git branch -d` does: commits nothing else has would be lost, so it is said first.
+            if !force.unwrap_or(false) {
+                let unmerged = unmerged_commits(&repository, &local_branch);
+                if unmerged > 0 {
+                    return Err(format!(
+                        "{} has {} {} that no other branch has, so it isn't merged. {}",
+                        branch,
+                        unmerged,
+                        if unmerged == 1 { "commit" } else { "commits" },
+                        UNMERGED_NOTE
+                    ));
+                }
+            }
             local_branch
                 .delete()
                 .map_err(|e| format!("Failed to delete local branch: {}", e))?;
@@ -1624,19 +1802,43 @@ fn delete_file(repository: &Repository, git_path: &Path, file: &str) -> Result<S
 #[tauri::command]
 pub(crate) async fn git_restore_all(
     repo: String,
+    kept: Option<Vec<String>>,
     state: State<'_, CurrentProject>,
 ) -> Result<String, String> {
     let git_path = get_repo_path(&state, &repo)?;
+    let kept = kept.unwrap_or_default();
     let result = task::spawn_blocking(move || {
         let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
-        restore_all(&repository, &git_path)
+        restore_all(&repository, &git_path, &kept)
     })
     .await;
     result.map_err(|err| format!("{}", err))?
 }
 
-/// Discard every change, including staged files and any merge in progress.
-fn restore_all(repository: &Repository, git_path: &Path) -> Result<String, String> {
+/// Discard every change, including staged files and any merge in progress. `kept` are the files the user marked to
+/// always leave out of commits, such as local settings, which stay as they are. A folder that holds another
+/// repository is left too, as `git clean` leaves it: deleting it would delete that repository and its own work.
+fn restore_all(
+    repository: &Repository,
+    git_path: &Path,
+    kept: &[String],
+) -> Result<String, String> {
+    let kept: Vec<PathBuf> = kept
+        .iter()
+        .filter_map(|path| safe_relative_path(path).ok())
+        .collect();
+    let is_kept = |path: &Path| {
+        kept.iter()
+            .any(|keep| path == keep || path.starts_with(keep))
+    };
+    // The kept files are put back once the rest is reset.
+    let saved: Vec<(PathBuf, Vec<u8>)> = kept
+        .iter()
+        .map(|relative| git_path.join(relative))
+        .filter(|file| fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file()))
+        .filter(|file| ensure_inside_root(git_path, file).is_ok())
+        .filter_map(|file| fs::read(&file).ok().map(|bytes| (file, bytes)))
+        .collect();
     let head = repository
         .head()
         .and_then(|head| head.peel_to_commit())
@@ -1651,6 +1853,9 @@ fn restore_all(repository: &Repository, git_path: &Path) -> Result<String, Strin
         )
         .map_err(|e| e.to_string())?;
     repository.cleanup_state().map_err(|e| e.to_string())?;
+    for (file, bytes) in &saved {
+        let _ = write_atomic(file, bytes);
+    }
     let mut status_opts = git2::StatusOptions::new();
     status_opts
         .include_untracked(true)
@@ -1661,7 +1866,13 @@ fn restore_all(repository: &Repository, git_path: &Path) -> Result<String, Strin
                 && let Some(path_str) = entry.path()
             {
                 let target_path = git_path.join(path_str);
+                if is_kept(Path::new(path_str.trim_end_matches('/'))) {
+                    continue;
+                }
                 if target_path.is_dir() {
+                    if contains_repository(&target_path) {
+                        continue;
+                    }
                     let _ = fs::remove_dir_all(&target_path);
                 } else {
                     let _ = fs::remove_file(&target_path);
@@ -1670,6 +1881,61 @@ fn restore_all(repository: &Repository, git_path: &Path) -> Result<String, Strin
         }
     }
     Ok(String::from("All changes have been successfully reverted."))
+}
+
+/// Says a branch's delete was refused because it holds commits nothing else has, which the window asks about.
+pub(crate) const UNMERGED_NOTE: &str = "Deleting it loses those commits.";
+
+/// How many of a local branch's commits are on neither the current branch nor the branch's upstream, nor any other
+/// local branch, so deleting it would lose them.
+fn unmerged_commits(repository: &Repository, branch: &git2::Branch) -> usize {
+    let Some(tip) = branch.get().target() else {
+        return 0;
+    };
+    let Ok(mut walk) = repository.revwalk() else {
+        return 0;
+    };
+    if walk.push(tip).is_err() {
+        return 0;
+    }
+    let name = branch.get().name().unwrap_or_default().to_string();
+    let mut others: Vec<git2::Oid> = Vec::new();
+    if let Ok(head) = repository.head()
+        && head.name() != Some(name.as_str())
+        && let Some(head) = head.target()
+    {
+        others.push(head);
+    }
+    if let Some(upstream) = branch
+        .upstream()
+        .ok()
+        .and_then(|upstream| upstream.get().target())
+    {
+        others.push(upstream);
+    }
+    if let Ok(branches) = repository.branches(Some(git2::BranchType::Local)) {
+        for (other, _) in branches.flatten() {
+            if other.get().name() != Some(name.as_str())
+                && let Some(target) = other.get().target()
+            {
+                others.push(target);
+            }
+        }
+    }
+    for other in others {
+        let _ = walk.hide(other);
+    }
+    walk.flatten().count()
+}
+
+/// Whether a folder holds another repository, at its top or anywhere inside it.
+fn contains_repository(folder: &Path) -> bool {
+    ignore::WalkBuilder::new(folder)
+        .standard_filters(false)
+        .follow_links(false)
+        .build()
+        .flatten()
+        .any(|entry| entry.depth() > 0 && entry.file_name() == ".git")
 }
 
 /// The most of a .gitignore file that is read or saved. Far more than any ignore list needs.
@@ -1859,20 +2125,78 @@ mod tests {
                 .map(|(key, value)| (key.to_string(), Value::from(*value)))
                 .collect()
         };
-        assert_eq!(token_in(&values(&[("git_pat", "a")])).as_deref(), Some("a"));
         assert_eq!(
-            token_in(&values(&[("github_pat", "b")])).as_deref(),
+            token_in(&values(&[("git_pat", "a")]))
+                .map(|pat| pat.token)
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            token_in(&values(&[("github_pat", "b")]))
+                .map(|pat| pat.token)
+                .as_deref(),
             Some("b")
         );
         assert_eq!(
-            token_in(&values(&[("git_pat", ""), ("github_pat", "b")])).as_deref(),
+            token_in(&values(&[("git_pat", ""), ("github_pat", "b")]))
+                .map(|pat| pat.token)
+                .as_deref(),
             Some("b")
         );
         assert_eq!(
-            token_in(&values(&[("git_pat", "a"), ("github_pat", "b")])).as_deref(),
+            token_in(&values(&[("git_pat", "a"), ("github_pat", "b")]))
+                .map(|pat| pat.token)
+                .as_deref(),
             Some("a")
         );
         assert_eq!(token_in(&values(&[("other", "c")])), None);
+    }
+
+    #[test]
+    fn a_token_goes_only_to_its_server_over_https() {
+        let values = |pairs: &[(&str, &str)]| -> HashMap<String, Value> {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), Value::String(value.to_string())))
+                .collect()
+        };
+        let github = token_in(&values(&[("git_pat", "a")])).unwrap();
+        assert_eq!(github.host, "github.com");
+        assert_eq!(
+            github
+                .for_url("https://github.com/owner/repo.git")
+                .as_deref(),
+            Ok("a")
+        );
+        assert_eq!(
+            github
+                .for_url("https://www.GitHub.com/owner/repo.git")
+                .as_deref(),
+            Ok("a")
+        );
+        for url in [
+            "https://gitlab.attacker.tld/x.git",
+            "https://github.com.attacker.tld/x.git",
+            "http://github.com/owner/repo.git",
+        ] {
+            let err = github.for_url(url).unwrap_err();
+            assert!(!err.contains("a\""), "{err}");
+        }
+        let gitlab = token_in(&values(&[
+            ("git_pat", "b"),
+            (PAT_HOST_KEY, " GitLab.Example.com "),
+        ]))
+        .unwrap();
+        assert_eq!(gitlab.host, "gitlab.example.com");
+        assert_eq!(
+            gitlab
+                .for_url("https://gitlab.example.com/g/p.git")
+                .as_deref(),
+            Ok("b")
+        );
+        assert!(gitlab.for_url("https://github.com/owner/repo.git").is_err());
+        assert_eq!(gitlab.for_host("gitlab.example.com").as_deref(), Some("b"));
+        assert_eq!(gitlab.for_host("github.com"), None);
     }
 
     #[test]
@@ -2101,6 +2425,70 @@ mod tests {
         assert_eq!(fetch_project_repos(&dir.path().join("missing"), || None), 0);
     }
 
+    #[tokio::test]
+    async fn jobs_run_together_and_each_result_is_kept_by_its_key() {
+        let started = Arc::new(std::sync::Barrier::new(4));
+        let jobs: Vec<_> = (0..6)
+            .map(|at| {
+                let started = started.clone();
+                (format!("p{at}"), move || {
+                    // The first four wait for one another, which only finishes when four run at once.
+                    if at < 4 {
+                        started.wait();
+                    }
+                    (at != 5).then_some(at * 10)
+                })
+            })
+            .collect();
+        let results = tokio::time::timeout(Duration::from_secs(20), run_together(jobs))
+            .await
+            .expect("they ran together");
+        let mut keys: Vec<_> = results
+            .iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                ("p0".into(), 0),
+                ("p1".into(), 10),
+                ("p2".into(), 20),
+                ("p3".into(), 30),
+                ("p4".into(), 40)
+            ]
+        );
+    }
+
+    #[test]
+    fn pull_takes_the_branch_a_branch_tracks_whatever_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, local) = upstream_and_clone(dir.path());
+        let main = head_branch(&local);
+        // "work" tracks origin's main branch under another name, as `git checkout -b work --track origin/main` does.
+        let start = local.head().unwrap().peel_to_commit().unwrap();
+        let mut work = local.branch("work", &start, false).unwrap();
+        work.set_upstream(Some(&format!("origin/{}", main)))
+            .unwrap();
+        local.set_head("refs/heads/work").unwrap();
+        // A branch named "work" on the remote, which must not be what is pulled.
+        let upstream_head = upstream.head().unwrap().peel_to_commit().unwrap();
+        upstream.branch("work", &upstream_head, false).unwrap();
+        write(&upstream, "a.txt", "three\n");
+        commit_all(&upstream, "third, on main");
+        assert_eq!(
+            upstream_of(&local, "work"),
+            Some((String::from("origin"), main.clone()))
+        );
+        let tracking = fetch_upstream(&local, "work", || None).unwrap().unwrap();
+        assert_eq!(tracking, format!("refs/remotes/origin/{}", main));
+        integrate_from(&local, "work", &tracking).unwrap();
+        assert_eq!(read(&local, "a.txt"), "three\n");
+        // A branch that tracks nothing is left alone.
+        local.branch("loose", &start, false).unwrap();
+        assert_eq!(fetch_upstream(&local, "loose", || None).unwrap(), None);
+    }
+
     #[test]
     fn fast_forward_pull_keeps_uncommitted_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2165,6 +2553,50 @@ mod tests {
         assert!(err.contains("conflicts"));
         assert!(read(&local, "a.txt").contains("<<<<<<<"));
         assert_eq!(local.state(), git2::RepositoryState::Merge);
+    }
+
+    #[test]
+    fn merging_a_branch_never_leaves_its_own_commits_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path().join("repo")).unwrap();
+        write(&repo, "a.txt", "base\n");
+        let base = commit_all(&repo, "base");
+        let main = head_branch(&repo);
+        let base_commit = repo.find_commit(base).unwrap();
+        // origin/feature with a commit the local branch doesn't have.
+        repo.branch("remote-work", &base_commit, false).unwrap();
+        repo.set_head("refs/heads/remote-work").unwrap();
+        write(&repo, "remote.txt", "remote\n");
+        let remote = commit_all(&repo, "remote work");
+        repo.reference("refs/remotes/origin/feature", remote, true, "test")
+            .unwrap();
+        // Local feature, still at the base: behind its remote, so the remote is merged.
+        repo.branch("feature", &base_commit, false).unwrap();
+        switch_branch(&repo, &main).unwrap();
+        merge_branch_into_head(&repo, "feature").unwrap();
+        assert_eq!(read(&repo, "remote.txt"), "remote\n");
+        // Local feature with a commit of its own as well: diverged, so it is refused rather than either side left out.
+        repo.set_head("refs/heads/feature").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        write(&repo, "local.txt", "local\n");
+        commit_all(&repo, "local work");
+        repo.branch("main2", &base_commit, false).unwrap();
+        switch_branch(&repo, "main2").unwrap();
+        let err = merge_branch_into_head(&repo, "feature").unwrap_err();
+        assert!(err.contains("have both changed"), "{err}");
+        assert!(!dir.path().join("repo/local.txt").exists());
+        // Its remote moved to include it: the local branch is behind no more, so it is merged as it is.
+        let local_tip = repo.revparse_single("refs/heads/feature").unwrap().id();
+        repo.reference("refs/remotes/origin/feature", base, true, "test")
+            .unwrap();
+        merge_branch_into_head(&repo, "feature").unwrap();
+        assert_eq!(read(&repo, "local.txt"), "local\n");
+        assert!(
+            repo.graph_descendant_of(repo.head().unwrap().target().unwrap(), local_tip)
+                .unwrap()
+                || repo.head().unwrap().target().unwrap() == local_tip
+        );
     }
 
     #[test]
@@ -2456,10 +2888,67 @@ mod tests {
         let mut index = repo.index().unwrap();
         index.add_path(Path::new("staged-new.txt")).unwrap();
         index.write().unwrap();
-        restore_all(&repo, &root_of(&repo)).unwrap();
+        restore_all(&repo, &root_of(&repo), &[]).unwrap();
         assert_eq!(all_changes(&repo), Vec::<String>::new());
         assert_eq!(read(&repo, "a.txt"), "one\n");
         assert!(!root_of(&repo).join("staged-new.txt").exists());
+    }
+
+    #[test]
+    fn a_branch_with_commits_nothing_else_has_is_unmerged() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = new_repo(dir.path());
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("merged", &head, false).unwrap();
+        repo.branch("ahead", &head, false).unwrap();
+        repo.set_head("refs/heads/ahead").unwrap();
+        write(&repo, "a.txt", "ahead\n");
+        commit_all(&repo, "only on ahead");
+        let main = repo
+            .branches(Some(git2::BranchType::Local))
+            .unwrap()
+            .flatten()
+            .map(|(branch, _)| branch.name().unwrap().unwrap().to_string())
+            .find(|name| name != "merged" && name != "ahead")
+            .unwrap();
+        repo.set_head(&format!("refs/heads/{}", main)).unwrap();
+        let count = |name: &str| {
+            unmerged_commits(
+                &repo,
+                &repo.find_branch(name, git2::BranchType::Local).unwrap(),
+            )
+        };
+        assert_eq!(count("merged"), 0);
+        assert_eq!(count("ahead"), 1);
+    }
+
+    #[test]
+    fn restoring_everything_keeps_nested_repos_and_files_left_out_of_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = new_repo(dir.path());
+        // A repository inside this one, not yet ignored, with its own work.
+        let nested = root_of(&repo).join("libs/second");
+        fs::create_dir_all(&nested).unwrap();
+        Repository::init(&nested).unwrap();
+        fs::write(nested.join("work.txt"), "mine\n").unwrap();
+        // Files the user always leaves out: a changed tracked one and an untracked one.
+        write(&repo, "a.txt", "local setting\n");
+        write(&repo, "local.env", "secret=1\n");
+        write(&repo, "untracked.txt", "x\n");
+        restore_all(
+            &repo,
+            &root_of(&repo),
+            &["a.txt".into(), "local.env".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(nested.join("work.txt")).unwrap(),
+            "mine\n"
+        );
+        assert!(nested.join(".git").exists());
+        assert_eq!(read(&repo, "a.txt"), "local setting\n");
+        assert_eq!(read(&repo, "local.env"), "secret=1\n");
+        assert!(!root_of(&repo).join("untracked.txt").exists());
     }
 
     #[test]
@@ -2471,7 +2960,7 @@ mod tests {
         let branch = head_branch(&local);
         integrate_remote_branch(&local, &branch).unwrap_err();
         assert_eq!(local.state(), git2::RepositoryState::Merge);
-        restore_all(&local, &root_of(&local)).unwrap();
+        restore_all(&local, &root_of(&local), &[]).unwrap();
         assert_eq!(local.state(), git2::RepositoryState::Clean);
         assert_eq!(local.head().unwrap().target(), Some(kept));
         assert_eq!(read(&local, "a.txt"), "conflicting\n");

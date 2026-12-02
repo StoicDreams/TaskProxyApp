@@ -299,3 +299,22 @@ test('Revert is off until the segment differs from how the page saved it, and pu
     await expect.poll(() => getMarkdown(page)).toBe(original);
     await expect(page.locator('#seg')).not.toHaveClass(/changed/);
 });
+
+test('the preview is drawn once typing pauses, not on every key', async ({ page }) => {
+    await segment(page, '<webui-page-segment>\n\nOne\n\n</webui-page-segment>');
+    await toggleEdit(page);
+    await page.clock.install();
+    await page.evaluate(() => {
+        const content = document.querySelector('#seg')._content;
+        const draw = content.setHtml.bind(content);
+        window.__draws = 0;
+        content.setHtml = html => { window.__draws++; return draw(html); };
+    });
+    const box = page.locator('#seg webui-input-message textarea');
+    for (const text of ['T', 'Tw', 'Two words']) await box.fill(text);
+    await page.clock.runFor(50);
+    expect(await page.evaluate(() => window.__draws)).toBe(0);
+    await page.clock.runFor(200);
+    await expect.poll(() => page.evaluate(() => window.__draws)).toBe(1);
+    await expect(page.locator('#seg webui-content').first()).toContainText('Two words');
+});

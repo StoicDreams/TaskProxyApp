@@ -128,11 +128,17 @@
             t._tabs.addEventListener('click', ev => t.onTabClick(ev));
             t._tabs.addEventListener('keydown', ev => t.onTabKey(ev));
             t._onFocus = () => t.checkOnDisk();
+            // The app is closing: what the editor holds goes with the project's data before it is saved.
+            t._onClosing = () => {
+                t.keepEditorText();
+                t.flushDrafts();
+            };
         },
         connected() {
             const t = this;
             rememberSplit(t._split, t._viewToggle, 'app-explorer');
             window.addEventListener('focus', t._onFocus);
+            window.addEventListener('taskproxy-closing', t._onClosing);
             whenProxyReady().then(() => {
                 if (!t.isConnected) return;
                 webui.proxy.projects.runWhenLoaded(() => t.load());
@@ -145,6 +151,7 @@
         disconnected() {
             const t = this;
             window.removeEventListener('focus', t._onFocus);
+            window.removeEventListener('taskproxy-closing', t._onClosing);
             t._offLoaded?.();
             t._offLoaded = null;
             t.keepEditorText();

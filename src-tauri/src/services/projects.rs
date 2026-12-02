@@ -174,7 +174,6 @@ pub(crate) async fn get_project_data(
     if project_hash == current_project.id {
         return Ok(current_project);
     }
-    _ = persist_project_data(current_project, &app_handle).await;
     let mut data = ProjectData::new();
     data.id = project_hash.clone();
     data.path = project.path.clone();
@@ -198,19 +197,36 @@ pub(crate) async fn get_project_data(
     {
         data.current_page = current_page;
     }
-    if let Ok(decrypted) =
-        get_data_from_local_storage(&app_handle, &format!("{}.enc", project_hash)).await
-        && !decrypted.is_empty()
-        && let Ok(project_variables) = serde_json::from_slice::<HashMap<String, Value>>(&decrypted)
-    {
-        data.data = project_variables;
+    // A file that couldn't be read leaves the open project as it was: carrying on with blank values would let the
+    // next save write over them. One that can't be parsed is moved aside, so blank values lose nothing.
+    let values_file = format!("{}.enc", project_hash);
+    let decrypted = get_data_from_local_storage(&app_handle, &values_file)
+        .await
+        .map_err(|err| {
+            format!(
+                "The project's saved values couldn't be read, so it wasn't opened. {}",
+                err
+            )
+        })?;
+    if !decrypted.is_empty() {
+        let path = app_data_dir(&app_handle)?.join(&values_file);
+        if let Ok(project_variables) =
+            parse_or_preserve::<HashMap<String, Value>>(&path, &decrypted)
+        {
+            data.data = project_variables;
+        }
     }
-    {
+    // The project being left is saved as it is at the moment it is replaced, so a change that reached it while this
+    // one loaded, such as from a remote browser, is saved with it.
+    let leaving = {
         let mut project_state = state
             .lock()
             .map_err(|err| format!("get_project_data State failure: {}", err))?;
-        *project_state = data.clone();
+        std::mem::replace(&mut *project_state, data.clone())
     };
+    if !leaving.id.is_empty() {
+        _ = persist_project_data(leaving, &app_handle).await;
+    }
     Ok(data)
 }
 
@@ -435,12 +451,12 @@ fn sort_projects(projects: &mut [Project]) {
 }
 
 /// Example greeting to test interaction from JavaScript to Rust
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn get_projects(state: State<SharedProjects>) -> Result<Vec<Project>, String> {
     let projects = state
         .lock()
@@ -566,15 +582,26 @@ pub(crate) async fn reload_project_files(
     if data.id.is_empty() {
         return Ok(data);
     }
-    let reloaded = task::spawn_blocking(move || reload_files_from_disk(data))
+    let before = (to_json(&data.navigation)?, to_json(&data.variables)?);
+    let mut reloaded = task::spawn_blocking(move || reload_files_from_disk(data))
         .await
         .map_err(|err| format!("{}", err))?;
     let mut project_state = state
         .lock()
         .map_err(|err| format!("reload_project_files State failure: {}", err))?;
     if project_state.id == reloaded.id {
-        project_state.navigation = reloaded.navigation.clone();
-        project_state.variables = reloaded.variables.clone();
+        // A change made while the files were read, such as a page added to the navigation, is newer than what was
+        // read, so it stays, and is what the window is told.
+        if to_json(&project_state.navigation)? == before.0 {
+            project_state.navigation = reloaded.navigation.clone();
+        } else {
+            reloaded.navigation = project_state.navigation.clone();
+        }
+        if to_json(&project_state.variables)? == before.1 {
+            project_state.variables = reloaded.variables.clone();
+        } else {
+            reloaded.variables = project_state.variables.clone();
+        }
     }
     Ok(reloaded)
 }

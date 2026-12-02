@@ -425,7 +425,7 @@ pub(crate) async fn list_processes(
 }
 
 /// Lets go of the process list when the Task Manager closes, so it costs nothing while closed.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn close_task_manager(state: State<'_, TaskManagerState>) -> Result<(), String> {
     state
         .0

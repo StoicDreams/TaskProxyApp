@@ -482,7 +482,7 @@ mod tests {
     }
 
     /// The text and class of each token of a line, without plain runs.
-    fn classed<'a>(line: &'a str, runs: &[(usize, &'static str)]) -> Vec<(String, &'static str)> {
+    fn classed(line: &str, runs: &[(usize, &'static str)]) -> Vec<(String, &'static str)> {
         let units: Vec<u16> = line.encode_utf16().collect();
         let mut at = 0;
         let mut result = Vec::new();
@@ -714,6 +714,9 @@ mod tests {
         assert_eq!(doc.bytes, 2);
     }
 
+    // The lock is held across the wait on purpose: it stands for a long parse, which must not hold up the other
+    // document.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn one_document_parsing_never_holds_up_another() {
         let owner = window_owner("test-locks");

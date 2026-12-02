@@ -317,7 +317,6 @@ async fn run(
     let registry = registry(app)?;
     let installed = registry.enabled(id)?;
     let manifest = registry.manifest(&installed)?;
-    let compiled = compiled(&registry, &installed)?;
     let store = plugin_store(app, id).await?;
     let settings = read_settings(app, id).await?;
     let project = current_project(app);
@@ -330,7 +329,10 @@ async fn run(
     let variables = declared_variables(app, &manifest, &settings.values(project.as_deref()));
     let app_handle = app.clone();
     let context_store = store.clone();
+    // Compiling a plugin the first time it is used takes a while, so it is done on a blocking thread too, not on
+    // one of the async workers every other command shares.
     let result = task::spawn_blocking(move || {
+        let compiled = compiled(&registry, &installed)?;
         let (project_root, repo_path) = project_and_repo(&app_handle);
         let context = Arc::new(CallContext {
             manifest,

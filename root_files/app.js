@@ -25,21 +25,44 @@
     const savedSessionKeys = ['session-theme', 'session-theme-colors'];
     const copyOf = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    /** What changed from `before` to `after`: values set and removed in their `data`, and other fields given whole. */
+    /**
+     * Each synced copy's values as JSON, by key, so a sync turns only the values now into JSON, not the copy's too.
+     * Kept by the copy's `data` object, so a copy replaced elsewhere starts afresh.
+     */
+    const syncedJson = new WeakMap();
+    function jsonOf(data) {
+        let known = syncedJson.get(data);
+        if (!known) syncedJson.set(data, known = new Map());
+        return known;
+    }
+    /**
+     * What changed from `before` to `after`: values set and removed in their `data`, and other fields given whole.
+     * `json` is each value of `after` as JSON, for the copy made from it.
+     */
     function patchFrom(before, after, skipFields = []) {
-        const set = {}, remove = [], fields = {};
+        const set = {}, remove = [], fields = {}, json = new Map();
         const was = before?.data || {}, now = after?.data || {};
-        Object.entries(now).forEach(([key, value]) => { if (value !== undefined && !same(value, was[key])) set[key] = copyOf(value); });
+        const wasJson = jsonOf(was);
+        Object.entries(now).forEach(([key, value]) => {
+            if (value === undefined) return;
+            const text = JSON.stringify(value);
+            json.set(key, text);
+            let old = wasJson.get(key);
+            if (old === undefined && key in was) wasJson.set(key, old = JSON.stringify(was[key]));
+            if (text !== old) set[key] = text === undefined ? value : JSON.parse(text);
+        });
         Object.keys(was).forEach(key => { if (now[key] === undefined) remove.push(key); });
         Object.entries(after || {}).forEach(([key, value]) => {
             if (key !== 'data' && !skipFields.includes(key) && !same(value, before?.[key])) fields[key] = copyOf(value);
         });
-        return Object.keys(set).length || remove.length || Object.keys(fields).length ? { set, remove, fields } : null;
+        return Object.keys(set).length || remove.length || Object.keys(fields).length ? { set, remove, fields, json } : null;
     }
     function applyPatch(target, patch) {
         target.data ??= {};
-        (patch.remove || []).forEach(key => delete target.data[key]);
-        Object.entries(patch.set || {}).forEach(([key, value]) => { target.data[key] = copyOf(value); });
+        // What is known of these values as JSON no longer holds.
+        const known = syncedJson.get(target.data);
+        (patch.remove || []).forEach(key => { delete target.data[key]; known?.delete(key); });
+        Object.entries(patch.set || {}).forEach(([key, value]) => { target.data[key] = copyOf(value); known?.delete(key); });
         Object.entries(patch.fields || {}).forEach(([key, value]) => {
             if (!['data', 'id', 'path'].includes(key)) target[key] = copyOf(value);
         });
@@ -51,15 +74,34 @@
     function sendPatch(scope, data, errHandler) {
         const isProject = scope === 'project';
         const base = isProject ? (syncedCopy.project?.id === data.id ? syncedCopy.project : null) : syncedCopy.app;
-        const patch = patchFrom(base, data, isProject ? ['id', 'path'] : []);
-        if (!patch) return Promise.resolve(isProject ? 'Project data synced' : 'App Data Synced');
-        const sent = copyOf(data);
+        const found = patchFrom(base, data, isProject ? ['id', 'path'] : []);
+        if (!found) return Promise.resolve(isProject ? 'Project data synced' : 'App Data Synced');
+        const { json, ...patch } = found;
+        // The synced copy is the last one with this change made to it, rather than a copy of all of the data, which
+        // took time that grew with every value kept, drafts included.
+        let sent;
+        if (base) {
+            sent = { ...base, ...patch.fields, data: { ...base.data } };
+            patch.remove.forEach(key => delete sent.data[key]);
+            Object.assign(sent.data, patch.set);
+        } else {
+            sent = copyOf(data);
+        }
+        syncedJson.set(sent.data, json);
         syncedCopy[scope] = sent;
         const sending = isProject
             ? tauri.core.invoke('patch_project_data', { id: data.id, patch, screen: screenId })
             : tauri.core.invoke('patch_app_data', { patch, screen: screenId });
         return sending
-            .then(() => isProject ? 'Project data synced' : 'App Data Synced')
+            .then(rev => {
+                // Rust drops a change for a project that is no longer open, as when the computer opened another while a
+                // browser still showed this one. It isn't synced, so it is sent again next time, and said.
+                if (isProject && rev === 0) {
+                    if (syncedCopy[scope] === sent) syncedCopy[scope] = base;
+                    return errHandler(`Changes to ${data.name || 'this project'} weren't saved, because another project is open on the computer now. Open it again to save them.`);
+                }
+                return isProject ? 'Project data synced' : 'App Data Synced';
+            })
             .catch(err => {
                 // Sent again with the next sync.
                 if (syncedCopy[scope] === sent) syncedCopy[scope] = base;
@@ -519,7 +561,8 @@
             getBranches: (repo, err) => invokeGit('get_git_branches', { repo }, err),
             switchBranch: (repo, branch, err) => invokeGit('git_switch_branch', { repo, branch }, err),
             createBranch: (repo, branch, baseBranch, err) => invokeGit('git_create_branch', { repo, branch, baseBranch }, err),
-            deleteBranch: (repo, branch, err) => invokeGit('git_delete_branch', { repo, branch }, err),
+            /** Deletes a branch. A local one with commits no other branch has is refused, unless `force`. */
+            deleteBranch: (repo, branch, err, force) => invokeGit('git_delete_branch', { repo, branch, force: !!force }, err),
             mergeBranch: (repo, branch, err) => invokeGit('git_merge_branch', { repo, branch }, err),
             pull: (repo, err, project) => invokeGit('git_pull', project ? { repo, project } : { repo }, err),
             pullOverwrite: (repo, err) => invokeGit('git_pull_overwrite', { repo }, err),
@@ -532,7 +575,8 @@
             stash: (repo, message, err) => invokeGit('git_stash', { repo, message }, err),
             stashPop: (repo, err) => invokeGit('git_stash_pop', { repo }, err),
             restoreFile: (repo, file, err) => invokeGit('git_restore_file', { repo, file }, err),
-            restoreAll: (repo, err) => invokeGit('git_restore_all', { repo }, err),
+            /** Discards every change in a repo, except `kept`: the files, by their path in the repo, always left out of commits. */
+            restoreAll: (repo, err, kept) => invokeGit('git_restore_all', { repo, kept: kept || [] }, err),
             deleteFile: (repo, file, err) => invokeGit('git_delete_file', { repo, file }, err),
             // The Ignore tab's .gitignore files. Each takes the repo's folder and the file's path from its root.
             listGitignores: (repo, err) => invokeGit('git_list_gitignores', { repo }, err),
@@ -1244,12 +1288,21 @@
             async _start(id, scriptContent, args, inSeparateWindow, queue, isPageScript, displayScript, project) {
                 this.ensureListeners();
                 const other = project && this.otherProject(project.id) ? project : null;
-                const started = await webui.proxy.terminal.run({
+                const run = () => webui.proxy.terminal.run({
                     terminalId: id, scriptContent, args: args || [], inSeparateWindow: !!inSeparateWindow,
                     cols: this.viewSize?.cols ?? null, rows: this.viewSize?.rows ?? null,
                     ...(other ? { project: other.path } : {}),
                     queue: !!queue, isPageScript: !!isPageScript, ...(displayScript !== undefined ? { displayScript } : {}),
                 });
+                let started;
+                try {
+                    started = await run();
+                } catch (err) {
+                    // Rust runs a project's own script files only once the project is trusted: asked here, then again.
+                    if (other || !/before running its scripts/.test(`${err}`)) throw err;
+                    if (!await webui.proxy.confirmProjectScript(scriptContent)) throw 'Cancelled: the project isn\'t trusted to run its scripts.';
+                    started = await run();
+                }
                 if (started?.run) this.applyRun(started.run);
                 return started || { result: 'Started', run: null };
             },
@@ -1483,13 +1536,23 @@
         };
         webui._appSettings.isDesktopApp = true;
         webui.proxy = new Tauri();
-        tauri.event.listen('webui-isclosing', event => webui.isclosing(event.payload));
+        // Closing: what this window changed and hasn't sent yet, such as a setting changed a moment ago or a draft
+        // still being typed, is sent before Rust saves, then Rust is told it can (services wait for close_ready).
+        tauri.event.listen('webui-isclosing', async event => {
+            webui.isclosing(event.payload);
+            try {
+                window.dispatchEvent(new CustomEvent('taskproxy-closing'));
+                await Promise.allSettled([webui.proxy.syncAppData(() => undefined), webui.proxy.syncProjectData(() => undefined)]);
+            } finally {
+                tauri.core.invoke('close_ready').catch(() => undefined);
+            }
+        });
         // Rust keeps the runs, so a window that reloads still shows what is running and what it wrote.
         webui.proxy.terminalHelpers.ensureListeners();
         // A failure has already been shown. Carrying on with blank data could overwrite what was saved.
-        let data = await webui.proxy.getAppData();
+        // Asked together, since neither waits on the other.
+        let [data, version] = await Promise.all([webui.proxy.getAppData(), webui.proxy.getVersion()]);
         if (!data) return;
-        let version = await webui.proxy.getVersion();
         if (version) data.data['app-version'] = `v${version}`;
         webui.taskProxyData = data;
         syncedCopy.app = copyOf(data);
@@ -1754,7 +1817,10 @@
             hideLoading();
         }
     }
+    /** Signals that only tell this screen's components to draw again: nothing to keep, so never sent to Rust. */
+    const signalKeys = ['app-terminal-refresh'];
     async function handleUpdatedAppData(appData, changes) {
+        if (signalKeys.includes(changes?.property)) return;
         let myId = webui.uuid();
         let oldId = queueId;
         queueId = myId;
@@ -1765,6 +1831,7 @@
             delete webui.taskProxyData.data[cleared];
         }
         Object.keys(appData).forEach((key) => {
+            if (signalKeys.includes(key)) return;
             if (
                 key.startsWith("app-") ||
                 key.startsWith("session-") ||
@@ -2416,11 +2483,16 @@ function drawIconPreview(container, text) {
  */
 function sanitizeProjectHtml(dirty, { mediaBase, mediaFrom } = {}) {
     if (typeof dirty !== 'string') return '';
-    const blockedTags = new Set(['script', 'iframe', 'object', 'embed', 'base', 'head', 'link', 'meta', 'applet', 'frame', 'frameset', 'style', 'animate', 'animatetransform', 'animatemotion', 'set']);
+    // Tags whose content is parsed differently than it reads, which lets markup that looked like text become
+    // markup once the result is parsed again, are dropped with the rest.
+    const blockedTags = new Set(['script', 'iframe', 'object', 'embed', 'base', 'head', 'link', 'meta', 'applet', 'frame', 'frameset', 'style', 'animate', 'animatetransform', 'animatemotion', 'set', 'noscript', 'noembed', 'noframes', 'xmp', 'plaintext', 'listing', 'form', 'portal']);
     const urlAttributes = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'data', 'poster', 'background']);
     const unsafeUrl = /^(javascript|vbscript|data:text\/html)/;
     const mediaTags = new Set(['img', 'video', 'audio', 'source']);
-    const doc = new DOMParser().parseFromString(dirty.replace(/\0/g, ''), 'text/html');
+    // Web UI writes data-* attributes into the app's data. A project's content may set its own values, never the
+    // app's own state (app-*, session-*) such as which projects are trusted, nor the page shown.
+    const appKey = /(^|[\s|:,;])(app|session)-|(^|[\s|:,;])page-path\b/i;
+    const writesData = new Set(['data-bind', 'data-trigger', 'data-default', 'data-state', 'data-subscribe', 'data-toggleclass', 'data-setattr', 'data-toggleattr']);
     const clean = (node) => {
         Array.from(node.childNodes).forEach(child => {
             if (child.nodeType === Node.COMMENT_NODE) {
@@ -2435,7 +2507,8 @@ function sanitizeProjectHtml(dirty, { mediaBase, mediaFrom } = {}) {
             Array.from(child.attributes).forEach(attr => {
                 const name = attr.name.toLowerCase();
                 const value = attr.value.replace(/[\s\x00-\x1f]+/g, '').toLowerCase();
-                if (name.startsWith('on') || name === 'srcdoc' || (urlAttributes.has(name) && unsafeUrl.test(value))) {
+                const appData = /^data-(app|session)-/.test(name) || name === 'data-page-path' || (writesData.has(name) && appKey.test(attr.value));
+                if (name.startsWith('on') || name === 'srcdoc' || appData || (urlAttributes.has(name) && unsafeUrl.test(value))) {
                     child.removeAttribute(attr.name);
                 }
             });
@@ -2450,7 +2523,24 @@ function sanitizeProjectHtml(dirty, { mediaBase, mediaFrom } = {}) {
             clean(child);
         });
     };
-    clean(doc.body);
-    return doc.body.innerHTML;
+    // What is cleaned is parsed again where it is used, and markup can change meaning on a second parse. Cleaning
+    // until the result stays the same means what is used is what was checked.
+    let html = dirty.replace(/\0/g, '');
+    for (let pass = 0; pass < 4; pass++) {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        clean(doc.body);
+        const next = doc.body.innerHTML;
+        if (next === html) return next;
+        html = next;
+    }
+    return '';
+}
+/**
+ * Project text, such as a page, with the app's own values left out of its {PLACEHOLDERS}: a page may show its
+ * project's and the global variables, but never app state such as which projects are trusted, which a page could
+ * send away in an image's address.
+ */
+function withoutAppTokens(text) {
+    return `${text ?? ''}`.replace(/\{((?:APP|SESSION)_[A-Z0-9_]*|PAGE_PATH)\}/g, '&#123;$1&#125;');
 }
 

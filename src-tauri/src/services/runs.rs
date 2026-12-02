@@ -9,6 +9,7 @@
 
 use crate::prelude::*;
 use crate::services::script_api;
+use crate::services::secrets;
 use crate::services::terminal_controller::{
     self, ProcessMap, ScriptStarted, TerminalManager, script_key, script_project,
 };
@@ -606,16 +607,32 @@ struct TerminalData {
     data: String,
 }
 
+/// A run as a remote device is sent it: secret values in its script and arguments, as a favorite's parameters
+/// can hold, replaced by `***`.
+pub(crate) fn info_for_devices(info: &RunInfo, secrets: &[String]) -> RunInfo {
+    let mut shown = info.clone();
+    shown.script = secrets::redact_text(&info.script, secrets);
+    shown.args = info
+        .args
+        .iter()
+        .map(|arg| secrets::redact_text(arg, secrets))
+        .collect();
+    shown
+}
+
 fn emit_changed(app: &AppHandle, info: &RunInfo) {
-    crate::remote::hub::broadcast(
-        app,
-        "run-changed",
-        RunChanged {
-            project_id: info.project_id.clone(),
-            terminal_id: info.id.clone(),
-            run: Some(info.clone()),
-        },
-    );
+    let changed = RunChanged {
+        project_id: info.project_id.clone(),
+        terminal_id: info.id.clone(),
+        run: Some(info.clone()),
+    };
+    let for_devices = || {
+        let secrets = secrets::known_values_now(app);
+        let mut shown = changed.clone();
+        shown.run = shown.run.map(|run| info_for_devices(&run, &secrets));
+        serde_json::to_value(shown).ok()
+    };
+    crate::remote::hub::broadcast_redacted(app, "run-changed", changed.clone(), for_devices);
 }
 
 fn emit_removed(app: &AppHandle, project_id: &str, terminal_id: &str) {
@@ -637,17 +654,20 @@ pub(crate) fn output(app: &AppHandle, project_id: &str, terminal_id: &str, run: 
         Err(_) => None,
     };
     if let Some(seq) = seq {
-        crate::remote::hub::broadcast(
-            app,
-            "terminal-data",
-            TerminalData {
-                project_id: project_id.into(),
-                terminal_id: terminal_id.into(),
-                run,
-                seq,
-                data,
-            },
-        );
+        let batch = TerminalData {
+            project_id: project_id.into(),
+            terminal_id: terminal_id.into(),
+            run,
+            seq,
+            data,
+        };
+        // A script can print a secret it was given, which a remote device must never see.
+        let for_devices = || {
+            let mut redacted = batch.clone();
+            redacted.data = secrets::redact_text(&batch.data, &secrets::known_values_now(app));
+            serde_json::to_value(redacted).ok()
+        };
+        crate::remote::hub::broadcast_redacted(app, "terminal-data", batch.clone(), for_devices);
     }
 }
 
@@ -814,6 +834,43 @@ pub(crate) struct RunStarted {
 }
 
 /// Runs a script in a terminal of the open project, or of the saved project at `project`. With `queue`, it
+/// Refuses to run one of a project's own script files until the project is trusted: a project's files can come from
+/// anywhere, and a script can do anything the user can. A terminal named otherwise runs what the user typed or what
+/// Task Proxy itself wrote, which needs no trust.
+pub(crate) fn require_trusted_file(
+    app: &AppHandle,
+    target: &RunTarget,
+    terminal_id: &str,
+) -> Result<(), String> {
+    let root = PathBuf::from(&target.project_path);
+    let is_file = terminal_id != "live"
+        && safe_relative_path(terminal_id).is_ok_and(|relative| {
+            let file = root.join(relative);
+            file.is_file() && ensure_inside_root(&root, &file).is_ok()
+        });
+    if is_file {
+        require_trusted(app, target)?;
+    }
+    Ok(())
+}
+
+/// Refuses to run anything from a project that isn't trusted.
+pub(crate) fn require_trusted(app: &AppHandle, target: &RunTarget) -> Result<(), String> {
+    let trusted = app
+        .state::<SharedAppData>()
+        .lock()
+        .map(|data| crate::services::page_scripts::is_trusted(&data.data, &target.project_path))
+        .unwrap_or(false);
+    if trusted {
+        Ok(())
+    } else {
+        Err(format!(
+            "Trust {} before running its scripts.",
+            target.project_name
+        ))
+    }
+}
+
 /// waits for whatever is running in that project to end.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -834,6 +891,7 @@ pub(crate) async fn run_script(
     display_script: Option<String>,
 ) -> Result<RunStarted, String> {
     let target = run_target(&project_state, &projects, project.as_deref())?;
+    require_trusted_file(&app_handle, &target, &terminal_id)?;
     let request = RunRequest {
         terminal_id,
         script_content,
@@ -904,13 +962,13 @@ pub(crate) async fn run_and_wait(
 }
 
 /// Every terminal that has run, in every project. Output comes from `get_run_output`.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn get_runs(runs: State<'_, Runs>) -> Result<Vec<RunInfo>, String> {
     Ok(runs.lock()?.list())
 }
 
 /// A terminal's output after batch `since` of run `run`, or all that is kept.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn get_run_output(
     runs: State<'_, Runs>,
     project_state: State<'_, CurrentProject>,
@@ -925,7 +983,7 @@ pub(crate) fn get_run_output(
 
 /// Asks a run to stop: Ctrl+C for a script in a terminal, then forced after a few seconds, or forced straight
 /// away for one without a terminal. Returns once it has been asked.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn stop_run(
     app_handle: AppHandle,
     runs: State<'_, Runs>,
@@ -1023,7 +1081,7 @@ pub(crate) async fn kill_all_scripts(
 }
 
 /// Empties a terminal's output, on every screen.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn clear_run_output(
     app_handle: AppHandle,
     runs: State<'_, Runs>,
@@ -1039,7 +1097,7 @@ pub(crate) fn clear_run_output(
 }
 
 /// Forgets a terminal that is not running. Returns whether it was removed.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn remove_run(
     app_handle: AppHandle,
     runs: State<'_, Runs>,
@@ -1056,7 +1114,7 @@ pub(crate) fn remove_run(
 }
 
 /// Forgets every page script in the open project that is not running. Returns how many were removed.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn remove_finished_page_scripts(
     app_handle: AppHandle,
     runs: State<'_, Runs>,

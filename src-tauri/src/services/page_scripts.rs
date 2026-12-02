@@ -155,15 +155,29 @@ pub(crate) struct Values<'a> {
     pub global: &'a HashMap<String, Value>,
 }
 
+/// Where a value was found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Scope {
+    Override,
+    Page,
+    Project,
+    Global,
+}
+
 impl Values<'_> {
     /// A variable's value, from the first scope that has it: the page, then the project, then global, as each is
     /// switched on. A scope that has it, even as empty, hides the scopes after it.
     pub(crate) fn lookup(&self, name: &str) -> Option<&Value> {
+        self.lookup_scope(name).map(|(value, _)| value)
+    }
+
+    /// A variable's value, as `lookup` finds it, with the scope it came from.
+    pub(crate) fn lookup_scope(&self, name: &str) -> Option<(&Value, Scope)> {
         if never_filled(name) {
             return None;
         }
         if let Some(value) = self.overrides.and_then(|overrides| overrides.get(name)) {
-            return Some(value);
+            return Some((value, Scope::Override));
         }
         // A page value that is a secret's marker stands for the project or global value it was copied from.
         if scope_enabled(self.global, PAGE_ENABLED)
@@ -172,15 +186,15 @@ impl Values<'_> {
                 .get(name)
                 .filter(|value| !secrets::is_marker(value))
         {
-            return Some(value);
+            return Some((value, Scope::Page));
         }
         if scope_enabled(self.global, PROJECT_ENABLED)
             && let Some(value) = self.project.get(name)
         {
-            return Some(value);
+            return Some((value, Scope::Project));
         }
         if scope_enabled(self.global, GLOBAL_ENABLED) {
-            return self.global.get(name);
+            return self.global.get(name).map(|value| (value, Scope::Global));
         }
         None
     }
@@ -286,28 +300,107 @@ pub(crate) fn is_trusted(global: &HashMap<String, Value>, path: &str) -> bool {
 struct Current {
     path: String,
     project: HashMap<String, Value>,
+    /// The project's variable definitions, which say which of its variables are secret.
+    definitions: Vec<String>,
     global: HashMap<String, Value>,
 }
 
+/// The values `script` can be filled with, from the open project and app data: only its own variables, the scope
+/// switches, and the trusted projects. Copying all the data, unsaved drafts included, for each script on a page made
+/// showing a page slow, and held both locks while it copied.
 fn current_values(
     project_state: &CurrentProject,
     app_state: &SharedAppData,
+    script: &str,
 ) -> Result<Current, String> {
-    let project = project_state
-        .lock()
-        .map_err(|err| format!("State failure: {}", err))?;
-    let app = app_state
-        .lock()
-        .map_err(|err| format!("State failure: {}", err))?;
+    let names = script_variables(script);
+    let pick = |data: &HashMap<String, Value>, extra: &[&str]| -> HashMap<String, Value> {
+        names
+            .iter()
+            .map(String::as_str)
+            .chain(extra.iter().copied())
+            .filter_map(|name| {
+                data.get(name)
+                    .map(|value| (name.to_string(), value.clone()))
+            })
+            .collect()
+    };
+    let (path, project, definitions) = {
+        let project = project_state
+            .lock()
+            .map_err(|err| format!("State failure: {}", err))?;
+        (
+            project.path.clone(),
+            pick(&project.data, &[]),
+            project.variables.clone(),
+        )
+    };
+    let global = {
+        let app = app_state
+            .lock()
+            .map_err(|err| format!("State failure: {}", err))?;
+        pick(
+            &app.data,
+            &[
+                PAGE_ENABLED,
+                PROJECT_ENABLED,
+                GLOBAL_ENABLED,
+                TRUSTED_PROJECTS,
+            ],
+        )
+    };
     Ok(Current {
-        path: project.path.clone(),
-        project: project.data.clone(),
-        global: app.data.clone(),
+        path,
+        project,
+        definitions,
+        global,
     })
 }
 
+/// Whether `script` is one of the PowerShell blocks on a page saved in the project, as the page handler finds them.
+/// A remote browser may only run those.
+pub(crate) fn page_has_block(root: &Path, script: &str) -> bool {
+    let normal = |text: &str| text.replace("\r\n", "\n");
+    let wanted = normal(script);
+    if wanted.trim().is_empty() {
+        return false;
+    }
+    let block = Regex::new(r"(?i)```(?:powershell|pwsh|ps1)\b[^\n]*\n([\s\S]*?)```").unwrap();
+    let Ok(pages) = fs::read_dir(root.join(".taskproxy").join("pages")) else {
+        return false;
+    };
+    pages.flatten().any(|page| {
+        let path = page.path();
+        path.extension().is_some_and(|extension| extension == "md")
+            && ensure_inside_root(root, &path).is_ok()
+            && fs::read_to_string(&path).is_ok_and(|text| {
+                let text = normal(&text);
+                block.captures_iter(&text).any(|found| found[1] == wanted)
+            })
+    })
+}
+
+/// The values `values` fills into `script` that are secret: any from the global variables, and the project's secret
+/// variables and tokens, which run output must never show a remote browser.
+pub(crate) fn secret_fills(
+    script: &str,
+    values: &Values,
+    project_definitions: &[String],
+) -> Vec<String> {
+    let secret = secrets::secret_keys(project_definitions, &[]);
+    script_variables(script)
+        .into_iter()
+        .filter_map(|name| {
+            let (value, scope) = values.lookup_scope(&name)?;
+            let is_secret =
+                scope == Scope::Global || (scope == Scope::Project && secret.contains(&name));
+            if is_secret { value_text(value) } else { None }
+        })
+        .collect()
+}
+
 /// A page's script with the values it would run with, masked, for showing.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn page_script_preview(
     project_state: State<'_, CurrentProject>,
     app_state: State<'_, SharedAppData>,
@@ -316,7 +409,7 @@ pub(crate) fn page_script_preview(
 ) -> Result<String, String> {
     let Current {
         project, global, ..
-    } = current_values(&project_state, &app_state)?;
+    } = current_values(&project_state, &app_state, &script)?;
     let page = page_values.unwrap_or_default();
     Ok(fill_script(
         &script,
@@ -351,8 +444,9 @@ pub(crate) async fn run_page_script(
     let Current {
         path,
         project,
+        definitions,
         global,
-    } = current_values(&project_state, &app_state)?;
+    } = current_values(&project_state, &app_state, &script)?;
     if path.is_empty() {
         return Err(String::from("Project not loaded."));
     }
@@ -368,6 +462,7 @@ pub(crate) async fn run_page_script(
         project: &project,
         global: &global,
     };
+    secrets::remember_filled(secret_fills(&script, &values, &definitions));
     let request = RunRequest {
         terminal_id,
         script_content: fill_script(&script, &values, false),
@@ -387,6 +482,47 @@ pub(crate) async fn run_page_script(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_blocks_saved_on_a_page_count_as_the_projects_own() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pages = dir.path().join(".taskproxy/pages");
+        fs::create_dir_all(&pages).unwrap();
+        fs::write(
+            pages.join("a.md"),
+            "# Page\r\n\r\n```powershell\r\nWrite-Host 'hi'\r\n```\r\n",
+        )
+        .unwrap();
+        fs::write(
+            pages.join("notes.txt"),
+            "```powershell\nRemove-Item ~\n```\n",
+        )
+        .unwrap();
+        assert!(page_has_block(dir.path(), "Write-Host 'hi'\n"));
+        assert!(page_has_block(dir.path(), "Write-Host 'hi'\r\n"));
+        assert!(!page_has_block(dir.path(), "Write-Host 'hi'; calc\n"));
+        assert!(!page_has_block(dir.path(), "Remove-Item ~\n"));
+        assert!(!page_has_block(dir.path(), "   "));
+    }
+
+    #[test]
+    fn secret_fills_are_the_global_values_and_the_projects_secrets() {
+        let page = Map::new();
+        let project = map(
+            json!({ "api_key": "project-secret", "color": "blue-color", "git_pat": "ghp_token" }),
+        );
+        let global = map(json!({ "deploy": "global-secret" }));
+        let values = Values {
+            overrides: None,
+            page: &page,
+            project: &project,
+            global: &global,
+        };
+        let script = "$api_key = ''\n$color = ''\n$deploy = ''\n$git_pat = ''";
+        let mut found = secret_fills(script, &values, &["api_key|secret|".into()]);
+        found.sort();
+        assert_eq!(found, vec!["ghp_token", "global-secret", "project-secret"]);
+    }
 
     fn map(value: Value) -> HashMap<String, Value> {
         serde_json::from_value(value).unwrap()

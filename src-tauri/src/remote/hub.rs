@@ -46,6 +46,28 @@ pub(crate) fn broadcast_redacted<S: Serialize + Clone>(
     }
 }
 
+/// As `broadcast_redacted`, leaving out the desktop window labeled `except`, which sent the change and has it
+/// already: sending a large change back, such as a page draft, only to be parsed and dropped, slowed typing.
+pub(crate) fn broadcast_redacted_except<S: Serialize + Clone>(
+    app: &AppHandle,
+    event: &str,
+    payload: S,
+    for_browsers: impl FnOnce() -> Option<Value>,
+    except: &str,
+) {
+    let _ = app.emit_filter(event, payload, |target| match target {
+        tauri::EventTarget::WebviewWindow { label }
+        | tauri::EventTarget::Webview { label }
+        | tauri::EventTarget::Window { label } => label != except,
+        _ => true,
+    });
+    if has_browsers(app)
+        && let Some(payload) = for_browsers()
+    {
+        to_browsers(app, event, payload);
+    }
+}
+
 fn to_browsers(app: &AppHandle, event: &str, payload: Value) {
     if !BROWSER_EVENTS.contains(&event) {
         return;

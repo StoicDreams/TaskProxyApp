@@ -29,7 +29,7 @@
         return mediaBaseLoad;
     }
     function pageHtml(markdown) {
-        return sanitizeProjectHtml(webui.applyAppDataToContent(markdown), { mediaBase, mediaFrom: PAGES_FOLDER });
+        return sanitizeProjectHtml(webui.applyAppDataToContent(withoutAppTokens(markdown)), { mediaBase, mediaFrom: PAGES_FOLDER });
     }
     /**
      * Works out a segment's type and text from its markdown. `exact` is true when the markdown is
@@ -105,8 +105,19 @@
         /** Shows the editor's markdown as it will look, while editing. */
         showLive() {
             const t = this;
+            clearTimeout(t._liveTimer);
+            t._liveTimer = 0;
             if (!t._isEditing) return;
             t._content.setHtml(pageHtml(t.buildFinalMarkdown()));
+        },
+        /**
+         * Shows the preview once typing pauses briefly. Parsing, cleaning and drawing the whole segment on every key
+         * made typing in a long segment lag.
+         */
+        showLiveSoon() {
+            const t = this;
+            clearTimeout(t._liveTimer);
+            t._liveTimer = setTimeout(() => t.showLive(), 120);
         },
         /**
          * Writes this segment with AI from what the user asked, with the whole page as context, into the editor. Undo
@@ -174,7 +185,7 @@
             t._type.setOptions(TYPES);
             t.setMarkdown(t.dataset.markdown || '');
             const liveUpdate = () => {
-                t.showLive();
+                t.showLiveSoon();
                 t.showChanged();
             };
             t._ai.action = args => t.writeWithAi(args);

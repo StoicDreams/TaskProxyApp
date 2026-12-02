@@ -444,6 +444,12 @@
     // hears the projects opened after it.
     if (unsavedDrafts.values().length && webui.proxy?.projects?.isLoaded) saveUnsavedDrafts({ atLoad: true });
     const minPanesHeight = 360;
+    /** The server a token is for, saved beside it in the same scope (services/git_controller.rs). */
+    const PAT_HOST_KEY = 'git_pat_host';
+    /** A server name as typed, without an address's scheme, path, or a trailing dot, in lower case. */
+    function patHost(text) {
+        return `${text ?? ''}`.trim().toLowerCase().replace(/^[a-z]+:\/\//, '').split(/[/?#]/)[0].replace(/\.$/, '');
+    }
     const includeStates = { include: '1', exclude: '0', ignore: '2' };
     const includeTitle = 'Include: commit this file. Exclude: leave it out of this commit. Ignore: always leave it out.';
     const changeClasses = { Modify: 'modify', Add: 'add', Delete: 'delete', Conflict: 'conflict' };
@@ -651,6 +657,7 @@
             t._lineStats = new Map();
             t._branchTable = t.template.querySelector('#branch-table');
             t._inputPat = t.template.querySelector('#input-git-pat');
+            t._inputPatHost = t.template.querySelector('#input-git-pat-host');
             t._dropdownPatScope = t.template.querySelector('#dropdown-pat-scope');
             t._btnSavePat = t.template.querySelector('#btn-save-pat');
             t._btnDeletePat = t.template.querySelector('#btn-delete-pat');
@@ -1180,16 +1187,22 @@
                 }
                 await t.restoreMessage();
                 t.loadBeforeCommit();
-                await t.loadBranches();
+                // The changes don't wait on the branches, so both load at once.
                 t.loadRepoChanges();
+                await t.loadBranches();
             }
         },
         async loadBranches() {
             let t = this;
             let repo = t._repos.value;
             if (repo === undefined) return;
+            const load = t._branchesLoad = (t._branchesLoad || 0) + 1;
+            const project = webui.projectData?.path;
             await whenProxyReady();
             let branchInfo = await webui.proxy.git.getBranches(repo, msg => t.setAlert(msg));
+            // Another repo or project was chosen while this one loaded: its branches would show, and be acted on, as
+            // the other repo's.
+            if (load !== t._branchesLoad || repo !== t._repos.value || project !== webui.projectData?.path || !t.isConnected) return;
             if (branchInfo && branchInfo.branches) {
                 t._branchList = branchInfo.branches;
                 t._currentBranch = branchInfo.currentBranch;
@@ -1242,13 +1255,22 @@
             if (projPat) {
                 t._inputPat.placeholder = projPat.length > 5 ? `${projPat.substring(0,3)}***${projPat.substring(projPat.length-3)}` : projPat;
                 t._dropdownPatScope.value = 'Project';
+                t.showPatHost(webui.projectData.data[PAT_HOST_KEY]);
             } else if (globPat) {
                 t._inputPat.placeholder = globPat.length > 5 ? `${globPat.substring(0,3)}***${globPat.substring(globPat.length-3)}` : globPat;
                 t._dropdownPatScope.value = 'Global';
+                t.showPatHost(webui.taskProxyData.data[PAT_HOST_KEY]);
             } else {
                 t._inputPat.placeholder = undefined;
+                t.showPatHost('');
             }
             t.refreshActions();
+        },
+        /** Shows the server the saved token is for. */
+        showPatHost(host) {
+            const t = this;
+            if (typeof t._inputPatHost?.setValue === 'function') t._inputPatHost.setValue(host || '');
+            else if (t._inputPatHost) t._inputPatHost.value = host || '';
         },
         /** Keep remote status current without a network call on every refresh. */
         async autoFetch(repo) {
@@ -1378,12 +1400,16 @@
             let t = this;
             let repo = t._repos.value;
             if (repo === undefined) return;
+            const load = t._remoteLoad = (t._remoteLoad || 0) + 1;
+            const project = webui.projectData?.path;
             t._valSyncStatus.innerHTML = '<em>Checking remote sync status...</em>';
             t.loadExistingPat();
             await whenProxyReady();
             // Called after changes load and after every fetch, pull, and push, so the Repo list's counts follow.
             t.loadRepoStatus();
             let status = await webui.proxy.git.getRemoteStatus(repo, msg => t.setAlert(msg));
+            // Another repo or project was chosen while this one loaded.
+            if (load !== t._remoteLoad || repo !== t._repos.value || project !== webui.projectData?.path || !t.isConnected) return;
             if (!status) {
                 t._valSyncStatus.innerHTML = badge('danger', '<em>Failed to retrieve remote status.</em>');
                 return;
@@ -1441,6 +1467,11 @@
                 await t.loadFilePreview(changeDetail, fullFilePath, request);
                 return;
             }
+            // The file is read while its diff is worked out, rather than after: neither waits on the other.
+            let readError = null;
+            const reading = changeDetail.change !== 'Delete'
+                ? webui.proxy.getProjectFile(fullFilePath, err => { readError = `${err}`; })
+                : null;
             data.fileDiff = changeDetail.change !== 'Add' ? await webui.proxy.git.getFileDiff(changeDetail.repo, changeDetail.fileName, showError) : '';
             if (t._diffRequest !== request) return;
             data.isCompare = data.fileDiff !== undefined && changeDetail.change !== 'Add' && changeDetail.change !== 'Delete';
@@ -1465,8 +1496,7 @@
                     data.fileContent = '';
                 }
             } else {
-                let readError = null;
-                data.fileContent = await webui.proxy.getProjectFile(fullFilePath, err => { readError = `${err}`; });
+                data.fileContent = await reading;
                 if (t._diffRequest !== request) return;
                 // Git can call a file text that is not valid UTF-8, and only reading it shows that. A file too large
                 // to read as text is previewed too, which loads only what it shows.
@@ -1488,6 +1518,23 @@
                 t.setRenderable(changeDetail.fileName, data.fileContent);
             }
             t._fileName.innerHTML = changeDetail.display;
+        },
+        /** A branch with commits no other branch has is deleted only once the user says so, knowing they are lost. */
+        confirmUnmergedDelete(repo, branch, why) {
+            const t = this;
+            webui.dialog({
+                title: 'Delete Unmerged Branch?',
+                content: `<p>${webui.escapeForHTML(why)}</p>${dangerNote('Its commits can only be found again through Git\'s reflog, and only for a while.', true)}`,
+                confirm: 'Delete Anyway',
+                cancel: 'Keep Branch',
+                onconfirm: async (data, content) => {
+                    const result = await webui.proxy.git.deleteBranch(repo, branch, msg => content.alert(webui.escapeForHTML(`${msg}`)), true);
+                    if (!result) return false;
+                    t.setAlert(result, 'success');
+                    await t.loadBranches();
+                    return true;
+                },
+            }).catch(() => undefined);
         },
         /** Shows Open in Files for the file shown, or hides it with none. */
         setOpenInFiles(path) {
@@ -1860,9 +1907,10 @@
                 await webui.wait(20);
                 await t.restoreMessage();
                 t.loadBeforeCommit();
-                await t.loadBranches();
+                // The changes don't wait on the branches, so both load at once.
                 t.loadRepoChanges();
                 t.loadIgnoreFiles();
+                await t.loadBranches();
             });
             t._ignoreFile.addEventListener('change', () => {
                 const next = t._ignoreFile.value;
@@ -1956,7 +2004,16 @@
                         confirm: 'Delete',
                         cancel: 'Cancel',
                         onconfirm: async (data, content) => {
-                            let result = await webui.proxy.git.deleteBranch(repo, targetBranch, msg => content.alert(webui.escapeForHTML(`${msg}`)));
+                            let unmerged = null;
+                            let result = await webui.proxy.git.deleteBranch(repo, targetBranch, msg => {
+                                if (/isn't merged/.test(`${msg}`)) unmerged = `${msg}`;
+                                else content.alert(webui.escapeForHTML(`${msg}`));
+                            });
+                            if (unmerged) {
+                                // Asked again, with what would be lost, once this dialog has closed.
+                                setTimeout(() => t.confirmUnmergedDelete(repo, targetBranch, unmerged), 0);
+                                return true;
+                            }
                             if (result) {
                                 t.setAlert(result, 'success');
                                 await t.loadBranches();
@@ -1974,12 +2031,15 @@
                     title: 'Revert All Changes',
                     content: `
                         <p>Are you sure you want to discard <strong>all</strong> uncommitted changes in this repository?</p>
-                        ${dangerNote('This action cannot be undone. All modified tracked files and untracked additions will be deleted.', true)}
+                        ${dangerNote('This action cannot be undone. All modified tracked files and untracked additions will be deleted. Files you always leave out of commits, and other repositories inside this one, are kept.', true)}
                     `,
                     confirm: 'Revert All',
                     cancel: 'Cancel',
                     onconfirm: async (data, content) => {
-                        let result = await webui.proxy.git.restoreAll(repo, msg => content.alert(webui.escapeForHTML(`${msg}`)));
+                        // Files the user always leaves out of commits, such as local settings, are kept as they are.
+                        const prefix = `${repo}/`;
+                        const kept = getIgnoredFiles().filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+                        let result = await webui.proxy.git.restoreAll(repo, msg => content.alert(webui.escapeForHTML(`${msg}`)), kept);
                         if (result) {
                             t.setAlert(result, 'success');
                             await t.loadRepoChanges();
@@ -2122,6 +2182,7 @@
                     if (!webui.getProjectData('git_pat')) return;
                     webui.dialog.confirm(`Confirm you want to delete this project's PAT token.`, async () => {
                         webui.deleteProjectData('git_pat');
+                        webui.deleteProjectData(PAT_HOST_KEY);
                         await webui.proxy.saveProjectData();
                         t.loadExistingPat();
                         t.refreshActions();
@@ -2132,6 +2193,7 @@
                     if (!webui.getGlobalData('git_pat')) return;
                     webui.dialog.confirm(`Confirm you want to delete your global PAT token.`, async () => {
                         webui.deleteGlobalData('git_pat');
+                        webui.deleteGlobalData(PAT_HOST_KEY);
                         await webui.proxy.saveAppData();
                         t.loadExistingPat();
                         t.refreshActions();
@@ -2144,13 +2206,19 @@
                 let token = t._inputPat.value.trim();
                 let scope = t._dropdownPatScope.value;
                 if (!token) return;
+                // The token is only sent to this server, github.com when none is given.
+                const host = patHost(t._inputPatHost?.value);
+                const setHost = (set, remove) => host ? set(PAT_HOST_KEY, host) : remove(PAT_HOST_KEY);
                 if (scope === 'Project') {
                     webui.setProjectData('git_pat', token);
+                    setHost(webui.setProjectData.bind(webui), webui.deleteProjectData.bind(webui));
                     await webui.proxy.saveProjectData();
                 } else {
                     webui.deleteProjectData('git_pat');
+                    webui.deleteProjectData(PAT_HOST_KEY);
                     await webui.proxy.saveProjectData();
                     webui.setGlobalData('git_pat', token);
+                    setHost(webui.setGlobalData.bind(webui), webui.deleteGlobalData.bind(webui));
                     await webui.proxy.saveAppData();
                 }
                 t._inputPat.value = ''
@@ -2734,9 +2802,10 @@ button.revert {
     <webui-content slot="content" nodetach>
         <webui-flex column gap="var(--padding)">
             <h2>Authentication Settings</h2>
-            <p class="pa-1">Set your Personal Access Token (PAT) for remote Git operations.</p>
-            <webui-grid columns="1fr max-content max-content max-content" gap="var(--padding)" align="end">
+            <p class="pa-1">Set your Personal Access Token (PAT) for remote Git operations. It is only sent to the server named here, over https: github.com when none is given.</p>
+            <webui-grid columns="1fr minmax(10em, max-content) max-content max-content max-content" gap="var(--padding)" align="end">
                 <webui-input-text id="input-git-pat" label="Personal Access Token (PAT)"></webui-input-text>
+                <webui-input-text id="input-git-pat-host" label="Server" placeholder="github.com" title="The server the token is for, such as gitlab.example.com. It is never sent to any other."></webui-input-text>
                 <webui-select id="dropdown-pat-scope" label="Scope"></webui-select>
                 <webui-button id="btn-save-pat" theme="success" label="Save Token"></webui-button>
                 <webui-button id="btn-delete-pat" theme="danger" start-icon="trash" label="Delete Token"></webui-button>

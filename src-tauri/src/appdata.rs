@@ -42,7 +42,16 @@ pub(crate) async fn get_app_data(
     }
     let mut data = match get_app_data_from_local_storage(&app_handle).await {
         Ok(data) => data,
-        Err(_) => TaskProxyData::new(),
+        // A file that couldn't be parsed has been moved aside, so starting blank loses nothing.
+        Err(err) if err.starts_with(PRESERVED) => TaskProxyData::new(),
+        // Anything else, such as a keychain that didn't answer, leaves the data unloaded: carrying on blank would
+        // let the next save write over what is on disk.
+        Err(err) => {
+            return Err(format!(
+                "Task Proxy couldn't read its saved data, so it was left as it is. Restart Task Proxy to try again. {}",
+                err
+            ));
+        }
     };
     if !data.is_saved {
         data.is_saved = true;
@@ -188,6 +197,10 @@ pub(crate) async fn save_app_data_to_local_storage(
     app_handle: &AppHandle,
     app_data: &TaskProxyData,
 ) -> Result<String, String> {
+    // Data that was never loaded is the blank default, and would write over what is on disk.
+    if !app_data.is_saved {
+        return Err(String::from("App data wasn't loaded, so it wasn't saved."));
+    }
     let json = serde_json::to_string(app_data)
         .map_err(|err| format!("Failed to serialize app data: {}", err))?;
     save_json_to_local_storage("app data", app_handle, json, APPDATA_FILENAME).await
@@ -220,12 +233,18 @@ pub(crate) async fn get_app_data_from_local_storage(
     )
 }
 
+/// How an error from `parse_or_preserve` starts: the file was moved aside, so blank data can take its place.
+pub(crate) const PRESERVED: &str = "Failed to read";
+
 /// The app carries on with blank data when a file cannot be parsed, and its next save would
 /// replace that file. It decrypts fine, so the save would not move it aside on its own.
-fn parse_or_preserve<T: DeserializeOwned>(path: &Path, decrypted: &[u8]) -> Result<T, String> {
+pub(crate) fn parse_or_preserve<T: DeserializeOwned>(
+    path: &Path,
+    decrypted: &[u8],
+) -> Result<T, String> {
     serde_json::from_slice::<T>(decrypted).map_err(|err| {
         let _ = quarantine_file(path);
-        format!("Failed to read {:?}, so it was kept aside: {}", path, err)
+        format!("{} {:?}, so it was kept aside: {}", PRESERVED, path, err)
     })
 }
 
@@ -289,7 +308,7 @@ async fn get_app_data_path(app_handle: &AppHandle, file_name: &str) -> Result<Pa
     Ok(app_data_dir(app_handle)?.join(file_name))
 }
 
-fn app_data_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn app_data_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
     app_handle
         .path()
         .app_local_data_dir()

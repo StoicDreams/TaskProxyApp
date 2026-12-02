@@ -372,7 +372,16 @@ pub(crate) async fn turn_on(app: &AppHandle, name: &str) -> Result<(), String> {
     let api = myfi::signed_in_api()
         .await
         .ok_or_else(|| String::from(SIGN_IN_FIRST))?;
-    let key = lock(&app.state::<Remote>().store)?.signing_key()?;
+    let key = {
+        let remote = app.state::<Remote>();
+        let mut store = lock(&remote.store)?;
+        if store.unread {
+            return Err(String::from(
+                "Remote Connections' saved settings couldn't be read, so it can't be turned on. Restart Task Proxy to try again.",
+            ));
+        }
+        store.signing_key()?
+    };
     // The key is saved before it is sent, so the one browsers remember is never lost to a failed save.
     save(app).await?;
     let desktop_id = register(&api, &name, &key.public_key())
@@ -685,19 +694,20 @@ struct AppHooks {
 impl webrtc::Hooks for AppHooks {
     fn open(&mut self, route: &str) -> (u64, UnboundedReceiver<DesktopMessage>) {
         let remote = self.app.state::<Remote>();
-        // The browser as it is now, since it may have been removed or its level changed since its offer.
-        let now = remote
-            .store
-            .lock()
-            .ok()
-            .and_then(|store| store.find(&self.caller.key).cloned());
-        let Some(browser) = now else {
-            // Removed while it was connecting: what it is sent ends at once, which ends the connection.
+        // The browser as it is now, since it may have been removed or its level changed since its offer, and
+        // Remote Connections may have been turned off while it connected. The store stays locked until the
+        // connection is in place, so a removal or Turn Off either comes first, and this refuses, or comes after,
+        // and ends this connection with the rest.
+        let opened = remote.store.lock().ok().and_then(|store| {
+            let browser = store.find(&self.caller.key).filter(|_| store.enabled)?;
+            self.caller.level = browser.level;
+            Some(remote.open(self.caller.clone()))
+        });
+        let Some((id, outgoing)) = opened else {
+            // What it is sent ends at once, which ends the connection.
             let (_, ended) = tokio::sync::mpsc::unbounded_channel();
             return (0, ended);
         };
-        self.caller.level = browser.level;
-        let (id, outgoing) = remote.open(self.caller.clone());
         remote.set_route(id, route);
         remote.record(&self.caller.key, &self.caller.name, "connect", Ok(()));
         changed(
@@ -765,6 +775,18 @@ pub(crate) async fn approve_browser(
     browser_lists(app, by.map(|by| by.key.as_str()))
 }
 
+/// A browser can't remove one that may do more than it can, so a View browser can't lock out the browsers that can
+/// work or commit. It can always remove itself, and the computer can remove any.
+fn may_remove(by: Option<&Caller>, browser: &super::browsers::Approved) -> Result<(), String> {
+    match by {
+        Some(by) if browser.key != by.key && browser.level > by.level => Err(format!(
+            "{} can do more than this browser, so only the computer or a browser at its level can remove it.",
+            browser.name
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Removes an approved browser, which ends its connection, or refuses a waiting one. Returns the lists after it.
 pub(crate) async fn remove_browser(
     app: &AppHandle,
@@ -775,6 +797,9 @@ pub(crate) async fn remove_browser(
     let removed = {
         let mut store = lock(&remote.store)?;
         let browser = store.find(key).cloned();
+        if let Some(browser) = &browser {
+            may_remove(by, browser)?;
+        }
         store.remove(key);
         browser
     };
@@ -911,6 +936,35 @@ pub(crate) async fn remote_log(app: AppHandle) -> Result<Vec<audit::Entry>, Stri
 
 #[cfg(test)]
 mod tests {
+    use super::super::browsers::{Approved, Level as BrowserLevel};
+
+    #[test]
+    fn a_browser_removes_only_browsers_that_can_do_no_more_than_it() {
+        let browser = |key: &str, level| Approved {
+            key: key.into(),
+            name: key.into(),
+            added: 0,
+            level,
+        };
+        let caller = |key: &str, level| Caller {
+            key: key.into(),
+            name: key.into(),
+            level,
+        };
+        let viewer = caller("phone", BrowserLevel::View);
+        assert!(may_remove(Some(&viewer), &browser("laptop", BrowserLevel::Commit)).is_err());
+        assert!(may_remove(Some(&viewer), &browser("tablet", BrowserLevel::View)).is_ok());
+        assert!(may_remove(Some(&viewer), &browser("phone", BrowserLevel::View)).is_ok());
+        assert!(
+            may_remove(
+                Some(&caller("laptop", BrowserLevel::Commit)),
+                &browser("tablet", BrowserLevel::Work)
+            )
+            .is_ok()
+        );
+        assert!(may_remove(None, &browser("laptop", BrowserLevel::Commit)).is_ok());
+    }
+
     use super::*;
     use crate::remote::keys::{SigningKey, fixed};
     use crate::remote::signal::tests::{DESK, signed_offer};

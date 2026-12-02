@@ -42,6 +42,23 @@ test.describe('saving', () => {
             ADDED,
         ].join('\n\n'));
     });
+    test('what is typed while the page saves stays a change to save', async ({ page }) => {
+        await openPage(page, '# Heading', { pageId: 'my-page' });
+        await addSegment(page, 'First');
+        await page.evaluate(() => {
+            const handlers = window.__backend.handlers;
+            const write = handlers.save_project_file;
+            window.__releaseSave = null;
+            handlers.save_project_file = args => new Promise(resolve => { window.__releaseSave = () => resolve(write(args)); });
+        });
+        await save(page);
+        await page.waitForFunction(() => window.__releaseSave);
+        await pageSegments(page).last().locator('webui-input-message textarea').fill('First and more');
+        await page.evaluate(() => window.__releaseSave());
+        await expect.poll(async () => (await calls(page, 'save_project_file')).at(-1)?.contents).toContain('First');
+        await expect(saveButton(page)).not.toHaveAttribute('disabled');
+        await expect.poll(() => page.evaluate(() => JSON.stringify(webui.projectData.data._pageDrafts?.['my-page'] ?? null))).toContain('First and more');
+    });
     test('saves to the file for this page', async ({ page }) => {
         await openPage(page, '# Heading', { pageId: 'my-page' });
         await addSegment(page);
@@ -673,6 +690,21 @@ test.describe('unsaved changes', () => {
     const drafts = page => page.evaluate(() => window.__backend.savedProjects['/repo']?.data?._pageDrafts);
     const DATA = '<webui-data data-page-title="" data-page-subtitle=""></webui-data>';
     const PENDING = 'This page has changes that aren\'t saved. They are kept, even when you leave the page, until you save or revert them.';
+
+    test('changes are sent to Rust once typing pauses, not on every keystroke', async ({ page }) => {
+        await openPage(page, '# One', { pageId: 'abc' });
+        await addSegment(page, 'a');
+        await page.clock.install();
+        const draftPatches = async () => (await calls(page, 'patch_project_data')).filter(call => call.patch?.set?._pageDrafts).length;
+        const before = await draftPatches();
+        const box = pageSegments(page).last().locator('webui-input-message textarea');
+        for (const text of ['ab', 'abc', 'abcd', 'abcde']) await box.fill(text);
+        await page.clock.runFor(100);
+        expect(await draftPatches()).toBe(before);
+        await page.clock.runFor(500);
+        await expect.poll(draftPatches).toBe(before + 1);
+        await expect.poll(async () => JSON.stringify(await drafts(page))).toContain('abcde');
+    });
 
     test('Save is off until the page changes, and Revert shows only while it has changes', async ({ page }) => {
         await openPage(page, '# One');

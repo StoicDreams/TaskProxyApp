@@ -149,6 +149,10 @@ impl PluginManifest {
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                 || variable.key.starts_with("app-")
                 || variable.key.starts_with("session-")
+                // The Git tokens reach the user's repositories, which no plugin needs.
+                || crate::services::secrets::TOKEN_KEYS
+                    .iter()
+                    .any(|token| variable.key.eq_ignore_ascii_case(token))
         }) {
             return Err(format!(
                 "The variable '{}' cannot be used by a plugin.",
@@ -208,6 +212,20 @@ impl PluginManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_cannot_ask_for_the_git_tokens() {
+        for key in ["git_pat", "github_pat", "GITHUB_PAT"] {
+            let text = crate::plugins::runtime::tests::TEST_MANIFEST.replacen(
+                "\"variables\": [",
+                &format!("\"variables\": [{{ \"key\": \"{key}\", \"label\": \"Token\" }}, "),
+                1,
+            );
+            assert!(text.contains(key), "the test manifest lists variables");
+            let err = PluginManifest::parse(&text).unwrap_err();
+            assert!(err.contains("cannot be used by a plugin"), "{err}");
+        }
+    }
     use serde_json::json;
 
     fn manifest(changes: Value) -> Result<PluginManifest, String> {

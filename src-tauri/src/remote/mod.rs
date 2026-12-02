@@ -286,7 +286,16 @@ pub(crate) async fn load(app: AppHandle) {
                 *current = store;
             }
         }
-        Err(err) => eprintln!("{}", err),
+        // A file that couldn't be parsed was moved aside, so starting blank loses nothing. Any other failure leaves
+        // the store unread, which is never saved, and Remote Connections can't be turned on.
+        Err(err) => {
+            eprintln!("{}", err);
+            if !err.starts_with(crate::appdata::PRESERVED)
+                && let Ok(mut current) = app.state::<Remote>().store.lock()
+            {
+                current.unread = true;
+            }
+        }
     }
     match audit::load(&app).await {
         Ok(log) => {

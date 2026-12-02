@@ -38,7 +38,6 @@ pub fn run() {
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init());
 
     // Setup states
@@ -75,25 +74,32 @@ pub fn run() {
                 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
                 let _ = app_handle.save_window_state(StateFlags::all());
             }
-            let app_data = {
-                match app_handle.try_state::<SharedAppData>() {
-                    Some(state) => match state.lock() {
-                        Ok(data) => Some(data.to_owned()),
-                        Err(_) => None,
-                    },
-                    None => None,
-                }
-            };
-            let project_data = {
-                match app_handle.try_state::<CurrentProject>() {
-                    Some(state) => match state.lock() {
-                        Ok(data) => Some(data.to_owned()),
-                        Err(_) => None,
-                    },
-                    None => None,
-                }
-            };
             tauri::async_runtime::spawn(async move {
+                // The window sends what it has changed and not yet sent, such as a setting changed a moment ago or a
+                // draft still being typed, then says it is ready. A window that doesn't answer is waited for only so long.
+                let _ = tokio::time::timeout(
+                    crate::services::shared_data::CLOSE_WAIT,
+                    crate::services::shared_data::CLOSE_READY.notified(),
+                )
+                .await;
+                let app_data = {
+                    match app_handle.try_state::<SharedAppData>() {
+                        Some(state) => match state.lock() {
+                            Ok(data) => Some(data.to_owned()),
+                            Err(_) => None,
+                        },
+                        None => None,
+                    }
+                };
+                let project_data = {
+                    match app_handle.try_state::<CurrentProject>() {
+                        Some(state) => match state.lock() {
+                            Ok(data) => Some(data.to_owned()),
+                            Err(_) => None,
+                        },
+                        None => None,
+                    }
+                };
                 let save_app_data = async {
                     if let Some(app_data) = app_data {
                         let result = save_app_data_to_local_storage(&app_handle, &app_data).await;
@@ -149,6 +155,7 @@ pub fn run() {
     // Set commands accessible from JavaScript
     builder
         .invoke_handler(tauri::generate_handler![
+            services::shared_data::close_ready,
             plugins::commands::plugin_action,
             plugins::commands::plugin_branch_info,
             plugins::commands::plugin_notifications,

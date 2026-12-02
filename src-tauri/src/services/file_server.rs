@@ -324,7 +324,7 @@ pub(crate) fn start(app: AppHandle) -> Result<(), String> {
 }
 
 /// The address files are served from, as `http://127.0.0.1:<port>/<token>`. Add a percent-encoded project path.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn get_file_server_base() -> Result<String, String> {
     BASE.get()
         .cloned()

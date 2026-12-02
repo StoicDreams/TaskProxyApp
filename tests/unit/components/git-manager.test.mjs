@@ -406,6 +406,12 @@ test('revert all asks first', async ({ page }) => {
     await dialogButton(page, 'Revert All').click();
     await expect.poll(async () => (await calls(page, 'git_restore_all')).length).toBe(1);
 });
+test('revert all keeps the files always left out of commits', async ({ page }) => {
+    await open(page, {}, { data: { _gitIgnoreFiles: ['/b.txt', 'other/c.txt'] } });
+    await manager(page).locator('#btn-revert-all').click();
+    await dialogButton(page, 'Revert All').click();
+    await expect.poll(() => calls(page, 'git_restore_all')).toEqual([{ repo: '', kept: ['b.txt'] }]);
+});
 test('branches cannot change with uncommitted work', async ({ page }) => {
     await open(page, { branches: [{ name: 'main', isCurrent: true, updatedDate: '' }, { name: 'other', isCurrent: false, updatedDate: '' }] });
     await openBranches(page);
@@ -447,6 +453,20 @@ test('a saved token shows masked, and only reaches the project', async ({ page }
     // The masked token shows once saving has finished.
     await expect(manager(page).locator('input#input-git-pat')).toHaveAttribute('placeholder', 'abc***jkl');
     await expect.poll(() => page.evaluate(() => webui.getData('git_pat'))).toBeUndefined();
+});
+test('a token is saved with the server it is for, and with none it is for github.com', async ({ page }) => {
+    await open(page);
+    await openTab(page, 'Auth');
+    await manager(page).locator('input#input-git-pat').fill('abcdefghijkl');
+    await manager(page).locator('input#input-git-pat-host').fill(' https://GitLab.Example.com/group/ ');
+    await manager(page).locator('#btn-save-pat').click();
+    await expect.poll(() => page.evaluate(() => [webui.getProjectData('git_pat'), webui.getProjectData('git_pat_host')]))
+        .toEqual(['abcdefghijkl', 'gitlab.example.com']);
+    await manager(page).locator('input#input-git-pat').fill('mnopqrstuvwx');
+    await manager(page).locator('input#input-git-pat-host').fill('');
+    await manager(page).locator('#btn-save-pat').click();
+    await expect.poll(() => page.evaluate(() => [webui.getProjectData('git_pat'), webui.getProjectData('git_pat_host') ?? null]))
+        .toEqual(['mnopqrstuvwx', null]);
 });
 test('Save Token is off until a token is typed, and off again once it is saved', async ({ page }) => {
     await open(page);
@@ -548,7 +568,25 @@ test.describe('branches', () => {
         await expect(openDialog(page)).toContainText('delete the branch other?');
         await expect(openDialog(page)).not.toContainText('from the remote');
         await dialogButton(page, 'Delete').click();
-        await expect.poll(async () => (await calls(page, 'git_delete_branch'))).toEqual([{ repo: '', branch: 'other' }]);
+        await expect.poll(async () => (await calls(page, 'git_delete_branch'))).toEqual([{ repo: '', branch: 'other', force: false }]);
+        await expect(manager(page).locator('webui-alert').first()).toContainText('Branch deleted.');
+    });
+    test('a branch with commits no other branch has is deleted only after asking again', async ({ page }) => {
+        await openClean(page);
+        await onCommand(page, 'git_delete_branch', ({ force }) => {
+            if (!force) throw "other has 2 commits that no other branch has, so it isn't merged. Deleting it loses those commits.";
+            return 'Branch deleted.';
+        });
+        await row(page, 'other').and(page.locator('.btn-delete')).click();
+        await dialogButton(page, 'Delete').click();
+        await expect(openDialog(page)).toContainText('other has 2 commits that no other branch has');
+        await dialogButton(page, 'Keep Branch').click();
+        await expect(openDialog(page)).toHaveCount(0);
+        expect((await calls(page, 'git_delete_branch')).map(call => call.force)).toEqual([false]);
+        await row(page, 'other').and(page.locator('.btn-delete')).click();
+        await dialogButton(page, 'Delete').click();
+        await dialogButton(page, 'Delete Anyway').click();
+        await expect.poll(async () => (await calls(page, 'git_delete_branch')).map(call => call.force)).toEqual([false, false, true]);
         await expect(manager(page).locator('webui-alert').first()).toContainText('Branch deleted.');
     });
 });
@@ -1596,4 +1634,37 @@ test('Open in Files opens a file of a nested repo named with backslashes on its 
     const explorer = page.locator('app-file-explorer');
     await expect(explorer.locator('.tabs .tab[data-path="libs/api/x.rs"]')).toHaveAttribute('aria-selected', 'true');
     await expect(explorer.locator('.tree .row[data-path="libs/api/x.rs"]')).toHaveAttribute('aria-selected', 'true');
+});
+
+test('branches and remote status that arrive after another repo is chosen are not shown for it', async ({ page }) => {
+    await open(page, { repos: ['', 'sub'], branches: [{ name: 'main', isCurrent: true, updatedDate: '' }, { name: 'feature', isCurrent: false, updatedDate: '' }] });
+    await openBranches(page);
+    // The root repo's answers are held, then come after 'sub' is chosen.
+    await page.evaluate(() => {
+        const handlers = window.__backend.handlers;
+        window.__held = [];
+        const hold = (name, answer) => {
+            const real = handlers[name];
+            handlers[name] = args => args.repo === ''
+                ? new Promise(resolve => window.__held.push(() => resolve(answer)))
+                : real(args);
+        };
+        hold('get_git_branches', { branches: [{ name: 'root-only', isCurrent: true, updatedDate: '' }], currentBranch: 'root-only' });
+        hold('get_git_remote_status', { hasUpstream: true, upstreamName: 'origin/root-only', ahead: 9, behind: 9, remoteUrl: 'https://root' });
+    });
+    const selectRepo = repo => manager(page).locator('webui-select[label="Repo"]').evaluate((el, repo) => {
+        el.value = repo;
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    }, repo);
+    // Started, not awaited, since they wait on the held answers.
+    await page.evaluate(() => { const el = document.querySelector('app-git-manager'); el.loadBranches(); el.loadRemoteStatus(); });
+    await expect.poll(() => page.evaluate(() => window.__held.length)).toBe(2);
+    await selectRepo('sub');
+    await expect.poll(async () => (await calls(page, 'get_git_branches')).map(call => call.repo)).toContain('sub');
+    await expect.poll(async () => (await calls(page, 'get_git_remote_status')).map(call => call.repo)).toContain('sub');
+    await page.evaluate(() => window.__held.forEach(release => release()));
+    // 'sub' shows its own branches, and the root repo's answers, coming later, don't replace them.
+    await expect(manager(page).locator('webui-table')).toContainText('feature');
+    await expect(manager(page).locator('webui-table')).not.toContainText('root-only');
+    await expect(manager(page).locator('#val-tracking-branch')).not.toHaveText('origin/root-only');
 });

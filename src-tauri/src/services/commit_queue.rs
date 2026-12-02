@@ -486,7 +486,35 @@ async fn work_queue(app: AppHandle) {
 
 /// Makes a commit in a repo of the open project, or of the saved project at `project` (a path). With `queue`, it
 /// waits for the queued commits before it. Returns the job, which runs on whatever happens to the window.
-#[tauri::command]
+/// Whether `content` is the Git Controller's call of the script file at `path` (`buildBeforeCommitScript` in
+/// `wc/git-manager.js`), with parameters that are only names, flags, numbers, and single-quoted text, which can't
+/// end their quotes early. A remote browser may run only that.
+pub(crate) fn is_script_call(content: &str, path: &str) -> bool {
+    use regex::Regex;
+    static CALL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    const QUOTED: &str =
+        r"'(?:[^'\u{2018}\u{2019}\u{201A}\u{201B}]|['\u{2018}\u{2019}\u{201A}\u{201B}]{2})*'";
+    let call = CALL.get_or_init(|| {
+        let argument = format!(
+            r"-[A-Za-z_][A-Za-z0-9_]*(?::\$(?:true|false)| {q}| -?\d+(?:\.\d+)?| @\({q}(?:, {q})*\))?",
+            q = QUOTED
+        );
+        Regex::new(&format!(
+            r"\A\$ErrorActionPreference = 'Stop'\n\$PSNativeCommandUseErrorActionPreference = \$true\n\$global:LASTEXITCODE = 0\n& ({q})((?: {a})*)\nif \(\$LASTEXITCODE\) \{{ exit \$LASTEXITCODE \}}\n\z",
+            q = QUOTED,
+            a = argument
+        ))
+        .unwrap()
+    });
+    let Some(found) = call.captures(content) else {
+        return false;
+    };
+    let quoted = &found[1];
+    let called: String = quoted[1..quoted.len() - 1].replace("''", "'");
+    called == format!("./{}", path)
+}
+
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_enqueue(
     app_handle: AppHandle,
@@ -514,6 +542,13 @@ pub(crate) fn commit_enqueue(
         safe_relative_path(&repo)?;
     }
     let target = runs::run_target(&project_state, &projects, project.as_deref())?;
+    // Run Before Commit runs one of the project's own scripts.
+    if script
+        .as_ref()
+        .is_some_and(|script| !script.content.trim().is_empty())
+    {
+        runs::require_trusted(&app_handle, &target)?;
+    }
     let job = CommitJob {
         id: Uuid::now_v7().to_string(),
         project_id: target.project_id,
@@ -547,13 +582,13 @@ pub(crate) fn commit_enqueue(
 }
 
 /// The commits waiting or running, and the last few that ended.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn commit_jobs(commits: State<'_, CommitQueue>) -> Result<CommitJobs, String> {
     Ok(commits.lock()?.snapshot())
 }
 
 /// Takes a queued commit out of the queue, or stops the script a running one waits on. Returns whether it did.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn commit_cancel(
     app_handle: AppHandle,
     commits: State<'_, CommitQueue>,
@@ -584,6 +619,37 @@ pub(crate) fn commit_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_git_controllers_call_of_the_script_is_a_script_call() {
+        let call = |line: &str| {
+            format!(
+                "$ErrorActionPreference = 'Stop'\n$PSNativeCommandUseErrorActionPreference = $true\n$global:LASTEXITCODE = 0\n{}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\n",
+                line
+            )
+        };
+        let path = "scripts/build.ps1";
+        assert!(is_script_call(&call("& './scripts/build.ps1'"), path));
+        assert!(is_script_call(
+            &call(
+                "& './scripts/build.ps1' -Release -Fast:$false -Count 3 -Name 'it''s ok' -Targets @('a', 'b')"
+            ),
+            path
+        ));
+        for bad in [
+            "& './scripts/build.ps1'; Remove-Item ~ -Recurse",
+            "& './scripts/build.ps1' -Name 'x'; calc",
+            "& './scripts/build.ps1' -Name 'x\u{2019}; calc; \u{2019}'",
+            "& './scripts/other.ps1'",
+            "& './scripts/build.ps1' -Name $(calc)",
+        ] {
+            assert!(!is_script_call(&call(bad), path), "{bad}");
+        }
+        assert!(!is_script_call(
+            &format!("calc\n{}", call("& './scripts/build.ps1'")),
+            path
+        ));
+    }
 
     fn job(id: &str, path: &str, repo: &str) -> CommitJob {
         CommitJob {

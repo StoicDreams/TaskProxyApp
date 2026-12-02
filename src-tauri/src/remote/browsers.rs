@@ -60,6 +60,10 @@ pub(crate) struct Store {
     signing_key: Option<String>,
     #[serde(default)]
     pub approved: Vec<Approved>,
+    /// Set when the saved file couldn't be read, such as when the keychain didn't answer. Nothing is saved then,
+    /// since this blank store would replace the computer's key and its approved browsers.
+    #[serde(skip)]
+    pub unread: bool,
     /// Whether the computer may sleep while Remote Connections is on. It is kept awake unless this is set.
     #[serde(default)]
     pub allow_sleep: bool,
@@ -272,11 +276,17 @@ pub(crate) async fn load(app: &AppHandle) -> Result<Store, String> {
     if bytes.is_empty() {
         return Ok(Store::default());
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|err| format!("The approved browsers could not be read: {}", err))
+    // A file that can't be parsed, as after going back to an older version, is moved aside, so it can be restored,
+    // rather than replaced by the next save.
+    parse_or_preserve(&app_data_dir(app)?.join(FILE), &bytes)
 }
 
 pub(crate) async fn save(app: &AppHandle, store: &Store) -> Result<(), String> {
+    if store.unread {
+        return Err(String::from(
+            "Remote Connections' saved settings couldn't be read, so nothing was changed. Restart Task Proxy to try again.",
+        ));
+    }
     let json = serde_json::to_string(store).map_err(|err| err.to_string())?;
     save_json_to_local_storage("Remote Connections", app, json, FILE)
         .await

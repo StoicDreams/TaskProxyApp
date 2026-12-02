@@ -81,6 +81,11 @@
         });
     }
 
+    /** How wide a line is drawn, in characters, with a tab as four. */
+    function lineWidth(line) {
+        return line.includes('\t') ? line.replace(/\t/g, '    ').length : line.length;
+    }
+
     function escapeRegex(text) {
         return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
@@ -118,6 +123,8 @@
             t._matches = [];
             t._match = -1;
             t._readOnly = false;
+            // Where the selection was before an edit tells which part of the text it changed (changedRange).
+            t._area.addEventListener('beforeinput', () => t.noteSelection());
             t._area.addEventListener('input', () => t.onInput());
             // The editor's own change event says whether there are changes, so the textarea's stays inside.
             t._area.addEventListener('change', ev => ev.stopPropagation());
@@ -198,7 +205,8 @@
             },
             /** Whether the text differs from what was last set or marked saved. */
             dirty: {
-                get() { return this._value !== this._saved; },
+                // Lengths first: comparing two long texts of different lengths needn't look at them.
+                get() { return this._value.length !== this._saved.length || this._value !== this._saved; },
             },
             readOnly: {
                 get() { return this._readOnly; },
@@ -228,6 +236,8 @@
             t._value = value;
             t._saved = saved === undefined ? value : `${saved}`.replace(/\r\n?/g, '\n');
             t._lines = value.split('\n');
+            t._hint = null;
+            t.indexLines();
             t._tooLarge = value.length >= EDIT_LIMIT;
             t.readOnly = t._readOnly;
             t._area.value = value;
@@ -297,13 +307,69 @@
         sizeText() {
             const t = this;
             const metrics = t.metrics();
-            let longest = 0;
-            for (const line of t._lines) {
-                const width = line.includes('\t') ? line.replace(/\t/g, '    ').length : line.length;
-                if (width > longest) longest = width;
-            }
+            const longest = t._longest?.width ?? 0;
             t._sizer.style.height = `${t._lines.length * metrics.line + metrics.pad * 2}px`;
             t._sizer.style.width = `${(longest + 2) * metrics.char + metrics.pad * 2}px`;
+        },
+        /**
+         * Where each line starts in the text, and which line is the longest, kept as edits come, so an edit finds the
+         * lines it touched, and the width the text needs, without going through all of it.
+         */
+        indexLines() {
+            const t = this;
+            const starts = new Array(t._lines.length);
+            let at = 0;
+            for (let index = 0; index < t._lines.length; index++) {
+                starts[index] = at;
+                at += t._lines[index].length + 1;
+            }
+            t._starts = starts;
+            t.measureAll();
+        },
+        measureAll() {
+            const t = this;
+            let longest = { width: 0, line: 0 };
+            t._lines.forEach((line, index) => {
+                const width = lineWidth(line);
+                if (width > longest.width) longest = { width, line: index };
+            });
+            t._longest = longest;
+        },
+        /** The line holding `offset`. */
+        lineOf(offset) {
+            const starts = this._starts;
+            let low = 0;
+            let high = starts.length - 1;
+            while (low < high) {
+                const middle = (low + high + 1) >> 1;
+                if (starts[middle] <= offset) low = middle;
+                else high = middle - 1;
+            }
+            return low;
+        },
+        /** Notes the selection an edit is about to replace. */
+        noteSelection(start = this._area.selectionStart, end = this._area.selectionEnd) {
+            this._hint = { start, end, length: this._area.value.length };
+        },
+        /**
+         * The part of the text an edit changed, `{start, oldEnd, newEnd}`, found from the selection before it rather
+         * than by comparing all of the text, or null when that can't be told, as after undo.
+         */
+        changedRange(old, value) {
+            const t = this;
+            const hint = t._hint;
+            t._hint = null;
+            if (!hint || hint.length !== old.length) return null;
+            const area = t._area;
+            // A key like Backspace changes the character before the selection, so the check starts one before it.
+            let start = Math.max(0, Math.min(hint.start, area.selectionStart) - 1);
+            if (start > old.length || old.slice(0, start) !== value.slice(0, start)) return null;
+            while (start < old.length && start < value.length && old[start] === value[start]) start++;
+            const most = Math.min(old.length, value.length) - start;
+            let tail = Math.max(0, Math.min(most, old.length - hint.end - 1, value.length - area.selectionEnd - 1));
+            if (tail && old.slice(old.length - tail) !== value.slice(value.length - tail)) return null;
+            while (tail < most && old[old.length - 1 - tail] === value[value.length - 1 - tail]) tail++;
+            return { start, oldEnd: old.length - tail, newEnd: value.length - tail };
         },
         /** The height of a line and width of a character, measured once drawn. jsdom has no sizes, so it has defaults. */
         metrics() {
@@ -402,24 +468,20 @@
         /** The textarea changed: finds the lines that changed, keeps the tokens before them, and tells Rust. */
         onInput() {
             const t = this;
-            const before = t._lines;
             const value = t._area.value;
-            if (value === t._value) return;
-            const after = value.split('\n');
-            let from = 0;
-            const most = Math.min(before.length, after.length);
-            while (from < most && before[from] === after[from]) from++;
-            let tail = 0;
-            while (tail < most - from && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
-            const replaced = after.slice(from, after.length - tail);
+            if (value === t._value) {
+                t._hint = null;
+                return;
+            }
+            const edit = t.editLines(t._value, value);
+            const { from, replaced } = edit;
             t._value = value;
-            t._lines = after;
             t._version++;
             // Tokens after the change can change too, such as when a comment is opened.
             for (const line of [...t._tokens.keys()]) if (line >= from) t._tokens.delete(line);
             if (t._docId && webui.proxy?.highlight) {
                 const docId = t._docId;
-                const removedTo = before.length - tail;
+                const removedTo = edit.removedTo;
                 t.send(() => webui.proxy.highlight.edit(docId, from, removedTo, replaced)).then(sent => {
                     // Rust no longer has the text as it is here, so its tokens would split the lines wrongly.
                     if (sent === false && docId === t._docId) t.stopHighlight();
@@ -432,6 +494,60 @@
             t.dispatchEvent(new CustomEvent('change', { detail: { dirty: t.dirty } }));
         },
         /**
+         * Puts an edit from `old` to `value` into the lines, and returns which lines it replaced: `{from, removedTo,
+         * replaced}`. Only the lines the edit touched are split again, so typing in a long file stays quick. When the
+         * part changed can't be told from the selection, the whole text is compared.
+         */
+        editLines(old, value) {
+            const t = this;
+            const range = t.changedRange(old, value);
+            if (range) {
+                const from = t.lineOf(range.start);
+                const to = t.lineOf(range.oldEnd);
+                const delta = value.length - old.length;
+                const oldLineEnd = to + 1 < t._lines.length ? t._starts[to + 1] - 1 : old.length;
+                const replaced = value.slice(t._starts[from], oldLineEnd + delta).split('\n');
+                const removed = to - from + 1;
+                // A paste of very many lines is put in whole, rather than as arguments to splice.
+                if (replaced.length <= 10000) {
+                    t._lines.splice(from, removed, ...replaced);
+                    const starts = [];
+                    let at = t._starts[from];
+                    for (const line of replaced) {
+                        starts.push(at);
+                        at += line.length + 1;
+                    }
+                    t._starts.splice(from, removed, ...starts);
+                    for (let index = from + replaced.length; index < t._starts.length; index++) t._starts[index] += delta;
+                    let widest = { width: -1, line: from };
+                    replaced.forEach((line, index) => {
+                        const width = lineWidth(line);
+                        if (width > widest.width) widest = { width, line: from + index };
+                    });
+                    const longest = t._longest;
+                    if (longest.line >= from && longest.line < from + removed) {
+                        // The longest line was edited: only when it got shorter must every line be measured again.
+                        if (widest.width >= longest.width) t._longest = widest;
+                        else t.measureAll();
+                    } else {
+                        const kept = { width: longest.width, line: longest.line >= from + removed ? longest.line + replaced.length - removed : longest.line };
+                        t._longest = widest.width > kept.width ? widest : kept;
+                    }
+                    return { from, removedTo: from + removed, replaced };
+                }
+            }
+            const before = t._lines;
+            const after = value.split('\n');
+            let from = 0;
+            const most = Math.min(before.length, after.length);
+            while (from < most && before[from] === after[from]) from++;
+            let tail = 0;
+            while (tail < most - from && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
+            t._lines = after;
+            t.indexLines();
+            return { from, removedTo: before.length - tail, replaced: after.slice(from, after.length - tail) };
+        },
+        /**
          * Replaces the selection with `text` as typing would, so undo has it. Browsers without insertText, such as
          * jsdom, get setRangeText and an input event.
          */
@@ -442,6 +558,7 @@
             const to = end ?? area.selectionEnd;
             area.focus();
             area.setSelectionRange(from, to);
+            t.noteSelection(from, to);
             const done = typeof document.execCommand === 'function' && document.execCommand('insertText', false, text);
             if (!done || area.value.slice(from, from + text.length) !== text) {
                 area.setRangeText(text, from, to, 'end');

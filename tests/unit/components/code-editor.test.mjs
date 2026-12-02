@@ -247,3 +247,38 @@ test('Replace All replaces what Find counts, and says how many', async ({ page }
     await expect(area(page)).toHaveValue('[xx] a [x]');
     await expect(count(page)).toHaveText('Replaced 2');
 });
+
+test('edits found from the selection keep the lines, where each starts, and the widest one, as the whole text has them', async ({ page }) => {
+    await show(page, 'one\n\ttwo\nthree three\nfour');
+    // As typing does: the selection before, then the change, then the input event.
+    const edits = [
+        [4, 4, 'X'], [0, 3, 'first line here'], [5, 10, ''], [3, 3, '\nnew\nlines\n'], [0, 0, 'a much much longer line than the rest\n'],
+        [12, 40, 'cut'], [0, 9999, 'all\nreplaced'], [3, 4, ''], [3, 3, '\n'],
+    ];
+    const result = await editor(page).evaluate((el, edits) => {
+        const area = el._area;
+        const problems = [];
+        for (const [from, to, text] of edits) {
+            const end = Math.min(to, area.value.length);
+            area.setSelectionRange(Math.min(from, end), end);
+            area.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: text }));
+            area.setRangeText(text, Math.min(from, end), end, 'end');
+            area.dispatchEvent(new Event('input', { bubbles: true }));
+            const lines = area.value.split('\n');
+            if (JSON.stringify(el._lines) !== JSON.stringify(lines)) problems.push(['lines', from, to, text, el._lines, lines]);
+            let at = 0;
+            const starts = lines.map(line => { const start = at; at += line.length + 1; return start; });
+            if (JSON.stringify(el._starts) !== JSON.stringify(starts)) problems.push(['starts', from, to, text]);
+            const widest = Math.max(...lines.map(line => line.replace(/\t/g, '    ').length));
+            if (el._longest.width !== widest) problems.push(['widest', from, to, text, el._longest.width, widest]);
+        }
+        return problems;
+    }, edits);
+    expect(result).toEqual([]);
+    // Rust was told each edit as the lines it replaced, which leaves it with the same lines.
+    await expect.poll(async () => {
+        const lines = 'one\n\ttwo\nthree three\nfour'.split('\n');
+        for (const { fromLine, toLine, lines: replaced } of await calls(page, 'highlight_edit')) lines.splice(fromLine, toLine - fromLine, ...replaced);
+        return lines.join('\n');
+    }).toBe(await area(page).inputValue());
+});
