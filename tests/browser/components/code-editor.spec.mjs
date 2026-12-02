@@ -12,11 +12,17 @@ const show = async (page, text, path = 'notes.txt') => {
     await editor(page).evaluate((el, [text, path]) => el.setValue(text, path), [text, path]);
     await expect.poll(() => value(page)).toBe(text);
 };
-/** The point on screen of `ch` on line `number` (from 1), at the middle of the line's height. */
+/**
+ * The point on screen of `ch` on line `number` (from 1), at the middle of the line's height. It is measured in one
+ * step, since a line's element is replaced when its highlighting arrives, and an element measured as it goes has
+ * no box.
+ */
 const pointAt = async (page, number, ch) => {
-    const box = await line(page, number).boundingBox();
-    const width = await editor(page).evaluate(el => el.metrics().char);
-    return { x: box.x + ch * width + 1, y: box.y + box.height / 2 };
+    await expect(line(page, number)).toBeInViewport();
+    return editor(page).evaluate((el, [number, ch]) => {
+        const box = (el.shadowRoot || el).querySelector(`.layer .line[data-line="${number}"]`).getBoundingClientRect();
+        return { x: box.x + ch * el.metrics().char + 1, y: box.y + box.height / 2 };
+    }, [number, ch]);
 };
 
 test('a long file draws the lines in view as it scrolls, and the page stays put', async ({ page }) => {
@@ -136,13 +142,16 @@ test('a click far down a long file puts the caret on the line clicked, and draws
     await editor(page).getByLabel('Go to line').fill('2500');
     await editor(page).getByLabel('Go to line').press('Enter');
     for (const number of [2496, 2498, 2500]) {
-        await expect(line(page, number)).toBeInViewport();
-        const box = await line(page, number).boundingBox();
-        await page.mouse.click(box.x + 2, box.y + box.height / 2);
+        const point = await pointAt(page, number, 0);
+        await page.mouse.click(point.x + 1, point.y);
         await expect.poll(() => editor(page).evaluate(el => el.selections.map(sel => sel.head.line))).toEqual([number - 1]);
-        // The caret drawn is on that line: inside its box, as the text is.
-        const caret = await editor(page).locator('.cursors .caret.primary').boundingBox();
-        const center = caret.y + caret.height / 2;
-        expect(center > box.y && center < box.y + box.height).toBe(true);
+        // The caret drawn is on that line: its middle inside the line's box, as the text is.
+        await expect.poll(() => editor(page).evaluate((el, number) => {
+            const row = (el.shadowRoot || el).querySelector(`.layer .line[data-line="${number}"]`)?.getBoundingClientRect();
+            const caret = (el.shadowRoot || el).querySelector('.cursors .caret.primary')?.getBoundingClientRect();
+            if (!row || !caret) return false;
+            const center = caret.y + caret.height / 2;
+            return center > row.y && center < row.y + row.height;
+        }, number)).toBe(true);
     }
 });
