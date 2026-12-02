@@ -31,6 +31,16 @@
         return at === -1 ? '' : path.slice(0, at);
     }
     /** The text as the editor holds it, with `\n` line endings, or null for a file that isn't text. */
+    /** `text` with a language server's edits ([{line, ch, endLine, endCh, text}]) made, or null when they overlap. */
+    function applyEdits(text, edits) {
+        const starts = [0];
+        for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) starts.push(at + 1);
+        const offset = (line, ch) => line >= starts.length ? text.length : Math.min(starts[line] + ch, line + 1 < starts.length ? starts[line + 1] - 1 : text.length);
+        const ranges = edits.map(edit => [offset(edit.line, edit.ch), offset(edit.endLine, edit.endCh), `${edit.text ?? ''}`.replace(/\r\n?/g, '\n')])
+            .sort((a, b) => b[0] - a[0]);
+        for (let at = 1; at < ranges.length; at++) if (ranges[at][1] > ranges[at - 1][0]) return null;
+        return ranges.reduce((result, [start, end, insert]) => result.slice(0, start) + insert + result.slice(end), text);
+    }
     function lf(text) {
         return typeof text === 'string' ? text.replace(/\r\n?/g, '\n') : null;
     }
@@ -94,6 +104,15 @@
             t._note = t.template.querySelector('.note');
             t._split = t.template.querySelector('webui-split-panes');
             t._viewToggle = t.template.querySelector('webui-toggle-icon.files-view');
+            t._languageNote = t.template.querySelector('.language-note');
+            t._panel = t.template.querySelector('.ide-panel');
+            t._problemsTab = t.template.querySelector('button.problems-tab');
+            t._referencesTab = t.template.querySelector('button.references-tab');
+            t._problemsList = t.template.querySelector('.problems-list');
+            t._referencesList = t.template.querySelector('.references-list');
+            /** Places gone from with Go to Definition and the lists, for Alt+Left, and back from, for Alt+Right. */
+            t._back = [];
+            t._forward = [];
             /** Folders listed so far, by path, as their entries. */
             t._listed = new Map();
             /** Open files by path: {path, text, saved, hash, eol, binary, large, size}. */
@@ -119,6 +138,31 @@
             }));
             t._editor.addEventListener('change', () => t.onEdit());
             t._editor.addEventListener('save', () => t.save());
+            t._editor.addEventListener('navigate', ev => {
+                ev.preventDefault();
+                t.goToPlace(ev.detail);
+            });
+            t._editor.addEventListener('references', ev => t.showReferences(ev.detail));
+            t._editor.addEventListener('rename-edits', ev => {
+                ev.preventDefault();
+                t.applyRenameEdits(ev.detail.files);
+            });
+            t._editor.addEventListener('language', ev => t.showLanguage(ev.detail));
+            t.addEventListener('keydown', ev => {
+                if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+                if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+                    ev.preventDefault();
+                    t.goBack(ev.key === 'ArrowLeft' ? -1 : 1);
+                }
+            });
+            t._problemsTab.addEventListener('click', () => t.showPanel('problems'));
+            t._referencesTab.addEventListener('click', () => t.showPanel('references'));
+            [t._problemsList, t._referencesList].forEach(list => list.addEventListener('click', ev => {
+                const row = ev.target.closest('button.place');
+                if (!row) return;
+                t.goToPlace({ path: row.dataset.path, line: Number(row.dataset.line), ch: Number(row.dataset.ch), endLine: Number(row.dataset.endLine), endCh: Number(row.dataset.endCh) });
+            }));
+            t._onDiagnostics = () => t.drawProblems();
             t._tree.addEventListener('click', ev => t.onTreeClick(ev));
             t._tree.addEventListener('keydown', ev => t.onTreeKey(ev));
             t._tree.addEventListener('contextmenu', ev => t.onContextMenu(ev));
@@ -139,7 +183,9 @@
             rememberSplit(t._split, t._viewToggle, 'app-explorer');
             window.addEventListener('focus', t._onFocus);
             window.addEventListener('taskproxy-closing', t._onClosing);
+            document.addEventListener('app-lsp-diagnostics', t._onDiagnostics);
             whenProxyReady().then(() => {
+                if (t.isConnected) t.drawProblems();
                 if (!t.isConnected) return;
                 webui.proxy.projects.runWhenLoaded(() => t.load());
                 // Another project opened while the page stays.
@@ -152,6 +198,7 @@
             const t = this;
             window.removeEventListener('focus', t._onFocus);
             window.removeEventListener('taskproxy-closing', t._onClosing);
+            document.removeEventListener('app-lsp-diagnostics', t._onDiagnostics);
             t._offLoaded?.();
             t._offLoaded = null;
             t.keepEditorText();
@@ -1116,6 +1163,7 @@
             const now = t.currentText(file);
             file.draft = now === text ? undefined : now;
             if (t._active === file.path && t._editorPath === file.path) t._editor.markSaved(text);
+            webui.proxy.lsp?.saved(file.path);
             t.keepDraft(file);
             t.drawTabs();
             t.drawTree();
@@ -1192,6 +1240,167 @@
                 }
             }
             if (t._data === data && t._active) t.drawFile();
+        },
+        /* ---- Language features ---- */
+
+        /** Where the caret is in the file shown, to come back to. */
+        currentPlace() {
+            const t = this;
+            if (!t._active || t._editorPath !== t._active) return null;
+            const head = t._editor.selections.at(-1)?.head || { line: 0, ch: 0 };
+            return { path: t._active, line: head.line, ch: head.ch };
+        },
+        /** Opens a file at a place, remembering where it came from for Alt+Left. */
+        async goToPlace(place, { remember = true } = {}) {
+            const t = this;
+            if (!place?.path) return false;
+            const from = t.currentPlace();
+            if (remember && from && !(from.path === place.path && from.line === place.line && from.ch === place.ch)) {
+                t._back.push(from);
+                if (t._back.length > 50) t._back.shift();
+                t._forward = [];
+            }
+            if (t._active !== place.path) {
+                if (t._renderMode === 'preview') t._renderMode = 'raw';
+                await t.open(place.path);
+            }
+            if (t._active !== place.path || t._editorPath !== place.path) return false;
+            const start = { line: place.line, ch: place.ch };
+            const end = { line: place.endLine ?? place.line, ch: place.endCh ?? place.ch };
+            t._editor.goTo(start, end);
+            return true;
+        },
+        /** Alt+Left goes back to where Go to Definition or a list came from, Alt+Right forward again. */
+        async goBack(step) {
+            const t = this;
+            const [from, to] = step < 0 ? [t._back, t._forward] : [t._forward, t._back];
+            const place = from.pop();
+            if (!place) return;
+            const here = t.currentPlace();
+            if (here) to.push(here);
+            await t.goToPlace(place, { remember: false });
+        },
+        /** The language server's state for the file shown: a note by the editor when it isn't running. */
+        showLanguage(status) {
+            const t = this;
+            const note = t._languageNote;
+            note.replaceChildren();
+            note.hidden = !status || status.state === 'running';
+            if (note.hidden) return;
+            const text = webui.create('span');
+            text.textContent = status.message || `The ${status.language} language server isn't running.`;
+            note.append(text);
+            if (status.state === 'untrusted') {
+                const trust = webui.create('button', { type: 'button', class: 'trust-language' });
+                trust.textContent = 'Trust and Start';
+                trust.addEventListener('click', async () => {
+                    const trusted = await webui.proxy.confirmTrustProject({
+                        title: 'Trust this project?',
+                        about: `A language server reads the project and can run its code, such as build scripts. Trust this project to start ${status.language}'s in it, and to run its scripts.`,
+                        confirm: 'Trust',
+                    });
+                    if (trusted) t._editor.openLanguage();
+                });
+                note.append(trust);
+            } else if (status.state === 'missing' || status.state === 'failed') {
+                const open = webui.create('button', { type: 'button', class: 'open-languages' });
+                open.textContent = 'Open Languages';
+                open.addEventListener('click', () => document.querySelector('app-plugins-drawer')?.open?.(undefined, { languages: true }));
+                note.append(open);
+            }
+        },
+        showPanel(which) {
+            const t = this;
+            const problems = which === 'problems';
+            t._problemsTab.setAttribute('aria-selected', `${problems}`);
+            t._referencesTab.setAttribute('aria-selected', `${!problems}`);
+            t._problemsList.hidden = !problems;
+            t._referencesList.hidden = problems;
+        },
+        /** A row for a place in the Problems or References list. */
+        placeRow(place, text, className = '') {
+            const row = webui.create('button', { type: 'button', class: `place ${className}`.trim() });
+            Object.assign(row.dataset, { path: place.path, line: `${place.line}`, ch: `${place.ch}`, endLine: `${place.endLine ?? place.line}`, endCh: `${place.endCh ?? place.ch}` });
+            const where = webui.create('span', { class: 'where' });
+            where.textContent = `${place.path}:${place.line + 1}:${place.ch + 1}`;
+            const what = webui.create('span', { class: 'what' });
+            what.textContent = text;
+            row.append(where, what);
+            return row;
+        },
+        /** The open project's errors and warnings, by file, errors first. */
+        drawProblems() {
+            const t = this;
+            const order = { error: 0, warning: 1, info: 2, hint: 3 };
+            const rows = [];
+            let count = 0;
+            for (const [path, list] of webui.proxy?.lsp?.allDiagnostics?.() || []) {
+                const sorted = [...list].sort((a, b) => order[a.severity] - order[b.severity] || a.line - b.line || a.ch - b.ch);
+                for (const item of sorted) {
+                    count++;
+                    const label = item.severity === 'error' ? 'Error' : item.severity === 'warning' ? 'Warning' : 'Note';
+                    rows.push(t.placeRow({ path, ...item }, `${label}: ${item.message}${item.source ? ` (${item.source})` : ''}`, item.severity));
+                }
+            }
+            if (!rows.length) {
+                const none = webui.create('p', { class: 'none' });
+                none.textContent = 'No problems found.';
+                rows.push(none);
+            }
+            t._problemsList.replaceChildren(...rows);
+            t._problemsTab.textContent = count ? `Problems (${count})` : 'Problems';
+            t._panel.hidden = !count && t._referencesTab.hidden;
+        },
+        /** Lists places a language server found, such as a symbol's references, to open each. */
+        showReferences({ title, locations = [], outside = 0 }) {
+            const t = this;
+            const heading = webui.create('p', { class: 'references-title' });
+            heading.textContent = `${title}: ${locations.length}${outside ? `, and ${outside} outside this project` : ''}`;
+            const rows = locations.map(place => t.placeRow(place, ''));
+            t._referencesList.replaceChildren(heading, ...rows);
+            t._referencesTab.hidden = false;
+            t._referencesTab.textContent = `References (${locations.length})`;
+            t._panel.hidden = false;
+            t.showPanel('references');
+        },
+        /**
+         * A rename's changes to files other than the one shown: each is opened in a tab with the changes as unsaved
+         * changes, to review and save.
+         */
+        async applyRenameEdits(files) {
+            const t = this;
+            const data = t._data;
+            let changed = 0;
+            const failed = [];
+            for (const [path, edits] of Object.entries(files || {})) {
+                if (!t._files.has(path) && !await t.readFile(path, { quiet: true })) {
+                    failed.push(path);
+                    continue;
+                }
+                if (t._data !== data) return;
+                const file = t._files.get(path);
+                if (file.saved === null || file.saved === undefined) {
+                    failed.push(path);
+                    continue;
+                }
+                const text = applyEdits(t.currentText(file), edits);
+                if (text === null) {
+                    failed.push(path);
+                    continue;
+                }
+                file.draft = text === file.saved ? undefined : text;
+                if (t._active === path && t._editorPath === path) t._editor.setValue(text, path, file.saved);
+                const state = t.state();
+                if (!state.open.includes(path)) state.open.push(path);
+                t.keepDraft(file);
+                changed++;
+            }
+            t.keepState();
+            t.drawTabs();
+            t.drawTree();
+            const done = changed ? `Renamed in ${changed} other file${changed === 1 ? '' : 's'}, open in tabs with the changes to review and save.` : '';
+            const missed = failed.length ? ` ${failed.join(', ')} couldn't be changed.` : '';
+            actionNote(t._btnSave, `${done}${missed}`.trim(), failed.length ? 'warning' : 'success');
         },
         shadowTemplate: `
 <style type="text/css">
@@ -1323,8 +1532,8 @@ padding:0.5em;
 }
 .tabs {
 display:flex;
+flex-wrap:wrap;
 gap:2px;
-overflow-x:auto;
 border-bottom:1px solid color-mix(in srgb, currentColor 20%, transparent);
 }
 .tab {
@@ -1396,6 +1605,61 @@ display:flex;
 flex-direction:column;
 gap:1rem;
 }
+.language-note {
+display:flex;
+flex-wrap:wrap;
+gap:var(--padding, 0.5rem);
+align-items:center;
+opacity:0.9;
+}
+.language-note[hidden], .ide-panel[hidden], .panel-list[hidden], .panel-tabs button[hidden] {
+display:none;
+}
+.ide-panel {
+flex:0 0 auto;
+display:flex;
+flex-direction:column;
+gap:4px;
+border-top:1px solid color-mix(in srgb, currentColor 20%, transparent);
+padding-top:4px;
+}
+.panel-tabs {
+display:flex;
+gap:4px;
+}
+.panel-tabs button[aria-selected="true"] {
+font-weight:bold;
+}
+.panel-list {
+max-height:10em;
+overflow:auto;
+display:flex;
+flex-direction:column;
+}
+.panel-list .place {
+display:flex;
+gap:1em;
+text-align:left;
+background:transparent;
+border:0;
+color:inherit;
+font:inherit;
+padding:1px 4px;
+cursor:pointer;
+}
+.panel-list .place:hover, .panel-list .place:focus-visible {
+background:color-mix(in srgb, currentColor 10%, transparent);
+}
+.panel-list .where {
+flex:0 0 auto;
+font-family:var(--font-family-mono, monospace);
+opacity:0.8;
+}
+.panel-list .place.error .what { color:var(--color-danger, inherit); }
+.panel-list .none, .references-title {
+margin:2px 4px;
+opacity:0.8;
+}
 .icon-preview .icon-row {
 display:flex;
 gap:1rem;
@@ -1433,6 +1697,15 @@ align-items:end;
 <iframe class="rendered" sandbox="" referrerpolicy="no-referrer" title="Drawn preview" hidden></iframe>
 <div class="icon-preview" hidden></div>
 <webui-file-preview nodownload noframes hidden></webui-file-preview>
+</div>
+<div class="language-note" data-action-row hidden></div>
+<div class="ide-panel" hidden>
+<div class="panel-tabs" role="tablist" aria-label="Problems and references">
+<button type="button" role="tab" class="problems-tab" aria-selected="true">Problems</button>
+<button type="button" role="tab" class="references-tab" aria-selected="false" hidden>References</button>
+</div>
+<div class="panel-list problems-list" role="tabpanel"></div>
+<div class="panel-list references-list" role="tabpanel" hidden></div>
 </div>
 </div>
 </webui-split-panes>

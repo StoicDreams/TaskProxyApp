@@ -1,4 +1,4 @@
-import { test, expect, openApp, goToPage, switchProject, calls, onCommand, dialogButton, openDialog } from '../support/app.mjs';
+import { test, expect, openApp, goToPage, switchProject, calls, onCommand, dialogButton, openDialog, emit } from '../support/app.mjs';
 import { actionNote, alertPopup } from '../../support/wait.mjs';
 
 // The File Explorer (/files, wc/file-explorer.js). The mock backend keeps the project's files as
@@ -24,7 +24,13 @@ const explorer = page => page.locator('app-file-explorer');
 const rows = page => explorer(page).locator('.tree .row');
 const row = (page, path) => explorer(page).locator(`.tree .row[data-path="${path}"]`);
 const tab = (page, path) => explorer(page).locator(`.tabs .tab[data-path="${path}"]`);
-const editorText = page => explorer(page).locator('app-code-editor textarea');
+// The editor keeps its own text; typing reaches it through its hidden input.
+const editorInput = page => explorer(page).locator('app-code-editor textarea.input');
+const editorValue = page => explorer(page).locator('app-code-editor').evaluate(el => el.value);
+const typeAll = async (page, text) => {
+    await editorInput(page).press('Control+a');
+    await editorInput(page).fill(text);
+};
 const saveButton = page => explorer(page).locator('button.save');
 
 test('the tree lists folders first, leaves out .git, and opens a folder when clicked', async ({ page }) => {
@@ -61,9 +67,9 @@ test('a file opens in a tab, and Save writes exactly what was typed with the has
     await open(page);
     await row(page, 'README.md').click();
     await expect(tab(page, 'README.md')).toHaveAttribute('aria-selected', 'true');
-    await expect(editorText(page)).toHaveValue('# Read Me');
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
     await expect(saveButton(page)).toBeDisabled();
-    await editorText(page).fill('# Changed');
+    await typeAll(page, '# Changed');
     await expect(tab(page, 'README.md').locator('.unsaved')).toHaveCount(1);
     await expect(row(page, 'README.md').locator('.unsaved')).toHaveCount(1);
     await saveButton(page).click();
@@ -78,22 +84,22 @@ test('a file opens in a tab, and Save writes exactly what was typed with the has
 test('a file with Windows line endings is saved with them', async ({ page }) => {
     await open(page);
     await row(page, 'win.txt').click();
-    await expect(editorText(page)).toHaveValue('one\ntwo\n');
-    await editorText(page).fill('one\ntwo\nthree\n');
-    await editorText(page).press('Control+s');
+    await expect.poll(() => editorValue(page)).toBe('one\ntwo\n');
+    await typeAll(page, 'one\ntwo\nthree\n');
+    await editorInput(page).press('Control+s');
     await expect.poll(async () => (await calls(page, 'explorer_save'))[0]?.contents).toBe('one\r\ntwo\r\nthree\r\n');
 });
 
 test('saving a file changed on disk asks before overwriting it', async ({ page }) => {
     await open(page);
     await row(page, 'README.md').click();
-    await expect(editorText(page)).toHaveValue('# Read Me');
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
     await page.evaluate(() => {
         const handlers = window.__backend.handlers;
         const save = handlers.explorer_save;
         handlers.explorer_save = args => args.force ? save(args) : Promise.reject('Files: Changed on disk since it was opened.');
     });
-    await editorText(page).fill('# Mine');
+    await typeAll(page, '# Mine');
     await saveButton(page).click();
     await expect(openDialog(page)).toContainText('changed on disk');
     await dialogButton(page, 'Overwrite').click();
@@ -104,15 +110,15 @@ test('saving a file changed on disk asks before overwriting it', async ({ page }
 test('changes not saved are kept after leaving the page, and Revert drops them', async ({ page }) => {
     await open(page);
     await row(page, 'README.md').click();
-    await expect(editorText(page)).toHaveValue('# Read Me');
-    await editorText(page).fill('# Draft');
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
+    await typeAll(page, '# Draft');
     await goToPage(page, '/');
     await goToPage(page, '/files');
     await expect(tab(page, 'README.md').locator('.unsaved')).toHaveCount(1);
-    await expect(editorText(page)).toHaveValue('# Draft');
+    await expect.poll(() => editorValue(page)).toBe('# Draft');
     await expect(saveButton(page)).toBeEnabled();
     await explorer(page).locator('button.revert').click();
-    await expect(editorText(page)).toHaveValue('# Read Me');
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
     await expect(tab(page, 'README.md').locator('.unsaved')).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => Object.keys(webui.projectData.data._fileDrafts || {}))).toEqual([]);
 });
@@ -120,12 +126,12 @@ test('changes not saved are kept after leaving the page, and Revert drops them',
 test('closing a tab keeps its changes for when it opens again', async ({ page }) => {
     await open(page);
     await row(page, 'README.md').click();
-    await editorText(page).fill('# Draft');
+    await typeAll(page, '# Draft');
     await tab(page, 'README.md').locator('.close-tab').click();
     await expect(tab(page, 'README.md')).toHaveCount(0);
     await expect(explorer(page).locator('.empty')).toBeVisible();
     await row(page, 'README.md').click();
-    await expect(editorText(page)).toHaveValue('# Draft');
+    await expect.poll(() => editorValue(page)).toBe('# Draft');
 });
 
 test('markdown can be shown drawn, in the sandboxed preview', async ({ page }) => {
@@ -137,7 +143,7 @@ test('markdown can be shown drawn, in the sandboxed preview', async ({ page }) =
     await expect(frame).toHaveAttribute('sandbox', '');
     await expect(frame).toHaveAttribute('srcdoc', /<h1[^>]*>Read Me<\/h1>/);
     await explorer(page).locator('.render-toggle button[data-mode="raw"]').click();
-    await expect(editorText(page)).toBeVisible();
+    await expect(explorer(page).locator('app-code-editor')).toBeVisible();
 });
 
 test('a file that is not text is previewed, not edited', async ({ page }) => {
@@ -175,7 +181,7 @@ test('New Folder makes a folder, and Escape cancels', async ({ page }) => {
 test('F2 renames in place, and the open tab and its changes follow', async ({ page }) => {
     await open(page);
     await row(page, 'README.md').click();
-    await editorText(page).fill('# Draft');
+    await typeAll(page, '# Draft');
     await row(page, 'README.md').focus();
     await row(page, 'README.md').press('F2');
     const name = explorer(page).getByLabel('Rename README.md');
@@ -184,7 +190,7 @@ test('F2 renames in place, and the open tab and its changes follow', async ({ pa
     await expect.poll(() => calls(page, 'explorer_rename')).toEqual([{ from: 'README.md', to: 'NOTES.md' }]);
     await expect(row(page, 'NOTES.md')).toBeVisible();
     await expect(tab(page, 'NOTES.md')).toHaveAttribute('aria-selected', 'true');
-    await expect(editorText(page)).toHaveValue('# Draft');
+    await expect.poll(() => editorValue(page)).toBe('# Draft');
 });
 
 test('Delete asks first, then moves it to the trash', async ({ page }) => {
@@ -255,19 +261,19 @@ test('an error listing a folder is said by the tree', async ({ page }) => {
 test('Overwrite saves the file it asked about, with the text it asked about, after moving to another tab', async ({ page }) => {
     await open(page);
     await row(page, 'README.md').click();
-    await expect(editorText(page)).toHaveValue('# Read Me');
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
     await page.evaluate(() => {
         const handlers = window.__backend.handlers;
         const save = handlers.explorer_save;
         handlers.explorer_save = args => args.force || args.path !== 'README.md' ? save(args) : Promise.reject('Files: Changed on disk since it was opened.');
     });
-    await editorText(page).fill('# Mine');
+    await typeAll(page, '# Mine');
     await saveButton(page).click();
     await expect(openDialog(page)).toContainText('README.md');
     // The dialog stays while another file is opened and changed.
     await page.evaluate(() => document.querySelector('app-file-explorer').open('win.txt'));
     await expect(tab(page, 'win.txt')).toHaveAttribute('aria-selected', 'true');
-    await editorText(page).fill('changed');
+    await typeAll(page, 'changed');
     await dialogButton(page, 'Overwrite').click();
     await expect.poll(() => calls(page, 'explorer_save')).toEqual([
         { path: 'README.md', contents: '# Mine', baseHash: 'hash:# Read Me', force: false },
@@ -285,10 +291,10 @@ test('Overwrite saves nothing when the file changed again while it asked', async
         const save = handlers.explorer_save;
         handlers.explorer_save = args => args.force ? save(args) : Promise.reject('Files: Changed on disk since it was opened.');
     });
-    await editorText(page).fill('# Mine');
+    await typeAll(page, '# Mine');
     await saveButton(page).click();
     await expect(openDialog(page)).toContainText('README.md');
-    await editorText(page).fill('# Mine, and more');
+    await typeAll(page, '# Mine, and more');
     await dialogButton(page, 'Overwrite').click();
     await expect(alertPopup(page, 'README.md changed while you were asked')).toHaveCount(1);
     expect((await calls(page, 'explorer_save')).map(call => call.force)).toEqual([false]);
@@ -303,10 +309,10 @@ test('what is typed while a save is under way stays a change, and the saved text
         window.__releaseSave = null;
         handlers.explorer_save = args => new Promise(resolve => { window.__releaseSave = () => resolve(save(args)); });
     });
-    await editorText(page).fill('# One');
+    await typeAll(page, '# One');
     await saveButton(page).click();
     await page.waitForFunction(() => window.__releaseSave);
-    await editorText(page).fill('# One and two');
+    await typeAll(page, '# One and two');
     await page.evaluate(() => window.__releaseSave());
     await expect(actionNote(explorer(page), 'Saved README.md.')).toHaveCount(1);
     await expect(tab(page, 'README.md').locator('.unsaved')).toHaveCount(1);
@@ -315,16 +321,16 @@ test('what is typed while a save is under way stays a change, and the saved text
     // Moving to another tab and back keeps it.
     await page.evaluate(() => document.querySelector('app-file-explorer').open('win.txt'));
     await tab(page, 'README.md').click();
-    await expect(editorText(page)).toHaveValue('# One and two');
+    await expect.poll(() => editorValue(page)).toBe('# One and two');
 });
 
 test('changes to several files are each kept, however quickly they were made', async ({ page }) => {
     await open(page);
     await row(page, 'README.md').click();
-    await editorText(page).fill('# A');
+    await typeAll(page, '# A');
     await page.evaluate(() => document.querySelector('app-file-explorer').open('win.txt'));
     await expect(tab(page, 'win.txt')).toHaveAttribute('aria-selected', 'true');
-    await editorText(page).fill('B');
+    await typeAll(page, 'B');
     await goToPage(page, '/');
     await expect.poll(() => page.evaluate(() => Object.keys(window.__backend.savedProjects['/repo'].data._fileDrafts || {}).sort())).toEqual(['README.md', 'win.txt']);
 });
@@ -332,7 +338,7 @@ test('changes to several files are each kept, however quickly they were made', a
 test('another project opened shows its own files, and the last project keeps its changes', async ({ page }) => {
     await open(page);
     await row(page, 'README.md').click();
-    await editorText(page).fill('# Draft in repo');
+    await typeAll(page, '# Draft in repo');
     await page.evaluate(() => {
         window.__backend.savedProjects['/other'] = {
             id: 'id-other', path: '/other', currentPage: '/files', docs: [], navigation: [], variables: [],
@@ -342,7 +348,7 @@ test('another project opened shows its own files, and the last project keeps its
     await switchProject(page, { name: 'Other', path: '/other' });
     await expect(tab(page, 'README.md')).toHaveAttribute('aria-selected', 'true');
     // Read from disk for this project, not the last project's changes.
-    await expect(editorText(page)).toHaveValue('# Read Me');
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
     await expect(tab(page, 'README.md').locator('.unsaved')).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => window.__backend.savedProjects['/repo'].data._fileDrafts?.['README.md']?.text)).toBe('# Draft in repo');
 });
@@ -350,26 +356,26 @@ test('another project opened shows its own files, and the last project keeps its
 test('a Revert that can\'t read the file keeps the changes', async ({ page }) => {
     await open(page);
     await row(page, 'README.md').click();
-    await editorText(page).fill('# Draft');
+    await typeAll(page, '# Draft');
     await expect.poll(() => page.evaluate(() => webui.projectData.data._fileDrafts?.['README.md']?.text)).toBe('# Draft');
     await onCommand(page, 'explorer_read', () => { throw 'Files: Permission denied'; });
     await explorer(page).locator('button.revert').click();
     await expect(actionNote(explorer(page), 'README.md couldn\'t be read, so your changes are kept.')).toHaveCount(1);
-    await expect(editorText(page)).toHaveValue('# Draft');
+    await expect.poll(() => editorValue(page)).toBe('# Draft');
     expect(await page.evaluate(() => webui.projectData.data._fileDrafts['README.md'].text)).toBe('# Draft');
 });
 
 test('files named like an object\'s own properties open and keep their changes as any other', async ({ page }) => {
     await open(page, { files: { constructor: 'text one', toString: 'text three' } });
     await row(page, 'constructor').click();
-    await expect(editorText(page)).toHaveValue('text one');
+    await expect.poll(() => editorValue(page)).toBe('text one');
     await expect(explorer(page).locator('webui-file-preview')).toBeHidden();
     // A test's state can't hold a file named __proto__, so it is made here.
     await explorer(page).locator('button.new-file').click();
     await explorer(page).getByLabel('New file name').fill('__proto__');
     await explorer(page).getByLabel('New file name').press('Enter');
     await expect(tab(page, '__proto__')).toHaveAttribute('aria-selected', 'true');
-    await editorText(page).fill('changed two');
+    await typeAll(page, 'changed two');
     await goToPage(page, '/');
     await expect.poll(() => page.evaluate(() => {
         const kept = window.__backend.savedProjects['/repo'].data._fileDrafts;
@@ -377,7 +383,7 @@ test('files named like an object\'s own properties open and keep their changes a
     })).toBe('changed two');
     await goToPage(page, '/files');
     await tab(page, '__proto__').click();
-    await expect(editorText(page)).toHaveValue('changed two');
+    await expect.poll(() => editorValue(page)).toBe('changed two');
 });
 
 test('one row is always reached with Tab, and the tabs work from the keyboard', async ({ page }) => {
@@ -395,7 +401,7 @@ test('one row is always reached with Tab, and the tabs work from the keyboard', 
     await expect(tab(page, 'README.md')).toBeFocused();
     await tab(page, 'README.md').press('Enter');
     await expect(tab(page, 'README.md')).toHaveAttribute('aria-selected', 'true');
-    await expect(editorText(page)).toHaveValue('# Read Me');
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
 });
 
 test('a folder renamed while open shows its files where they are now', async ({ page }) => {
@@ -414,7 +420,7 @@ test('a folder renamed while open shows its files where they are now', async ({ 
 test('a file with Windows line endings that wasn\'t changed stays unchanged when another file is shown', async ({ page }) => {
     await open(page);
     await row(page, 'win.txt').click();
-    await expect(editorText(page)).toHaveValue('one\ntwo\n');
+    await expect.poll(() => editorValue(page)).toBe('one\ntwo\n');
     await row(page, 'README.md').click();
     await expect(tab(page, 'README.md')).toHaveAttribute('aria-selected', 'true');
     await expect(tab(page, 'win.txt').locator('.unsaved')).toHaveCount(0);
@@ -441,4 +447,101 @@ test('changes in a nested repo named with backslashes are marked on the tree\'s 
     await row(page, 'libs').click();
     await row(page, 'libs/api').click();
     await expect(row(page, 'libs/api/x.rs')).toHaveAttribute('data-git', 'modified');
+});
+
+/* ---- Language features: the mock backend's language server, for files a Rust pack covers ---- */
+
+const rustPack = { id: 'rust', name: 'Rust', version: '2.1.0', extensions: ['.rs'], command: 'rust-analyzer', server: '/bin/rust-analyzer', install: [], update: [] };
+const withServer = (lsp = {}, trusted = true) => ({ languages: [rustPack], lsp, appData: { 'app-trusted-projects': trusted ? ['/repo'] : [] } });
+const openRust = async (page, path) => {
+    if (!await row(page, path).count()) await row(page, 'src').click();
+    await row(page, path).click();
+    await expect.poll(() => explorer(page).locator('app-code-editor').evaluate(el => el._lsp?.state)).toBe('running');
+};
+const caretOf = page => explorer(page).locator('app-code-editor').evaluate(el => el.selections.map(sel => [sel.head.line, sel.head.ch]));
+
+test('a definition in another file opens it at the place, and Alt+Left goes back', async ({ page }) => {
+    await open(page, withServer({ answers: { definition: { locations: [{ path: 'src/lib.rs', line: 0, ch: 7, endLine: 0, endCh: 10 }], outside: 0 } } }));
+    await openRust(page, 'src/main.rs');
+    await explorer(page).locator('app-code-editor').evaluate(el => el.goTo({ line: 0, ch: 4 }));
+    await editorInput(page).press('F12');
+    await expect(tab(page, 'src/lib.rs')).toHaveAttribute('aria-selected', 'true');
+    await expect.poll(() => explorer(page).locator('app-code-editor').evaluate(el => el.selections.map(sel => [sel.anchor.ch, sel.head.ch]))).toEqual([[7, 10]]);
+    await editorInput(page).press('Alt+ArrowLeft');
+    await expect(tab(page, 'src/main.rs')).toHaveAttribute('aria-selected', 'true');
+    await expect.poll(() => caretOf(page)).toEqual([[0, 4]]);
+    await editorInput(page).press('Alt+ArrowRight');
+    await expect(tab(page, 'src/lib.rs')).toHaveAttribute('aria-selected', 'true');
+});
+
+test('the Problems list shows each file\'s errors, and opens the file at one', async ({ page }) => {
+    await open(page, withServer());
+    await expect(explorer(page).locator('.ide-panel')).toBeHidden();
+    await emit(page, 'lsp-diagnostics', { root: '/repo', path: 'src/lib.rs', diagnostics: [
+        { line: 0, ch: 7, endLine: 0, endCh: 10, severity: 'warning', message: 'unused', source: 'rustc', code: '' },
+        { line: 0, ch: 0, endLine: 0, endCh: 3, severity: 'error', message: 'bad', source: '', code: '' },
+    ] });
+    // Another project's are left out.
+    await emit(page, 'lsp-diagnostics', { root: '/other', path: 'x.rs', diagnostics: [{ line: 0, ch: 0, endLine: 0, endCh: 1, severity: 'error', message: 'elsewhere' }] });
+    const problems = explorer(page).locator('.problems-list button.place');
+    await expect(problems.locator('.what')).toHaveText(['Error: bad', 'Warning: unused (rustc)']);
+    await expect(explorer(page).locator('button.problems-tab')).toHaveText('Problems (2)');
+    await problems.nth(1).click();
+    await expect(tab(page, 'src/lib.rs')).toHaveAttribute('aria-selected', 'true');
+    await expect.poll(() => caretOf(page)).toEqual([[0, 10]]);
+});
+
+test('Find References lists the places, and each opens its file', async ({ page }) => {
+    const locations = [{ path: 'src/main.rs', line: 0, ch: 3, endLine: 0, endCh: 7 }, { path: 'src/lib.rs', line: 0, ch: 7, endLine: 0, endCh: 10 }];
+    await open(page, withServer({ answers: { references: { locations, outside: 2 } } }));
+    await openRust(page, 'src/main.rs');
+    await explorer(page).locator('app-code-editor').evaluate(el => el.goTo({ line: 0, ch: 4 }));
+    await editorInput(page).press('Shift+F12');
+    const list = explorer(page).locator('.references-list');
+    await expect(list.locator('.references-title')).toHaveText('References to main: 2, and 2 outside this project');
+    await expect(list.locator('button.place .where')).toHaveText(['src/main.rs:1:4', 'src/lib.rs:1:8']);
+    await list.locator('button.place').nth(1).click();
+    await expect(tab(page, 'src/lib.rs')).toHaveAttribute('aria-selected', 'true');
+});
+
+test('a rename\'s changes to other files open them with the changes unsaved, to review and save', async ({ page }) => {
+    const files = {
+        'src/main.rs': [{ line: 0, ch: 3, endLine: 0, endCh: 7, text: 'start' }],
+        'src/lib.rs': [{ line: 0, ch: 7, endLine: 0, endCh: 10, text: 'start' }],
+    };
+    await open(page, withServer({ answers: { rename: { files } } }));
+    await openRust(page, 'src/main.rs');
+    await explorer(page).locator('app-code-editor').evaluate(el => el.goTo({ line: 0, ch: 4 }));
+    await editorInput(page).press('F2');
+    await explorer(page).getByLabel('New name').fill('start');
+    await explorer(page).getByLabel('New name').press('Enter');
+    await expect.poll(() => editorValue(page)).toBe('fn start() {}\n');
+    await expect(tab(page, 'src/lib.rs').locator('.unsaved')).toHaveCount(1);
+    await actionNote(explorer(page), 'Renamed in 1 other file, open in tabs with the changes to review and save.');
+    await tab(page, 'src/lib.rs').click();
+    await expect.poll(() => editorValue(page)).toBe('pub fn start() {}\n');
+    // Nothing was written: the changes are drafts until saved.
+    await expect.poll(() => calls(page, 'explorer_save')).toEqual([]);
+});
+
+test('in a project that isn\'t trusted, the editor offers to trust it and start the server', async ({ page }) => {
+    await open(page, withServer({}, false));
+    await row(page, 'src').click();
+    await row(page, 'src/main.rs').click();
+    const note = explorer(page).locator('.language-note');
+    await expect(note).toContainText('Trust this project to start the Rust language server in it.');
+    await note.locator('button.trust-language').click();
+    await dialogButton(page, 'Trust').click();
+    await expect(note).toBeHidden();
+    await expect.poll(() => page.evaluate(() => window.__backend.lsp.docs['src/main.rs']?.join('\n'))).toBe('fn main() {}\n');
+});
+
+test('when a pack\'s server isn\'t installed, the editor says so and opens Languages', async ({ page }) => {
+    await open(page, withServer({ state: 'missing', message: "rust-analyzer wasn't found. Install it from Languages, in the Plugins tool." }));
+    await row(page, 'src').click();
+    await row(page, 'src/main.rs').click();
+    const note = explorer(page).locator('.language-note');
+    await expect(note).toContainText("rust-analyzer wasn't found.");
+    await note.locator('button.open-languages').click();
+    await expect(page.locator('webui-drawer.shared app-language-manager [data-pack="rust"]')).toBeVisible();
 });

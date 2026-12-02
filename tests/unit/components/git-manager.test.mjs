@@ -1607,7 +1607,7 @@ test('Open in Files opens the file shown in Files, with its folders open', async
     const explorer = page.locator('app-file-explorer');
     await expect(explorer.locator('.tabs .tab[data-path="src/a.txt"]')).toHaveAttribute('aria-selected', 'true');
     await expect(explorer.locator('.tree .row[data-path="src/a.txt"]')).toHaveAttribute('aria-selected', 'true');
-    await expect(explorer.locator('app-code-editor textarea')).toHaveValue('one');
+    await expect.poll(() => explorer.locator('app-code-editor').evaluate(el => el.value)).toBe('one');
 });
 
 test('Open in Files is only offered for the file shown', async ({ page }) => {

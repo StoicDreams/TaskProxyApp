@@ -225,6 +225,10 @@ pub(crate) async fn get_project_data(
         std::mem::replace(&mut *project_state, data.clone())
     };
     if !leaving.id.is_empty() {
+        // The project closed, so its language servers stop.
+        if leaving.path != data.path {
+            crate::services::lsp::stop_others(&data.path);
+        }
         _ = persist_project_data(leaving, &app_handle).await;
     }
     Ok(data)
@@ -562,6 +566,7 @@ pub(crate) async fn clear_current_project(
         std::mem::replace(&mut *project_state, ProjectData::new())
     };
     if !current.id.is_empty() {
+        crate::services::lsp::stop_others("");
         _ = persist_project_data(current, &app_handle).await;
     }
     Ok(String::from("Project closed"))

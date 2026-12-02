@@ -9,6 +9,8 @@ pub(crate) mod favorites;
 pub(crate) mod file_server;
 pub(crate) mod git_controller;
 pub(crate) mod highlight;
+pub(crate) mod languages;
+pub(crate) mod lsp;
 pub(crate) mod myfi;
 pub(crate) mod page_export;
 pub(crate) mod page_import;

@@ -24,6 +24,12 @@
     "children": null
   },
   {
+    "name": "IDE Plan",
+    "icon": "code",
+    "url": "/5f7d7f4a-2ef6-47dd-ab1d-336a8d23822f",
+    "children": null
+  },
+  {
     "name": "Release",
     "icon": "package",
     "url": "/901091c2-ba23-481a-8fd2-534467758277",

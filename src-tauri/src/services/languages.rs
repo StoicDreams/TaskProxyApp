@@ -1,0 +1,508 @@
+//! Language packs: which language server Task Proxy starts for which files (services/lsp.rs), and how to install it.
+//!
+//! A pack is a short description, not code: the files it covers, the server's command and settings, and the steps
+//! that install or update the server, shown with Run buttons in the Plugins tool's Languages tab. Packs are listed in
+//! a catalog beside the plugin catalog, signed with the same key as app updates, and checked before they are saved,
+//! so a changed pack on the CDN is never used. Task Proxy never installs a server itself: the steps are the user's to
+//! run.
+//!
+//! Installed packs are kept as their signed JSON in `languages/` in the app-local data folder.
+use super::lsp;
+use crate::plugins::catalog::{app_public_key, verify};
+use crate::prelude::*;
+use std::sync::LazyLock;
+
+pub(crate) const CATALOG_URL: &str = "https://cdn.myfi.ws/apps/task-proxy/languages/catalog.json";
+/// Packs may only come from here.
+const CATALOG_ROOT: &str = "https://cdn.myfi.ws/apps/task-proxy/languages/";
+const PACK_MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PackLanguage {
+    /// The LSP language id, such as `rust`.
+    pub id: String,
+    /// Extensions with their dot, such as `.rs`.
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Whole file names, such as `Cargo.toml`.
+    #[serde(default)]
+    pub file_names: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PackServer {
+    /// The program, found on the PATH (with the user's tool folders) or at one of `paths`.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Other places the program may be, `~` for the home folder, tried first.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub initialization_options: Option<Value>,
+    /// Answers the server's `workspace/configuration` questions.
+    #[serde(default)]
+    pub settings: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PackStep {
+    pub title: String,
+    /// A PowerShell command, run in the Terminal Manager when the user clicks Run.
+    pub command: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PackSteps {
+    #[serde(default)]
+    pub windows: Vec<PackStep>,
+    #[serde(default)]
+    pub macos: Vec<PackStep>,
+    #[serde(default)]
+    pub linux: Vec<PackStep>,
+}
+
+impl PackSteps {
+    fn for_this_os(&self) -> Vec<PackStep> {
+        if cfg!(target_os = "windows") {
+            self.windows.clone()
+        } else if cfg!(target_os = "macos") {
+            self.macos.clone()
+        } else {
+            self.linux.clone()
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LanguagePack {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub homepage: String,
+    pub languages: Vec<PackLanguage>,
+    pub server: PackServer,
+    #[serde(default)]
+    pub install: PackSteps,
+    #[serde(default)]
+    pub update: PackSteps,
+}
+
+impl LanguagePack {
+    pub(crate) fn parse(text: &str) -> Result<LanguagePack, String> {
+        let pack: LanguagePack = serde_json::from_str(text)
+            .map_err(|err| format!("The language pack could not be read: {}", err))?;
+        if !crate::plugins::manifest::is_slug(&pack.id) {
+            return Err(format!("{} is not a language pack id.", pack.id));
+        }
+        if pack.languages.is_empty()
+            || pack.languages.iter().any(|language| {
+                language.id.is_empty()
+                    || language.extensions.iter().any(|ext| !ext.starts_with('.'))
+            })
+        {
+            return Err(format!(
+                "{} names no files, or an extension without its dot.",
+                pack.name
+            ));
+        }
+        // A program name or path, never a shell line.
+        let command = &pack.server.command;
+        if command.is_empty() || command.chars().any(|ch| "|&;<>`$\"'\n\r".contains(ch)) {
+            return Err(format!("{} has no server command it can run.", pack.name));
+        }
+        Ok(pack)
+    }
+
+    /// The pack's language id for a file, by its name, then its extension.
+    fn language_of(&self, path: &str) -> Option<String> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let lower = name.to_lowercase();
+        self.languages
+            .iter()
+            .find(|language| language.file_names.iter().any(|file| file == name))
+            .or_else(|| {
+                self.languages.iter().find(|language| {
+                    language
+                        .extensions
+                        .iter()
+                        .any(|ext| lower.ends_with(&ext.to_lowercase()))
+                })
+            })
+            .map(|language| language.id.clone())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LanguageCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    /// The extensions it covers, to show before installing.
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Where the pack is, and its signature as `cargo tauri signer sign` writes it.
+    pub pack: String,
+    pub pack_signature: String,
+}
+
+/// Checks a downloaded pack against its catalog entry and signature.
+pub(crate) fn verify_pack(
+    entry: &LanguageCatalogEntry,
+    body: &[u8],
+    public_key: &str,
+) -> Result<LanguagePack, String> {
+    verify(body, &entry.pack_signature, public_key).map_err(|_| {
+        String::from("The signature does not match, so the language pack was not installed.")
+    })?;
+    let text =
+        std::str::from_utf8(body).map_err(|_| String::from("The language pack is not text."))?;
+    let pack = LanguagePack::parse(text)?;
+    if pack.id != entry.id || pack.version != entry.version {
+        return Err(format!(
+            "The catalog lists {} {}, but the download is {} {}.",
+            entry.id, entry.version, pack.id, pack.version
+        ));
+    }
+    Ok(pack)
+}
+
+/* ---- Installed packs ---- */
+
+/// The installed packs, read once and again after each install or removal.
+static INSTALLED: LazyLock<Mutex<Option<Vec<LanguagePack>>>> = LazyLock::new(|| Mutex::new(None));
+static FOLDER: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
+
+fn folder(app: &AppHandle) -> Result<PathBuf, String> {
+    let folder = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|err| format!("Languages: {}", err))?
+        .join("languages");
+    if let Ok(mut known) = FOLDER.lock() {
+        *known = Some(folder.clone());
+    }
+    Ok(folder)
+}
+
+fn read_installed(folder: &Path) -> Vec<LanguagePack> {
+    let mut packs: Vec<LanguagePack> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+                .filter_map(|text| LanguagePack::parse(&text).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    packs.sort_by(|a, b| a.name.cmp(&b.name));
+    packs
+}
+
+fn installed() -> Vec<LanguagePack> {
+    let mut cache = match INSTALLED.lock() {
+        Ok(cache) => cache,
+        Err(_) => return Vec::new(),
+    };
+    if cache.is_none() {
+        let folder = FOLDER.lock().ok().and_then(|folder| folder.clone());
+        *cache = Some(
+            folder
+                .map(|folder| read_installed(&folder))
+                .unwrap_or_default(),
+        );
+    }
+    cache.clone().unwrap_or_default()
+}
+
+fn forget_installed() {
+    if let Ok(mut cache) = INSTALLED.lock() {
+        *cache = None;
+    }
+}
+
+/// Finds the installed packs' folder, as the app starts.
+pub(crate) fn init(app: &AppHandle) {
+    let _ = folder(app);
+    forget_installed();
+}
+
+/// The installed pack for a file, with the file's language id.
+pub(crate) fn pack_for(path: &str) -> Option<(LanguagePack, String)> {
+    installed()
+        .into_iter()
+        .find_map(|pack| pack.language_of(path).map(|language| (pack, language)))
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+/// Where the pack's server is: one of its `paths`, or its command on the PATH with the user's tool folders.
+pub(crate) fn find_server(pack: &LanguagePack) -> Option<PathBuf> {
+    let home = home();
+    let expand = |path: &str| match (path.strip_prefix("~/"), &home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    };
+    let executable = |path: &Path| {
+        if cfg!(windows) && path.extension().is_none() {
+            ["exe", "cmd", "bat"]
+                .iter()
+                .map(|ext| path.with_extension(ext))
+                .find(|path| path.is_file())
+        } else {
+            path.is_file().then(|| path.to_path_buf())
+        }
+    };
+    if let Some(found) = pack
+        .server
+        .paths
+        .iter()
+        .find_map(|path| executable(&expand(path)))
+    {
+        return Some(found);
+    }
+    let command = Path::new(&pack.server.command);
+    if command.components().count() > 1 {
+        return executable(&expand(&pack.server.command));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = match &home {
+        Some(home) => with_user_tool_dirs(&path, home).unwrap_or(path),
+        None => path,
+    };
+    std::env::split_paths(&path).find_map(|folder| executable(&folder.join(command)))
+}
+
+/* ---- Downloads ---- */
+
+async fn download(url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with(CATALOG_ROOT) {
+        return Err(format!(
+            "The catalog points outside the language catalog: {}",
+            url
+        ));
+    }
+    crate::plugins::catalog::download_limited(url, PACK_MAX_BYTES).await
+}
+
+pub(crate) fn read_catalog(body: &[u8]) -> Result<Vec<LanguageCatalogEntry>, String> {
+    let entries: Vec<Value> = serde_json::from_slice(body)
+        .map_err(|err| format!("The language catalog could not be read: {}", err))?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
+
+/* ---- Commands ---- */
+
+/// An installed pack as the Languages tab shows it.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InstalledLanguage {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub homepage: String,
+    pub extensions: Vec<String>,
+    pub command: String,
+    /// Where its server was found, or None when it wasn't.
+    pub server: Option<String>,
+    pub install: Vec<PackStep>,
+    pub update: Vec<PackStep>,
+}
+
+fn shown(pack: &LanguagePack) -> InstalledLanguage {
+    InstalledLanguage {
+        id: pack.id.clone(),
+        name: pack.name.clone(),
+        version: pack.version.clone(),
+        description: pack.description.clone(),
+        homepage: pack.homepage.clone(),
+        extensions: pack
+            .languages
+            .iter()
+            .flat_map(|language| {
+                language
+                    .extensions
+                    .iter()
+                    .chain(language.file_names.iter())
+                    .cloned()
+            })
+            .collect(),
+        command: pack.server.command.clone(),
+        server: find_server(pack).map(|path| path.to_string_lossy().into_owned()),
+        install: pack.install.for_this_os(),
+        update: pack.update.for_this_os(),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn language_installed(
+    app_handle: AppHandle,
+) -> Result<Vec<InstalledLanguage>, String> {
+    folder(&app_handle)?;
+    task::spawn_blocking(|| installed().iter().map(shown).collect())
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn language_catalog() -> Result<Vec<LanguageCatalogEntry>, String> {
+    read_catalog(&download(CATALOG_URL).await?)
+}
+
+/// Installs, or updates, a pack from the catalog, after checking its signature.
+#[tauri::command]
+pub(crate) async fn language_install(
+    app_handle: AppHandle,
+    id: String,
+) -> Result<InstalledLanguage, String> {
+    let catalog = read_catalog(&download(CATALOG_URL).await?)?;
+    let entry = catalog
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| format!("{} is not in the language catalog.", id))?;
+    let body = download(&entry.pack).await?;
+    let pack = verify_pack(&entry, &body, &app_public_key(&app_handle)?)?;
+    let folder = folder(&app_handle)?;
+    fs::create_dir_all(&folder).map_err(|err| format!("Languages: {}", err))?;
+    write_atomic(&folder.join(format!("{}.json", pack.id)), &body)
+        .map_err(|err| format!("Languages: {}", err))?;
+    forget_installed();
+    // A server started from the old version stops, and starts again from the new one.
+    lsp::stop_pack(&pack.id);
+    Ok(shown(&pack))
+}
+
+#[tauri::command]
+pub(crate) async fn language_remove(app_handle: AppHandle, id: String) -> Result<(), String> {
+    if !crate::plugins::manifest::is_slug(&id) {
+        return Err(format!("{} is not a language pack id.", id));
+    }
+    let file = folder(&app_handle)?.join(format!("{}.json", id));
+    if file.exists() {
+        fs::remove_file(&file).map_err(|err| format!("Languages: {}", err))?;
+    }
+    forget_installed();
+    lsp::stop_pack(&id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack() -> String {
+        serde_json::json!({
+            "id": "rust", "name": "Rust", "version": "2.1.0",
+            "languages": [{ "id": "rust", "extensions": [".rs"] }, { "id": "toml", "extensions": [".toml"], "fileNames": ["Cargo.lock"] }],
+            "server": { "command": "rust-analyzer", "paths": ["~/.cargo/bin/rust-analyzer"] },
+            "install": { "linux": [{ "title": "Install", "command": "rustup component add rust-analyzer" }] },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_pack_names_the_language_of_each_file() {
+        let pack = LanguagePack::parse(&pack()).unwrap();
+        assert_eq!(pack.language_of("src/main.rs").as_deref(), Some("rust"));
+        assert_eq!(pack.language_of("Cargo.toml").as_deref(), Some("toml"));
+        assert_eq!(pack.language_of("Cargo.lock").as_deref(), Some("toml"));
+        assert_eq!(pack.language_of("MAIN.RS").as_deref(), Some("rust"));
+        assert_eq!(pack.language_of("readme.md"), None);
+    }
+
+    #[test]
+    fn a_pack_that_could_run_a_shell_line_or_names_no_files_is_refused() {
+        let mut value: Value = serde_json::from_str(&pack()).unwrap();
+        value["server"]["command"] = Value::from("rust-analyzer; rm -rf ~");
+        assert!(LanguagePack::parse(&value.to_string()).is_err());
+        let mut value: Value = serde_json::from_str(&pack()).unwrap();
+        value["languages"] = serde_json::json!([]);
+        assert!(LanguagePack::parse(&value.to_string()).is_err());
+        let mut value: Value = serde_json::from_str(&pack()).unwrap();
+        value["languages"][0]["extensions"] = serde_json::json!(["rs"]);
+        assert!(LanguagePack::parse(&value.to_string()).is_err());
+        let mut value: Value = serde_json::from_str(&pack()).unwrap();
+        value["id"] = Value::from("../x");
+        assert!(LanguagePack::parse(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_pack_is_only_used_when_its_signature_and_catalog_entry_match() {
+        let entry = LanguageCatalogEntry {
+            id: String::from("rust"),
+            name: String::from("Rust"),
+            version: String::from("2.1.0"),
+            description: String::new(),
+            extensions: vec![String::from(".rs")],
+            pack: format!("{}rust/2.1.0/pack.json", CATALOG_ROOT),
+            pack_signature: String::from("bm90IGEgc2lnbmF0dXJl"),
+        };
+        // A signature that isn't one is refused before the pack is read.
+        assert!(verify_pack(&entry, pack().as_bytes(), "bm90IGEga2V5").is_err());
+    }
+
+    #[test]
+    fn installed_packs_are_read_from_their_folder_skipping_what_isnt_one() {
+        let folder = std::env::temp_dir().join(format!("languages-{}", Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("rust.json"), pack()).unwrap();
+        fs::write(folder.join("broken.json"), "{").unwrap();
+        fs::write(folder.join("notes.txt"), "x").unwrap();
+        let packs = read_installed(&folder);
+        assert_eq!(
+            packs
+                .iter()
+                .map(|pack| pack.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rust"]
+        );
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_server_is_found_at_one_of_its_paths_first() {
+        let folder = std::env::temp_dir().join(format!("languages-server-{}", Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let program = folder.join(if cfg!(windows) {
+            "fake-ls.exe"
+        } else {
+            "fake-ls"
+        });
+        fs::write(&program, "").unwrap();
+        let mut pack = LanguagePack::parse(&pack()).unwrap();
+        pack.server.command = String::from("no-such-language-server-anywhere");
+        pack.server.paths = vec![folder.join("fake-ls").to_string_lossy().into_owned()];
+        assert_eq!(find_server(&pack), Some(program));
+        pack.server.paths.clear();
+        assert_eq!(find_server(&pack), None);
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_catalog_skips_entries_it_cannot_read() {
+        let body = serde_json::json!([
+            { "id": "rust", "name": "Rust", "version": "2.1.0", "pack": "x", "packSignature": "y" },
+            { "id": "new-kind" },
+        ]);
+        let entries = read_catalog(body.to_string().as_bytes()).unwrap();
+        assert_eq!(entries.len(), 1);
+    }
+}

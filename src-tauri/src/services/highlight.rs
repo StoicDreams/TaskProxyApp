@@ -169,6 +169,33 @@ fn class_of(scope: &str) -> &'static str {
         .unwrap_or("")
 }
 
+/// The lines Go to Symbol reads from the highlighting, and the most symbols it gives.
+const SYMBOL_LINES: usize = 50_000;
+const MOST_SYMBOLS: usize = 2_000;
+
+/// The kind of symbol a scope names, for scopes that name what is defined.
+fn symbol_kind(scope: &str) -> Option<&'static str> {
+    let rest = scope.strip_prefix("entity.name.")?;
+    const KINDS: [(&str, &str); 12] = [
+        ("function", "function"),
+        ("method", "method"),
+        ("class", "class"),
+        ("struct", "struct"),
+        ("enum", "enum"),
+        ("trait", "interface"),
+        ("interface", "interface"),
+        ("type", "class"),
+        ("impl", "class"),
+        ("namespace", "namespace"),
+        ("module", "module"),
+        ("section", "string"),
+    ];
+    KINDS
+        .iter()
+        .find(|(prefix, _)| rest == *prefix || rest.starts_with(&format!("{}.", prefix)))
+        .map(|(_, kind)| *kind)
+}
+
 impl Doc {
     fn new(syntax: &str, text: &str) -> Self {
         let syntax = SYNTAXES
@@ -257,6 +284,68 @@ impl Doc {
             }
         }
         result
+    }
+
+    /// What the file defines, from its syntax's `entity.name.*` scopes, for Go to Symbol where no language server
+    /// is: `{name, kind, line, ch, endLine, endCh, depth}` as services/lsp.rs gives them, at most 2,000.
+    fn symbols(&self) -> Vec<Value> {
+        let Some((first, _)) = self.states.first().cloned() else {
+            return Vec::new();
+        };
+        let mut state = first;
+        let mut stack = ScopeStack::new();
+        let mut found = Vec::new();
+        let mut kinds: HashMap<Scope, Option<&'static str>> = HashMap::new();
+        let mut kind_of = |stack: &ScopeStack| {
+            stack.as_slice().iter().rev().find_map(|scope| {
+                *kinds
+                    .entry(*scope)
+                    .or_insert_with(|| symbol_kind(&scope.build_string()))
+            })
+        };
+        for (index, line) in self.lines.iter().enumerate().take(SYMBOL_LINES) {
+            if line.len() > LONG_LINE {
+                continue;
+            }
+            let Ok(ops) = state.parse_line(&format!("{}\n", line), &SYNTAXES) else {
+                continue;
+            };
+            let mut at = 0;
+            let mut name: Option<(usize, usize, &'static str)> = None;
+            let close = |name: &mut Option<(usize, usize, &'static str)>,
+                         found: &mut Vec<Value>| {
+                if let Some((start, end, kind)) = name.take() {
+                    let text = line[start..end].trim();
+                    if !text.is_empty() && found.len() < MOST_SYMBOLS {
+                        let ch = utf16_len(&line[..start]) + utf16_len(&line[start..end])
+                            - utf16_len(line[start..end].trim_start());
+                        found.push(serde_json::json!({
+                            "name": text, "kind": kind, "detail": "", "depth": 0,
+                            "line": index, "ch": ch, "endLine": index, "endCh": ch + utf16_len(text),
+                        }));
+                    }
+                }
+            };
+            for (position, op) in ops {
+                let position = position.min(line.len());
+                if position > at {
+                    match kind_of(&stack) {
+                        Some(kind) => match &mut name {
+                            Some((_, end, _)) if *end == at => *end = position,
+                            _ => {
+                                close(&mut name, &mut found);
+                                name = Some((at, position, kind));
+                            }
+                        },
+                        None => close(&mut name, &mut found),
+                    }
+                    at = position;
+                }
+                let _ = stack.apply(&op);
+            }
+            close(&mut name, &mut found);
+        }
+        found
     }
 
     fn parse(
@@ -416,6 +505,11 @@ pub(crate) async fn lines(
     with_doc((owner, doc_id), move |doc| Ok(doc.tokens(from, to))).await
 }
 
+/// What `owner`'s document defines, from its highlighting.
+pub(crate) async fn symbols(owner: String, doc_id: String) -> Result<Vec<Value>, String> {
+    with_doc((owner, doc_id), move |doc| Ok(doc.symbols())).await
+}
+
 pub(crate) async fn close(owner: String, doc_id: String) -> Result<(), String> {
     task::spawn_blocking(move || with_docs(|docs| docs.remove(&(owner, doc_id))))
         .await
@@ -461,6 +555,15 @@ pub(crate) async fn highlight_lines(
     to: usize,
 ) -> Result<Vec<Vec<(usize, &'static str)>>, String> {
     self::lines(window_owner(window.label()), doc_id, from, to).await
+}
+
+/// What one of this window's documents defines, for Go to Symbol where no language server is.
+#[tauri::command]
+pub(crate) async fn highlight_symbols(
+    window: tauri::WebviewWindow,
+    doc_id: String,
+) -> Result<Vec<Value>, String> {
+    symbols(window_owner(window.label()), doc_id).await
 }
 
 #[tauri::command]
@@ -610,6 +713,43 @@ mod tests {
         ] {
             assert!(CLASSES.contains(&class_of(scope)), "{scope}");
         }
+    }
+
+    #[test]
+    fn symbols_are_what_the_file_defines() {
+        let doc = Doc::new(
+            &syntax_for("main.rs", ""),
+            "struct Cart {}\nimpl Cart {\n    fn total(&self) {}\n}\nfn main() { total(); }",
+        );
+        let found: Vec<(String, String, u64, u64)> = doc
+            .symbols()
+            .iter()
+            .map(|item| {
+                (
+                    item["name"].as_str().unwrap().into(),
+                    item["kind"].as_str().unwrap().into(),
+                    item["line"].as_u64().unwrap(),
+                    item["ch"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert!(
+            found.contains(&("Cart".into(), "struct".into(), 0, 7)),
+            "{:?}",
+            found
+        );
+        assert!(
+            found.contains(&("total".into(), "function".into(), 2, 7)),
+            "{:?}",
+            found
+        );
+        assert!(
+            found.contains(&("main".into(), "function".into(), 4, 3)),
+            "{:?}",
+            found
+        );
+        // A call isn't a definition.
+        assert_eq!(found.iter().filter(|item| item.0 == "total").count(), 1);
     }
 
     #[test]

@@ -76,6 +76,9 @@ pub(crate) const DESKTOP_ONLY: &[&str] = &[
     "myfi_sign_in_cancel",
     "myfi_sign_out",
     "plugin_install_catalog",
+    // Language packs name programs to run, so only the desktop installs or removes them.
+    "language_install",
+    "language_remove",
     "plugin_install_folder",
     "plugin_inspect_folder",
     "plugin_remove",
@@ -168,6 +171,7 @@ remote_commands! {
         crate::services::highlight::browser_owner(&caller.key), a.get("docId")?, a.get("from")?, a.get("to")?,
     ).await;
     View highlight_close => crate::services::highlight::close(crate::services::highlight::browser_owner(&caller.key), a.get("docId")?).await;
+    View highlight_symbols => crate::services::highlight::symbols(crate::services::highlight::browser_owner(&caller.key), a.get("docId")?).await;
     View get_scripts => script_controller::get_scripts(app.state()).await;
     // What scripts printed, and what they ran with, never show a secret value to a browser.
     View get_runs => runs::get_runs(app.state()).map(|list| {
@@ -198,6 +202,14 @@ remote_commands! {
     View close_task_manager => task_manager::close_task_manager(app.state());
     View plugin_list => crate::plugins::commands::plugin_list(app.clone()).await;
     View plugin_catalog => crate::plugins::commands::plugin_catalog().await;
+    View language_installed => crate::services::languages::language_installed(app.clone()).await;
+    View language_catalog => crate::services::languages::language_catalog().await;
+    // Language servers read the project and can run its code, so they start only in trusted projects, as scripts do.
+    Work lsp_open => crate::services::lsp::lsp_open(app.clone(), app.state(), a.get("path")?, a.get("text")?).await;
+    Work lsp_change => crate::services::lsp::lsp_change(app.state(), a.get("path")?, a.get("fromLine")?, a.get("toLine")?, a.get("lines")?).await;
+    Work lsp_close => crate::services::lsp::lsp_close(app.state(), a.get("path")?).await;
+    Work lsp_saved => crate::services::lsp::lsp_saved(app.state(), a.get("path")?).await;
+    Work lsp_request => crate::services::lsp::lsp_request(app.state(), a.get("path")?, a.get("kind")?, a.get("line")?, a.get("ch")?, a.get("extra")?).await;
     View plugin_render => crate::plugins::commands::plugin_render(app.clone(), a.get("id")?, a.get("page")?, a.get("params")?).await;
     View plugin_branch_info => crate::plugins::commands::plugin_branch_info(app.clone()).await;
     View plugin_notifications => crate::plugins::commands::plugin_notifications(app.clone()).await;
@@ -761,7 +773,15 @@ mod tests {
         "highlight_edit",
         "highlight_lines",
         "highlight_close",
+        "highlight_symbols",
         "git_restore_all",
+        "language_installed",
+        "language_catalog",
+        "lsp_open",
+        "lsp_change",
+        "lsp_close",
+        "lsp_saved",
+        "lsp_request",
     ];
 
     #[test]

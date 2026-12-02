@@ -168,6 +168,11 @@ async fn download(url: &str) -> Result<Vec<u8>, String> {
             url
         ));
     }
+    download_limited(url, DOWNLOAD_MAX_BYTES).await
+}
+
+/// Downloads `url`, refusing more than `most` bytes. Callers check where it is first.
+pub(crate) async fn download_limited(url: &str, most: usize) -> Result<Vec<u8>, String> {
     let client = CLIENT
         .as_ref()
         .ok_or_else(|| String::from("HTTP is not available."))?;
@@ -185,8 +190,8 @@ async fn download(url: &str) -> Result<Vec<u8>, String> {
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
-        if body.len() + chunk.len() > DOWNLOAD_MAX_BYTES {
-            return Err(String::from("The download is larger than 20 MB."));
+        if body.len() + chunk.len() > most {
+            return Err(format!("The download is larger than {} KB.", most / 1024));
         }
         body.extend_from_slice(&chunk);
     }

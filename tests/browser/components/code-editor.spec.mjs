@@ -1,27 +1,34 @@
 import { test, expect, openApp, mount, calls } from '../../support/app.mjs';
 
 // What the File Explorer's editor (wc/code-editor.js) does that needs a real browser: scrolling, which draws only
-// the lines in view, and the browser's own undo.
+// the lines in view, the mouse (clicks, Alt+Click, column selection, the fold markers), and real typing.
 const editor = page => page.locator('app-code-editor');
-const area = page => editor(page).locator('textarea');
-const show = async (page, text) => {
+const value = page => editor(page).evaluate(el => el.value);
+const selections = page => editor(page).evaluate(el => el.selections.map(sel => [el.offsetOf(sel.anchor), el.offsetOf(sel.head)]));
+const line = (page, number) => editor(page).locator(`.layer .line[data-line="${number}"]`);
+const show = async (page, text, path = 'notes.txt') => {
     await openApp(page);
     await mount(page, '<app-code-editor style="display:flex;height:300px"></app-code-editor>');
-    await editor(page).evaluate((el, text) => el.setValue(text, 'notes.txt'), text);
-    await expect(area(page)).toHaveValue(text);
+    await editor(page).evaluate((el, [text, path]) => el.setValue(text, path), [text, path]);
+    await expect.poll(() => value(page)).toBe(text);
+};
+/** The point on screen of `ch` on line `number` (from 1), at the middle of the line's height. */
+const pointAt = async (page, number, ch) => {
+    const box = await line(page, number).boundingBox();
+    const width = await editor(page).locator('.probe').evaluate(el => el.getBoundingClientRect().width / 10);
+    return { x: box.x + ch * width + 1, y: box.y + box.height / 2 };
 };
 
 test('a long file draws the lines in view as it scrolls, and the page stays put', async ({ page }) => {
     const text = Array.from({ length: 5000 }, (_, at) => `line ${at + 1}`).join('\n');
     await show(page, text);
-    const line = number => editor(page).locator(`.layer .line[data-line="${number}"]`);
-    await expect(line(1)).toBeInViewport();
-    await expect(line(5000)).toHaveCount(0);
+    await expect(line(page, 1)).toBeInViewport();
+    await expect(line(page, 5000)).toHaveCount(0);
     const before = await page.evaluate(() => window.scrollY);
     await editor(page).locator('.scroller').evaluate(el => { el.scrollTop = el.scrollHeight; });
-    await expect(line(5000)).toBeInViewport();
-    await expect(line(1)).toHaveCount(0);
-    await expect(editor(page).locator('.gutter-lines div', { hasText: /^5000$/ })).toBeInViewport();
+    await expect(line(page, 5000)).toBeInViewport();
+    await expect(line(page, 1)).toHaveCount(0);
+    await expect(editor(page).locator('.gutter-row .number', { hasText: /^5000$/ })).toBeInViewport();
     expect(await page.evaluate(() => window.scrollY)).toBe(before);
     // Only what was asked for in view was highlighted, not the whole file.
     await expect.poll(async () => (await calls(page, 'highlight_lines')).every(call => call.to - call.from < 1000)).toBe(true);
@@ -30,37 +37,92 @@ test('a long file draws the lines in view as it scrolls, and the page stays put'
 test('Ctrl+G scrolls to the line', async ({ page }) => {
     const text = Array.from({ length: 3000 }, (_, at) => `line ${at + 1}`).join('\n');
     await show(page, text);
-    await area(page).focus();
+    await editor(page).locator('.scroller').click();
     await page.keyboard.press('Control+g');
     await editor(page).getByLabel('Go to line').fill('2500');
     await editor(page).getByLabel('Go to line').press('Enter');
-    await expect(editor(page).locator('.layer .line[data-line="2500"]')).toBeInViewport();
+    await expect(line(page, 2500)).toBeInViewport();
 });
 
-test('undo puts back what Replace All and Tab changed', async ({ page }) => {
-    await show(page, 'a1\na2');
-    await area(page).focus();
-    await page.keyboard.press('Control+h');
-    await editor(page).getByLabel('Find', { exact: true }).fill('a');
-    await editor(page).getByLabel('Replace with').fill('b');
-    await editor(page).locator('button.replace-all').click();
-    await expect(area(page)).toHaveValue('b1\nb2');
-    await area(page).focus();
-    await page.keyboard.press('Control+z');
-    await expect(area(page)).toHaveValue('a1\na2');
-    await area(page).evaluate(el => el.setSelectionRange(0, 0));
-    await page.keyboard.press('Tab');
-    await expect(area(page)).toHaveValue('    a1\na2');
-    await page.keyboard.press('Control+z');
-    await expect(area(page)).toHaveValue('a1\na2');
-});
-
-test('typing goes where the caret is and is drawn there', async ({ page }) => {
-    await show(page, 'fn a() {}');
-    await area(page).click();
-    await area(page).evaluate(el => el.setSelectionRange(el.value.length, el.value.length));
+test('a click puts the caret there, and typing is drawn there with its highlighting', async ({ page }) => {
+    await show(page, 'fn a() {}\n', 'main.rs');
+    const end = await pointAt(page, 1, 9);
+    await page.mouse.click(end.x + 30, end.y);
+    await expect.poll(() => selections(page)).toEqual([[9, 9]]);
     await page.keyboard.type('\nlet b');
-    await expect(area(page)).toHaveValue('fn a() {}\nlet b');
-    await expect(editor(page).locator('.layer .line[data-line="2"]')).toHaveText('let b');
-    await expect(editor(page).locator('.layer .line[data-line="2"] .t-keyword')).toHaveText('let');
+    await expect.poll(() => value(page)).toBe('fn a() {}\nlet b\n');
+    await expect(line(page, 2)).toHaveText('let b');
+    await expect(line(page, 2).locator('.t-keyword')).toHaveText('let');
+});
+
+test('Alt+Click adds a caret, and typing goes to every one', async ({ page }) => {
+    await show(page, 'one\ntwo\nthree');
+    const first = await pointAt(page, 1, 0);
+    const third = await pointAt(page, 3, 0);
+    await page.mouse.click(first.x, first.y);
+    await page.keyboard.down('Alt');
+    await page.mouse.click(third.x, third.y);
+    await page.keyboard.up('Alt');
+    await expect.poll(() => selections(page)).toEqual([[0, 0], [8, 8]]);
+    await expect(editor(page).locator('.cursors .caret')).toHaveCount(2);
+    await page.keyboard.type('> ');
+    await expect.poll(() => value(page)).toBe('> one\ntwo\n> three');
+});
+
+test('Alt+Shift+drag selects the same columns on each line', async ({ page }) => {
+    await show(page, 'abcd\nefgh\nijkl');
+    const from = await pointAt(page, 1, 1);
+    const to = await pointAt(page, 3, 3);
+    await page.mouse.click(from.x, from.y);
+    await page.keyboard.down('Alt');
+    await page.keyboard.down('Shift');
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    await page.mouse.move(to.x, to.y, { steps: 4 });
+    await page.mouse.up();
+    await page.keyboard.up('Shift');
+    await page.keyboard.up('Alt');
+    await expect.poll(() => selections(page)).toEqual([[1, 3], [6, 8], [11, 13]]);
+    await page.keyboard.type('-');
+    await expect.poll(() => value(page)).toBe('a-d\ne-h\ni-l');
+});
+
+test('dragging selects text, and a double click selects a word', async ({ page }) => {
+    await show(page, 'alpha beta gamma');
+    const from = await pointAt(page, 1, 0);
+    const to = await pointAt(page, 1, 5);
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    await page.mouse.move(to.x, to.y, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(() => selections(page)).toEqual([[0, 5]]);
+    const beta = await pointAt(page, 1, 8);
+    await page.mouse.dblclick(beta.x, beta.y);
+    await expect.poll(() => selections(page)).toEqual([[6, 10]]);
+});
+
+test('the gutter marker folds a block, and its mark in the text opens it', async ({ page }) => {
+    await show(page, 'fn a() {\n    one\n    two\n}\nlast', 'main.rs');
+    await editor(page).locator('.gutter-row [data-fold="0"]').click();
+    await expect(line(page, 2)).toHaveCount(0);
+    await expect(line(page, 4)).toBeInViewport();
+    await editor(page).locator('.layer .fold-mark').click();
+    await expect(line(page, 2)).toBeInViewport();
+    await expect(editor(page).locator('.layer .fold-mark')).toHaveCount(0);
+});
+
+test('a completion is chosen with the mouse', async ({ page }) => {
+    const items = [{ label: 'length', kind: 'method', detail: '', documentation: '', insertText: 'length()', filterText: 'length', sortText: '1' }];
+    await openApp(page, { languages: [{ id: 'rust', name: 'Rust', version: '2.1.0', extensions: ['.rs'], command: 'ra', server: '/ra', install: [], update: [] }],
+        lsp: { answers: { completion: { items, incomplete: false } } }, appData: { 'app-trusted-projects': ['/repo'] } });
+    await mount(page, '<app-code-editor style="display:flex;height:300px"></app-code-editor>');
+    await editor(page).evaluate(el => el.setValue('x', 'src/main.rs'));
+    await expect.poll(() => editor(page).evaluate(el => el._lsp?.state)).toBe('running');
+    const end = await pointAt(page, 1, 1);
+    await page.mouse.click(end.x + 20, end.y);
+    await page.keyboard.type('.');
+    const item = editor(page).locator('.completion .item', { hasText: 'length' });
+    await expect(item).toBeInViewport();
+    await item.click();
+    await expect.poll(() => value(page)).toBe('x.length()');
 });

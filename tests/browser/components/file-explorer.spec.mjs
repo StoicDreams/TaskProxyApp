@@ -22,7 +22,19 @@ test('the tree and the open file scroll on their own, and the page stays put', a
     await row(page, 'file199.txt').scrollIntoViewIfNeeded();
     await expect(row(page, 'file199.txt')).toBeInViewport();
     await row(page, 'file199.txt').click();
-    await expect(explorer(page).locator('app-code-editor textarea')).toHaveValue('text 199');
-    await expect(explorer(page).locator('app-code-editor textarea')).toBeInViewport();
+    await expect.poll(() => explorer(page).locator('app-code-editor').evaluate(el => el.value)).toBe('text 199');
+    await expect(explorer(page).locator('app-code-editor .layer .line[data-line="1"]')).toBeInViewport();
     expect(await page.evaluate(() => window.scrollY)).toBe(before);
+});
+
+test('with many files open, every tab is in view and can be clicked', async ({ page }) => {
+    const names = Array.from({ length: 14 }, (_, at) => `a-rather-long-file-name-${at}.txt`);
+    await openApp(page, { currentPage: '/files', files: Object.fromEntries(names.map(name => [name, `text of ${name}`])) }, '/files');
+    await expect(row(page, names[0])).toBeVisible();
+    await explorer(page).evaluate(async (el, names) => { for (const name of names) await el.open(name); }, names);
+    const tab = name => explorer(page).locator(`.tabs .tab[data-path="${name}"]`);
+    for (const name of names) await expect(tab(name)).toBeInViewport();
+    await tab(names[0]).click();
+    await expect(tab(names[0])).toHaveAttribute('aria-selected', 'true');
+    await expect.poll(() => explorer(page).locator('app-code-editor').evaluate(el => el.value)).toBe(`text of ${names[0]}`);
 });

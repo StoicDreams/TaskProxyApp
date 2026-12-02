@@ -31,7 +31,7 @@
         { id: 'tasks', label: 'Task Manager', icon: 'gauge', draw: fromElement('app-task-manager', (el, target) => el.open({ target })) },
         { id: 'variables', label: 'Variables', icon: 'dollar', draw: fromElement('app-var-manager', (el, target) => el.open({ target })) },
         { id: 'alerts', label: 'Alerts', icon: 'bell', draw: (t, target) => target.replaceChildren(webui.create('webui-alerts', { panel: '' })) },
-        { id: 'plugins', label: 'Plugins', icon: 'cloud_puzzle-piece', draw: fromElement('app-plugins-drawer', (el, target, options) => el.open(options.pluginId, { target })) },
+        { id: 'plugins', label: 'Plugins', icon: 'cloud_puzzle-piece', draw: fromElement('app-plugins-drawer', (el, target, options) => el.open(options.pluginId, { target, languages: options.languages })) },
         { id: 'icons', label: 'Icons & Emojis', icon: 'icons', draw: fromElement('app-icon-drawer', (el, target) => el.open({ target })) },
         {
             id: 'theme', label: 'Theme', icon: 'palette', draw: (t, target) => {

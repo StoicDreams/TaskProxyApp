@@ -12,6 +12,8 @@
  *   with each file's hash its text's (`hash:<text>`), and deleting records what went to the trash as
  *   `window.__backend.trashed`. Highlighting (highlight_*) keeps each document's lines, and calls `fn`, `let`,
  *   `const`, `function` and `return` keywords, and anything in double quotes a string.
+ * - languages: [installed language packs as language_installed lists them], languageCatalog: [entries], and lsp: the
+ *   language server (see `lsp` below). Its open files are `window.__backend.lsp.docs`, as lines.
  *   files and binaryFiles are also served at the file server addresses the file preview loads (see openApp).
  * - data, variables, navigation, docs, currentPage: fields of the open project.
  * - appData, appVariables: saved global values and their definitions.
@@ -280,6 +282,24 @@ export function setup(state) {
         }
     };
     const emitEvent = (name, payload) => (listeners[name] || []).forEach(listener => listener({ payload }));
+    // Language packs and their servers, as services/languages.rs and services/lsp.rs keep them. `state.languages` is
+    // the installed packs as language_installed lists them, `state.languageCatalog` the catalog. `state.lsp` is the
+    // language server: `{ state, message, features, completionTriggers, signatureTriggers, answers: { kind: answer },
+    // errors: { kind: message } }`. Its open files are kept as lines, as lsp.rs keeps them, in `lsp.docs`.
+    const languages = JSON.parse(JSON.stringify(state.languages || []));
+    const lsp = {
+        state: 'running', message: undefined, completionTriggers: ['.'], signatureTriggers: ['(', ','],
+        features: ['completion', 'hover', 'signatureHelp', 'definition', 'references', 'rename', 'formatting', 'documentSymbol', 'foldingRange'],
+        answers: {}, errors: {}, ...JSON.parse(JSON.stringify(state.lsp || {})), docs: {},
+    };
+    const packFor = path => {
+        const name = path.split('/').pop().toLowerCase();
+        return languages.find(pack => (pack.extensions || []).some(ext => ext.startsWith('.') ? name.endsWith(ext.toLowerCase()) : name === ext.toLowerCase()));
+    };
+    const lspStatus = pack => ({
+        pack: pack.id, language: pack.name, state: lsp.state, ...(lsp.message ? { message: lsp.message } : {}),
+        features: lsp.state === 'running' ? lsp.features : [], completionTriggers: lsp.completionTriggers, signatureTriggers: lsp.signatureTriggers,
+    });
     // AI providers, as services/ai.rs keeps them. The window gets each provider's keySet, never its key.
     const ai = { next: 0, providers: [], ...JSON.parse(JSON.stringify(state.ai || {})) };
     // Some of the limits services/ai.rs suggests (SUGGESTIONS there), in its order, and its fallback.
@@ -745,6 +765,7 @@ export function setup(state) {
         },
     };
     const backend = {
+        lsp,
         calls: [],
         get appData() { return appData; },
         /** How many listeners the window has for an event. */
@@ -999,6 +1020,50 @@ export function setup(state) {
             highlight_edit: ({ docId, fromLine, toLine, lines }) => highlighter.edit(docId, fromLine, toLine, lines),
             highlight_lines: ({ docId, from, to }) => highlighter.lines(docId, from, to),
             highlight_close: ({ docId }) => { highlighter.docs.delete(docId); },
+            // As highlight.rs reads definitions from the syntax: here, the names after fn, function, class and struct.
+            highlight_symbols: ({ docId }) => (highlighter.docs.get(docId) || []).flatMap((line, at) => [...line.matchAll(/\b(fn|function|class|struct)\s+(\w+)/g)]
+                .map(found => ({ name: found[2], kind: found[1] === 'class' || found[1] === 'struct' ? 'class' : 'function', detail: '', depth: 0,
+                    line: at, ch: found.index + found[1].length + 1, endLine: at, endCh: found.index + found[0].length }))),
+            lsp_open: ({ path, text }) => {
+                const pack = packFor(path);
+                if (!pack) return null;
+                if (!(appData?.data?.['app-trusted-projects'] || []).includes(openProject?.path)) {
+                    return { ...lspStatus(pack), state: 'untrusted', message: `Trust this project to start the ${pack.name} language server in it.`, features: [] };
+                }
+                if (lsp.state === 'running') lsp.docs[path] = text.split('\n');
+                return lspStatus(pack);
+            },
+            lsp_change: ({ path, fromLine, toLine, lines }) => {
+                const doc = lsp.docs[path];
+                if (!doc || toLine > doc.length || fromLine > toLine) return false;
+                doc.splice(fromLine, toLine - fromLine, ...lines);
+                return true;
+            },
+            lsp_close: ({ path }) => { delete lsp.docs[path]; },
+            lsp_saved: () => undefined,
+            lsp_request: ({ path, kind }) => {
+                if (!lsp.docs[path]) throw 'The file isn\'t open with the language server.';
+                if (lsp.errors[kind]) throw lsp.errors[kind];
+                const answer = lsp.answers[kind];
+                if (answer !== undefined) return JSON.parse(JSON.stringify(answer));
+                return ({ completion: { items: [], incomplete: false }, hover: { text: '' }, signatureHelp: null, definition: { locations: [], outside: 0 },
+                    typeDefinition: { locations: [], outside: 0 }, references: { locations: [], outside: 0 }, rename: { files: {} }, formatting: [],
+                    documentSymbol: [], foldingRange: [] })[kind];
+            },
+            language_installed: () => JSON.parse(JSON.stringify(languages)),
+            language_catalog: () => JSON.parse(JSON.stringify(state.languageCatalog || [])),
+            language_install: ({ id }) => {
+                const entry = (state.languageCatalog || []).find(item => item.id === id);
+                if (!entry) throw `${id} is not in the language catalog.`;
+                const installed = { description: '', homepage: '', command: id, server: null, install: [], update: [], extensions: [], ...entry.installs };
+                const at = languages.findIndex(pack => pack.id === id);
+                if (at >= 0) languages[at] = installed; else languages.push(installed);
+                return JSON.parse(JSON.stringify(installed));
+            },
+            language_remove: ({ id }) => {
+                const at = languages.findIndex(pack => pack.id === id);
+                if (at >= 0) languages.splice(at, 1);
+            },
             save_project_file: ({ filePath, contents }) => {
                 files[filePath] = contents;
                 return 'File saved';

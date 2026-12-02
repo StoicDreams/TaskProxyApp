@@ -214,7 +214,7 @@ test.describe('tutorials', () => {
         await loop(page, 'files', async () => {
             await clickOn(page, row('src'), { after: 500 });
             await clickOn(page, row('src/cart.js'), { after: 1000 });
-            const editor = files.locator('app-code-editor textarea');
+            const editor = files.locator('app-code-editor .scroller');
             await clickOn(page, editor, { after: 200 });
             await page.keyboard.press('ControlOrMeta+End');
             await page.keyboard.type('\nexport const FREE_SHIPPING = 50;', { delay: 35 });

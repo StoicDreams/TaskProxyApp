@@ -14,6 +14,8 @@
     const screenId = crypto.randomUUID();
     /** What Rust last had of app and project data, so a sync sends only what changed since. */
     const syncedCopy = { app: null, project: null };
+    /** Language servers' errors and warnings by file, for the project at `lspDiagnostics.root` (services/lsp.rs). */
+    const lspDiagnostics = Object.assign(new Map(), { root: '' });
     const isAppKey = key => key.startsWith('app-') || key.startsWith('session-') || ['page-path', 'page-title', 'page-subtitle'].includes(key);
     /**
      * App state each screen keeps for itself, such as the page it shows and how its panels are set. Rust keeps and
@@ -373,12 +375,40 @@
         highlight = {
             /** Opens a document by id with its text. Resolves to the syntax's name. */
             open: (docId, path, text) => tauri.core.invoke('highlight_open', { docId, path, text }).catch(() => undefined),
-            /** Lines `fromLine..toLine` were replaced with `lines`. */
-            /** Resolves to whether Rust took the edit. One refused closes the document there. */
+            /** Lines `fromLine..toLine` were replaced with `lines`. Resolves to whether Rust took the edit; one refused closes the document there. */
             edit: (docId, fromLine, toLine, lines) => tauri.core.invoke('highlight_edit', { docId, fromLine, toLine, lines }).then(() => true).catch(() => false),
             /** The tokens of lines `from..to`, each line's runs of `[length, class]`. */
             lines: (docId, from, to) => tauri.core.invoke('highlight_lines', { docId, from, to }).catch(() => undefined),
+            /** What the document defines, from its highlighting, as language servers' symbols are. */
+            symbols: (docId) => tauri.core.invoke('highlight_symbols', { docId }).catch(() => undefined),
             close: (docId) => tauri.core.invoke('highlight_close', { docId }).catch(() => undefined),
+        };
+        /**
+         * Language servers for the code editor (services/lsp.rs): completion, hover, definitions and the rest, from the
+         * language packs installed in the Plugins tool's Languages tab. Quiet: without a server, the editor still edits.
+         */
+        lsp = {
+            /** Opens a file of the open project with its server. Resolves to its status `{pack, language, state, message, features, ...}`, or null when no pack covers it. */
+            open: (path, text) => tauri.core.invoke('lsp_open', { path, text }).catch(() => undefined),
+            /** Resolves to false when the server doesn't have the file, which is then opened again. */
+            change: (path, fromLine, toLine, lines) => tauri.core.invoke('lsp_change', { path, fromLine, toLine, lines }).catch(() => false),
+            close: (path) => tauri.core.invoke('lsp_close', { path }).catch(() => undefined),
+            saved: (path) => tauri.core.invoke('lsp_saved', { path }).catch(() => undefined),
+            /** Asks `kind` at a place. Rejects with the server's message, for the caller to show by what was asked. */
+            request: (path, kind, line, ch, extra) => tauri.core.invoke('lsp_request', { path, kind, line, ch, extra: extra ?? null }),
+            /** The errors and warnings found in a file of the open project, as `[{line, ch, endLine, endCh, severity, message, source, code}]`. */
+            diagnostics: (path) => lspDiagnostics.get(path) || [],
+            /** Every file of the open project with errors or warnings, as `[[path, diagnostics]]`. */
+            allDiagnostics: () => [...lspDiagnostics.entries()].filter(([, list]) => list.length),
+            /** Calls `callback` with `{root, pack, language, state, message}` when a server stops. */
+            onStatus: (callback) => tauri.event.listen('lsp-status', event => callback(event.payload ?? {})),
+        };
+        /** Language packs (services/languages.rs), which say which language server runs for which files. */
+        languages = {
+            installed: (err) => tauri.core.invoke('language_installed').catch(err ?? defaultErrHandler),
+            catalog: (err) => tauri.core.invoke('language_catalog').catch(err ?? defaultErrHandler),
+            install: (id, err) => tauri.core.invoke('language_install', { id }).catch(err ?? defaultErrHandler),
+            remove: (id, err) => tauri.core.invoke('language_remove', { id }).then(() => true).catch(err ?? defaultErrHandler),
         };
         /**
          * A project's icon: an image in its repo, chosen in Settings and saved in its .taskproxy/Project.json
@@ -1557,6 +1587,21 @@
         webui.taskProxyData = data;
         syncedCopy.app = copyOf(data);
         tauri.event.listen('data-changed', event => applyDataChange(event.payload));
+        // A language server's errors and warnings, kept for the open project's files. The editor and Files' Problems
+        // list hear of each change through `app-lsp-diagnostics` on the document.
+        tauri.event.listen('lsp-diagnostics', event => {
+            const { root, path, diagnostics } = event.payload ?? {};
+            const open = `${webui.projectData?.path ?? ''}`.replace(/\\/g, '/');
+            if (!path || `${root ?? ''}`.replace(/\\/g, '/') !== open) return;
+            lspDiagnostics.root = open;
+            lspDiagnostics.set(path, Array.isArray(diagnostics) ? diagnostics : []);
+            document.dispatchEvent(new CustomEvent('app-lsp-diagnostics', { detail: { path } }));
+        });
+        webui.proxy.projects.onLoaded(() => {
+            if (!lspDiagnostics.size || lspDiagnostics.root === `${webui.projectData?.path ?? ''}`.replace(/\\/g, '/')) return;
+            lspDiagnostics.clear();
+            document.dispatchEvent(new CustomEvent('app-lsp-diagnostics', { detail: {} }));
+        });
         // Terminal state used to be stored here, along with all of its output.
         let keysDeleted = 'app-terminal-state' in webui.taskProxyData.data;
         delete webui.taskProxyData.data['app-terminal-state'];

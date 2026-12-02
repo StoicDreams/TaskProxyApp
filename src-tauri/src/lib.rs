@@ -123,6 +123,8 @@ pub fn run() {
 
     // App setup. Tauri keeps only the last setup hook, so all setup belongs here.
     builder = builder.setup(|app| {
+        // Where installed language packs are kept, for the editor's language servers.
+        crate::services::languages::init(app.handle());
         // Streams project files to the window for previews, so large files such as videos are never sent whole.
         if let Err(err) = crate::services::file_server::start(app.handle().clone()) {
             eprintln!("The file preview server could not start: {}", err);
@@ -270,6 +272,16 @@ pub fn run() {
             services::highlight::highlight_edit,
             services::highlight::highlight_lines,
             services::highlight::highlight_close,
+            services::highlight::highlight_symbols,
+            services::languages::language_installed,
+            services::languages::language_catalog,
+            services::languages::language_install,
+            services::languages::language_remove,
+            services::lsp::lsp_open,
+            services::lsp::lsp_change,
+            services::lsp::lsp_close,
+            services::lsp::lsp_saved,
+            services::lsp::lsp_request,
             services::projects::search_project_files,
             services::script_controller::get_scripts,
             services::runs::run_script,
@@ -312,6 +324,7 @@ pub fn run() {
                     .processes
                     .clone();
                 tauri::async_runtime::block_on(services::terminal_controller::shutdown(manager));
+                tauri::async_runtime::block_on(services::lsp::stop_all());
             }
         });
 }

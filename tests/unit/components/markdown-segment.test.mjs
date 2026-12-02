@@ -303,7 +303,9 @@ test('Revert is off until the segment differs from how the page saved it, and pu
 test('the preview is drawn once typing pauses, not on every key', async ({ page }) => {
     await segment(page, '<webui-page-segment>\n\nOne\n\n</webui-page-segment>');
     await toggleEdit(page);
+    // Time stands still while typing, so only runFor moves it, however long a busy machine takes over the keys.
     await page.clock.install();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1);
     await page.evaluate(() => {
         const content = document.querySelector('#seg')._content;
         const draw = content.setHtml.bind(content);
