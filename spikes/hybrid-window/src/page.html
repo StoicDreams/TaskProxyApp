@@ -1,0 +1,66 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; padding: 16px; background: Canvas; color: CanvasText; box-sizing: border-box; min-height: 100vh; border: 3px solid #3a7bd5; }
+  .size { font: 14px monospace; }
+  input, textarea, button { font: inherit; margin: 4px 0; }
+  section[hidden] { display: none; }
+</style>
+</head>
+<body>
+  <h2 id="title">Page A</h2>
+  <p class="size" id="size"></p>
+  <p>The blue border is the page's edge: it should meet the native nav and header with no gap or overlap.</p>
+  <section id="page-a">
+    <label>Page field (type here, IME too): <input id="first"></label><br>
+    <textarea id="notes" rows="3" cols="30" placeholder="Ctrl+S here saves through the native side"></textarea><br>
+  </section>
+  <section id="page-b" hidden>
+    <p>Page B. The native nav switched pages without reloading.</p>
+  </section>
+  <p><a href="#" id="native-link">A link to a native screen</a></p>
+  <button id="last">Last page control (Tab from here goes back to native)</button>
+<script>
+  const post = message => window.ipc.postMessage(JSON.stringify(message));
+  const report = () => {
+    document.getElementById('size').textContent = `${innerWidth} x ${innerHeight} CSS px at ${devicePixelRatio}x`;
+    post({ t: 'size', w: innerWidth, h: innerHeight, dpr: devicePixelRatio });
+  };
+  addEventListener('resize', report);
+  const focusable = () => [...document.querySelectorAll('input, textarea, button, a[href]')].filter(el => !el.closest('[hidden]'));
+  addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      post({ t: 'save' });
+      return;
+    }
+    if (event.key === 'Tab') {
+      const list = focusable();
+      const edge = event.shiftKey ? list[0] : list[list.length - 1];
+      if (document.activeElement === edge) {
+        event.preventDefault();
+        post({ t: 'tab-out', dir: event.shiftKey ? 'prev' : 'next' });
+      }
+    }
+  });
+  addEventListener('focus', () => post({ t: 'focus' }));
+  document.getElementById('first').addEventListener('change', event => post({ t: 'typed', v: event.target.value }));
+  document.getElementById('native-link').addEventListener('click', event => { event.preventDefault(); post({ t: 'nav', to: 'settings' }); });
+  window.hybrid = {
+    focusEdge(edge) { const list = focusable(); (edge === 'last' ? list[list.length - 1] : list[0])?.focus(); },
+    show(name) {
+      document.getElementById('title').textContent = `Page ${name.toUpperCase()}`;
+      document.getElementById('page-a').hidden = name !== 'a';
+      document.getElementById('page-b').hidden = name !== 'b';
+    },
+    // For --check: Ctrl+S typed in the page, as its key handler gets it.
+    pressSave() { document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true })); },
+  };
+  report();
+  post({ t: 'ready' });
+</script>
+</body>
+</html>
