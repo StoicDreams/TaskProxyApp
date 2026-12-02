@@ -628,7 +628,9 @@ mod tests {
             ("PATH", "/usr/bin:/bin"),
             ("SHELL", "/bin/sh"),
         ]);
-        let fresh = read_session_env(&base).unwrap();
+        // environment.d alone: a machine's login profile may set PATH outright afterwards (as GitHub's runners'
+        // /etc/profile does), which the login shell's own test covers
+        let fresh = with_vars(&base, environment_d(&base));
         let get = |name: &str| {
             fresh
                 .iter()

@@ -79,7 +79,7 @@
             kind: 'command',
             steps: [
                 ['Install Claude Code, the command-line tool your Claude plan works with. Run installs it, on any Linux, macOS, or Windows, and you can watch it in the Terminal Manager.', () => (hostIsWindows ? 'irm https://claude.ai/install.ps1 | iex' : "bash -c 'curl -fsSL https://claude.ai/install.sh | bash'"), 'https://code.claude.com/docs/en/setup', { name: 'Install Claude Code' }],
-                ['Sign in once. Run starts Claude Code in the Terminal Manager: answer what it asks there, sign in with your Claude account in the browser it opens, then type /exit.', userBin('claude'), null, { name: 'Sign in to Claude Code' }],
+                ['Sign in, and again whenever a draft says Claude Code\'s sign-in has ended. Run starts Claude Code in the Terminal Manager: answer what it asks there, and type /login if it says "Not logged in". Sign in with your Claude account in the browser it opens, then type /exit.', userBin('claude'), null, { name: 'Sign in to Claude Code' }],
                 ['Choose the models you want below, then Save and Test.'],
             ],
         },
