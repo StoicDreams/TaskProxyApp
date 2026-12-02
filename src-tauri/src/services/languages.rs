@@ -284,11 +284,9 @@ pub(crate) fn find_server(pack: &LanguagePack) -> Option<PathBuf> {
     if command.components().count() > 1 {
         return executable(&expand(&pack.server.command));
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let path = match &home {
-        Some(home) => with_user_tool_dirs(&path, home).unwrap_or(path),
-        None => path,
-    };
+    // The PATH a program started now gets, with the user's tool folders, so a server installed since Task Proxy
+    // started is found
+    let path = crate::user_env::user_path();
     std::env::split_paths(&path).find_map(|folder| executable(&folder.join(command)))
 }
 

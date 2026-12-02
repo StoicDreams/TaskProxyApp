@@ -249,8 +249,13 @@ impl Shell {
 
     /// Runs the next step of `--check`, if it's on.
     pub fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    /// The next step of `--check`, as at `now`.
+    pub fn tick_at(&mut self, now: Instant) {
         let Some(mut check) = self.check.take() else { return };
-        check.step(self);
+        check.step(self, now);
         self.check = Some(check);
     }
 }
@@ -263,6 +268,8 @@ pub struct Check {
     /// When the window was last asked for a size.
     asked: Instant,
     results: Vec<(String, bool)>,
+    /// How long the menu is held open (SPIKE_HOLD_SECS, or a second), so a screenshot can show it.
+    hold: Duration,
 }
 
 const STEPS: [&str; 6] = [
@@ -276,7 +283,8 @@ const STEPS: [&str; 6] = [
 
 impl Check {
     fn new() -> Check {
-        Check { step: 0, since: Instant::now(), asked: Instant::now(), results: Vec::new() }
+        let now = Instant::now();
+        Check { step: 0, since: now, asked: now, results: Vec::new(), hold: hold() }
     }
 
     fn status(&self) -> String {
@@ -286,13 +294,13 @@ impl Check {
         }
     }
 
-    fn pass(&mut self, shell: &mut Shell, ok: bool) {
+    fn pass(&mut self, shell: &mut Shell, ok: bool, now: Instant) {
         let name = STEPS[self.step];
         shell.note(format!("{} {name}", if ok { "PASS" } else { "FAIL" }));
         self.results.push((name.to_string(), ok));
         self.step += 1;
-        self.since = Instant::now();
-        self.asked = Instant::now();
+        self.since = now;
+        self.asked = now;
         match self.step {
             1 => shell.commands.push(Command::Resize(vec2(800.0, 480.0))),
             2 => shell.commands.push(Command::Resize(vec2(640.0, 400.0))),
@@ -313,10 +321,11 @@ impl Check {
         }
     }
 
-    fn step(&mut self, shell: &mut Shell) {
+    fn step(&mut self, shell: &mut Shell, now: Instant) {
         // Give a resize a moment to settle before reading the page's size, so a size from before can't pass it.
-        let settled = self.since.elapsed() > Duration::from_millis(400);
-        let timed_out = self.since.elapsed() > Duration::from_secs(15);
+        let since = now.saturating_duration_since(self.since);
+        let settled = since > Duration::from_millis(400);
+        let timed_out = since > Duration::from_secs(15);
         let ok = match self.step {
             0 => shell.page_ready && shell.page_matches(),
             // The window took the size asked for, and the page fills what that leaves.
@@ -326,25 +335,151 @@ impl Check {
                 let sized = (shell.page_expected.x - left.x).abs() <= 1.0 && (shell.page_expected.y - left.y).abs() <= 1.0;
                 // A window manager can put back a size it remembers after the one asked for (KWin does on X11):
                 // ask again, and say so.
-                if settled && !sized && self.asked.elapsed() > Duration::from_secs(1) {
+                if settled && !sized && now.saturating_duration_since(self.asked) > Duration::from_secs(1) {
                     shell.note(format!("the window manager changed the size: asked again (it is {:?})", shell.page_expected));
                     shell.commands.push(Command::Resize(asked));
-                    self.asked = Instant::now();
+                    self.asked = now;
                 }
                 settled && sized && shell.page_matches()
             }
             3 => shell.saves > 0 && shell.last_save == "page",
             // Held a second (or SPIKE_HOLD_SECS), so a screenshot can show it.
-            4 => shell.menu_frames > 0 && self.since.elapsed() > hold(),
+            4 => shell.menu_frames > 0 && since > self.hold,
             5 => shell.log.iter().any(|line| line == "typed in the page: Page B"),
             _ => return,
         };
         if ok || timed_out {
-            self.pass(shell, ok);
+            self.pass(shell, ok, now);
         }
     }
 }
 
 fn hold() -> Duration {
     Duration::from_secs(std::env::var("SPIKE_HOLD_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_fills_what_the_nav_and_header_leave() {
+        let r = page_rect(vec2(900.0, 600.0));
+        assert_eq!((r.min, r.max), (vec2(NAV_W, HEADER_H), vec2(900.0, 600.0)));
+        // A window smaller than the nav still leaves the page a point
+        assert!(page_rect(vec2(10.0, 10.0)).width() >= 1.0);
+    }
+
+    #[test]
+    fn the_pages_messages_are_read_and_bad_ones_ignored() {
+        let mut s = Shell::new("test", false);
+        s.page_message(r#"{"t":"ready"}"#);
+        s.page_message(r#"{"t":"size","w":670,"h":552,"dpr":1.5}"#);
+        s.page_message(r#"{"t":"save"}"#);
+        s.page_message(r#"{"t":"typed","v":"hi"}"#);
+        s.page_message(r#"{"t":"nav","to":"settings"}"#);
+        s.page_message("not json");
+        s.page_message(r#"{"t":"unknown"}"#);
+        assert!(s.page_ready);
+        assert_eq!(s.page_size, Some(PageSize { w: 670.0, h: 552.0, dpr: 1.5 }));
+        assert_eq!((s.saves, s.last_save.as_str()), (1, "page"));
+        assert!(s.log.iter().any(|l| l == "typed in the page: hi"));
+        assert!(s.log.iter().any(|l| l.contains("native settings screen")));
+    }
+
+    #[test]
+    fn focus_moves_with_the_pages_messages() {
+        let mut s = Shell::new("test", false);
+        s.page_message(r#"{"t":"focus"}"#);
+        assert!(s.page_has_focus);
+        s.page_message(r#"{"t":"tab-out","dir":"next"}"#);
+        assert!(!s.page_has_focus);
+        assert_eq!(s.commands, vec![Command::FocusNative]);
+        s.native_focused();
+        assert!(!s.page_has_focus);
+    }
+
+    #[test]
+    fn the_page_and_its_area_agree_to_a_pixel() {
+        let mut s = Shell::new("test", false);
+        s.page_expected = vec2(670.0, 552.0);
+        assert!(!s.page_matches(), "no size yet");
+        s.page_size = Some(PageSize { w: 670.5, h: 551.2, dpr: 1.0 });
+        assert!(s.page_matches());
+        s.page_size = Some(PageSize { w: 668.0, h: 552.0, dpr: 1.0 });
+        assert!(!s.page_matches());
+    }
+
+    #[test]
+    fn the_menu_opens_and_closes_once_each() {
+        let mut s = Shell::new("test", false);
+        s.set_menu(true);
+        s.set_menu(true);
+        s.set_menu(false);
+        assert_eq!(s.commands, vec![Command::Menu(true), Command::Menu(false)]);
+    }
+
+    #[test]
+    fn the_log_keeps_the_latest_nine() {
+        let mut s = Shell::new("test", false);
+        for i in 0..12 {
+            s.note(format!("line {i}"));
+        }
+        assert_eq!(s.log.len(), 9);
+        assert_eq!(s.log.front().map(String::as_str), Some("line 11"));
+    }
+
+    /// The checks, run as a window would answer them, with time passed in.
+    #[test]
+    fn the_checks_step_through_and_exit_with_how_they_went() {
+        let mut s = Shell::new("test", true);
+        s.check.as_mut().unwrap().hold = Duration::from_secs(1);
+        let start = Instant::now();
+        let at = |secs: f32| start + Duration::from_secs_f32(secs);
+        let answer = |s: &mut Shell, size: Vec2| {
+            s.page_expected = page_rect(size).size();
+            s.page_size = Some(PageSize { w: s.page_expected.x, h: s.page_expected.y, dpr: 1.0 });
+        };
+        s.page_ready = true;
+        answer(&mut s, vec2(1100.0, 720.0));
+        s.tick_at(at(0.1));
+        assert_eq!(s.commands.pop(), Some(Command::Resize(vec2(800.0, 480.0))));
+        // Too soon after the resize: not read yet
+        answer(&mut s, vec2(800.0, 480.0));
+        s.tick_at(at(0.2));
+        assert!(s.commands.is_empty());
+        s.tick_at(at(0.6));
+        assert_eq!(s.commands.pop(), Some(Command::Resize(vec2(640.0, 400.0))));
+        // The window manager put the old size back: asked again
+        s.tick_at(at(1.8));
+        assert_eq!(s.commands.pop(), Some(Command::Resize(vec2(640.0, 400.0))));
+        answer(&mut s, vec2(640.0, 400.0));
+        s.tick_at(at(2.0));
+        assert_eq!(s.commands.pop(), Some(Command::Eval("hybrid.pressSave()".into())));
+        s.page_message(r#"{"t":"save"}"#);
+        s.tick_at(at(2.1));
+        assert_eq!(s.commands.pop(), Some(Command::Menu(true)));
+        s.menu_frames = 1;
+        s.tick_at(at(2.5));
+        assert!(s.commands.is_empty(), "the menu is held a second");
+        s.tick_at(at(3.2));
+        assert!(s.commands.contains(&Command::Menu(false)));
+        s.commands.clear();
+        s.page_message(r#"{"t":"typed","v":"Page B"}"#);
+        s.tick_at(at(3.3));
+        assert_eq!(s.commands, vec![Command::Exit(0)]);
+    }
+
+    #[test]
+    fn a_check_that_never_passes_fails_after_its_time_and_the_exit_says_so() {
+        let mut s = Shell::new("test", true);
+        let start = Instant::now();
+        // The page never loads
+        s.tick_at(start + Duration::from_secs(16));
+        assert!(s.log.iter().any(|l| l.starts_with("FAIL the page loads")));
+        for k in 1..=5 {
+            s.tick_at(start + Duration::from_secs(16 * (k + 1)));
+        }
+        assert_eq!(s.commands.last(), Some(&Command::Exit(1)));
+    }
 }

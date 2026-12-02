@@ -151,3 +151,27 @@ impl ImageTarget {
         buffer.unmap();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_fills_the_size_given() {
+        let mut ctx = Context::new();
+        let out = frame(&mut ctx, fabric_ui::UiInput::default(), vec2(200.0, 100.0), |ui| {
+            assert_eq!(ui.max_rect().size(), vec2(200.0, 100.0));
+            ui.label("drawn");
+        });
+        assert!(!out.quads.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn image_rows_are_padded_to_what_wgpu_copies() {
+        assert_eq!(ImageTarget::stride(1), 256);
+        assert_eq!(ImageTarget::stride(64), 256);
+        assert_eq!(ImageTarget::stride(65), 512);
+        assert_eq!(ImageTarget::stride(1000) % 256, 0);
+    }
+}

@@ -526,17 +526,18 @@ fn spawn_in_pty(
     let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
     cmd.cwd(working_dir);
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
-    for (name, value) in env {
-        cmd.env(name, value);
-    }
-    // The computer's own environment, not an AppImage's, so the script's tools load their own libraries.
+    // The computer's own environment, not an AppImage's, so the script's tools load their own libraries. First, so
+    // the script's own, with the user's PATH, wins.
     for (name, value) in host_env() {
         match value {
             Some(value) => cmd.env(name, value),
             None => cmd.env_remove(name),
         }
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    for (name, value) in env {
+        cmd.env(name, value);
     }
     let child = pair
         .slave
@@ -632,9 +633,10 @@ pub(crate) async fn spawn_script(
     request: &RunRequest,
     env: &[(String, String)],
 ) -> Result<ScriptStarted, String> {
-    // PowerShell runs with -NoProfile, and an app started from the desktop has only the system's PATH, so tools that
-    // their installers added to a shell profile, such as rustup, weren't found.
-    let env = &script_env_with_user_path(env).await;
+    // The user's environment as a new session would have it, read now: PowerShell runs with -NoProfile, and Task
+    // Proxy's own was fixed when the desktop session began, so tools installed since (by another script, too) weren't
+    // found.
+    let env = &user_script_env(env).await;
     let terminal_id = request.terminal_id.clone();
     let script_content = &request.script_content;
     let args = request.args.clone();
@@ -733,13 +735,14 @@ pub(crate) async fn spawn_script(
             ];
             for term in terminal_emulators {
                 let mut cmd = AsyncCommand::new(term);
-                cmd.envs(env_pairs(env));
+                // The computer's own environment rather than an AppImage's, then the script's, with the user's PATH
                 for (name, value) in host_env() {
                     match value {
                         Some(value) => cmd.env(name, value),
                         None => cmd.env_remove(name),
                     };
                 }
+                cmd.envs(env_pairs(env));
                 match term {
                     "konsole" => {
                         cmd.arg("-e")

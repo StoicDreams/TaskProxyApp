@@ -28,6 +28,12 @@
     let draftBase = null;
     /** The project the page was opened in, which keeps the page's unsaved changes (`_pageDrafts` in its data). */
     let pageProject = null;
+    /** The page's file as it was read or saved (`fileForm`), to tell when it changes on disk while the page is open. */
+    let fileText = null;
+    /** A file's text in the form compared with `fileText`: line endings and the ends trimmed don't count as changes. */
+    const fileForm = md => `${md ?? ''}`.replace(/\r\n?/g, '\n').trim();
+    /** The script whose run found the page's file changed, which says so once the page is drawn again. */
+    let reloadedScript = null;
     /** Whether the warning that the page has unsaved changes is shown. */
     let pendingShown = false;
     /** Each bar's Save and Revert buttons, which show whether there are changes to save. */
@@ -119,6 +125,7 @@
             return;
         }
         setMarkdown(md || '', pageDrafts()?.[myId]);
+        fileText = fileForm(md);
     }
     /** The page's segments as markdown, as saving writes them, including any being edited. */
     function currentSegmentsMarkdown() {
@@ -219,6 +226,7 @@
     function markSaved(sent = pageSnapshot()) {
         if (sent.file !== myFile) return;
         savedPage = sent.md;
+        fileText = fileForm(sent.md);
         draftBase = null;
         sent.segments.forEach(([segment, md]) => { if (segment.isConnected) segment.setSavedMarkdown(md); });
         refreshPending();
@@ -393,6 +401,7 @@
             return true;
         }
         setMarkdown(md);
+        fileText = fileForm(md);
         // The page is drawn again, keeping its top bar, so the Import button is still there to say it by.
         actionNote(button, 'Imported the file into this page.', 'success');
         return true;
@@ -721,6 +730,41 @@
         }
         updateScriptPreviews();
         injectPlayButtons();
+        noteReloadedScript();
+    }
+    /**
+     * Says, by the script that was run, that the page was drawn again from its changed file instead of running it.
+     * By the page's Save when the page no longer has that script.
+     */
+    function noteReloadedScript() {
+        if (reloadedScript === null) return;
+        const index = reloadedScript;
+        reloadedScript = null;
+        const text = 'This page\'s file changed since the page was opened, so the page now shows it as it is and nothing ran. Run the script again to run it as it is now.';
+        const codeEl = findAllWebuiCodes().find(found => found.scriptMeta.scriptIndex === index)?.codeEl;
+        if (codeEl) {
+            codeEl.setAttribute('data-action-row', '');
+            actionNote(codeEl, text, 'warning');
+        } else if (pageBars[0]) {
+            actionNote(pageBars[0].save, text, 'warning');
+        }
+    }
+    /**
+     * Before a script runs: when the page's file has changed since the page was drawn (through git, or another
+     * editor) and the page has no unsaved changes, draws the page again from the file rather than run a script it no
+     * longer has. Resolves to whether it did. Unsaved changes are what the person sees and means to run, so a page
+     * with them runs as shown, as it would after a failed read.
+     */
+    async function reloadedFromDisk(scriptMeta) {
+        if (!myFile || fileText === null || hasPendingChanges()) return false;
+        const file = myFile;
+        let failed = false;
+        const md = await webui.proxy.getProjectFile(file, () => { failed = true; });
+        if (failed || myFile !== file || typeof md !== 'string' || fileForm(md) === fileText) return false;
+        reloadedScript = scriptMeta.scriptIndex;
+        setMarkdown(md);
+        fileText = fileForm(md);
+        return true;
     }
     /**
      * The values typed or set on this page for a script's variables. Rust fills the script with these, then the
@@ -846,6 +890,7 @@
         // Its own row, so its alert goes straight after this block, not after the element holding every block.
         codeEl?.setAttribute('data-action-row', '');
         clearActionNote(codeEl);
+        if (await reloadedFromDisk(scriptMeta)) return;
         const pageValues = pageValuesFor(scriptMeta);
         const maskedContent = await webui.proxy.pageScriptPreview(scriptMeta.content, pageValues, err => actionNote(codeEl, err, 'danger'));
         if (typeof maskedContent !== 'string') return;
@@ -1117,6 +1162,8 @@
             pageDataComponent = '';
             pageHelp = null;
             savedPage = null;
+            fileText = null;
+            reloadedScript = null;
             pageProject = null;
             pendingShown = false;
             draftBase = null;

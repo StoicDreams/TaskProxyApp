@@ -1,12 +1,12 @@
 [package]
 name = "taskproxy"
-version = "0.3.17"
+version = "0.3.18"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
     "Stoic Dreams <support@stoicdreams.com>",
 ]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"
 edition = "2024"
 
@@ -103,7 +103,7 @@ webkit2gtk = { version = "2.0", features = ["v2_40"] }
 # Limits the scripts Task Proxy runs to the CPU threads and priority chosen in Settings (services/performance.rs).
 # Also ends what an AI command leaves running, in a job object (services/ai.rs), and renames without replacing
 # what is there (services/explorer.rs).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-positioner = { version = "2.0.0", features = ["tray-icon"] }

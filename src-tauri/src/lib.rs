@@ -12,6 +12,7 @@ pub mod plugins;
 pub mod prelude;
 pub mod remote;
 pub mod services;
+pub mod user_env;
 mod web_recovery;
 
 const MAIN_WINDOW_LABEL: &str = "taskproxy";

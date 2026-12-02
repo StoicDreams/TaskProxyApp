@@ -1846,13 +1846,6 @@ async fn run_command_capped(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    if let Some(home) = home {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        if let Some(path) = with_user_tool_dirs(&path, Path::new(&home)) {
-            command.env("PATH", path);
-        }
-    }
     if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
         command.current_dir(folder);
     }

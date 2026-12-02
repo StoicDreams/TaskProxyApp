@@ -243,6 +243,25 @@ test.describe('page scripts', () => {
         await expect(page.getByText('abc***jkl').first()).toBeVisible();
         await expect.poll(() => page.evaluate(() => document.body.innerText)).not.toContain('abcdefghijkl');
     });
+    test('a page whose file changed since it opened is shown again from the file, and runs only when asked again', async ({ page }) => {
+        await openPage(page, scriptPage('Write-Host old'), { appData: { 'app-trusted-projects': ['/repo'] } });
+        await expect(page.locator('webui-icon.run-script-btn')).toHaveCount(1);
+        // Changed on disk, as by git or another editor
+        await page.evaluate(md => { window.__backend.handlers.get_project_file = () => md; }, scriptPage('Write-Host new'));
+        await page.locator('webui-icon.run-script-btn').click();
+        await expect(actionNote(page, 'This page\'s file changed since the page was opened')).toHaveCount(1);
+        await expect(page.locator('app-page-handler')).toContainText('Write-Host new');
+        expect(await calls(page, 'spawn_script')).toEqual([]);
+        await page.locator('webui-icon.run-script-btn').click();
+        await expect.poll(async () => (await calls(page, 'spawn_script')).map(call => call.scriptContent.trim())).toEqual(['Write-Host new']);
+    });
+    test('a page with unsaved changes runs as shown, even when its file changed', async ({ page }) => {
+        await openPage(page, scriptPage('Write-Host shown'), { appData: { 'app-trusted-projects': ['/repo'] } });
+        await addSegment(page);
+        await page.evaluate(md => { window.__backend.handlers.get_project_file = () => md; }, scriptPage('Write-Host new'));
+        await page.locator('webui-icon.run-script-btn').click();
+        await expect.poll(async () => (await calls(page, 'spawn_script')).map(call => call.scriptContent.trim())).toEqual(['Write-Host shown']);
+    });
     test('variables are injected into the script that runs', async ({ page }) => {
         await openPage(page, scriptPage("$my_var = 'default'\n$other = 'kept'"), { data: { my_var: 'abcdefghijkl' }, variables: ['my_var|text|'] });
         const script = await runScript(page);

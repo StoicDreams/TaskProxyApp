@@ -379,3 +379,27 @@ pub fn run(check: bool) -> i32 {
     drop(state);
     exit
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gdk::keys::constants as k;
+
+    #[test]
+    fn gtk_keys_become_fabric_uis() {
+        assert_eq!((key_of(k::Tab, false), key_of(k::ISO_Left_Tab, false), key_of(k::Return, false)), (Some(Key::Tab), Some(Key::Tab), Some(Key::Enter)));
+        assert_eq!((key_of(k::Left, false), key_of(k::BackSpace, false), key_of(k::Escape, false)), (Some(Key::Left), Some(Key::Backspace), Some(Key::Escape)));
+        // Letters are shortcuts only with Ctrl, whichever case
+        assert_eq!((key_of(k::c, true), key_of(k::C, true), key_of(k::c, false)), (Some(Key::C), Some(Key::C), None));
+        assert_eq!(key_of(k::q, true), None);
+    }
+
+    #[test]
+    fn gtk_modifiers_become_fabric_uis() {
+        let mut input = UiInput::default();
+        modifiers(&mut input, gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::CONTROL_MASK);
+        assert!(input.modifiers.shift && input.modifiers.command && !input.modifiers.alt);
+        modifiers(&mut input, gdk::ModifierType::MOD1_MASK);
+        assert!(!input.modifiers.shift && input.modifiers.alt);
+    }
+}

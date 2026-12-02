@@ -379,3 +379,16 @@ pub fn run(check: bool) -> i32 {
     event_loop.run_app(&mut app).expect("the event loop");
     app.exit
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_webviews_bounds_are_the_page_area_in_logical_points() {
+        let b = bounds(vec2(900.0, 600.0));
+        let page = page_rect(vec2(900.0, 600.0));
+        assert_eq!(b.position, LogicalPosition::new(page.min.x as f64, page.min.y as f64).into());
+        assert_eq!(b.size, LogicalSize::new(page.width() as f64, page.height() as f64).into());
+    }
+}
