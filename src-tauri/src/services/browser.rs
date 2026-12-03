@@ -1,7 +1,5 @@
 //! Opening web pages in the computer's own browser, for sign-in, plugins, and the window's links.
 
-use crate::prelude::*;
-
 /// Opens a web address in the computer's own browser. On Linux this runs `xdg-open` with the computer's own
 /// environment (`host_env`), since an AppImage's would make it fail without a word. Says when it couldn't.
 pub(crate) async fn open_in_browser(url: &str) -> Result<(), String> {
@@ -15,6 +13,7 @@ pub(crate) async fn open_in_browser(url: &str) -> Result<(), String> {
     let url = parsed.to_string();
     #[cfg(target_os = "linux")]
     {
+        use crate::prelude::*;
         let url = url.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let mut child = create_command("xdg-open")

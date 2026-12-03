@@ -702,6 +702,8 @@ pub(crate) async fn spawn_script(
         temp_path
     };
     if in_separate_window {
+        // Only Linux reads it before setting it, when no terminal program was found; the others always set it.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_assignments))]
         let mut child_opt = None;
         #[cfg(target_os = "windows")]
         {

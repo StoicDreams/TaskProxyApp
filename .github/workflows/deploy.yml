@@ -6,7 +6,7 @@ on:
       - main
 
 env:
-  VERSION: 0.3.21
+  VERSION: 0.3.22
 
 jobs:
   test:
@@ -63,8 +63,9 @@ jobs:
           retention-days: 7
   build-tauri-windows:
     needs: test
+    # Builds only read the repository: versions go to the CDN, not to GitHub releases.
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
     runs-on: windows-latest
@@ -125,8 +126,9 @@ jobs:
   build-tauri-mac:
     needs: test
     if: true
+    # Builds only read the repository: versions go to the CDN, not to GitHub releases.
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
     runs-on: macos-latest
@@ -142,7 +144,7 @@ jobs:
       - name: Install Tools
         uses: taiki-e/install-action@v2
         with:
-          tool: trunk
+          tool: trunk, tauri-cli
       - name: install dependencies
         run: |
           # softwareupdate --install -a
@@ -151,9 +153,10 @@ jobs:
           brew update
           rustup target add wasm32-unknown-unknown
           cargo build --release
-      - uses: tauri-apps/tauri-action@v0
+      # Signs and notarizes the app with the APPLE_ secrets, and signs the updater files. Nothing goes to GitHub's
+      # releases (the app installs and updates from the CDN), so the job needs no write access.
+      - name: build bundles
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -162,13 +165,8 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        with:
-          tagName: v__VERSION__
-          releaseName: "Task Proxy v__VERSION__"
-          releaseBody: "See the assets to download this version and install."
-          releaseDraft: false
-          prerelease: false
-          args: '--target aarch64-apple-darwin'
+        run: |
+          cargo tauri build --target aarch64-apple-darwin
       - name: Save Mac files to artifact
         uses: actions/upload-artifact@v4
         with:
@@ -178,8 +176,9 @@ jobs:
   build-tauri-ubuntu:
     needs: test
     if: true
+    # Builds only read the repository: versions go to the CDN, not to GitHub releases.
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
     runs-on: ubuntu-latest
@@ -195,7 +194,7 @@ jobs:
       - name: Install Tools
         uses: taiki-e/install-action@v2
         with:
-          tool: trunk
+          tool: trunk, tauri-cli
       - name: install dependencies
         run: |
           sudo apt update
@@ -218,17 +217,14 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo build --release
-      - uses: tauri-apps/tauri-action@v0
+      # Signs the updater files. Nothing goes to GitHub's releases (the app installs and updates from the CDN), so the
+      # job needs no write access.
+      - name: build bundles
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: v__VERSION__
-          releaseName: "Task Proxy v__VERSION__"
-          releaseBody: "See the assets to download this version and install."
-          releaseDraft: false
-          prerelease: true
+        run: |
+          cargo tauri build
       - name: Save Ubuntu files to artifact
         uses: actions/upload-artifact@v4
         with:

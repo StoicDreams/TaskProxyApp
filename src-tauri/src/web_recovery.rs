@@ -2,18 +2,25 @@
 //! own, and when that process crashes the window turns gray and stays that way, even though Task Proxy itself is
 //! still running. Loading the page again starts a new one, and the page picks up its state from the backend, running
 //! scripts included. A page that keeps crashing is left alone rather than reloaded forever.
+#[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
+// The crash history is only kept where WebKitGTK draws the page (Linux), and in tests.
+
 /// How many crashes in a row, each within `CRASH_WINDOW` of the last, are reloaded before giving up.
+#[cfg(any(target_os = "linux", test))]
 const MAX_RELOADS: usize = 3;
+#[cfg(any(target_os = "linux", test))]
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 
 /// The recent crashes, to tell a crash now and then from a page that crashes as soon as it loads.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 pub(crate) struct CrashHistory {
     recent: Vec<Instant>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl CrashHistory {
     /// Records a crash at `now`, and says whether the page should be loaded again.
     pub(crate) fn reload_after_crash(&mut self, now: Instant) -> bool {

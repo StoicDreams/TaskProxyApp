@@ -642,7 +642,10 @@ mod tests {
                 .map(|(_, v)| v.as_str())
         };
         assert_eq!(get("TASKPROXY_TEST_TOOL"), Some("/opt/tool"));
-        assert_eq!(get("TASKPROXY_TEST_PATH"), Some("/opt/tool/bin:/usr/bin:/bin"));
+        assert_eq!(
+            get("TASKPROXY_TEST_PATH"),
+            Some("/opt/tool/bin:/usr/bin:/bin")
+        );
     }
 
     #[cfg(unix)]
