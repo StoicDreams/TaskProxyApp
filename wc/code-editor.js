@@ -72,17 +72,17 @@
         return tabs > spaced ? '\t' : ' '.repeat(width);
     }
 
-    /** The column on screen of `ch` in `line`. */
-    function columnOf(line, ch) {
+    /** The column on screen of `ch` in `line`, counted from `start`, where a wrapped row begins. */
+    function columnOf(line, ch, start = 0) {
         let column = 0;
-        for (let at = 0; at < ch && at < line.length; at++) column = line[at] === '\t' ? column + TAB - (column % TAB) : column + 1;
+        for (let at = start; at < ch && at < line.length; at++) column = line[at] === '\t' ? column + TAB - (column % TAB) : column + 1;
         return column;
     }
-    /** The `ch` nearest column `column` in `line`. */
-    function chAt(line, column) {
-        let at = 0;
+    /** The `ch` nearest column `column` in `line`, or in its part from `start` to `end`, a wrapped row. */
+    function chAt(line, column, start = 0, end = line.length) {
+        let at = start;
         let current = 0;
-        while (at < line.length) {
+        while (at < end) {
             const next = line[at] === '\t' ? current + TAB - (current % TAB) : current + 1;
             if (next > column) return column - current < next - column ? at : at + 1;
             current = next;
@@ -91,6 +91,49 @@
         return at;
     }
     const lineWidth = line => columnOf(line, line.length);
+    /**
+     * Where a line wider than `columns` wraps: the start of each row after its first. A row breaks after the last space
+     * or tab that fits, or where it's full when none does, and never between the halves of a surrogate pair.
+     */
+    function wrapPoints(line, columns) {
+        const starts = [];
+        let start = 0;
+        for (;;) {
+            let column = 0;
+            let at = start;
+            while (at < line.length) {
+                const next = line[at] === '\t' ? column + TAB - (column % TAB) : column + 1;
+                if (next > columns) break;
+                column = next;
+                at++;
+            }
+            if (at >= line.length) return starts;
+            let end = at;
+            for (let back = at; back > start + 1; back--) {
+                if (line[back - 1] === ' ' || line[back - 1] === '\t') {
+                    end = back;
+                    break;
+                }
+            }
+            if (end <= start) end = start + 1;
+            if (end - 1 > start && /[\uDC00-\uDFFF]/.test(line[end] || '')) end--;
+            starts.push(end);
+            start = end;
+        }
+    }
+    /** A line's token runs, cut to its part from `start` to `end`. */
+    function runsBetween(runs, start, end) {
+        const out = [];
+        let at = 0;
+        for (const [length, kind] of runs) {
+            const a = Math.max(at, start);
+            const b = Math.min(at + length, end);
+            if (b > a) out.push([b - a, kind]);
+            at += length;
+            if (at >= end) break;
+        }
+        return out;
+    }
     const indentOf = line => line.match(/^[ \t]*/)[0];
 
     /**
@@ -151,6 +194,12 @@
             t._gotoBar = t.template.querySelector('.goto-bar');
             t._gotoInput = t.template.querySelector('input.goto');
             t._status = t.template.querySelector('.status');
+            t._wrapButton = t.template.querySelector('button.wrap-toggle');
+            t._wrapButton.addEventListener('mousedown', ev => ev.preventDefault());
+            t._wrapButton.addEventListener('click', () => {
+                t.toggleWrap();
+                t.focus();
+            });
             t._decorations = t.template.querySelector('.decorations');
             t._ruler = t.template.querySelector('.ruler');
             t._completionBox = t.template.querySelector('.completion');
@@ -181,6 +230,9 @@
             t._matches = [];
             t._match = -1;
             t._readOnly = false;
+            // Long lines wrap unless word wrap was turned off, for every editor at once (Alt+Z or the status bar).
+            t._wrap = webui.getData?.('app-editor-wrap') !== false;
+            t._onWrap = ev => t.applyWrap(ev.detail);
             t._composing = false;
             t._input.addEventListener('compositionstart', () => { t._composing = true; });
             t._input.addEventListener('compositionend', () => {
@@ -307,6 +359,8 @@
                         if (`${rect.width}x${rect.height}` === t._probeSize && entries.length === 1) return;
                         t._metrics = null;
                         t.layoutRows();
+                    } else if (t._wrap && t.wrapColumns() !== t._wrapColumns) {
+                        t.layoutRows();
                     }
                     t.draw();
                 });
@@ -314,11 +368,14 @@
                 t._resize.observe(t._probe);
             }
             document.addEventListener('app-lsp-diagnostics', t._onDiagnostics);
+            document.addEventListener('app-editor-wrap', t._onWrap);
+            t.applyWrap(webui.getData?.('app-editor-wrap') !== false);
             t.draw();
         },
         disconnected() {
             const t = this;
             document.removeEventListener('app-lsp-diagnostics', t._onDiagnostics);
+            document.removeEventListener('app-editor-wrap', t._onWrap);
             t.closeLanguage();
             clearTimeout(t._foldTimer);
             clearTimeout(t._completeTimer);
@@ -334,6 +391,11 @@
             t._docId = '';
         },
         props: {
+            /** Whether long lines wrap to the editor's width. */
+            wrap: {
+                get() { return this._wrap; },
+                set(on) { this.applyWrap(!!on); },
+            },
             /** The text as edited. Lines end with `\n`. */
             value: {
                 get() {
@@ -762,15 +824,14 @@
         /** The position `rows` rows up (-) or down (+) from `sel`'s head, keeping its column, past folded blocks. */
         movedVertically(sel, rows) {
             const t = this;
-            const goal = sel.goal ?? columnOf(t._lines[sel.head.line], sel.head.ch);
-            const row = t.rowOfLine(sel.head.line) + rows;
+            const goal = sel.goal ?? t.spot(sel.head).column;
+            const row = t.rowOfPos(sel.head) + rows;
             if (row < 0) return { at: pos(0, 0), goal };
             if (row >= t.rowCount()) {
                 const last = t._lines.length - 1;
                 return { at: pos(last, t._lines[last].length), goal };
             }
-            const line = t.lineOfRow(row);
-            return { at: pos(line, chAt(t._lines[line], goal)), goal };
+            return { at: t.posInRow(row, goal), goal };
         },
         /** Moves each selection, or extends it with `extend`. */
         move(direction, unit, extend) {
@@ -923,6 +984,7 @@
             if (mod && ev.shiftKey && (key === '[' || key === '{')) return handle(() => t.foldAtCarets());
             if (mod && ev.shiftKey && (key === ']' || key === '}')) return handle(() => t.unfoldAtCarets());
             if (mod && ev.altKey && (key === 'ArrowUp' || key === 'ArrowDown')) return handle(() => t.addCursorVertically(key === 'ArrowUp' ? -1 : 1));
+            if (ev.altKey && !mod && !ev.shiftKey && ev.code === 'KeyZ') return handle(() => t.toggleWrap());
             // Alt+Left and Alt+Right go back and forward between places, which the page showing the editor does.
             if (ev.altKey && !mod && !ev.shiftKey && (key === 'ArrowLeft' || key === 'ArrowRight')) return;
             const unit = mod ? 'word' : 'char';
@@ -1022,9 +1084,8 @@
             const box = t._sizer.getBoundingClientRect();
             const metrics = t.metrics();
             const row = Math.max(0, Math.min(t.rowCount() - 1, Math.floor((y - box.top - metrics.pad) / metrics.line)));
-            const line = t.lineOfRow(row);
             const column = Math.max(0, Math.round((x - box.left - metrics.pad) / metrics.char));
-            return pos(line, chAt(t._lines[line], column));
+            return t.posInRow(row, column);
         },
         onMouseDown(ev) {
             const t = this;
@@ -1037,6 +1098,8 @@
                 return;
             }
             ev.preventDefault();
+            // A drag whose button was let go where no mouseup reached the page, such as outside the window, ends here.
+            t.endDrag?.();
             t.focus();
             const at = t.positionAt(ev.clientX, ev.clientY);
             const column = ev.altKey && ev.shiftKey;
@@ -1065,6 +1128,12 @@
             }
             const keep = add ? t._sels.filter((_, index) => index !== t._primary) : [];
             const moveTo = event => {
+                // The button is no longer down: its mouseup went somewhere the page didn't see, so the drag is over
+                // rather than selecting wherever the mouse goes.
+                if (!(event.buttons & 1)) {
+                    t.endDrag?.();
+                    return;
+                }
                 const head = t.positionAt(event.clientX, event.clientY);
                 if (column) t.selectColumns(anchor, head);
                 else t.setSelections([...keep, { anchor, head }]);
@@ -1073,10 +1142,12 @@
             t.endDrag = () => {
                 document.removeEventListener('mousemove', moveTo);
                 document.removeEventListener('mouseup', up);
+                window.removeEventListener('blur', up);
                 t.endDrag = null;
             };
             document.addEventListener('mousemove', moveTo);
             document.addEventListener('mouseup', up);
+            window.addEventListener('blur', up);
         },
         onContextMenu(ev) {
             const t = this;
@@ -1233,40 +1304,122 @@
         isHidden(line) {
             return this._folds.some(fold => line > fold.start && line <= fold.end);
         },
-        /** The lines shown, in order, when any are folded. */
+        /**
+         * The rows shown, when any lines are folded or wrapped: `_rowLine` and `_rowStart` give each row's line and
+         * where in it the row begins, and `_lineRow` each line's first row (a folded line, the row of the line it's
+         * folded into). Without either, a row is a line.
+         */
         layoutRows() {
             const t = this;
-            if (!t._folds.length) {
-                t._rows = null;
+            const columns = t.wrapColumns();
+            t._wrapColumns = columns;
+            if (!t._folds.length && !columns) {
+                t._rowLine = null;
+                t._rowStart = null;
+                t._lineRow = null;
             } else {
-                const rows = [];
+                const rowLine = [];
+                const rowStart = [];
+                const lineRow = new Int32Array(t._lines.length);
                 let fold = 0;
                 for (let line = 0; line < t._lines.length; line++) {
                     while (fold < t._folds.length && t._folds[fold].end < line) fold++;
-                    const hiding = t._folds[fold] && line > t._folds[fold].start && line <= t._folds[fold].end;
-                    if (!hiding) rows.push(line);
+                    if (t._folds[fold] && line > t._folds[fold].start && line <= t._folds[fold].end) {
+                        lineRow[line] = Math.max(0, rowLine.length - 1);
+                        continue;
+                    }
+                    lineRow[line] = rowLine.length;
+                    rowLine.push(line);
+                    rowStart.push(0);
+                    const text = t._lines[line];
+                    // A line no longer than a row in characters, without tabs, fits, so most lines skip measuring.
+                    if (columns && text.length > columns || (columns && text.includes('\t') && lineWidth(text) > columns)) {
+                        for (const start of wrapPoints(text, columns)) {
+                            rowLine.push(line);
+                            rowStart.push(start);
+                        }
+                    }
                 }
-                t._rows = rows;
+                t._rowLine = rowLine;
+                t._rowStart = rowStart;
+                t._lineRow = lineRow;
             }
             t.sizeText();
         },
+        /** How many columns a row holds when lines wrap, or 0 when they don't (off, or no width yet, as in jsdom). */
+        wrapColumns() {
+            const t = this;
+            if (!t._wrap) return 0;
+            const width = t._scroller.clientWidth;
+            if (!width) return 0;
+            const metrics = t.metrics();
+            return Math.max(10, Math.floor((width - metrics.pad * 2) / metrics.char) - 1);
+        },
+        /** Turns word wrap on or off here, keeping the primary caret in view. */
+        applyWrap(on) {
+            const t = this;
+            t._wrapButton?.setAttribute('aria-pressed', `${on}`);
+            const changed = t._wrap !== on;
+            if (!changed && (!on || t._wrapColumns === t.wrapColumns())) return;
+            t._wrap = on;
+            if (on) t._scroller.scrollLeft = 0;
+            t.layoutRows();
+            t.draw();
+            if (changed && t.isConnected) t.reveal(t.primarySelection().head);
+        },
+        /** Alt+Z and the status bar's Wrap: turns word wrap on or off in every editor, and remembers it. */
+        toggleWrap() {
+            const on = !this._wrap;
+            webui.setData?.('app-editor-wrap', on);
+            this.applyWrap(on);
+            document.dispatchEvent(new CustomEvent('app-editor-wrap', { detail: on }));
+        },
         rowCount() {
-            return this._rows ? this._rows.length : this._lines.length;
+            return this._rowLine ? this._rowLine.length : this._lines.length;
         },
         lineOfRow(row) {
-            return this._rows ? this._rows[Math.max(0, Math.min(row, this._rows.length - 1))] : row;
+            return this._rowLine ? this._rowLine[Math.max(0, Math.min(row, this._rowLine.length - 1))] : row;
+        },
+        /** Where in its line a row begins. */
+        rowStartOf(row) {
+            return this._rowStart ? this._rowStart[Math.max(0, Math.min(row, this._rowStart.length - 1))] : 0;
+        },
+        /** Where in its line a row ends: where the next row of the line begins, or the line's end. */
+        rowEndOf(row) {
+            const t = this;
+            const line = t.lineOfRow(row);
+            if (t._rowLine && row + 1 < t._rowLine.length && t._rowLine[row + 1] === line) return t._rowStart[row + 1];
+            return (t._lines[line] ?? '').length;
         },
         rowOfLine(line) {
             const t = this;
-            if (!t._rows) return line;
-            let low = 0;
-            let high = t._rows.length - 1;
-            while (low < high) {
-                const middle = (low + high + 1) >> 1;
-                if (t._rows[middle] <= line) low = middle;
-                else high = middle - 1;
-            }
-            return low;
+            if (!t._lineRow) return line;
+            return t._lineRow[Math.max(0, Math.min(line, t._lineRow.length - 1))];
+        },
+        /** The row `at` is drawn on: a place where a line wraps is at the start of the next row. */
+        rowOfPos(at) {
+            const t = this;
+            let row = t.rowOfLine(at.line);
+            if (!t._rowLine) return row;
+            while (row + 1 < t._rowLine.length && t._rowLine[row + 1] === at.line && t._rowStart[row + 1] <= at.ch) row++;
+            return row;
+        },
+        /** The row `at` is drawn on and its column in that row. */
+        spot(at) {
+            const t = this;
+            const row = t.rowOfPos(at);
+            return { row, column: columnOf(t._lines[at.line] ?? '', at.ch, t.rowStartOf(row)) };
+        },
+        /** The position nearest `column` in `row`, kept in that row when its line wraps after it. */
+        posInRow(row, column) {
+            const t = this;
+            const line = t.lineOfRow(row);
+            const text = t._lines[line];
+            const start = t.rowStartOf(row);
+            const end = t.rowEndOf(row);
+            let ch = chAt(text, column, start, end);
+            if (end < text.length && ch >= end) ch = Math.max(start, end - 1);
+            return pos(line, ch);
         },
 
         /* ---- Drawing ---- */
@@ -1286,7 +1439,8 @@
             const t = this;
             const metrics = t.metrics();
             t._sizer.style.height = `${t.rowCount() * metrics.line + metrics.pad * 2}px`;
-            t._sizer.style.width = `${(t._longest + 4) * metrics.char + metrics.pad * 2}px`;
+            // Wrapped rows fit the width, so nothing scrolls sideways.
+            t._sizer.style.width = t._wrapColumns ? '' : `${(t._longest + 4) * metrics.char + metrics.pad * 2}px`;
         },
         /**
          * The height of a line and width of a character, measured from the sample text once drawn, and again when it
@@ -1329,11 +1483,12 @@
         reveal(at) {
             const t = this;
             const metrics = t.metrics();
-            const top = t.rowOfLine(at.line) * metrics.line;
+            const spot = t.spot(at);
+            const top = spot.row * metrics.line;
             const height = t._scroller.clientHeight || 600;
             if (top < t._scroller.scrollTop) t._scroller.scrollTop = Math.max(0, top - metrics.line);
             else if (top + metrics.line * 2 > t._scroller.scrollTop + height) t._scroller.scrollTop = Math.max(0, top - height + metrics.line * 3);
-            const left = columnOf(t._lines[at.line], at.ch) * metrics.char;
+            const left = spot.column * metrics.char;
             const width = t._scroller.clientWidth || 800;
             if (left < t._scroller.scrollLeft) t._scroller.scrollLeft = Math.max(0, left - metrics.char * 4);
             else if (left + metrics.char * 4 > t._scroller.scrollLeft + width) t._scroller.scrollLeft = left - width + metrics.char * 8;
@@ -1352,11 +1507,16 @@
             const drawn = new Map([...t._layer.children].map(el => [el._key, el]));
             for (let row = first; row < last; row++) {
                 const index = t.lineOfRow(row);
-                const text = t._lines[index] ?? '';
-                const runs = t._tokens.get(index);
-                if (!runs) missing = true;
-                const fold = t._folds.find(item => item.start === index);
-                const key = `${index}\u0000${text}\u0000${runs ? runs.join(';') : '-'}\u0000${fold ? fold.end : ''}`;
+                const whole = t._lines[index] ?? '';
+                // A wrapped line is drawn a row at a time.
+                const start = t.rowStartOf(row);
+                const end = t.rowEndOf(row);
+                const text = start || end < whole.length ? whole.slice(start, end) : whole;
+                const lineRuns = t._tokens.get(index);
+                if (!lineRuns) missing = true;
+                const runs = lineRuns && (start || end < whole.length) ? runsBetween(lineRuns, start, end) : lineRuns;
+                const fold = end === whole.length ? t._folds.find(item => item.start === index) : undefined;
+                const key = `${index}\u0000${start}\u0000${text}\u0000${runs ? runs.join(';') : '-'}\u0000${fold ? fold.end : ''}`;
                 const kept = drawn.get(key);
                 if (kept) {
                     drawn.delete(key);
@@ -1364,7 +1524,7 @@
                     continue;
                 }
                 const el = document.createElement('div');
-                el.className = 'line';
+                el.className = start ? 'line continued' : 'line';
                 el.dataset.line = `${index + 1}`;
                 el._key = key;
                 if (runs && runs.length) {
@@ -1413,6 +1573,11 @@
                 const line = t.lineOfRow(row);
                 const el = document.createElement('div');
                 el.className = 'gutter-row';
+                // A wrapped line's number and fold toggle are on its first row only.
+                if (t.rowStartOf(row)) {
+                    numbers.push(el);
+                    continue;
+                }
                 const number = document.createElement('span');
                 number.className = 'number';
                 number.textContent = `${line + 1}`;
@@ -1446,9 +1611,8 @@
                 el.style.width = `${Math.max(0, endColumn - startColumn) * metrics.char}px`;
                 return el;
             };
-            const lines = new Set(t._sels.map(sel => sel.head.line));
-            for (const line of lines) {
-                const row = t.rowOfLine(line);
+            const headRows = new Set(t._sels.map(sel => t.rowOfPos(sel.head)));
+            for (const row of headRows) {
                 if (row < first || row >= last) continue;
                 const el = document.createElement('div');
                 el.className = 'current-line';
@@ -1459,19 +1623,23 @@
                 if (!isEmpty(sel)) {
                     const start = from(sel);
                     const end = to(sel);
-                    const firstRow = Math.max(first, t.rowOfLine(start.line));
-                    const lastRow = Math.min(last - 1, t.rowOfLine(end.line));
+                    const firstRow = Math.max(first, t.rowOfPos(start));
+                    const lastRow = Math.min(last - 1, t.rowOfPos(end));
                     for (let row = firstRow; row <= lastRow; row++) {
                         const line = t.lineOfRow(row);
                         const text = t._lines[line];
-                        const startColumn = line === start.line ? columnOf(text, start.ch) : 0;
-                        const endColumn = line === end.line ? columnOf(text, end.ch) : lineWidth(text) + 1;
+                        const rowStart = t.rowStartOf(row);
+                        const rowEnd = t.rowEndOf(row);
+                        const startColumn = line === start.line && start.ch >= rowStart ? columnOf(text, start.ch, rowStart) : 0;
+                        // A selection going on past a row's end covers it, and the line's end one column more.
+                        const endColumn = line === end.line && end.ch <= rowEnd
+                            ? columnOf(text, end.ch, rowStart)
+                            : columnOf(text, rowEnd, rowStart) + (rowEnd === text.length ? 1 : 0);
                         marks.push(box(row, startColumn, endColumn, 'selection'));
                     }
                 }
-                const row = t.rowOfLine(sel.head.line);
+                const { row, column } = t.spot(sel.head);
                 if (row >= first && row < last && !t.isHidden(sel.head.line)) {
-                    const column = columnOf(t._lines[sel.head.line], sel.head.ch);
                     const el = box(row, column, column, index === t._primary ? 'caret primary' : 'caret');
                     el.dataset.line = `${sel.head.line}`;
                     el.dataset.ch = `${sel.head.ch}`;
@@ -1483,9 +1651,8 @@
             t._bracket = bracket;
             if (bracket) {
                 for (const at of bracket) {
-                    const row = t.rowOfLine(at.line);
+                    const { row, column } = t.spot(at);
                     if (row < first || row >= last || t.isHidden(at.line)) continue;
-                    const column = columnOf(t._lines[at.line], at.ch);
                     const el = box(row, column, column + 1, 'bracket');
                     el.dataset.offset = `${t.offsetOf(at)}`;
                     marks.push(el);
@@ -1494,9 +1661,9 @@
             t._marks.replaceChildren(...marks);
             t._cursors.replaceChildren(...carets);
             // The hidden textarea sits at the primary caret, so an IME's window opens beside it.
-            const row = t.rowOfLine(primary.head.line);
-            t._input.style.top = `${row * metrics.line + metrics.pad}px`;
-            t._input.style.left = `${columnOf(t._lines[primary.head.line], primary.head.ch) * metrics.char + metrics.pad}px`;
+            const spot = t.spot(primary.head);
+            t._input.style.top = `${spot.row * metrics.line + metrics.pad}px`;
+            t._input.style.left = `${spot.column * metrics.char + metrics.pad}px`;
             t._caretLine = primary.head.line + 1;
             t._caretColumn = primary.head.ch + 1;
             t.drawStatus();
@@ -1889,19 +2056,26 @@
                 mark.title = item.message;
                 ruler.push(mark);
                 for (let line = item.line; line <= lastLine; line++) {
-                    const row = t.rowOfLine(line);
-                    if (row < first || row >= last || t.isHidden(line)) continue;
+                    if (t.isHidden(line)) continue;
                     const text = t._lines[line];
-                    const start = line === item.line ? columnOf(text, item.ch) : columnOf(text, indentOf(text).length);
-                    let end = line === lastLine && line === item.endLine ? columnOf(text, item.endCh) : lineWidth(text);
-                    if (end <= start) end = start + 1;
-                    const el = document.createElement('div');
-                    el.className = `squiggle ${item.severity}`;
-                    el.style.top = `${row * metrics.line + metrics.pad}px`;
-                    el.style.left = `${start * metrics.char + metrics.pad}px`;
-                    el.style.width = `${(end - start) * metrics.char}px`;
-                    el.dataset.line = `${line}`;
-                    marks.push(el);
+                    const startCh = line === item.line ? item.ch : indentOf(text).length;
+                    const endCh = line === lastLine && line === item.endLine ? item.endCh : text.length;
+                    // Each row of a wrapped line the range covers gets its own squiggle.
+                    const firstRow = Math.max(first, t.rowOfPos(pos(line, startCh)));
+                    const lastRow = Math.min(last - 1, t.rowOfPos(pos(line, Math.max(startCh, Math.min(endCh, text.length) - 1))));
+                    for (let row = firstRow; row <= lastRow; row++) {
+                        const rowStart = t.rowStartOf(row);
+                        const start = columnOf(text, Math.max(startCh, rowStart), rowStart);
+                        let end = columnOf(text, Math.min(endCh, t.rowEndOf(row)), rowStart);
+                        if (end <= start) end = start + 1;
+                        const el = document.createElement('div');
+                        el.className = `squiggle ${item.severity}`;
+                        el.style.top = `${row * metrics.line + metrics.pad}px`;
+                        el.style.left = `${start * metrics.char + metrics.pad}px`;
+                        el.style.width = `${(end - start) * metrics.char}px`;
+                        el.dataset.line = `${line}`;
+                        marks.push(el);
+                    }
                 }
             }
             t._decorations.replaceChildren(...marks);
@@ -1921,11 +2095,11 @@
         place(el, at, above = false) {
             const t = this;
             const metrics = t.metrics();
-            const row = t.rowOfLine(at.line);
+            const { row, column } = t.spot(at);
             el.hidden = false;
             el.classList.toggle('above', above);
             el.style.top = `${(above ? row : row + 1) * metrics.line + metrics.pad}px`;
-            el.style.left = `${columnOf(t._lines[at.line], at.ch) * metrics.char + metrics.pad}px`;
+            el.style.left = `${column * metrics.char + metrics.pad}px`;
         },
         closePopups() {
             const t = this;
@@ -2097,7 +2271,8 @@
             const box = t._sizer.getBoundingClientRect();
             const metrics = t.metrics();
             const column = (x - box.left - metrics.pad) / metrics.char;
-            if (column < 0 || column > lineWidth(t._lines[at.line]) + 0.5) {
+            const rowStart = t.rowStartOf(t.rowOfPos(at));
+            if (column < 0 || column > columnOf(t._lines[at.line], t.rowEndOf(t.rowOfPos(at)), rowStart) + 0.5) {
                 t.hideHover();
                 return;
             }
@@ -2372,7 +2547,8 @@
             const metrics = t.metrics();
             const head = t.primarySelection().head;
             const box = t._sizer.getBoundingClientRect();
-            t.openMenu(box.left + columnOf(t._lines[head.line], head.ch) * metrics.char + metrics.pad, box.top + (t.rowOfLine(head.line) + 1) * metrics.line + metrics.pad);
+            const spot = t.spot(head);
+            t.openMenu(box.left + spot.column * metrics.char + metrics.pad, box.top + (spot.row + 1) * metrics.line + metrics.pad);
             t.moveMenu(1);
         },
         moveMenu(step) {
@@ -2670,12 +2846,33 @@ white-space:pre;
 display:block;
 width:max-content;
 }
-.status {
+.status-bar {
+display:flex;
+align-items:center;
+gap:8px;
 padding:2px 8px;
 font-size:0.8rem;
-opacity:0.8;
 border-top:1px solid color-mix(in srgb, currentColor 15%, transparent);
 min-height:1.2em;
+}
+.status {
+flex:1 1 auto;
+opacity:0.8;
+}
+.wrap-toggle {
+flex:0 0 auto;
+font:inherit;
+padding:0 6px;
+border:1px solid color-mix(in srgb, currentColor 30%, transparent);
+border-radius:4px;
+background:transparent;
+color:inherit;
+cursor:pointer;
+opacity:0.6;
+}
+.wrap-toggle[aria-pressed="true"] {
+opacity:1;
+background:color-mix(in srgb, currentColor 15%, transparent);
 }
 .decorations {
 position:absolute;
@@ -2838,7 +3035,7 @@ text-align:left;
 </div>
 <div class="ruler" aria-hidden="true"></div>
 </div>
-<div class="status"></div>
+<div class="status-bar"><div class="status"></div><button type="button" class="wrap-toggle" aria-pressed="true" title="Wrap long lines to the editor's width (Alt+Z)">Word Wrap</button></div>
 <div class="popup menu" role="menu" aria-label="Code" hidden></div>
 `
     });

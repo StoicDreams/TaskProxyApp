@@ -12,6 +12,12 @@
         if (text !== undefined) node.textContent = text;
         return node;
     };
+    const button = (cls, label, onClick, icon, theme) => {
+        const node = webui.create('webui-button', { class: cls, label, theme, 'start-icon': icon });
+        node.addEventListener('click', onClick);
+        return node;
+    };
+    const STATES = { ready: 'Ready', missing: 'Needs its server', broken: 'Server doesn\'t run', available: 'Not installed' };
     const newer = (a, b) => {
         const parts = text => `${text}`.split('.').map(part => Number.parseInt(part, 10) || 0);
         const [x, y] = [parts(a), parts(b)];
@@ -32,7 +38,9 @@
             t.replaceChildren(el('p', { class: 'languages-intro' }, 'Language packs give the Files editor completion, errors as you type, go to definition, rename and more, from each language\'s own language server. A server starts only in projects you trust, since it reads the project and can run its code.'));
             t._list = el('div', { class: 'languages-installed' });
             t._available = el('div', { class: 'languages-available' });
-            t.append(el('h3', {}, 'Installed'), t._list, el('h3', {}, 'Available'), t._available);
+            t._installedHead = el('h3', {}, 'Installed');
+            t._availableHead = el('h3', {}, 'Available');
+            t.append(t._installedHead, t._list, t._availableHead, t._available);
             whenProxyReady().then(() => t.isConnected && t.load());
         },
         async load() {
@@ -58,6 +66,7 @@
         draw() {
             const t = this;
             const remote = !!webui.proxy.remote;
+            t._installedHead.textContent = t._installed.length ? `Installed (${t._installed.length})` : 'Installed';
             const rows = t._installed.map(pack => t.installedCard(pack, remote));
             if (!rows.length) rows.push(el('p', { class: 'none' }, t._loadError || 'No language packs are installed yet.'));
             t._list.replaceChildren(...rows);
@@ -66,64 +75,75 @@
                 return;
             }
             const installedIds = new Set(t._installed.map(pack => pack.id));
+            const left = t._catalog.filter(entry => !installedIds.has(entry.id));
+            t._availableHead.textContent = left.length ? `Available (${left.length})` : 'Available';
             const available = t._catalog.filter(entry => !installedIds.has(entry.id)).map(entry => t.availableCard(entry, remote));
             if (!available.length) available.push(el('p', { class: 'none' }, 'Every pack in the catalog is installed.'));
             t._available.replaceChildren(...available);
         },
         installedCard(pack, remote) {
             const t = this;
-            const card = el('section', { class: 'language-pack', 'data-pack': pack.id });
-            card.append(el('h4', {}, `${pack.name} ${pack.version}`));
-            if (pack.description) card.append(el('p', {}, pack.description));
-            card.append(el('p', { class: 'files' }, `Files: ${(pack.extensions || []).join(', ')}`));
+            const listed = (t._catalog || []).find(entry => entry.id === pack.id);
+            const state = pack.server ? 'ready' : pack.problem ? 'broken' : 'missing';
+            const card = t.card(pack, state);
             const server = el('p', { class: pack.server ? 'server found' : 'server missing' });
             server.textContent = pack.server
                 ? `Its server, ${pack.command}, is at ${pack.server}.`
                 : pack.problem
                     ? `Its server, ${pack.command}, was found but doesn't run: ${pack.problem} Install it with the steps below, then check again.`
                     : `Its server, ${pack.command}, wasn't found. Install it with the steps below, then check again.`;
+            // Said in the card, not in an alert, since it stays true until the server is installed and can't be closed.
             card.append(server);
-            if (!pack.server && pack.install?.length) card.append(t.steps(pack.install, `Install ${pack.name}`));
+            if (!pack.server && pack.install?.length) {
+                card.append(el('h5', {}, `Install ${pack.command}`), t.steps(pack.install, `Install ${pack.name}`));
+            }
             if (pack.server && pack.update?.length) {
                 const details = el('details', { class: 'update-steps' });
-                details.append(el('summary', {}, 'Update the server'), t.steps(pack.update, `Update ${pack.name}`));
+                details.append(el('summary', {}, `Update ${pack.command}`), t.steps(pack.update, `Update ${pack.name}`));
                 card.append(details);
             }
+            // The primary action on the right, and Remove, the one that takes something away, on the left.
             const row = el('div', { class: 'actions', 'data-action-row': '' });
-            const check = el('button', { type: 'button', class: 'check-language' }, 'Check Again');
-            check.addEventListener('click', () => t.load());
-            row.append(check);
-            const listed = (t._catalog || []).find(entry => entry.id === pack.id);
-            if (!remote && listed && newer(listed.version, pack.version)) {
-                const update = el('button', { type: 'button', class: 'update-language' }, `Update to ${listed.version}`);
-                update.addEventListener('click', () => t.install(pack.id, update));
-                row.append(update);
-            }
             if (!remote) {
-                const remove = el('button', { type: 'button', class: 'remove-language' }, 'Remove');
-                remove.addEventListener('click', () => t.remove(pack, remove));
+                const remove = button('remove-language', 'Remove', () => t.remove(pack, remove), 'trash', 'danger');
                 row.append(remove);
             }
-            if (pack.homepage) {
-                const site = el('button', { type: 'button', class: 'language-site' }, 'Website');
-                site.addEventListener('click', () => webui.proxy.openUrl(pack.homepage));
-                row.append(site);
+            if (pack.homepage) row.append(button('language-site', 'Website', () => webui.proxy.openUrl(pack.homepage), 'globe', 'secondary'));
+            row.append(button('check-language', pack.server ? 'Check Again' : 'Check for the Server', () => t.load(), 'refresh', 'info'));
+            if (!remote && listed && newer(listed.version, pack.version)) {
+                const update = button('update-language', `Update Pack to ${listed.version}`, () => t.install(pack.id, update), 'download', 'primary');
+                row.append(update);
             }
             card.append(row);
             return card;
         },
         availableCard(entry, remote) {
             const t = this;
-            const card = el('section', { class: 'language-pack', 'data-pack': entry.id });
-            card.append(el('h4', {}, `${entry.name} ${entry.version}`));
-            if (entry.description) card.append(el('p', {}, entry.description));
-            if (entry.extensions?.length) card.append(el('p', { class: 'files' }, `Files: ${entry.extensions.join(', ')}`));
+            const card = t.card(entry, 'available');
             if (!remote) {
                 const row = el('div', { class: 'actions', 'data-action-row': '' });
-                const install = el('button', { type: 'button', class: 'install-language' }, 'Install');
-                install.addEventListener('click', () => t.install(entry.id, install));
+                const install = button('install-language', 'Install', () => t.install(entry.id, install), 'download', 'success');
                 row.append(install);
                 card.append(row);
+            }
+            return card;
+        },
+        /** A pack's card: its name, the pack's version, a word on its state, what it's for, and the files it's for. */
+        card(pack, state) {
+            const card = el('section', { class: `language-pack ${state}`, 'data-pack': pack.id });
+            const head = el('div', { class: 'pack-head' });
+            head.append(
+                el('h4', {}, pack.name),
+                el('span', { class: 'pack-version', title: 'The language pack\'s version, not its server\'s' }, `Pack ${pack.version}`),
+                el('span', { class: `pack-state ${state}` }, STATES[state]),
+            );
+            card.append(head);
+            if (pack.description) card.append(el('p', { class: 'pack-description' }, pack.description));
+            const extensions = pack.extensions || [];
+            if (extensions.length) {
+                const files = el('p', { class: 'files', 'aria-label': `Files: ${extensions.join(', ')}` });
+                files.append(...extensions.map(ext => el('code', {}, ext)));
+                card.append(files);
             }
             return card;
         },
@@ -133,10 +153,10 @@
             const list = el('ol', { class: 'steps' });
             for (const step of steps) {
                 const item = el('li', { 'data-action-row': '' });
-                item.append(el('span', {}, step.title), ' ', el('code', {}, step.command), ' ');
-                const run = el('button', { type: 'button', class: 'run-step' }, 'Run');
-                run.addEventListener('click', () => t.runStep(name, step.command, run));
-                item.append(run);
+                const box = el('div', { class: 'step-command' });
+                const run = button('run-step', 'Run', () => t.runStep(name, step.command, run), 'play', 'success');
+                box.append(el('pre', {}, step.command), run);
+                item.append(el('span', { class: 'step-title' }, step.title), box);
                 list.append(item);
             }
             return list;

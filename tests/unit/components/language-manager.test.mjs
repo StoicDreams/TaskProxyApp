@@ -21,10 +21,13 @@ test('an installed pack says where its server is, and a missing server shows the
     const manager = await languages(page, { languages: [rust, { ...rust, id: 'ps', name: 'PowerShell', command: 'pwsh-es', server: null }] });
     const found = manager.locator('.languages-installed [data-pack="rust"]');
     await expect(found.locator('.server')).toHaveText('Its server, rust-analyzer, is at /home/me/.cargo/bin/rust-analyzer.');
-    await expect(found.locator('ol.steps')).toHaveCount(1);
+    await expect(found.locator('.pack-state')).toHaveText('Ready');
+    await expect(found.locator('details.update-steps summary')).toHaveText('Update rust-analyzer');
     const missing = manager.locator('.languages-installed [data-pack="ps"]');
+    await expect(missing.locator('.pack-state')).toHaveText('Needs its server');
     await expect(missing.locator('.server')).toContainText("wasn't found");
-    await missing.locator('button.run-step').click();
+    await expect(missing.locator('h5')).toHaveText('Install pwsh-es');
+    await missing.locator('webui-button.run-step').click();
     await expect.poll(() => calls(page, 'run_script').then(list => list.map(call => [call.terminalId, call.scriptContent])))
         .toEqual([['Install PowerShell', 'rustup component add rust-analyzer']]);
 });
@@ -33,21 +36,24 @@ test('a server that is found but fails its check says why, with its install step
     const manager = await languages(page, { languages: [{ ...rust, server: null, problem: "error: Unknown binary 'rust-analyzer' in official toolchain 'stable'." }] });
     const card = manager.locator('.languages-installed [data-pack="rust"]');
     await expect(card.locator('.server')).toHaveText("Its server, rust-analyzer, was found but doesn't run: error: Unknown binary 'rust-analyzer' in official toolchain 'stable'. Install it with the steps below, then check again.");
-    await expect(card.locator('ol.steps li')).toHaveCount(1);
+    await expect(card.locator('.pack-state')).toHaveText("Server doesn't run");
+    await expect(card.locator('ol.steps li .step-title')).toHaveText('Install rust-analyzer');
 });
 
 test('a pack from the catalog is installed, and an installed one removed', async ({ page }) => {
     const manager = await languages(page, { languages: [rust], languageCatalog: [{ ...rust, pack: 'x', packSignature: 'y' }, { ...csharp, installs: { ...csharp, command: 'csharp-ls' } }] });
     const available = manager.locator('.languages-available [data-pack="csharp"]');
-    await expect(available).toContainText('C# 2.0.0');
+    await expect(available.locator('h4')).toHaveText('C#');
+    await expect(available.locator('.pack-version')).toHaveText('Pack 2.0.0');
+    await expect(available.locator('.pack-state')).toHaveText('Not installed');
     // Rust is installed already, so it is only listed as installed.
     await expect(manager.locator('.languages-available [data-pack="rust"]')).toHaveCount(0);
-    await available.locator('button.install-language').click();
+    await available.locator('webui-button.install-language').click();
     await expect.poll(() => calls(page, 'language_install')).toEqual([{ id: 'csharp' }]);
     const installed = manager.locator('.languages-installed [data-pack="csharp"]');
     await expect(installed).toBeVisible();
     await actionNote(installed, 'C# 2.0.0 is installed. Install its server with the steps above.');
-    await installed.locator('button.remove-language').click();
+    await installed.locator('webui-button.remove-language').click();
     await expect.poll(() => calls(page, 'language_remove')).toEqual([{ id: 'csharp' }]);
     await expect(manager.locator('.languages-installed [data-pack="csharp"]')).toHaveCount(0);
     await expect(manager.locator('.languages-available [data-pack="csharp"]')).toBeVisible();
@@ -56,9 +62,10 @@ test('a pack from the catalog is installed, and an installed one removed', async
 test('a newer version in the catalog can be installed over the one installed', async ({ page }) => {
     const manager = await languages(page, { languages: [rust], languageCatalog: [{ ...rust, version: '2.2.0', pack: 'x', packSignature: 'y', installs: { ...rust, version: '2.2.0' } }] });
     const card = manager.locator('.languages-installed [data-pack="rust"]');
-    await card.locator('button.update-language').click();
+    await card.locator('webui-button.update-language').click();
     await expect.poll(() => calls(page, 'language_install')).toEqual([{ id: 'rust' }]);
-    await expect(card.locator('h4')).toHaveText('Rust 2.2.0');
+    await expect(card.locator('.pack-version')).toHaveText('Pack 2.2.0');
+    await expect(card.locator('webui-button.update-language')).toHaveCount(0);
 });
 
 test('when the catalog can\'t be reached, the installed packs still show', async ({ page }) => {

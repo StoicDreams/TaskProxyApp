@@ -3366,3 +3366,133 @@ app-page-import .page-import-table input {
     width: 100%;
 }
 
+
+/* The Plugins tool's Languages tab (wc/language-manager.js): a card per language pack. */
+app-language-manager {
+    display: flex;
+    flex-direction: column;
+    gap: var(--padding);
+}
+app-language-manager h3 {
+    margin: var(--padding) 0 0;
+}
+app-language-manager p {
+    margin: 0;
+}
+app-language-manager .languages-intro {
+    opacity: 0.8;
+}
+app-language-manager .languages-installed,
+app-language-manager .languages-available {
+    display: flex;
+    flex-direction: column;
+    gap: var(--padding);
+}
+app-language-manager .language-pack {
+    display: flex;
+    flex-direction: column;
+    gap: calc(0.5 * var(--padding));
+    padding: var(--padding);
+    border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+    border-left: 4px solid color-mix(in srgb, currentColor 40%, transparent);
+    border-radius: var(--corners);
+}
+app-language-manager .language-pack.ready {
+    border-left-color: var(--color-success);
+}
+app-language-manager .language-pack.missing,
+app-language-manager .language-pack.broken {
+    border-left-color: var(--color-warning);
+}
+app-language-manager .pack-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--padding);
+}
+app-language-manager .pack-head h4 {
+    margin: 0;
+    font-size: 1.15em;
+}
+app-language-manager .pack-version {
+    opacity: 0.7;
+    font-size: 0.9em;
+}
+app-language-manager .pack-state {
+    margin-left: auto;
+    padding: 0.1em 0.6em;
+    border-radius: 1em;
+    font-size: 0.85em;
+    border: 1px solid currentColor;
+}
+app-language-manager .pack-state.ready {
+    color: var(--color-success);
+}
+app-language-manager .pack-state.missing,
+app-language-manager .pack-state.broken {
+    color: var(--color-warning);
+}
+app-language-manager .files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3em;
+}
+app-language-manager .files code {
+    padding: 0 0.4em;
+    border-radius: var(--corners);
+    background: color-mix(in srgb, currentColor 10%, transparent);
+    font-size: 0.85em;
+}
+app-language-manager .server.missing {
+    padding: 0.4em 0.6em;
+    border-left: 3px solid var(--color-warning);
+    border-radius: var(--corners);
+    background: color-mix(in srgb, var(--color-warning) 15%, transparent);
+}
+app-language-manager .server.found {
+    overflow-wrap: anywhere;
+    opacity: 0.85;
+}
+app-language-manager h5 {
+    margin: calc(0.5 * var(--padding)) 0 0;
+}
+app-language-manager .steps {
+    display: flex;
+    flex-direction: column;
+    gap: calc(0.5 * var(--padding));
+    margin: 0;
+    padding-left: 1.5em;
+}
+app-language-manager .step-command {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--padding);
+    margin-top: calc(0.25 * var(--padding));
+}
+app-language-manager .step-command pre {
+    flex: 1 1 16em;
+    min-width: 0;
+    max-height: 8em;
+    overflow: auto;
+    margin: 0;
+    padding: 0.4em 0.6em;
+    border-radius: var(--corners);
+    background: color-mix(in srgb, currentColor 10%, transparent);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 0.85em;
+}
+app-language-manager .update-steps summary {
+    cursor: pointer;
+}
+app-language-manager .update-steps .steps {
+    margin-top: calc(0.5 * var(--padding));
+}
+app-language-manager .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: calc(0.5 * var(--padding));
+    margin-top: calc(0.25 * var(--padding));
+}

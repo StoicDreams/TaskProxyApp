@@ -107,6 +107,62 @@ test('dragging selects text, and a double click selects a word', async ({ page }
     await expect.poll(() => selections(page)).toEqual([[6, 10]]);
 });
 
+test('moving the mouse after its button was let go where the page saw no mouseup selects nothing', async ({ page }) => {
+    await show(page, 'alpha beta gamma');
+    const from = await pointAt(page, 1, 0);
+    const to = await pointAt(page, 1, 10);
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    // As when the button is let go outside the window: the page gets no mouseup.
+    await page.evaluate(() => window.addEventListener('mouseup', ev => ev.stopImmediatePropagation(), { capture: true, once: true }));
+    await page.mouse.up();
+    await page.mouse.move(to.x, to.y, { steps: 4 });
+    await page.keyboard.type('>');
+    await expect.poll(() => value(page)).toBe('>alpha beta gamma');
+    await expect.poll(() => selections(page)).toEqual([[1, 1]]);
+});
+
+test('long lines wrap to the editor\'s width, and Word Wrap or Alt+Z turns it off and on for every editor', async ({ page }) => {
+    const long = Array.from({ length: 24 }, (_, at) => `word${at}`).join(' ');
+    await openApp(page);
+    await mount(page, '<div><app-code-editor class="one" style="display:flex;height:300px;width:320px"></app-code-editor><app-code-editor class="two" style="display:flex;height:300px;width:320px"></app-code-editor></div>');
+    const one = page.locator('app-code-editor.one');
+    const two = page.locator('app-code-editor.two');
+    for (const el of [one, two]) await el.evaluate((el, text) => el.setValue(text, 'notes.txt'), `${long}\nnext`);
+    const rows = el => el.locator('.layer .line[data-line="1"]');
+    // On by default: the line is drawn over several rows, which hold all of it, breaking between words.
+    await expect.poll(() => rows(one).count()).toBeGreaterThan(2);
+    await expect.poll(() => rows(one).allTextContents().then(parts => parts.join(''))).toBe(long);
+    await expect.poll(() => rows(one).allTextContents().then(parts => parts.slice(0, -1).every(part => part.endsWith(' ')))).toBe(true);
+    // Its number is on its first row only.
+    await expect(one.locator('.gutter-row .number', { hasText: /^1$/ })).toHaveCount(1);
+    await expect(one.locator('.layer .line[data-line="2"]')).toBeInViewport();
+    // Down moves to the line's next row, not the next line.
+    await one.locator('.scroller').click({ position: { x: 12, y: 12 } });
+    await page.keyboard.press('Control+Home');
+    await page.keyboard.press('ArrowDown');
+    const second = await rows(one).nth(1).textContent();
+    await expect.poll(() => one.evaluate(el => [el.selections[0].head.line, el.selections[0].head.ch])).toEqual([0, long.indexOf(second)]);
+    // A click on a later row puts the caret there.
+    const third = await rows(one).nth(2).evaluate(row => {
+        const box = row.getBoundingClientRect();
+        return { x: box.x + 2, y: box.y + box.height / 2, text: row.textContent };
+    });
+    await page.mouse.click(third.x, third.y);
+    await expect.poll(() => one.evaluate(el => [el.selections[0].head.line, el.selections[0].head.ch])).toEqual([0, long.indexOf(third.text)]);
+    // Word Wrap turns it off in both editors, and it's remembered.
+    await one.getByRole('button', { name: 'Word Wrap' }).click();
+    await expect(rows(one)).toHaveCount(1);
+    await expect(rows(two)).toHaveCount(1);
+    await expect(one.getByRole('button', { name: 'Word Wrap' })).toHaveAttribute('aria-pressed', 'false');
+    await expect.poll(() => page.evaluate(() => webui.getData('app-editor-wrap'))).toBe(false);
+    // Alt+Z turns it back on.
+    await page.keyboard.press('Alt+z');
+    await expect.poll(() => rows(two).count()).toBeGreaterThan(2);
+    await expect(two.getByRole('button', { name: 'Word Wrap' })).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(() => page.evaluate(() => webui.getData('app-editor-wrap'))).toBe(true);
+});
+
 test('the gutter marker folds a block, and its mark in the text opens it', async ({ page }) => {
     await show(page, 'fn a() {\n    one\n    two\n}\nlast', 'main.rs');
     await editor(page).locator('.gutter-row [data-fold="0"]').click();
