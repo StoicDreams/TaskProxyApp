@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 # intl: right-to-left text, Arabic, colour emoji and the system's fonts, as Task Proxy needs.
-fabric_ui = { version = "0.3.23", features = ["intl"] }
+fabric_ui = { version = "0.3.24", features = ["intl"] }
 wgpu = "29.0"
 winit = "0.30"
 wry = "0.57"

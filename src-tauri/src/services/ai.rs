@@ -1802,6 +1802,36 @@ async fn read_upto<R: AsyncRead + Unpin>(pipe: Option<R>, limit: usize) -> (Vec<
     (output, None)
 }
 
+/// How much of the end of a command's errors is kept past the first `REFUSAL_LIMIT`.
+const ERROR_END_LIMIT: usize = 16 * 1024;
+
+/// The start of what a pipe gives, up to `start`, and its last `end` bytes after a `…` line when there is more. Tools
+/// such as Codex print the whole prompt to their errors before why they failed, which a cap on the start alone left
+/// out (2026-12-03).
+async fn read_start_and_end<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    start: usize,
+    end: usize,
+) -> Vec<u8> {
+    let (mut output, rest) = read_upto(pipe, start).await;
+    let Some(mut rest) = rest else {
+        return output;
+    };
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::with_capacity(end);
+    let mut buffer = [0u8; 8192];
+    while let Ok(read) = rest.read(&mut buffer).await {
+        if read == 0 {
+            break;
+        }
+        tail.extend(&buffer[..read]);
+        let over = tail.len().saturating_sub(end);
+        tail.drain(..over);
+    }
+    output.extend_from_slice("\n…\n".as_bytes());
+    output.extend(tail);
+    output
+}
+
 /// A size limit as the user reads it.
 fn size_text(limit: usize) -> String {
     if limit >= 1024 * 1024 {
@@ -1881,13 +1911,7 @@ async fn run_command_capped(
             )),
         }
     };
-    let read_err = async {
-        let (output, rest) = read_upto(stderr, REFUSAL_LIMIT).await;
-        if let Some(mut rest) = rest {
-            let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
-        }
-        Ok(output)
-    };
+    let read_err = async { Ok(read_start_and_end(stderr, REFUSAL_LIMIT, ERROR_END_LIMIT).await) };
     let wait = async {
         tree.wait()
             .await
@@ -4205,13 +4229,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_commands_errors_are_read_only_up_to_their_limit() {
+    async fn a_commands_errors_are_read_only_up_to_their_limit_keeping_how_they_end() {
         assert!(
             crate::services::terminal_controller::resolve_pwsh().0,
             "pwsh is required"
         );
+        // As Codex does, the errors start with the whole prompt and end with why it failed.
         let command = command_provider(&format!(
-            "[Console]::Error.Write('e' * {}); [Console]::Out.Write('done'); exit 3",
+            "[Console]::Error.Write('e' * {}); [Console]::Error.Write('ERROR: the usage limit was reached'); [Console]::Out.Write('done'); exit 3",
             REFUSAL_LIMIT * 4
         ));
         let error = run_command_capped(&command, "opus", "prompt", None, 64 * 1024)
@@ -4219,6 +4244,11 @@ mod tests {
             .unwrap_err();
         assert!(
             error.starts_with("Test failed (exit code 3): eee"),
+            "{}",
+            error
+        );
+        assert!(
+            error.ends_with("ERROR: the usage limit was reached"),
             "{}",
             error
         );

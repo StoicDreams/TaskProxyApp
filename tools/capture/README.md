@@ -10,7 +10,7 @@ npm run capture -- videos               # Only the narrated tutorial videos
 ```
 
 - **Loops, not screenshots:** an image that promotes Task Proxy or documents an action is a short looping video of that action (`loops.capture.mjs`), shown on the site with `<webui-loop-video>` from the Web UI CDN. It plays muted on a loop while on screen, and shows its poster, the last frame, to visitors who ask for less motion. Use a still screenshot (`shot`) only for a view where nothing happens.
-- **Output:** files go to `../../Websites/TaskProxy/webapp/root_files`, the website checkout beside this repo: loops as `video/loops/<name>.mp4` (plugins under `video/loops/<plugin>/`), tutorial videos as `video/<name>.mp4`, each with a `.webp` poster. Set `CAPTURE_OUT` to write somewhere else.
+- **Output:** files go to the TaskProxy website checkout's `webapp/root_files` (where `tools/capture/helpers.mjs` looks for it by default): loops as `video/loops/<name>.mp4` (plugins under `video/loops/<plugin>/`), tutorial videos as `video/<name>.mp4`, each with a `.webp` poster. Set `CAPTURE_OUT` to write somewhere else.
 - **Every run replaces every file.** Recordings never come out byte for byte the same, so git shows them all as changed. Commit them when the UI changed enough to be worth it, or discard them.
 - **Time:** about 8 minutes for everything. `CAPTURE_WORKERS` sets how many recordings run at once (3 by default); use 1 on a slow machine if recordings stutter.
 - **Needs:** `ffmpeg` with `libx264` and `libwebp`, and network access for the Web UI CDN. Set `WEBUI_CDN_ROOT` to capture against a MyFiCDN checkout.

@@ -23,3 +23,6 @@ test-results
 playwright-report
 
 tests/.cache-check/
+
+# Claude Code notes for this checkout only
+CLAUDE.local.md
