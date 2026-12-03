@@ -19,6 +19,8 @@
 {
     /** How long typing pauses before drafts are sent to Rust. */
     const DRAFT_DELAY = 400;
+    /** How long typing in Search pauses before it searches. */
+    const SEARCH_DELAY = 300;
 
     function escape(text) {
         return webui.escapeForHTML(`${text ?? ''}`);
@@ -81,9 +83,17 @@
     }
     const markTitles = { added: 'New, not committed', modified: 'Changed, not committed', deleted: 'Deleted, not committed' };
 
+    /** Whether a file is a PowerShell script, which Files can run. */
+    const isPowerShell = path => /\.ps1$/i.test(path || '');
+    /** An AI reply with the file in one code fence, as models often send despite being asked not to, without it. */
+    function unfence(text) {
+        const match = `${text}`.match(/^\s*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n\1\s*$/);
+        return match ? match[2] : `${text}`;
+    }
+
     webui.define("app-file-explorer", {
         linkCss: false,
-        preload: 'app:code-editor split-panes toggle-icon file-preview icon alert',
+        preload: 'app:code-editor app:ai-action split-panes toggle-icon file-preview icon alert',
         constructor() {
             const t = this;
             t._tree = t.template.querySelector('.tree');
@@ -100,6 +110,24 @@
             t._empty = t.template.querySelector('.empty');
             t._btnSave = t.template.querySelector('button.save');
             t._btnRevert = t.template.querySelector('button.revert');
+            t._btnRun = t.template.querySelector('button.run-script');
+            t._fileTools = t.template.querySelector('.file-tools');
+            t._ai = t.template.querySelector('app-ai-action.file-ai');
+            t._ai.action = args => t.writeWithAi(args);
+            // A request is kept by the project and file it is for, so it carries on when another tab is shown.
+            t._ai.job = () => (t._active && t._data?.path ? `${t._data.path}|${t._active}` : '');
+            t._scriptTools = t.template.querySelector('.script-tools');
+            t._params = t.template.querySelector('.params');
+            t._command = t.template.querySelector('.command');
+            t._fullPath = t.template.querySelector('input.full-path');
+            t._btnClearParams = t.template.querySelector('button.clear-params');
+            t._btnCopyCommand = t.template.querySelector('button.copy-command');
+            t._filesPane = t.template.querySelector('.files-pane');
+            t._searchPane = t.template.querySelector('.search-pane');
+            t._searchInput = t.template.querySelector('input.search-query');
+            t._searchResults = t.template.querySelector('.search-results');
+            t._searchSummary = t.template.querySelector('.search-summary');
+            t._searchOptions = [...t.template.querySelectorAll('.search-options button')];
             t._renderToggle = t.template.querySelector('.render-toggle');
             t._note = t.template.querySelector('.note');
             t._split = t.template.querySelector('webui-split-panes');
@@ -121,6 +149,7 @@
             t._renderMode = 'raw';
             t._marks = new Map();
             t._filterText = '';
+            t._searchCount = 0;
             t._hideIgnored.checked = webui.getData('app-explorer-hide-ignored') === true;
             t._hideIgnored.addEventListener('change', () => {
                 webui.setData('app-explorer-hide-ignored', t._hideIgnored.checked);
@@ -132,6 +161,16 @@
             t.template.querySelector('button.refresh').addEventListener('click', () => t.refresh());
             t._btnSave.addEventListener('click', () => t.save());
             t._btnRevert.addEventListener('click', () => t.revert());
+            t._btnRun.addEventListener('click', () => t.runFile());
+            t._params.addEventListener('input', ev => t.onParam(ev));
+            t._params.addEventListener('change', ev => t.onParam(ev));
+            t._fullPath.addEventListener('change', () => t.drawCommand());
+            t._btnClearParams.addEventListener('click', () => t.clearParams());
+            t._btnCopyCommand.addEventListener('click', async () => {
+                clearActionNote(t._btnCopyCommand);
+                const copied = await webui.proxy.copyText(t._command.textContent, err => actionNote(t._btnCopyCommand, `${err}`, 'danger'));
+                if (copied !== undefined) actionNote(t._btnCopyCommand, 'Copied the command.', 'success');
+            });
             t._renderToggle.querySelectorAll('button').forEach(button => button.addEventListener('click', () => {
                 t._renderMode = button.dataset.mode;
                 t.drawFile();
@@ -148,7 +187,34 @@
                 t.applyRenameEdits(ev.detail.files);
             });
             t._editor.addEventListener('language', ev => t.showLanguage(ev.detail));
+            t.template.querySelectorAll('.side-modes button').forEach(button => button.addEventListener('click', () => t.showSide(button.dataset.mode)));
+            t._searchInput.addEventListener('input', () => {
+                clearTimeout(t._searchTimer);
+                t._searchTimer = setTimeout(() => t.search(), SEARCH_DELAY);
+            });
+            t._searchInput.addEventListener('keydown', ev => {
+                if (ev.key !== 'Enter') return;
+                ev.preventDefault();
+                clearTimeout(t._searchTimer);
+                t.search();
+            });
+            t._searchOptions.forEach(button => button.addEventListener('click', () => {
+                button.setAttribute('aria-pressed', `${button.getAttribute('aria-pressed') !== 'true'}`);
+                t.search();
+            }));
+            t._searchResults.addEventListener('click', ev => {
+                const row = ev.target.closest('button.place');
+                if (!row) return;
+                const line = Number(row.dataset.line);
+                t.goToPlace({ path: row.dataset.path, line, ch: Number(row.dataset.ch), endLine: line, endCh: Number(row.dataset.endCh) });
+            });
             t.addEventListener('keydown', ev => {
+                // Ctrl+Shift+F searches every file of the project.
+                if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey && ev.code === 'KeyF') {
+                    ev.preventDefault();
+                    t.showSide('search');
+                    return;
+                }
                 if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
                 if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
                     ev.preventDefault();
@@ -171,6 +237,7 @@
             t._tree.addEventListener('drop', ev => t.onDrop(ev));
             t._tabs.addEventListener('click', ev => t.onTabClick(ev));
             t._tabs.addEventListener('keydown', ev => t.onTabKey(ev));
+            t._tabs.addEventListener('contextmenu', ev => t.onTabMenu(ev));
             t._onFocus = () => t.checkOnDisk();
             // The app is closing: what the editor holds goes with the project's data before it is saved.
             t._onClosing = () => {
@@ -915,6 +982,13 @@
                     t.closeTab(tab.dataset.path);
                     t._tabs.querySelector('.tab[tabindex="0"]')?.focus();
                     break;
+                case 'ContextMenu':
+                    t.onTabMenu(ev);
+                    break;
+                case 'F10':
+                    if (!ev.shiftKey) return;
+                    t.onTabMenu(ev);
+                    break;
                 case 'ArrowRight':
                     move(tabs[(at + 1) % tabs.length]);
                     break;
@@ -931,6 +1005,113 @@
                     return;
             }
             ev.preventDefault();
+        },
+        /** Shows the project's files, or the search across them, in the side pane, and focuses its box. */
+        showSide(mode) {
+            const t = this;
+            const search = mode === 'search';
+            t._filesPane.hidden = search;
+            t._searchPane.hidden = !search;
+            t.template.querySelectorAll('.side-modes button').forEach(button => button.setAttribute('aria-pressed', `${button.dataset.mode === mode}`));
+            t._split.showPane?.('start');
+            if (search) {
+                const selected = t._active && t._editorPath === t._active ? t._editor.selectedText?.() : '';
+                if (selected && !selected.includes('\n')) {
+                    t._searchInput.value = selected;
+                    t.search();
+                }
+                t._searchInput.focus();
+                t._searchInput.select();
+            }
+        },
+        /** Searches every file of the project for what is typed, and lists the matches by file. */
+        async search() {
+            const t = this;
+            clearTimeout(t._searchTimer);
+            const query = t._searchInput.value;
+            const option = name => t._searchOptions.find(button => button.dataset.option === name)?.getAttribute('aria-pressed') === 'true';
+            const asked = ++t._searchCount;
+            clearActionNote(t._searchInput);
+            if (!query) {
+                t._searchResults.replaceChildren();
+                t._searchSummary.textContent = '';
+                return;
+            }
+            t._searchSummary.textContent = 'Searching…';
+            let failed = null;
+            const found = await webui.proxy.explorer.search(query, { caseSensitive: option('case'), regex: option('regex'), wholeWord: option('word') }, err => { failed = `${err}`; });
+            if (asked !== t._searchCount) return;
+            if (!found) {
+                t._searchSummary.textContent = '';
+                t._searchResults.replaceChildren();
+                actionNote(t._searchInput, failed || 'The search couldn\'t be made.', 'danger');
+                return;
+            }
+            const byFile = new Map();
+            for (const match of found.matches || []) {
+                if (!byFile.has(match.path)) byFile.set(match.path, []);
+                byFile.get(match.path).push(match);
+            }
+            const count = (found.matches || []).length;
+            t._searchSummary.textContent = !count
+                ? 'No matches.'
+                : `${count}${found.truncated ? '+' : ''} match${count === 1 ? '' : 'es'} in ${byFile.size} file${byFile.size === 1 ? '' : 's'}${found.truncated ? '. Only the first are listed: search for something more particular to see the rest.' : '.'}`;
+            const groups = [];
+            for (const [path, matches] of byFile) {
+                const group = document.createElement('div');
+                group.className = 'search-file';
+                const head = document.createElement('div');
+                head.className = 'search-file-name';
+                head.title = path;
+                head.textContent = `${path} (${matches.length})`;
+                group.append(head);
+                for (const match of matches) {
+                    const row = document.createElement('button');
+                    row.type = 'button';
+                    row.className = 'place';
+                    Object.assign(row.dataset, { path, line: `${match.line}`, ch: `${match.ch}`, endCh: `${match.endCh}` });
+                    const number = document.createElement('span');
+                    number.className = 'line-number';
+                    number.textContent = `${match.line + 1}`;
+                    const text = document.createElement('span');
+                    text.className = 'line-text';
+                    const mark = document.createElement('mark');
+                    mark.textContent = match.text;
+                    text.append(match.before.trimStart(), mark, match.after);
+                    row.append(number, text);
+                    group.append(row);
+                }
+                groups.push(group);
+            }
+            t._searchResults.replaceChildren(...groups);
+        },
+        /** A tab's menu, from a right-click, Shift+F10 or the menu key: closing it, the others, or those beside it. */
+        onTabMenu(ev) {
+            const t = this;
+            const tab = ev.target.closest?.('.tab');
+            if (!tab) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const path = tab.dataset.path;
+            const open = t.state().open.filter(other => t._files.has(other));
+            const at = open.indexOf(path);
+            const left = open.slice(0, at);
+            const right = open.slice(at + 1);
+            // Only what would close something is offered. Changes not saved are kept as drafts, so nothing is asked.
+            const items = [['Close', () => t.closeTabs([path])]];
+            if (left.length || right.length) items.push(['Close Others', () => t.closeTabs([...left, ...right])]);
+            if (left.length) items.push(['Close to the Left', () => t.closeTabs(left)]);
+            if (right.length) items.push(['Close to the Right', () => t.closeTabs(right)]);
+            items.push(['Close All', () => t.closeTabs(open)]);
+            const box = tab.getBoundingClientRect?.();
+            const x = Number(ev.clientX) || box?.left || 0;
+            const y = Number(ev.clientY) || box?.bottom || 0;
+            t.showMenu(x, y, items);
+        },
+        closeTabs(paths) {
+            const t = this;
+            for (const path of paths) t.closeTab(path);
+            t._tabs.querySelector('.tab[tabindex="0"]')?.focus();
         },
         /** Closes a tab. Its unsaved changes are kept as a draft, which opens with it next time. */
         closeTab(path, { force = false } = {}) {
@@ -973,6 +1154,8 @@
             t._preview.hidden = true;
             t._note.hidden = true;
             clearActionNote(t._btnSave);
+            t._fileTools.hidden = true;
+            t._scriptTools.hidden = true;
             if (!file) {
                 t._pathLabel.textContent = '';
                 return;
@@ -1013,6 +1196,15 @@
                 t._note.hidden = false;
                 t._note.textContent = 'This file is too large to edit here, so it is shown read-only.';
             }
+            // Any text file can be written with AI, a PowerShell script with the instructions for scripts.
+            t._fileTools.hidden = t._editor.tooLarge;
+            const integration = isPowerShell(file.path) ? 'scripts' : 'files';
+            if (t._ai.getAttribute('integration') !== integration) t._ai.setAttribute('integration', integration);
+            t._ai.setAttribute('ask', isPowerShell(file.path)
+                ? 'What should the script do? Describe it, or how to change it.'
+                : `What should change in ${nameOf(file.path)}? Describe it.`);
+            t._ai.refresh?.();
+            t.drawScriptTools(file);
             if (file.changedUnder) actionNote(t._btnSave, 'This file changed on disk after you began changing it. Saving will ask before it replaces it. Revert shows the file as it is now, without your changes.', 'warning');
             t.refreshButtons();
         },
@@ -1047,6 +1239,182 @@
             t._btnSave.title = dirty ? 'Save the changes (Ctrl+S)' : 'This file has no changes to save';
             t._btnRevert.disabled = !dirty && !file?.changedUnder;
             t._btnRevert.title = 'Drop the changes and show the file as it is on disk';
+            // A PowerShell script open as text runs from its saved file, so changes are saved first.
+            const runnable = !!file && isPowerShell(file.path) && file.saved !== null && file.saved !== undefined;
+            t._btnRun.hidden = !runnable;
+            t._btnRun.textContent = dirty ? 'Save and Run' : 'Run';
+            t._btnRun.disabled = !runnable || !!file?.saving || (dirty && readOnly);
+            t._btnRun.title = dirty
+                ? 'Save the changes, then run the script in the Terminal Manager'
+                : 'Run the script in the Terminal Manager, in the project\'s folder';
+        },
+        /** A script's parameter values, kept with the project by file: `{name: value}`, a switch true or false. */
+        paramValues(path) {
+            const state = this.state();
+            state.params ??= {};
+            if (!Object.hasOwn(state.params, path) || typeof state.params[path] !== 'object') state.params[path] = {};
+            return state.params[path];
+        },
+        /** A PowerShell script's tools: an input for each parameter of its param() block, and the command it runs. */
+        drawScriptTools(file) {
+            const t = this;
+            if (!file || !isPowerShell(file.path) || file.saved === null || file.saved === undefined) {
+                t._scriptTools.hidden = true;
+                return;
+            }
+            t._scriptTools.hidden = false;
+            const params = parseScriptParams(t.currentText(file));
+            const drawn = [...t._params.children].map(el => `${el.dataset.param}|${el.dataset.switch ?? ''}`).join(',');
+            if (drawn !== params.map(p => `${p.name}|${p.isSwitch ? '1' : ''}`).join(',') || t._paramsFor !== file.path) {
+                t._paramsFor = file.path;
+                const values = t.paramValues(file.path);
+                t._params.replaceChildren(...params.map(param => {
+                    const label = document.createElement('label');
+                    label.className = param.isSwitch ? 'param switch' : 'param';
+                    label.dataset.param = param.name;
+                    if (param.isSwitch) label.dataset.switch = '1';
+                    const input = document.createElement('input');
+                    input.dataset.param = param.name;
+                    if (param.isSwitch) {
+                        input.type = 'checkbox';
+                        input.checked = values[param.name] === true;
+                        label.append(input, ` -${param.name}`);
+                    } else {
+                        input.type = 'text';
+                        input.value = typeof values[param.name] === 'string' ? values[param.name] : '';
+                        input.setAttribute('aria-label', param.name);
+                        const name = document.createElement('span');
+                        name.textContent = `-${param.name}`;
+                        label.append(name, input);
+                    }
+                    return label;
+                }));
+            }
+            t.drawCommand();
+        },
+        onParam(ev) {
+            const t = this;
+            const input = ev.target.closest?.('input[data-param]');
+            if (!input || !t._active) return;
+            const values = t.paramValues(t._active);
+            values[input.dataset.param] = input.type === 'checkbox' ? input.checked : input.value;
+            t.keepState();
+            t.drawCommand();
+        },
+        clearParams() {
+            const t = this;
+            if (!t._active) return;
+            t.state().params ??= {};
+            t.state().params[t._active] = {};
+            t._params.querySelectorAll('input[data-param]').forEach(input => {
+                if (input.type === 'checkbox') input.checked = false;
+                else input.value = '';
+            });
+            t.keepState();
+            t.drawCommand();
+        },
+        /** The arguments the parameters give, for the parameters the script has now. */
+        scriptArgs(file) {
+            const t = this;
+            const values = t.paramValues(file.path);
+            const args = [];
+            for (const param of parseScriptParams(t.currentText(file))) {
+                const value = values[param.name];
+                if (param.isSwitch) {
+                    if (value === true) args.push(`-${param.name}`);
+                } else if (typeof value === 'string' && value !== '') {
+                    args.push(`-${param.name}`, value);
+                }
+            }
+            return args;
+        },
+        /** The command the script runs as, to read or copy: from the project's folder, or with the full path. */
+        drawCommand() {
+            const t = this;
+            const file = t._files.get(t._active);
+            if (!file || !isPowerShell(file.path)) return;
+            const root = `${t._data?.path || ''}`.replace(/\\/g, '/').replace(/\/+$/, '');
+            const path = t._fullPath.checked && root ? `${root}/${file.path}` : `./${file.path}`;
+            const quote = text => `'${text.replace(/'/g, "''")}'`;
+            const parts = [/[\s'"$`&;(){}]/.test(path) ? `& ${quote(path)}` : path];
+            const values = t.paramValues(file.path);
+            for (const param of parseScriptParams(t.currentText(file))) {
+                const value = values[param.name];
+                if (param.isSwitch) {
+                    if (value === true) parts.push(`-${param.name}`);
+                } else if (typeof value === 'string' && value !== '') {
+                    parts.push(`-${param.name}`, quote(value));
+                }
+            }
+            t._command.textContent = parts.join(' ');
+            const has = Object.values(t.paramValues(file.path)).some(value => value === true || (typeof value === 'string' && value !== ''));
+            t._btnClearParams.disabled = !has;
+            t._btnClearParams.title = has ? 'Clear every parameter\'s value' : 'No parameter has a value to clear';
+            t._params.hidden = !t._params.children.length;
+            t._btnClearParams.hidden = !t._params.children.length;
+        },
+        /**
+         * Writes or changes the file shown with AI. The draft becomes the file's change, not saved, for the user to check
+         * and save, and goes to the file it was asked for, whichever is shown when it arrives.
+         */
+        async writeWithAi({ model, requestId, asked, isCurrent }) {
+            const t = this;
+            const file = t._files.get(t._active);
+            if (!file || file.saved === null || file.saved === undefined) throw 'Open a text file to write it with AI.';
+            const data = t._data;
+            const path = file.path;
+            const script = isPowerShell(path);
+            const current = t.currentText(file);
+            // Longer than any run of backticks in the file, so the file can't end its own fence.
+            const fence = '`'.repeat(Math.max(2, ...(current.match(/`+/g) || []).map(run => run.length)) + 1);
+            const context = current.trim()
+                ? `The file ${path} now:\n\n${fence}${script ? 'powershell' : ''}\n${current}\n${fence}`
+                : `The file is ${path}, and it is empty.`;
+            const request = current.trim() ? `${asked}\n\nReply with the whole file as it should be.` : asked;
+            const draft = await webui.proxy.ai.write({ integration: script ? 'scripts' : 'files', model, requestId, request, context });
+            if (!isCurrent()) return;
+            if (typeof draft !== 'string' || !draft.trim()) throw 'The AI answer was empty, so the file was left as it was. Try again, or with another model.';
+            const text = unfence(draft);
+            const open = t._data === data && t._files.get(path);
+            const now = open ? t.currentText(open) : (draftOf(data, path)?.text ?? current);
+            // What was typed while it wrote is kept, and the draft, written from the file before, is not used.
+            if (now !== current) throw `${nameOf(path)} changed while AI was writing, so the draft wasn't used, to keep your changes. Write with AI again to start from the file as it is now.`;
+            if (open && t._active === path && t._editorPath === path && t.isConnected) {
+                t._editor.setText(text);
+                t._editor.focus();
+            } else if (open) {
+                open.draft = text === open.saved ? undefined : text;
+                t.keepDraft(open);
+                t.drawTabs();
+            } else {
+                // The page or project changed meanwhile: the draft waits with the file's project, for when it opens.
+                const kept = drafts(data, true);
+                if (!kept) return;
+                kept[path] = { text, saved: file.saved, hash: file.hash };
+                if (data === webui.projectData) webui.proxy.syncProjectData();
+                else webui.proxy.saveProjectData(undefined, data);
+                return;
+            }
+            if (t._active === path) actionNote(t._btnSave, 'Written with AI, and not saved yet. Check it, then Save it, or Revert.', 'warning');
+        },
+        /** Runs the PowerShell script shown, as saved, in the Terminal Manager, saving its changes first. */
+        async runFile() {
+            const t = this;
+            const file = t._files.get(t._active);
+            if (!file || !isPowerShell(file.path) || t._btnRun.disabled) return;
+            clearActionNote(t._btnRun);
+            // What runs is the file on disk, so changes not saved would be left out: a save that fails runs nothing.
+            if (t._editorPath === file.path && t._editor.dirty && !await t.saveFile(file, t._editor.value, false)) return;
+            const helpers = webui.proxy.terminalHelpers;
+            try {
+                helpers.ensureListeners();
+                const result = await helpers.runScript(file.path, file.saved, t.scriptArgs(file));
+                helpers.getState().activeId = file.path;
+                document.querySelector('app-terminals')?.openDrawer({ run: true, terminalId: file.path });
+                actionNote(t._btnRun, result === 'Queued' ? `${nameOf(file.path)} is queued to run.` : `${nameOf(file.path)} is running in the Terminal Manager.`, 'success');
+            } catch (err) {
+                actionNote(t._btnRun, `${err}`, 'danger');
+            }
         },
         /** An edit in the editor: marks the tab, and keeps the draft with the project at once. */
         onEdit() {
@@ -1060,6 +1428,7 @@
                 if (t.rowOf(file.path)) t.drawTree();
             }
             t.refreshButtons();
+            if (isPowerShell(file.path)) t.drawScriptTools(file);
             if (t._renderMode === 'preview' && fileRenderKind(file.path, file.draft ?? file.saved)) t.drawFile();
             t.keepDraft(file);
         },
@@ -1478,6 +1847,71 @@ flex:1 1 auto;
 overflow:auto;
 min-height:0;
 }
+.files-pane, .search-pane {
+display:flex;
+flex-direction:column;
+gap:var(--padding, 0.5rem);
+flex:1 1 auto;
+min-height:0;
+}
+.files-pane[hidden], .search-pane[hidden] {
+display:none;
+}
+.side-modes, .search-options {
+display:flex;
+gap:2px;
+}
+.side-modes button[aria-pressed="true"], .search-options button[aria-pressed="true"] {
+background:color-mix(in srgb, var(--color-info, #3a76f0) 35%, transparent);
+}
+.search-query {
+flex:1 1 8em;
+min-width:0;
+font:inherit;
+}
+.search-summary {
+font-size:0.9em;
+opacity:0.85;
+}
+.search-results {
+flex:1 1 auto;
+overflow:auto;
+min-height:0;
+}
+.search-file-name {
+font-weight:bold;
+padding:4px 2px 2px;
+overflow-wrap:anywhere;
+}
+.search-results .place {
+display:flex;
+gap:8px;
+width:100%;
+text-align:start;
+border:0;
+background:none;
+padding:1px 4px;
+font-family:var(--code-font, monospace);
+font-size:0.85em;
+}
+.search-results .place:hover {
+background:color-mix(in srgb, currentColor 8%, transparent);
+}
+.line-number {
+flex:0 0 auto;
+min-width:3ch;
+text-align:right;
+opacity:0.6;
+}
+.line-text {
+white-space:pre;
+overflow:hidden;
+text-overflow:ellipsis;
+}
+.line-text mark {
+background:color-mix(in srgb, var(--color-warning, #e9b949) 45%, transparent);
+color:inherit;
+}
 .row {
 display:flex;
 gap:6px;
@@ -1559,8 +1993,43 @@ flex-wrap:wrap;
 gap:6px;
 align-items:center;
 }
-.file-bar[hidden] {
+.file-bar[hidden], .file-tools[hidden], .script-tools[hidden], .params[hidden], button[hidden] {
 display:none;
+}
+.file-tools, .script-tools {
+display:flex;
+flex-direction:column;
+gap:6px;
+padding:4px 0;
+}
+.params {
+display:flex;
+flex-wrap:wrap;
+gap:6px 12px;
+}
+.param {
+display:inline-flex;
+align-items:center;
+gap:6px;
+}
+.param input[type="text"] {
+min-width:10em;
+font:inherit;
+}
+.command-row {
+display:flex;
+flex-wrap:wrap;
+align-items:center;
+gap:6px;
+}
+.command {
+flex:1 1 16em;
+padding:2px 6px;
+border-radius:var(--corners, 4px);
+background:color-mix(in srgb, currentColor 10%, transparent);
+font-family:var(--code-font, monospace);
+white-space:pre-wrap;
+overflow-wrap:anywhere;
 }
 .file-path {
 flex:1 1 auto;
@@ -1670,6 +2139,23 @@ align-items:end;
 </div>
 <webui-split-panes fill min="200" ratio="0.28" show="end" start-label="Files" end-label="File">
 <div slot="start" class="side">
+<div class="side-modes" role="group" aria-label="Show">
+<button type="button" data-mode="files" aria-pressed="true">Files</button>
+<button type="button" data-mode="search" aria-pressed="false" title="Search every file of the project (Ctrl+Shift+F)">Search</button>
+</div>
+<div class="search-pane" hidden>
+<div class="tools search-row" data-action-row>
+<input type="search" class="search-query" aria-label="Search every file" placeholder="Search every file" spellcheck="false">
+<span class="search-options">
+<button type="button" data-option="case" aria-pressed="false" title="Match case">Aa</button>
+<button type="button" data-option="word" aria-pressed="false" title="Match whole words">ab</button>
+<button type="button" data-option="regex" aria-pressed="false" title="Use a regular expression">.*</button>
+</span>
+</div>
+<div class="search-summary" role="status"></div>
+<div class="search-results"></div>
+</div>
+<div class="files-pane">
 <div class="tools" data-action-row>
 <button type="button" class="new-file" title="Make a new file in the selected folder">New File</button>
 <button type="button" class="new-folder" title="Make a new folder in the selected folder">New Folder</button>
@@ -1681,6 +2167,7 @@ align-items:end;
 </div>
 <div class="tree" role="tree" aria-label="Project files"></div>
 </div>
+</div>
 <div slot="end" class="main">
 <div class="tabs" role="tablist" aria-label="Open files"></div>
 <div class="file-bar" data-action-row hidden>
@@ -1688,6 +2175,19 @@ align-items:end;
 <span class="render-toggle" hidden><button type="button" data-mode="raw" aria-pressed="true">Raw</button><button type="button" data-mode="preview" aria-pressed="false">Preview</button></span>
 <button type="button" class="revert" disabled>Revert</button>
 <button type="button" class="save" disabled>Save</button>
+<button type="button" class="run-script" hidden>Run</button>
+</div>
+<div class="file-tools" hidden>
+<app-ai-action class="file-ai" integration="files" label="Write with AI"></app-ai-action>
+</div>
+<div class="script-tools" hidden>
+<div class="params" aria-label="Parameters"></div>
+<div class="command-row" data-action-row>
+<code class="command" aria-label="Command"></code>
+<label class="full-path-label"><input type="checkbox" class="full-path"> Full path</label>
+<button type="button" class="clear-params" disabled>Clear Params</button>
+<button type="button" class="copy-command">Copy Command</button>
+</div>
 </div>
 <div class="view">
 <div class="note" hidden></div>

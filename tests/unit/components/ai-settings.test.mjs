@@ -513,7 +513,7 @@ test('integrations are turned on and off, and are off to start', async ({ page }
     const el = await settings(page);
     await openTab(el, 'Use AI For');
     const box = key => el.locator(`input[data-integration="${key}"]`);
-    for (const key of ['git', 'review', 'pages', 'scripts', 'markdown']) await expect(box(key)).not.toBeChecked();
+    for (const key of ['git', 'review', 'pages', 'scripts', 'files', 'markdown']) await expect(box(key)).not.toBeChecked();
     await box('git').check();
     await box('review').check();
     await expect.poll(() => appData(page, 'app-ai-integrations')).toEqual({ git: true, review: true });

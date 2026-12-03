@@ -340,7 +340,7 @@ export function setup(state) {
             lastError: provider.lastError ?? null,
         };
     });
-    const aiDefaults = { shared: 'You are helping a developer inside Task Proxy.', git: 'Write a commit message.', review: 'Review the code.', pages: 'Write the page part.', scripts: 'Write the script.', markdown: 'Suggest pages.' };
+    const aiDefaults = { shared: 'You are helping a developer inside Task Proxy.', git: 'Write a commit message.', review: 'Review the code.', pages: 'Write the page part.', scripts: 'Write the script.', files: 'Edit the file.', markdown: 'Suggest pages.' };
     // Providers set up in a way that fails: those that start with a lastError, until saved set up another way.
     const aiFailing = Object.fromEntries(ai.providers.filter(p => p.lastError).map(p => [p.id, p.lastError]));
     // What a call to a provider did, noted as services/ai.rs's note_result notes it: its error, or none.
@@ -1016,6 +1016,26 @@ export function setup(state) {
             explorer_rename: ({ from, to }) => explorer.rename(from, to),
             explorer_delete: ({ path }) => explorer.remove(path),
             explorer_reveal: () => true,
+            // As services/explorer.rs searches: text files, not ignored ones, sorted by path and place, ch in UTF-16 units.
+            explorer_search: ({ query, caseSensitive, regex, wholeWord }) => {
+                if (!query) return { matches: [], truncated: false };
+                let source = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                if (wholeWord) source = `\\b(?:${source})\\b`;
+                let finder;
+                try { finder = new RegExp(source, caseSensitive ? 'g' : 'gi'); } catch (err) { throw `Files: That isn't a regular expression that can be searched with: ${err.message}`; }
+                const matches = [];
+                const paths = Object.keys(files).filter(path => !explorer.isGit(path) && !explorer.ignored(path)).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+                for (const path of paths) {
+                    files[path].split('\n').forEach((line, at) => {
+                        line = line.replace(/\r$/, '');
+                        for (const found of line.matchAll(finder)) {
+                            if (!found[0]) continue;
+                            matches.push({ path, line: at, ch: found.index, endCh: found.index + found[0].length, before: line.slice(Math.max(0, found.index - 40), found.index), text: found[0], after: line.slice(found.index + found[0].length, found.index + found[0].length + 120) });
+                        }
+                    });
+                }
+                return { matches, truncated: false };
+            },
             highlight_open: ({ docId, path, text }) => highlighter.open(docId, path, text),
             highlight_edit: ({ docId, fromLine, toLine, lines }) => highlighter.edit(docId, fromLine, toLine, lines),
             highlight_lines: ({ docId, from, to }) => highlighter.lines(docId, from, to),

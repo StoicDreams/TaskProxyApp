@@ -264,6 +264,7 @@ pub fn run() {
             services::projects::save_project_file,
             services::explorer::explorer_list,
             services::explorer::explorer_read,
+            services::explorer::explorer_search,
             services::explorer::explorer_save,
             services::explorer::explorer_create,
             services::explorer::explorer_rename,

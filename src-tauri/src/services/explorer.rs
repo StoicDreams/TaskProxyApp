@@ -452,6 +452,131 @@ fn system_trash(path: &Path) -> Result<(), String> {
     trash::delete(path).map_err(|err| format!("Couldn't move it to the trash: {}", err))
 }
 
+/// One place in a file that matches a search, with the text around it on its line.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchMatch {
+    pub path: String,
+    /// From 0.
+    pub line: usize,
+    /// Where the match starts and ends on its line, in UTF-16 units, as the editor counts.
+    pub ch: usize,
+    pub end_ch: usize,
+    /// Up to `SEARCH_BEFORE` characters before the match, the match, and up to `SEARCH_AFTER` after it.
+    pub before: String,
+    pub text: String,
+    pub after: String,
+}
+
+/// What a search found: at most `SEARCH_MOST` matches, sorted by file and place.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchResults {
+    pub matches: Vec<SearchMatch>,
+    /// More matched than were returned.
+    pub truncated: bool,
+}
+
+const SEARCH_MOST: usize = 2000;
+const SEARCH_BEFORE: usize = 40;
+const SEARCH_AFTER: usize = 120;
+/// Files larger than this are left out of searches, as generated or data files rather than ones to read.
+const SEARCH_FILE_MAX: u64 = 5 * 1024 * 1024;
+
+/// The last `most` characters of `text`.
+fn tail_chars(text: &str, most: usize) -> String {
+    let count = text.chars().count();
+    text.chars().skip(count.saturating_sub(most)).collect()
+}
+
+/// Searches every text file of the project for `query`, as written or as a regular expression with `regex`, leaving
+/// out what a `.gitignore` leaves out, `.git`, files that aren't UTF-8, and files over `SEARCH_FILE_MAX`.
+pub(crate) fn search(
+    root: &Path,
+    query: &str,
+    case_sensitive: bool,
+    regex: bool,
+    whole_word: bool,
+) -> Result<SearchResults, String> {
+    if query.is_empty() {
+        return Ok(SearchResults {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    let pattern = if regex {
+        query.to_string()
+    } else {
+        ::regex::escape(query)
+    };
+    let pattern = if whole_word {
+        format!(r"\b(?:{})\b", pattern)
+    } else {
+        pattern
+    };
+    let finder = ::regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(1 << 22)
+        .build()
+        .map_err(|err| {
+            format!(
+                "{}: That isn't a regular expression that can be searched with: {}",
+                CONTEXT, err
+            )
+        })?;
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    walk_project_files(root, &[".git"], |file| {
+        if truncated {
+            return;
+        }
+        if fs::metadata(file)
+            .map(|meta| meta.len() > SEARCH_FILE_MAX)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let Ok(bytes) = fs::read(file) else { return };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return;
+        };
+        let Ok(path) = file.strip_prefix(root) else {
+            return;
+        };
+        let path = path.to_string_lossy().replace('\\', "/");
+        for (line, content) in text.lines().enumerate() {
+            for found in finder.find_iter(content) {
+                if found.start() == found.end() {
+                    continue;
+                }
+                if matches.len() >= SEARCH_MOST {
+                    truncated = true;
+                    return;
+                }
+                let ch = content[..found.start()].encode_utf16().count();
+                matches.push(SearchMatch {
+                    path: path.clone(),
+                    line,
+                    ch,
+                    end_ch: ch + found.as_str().encode_utf16().count(),
+                    before: tail_chars(&content[..found.start()], SEARCH_BEFORE),
+                    text: found.as_str().chars().take(SEARCH_AFTER).collect(),
+                    after: content[found.end()..].chars().take(SEARCH_AFTER).collect(),
+                });
+            }
+        }
+    });
+    // The walk's order is the file system's: sorted by path and place, as the results are listed.
+    matches.sort_by(|a, b| {
+        a.path
+            .to_lowercase()
+            .cmp(&b.path.to_lowercase())
+            .then(a.line.cmp(&b.line))
+            .then(a.ch.cmp(&b.ch))
+    });
+    Ok(SearchResults { matches, truncated })
+}
+
 fn root_of(state: &State<'_, CurrentProject>) -> Result<PathBuf, String> {
     current_project_path(state, CONTEXT)
 }
@@ -523,6 +648,28 @@ pub(crate) async fn explorer_delete(
     blocking(move || delete(&root, &path, system_trash)).await
 }
 
+/// Searches the project's files (`search`).
+#[tauri::command]
+pub(crate) async fn explorer_search(
+    state: State<'_, CurrentProject>,
+    query: String,
+    case_sensitive: Option<bool>,
+    regex: Option<bool>,
+    whole_word: Option<bool>,
+) -> Result<SearchResults, String> {
+    let root = root_of(&state)?;
+    blocking(move || {
+        search(
+            &root,
+            &query,
+            case_sensitive.unwrap_or(false),
+            regex.unwrap_or(false),
+            whole_word.unwrap_or(false),
+        )
+    })
+    .await
+}
+
 /// Shows the file or folder in the system's file manager.
 #[tauri::command]
 pub(crate) async fn explorer_reveal(
@@ -545,6 +692,89 @@ pub(crate) async fn explorer_reveal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_finds_each_match_with_its_place_and_the_text_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    let é = Todo; // todo\n}\n",
+        )
+        .unwrap();
+        fs::write(root.join("README.md"), "A todo list\r\n").unwrap();
+        fs::write(root.join("target/out.txt"), "todo").unwrap();
+        fs::write(root.join(".git/HEAD"), "todo").unwrap();
+        fs::write(root.join("logo.bin"), [0xff, 0xfe, b't', b'o', b'd', b'o']).unwrap();
+        let found = search(root, "todo", false, false, false).unwrap();
+        let places: Vec<_> = found
+            .matches
+            .iter()
+            .map(|m| (m.path.as_str(), m.line, m.ch, m.end_ch))
+            .collect();
+        // Ignored, .git and binary files are left out, and é is one UTF-16 unit, as the editor counts.
+        assert_eq!(
+            places,
+            vec![
+                ("README.md", 0, 2, 6),
+                ("src/main.rs", 1, 12, 16),
+                ("src/main.rs", 1, 21, 25)
+            ]
+        );
+        assert_eq!(found.matches[1].before, "    let é = ");
+        assert_eq!(found.matches[1].text, "Todo");
+        assert_eq!(found.matches[1].after, "; // todo");
+        assert_eq!(
+            found.matches[0].after, " list",
+            "the line's \\r is not part of it"
+        );
+        assert!(!found.truncated);
+    }
+
+    #[test]
+    fn search_can_match_case_whole_words_and_regular_expressions() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "Todo todos todo\n").unwrap();
+        let count = |query: &str, case: bool, regex: bool, word: bool| {
+            search(dir.path(), query, case, regex, word)
+                .unwrap()
+                .matches
+                .len()
+        };
+        assert_eq!(count("todo", false, false, false), 3);
+        assert_eq!(count("todo", true, false, false), 2);
+        assert_eq!(count("todo", false, false, true), 2);
+        assert_eq!(
+            count("to.o", false, false, false),
+            0,
+            "a plain search takes . as itself"
+        );
+        assert_eq!(count("to.o", false, true, false), 3);
+        assert!(
+            search(dir.path(), "(", false, true, false)
+                .unwrap_err()
+                .contains("isn't a regular expression")
+        );
+        assert!(
+            search(dir.path(), "", false, false, false)
+                .unwrap()
+                .matches
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_stops_at_its_limit_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("many.txt"), "x\n".repeat(SEARCH_MOST + 5)).unwrap();
+        let found = search(dir.path(), "x", false, false, false).unwrap();
+        assert_eq!(found.matches.len(), SEARCH_MOST);
+        assert!(found.truncated);
+    }
+
     use super::*;
     use tempfile::TempDir;
 

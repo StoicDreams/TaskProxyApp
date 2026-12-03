@@ -365,6 +365,11 @@
             rename: (from, to, err) => tauri.core.invoke('explorer_rename', { from, to }).then(() => true).catch(err ?? defaultErrHandler),
             /** Moves to the system's trash. Resolves to true once moved. */
             remove: (path, err) => tauri.core.invoke('explorer_delete', { path }).then(() => true).catch(err ?? defaultErrHandler),
+            /**
+             * Searches every file of the project, leaving out what .gitignore leaves out: `{matches: [{path, line, ch,
+             * endCh, before, text, after}], truncated}`. `options` are `{caseSensitive, regex, wholeWord}`.
+             */
+            search: (query, options = {}, err) => tauri.core.invoke('explorer_search', { query, caseSensitive: !!options.caseSensitive, regex: !!options.regex, wholeWord: !!options.wholeWord }).catch(err ?? defaultErrHandler),
             /** Shows it in the system's file manager. */
             reveal: (path, err) => tauri.core.invoke('explorer_reveal', { path }).then(() => true).catch(err ?? defaultErrHandler),
         };
@@ -624,7 +629,7 @@
          * `_ai: {instructions, models}`. Each holds `shared` (or `default` for models) and one entry per integration.
          */
         ai = {
-            integrations: ['git', 'review', 'pages', 'scripts', 'markdown'],
+            integrations: ['git', 'review', 'pages', 'scripts', 'files', 'markdown'],
             /** Providers, without keys, their models, and each integration's built-in instructions. */
             settings: (err) => tauri.core.invoke('ai_settings').catch(err ?? defaultErrHandler),
             /** Saves providers. A provider's `apiKey` left out keeps it, and an empty one removes it. */
@@ -1754,8 +1759,10 @@
     });
     let queueId = '';
     const syncQueueTimeout = 500;
+    /** Pages that were removed, and where their work is done now, for a project last left on one. */
+    const MOVED_PAGES = { '/docs': '/files', '/script-manager': '/files' };
     async function handlePagePath(pagePath, forceReload = false) {
-        let navTo = pagePath === '/root' ? '/' : pagePath;
+        let navTo = pagePath === '/root' ? '/' : (MOVED_PAGES[pagePath] ?? pagePath);
         if (forceReload) {
             webui.navigateTo('_reloading');
             await webui.wait(50);

@@ -16,6 +16,7 @@
         review: 'Code Reviews',
         pages: 'Pages',
         scripts: 'Scripts',
+        files: 'Files',
         markdown: 'Markdown Import',
     };
     const ABOUT = {
@@ -24,6 +25,7 @@
         review: 'Sent with every code review, such as your rules for code and what matters most to you.',
         pages: 'Sent when writing a part of a page, such as who reads your pages and how they are written.',
         scripts: 'Sent when writing a script, such as tools to use or rules your scripts follow.',
+        files: 'Sent when writing a file open in Files, such as the style your code and docs follow.',
         markdown: 'Sent when suggesting titles, descriptions, and navigation for imported markdown files.',
     };
     /**
@@ -36,6 +38,7 @@
         review: 'For example: Check that every public function has a doc comment.',
         pages: 'For example: Write for people new to the project, and explain any jargon.',
         scripts: 'For example: Use Write-Host for progress messages, and stop on the first error.',
+        files: 'For example: Keep the file\'s existing style, and leave lines you weren\'t asked to change alone.',
         markdown: 'For example: Keep titles under five words.',
     };
     const SAVE_DELAY = 400;

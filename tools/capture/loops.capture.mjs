@@ -21,6 +21,19 @@ const open = async (page, route, state = {}) => {
     await parkMouse(page);
 };
 const git = page => page.locator('app-git-manager');
+const files = page => page.locator('app-file-explorer');
+/** Opens /files with the file at `path` shown, its folders opened one by one as a user would. */
+const openFile = async (page, path) => {
+    await open(page, '/files');
+    const parts = path.split('/');
+    for (let at = 1; at <= parts.length; at++) {
+        const row = files(page).locator(`.tree .row[data-path="${parts.slice(0, at).join('/')}"]`);
+        await row.waitFor();
+        await row.click();
+    }
+    await files(page).locator(`.tabs .tab[data-path="${path}"][aria-selected="true"]`).waitFor();
+    await settle(page);
+};
 const gitTab = async (page, name) => {
     const tab = git(page).locator('webui-button[slot="tabs"]', { hasText: name });
     await clickOn(page, tab, { after: 300 });
@@ -108,27 +121,26 @@ test.describe('tutorials', () => {
         });
     });
 
-    test('script manager with parameters', async ({ page }) => {
-        await open(page, '/script-manager');
-        const params = page.locator('app-script-manager .params-container');
+    test('a script with parameters in Files', async ({ page }) => {
+        await openFile(page, '.taskproxy/scripts/test.ps1');
+        const params = files(page).locator('.script-tools .params');
         await params.locator('[data-param="Suite"] input').waitFor();
-        await settle(page);
-        await loop(page, 'script-manager', async () => {
+        await parkMouse(page);
+        await loop(page, 'files-script', async () => {
             await typeInto(page, params.locator('[data-param="Suite"] input'), 'e2e', { delay: 90 });
             await typeInto(page, params.locator('[data-param="Filter"] input'), 'checkout', { delay: 80 });
-            await moveTo(page, page.locator('app-script-manager webui-button[label="Run"]').first());
+            await moveTo(page, files(page).locator('button.run-script'));
         });
     });
 
     test('terminal output', async ({ page }) => {
         await page.setViewportSize({ width: 1440, height: 1000 });
-        await open(page, '/script-manager');
-        const manager = page.locator('app-script-manager');
-        await manager.locator('.params-container [data-param="Suite"] input').fill('e2e');
+        await openFile(page, '.taskproxy/scripts/test.ps1');
+        await files(page).locator('.script-tools [data-param="Suite"] input').fill('e2e');
         await scriptOutput(page, testRunOutput);
-        await settle(page);
+        await parkMouse(page);
         await loop(page, 'terminal-output', async () => {
-            await clickOn(page, manager.locator('webui-button[label="Run"]').first(), { after: 500 });
+            await clickOn(page, files(page).locator('button.run-script'), { after: 500 });
             await openToolTab(page, 'terminals', { after: 900 });
             await expect.poll(() => page.evaluate(() => !!webui.proxy.terminalHelpers.getState().terminals['.taskproxy/scripts/test.ps1'])).toBe(true);
             await page.evaluate(() => document.querySelector('app-terminals').switchTerminal('.taskproxy/scripts/test.ps1'));
@@ -191,17 +203,28 @@ test.describe('tutorials', () => {
         });
     });
 
-    test('docs manager', async ({ page }) => {
-        await open(page, '/docs');
-        const docs = page.locator('app-doc-manager');
-        const editor = docs.locator('webui-input-message textarea');
-        await editor.waitFor();
-        await page.waitForTimeout(1500);
-        await loop(page, 'docs-manager', async () => {
-            await clickOn(page, editor, { after: 200 });
+    test('markdown in Files', async ({ page }) => {
+        await openFile(page, 'README.md');
+        const editor = files(page).locator('app-code-editor');
+        await parkMouse(page);
+        await loop(page, 'files-markdown', async () => {
+            await clickOn(page, editor.locator('.scroller'), { after: 200 });
             await page.keyboard.press('ControlOrMeta+End');
             await page.keyboard.type('\n\n## Support\n\nAsk in **#storefront** on chat.', { delay: 35 });
-            await page.waitForTimeout(800);
+            await clickOn(page, files(page).locator('.render-toggle button[data-mode="preview"]'), { after: 1800 });
+        });
+    });
+
+    test('search every file', async ({ page }) => {
+        await open(page, '/files');
+        await files(page).locator('.tree .row').first().waitFor();
+        await parkMouse(page);
+        await loop(page, 'files-search', async () => {
+            await clickOn(page, files(page).locator('.side-modes button[data-mode="search"]'), { after: 300 });
+            await typeInto(page, files(page).getByLabel('Search every file'), 'cartTotal', { delay: 80 });
+            await files(page).locator('.search-results .place').first().waitFor();
+            await page.waitForTimeout(600);
+            await clickOn(page, files(page).locator('.search-results .place').first(), { after: 1500 });
         });
     });
 
@@ -349,11 +372,10 @@ test.describe('tutorials', () => {
 
     test('terminal finished runs', async ({ page }) => {
         await page.setViewportSize({ width: 1440, height: 1000 });
-        await open(page, '/script-manager');
-        const manager = page.locator('app-script-manager');
-        await manager.locator('.params-container [data-param="Suite"] input').fill('unit');
+        await openFile(page, '.taskproxy/scripts/test.ps1');
+        await files(page).locator('.script-tools [data-param="Suite"] input').fill('unit');
         await scriptOutput(page, testRunOutput);
-        await manager.locator('webui-button[label="Run"]').first().click();
+        await files(page).locator('button.run-script').click();
         await expect.poll(() => page.evaluate(() => webui.proxy.terminalHelpers.getState().terminals['.taskproxy/scripts/test.ps1']?.status)).toBe('Finished');
         await settle(page);
         await parkMouse(page);

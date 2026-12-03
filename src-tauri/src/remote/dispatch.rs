@@ -159,6 +159,9 @@ remote_commands! {
     View search_project_files => projects::search_project_files(app.state(), a.get("filter")?, a.get("display")?).await;
     View explorer_list => crate::services::explorer::explorer_list(app.state(), a.get("dir")?).await;
     View explorer_read => crate::services::explorer::explorer_read(app.state(), a.get("path")?).await;
+    View explorer_search => crate::services::explorer::explorer_search(
+        app.state(), a.get("query")?, a.get("caseSensitive")?, a.get("regex")?, a.get("wholeWord")?,
+    ).await;
     // Highlighting only reads back the text the browser itself sent.
     // Each browser's documents are its own, so one can't change, close, or push out another's.
     View highlight_open => crate::services::highlight::open(
@@ -765,6 +768,7 @@ mod tests {
         "git_delete_file",
         "explorer_list",
         "explorer_read",
+        "explorer_search",
         "explorer_save",
         "explorer_create",
         "explorer_rename",

@@ -463,7 +463,7 @@ export const AI_PROVIDERS = {
 
 /** App data that turns every AI integration on, with Ollama for drafts and Claude for reviews. */
 export const AI_APP_DATA = {
-    'app-ai-integrations': { git: true, review: true, pages: true, scripts: true, markdown: true },
+    'app-ai-integrations': { git: true, review: true, pages: true, scripts: true, files: true, markdown: true },
     'app-ai-models': { default: { provider: 'ollama', model: 'qwen2.5-coder:7b' }, review: { provider: 'claude', model: 'sonnet' } },
     'app-trusted-projects': [PROJECT.path],
 };

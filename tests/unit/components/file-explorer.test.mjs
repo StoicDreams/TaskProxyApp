@@ -230,6 +230,150 @@ test('Open Terminal Here starts a terminal in that folder', async ({ page }) => 
         .toEqual([expect.stringMatching(/^\$ErrorActionPreference = 'Stop'\nSet-Location -LiteralPath 'src'\n/)]);
 });
 
+test('a PowerShell script open in Files runs in the Terminal Manager, saved first when it has changes', async ({ page }) => {
+    await open(page, { files: { ...project.files, 'tools/build.ps1': "Write-Host 'one'" }, folders: ['empty', 'tools'] });
+    // Only scripts get Run.
+    await row(page, 'README.md').click();
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
+    await expect(explorer(page).locator('button.run-script')).toBeHidden();
+    await row(page, 'tools').click();
+    await row(page, 'tools/build.ps1').click();
+    const run = explorer(page).locator('button.run-script');
+    await expect(run).toHaveText('Run');
+    await run.click();
+    await expect.poll(async () => (await calls(page, 'run_script')).map(call => call.terminalId)).toEqual(['tools/build.ps1']);
+    await expect(actionNote(explorer(page), 'build.ps1 is running in the Terminal Manager.')).toHaveCount(1);
+    // With changes, it saves them before running, so what runs is what is shown.
+    await typeAll(page, "Write-Host 'two'");
+    await expect(run).toHaveText('Save and Run');
+    await run.click();
+    await expect.poll(() => calls(page, 'explorer_save')).toEqual([
+        { path: 'tools/build.ps1', contents: "Write-Host 'two'", baseHash: "hash:Write-Host 'one'", force: false },
+    ]);
+    await expect.poll(async () => (await calls(page, 'run_script')).map(call => call.terminalId)).toEqual(['tools/build.ps1', 'tools/build.ps1']);
+    await expect(run).toHaveText('Run');
+});
+
+test('a PowerShell script\'s parameters get inputs, show in its command, and are passed when it runs', async ({ page }) => {
+    const script = "param(\n  [string]$Suite,\n  [switch]$Watch\n)\nWrite-Host $Suite";
+    await open(page, { files: { ...project.files, 'test.ps1': script } });
+    await row(page, 'test.ps1').click();
+    const tools = explorer(page).locator('.script-tools');
+    await expect(tools.locator('.param')).toHaveCount(2);
+    await expect(tools.locator('.command')).toHaveText('./test.ps1');
+    await expect(tools.locator('button.clear-params')).toBeDisabled();
+    await tools.getByLabel('Suite').fill("e2e's");
+    await tools.locator('.param[data-param="Watch"] input').check();
+    await expect(tools.locator('.command')).toHaveText("./test.ps1 -Suite 'e2e''s' -Watch");
+    await tools.getByLabel('Full path').check();
+    await expect(tools.locator('.command')).toHaveText(/^\/.+\/test\.ps1 -Suite 'e2e''s' -Watch$/);
+    await explorer(page).locator('button.run-script').click();
+    await expect.poll(async () => (await calls(page, 'run_script')).map(call => [call.terminalId, call.args])).toEqual([['test.ps1', ['-Suite', "e2e's", '-Watch']]]);
+    // A parameter added to the script gets its input as it is typed, and the values are kept for the file.
+    await typeAll(page, script.replace('[switch]$Watch', '[switch]$Watch,\n  [string]$Filter'));
+    await expect(tools.locator('.param')).toHaveCount(3);
+    await expect(tools.getByLabel('Suite')).toHaveValue("e2e's");
+    await tools.locator('button.clear-params').click();
+    await expect(tools.getByLabel('Suite')).toHaveValue('');
+    await expect(tools.locator('.param[data-param="Watch"] input')).not.toBeChecked();
+    await expect(tools.locator('.command')).toHaveText(/test\.ps1$/);
+    // Other files have no script tools.
+    await row(page, 'README.md').click();
+    await expect(tools).toBeHidden();
+});
+
+test('Write with AI changes the file shown, as a change to check, save or undo', async ({ page }) => {
+    const AI = { providers: [{ id: 'p', name: 'Local', kind: 'openAi', baseUrl: 'http://localhost:11434/v1', models: [{ id: 'm', name: 'Model' }], hidden: [] }] };
+    await open(page, { ai: AI, appData: { 'app-ai-integrations': { files: true, scripts: true } }, aiReplies: { files: '```\n# Written\n```', scripts: 'Write-Host done' } });
+    await row(page, 'README.md').click();
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
+    const ai = explorer(page).locator('app-ai-action.file-ai');
+    await ai.locator('webui-button.ai-run').click();
+    await page.locator('textarea[name="ai_request"]').fill('Make it say Written');
+    await dialogButton(page, 'Write with AI').click();
+    // A reply in one code fence is the file without it.
+    await expect.poll(() => editorValue(page)).toBe('# Written');
+    await expect(tab(page, 'README.md').locator('.unsaved')).toHaveCount(1);
+    await expect(actionNote(explorer(page), 'Written with AI, and not saved yet. Check it, then Save it, or Revert.')).toHaveCount(1);
+    await expect.poll(async () => (await calls(page, 'ai_write')).map(call => [call.request.integration, call.request.context])).toEqual([['files', 'The file README.md now:\n\n```\n# Read Me\n```']]);
+    await editorInput(page).press('Control+z');
+    await expect.poll(() => editorValue(page)).toBe('# Read Me');
+    // A PowerShell script is written with the instructions for scripts.
+    await row(page, 'win.txt').click();
+    await expect(ai).toHaveAttribute('integration', 'files');
+});
+
+test('a PowerShell script is written with AI with the instructions for scripts', async ({ page }) => {
+    const AI = { providers: [{ id: 'p', name: 'Local', kind: 'openAi', baseUrl: 'http://localhost:11434/v1', models: [{ id: 'm', name: 'Model' }], hidden: [] }] };
+    await open(page, { ai: AI, appData: { 'app-ai-integrations': { scripts: true } }, aiReplies: { scripts: 'Write-Host done' }, files: { ...project.files, 'go.ps1': 'Write-Host hi' } });
+    await row(page, 'go.ps1').click();
+    const ai = explorer(page).locator('app-ai-action.file-ai');
+    await expect(ai).toHaveAttribute('integration', 'scripts');
+    await ai.locator('webui-button.ai-run').click();
+    await page.locator('textarea[name="ai_request"]').fill('Say done');
+    await dialogButton(page, 'Write with AI').click();
+    await expect.poll(() => editorValue(page)).toBe('Write-Host done');
+    await expect.poll(async () => (await calls(page, 'ai_write')).map(call => call.request.integration)).toEqual(['scripts']);
+});
+
+test('a tab\'s menu closes it, the others, those beside it, or all of them', async ({ page }) => {
+    await open(page, { files: { ...project.files, 'a.txt': 'a', 'b.txt': 'b', 'c.txt': 'c', 'd.txt': 'd' } });
+    for (const name of ['a.txt', 'b.txt', 'c.txt', 'd.txt']) {
+        await row(page, name).click();
+        await expect(tab(page, name)).toHaveAttribute('aria-selected', 'true');
+    }
+    const tabNames = () => explorer(page).locator('.tabs .tab .tab-name');
+    const menu = async (name, item) => {
+        await tab(page, name).dispatchEvent('contextmenu');
+        await page.locator('.explorer-menu button', { hasText: item }).click();
+    };
+    await menu('b.txt', 'Close to the Left');
+    await expect(tabNames()).toHaveText(['b.txt', 'c.txt', 'd.txt']);
+    // The first tab has nothing to its left to close.
+    await tab(page, 'b.txt').dispatchEvent('contextmenu');
+    await expect(page.locator('.explorer-menu button')).toHaveText(['Close', 'Close Others', 'Close to the Right', 'Close All']);
+    await page.keyboard.press('Escape');
+    await menu('c.txt', 'Close to the Right');
+    await expect(tabNames()).toHaveText(['b.txt', 'c.txt']);
+    await menu('c.txt', 'Close Others');
+    await expect(tabNames()).toHaveText(['c.txt']);
+    await row(page, 'a.txt').click();
+    await menu('a.txt', 'Close All');
+    await expect(tabNames()).toHaveCount(0);
+    await expect(explorer(page).locator('.empty')).toBeVisible();
+});
+
+test('Search finds text in every file, and a match opens its file there', async ({ page }) => {
+    await open(page, { files: { ...project.files, 'src/main.rs': 'fn main() {\n    todo!();\n}\n', 'notes.txt': 'A TODO list' } });
+    await explorer(page).locator('.side-modes button[data-mode="search"]').click();
+    const input = explorer(page).getByLabel('Search every file');
+    await expect(input).toBeFocused();
+    await input.fill('todo');
+    await input.press('Enter');
+    const results = explorer(page).locator('.search-results');
+    await expect(results.locator('.search-file-name')).toHaveText(['notes.txt (1)', 'src/main.rs (1)']);
+    await expect(explorer(page).locator('.search-summary')).toHaveText('2 matches in 2 files.');
+    // Ignored files are left out.
+    await expect.poll(async () => (await calls(page, 'explorer_search')).at(-1)).toEqual({ query: 'todo', caseSensitive: false, regex: false, wholeWord: false });
+    await explorer(page).locator('.search-options button[data-option="case"]').click();
+    await expect(results.locator('.search-file-name')).toHaveText(['src/main.rs (1)']);
+    await expect(results.locator('.place mark')).toHaveText(['todo']);
+    await results.locator('.place').first().click();
+    await expect(tab(page, 'src/main.rs')).toHaveAttribute('aria-selected', 'true');
+    await expect.poll(() => explorer(page).locator('app-code-editor').evaluate(el => el.selections.map(sel => [sel.anchor, sel.head]))).toEqual([[{ line: 1, ch: 4 }, { line: 1, ch: 8 }]]);
+    // A regular expression that can't be read says why.
+    await explorer(page).locator('.search-options button[data-option="regex"]').click();
+    await input.fill('(');
+    await input.press('Enter');
+    await expect(actionNote(explorer(page), /isn't a regular expression/)).toHaveCount(1);
+    // Ctrl+Shift+F shows Search again from the tree.
+    await explorer(page).locator('.side-modes button[data-mode="files"]').click();
+    await expect(explorer(page).locator('.tree')).toBeVisible();
+    await row(page, 'README.md').click();
+    await editorInput(page).press('Control+Shift+F');
+    await expect(input).toBeFocused();
+});
+
 test('finding files by name lists the matches from anywhere in the project', async ({ page }) => {
     await open(page, { projectFiles: [{ value: 'src/lib.rs', display: 'lib.rs' }] });
     await explorer(page).getByLabel('Find files by name').fill('lib');

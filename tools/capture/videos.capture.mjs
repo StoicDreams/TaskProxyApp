@@ -88,9 +88,10 @@ test('run a page script against another environment', async ({ page }) => {
 });
 
 test('answer a script\'s prompt in the terminal', async ({ page }) => {
-    await open(page, '/script-manager');
-    const manager = page.locator('app-script-manager');
-    await manager.locator('.params-container [data-param="Suite"]').waitFor();
+    await open(page, '/files');
+    const files = page.locator('app-file-explorer');
+    const row = path => files.locator(`.tree .row[data-path="${path}"]`);
+    await row('.taskproxy').waitFor();
     await scriptOutput(page, [
         { wait: 300 },
         { prompt: 'Deploy the current branch to staging? [y/N]: ' },
@@ -102,16 +103,18 @@ test('answer a script\'s prompt in the terminal', async ({ page }) => {
         '\x1b[32m✔ Published to https://staging.acme.test\x1b[0m\r\n',
     ]);
     await record(page, 'script-prompt', async () => {
-        await caption(page, 'The Script Manager runs the scripts saved in your project', 2200);
-        await clickOn(page, manager.locator('.file-row[data-file=".taskproxy/scripts/deploy.ps1"]'));
-        const environment = manager.locator('.params-container [data-param="Environment"] input');
+        await caption(page, 'Open any PowerShell script of your project in Files', 2200);
+        await clickOn(page, row('.taskproxy'), { after: 300 });
+        await clickOn(page, row('.taskproxy/scripts'), { after: 300 });
+        await clickOn(page, row('.taskproxy/scripts/deploy.ps1'));
+        const environment = files.locator('.script-tools [data-param="Environment"] input');
         await environment.waitFor();
         await page.waitForTimeout(800);
         await caption(page, 'Each parameter gets its own input');
         await typeInto(page, environment, 'staging', { delay: 70 });
-        await clickOn(page, manager.locator('.params-container [data-param="SkipBuild"]'), { after: 1200 });
+        await clickOn(page, files.locator('.script-tools [data-param="SkipBuild"] input'), { after: 1200 });
         await caption(page, 'Run it, then open the Terminals tab of Tools');
-        await clickOn(page, manager.locator('webui-button[label="Run"]').first(), { after: 600 });
+        await clickOn(page, files.locator('button.run-script'), { after: 600 });
         await openToolTab(page, 'terminals', { after: 800 });
         await expect.poll(() => page.evaluate(() => !!webui.proxy.terminalHelpers.getState().terminals['.taskproxy/scripts/deploy.ps1'])).toBe(true);
         await page.evaluate(() => document.querySelector('app-terminals').switchTerminal('.taskproxy/scripts/deploy.ps1'));

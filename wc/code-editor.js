@@ -488,6 +488,14 @@
             if (!t._findBar.hidden) t.find({ keep: true });
             t.drawStatus();
         },
+        /** Replaces the whole text as one edit, which Undo takes back, as when AI rewrites the file. */
+        setText(text) {
+            const t = this;
+            const value = `${text ?? ''}`.replace(/\r\n?/g, '\n');
+            if (value === t.value) return;
+            const last = t._lines.length - 1;
+            t.applyEdit([{ from: pos(0, 0), to: pos(last, t._lines[last].length), text: value }], [caret(pos(0, 0))]);
+        },
         /**
          * `text` is what is saved now: the text as it was sent to be saved, which can be older than what is in the
          * editor by the time the save finishes. Changes typed since then are still changes.
@@ -524,6 +532,11 @@
                 line++;
             }
             return pos(line, Math.max(0, Math.min(offset, t._lines[line].length)));
+        },
+        /** The primary selection's text, or '' with nothing selected. */
+        selectedText() {
+            const sel = this.primarySelection();
+            return isEmpty(sel) ? '' : this.textBetween(from(sel), to(sel));
         },
         textBetween(a, b) {
             const t = this;

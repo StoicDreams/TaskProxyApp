@@ -8,7 +8,7 @@ test('links show only with a project open', async ({ page }) => {
 });
 test('links go to each project tool', async ({ page }) => {
     await openApp(page);
-    for (const url of ['/nav-manager', '/docs', '/script-manager', '/git-controller']) {
+    for (const url of ['/nav-manager', '/git-controller', '/files']) {
         await expect(page.locator(`app-project-links webui-nav-link[url="${url}"]`)).toHaveCount(1);
     }
 });

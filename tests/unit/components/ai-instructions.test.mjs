@@ -11,7 +11,7 @@ const area = (el, scope, block) => el.locator(`textarea[data-scope="${scope}"][d
 
 test('it has a tab for each instruction, each edited globally and for the project, saving as it is typed', async ({ page }) => {
     const el = await editor(page);
-    await expect(el.locator('webui-button[slot="tabs"]')).toHaveText(['Shared', 'Commit Messages', 'Code Reviews', 'Pages', 'Scripts', 'Markdown Import']);
+    await expect(el.locator('webui-button[slot="tabs"]')).toHaveText(['Shared', 'Commit Messages', 'Code Reviews', 'Pages', 'Scripts', 'Files', 'Markdown Import']);
     await expect(el.locator('.ai-block-content-git .ai-instruction-label')).toHaveText(['Global, for every project', 'This Project, only for Repo']);
     await el.locator('webui-button[slot="tabs"]', { hasText: 'Commit Messages' }).click();
     await area(el, 'global', 'git').fill('Use Feature: and Bug: lines.');

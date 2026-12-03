@@ -46,7 +46,7 @@ const REQUEST_IN_USE: &str = "Another AI request with this id is still running."
 pub(crate) const TASK_PROXY_CONTEXT: &str = r#"You are helping a developer inside Task Proxy, a desktop app for working on software projects. Task Proxy keeps a project's documentation pages and scripts, runs scripts in its Terminal Manager, and shows the project's git changes, branches, and commits. What you write is a draft: the developer reviews and changes it in Task Proxy before anything is saved, committed, or run.
 
 Task Proxy's parts:
-- The project: a folder on the developer's computer. Its files that Task Proxy owns are in the project's .taskproxy folder, committed with the project: .taskproxy/pages/*.md (the pages), .taskproxy/Navigation.json (the pages' menu, a tree of folders and pages), .taskproxy/Variables.json (the names of variables; their values are kept by Task Proxy, never in the project), .taskproxy/scripts/*.ps1 (scripts from the Script Manager), and .taskproxy/Project.json (the project's settings).
+- The project: a folder on the developer's computer. Its files that Task Proxy owns are in the project's .taskproxy folder, committed with the project: .taskproxy/pages/*.md (the pages), .taskproxy/Navigation.json (the pages' menu, a tree of folders and pages), .taskproxy/Variables.json (the names of variables; their values are kept by Task Proxy, never in the project), .taskproxy/scripts/*.ps1 (scripts saved for Task Proxy to run; any .ps1 file in the project can be run from Files), and .taskproxy/Project.json (the project's settings).
 - Pages: a page starts with <webui-data data-page-title="Title" data-page-subtitle="One line"></webui-data>. Its content is markdown. Each part is wrapped in <webui-page-segment> and </webui-page-segment> tags, with a heading such as ### Install Rust above it.
 - Run blocks: a fenced code block marked pwsh, powershell, or ps1 in a page gets a Run button. It runs as a PowerShell 7 script in the project's folder, in the Terminal Manager, where the developer watches the output and answers its prompts. Before it runs, a line such as $name = 'default' is given the value of the variable called name, from the page, the project, or the global variables. So steps belong in runnable blocks, not in text asking someone to copy a command into a terminal.
 - Each block runs as its own script. Anything one block changes, such as $env:PATH or a variable, is gone in the next, so a block that needs a tool another block installed must add that tool's folder to $env:PATH itself and check for the tool with Get-Command first. Start each block with $ErrorActionPreference = 'Stop', check $LASTEXITCODE after native commands, and use $IsMacOS, $IsWindows, and $IsLinux for platform differences.
@@ -54,7 +54,7 @@ Task Proxy's parts:
 
 Never put a secret, token, or password in a draft. Use a variable for it, so the value stays in Task Proxy."#;
 
-pub(crate) const INTEGRATIONS: [(&str, &str); 5] = [
+pub(crate) const INTEGRATIONS: [(&str, &str); 6] = [
     (
         "git",
         "You write git commit messages. From the changes below, write a commit message: a short first line that \
@@ -80,6 +80,12 @@ pub(crate) const INTEGRATIONS: [(&str, &str); 5] = [
         "scripts",
         "You write PowerShell 7 scripts that run in a developer's project folder. Write the script the user asks \
          for, with any parameters in a `param()` block at the top. Reply with only the script.",
+    ),
+    (
+        "files",
+        "You edit a file in a developer's project, opened in Task Proxy's Files. Write or change the file as the \
+         user asks, keeping its language, format, and style, and changing nothing they didn't ask about. Reply with \
+         only the whole file as it should be, without a code fence around it.",
     ),
     (
         "markdown",

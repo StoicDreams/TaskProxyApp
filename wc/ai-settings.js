@@ -384,7 +384,8 @@
         ['git', 'Git commit messages', 'Writes the commit message from the files you include.'],
         ['review', 'Code reviews', 'A Review tab in the Git Controller reviews the changes or the whole project.'],
         ['pages', 'Pages', 'Writes or rewrites a part of a page as you edit it.'],
-        ['scripts', 'Scripts', 'Writes or changes a script in the Script Manager.'],
+        ['scripts', 'Scripts', 'Writes or changes a PowerShell script open in Files, or in the Terminal Manager.'],
+        ['files', 'Files', 'Writes or changes any other text file open in Files.'],
         ['markdown', 'Importing markdown files', 'Suggests titles, descriptions, and navigation for imported pages.'],
     ];
     const el = (tag, attrs = {}, text) => {

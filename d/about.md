@@ -20,7 +20,7 @@
 - Scope data to Global, Project, or Page to determine if it can be used across all projects, only within the current project, or only within the current page.
 - Task Proxy pages are stored within the project folder [projectroot]/.taskproxy so pages stay with the project and are easily synced and shared along with project updates - when using version control such as Git or Mercurial.
 - Git Manager for committing and syncing updates.
-- Script Manager for manaing project scripts.
+- Files for browsing, searching, editing and running the project's files and scripts.
 - Terminal Manager for running scripts.
 - Schedule times and events to trigger running specfic scripts or command flows.
 
