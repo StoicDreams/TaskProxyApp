@@ -6,7 +6,7 @@ on:
       - main
 
 env:
-  VERSION: 0.3.24
+  VERSION: 0.4.0
 
 jobs:
   test:
@@ -19,55 +19,34 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # ort-sys links from its download folder, so that folder must be cached along with target/.
-          prefix-key: v1-rust
+          prefix-key: v2-rust
           cache-directories: ~/.cache/ort.pyke.io
-      - name: Install Tools
-        uses: taiki-e/install-action@v2
-        with:
-          tool: trunk
+          workspaces: |
+            . -> target
+            native -> target
       - name: install dependencies
         run: |
           sudo apt update
-          sudo apt install libwebkit2gtk-4.1-dev \
-            build-essential \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-          rustup target add wasm32-unknown-unknown
-      - name: build frontend
-        run: trunk build
-      - name: run tests
-        # The tests are all in the library; main.rs and the doc tests have none, and the release build compiles main.rs.
+          sudo apt install build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev xvfb
+      - name: run the services' tests
+        # The tests are all in the library.
         run: cargo test -p taskproxy --lib
-      - name: install Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: install UI test tools
-        run: |
-          npm ci
-          # No --with-deps: it runs apt, which fails when Ubuntu's mirrors are down. The runner image already has the libraries Chromium needs.
-          npx playwright install chromium
-      # The unit tests, then the browser tests, both on the minified files the app loads.
-      - name: run UI tests
-        run: npm run test:min
-      # The report has each failed test's trace and screenshot.
-      - name: keep the UI test report
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-report
-          path: playwright-report
-          retention-days: 7
-  build-tauri-windows:
+      - name: run the native app's tests
+        # (A display for the screens that open GTK's own parts)
+        run: xvfb-run -a cargo test -p taskproxy-native
+      # Every bundle ships native/THIRD-PARTY-NOTICES.txt; Publish.ps1 writes it from the crates the app uses.
+      - name: check the third-party notices
+        run: pwsh ./PowerShell/Notices.ps1 -Check
+      # The PowerShell scripts' tests, with Pester (the runner image has it and Node, which the Minify tests use).
+      - name: run the scripts' tests
+        run: pwsh ./PowerShell/TestScripts.ps1
+  # Each build makes its platform's bundles with cargo-packager (native/Cargo.toml's [package.metadata.packager]),
+  # collects them where and as the Tauri app's were (native/packaging/collect.ps1), and signs the files the app updates
+  # from with the updater's key. Builds only read the repository: versions go to the CDN, not to GitHub releases.
+  build-windows:
     needs: test
-    # Builds only read the repository: versions go to the CDN, not to GitHub releases.
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,61 +55,48 @@ jobs:
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust
+          prefix-key: v2-rust
           cache-directories: ~/AppData/Local/ort.pyke.io
-      - name: Install Tools
-        uses: taiki-e/install-action@v2
-        with:
-          tool: trunk, tauri-cli
-      - name: install dependencies
+          workspaces: |
+            native -> target
+      - name: install packaging and signing tools
         run: |
-          rustup target add wasm32-unknown-unknown
-          cargo build --release
+          cargo install cargo-packager --locked
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module -Name Az.Accounts
           Install-Module -Name Az.CodeSigning
           Install-Module -Name TrustedSigning
-      - name: build executable
-        run: |
-          cargo tauri build --no-bundle
-      - name: sign executable
+      - name: build the app
+        run: cargo build --release -p taskproxy-native
+      - name: make the bundles
         if: true
-        run: |
-          $EVAS = '${{ secrets.EV_AZURE_SECRET }}'
-          $EVAC = '${{ secrets.EV_AZURE_CLIENT }}'
-          $EVAT = '${{ secrets.EV_AZURE_TENANT }}'
-          $secPassword = ConvertTo-SecureString $EVAS -AsPlainText -Force
-          $credential = New-Object System.Management.Automation.PSCredential($EVAC, $secPassword)
-          Connect-AzAccount -ServicePrincipal -TenantId $EVAT -Credential $credential
-          Invoke-TrustedSigning -Endpoint ${{ secrets.EV_AZURE_ENDPOINT }} -CodeSigningAccountName ${{ secrets.EV_AZURE_ACCOUNT }} -CertificateProfileName ${{ secrets.EV_AZURE_PROFILE }} -FileDigest sha256 -Files "${{ github.workspace }}\target\release\taskproxy.exe" -TimestampRfc3161 http://timestamp.acs.microsoft.com -TimestampDigest sha256
-      - name: build bundles
-        if: true
+        working-directory: native
+        # The app and its installer are signed by packaging/sign-windows.ps1 (cargo-packager's sign-command).
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           EV_AZURE_SECRET: ${{ secrets.EV_AZURE_SECRET }}
           EV_AZURE_CLIENT: ${{ secrets.EV_AZURE_CLIENT }}
           EV_AZURE_TENANT: ${{ secrets.EV_AZURE_TENANT }}
           EV_AZURE_ENDPOINT: ${{ secrets.EV_AZURE_ENDPOINT }}
           EV_AZURE_ACCOUNT: ${{ secrets.EV_AZURE_ACCOUNT }}
           EV_AZURE_PROFILE: ${{ secrets.EV_AZURE_PROFILE }}
-        run: |
-          cargo tauri bundle
+        run: cargo packager --release
+      - name: collect and sign the updates
+        if: true
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pwsh ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
       - name: Save Windows files to artifact
         if: true
         uses: actions/upload-artifact@v4
         with:
           name: taskproxyartifactswindows
-          path: |
-            target\release\bundle\
-  build-tauri-mac:
+          path: bundle/
+  build-mac:
     needs: test
     if: true
-    # Builds only read the repository: versions go to the CDN, not to GitHub releases.
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -139,48 +105,40 @@ jobs:
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust
+          prefix-key: v2-rust
           cache-directories: ~/Library/Caches/ort.pyke.io
-      - name: Install Tools
-        uses: taiki-e/install-action@v2
-        with:
-          tool: trunk, tauri-cli
-      - name: install dependencies
-        run: |
-          # softwareupdate --install -a
-      - name: install frontend dependencies
-        run: |
-          brew update
-          rustup target add wasm32-unknown-unknown
-          cargo build --release
-      # Signs and notarizes the app with the APPLE_ secrets, and signs the updater files. Nothing goes to GitHub's
-      # releases (the app installs and updates from the CDN), so the job needs no write access.
-      - name: build bundles
+          workspaces: |
+            native -> target
+      - name: install packaging tools
+        run: cargo install cargo-packager --locked
+      - name: build the app
+        run: cargo build --release -p taskproxy-native
+      # Signs and notarizes the app with the APPLE_ secrets.
+      - name: make the bundles
+        working-directory: native
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          cargo tauri build --target aarch64-apple-darwin
+        run: cargo packager --release
+      - name: collect and sign the updates
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pwsh ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
       - name: Save Mac files to artifact
         uses: actions/upload-artifact@v4
         with:
           name: taskproxyartifactsmac
-          path: |
-            target/aarch64-apple-darwin/release/bundle/
-  build-tauri-ubuntu:
+          path: bundle/
+  build-ubuntu:
     needs: test
     if: true
-    # Builds only read the repository: versions go to the CDN, not to GitHub releases.
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -189,50 +147,32 @@ jobs:
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust
+          prefix-key: v2-rust
           cache-directories: ~/.cache/ort.pyke.io
-      - name: Install Tools
-        uses: taiki-e/install-action@v2
-        with:
-          tool: trunk, tauri-cli
+          workspaces: |
+            native -> target
       - name: install dependencies
         run: |
           sudo apt update
-          sudo apt install libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-          # The AppImage bundles these GStreamer plugins (bundleMediaFramework in tauri.conf.json). Without them its
-          # GStreamer cannot load the user's own plugins, and previewing a video or audio file crashes the window.
-          sudo apt install gstreamer1.0-plugins-base \
-            gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad \
-            gstreamer1.0-libav
-      - name: install frontend dependencies
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo build --release
-      # Signs the updater files. Nothing goes to GitHub's releases (the app installs and updates from the CDN), so the
-      # job needs no write access.
-      - name: build bundles
+          sudo apt install build-essential curl wget file libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
+          cargo install cargo-packager --locked
+      - name: build the app
+        run: cargo build --release -p taskproxy-native
+      - name: make the bundles
+        working-directory: native
+        run: cargo packager --release
+      - name: collect and sign the updates
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          cargo tauri build
+          UPDATE_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pwsh ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
       - name: Save Ubuntu files to artifact
         uses: actions/upload-artifact@v4
         with:
           name: taskproxyartifactsubuntu
-          path: |
-            target/release/bundle/
-  publish-tauri-windows:
-    needs: build-tauri-windows
+          path: bundle/
+  publish-windows:
+    needs: build-windows
     if: true
     runs-on: windows-latest
     steps:
@@ -249,8 +189,8 @@ jobs:
           port: ${{ secrets.CDN_SERVER_PORT }}
           local: "bundle"
           remote: "${{ secrets.CDN_APP_PATH }}/task-proxy/win/${{ env.VERSION }}/"
-  publish-tauri-mac:
-    needs: build-tauri-mac
+  publish-mac:
+    needs: build-mac
     if: true
     runs-on: ubuntu-latest
     steps:
@@ -267,8 +207,8 @@ jobs:
           port: ${{ secrets.CDN_SERVER_PORT }}
           local: "bundle"
           remote: "${{ secrets.CDN_APP_PATH }}/task-proxy/mac/${{ env.VERSION }}/"
-  publish-tauri-ubuntu:
-    needs: build-tauri-ubuntu
+  publish-ubuntu:
+    needs: build-ubuntu
     if: true
     runs-on: ubuntu-latest
     steps:
@@ -287,7 +227,7 @@ jobs:
           remote: "${{ secrets.CDN_APP_PATH }}/task-proxy/ubu/${{ env.VERSION }}/"
   cdn-update-app-catalog:
     runs-on: ubuntu-latest
-    needs: [publish-tauri-windows, publish-tauri-mac, publish-tauri-ubuntu]
+    needs: [publish-windows, publish-mac, publish-ubuntu]
     if: true
     steps:
       - name: update app catalog

@@ -1,0 +1,568 @@
+//! Every command the app's screens send, in one list: who may send each, and how it runs.
+//!
+//! The app's window sends these with `from_window`, and remote browsers through `remote::dispatch`, which checks
+//! their level first (as it does for a browser's screen run on this computer, `remote::screens`). Each command reads the camelCase
+//! arguments the window sends. Where a browser gets less than the desktop, the command says so with `from`:
+//! - what it returns has secrets replaced by the marker (`secrets.rs`)
+//! - scripts and commit scripts run only in trusted projects, and trusting a project is for the desktop alone
+//! - a change can't make a secret variable readable, or trust a project
+//! - the `remote_browser*` commands mark the browser asking
+
+use crate::prelude::*;
+use crate::remote::browsers::Level;
+use crate::remote::dispatch::{
+    Caller, check_app_patch, check_host_action, check_project_patch, current_project,
+    global_definitions, require_page_block, require_script_file, require_trusted, screen,
+};
+use crate::services::secrets::{self, redact_app_data, redact_project_data};
+use crate::services::shared_data::DataPatch;
+use crate::services::{
+    ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
+    git_controller, highlight, languages, lsp, myfi, page_export, page_format, page_import,
+    page_scripts, performance, project_icons, projects, runs, script_controller, shared_data,
+    task_manager, terminal_controller, updates,
+};
+use serde_json::Map;
+
+/// Who may send a command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Access {
+    /// The desktop's window, and browsers at this level or above.
+    Browser(Level),
+    /// Only the desktop's own window: commands that change security, install things, turn Remote Connections on or
+    /// change what a browser may do, sign in, or need the desktop's screen, such as choosing a folder.
+    Desktop,
+    /// Only browsers, which the window has no use for.
+    BrowserOnly,
+}
+
+/// Who sent a command.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Sender {
+    /// The desktop window with this label.
+    Window(String),
+    /// A remote browser.
+    Browser(Caller),
+}
+
+impl Sender {
+    pub(crate) fn browser(&self) -> Option<&Caller> {
+        match self {
+            Sender::Browser(caller) => Some(caller),
+            Sender::Window(_) => None,
+        }
+    }
+
+    pub(crate) fn window(&self) -> Option<&str> {
+        match self {
+            Sender::Window(label) => Some(label),
+            Sender::Browser(_) => None,
+        }
+    }
+
+    pub(crate) fn is_browser(&self) -> bool {
+        self.browser().is_some()
+    }
+
+    /// The highlighting documents this sender owns, so one can't change, close, or push out another's.
+    fn owner(&self) -> String {
+        match self {
+            Sender::Window(label) => highlight::window_owner(label),
+            Sender::Browser(caller) => highlight::browser_owner(&caller.key),
+        }
+    }
+}
+
+/// A command's arguments, as the window sends them: an object with camelCase names, or raw bytes with headers,
+/// as for an image or a file to save.
+#[derive(Default)]
+pub struct Args {
+    values: Map<String, Value>,
+    raw: Option<Vec<u8>>,
+    headers: HashMap<String, String>,
+}
+
+impl Args {
+    pub fn new(value: Value) -> Result<Self, String> {
+        match value {
+            Value::Null => Ok(Self::default()),
+            Value::Object(values) => Ok(Self {
+                values,
+                ..Self::default()
+            }),
+            _ => Err(String::from("A command's arguments must be an object.")),
+        }
+    }
+
+    /// Raw bytes sent in place of arguments, with the request's headers, named in lowercase.
+    pub fn raw(bytes: Vec<u8>, headers: HashMap<String, String>) -> Self {
+        Self {
+            raw: Some(bytes),
+            headers,
+            ..Self::default()
+        }
+    }
+
+    /// An argument. One that is missing reads as null, so an optional one is None.
+    pub(crate) fn get<T: DeserializeOwned>(&self, name: &str) -> Result<T, String> {
+        let value = self.values.get(name).cloned().unwrap_or(Value::Null);
+        serde_json::from_value(value)
+            .map_err(|err| format!("The argument '{}' is not right: {}", name, err))
+    }
+
+    fn bytes(&self) -> Option<Vec<u8>> {
+        self.raw.clone()
+    }
+}
+
+fn reply<T: Serialize>(result: Result<T, String>) -> Result<Value, String> {
+    result.and_then(|value| serde_json::to_value(value).map_err(|err| err.to_string()))
+}
+
+macro_rules! access {
+    (View) => {
+        Access::Browser(Level::View)
+    };
+    (Work) => {
+        Access::Browser(Level::Work)
+    };
+    (Commit) => {
+        Access::Browser(Level::Commit)
+    };
+    (Desktop) => {
+        Access::Desktop
+    };
+    (BrowserOnly) => {
+        Access::BrowserOnly
+    };
+}
+
+macro_rules! commands {
+    (|$app:ident, $from:ident, $a:ident| $($access:ident $name:ident => $body:expr;)*) => {
+        /// Every command, and who may send it.
+        pub(crate) const COMMANDS: &[(&str, Access)] = &[$((stringify!($name), access!($access))),*];
+
+        /// Runs a command, once its sender was allowed to send it.
+        async fn run($app: &AppCtx, $from: &Sender, name: &str, $a: &Args) -> Result<Value, String> {
+            match name {
+                $(stringify!($name) => reply($body),)*
+                _ => Err(format!("Task Proxy has no command '{}'.", name)),
+            }
+        }
+    };
+}
+
+commands! {
+    |app, from, a|
+    // View: look, without changing anything.
+    View get_app_data => crate::appdata::get_app_data(app.clone(), app.state()).await.map(|data| {
+        if from.is_browser() { redact_app_data(&data) } else { data }
+    });
+    View get_projects => projects::get_projects(app.state());
+    View get_project_icons => project_icons::get_project_icons(app.state()).await;
+    View get_project_images => project_icons::get_project_images(app.state(), app.state(), a.get("project")?).await;
+    View load_projects => projects::load_projects(app.state(), app.clone()).await;
+    // A browser can't open another project yet: the desktop's window would not know the project changed.
+    View get_project_data => match from {
+        Sender::Browser(_) => current_project(app, a.get::<Project>("project")?),
+        Sender::Window(_) => projects::get_project_data(app.clone(), app.state(), a.get("project")?).await,
+    };
+    View reload_project_files => match projects::reload_project_files(app.state()).await {
+        Ok(project) if from.is_browser() => Ok(redact_project_data(&project, &global_definitions(app)?)),
+        other => other,
+    };
+    View get_project_file => projects::get_project_file(app.state(), a.get("filePath")?).await;
+    View get_project_file_size => projects::get_project_file_size(app.state(), a.get("filePath")?).await;
+    View import_page_file => page_import::import_page_file(app.state(), a.get("file")?).await;
+    View ai_settings => ai::ai_settings(app.clone()).await.map(|shown| {
+        if from.is_browser() { ai::for_browser(shown) } else { shown }
+    });
+    View plan_page_folder => page_import::plan_page_folder(app.state(), a.get("folder")?).await;
+    View search_project_files => projects::search_project_files(app.state(), a.get("filter")?, a.get("display")?).await;
+    View explorer_list => explorer::explorer_list(app.state(), a.get("dir")?).await;
+    View explorer_read => explorer::explorer_read(app.state(), a.get("path")?).await;
+    View explorer_search => explorer::explorer_search(
+        app.state(), a.get("query")?, a.get("caseSensitive")?, a.get("regex")?, a.get("wholeWord")?,
+    ).await;
+    // Highlighting only reads back the text the sender itself sent, and each sender's documents are its own.
+    View highlight_open => highlight::open(from.owner(), a.get("docId")?, a.get("path")?, a.get("text")?).await;
+    View highlight_edit => highlight::edit(
+        from.owner(), a.get("docId")?, a.get("fromLine")?, a.get("toLine")?, a.get("lines")?,
+    ).await;
+    View highlight_lines => highlight::lines(from.owner(), a.get("docId")?, a.get("from")?, a.get("to")?).await;
+    View highlight_close => highlight::close(from.owner(), a.get("docId")?).await;
+    View highlight_symbols => highlight::symbols(from.owner(), a.get("docId")?).await;
+    View get_scripts => script_controller::get_scripts(app.state()).await;
+    // What scripts printed, and what they ran with, never show a secret value to a browser.
+    View get_runs => runs::get_runs(app.state()).map(|list| {
+        if !from.is_browser() {
+            return list;
+        }
+        let secrets = secrets::known_values_now(app);
+        list.iter().map(|info| runs::info_for_devices(info, &secrets)).collect::<Vec<_>>()
+    });
+    View get_run_output => runs::get_run_output(
+        app.state(), app.state(), a.get("terminalId")?, a.get("projectId")?, a.get("run")?, a.get("since")?,
+    ).map(|output| output.map(|mut output| {
+        if from.is_browser() {
+            output.data = secrets::redact_text(&output.data, &secrets::known_values_now(app));
+        }
+        output
+    }));
+    View commit_jobs => commit_queue::commit_jobs(app.state());
+    View page_script_preview => page_scripts::page_script_preview(app.state(), app.state(), a.get("script")?, a.get("pageValues")?);
+    View read_page_file => page_format::read_page_file(app.state(), a.get("filePath")?).await;
+    View get_git_changes => git_controller::get_git_changes(a.get("path")?, a.get("project")?, app.state(), app.state()).await;
+    View get_project_git_status => git_controller::get_project_git_status(a.get("currentRepo")?, app.clone(), app.state(), app.state()).await;
+    View get_git_repo_status => git_controller::get_git_repo_status(app.state()).await;
+    View get_project_ci_status => ci_status::get_project_ci_status(a.get("currentRepo")?, app.clone(), app.state(), app.state()).await;
+    View get_git_repo_ci_status => ci_status::get_git_repo_ci_status(app.clone(), app.state()).await;
+    View fetch_project_remotes => git_controller::fetch_project_remotes(app.clone(), app.state(), app.state()).await;
+    View get_git_change_stats => git_controller::get_git_change_stats(a.get("repo")?, app.state()).await;
+    View get_git_file_diff => git_controller::get_git_file_diff(a.get("repo")?, a.get("file")?, app.state()).await;
+    View get_git_repos => git_controller::get_git_repos(app.state()).await;
+    View get_git_branches => git_controller::get_git_branches(a.get("repo")?, app.state()).await;
+    View get_git_remote_status => git_controller::get_git_remote_status(a.get("repo")?, app.state()).await;
+    View git_fetch => git_controller::git_fetch(a.get("repo")?, app.state(), app.clone()).await;
+    View list_processes => task_manager::list_processes(app.state(), app.state(), a.get("ports")?).await;
+    View close_task_manager => task_manager::close_task_manager(app.state());
+    View plugin_list => crate::plugins::commands::plugin_list(app.clone()).await;
+    View plugin_catalog => crate::plugins::commands::plugin_catalog(app.clone()).await;
+    View language_installed => languages::language_installed(app.clone()).await;
+    View language_catalog => languages::language_catalog().await;
+    View plugin_render => crate::plugins::commands::plugin_render(app.clone(), a.get("id")?, a.get("page")?, a.get("params")?).await;
+    View plugin_branch_info => crate::plugins::commands::plugin_branch_info(app.clone()).await;
+    View plugin_notifications => crate::plugins::commands::plugin_notifications(app.clone()).await;
+    View plugin_settings => crate::plugins::commands::plugin_settings(app.clone(), a.get("id")?).await;
+    View myfi_account => myfi::myfi_account().await;
+    // The app asks both as it starts, and neither says more than a version number or that a key exists.
+    View get_version => Ok::<_, String>(updates::get_version(app, from.window()));
+    View has_securitykey => Ok::<_, String>(crate::appdata::has_securitykey().await);
+    // Approving browsers, which every approved browser may do: this is how a new phone is added away from home.
+    View remote_browsers => crate::remote::service::browser_lists(app, from.browser().map(|by| by.key.as_str()));
+    View remote_browser_approve => crate::remote::service::approve_browser(app, &a.get::<String>("key")?, from.browser()).await;
+    View remote_browser_remove => crate::remote::service::remove_browser(app, &a.get::<String>("key")?, from.browser()).await;
+    View get_powershell_status => terminal_controller::get_powershell_status().await;
+    View init_emoji_search => emojis::init_emoji_search(app.clone(), a.get("supportedEmojis")?, app.state()).await;
+    View search_emojis => emojis::search_emojis(app.clone(), a.get("query")?, app.state()).await;
+    View favorite_candidates => favorites::favorite_candidates(app.state(), a.get("page")?).await;
+    View favorite_script => favorites::favorite_script(app.state(), a.get("project")?, a.get("source")?).await;
+    View script_performance_info => Ok::<_, String>(performance::script_performance_info());
+
+    // Work: edit, set variables, run trusted scripts, type into and stop what runs.
+    Work patch_app_data => {
+        let patch: DataPatch = a.get("patch")?;
+        if from.is_browser() {
+            check_app_patch(app, &patch)?;
+        }
+        shared_data::apply_app_patch(app.clone(), app.state(), app.state(), patch, screen(from, a)?, from.window()).await
+    };
+    Work patch_project_data => {
+        let patch: DataPatch = a.get("patch")?;
+        if from.is_browser() {
+            check_project_patch(app, &patch)?;
+        }
+        shared_data::apply_project_patch(
+            app.clone(), app.state(), app.state(), a.get("id")?, patch, screen(from, a)?, from.window(),
+        ).await
+    };
+    Work set_project_icon => project_icons::set_project_icon(app.state(), app.state(), a.get("project")?, a.get("icon")?).await;
+    Work save_project_file => projects::save_project_file(app.state(), a.get("filePath")?, a.get("contents")?).await;
+    Work save_page_file => page_format::save_page_file(app.state(), a.get("filePath")?, a.get("contents")?).await;
+    Work explorer_save => explorer::explorer_save(
+        app.state(), a.get("path")?, a.get("contents")?, a.get("baseHash")?, a.get("force")?,
+    ).await;
+    Work explorer_create => explorer::explorer_create(app.state(), a.get("path")?, a.get("dir")?).await;
+    Work explorer_rename => explorer::explorer_rename(app.state(), a.get("from")?, a.get("to")?).await;
+    // AI drafts read the project and send it to the provider set up on the computer. A command provider runs a program
+    // in the project's folder, which can do anything a script there can, so these stay at Work level.
+    Work ai_write => ai::ai_write(app.clone(), app.state(), a.get("request")?).await;
+    Work ai_review => ai::ai_review(app.clone(), app.state(), a.get("request")?).await;
+    Work ai_cancel => ai::ai_cancel(a.get("requestId")?).await;
+    Work import_page_folder => page_import::import_page_folder(
+        app.state(), a.get("folder")?, a.get("parent")?, a.get("navigation")?, a.get("overrides")?,
+    ).await;
+    Work rename_project => projects::rename_project(
+        app.clone(), app.state(), &a.get::<String>("path")?, &a.get::<String>("newName")?,
+    ).await;
+    // A browser runs only the project's own scripts, never text it sends: a script file of the project, which
+    // runs from disk, or a block on one of its pages.
+    Work run_script => {
+        let project: Option<String> = a.get("project")?;
+        let terminal_id: String = a.get("terminalId")?;
+        let browser = from.is_browser();
+        if browser {
+            require_trusted(app, project.as_deref())?;
+            require_script_file(app, project.as_deref(), &terminal_id)?;
+        }
+        runs::run_script(
+            app.clone(), app.state(), app.state(), app.state(),
+            terminal_id,
+            if browser { String::new() } else { a.get::<Option<String>>("scriptContent")?.unwrap_or_default() },
+            a.get::<Option<Vec<String>>>("args")?.unwrap_or_default(),
+            !browser && a.get::<Option<bool>>("inSeparateWindow")?.unwrap_or(false),
+            a.get("cols")?, a.get("rows")?, project, a.get("queue")?,
+            if browser { Some(false) } else { a.get("isPageScript")? },
+            if browser { None } else { a.get("displayScript")? },
+        ).await
+    };
+    Work run_page_script => {
+        let script: String = a.get("script")?;
+        if from.is_browser() {
+            require_page_block(app, &script).await?;
+        }
+        page_scripts::run_page_script(
+            app.clone(), app.state(), app.state(), app.state(), a.get("terminalId")?, script, a.get("pageValues")?,
+        ).await
+    };
+    Work run_favorite => favorites::run_favorite(app.clone(), app.state(), app.state(), app.state(), a.get("favorite")?).await;
+    Work stop_run => runs::stop_run(app.clone(), app.state(), app.state(), app.state(), a.get("terminalId")?, a.get("projectId")?);
+    Work kill_all_scripts => runs::kill_all_scripts(app.clone(), app.state(), app.state(), app.state()).await;
+    Work clear_run_output => runs::clear_run_output(app.clone(), app.state(), app.state(), a.get("terminalId")?, a.get("projectId")?);
+    Work remove_run => runs::remove_run(app.clone(), app.state(), app.state(), a.get("terminalId")?, a.get("projectId")?);
+    Work remove_finished_page_scripts => runs::remove_finished_page_scripts(app.clone(), app.state(), app.state());
+    Work write_terminal_input => terminal_controller::write_terminal_input(
+        app.clone(), a.get("terminalId")?, a.get("data")?, a.get("projectId")?, app.state(), app.state(),
+    ).await;
+    Work resize_terminal => terminal_controller::resize_terminal(
+        a.get("terminalId")?, a.get("cols")?, a.get("rows")?, a.get("projectId")?, app.state(), app.state(),
+    ).await;
+    Work stop_process => task_manager::stop_process(
+        app.state(), a.get("pid")?, a.get("started")?, a.get("children")?, a.get("force")?,
+    ).await;
+    // Language servers read the project and can run its code, so they start only in trusted projects, as scripts do.
+    Work lsp_open => lsp::lsp_open(app.clone(), app.state(), a.get("path")?, a.get("text")?).await;
+    Work lsp_change => lsp::lsp_change(app.state(), a.get("path")?, a.get("fromLine")?, a.get("toLine")?, a.get("lines")?).await;
+    Work lsp_close => lsp::lsp_close(app.state(), a.get("path")?).await;
+    Work lsp_saved => lsp::lsp_saved(app.state(), a.get("path")?).await;
+    Work lsp_request => lsp::lsp_request(app.state(), a.get("path")?, a.get("kind")?, a.get("line")?, a.get("ch")?, a.get("extra")?).await;
+    Work plugin_action => crate::plugins::commands::plugin_action(app.clone(), a.get("id")?, a.get("request")?).await;
+    Work plugin_host_action => {
+        let action: Value = a.get("action")?;
+        if let Some(caller) = from.browser() {
+            check_host_action(caller, &action)?;
+        }
+        crate::plugins::commands::plugin_host_action(app.clone(), a.get("id")?, action).await
+    };
+    Work plugin_notification_read => crate::plugins::commands::plugin_notification_read(
+        app.clone(), a.get("id")?, a.get("notification")?,
+    ).await;
+    Work plugin_save_settings => crate::plugins::commands::plugin_save_settings(app.clone(), a.get("id")?, a.get("values")?).await;
+    Work plugin_use_sign_in => crate::plugins::commands::plugin_use_sign_in(app.clone(), a.get("id")?, a.get("signIn")?).await;
+    Work plugin_use_in_project => crate::plugins::commands::plugin_use_in_project(app.clone(), a.get("id")?, a.get("used")?).await;
+
+    // Commit: change git, the repository's files, and branches.
+    Commit commit_enqueue => {
+        let project: Option<String> = a.get("project")?;
+        let mut script: Option<commit_queue::JobScript> = a.get("script")?;
+        if from.is_browser()
+            && let Some(job) = script.as_mut().filter(|script| !script.content.trim().is_empty())
+        {
+            require_trusted(app, project.as_deref())?;
+            // Only the Git Controller's call of the project's own script file, with its parameters, runs from here,
+            // never other text the browser sent.
+            require_script_file(app, project.as_deref(), &job.path)?;
+            if !commit_queue::is_script_call(&job.content, &job.path) {
+                return Err(String::from("Only the project's own Run Before Commit script can run from here."));
+            }
+        }
+        commit_queue::commit_enqueue(
+            app.clone(), app.state(), app.state(), app.state(), project, a.get("repo")?, a.get("message")?,
+            a.get("files")?, a.get::<Option<Vec<String>>>("excluded")?.unwrap_or_default(),
+            a.get::<Option<Vec<String>>>("ignored")?.unwrap_or_default(),
+            a.get::<Option<bool>>("syncAfter")?.unwrap_or(false), script, a.get::<Option<bool>>("queue")?.unwrap_or(false),
+        )
+    };
+    Commit commit_cancel => commit_queue::commit_cancel(app.clone(), app.state(), app.state(), app.state(), a.get("id")?);
+    Commit git_push => git_controller::git_push(a.get("repo")?, a.get("project")?, app.state(), app.state(), app.clone()).await;
+    Commit git_pull => git_controller::git_pull(a.get("repo")?, a.get("project")?, app.state(), app.state(), app.clone()).await;
+    Commit git_pull_overwrite => git_controller::git_pull_overwrite(a.get("repo")?, app.state(), app.clone()).await;
+    Commit git_sync => git_controller::git_sync(a.get("repo")?, a.get("project")?, app.state(), app.state(), app.clone()).await;
+    Commit git_switch_branch => git_controller::git_switch_branch(a.get("repo")?, a.get("branch")?, app.state()).await;
+    Commit git_create_branch => git_controller::git_create_branch(
+        a.get("repo")?, a.get("branch")?, a.get::<Option<String>>("baseBranch")?.unwrap_or_default(), app.state(),
+    ).await;
+    Commit git_delete_branch => git_controller::git_delete_branch(a.get("repo")?, a.get("branch")?, a.get("force")?, app.state(), app.clone()).await;
+    Commit git_merge_branch => git_controller::git_merge_branch(a.get("repo")?, a.get("branch")?, app.state()).await;
+    Commit git_stash => git_controller::git_stash(a.get("repo")?, a.get::<Option<String>>("message")?.unwrap_or_default(), app.state()).await;
+    Commit git_stash_pop => git_controller::git_stash_pop(a.get("repo")?, app.state()).await;
+    Commit git_restore_file => git_controller::git_restore_file(a.get("repo")?, a.get("file")?, app.state()).await;
+    Commit git_delete_file => git_controller::git_delete_file(a.get("repo")?, a.get("file")?, app.state()).await;
+    Commit explorer_delete => explorer::explorer_delete(app.state(), a.get("path")?).await;
+    Commit git_restore_all => git_controller::git_restore_all(a.get("repo")?, a.get("kept")?, app.state()).await;
+
+    // The app's own screens, run here for the browser and shown there (remote/screens.rs).
+    BrowserOnly remote_screen_open => crate::remote::screens::open(app, from, a.get("width")?, a.get("height")?, a.get("pixelsPerPoint")?);
+    BrowserOnly remote_screen_input => crate::remote::screens::input(app, from, a.get("id")?, a.get("input")?);
+    BrowserOnly remote_screen_frame => crate::remote::screens::frame(app, from, a.get("id")?, a.get("since")?).await;
+    BrowserOnly remote_screen_close => crate::remote::screens::close(app, from, a.get("id")?);
+
+    // The desktop's window only.
+    Desktop set_securitykey => crate::appdata::set_securitykey(app.clone(), app.state(), &a.get::<String>("securityKey")?).await;
+    Desktop delete_securitykey => crate::appdata::delete_securitykey().await;
+    Desktop save_app_data => crate::appdata::save_app_data(app.clone(), app.state(), a.get("data")?).await;
+    Desktop save_project_data => projects::save_project_data(a.get("data")?, app.clone()).await;
+    // Opening and closing projects stay on the desktop until its window can follow a project changed elsewhere.
+    Desktop add_project => projects::add_project(app.clone(), app.state(), &a.get::<String>("name")?).await;
+    Desktop add_projects_multi => projects::add_projects_multi(app.clone(), app.state()).await;
+    Desktop remove_project => projects::remove_project(app.clone(), app.state(), &a.get::<String>("path")?).await;
+    Desktop clear_current_project => projects::clear_current_project(app.clone(), app.state()).await;
+    Desktop greet => Ok::<_, String>(projects::greet(&a.get::<String>("name")?));
+    // The desktop window says it has sent its changes, as it closes.
+    Desktop close_ready => {
+        shared_data::close_ready();
+        Ok::<_, String>(())
+    };
+    // Previews stream from 127.0.0.1, which a browser elsewhere can't reach.
+    Desktop get_file_server_base => file_server::get_file_server_base();
+    // Opens the desktop's own file manager.
+    Desktop explorer_reveal => explorer::explorer_reveal(app.clone(), app.state(), a.get("path")?).await;
+    // Opens a page in the desktop's browser. A remote browser opens links itself.
+    Desktop open_url => crate::services::browser::open_url(a.get("url")?).await;
+    // The desktop's own clipboard.
+    Desktop copy_image => clipboard::copy_image(a.bytes()).await;
+    Desktop copy_text => clipboard::copy_text(a.get("text")?).await;
+    Desktop copy_html => clipboard::copy_html(a.get("html")?, a.get("text")?).await;
+    Desktop copy_image_url => clipboard::copy_image_url(a.get("url")?).await;
+    // Saves to a file chosen in the desktop's own save dialog. A remote browser saves exports itself.
+    Desktop export_save => page_export::export_save(app.clone(), a.bytes(), &a.headers).await;
+    Desktop export_copy_file => page_export::export_copy_file(app.clone(), a.bytes(), &a.headers).await;
+    Desktop auto_install_powershell => terminal_controller::auto_install_powershell().await;
+    Desktop check_update => updates::check_update(app.clone()).await;
+    Desktop install_update => updates::install_update(app.clone()).await;
+    Desktop send_feedback => myfi::send_feedback(a.get("message")?).await;
+    Desktop myfi_sign_in_start => myfi::myfi_sign_in_start().await;
+    Desktop myfi_sign_in_wait => myfi::myfi_sign_in_wait().await;
+    Desktop myfi_sign_in_cancel => myfi::myfi_sign_in_cancel().await;
+    Desktop myfi_sign_out => myfi::myfi_sign_out(app.clone()).await;
+    // Turning Remote Connections on and off, and changing what a browser may do. Approving and removing browsers
+    // are for browsers too, since an approved browser may do both.
+    Desktop remote_status => crate::remote::service::remote_status(app.clone()).await;
+    Desktop remote_set_enabled => crate::remote::service::remote_set_enabled(app.clone(), a.get("enabled")?, a.get("name")?).await;
+    Desktop remote_browser_allow => crate::remote::service::remote_browser_allow(app.clone(), a.get("key")?).await;
+    Desktop remote_browser_level => crate::remote::service::remote_browser_level(app.clone(), a.get("key")?, a.get("level")?).await;
+    Desktop remote_browser_disconnect => crate::remote::service::remote_browser_disconnect(app.clone(), a.get("key")?).await;
+    Desktop remote_log => crate::remote::service::remote_log(app.clone()).await;
+    Desktop remote_settings => crate::remote::service::remote_settings(app.clone(), a.get("settings")?).await;
+    Desktop plugin_install_catalog => crate::plugins::commands::plugin_install_catalog(app.clone(), a.get("id")?).await;
+    Desktop plugin_install_folder => crate::plugins::commands::plugin_install_folder(app.clone(), a.get("folder")?).await;
+    Desktop plugin_inspect_folder => crate::plugins::commands::plugin_inspect_folder(a.get("folder")?).await;
+    Desktop plugin_remove => crate::plugins::commands::plugin_remove(app.clone(), a.get("id")?).await;
+    Desktop plugin_set_enabled => crate::plugins::commands::plugin_set_enabled(app.clone(), a.get("id")?, a.get("enabled")?).await;
+    // Language packs name programs to run, so only the desktop installs or removes them.
+    Desktop language_install => languages::language_install(app.clone(), a.get("id")?).await;
+    Desktop language_remove => languages::language_remove(app.clone(), a.get("id")?).await;
+    // Where AI drafts send a project's text, and the keys to do it, are set on the computer only. Testing a provider
+    // and refreshing its models are part of setting it up.
+    Desktop ai_save_settings => ai::ai_save_settings(app.clone(), a.get("settings")?).await;
+    Desktop ai_models => ai::ai_models(app.clone(), a.get("providerId")?).await;
+    Desktop ai_test => ai::ai_test(app.clone(), a.get("model")?).await;
+    // The Git Controller's .gitignore files, which are read and changed on the computer only.
+    Desktop git_list_gitignores => git_controller::git_list_gitignores(a.get("repo")?, app.state()).await;
+    Desktop git_read_gitignore => git_controller::git_read_gitignore(a.get("repo")?, a.get("file")?, app.state()).await;
+    Desktop git_save_gitignore => git_controller::git_save_gitignore(a.get("repo")?, a.get("file")?, a.get("contents")?, app.state()).await;
+    Desktop git_check_ignored => git_controller::git_check_ignored(a.get("repo")?, a.get("path")?, app.state()).await;
+}
+
+/// Who may send `name`.
+pub(crate) fn access(name: &str) -> Option<Access> {
+    COMMANDS
+        .iter()
+        .find(|(command, _)| *command == name)
+        .map(|(_, access)| *access)
+}
+
+/// Runs a command from the desktop's own window, or from a remote browser's screen run on this computer (an app
+/// context made with `AppCtx::for_browser`), which is the browser's own command.
+pub async fn from_window(
+    app: &AppCtx,
+    window: &str,
+    name: &str,
+    args: Args,
+) -> Result<Value, String> {
+    if app.browser_key().is_some() {
+        return crate::remote::screens::command(app, name, args).await;
+    }
+    match access(name) {
+        None => Err(format!("Task Proxy has no command '{}'.", name)),
+        Some(Access::BrowserOnly) => Err(format!("'{}' is only for remote browsers.", name)),
+        Some(_) => run(app, &Sender::Window(window.to_string()), name, &args).await,
+    }
+}
+
+/// Runs a browser's command, which `remote::dispatch` allowed.
+pub(crate) async fn from_browser(
+    app: &AppCtx,
+    caller: &Caller,
+    name: &str,
+    args: Args,
+) -> Result<Value, String> {
+    run(app, &Sender::Browser(caller.clone()), name, &args).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn each_command_is_listed_once() {
+        assert!(COMMANDS.len() > 150, "found {} commands", COMMANDS.len());
+        let names: HashSet<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names.len(), COMMANDS.len(), "a command is listed twice");
+    }
+
+    #[test]
+    fn arguments_are_read_by_name_and_missing_ones_are_none() {
+        let args = Args::new(serde_json::json!({ "terminalId": "t", "run": 3 })).unwrap();
+        assert_eq!(args.get::<String>("terminalId").unwrap(), "t");
+        assert_eq!(args.get::<Option<u64>>("run").unwrap(), Some(3));
+        assert_eq!(args.get::<Option<u64>>("since").unwrap(), None);
+        assert!(
+            args.get::<String>("missing")
+                .unwrap_err()
+                .contains("missing")
+        );
+        assert!(Args::new(Value::Null).is_ok());
+        assert!(Args::new(serde_json::json!([1])).is_err());
+        let raw = Args::raw(vec![1, 2], HashMap::from([("x-kind".into(), "pdf".into())]));
+        assert_eq!(raw.bytes(), Some(vec![1, 2]));
+        assert_eq!(raw.headers["x-kind"], "pdf");
+    }
+
+    #[tokio::test]
+    async fn the_window_runs_commands_by_name_but_not_a_browsers_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let greeting = from_window(
+            &app,
+            "taskproxy",
+            "greet",
+            Args::new(serde_json::json!({ "name": "Erik" })).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(greeting.as_str().unwrap().contains("Erik"), "{greeting}");
+        assert_eq!(
+            from_window(&app, "taskproxy", "get_version", Args::default()).await,
+            Ok(Value::String(String::from("2.0.0")))
+        );
+        assert!(
+            from_window(
+                &app,
+                "taskproxy",
+                "remote_screen_close",
+                Args::new(serde_json::json!({ "id": 1 })).unwrap()
+            )
+            .await
+            .unwrap_err()
+            .contains("only for remote browsers")
+        );
+        assert!(
+            from_window(&app, "taskproxy", "no_such_command", Args::default())
+                .await
+                .unwrap_err()
+                .contains("no command")
+        );
+    }
+}

@@ -1,0 +1,1308 @@
+//! `taskproxy-native --record <folder> [--videos <folder>] [--only <name>]`: records TaskProxy.com's media from the
+//! native app (`screenshots.ps1` runs it on each publish): the short loops that stand in for screenshots (`LOOPS`),
+//! into `--record`'s folder, and the narrated tutorial videos with captions (`VIDEOS`), into `--videos`'. `--only`
+//! records the one of that name. Each is the demo project (`demo.rs`, made for real in a folder of its own, with a
+//! data folder of its own, never the app's or the keychain) driven as a user would through Fabric UI's harness, with
+//! a pointer drawn over it, every frame drawn offscreen and encoded by `ffmpeg`: 1440 by 900, scaled to 1280 wide,
+//! 30 frames a second, H.264, and the last frame as a WebP poster. Files are written as `<folder>/<name>.mp4` and
+//! `.webp`; a name with a folder in it (`jira/issue`) goes in that folder. Nothing a recording does reaches an
+//! outside service or shows this computer's own data (`shell_view::testing`'s stand-ins).
+//!
+//! Frames run at the pace of real time (the services answer in their own time); time spent waiting for a screen to
+//! settle before a recording starts isn't recorded. `RECORD_DEBUG=1` shows what was on screen when a step finds
+//! nothing to act on.
+
+use crate::shell::Shell;
+use fabric_ui::offscreen::Layer;
+use fabric_ui::widgets::Icon;
+use fabric_ui::{Color, Context, Harness, ImageFormat, OffscreenRenderer, Rect, Role, UiInput, Vec2, vec2};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use taskproxy::app::AppCtx;
+
+const W: u32 = 1440;
+const H: u32 = 900;
+/// The harness's frames are a sixtieth of a second; every other one is recorded.
+const FRAME: Duration = Duration::from_micros(16_667);
+/// The pointer drawn over the frames.
+const POINTER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22"><path d="M2 1 L2 18 L6.5 14 L9.5 21 L12.5 19.8 L9.6 13 L16 13 Z" fill="#fff"/></svg>"##;
+
+/// Whether `args` ask for recordings.
+pub fn asked(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--record")
+}
+
+fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].as_str())
+}
+
+/// How a loop is encoded: 30 frames a second, scaled to 1280 wide, H.264 at quality 24.
+pub fn loop_video() -> fabric_recorder::Video {
+    fabric_recorder::Video { size: [W, H], pixels: fabric_recorder::Pixels::Rgba, fps: 30.0, encode: fabric_recorder::Encode::Web { width: 1280, crf: 24 } }
+}
+
+/// Where the pointer is `t` (0 to 1) of the way from `from` to `to`, eased in and out as a hand moves.
+pub fn eased(from: Vec2, to: Vec2, t: f32) -> Vec2 {
+    let t = t.clamp(0.0, 1.0);
+    let e = t * t * (3.0 - 2.0 * t);
+    from + (to - from) * e
+}
+
+/// The app driven and drawn for one loop.
+pub struct Recorder<'a> {
+    harness: Harness<'a, ()>,
+    pub shell: Rc<RefCell<Shell>>,
+    pub app: AppCtx,
+    woke: Arc<AtomicBool>,
+    image: OffscreenRenderer,
+    pointer_ctx: Context,
+    pointer_icon: Option<Icon>,
+    pointer: Vec2,
+    pressed: bool,
+    /// Frames since the last recorded one, and the encoder while recording.
+    odd: bool,
+    encoder: Option<fabric_recorder::Encoder>,
+    last_frame: Vec<u8>,
+    /// A narrated video's caption over the bottom of the screen, whether it's shown, and how far it has faded in.
+    caption: String,
+    caption_on: bool,
+    caption_alpha: f32,
+}
+
+impl<'a> Recorder<'a> {
+    pub fn new(app: &AppCtx) -> Result<Recorder<'a>, String> {
+        let woke = Arc::new(AtomicBool::new(true));
+        let shell = {
+            let woke = woke.clone();
+            Rc::new(RefCell::new(Shell::new(app.clone(), Arc::new(move || woke.store(true, Ordering::SeqCst)))))
+        };
+        let drawn = shell.clone();
+        let size = vec2(W as f32, H as f32);
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        // (The system's fonts, as the app draws with: the harness leaves them out so tests draw the same everywhere,
+        // which leaves code with no monospaced font and symbols such as ✓ with none to fall back to)
+        harness.ctx().fonts.set_system_fonts(true);
+        harness.set_size(size);
+        let image = OffscreenRenderer::headless([W, H], ImageFormat::Rgba8).map_err(|err| format!("No GPU to draw with: {err:?}"))?;
+        Ok(Recorder {
+            app: app.clone(),
+            harness,
+            shell,
+            woke,
+            image,
+            pointer_ctx: Context::new(),
+            pointer_icon: Icon::from_svg(POINTER).ok(),
+            pointer: vec2(W as f32 * 0.6, H as f32 * 0.7),
+            pressed: false,
+            odd: false,
+            encoder: None,
+            last_frame: Vec::new(),
+            caption: String::new(),
+            caption_on: false,
+            caption_alpha: 0.0,
+        })
+    }
+
+    /// One frame at real time's pace, recorded when recording: `input` given to the app.
+    fn frame(&mut self, mut input: UiInput) -> Result<(), String> {
+        let started = Instant::now();
+        // (The button stays down between its press and its release)
+        if self.pressed && !input.primary.pressed && !input.primary.released {
+            input.primary.down = true;
+        }
+        self.harness.run(UiInput { pointer: Some(self.pointer), ..input });
+        // (A caption fades in and out over a quarter of a second)
+        let fade = FRAME.as_secs_f32() / 0.25;
+        self.caption_alpha = if self.caption_on { (self.caption_alpha + fade).min(1.0) } else { (self.caption_alpha - fade).max(0.0) };
+        self.odd = !self.odd;
+        if self.encoder.is_some() && self.odd {
+            self.draw()?;
+            if let Some(encoder) = &mut self.encoder {
+                encoder.write(&self.last_frame)?;
+            }
+        }
+        if let Some(rest) = FRAME.checked_sub(started.elapsed()) {
+            std::thread::sleep(rest);
+        }
+        Ok(())
+    }
+
+    /// Draws the last frame with the pointer over it into `last_frame`.
+    fn draw(&mut self) -> Result<(), String> {
+        let at = self.pointer;
+        let (icon, pressed) = (self.pointer_icon.clone(), self.pressed);
+        let (caption, alpha) = (self.caption.clone(), self.caption_alpha);
+        let pointer = self.pointer_ctx.run(UiInput::default(), Rect::from_min_size(Vec2::ZERO, vec2(W as f32, H as f32)), |ui| {
+            if alpha > 0.0 && !caption.is_empty() {
+                caption_ui(ui, &caption, alpha);
+            }
+            if pressed {
+                ui.paint_rect(Rect::from_min_size(at - vec2(20.0, 20.0), vec2(40.0, 40.0)), Color::rgba(0.3, 0.55, 1.0, 0.3), 20.0);
+            }
+            if let Some(icon) = &icon {
+                // (An outline under the arrow)
+                ui.paint_icon(icon, Rect::from_min_size(at - vec2(1.5, 1.5), vec2(25.0, 25.0)), Color::rgb(0.07, 0.07, 0.07));
+                ui.paint_icon(icon, Rect::from_min_size(at, vec2(22.0, 22.0)), Color::WHITE);
+            }
+        });
+        let (fonts, output) = self.harness.frame_to_draw();
+        let rgba = self
+            .image
+            .render_layers(&mut [Layer::new(fonts, output), Layer::new(&mut self.pointer_ctx.fonts, &pointer)], 1.0, Color::BLACK)
+            .map_err(|err| format!("A frame wasn't drawn: {err:?}"))?;
+        self.last_frame.clear();
+        self.last_frame.extend_from_slice(rgba);
+        Ok(())
+    }
+
+    /// Shows `text` over the bottom of the screen (hidden when empty, fading out), then waits `hold` milliseconds,
+    /// as a narrated video's steps are told.
+    pub fn caption(&mut self, text: &str, hold: u64) -> Result<(), String> {
+        self.caption_on = !text.is_empty();
+        if self.caption_on {
+            self.caption = text.to_string();
+        }
+        self.wait(hold)
+    }
+
+    /// Frames until nothing new arrives for a while (the screens' answers in), at most `most`; not recorded.
+    pub fn settle(&mut self, most: Duration) -> Result<(), String> {
+        let recording = self.encoder.take();
+        let started = Instant::now();
+        let mut quiet = Instant::now();
+        while started.elapsed() < most {
+            if self.woke.swap(false, Ordering::SeqCst) {
+                quiet = Instant::now();
+            }
+            self.frame(UiInput::default())?;
+            if quiet.elapsed() > Duration::from_millis(600) {
+                break;
+            }
+        }
+        self.encoder = recording;
+        Ok(())
+    }
+
+    /// Frames for `ms` milliseconds, nothing done.
+    pub fn wait(&mut self, ms: u64) -> Result<(), String> {
+        for _ in 0..(ms as f64 / 16.667).round() as usize {
+            self.frame(UiInput::default())?;
+        }
+        Ok(())
+    }
+
+    /// The widget with `role` and `label` once it shows (up to 10 seconds of frames).
+    pub fn find(&mut self, role: Role, label: &str) -> Result<Rect, String> {
+        for _ in 0..600 {
+            if let Some(node) = self.harness.query(role, label) {
+                return Ok(node.rect);
+            }
+            self.frame(UiInput::default())?;
+        }
+        // (RECORD_DEBUG shows what did, to fix a loop's steps)
+        let shown = if std::env::var_os("RECORD_DEBUG").is_some() { format!("\n{}", self.harness.tree().dump()) } else { String::new() };
+        Err(format!("No {role:?} {label:?} showed.{shown}"))
+    }
+
+    /// The widget with `role` whose label starts with `start` once it shows (a row, labelled by everything in it).
+    pub fn find_starting(&mut self, role: Role, start: &str) -> Result<Rect, String> {
+        for _ in 0..600 {
+            if let Some(node) = self.harness.all(role).into_iter().find(|n| n.label.trim_start().starts_with(start)) {
+                return Ok(node.rect);
+            }
+            self.frame(UiInput::default())?;
+        }
+        let shown = if std::env::var_os("RECORD_DEBUG").is_some() { format!("\n{}", self.harness.tree().dump()) } else { String::new() };
+        Err(format!("No {role:?} starting {start:?} showed.{shown}"))
+    }
+
+    /// Moves to the widget with `role` whose label starts with `start`, and clicks it.
+    pub fn click_starting(&mut self, role: Role, start: &str, after: u64) -> Result<(), String> {
+        let rect = self.find_starting(role, start)?;
+        self.move_to_point(rect.center())?;
+        self.click_here()?;
+        self.wait(after)
+    }
+
+    /// Drags from `from` to `to` as a hand does: pressed, moved over about half a second, let go.
+    pub fn drag(&mut self, from: Vec2, to: Vec2) -> Result<(), String> {
+        self.move_to_point(from)?;
+        self.pressed = true;
+        let mut down = UiInput::default();
+        down.primary.change(true);
+        self.frame(down)?;
+        self.wait(150)?;
+        self.move_to_point(to)?;
+        self.wait(100)?;
+        let mut up = UiInput::default();
+        up.primary.down = true;
+        up.primary.change(false);
+        self.frame(up)?;
+        self.pressed = false;
+        self.wait(150)
+    }
+
+    /// Drags the slider named `label` from `from` to `to`, each a share of its track (0 to 1).
+    pub fn drag_slider(&mut self, label: &str, from: f32, to: f32) -> Result<(), String> {
+        let rect = self.find(Role::Slider, label)?;
+        let at = |share: f32| vec2(rect.min.x + 8.0 + (rect.width() - 16.0) * share, rect.center().y);
+        self.drag(at(from), at(to))
+    }
+
+    /// Moves the pointer to `to` over about half a second.
+    pub fn move_to_point(&mut self, to: Vec2) -> Result<(), String> {
+        let from = self.pointer;
+        let frames = ((from - to).length() / 40.0).clamp(12.0, 36.0) as usize;
+        for i in 1..=frames {
+            self.pointer = eased(from, to, i as f32 / frames as f32);
+            self.frame(UiInput::default())?;
+        }
+        Ok(())
+    }
+
+    /// Moves the pointer to the widget with `role` and `label`, scrolling it into view first when it's out of it.
+    pub fn move_to(&mut self, role: Role, label: &str) -> Result<(), String> {
+        let rect = self.scroll_into_view(role, label)?;
+        self.move_to_point(rect.center())
+    }
+
+    /// The widget with `role` and `label`, scrolled into view as a hand would: the pointer over its column, the wheel
+    /// turned a notch at a time until it shows above the favorites bar.
+    pub fn scroll_into_view(&mut self, role: Role, label: &str) -> Result<Rect, String> {
+        self.scroll_into_view_nth(role, label, 0)
+    }
+
+    /// The `n`th widget (from 0) with `role` and `label`, scrolled into view as `scroll_into_view` does.
+    pub fn scroll_into_view_nth(&mut self, role: Role, label: &str, n: usize) -> Result<Rect, String> {
+        let nth = |r: &Recorder| r.harness.all(role).into_iter().filter(|node| node.label == label).nth(n).map(|node| node.rect);
+        self.find(role, label)?;
+        let Some(mut rect) = nth(self) else {
+            return Err(format!("No {role:?} {label:?} number {} showed.", n + 1));
+        };
+        let (top, bottom) = (60.0, H as f32 - 70.0);
+        if rect.min.y >= top && rect.max.y <= bottom {
+            return Ok(rect);
+        }
+        self.move_to_point(vec2(rect.center().x.clamp(220.0, W as f32 - 40.0), H as f32 * 0.5))?;
+        let mut still = 0;
+        for _ in 0..80 {
+            if rect.min.y >= top && rect.max.y <= bottom {
+                break;
+            }
+            // (A negative turn scrolls down, to what's below)
+            let notch = if rect.max.y > bottom { -(60.0f32.min(rect.max.y - bottom + 20.0)) } else { 60.0f32.min(top - rect.min.y + 20.0) };
+            self.frame(UiInput { wheel: vec2(0.0, notch), ..Default::default() })?;
+            self.wait(30)?;
+            let Some(now) = nth(self) else { break };
+            if now == rect {
+                // Nothing scrolled under the pointer (a few notches: the area under it is known from the frame before):
+                // it can't be brought nearer
+                still += 1;
+                if still > 3 {
+                    break;
+                }
+            } else {
+                still = 0;
+            }
+            rect = now;
+        }
+        self.wait(200)?;
+        Ok(rect)
+    }
+
+    /// Clicks where the pointer is, held as a hand would.
+    pub fn click_here(&mut self) -> Result<(), String> {
+        self.pressed = true;
+        let mut down = UiInput::default();
+        down.primary.change(true);
+        self.frame(down)?;
+        self.wait(80)?;
+        let mut up = UiInput::default();
+        up.primary.down = true;
+        up.primary.change(false);
+        self.frame(up)?;
+        self.pressed = false;
+        self.wait(120)
+    }
+
+    /// Moves to the widget and clicks it, then waits `after` milliseconds.
+    pub fn click(&mut self, role: Role, label: &str, after: u64) -> Result<(), String> {
+        self.move_to(role, label)?;
+        self.click_here()?;
+        self.wait(after)
+    }
+
+    /// Types `text` into what has focus, a character every `delay` milliseconds.
+    pub fn type_text(&mut self, text: &str, delay: u64) -> Result<(), String> {
+        for c in text.chars() {
+            let event = if c == '\n' { fabric_ui::InputEvent::Key(fabric_ui::Key::Enter) } else { fabric_ui::InputEvent::Text(c.to_string()) };
+            self.frame(UiInput { events: vec![event], ..Default::default() })?;
+            self.wait(delay.saturating_sub(17))?;
+        }
+        Ok(())
+    }
+
+    /// Presses `key`, with `modifiers` held, then waits `after` milliseconds.
+    pub fn press(&mut self, key: fabric_ui::Key, modifiers: fabric_ui::Modifiers, after: u64) -> Result<(), String> {
+        self.frame(UiInput { events: vec![fabric_ui::InputEvent::Key(key)], modifiers, ..Default::default() })?;
+        self.wait(after)
+    }
+
+    /// The pointer pressed and let go where it is, as a click shows, with nothing clicked: for a step the recording
+    /// plays itself (a script's run, which `play_test_run` gives), not one the app should do.
+    pub fn show_click(&mut self) -> Result<(), String> {
+        self.pressed = true;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(120) {
+            self.frame_plain()?;
+        }
+        self.pressed = false;
+        self.wait(120)
+    }
+
+    /// A frame with the pointer where it is and nothing pressed, whatever `pressed` shows.
+    fn frame_plain(&mut self) -> Result<(), String> {
+        let was = std::mem::replace(&mut self.pressed, false);
+        let result = self.frame(UiInput::default());
+        self.pressed = was;
+        result
+    }
+
+    /// Plays the test script's run (`demo::TEST_RUN`) in the open project's terminal for it, at its pace, as the web
+    /// capture plays its output: nothing runs.
+    pub fn play_test_run(&mut self, app: &AppCtx) -> Result<(), String> {
+        self.play(app, ".taskproxy/scripts/test.ps1", "./.taskproxy/scripts/test.ps1 -Suite e2e -Filter checkout", crate::demo::TEST_RUN, Some(0)).map(|_| ())
+    }
+
+    /// Plays a run of `terminal` (`script` shown as what it ran) with Terminals open on it: `output` at its pace, then
+    /// its end with `code`, or left running. Nothing runs.
+    pub fn play(&mut self, app: &AppCtx, terminal: &str, script: &str, output: &[(u64, &str)], code: Option<i32>) -> Result<(String, u64), String> {
+        let (project, run) = taskproxy::shell_view::testing::play_run(app, terminal, script)?;
+        self.shell.borrow_mut().open_screen("terminals", Some(terminal), Some(&project));
+        self.play_more(app, (&project, run), terminal, output, code)?;
+        Ok((project, run))
+    }
+
+    /// More of a run `play` started (its project and run): `output` at its pace, then its end with `code`, or left
+    /// running.
+    pub fn play_more(&mut self, app: &AppCtx, (project, run): (&str, u64), terminal: &str, output: &[(u64, &str)], code: Option<i32>) -> Result<(), String> {
+        for (pause, text) in output {
+            self.wait(*pause)?;
+            taskproxy::shell_view::testing::play_output(app, project, terminal, run, text);
+            self.frame(UiInput::default())?;
+        }
+        if let Some(code) = code {
+            self.wait(300)?;
+            taskproxy::shell_view::testing::play_end(app, project, terminal, run, code);
+        }
+        Ok(())
+    }
+
+    /// Clicks in a field and types `text` into it.
+    pub fn type_into(&mut self, role: Role, label: &str, text: &str, delay: u64) -> Result<(), String> {
+        self.move_to(role, label)?;
+        self.click_here()?;
+        self.type_text(text, delay)
+    }
+
+    /// Records `action` as `name` in `folder`, the screen settled first, `held` milliseconds before it starts and
+    /// after it ends (a loop's result held: its poster).
+    pub fn record_held(&mut self, folder: &std::path::Path, name: &str, held: (u64, u64), action: impl FnOnce(&mut Recorder) -> Result<(), String>) -> Result<(), String> {
+        self.settle(Duration::from_secs(8))?;
+        // (Written under another name until it's whole, so a loop that fails leaves the one there as it was; a name
+        // with a folder in it, such as jira/issue, goes in that folder)
+        let video = folder.join(format!("{name}.part.mp4"));
+        if let Some(parent) = video.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        self.encoder = Some(fabric_recorder::Encoder::start(&video, loop_video(), false)?);
+        // A moment before it starts, and the result held at the end (the poster)
+        let result = self.wait(held.0).and_then(|_| action(self)).and_then(|_| self.wait(held.1));
+        let encoded = self.encoder.take().is_some_and(fabric_recorder::Encoder::finish);
+        if let Err(err) = result.and_then(|_| if encoded { Ok(()) } else { Err(String::from("ffmpeg didn't finish the video")) }) {
+            let _ = std::fs::remove_file(&video);
+            return Err(err);
+        }
+        std::fs::rename(&video, folder.join(format!("{name}.mp4"))).map_err(|err| err.to_string())?;
+        if !fabric_recorder::poster(&self.last_frame, [W, H], 1280, &folder.join(format!("{name}.webp"))) {
+            return Err(String::from("The poster wasn't written."));
+        }
+        Ok(())
+    }
+}
+
+/// A caption: white 22 point text, centred 28
+/// points above the bottom on a dark rounded box, at most 80% of the width, `alpha` of the way faded in.
+fn caption_ui(ui: &mut fabric_ui::Ui, text: &str, alpha: f32) {
+    let (pad_x, pad_y) = (22.0, 12.0);
+    let most = W as f32 * 0.8 - pad_x * 2.0;
+    // Lines of as many words as fit, each centred, as `text-align: center` lays them
+    let mut lines: Vec<fabric_ui::Galley> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if !line.is_empty() && ui.layout_text(&longer, 22.0, None).size.x > most {
+            lines.push(ui.layout_text(&line, 22.0, None));
+            line = word.to_string();
+        } else {
+            line = longer;
+        }
+    }
+    lines.push(ui.layout_text(&line, 22.0, None));
+    let line_h = 22.0 * 1.35;
+    let width = lines.iter().map(|g| g.size.x).fold(0.0, f32::max);
+    let size = vec2(width + pad_x * 2.0, lines.len() as f32 * line_h + pad_y * 2.0);
+    let rect = Rect::from_min_size(vec2((W as f32 - size.x) / 2.0, H as f32 - 28.0 - size.y), size);
+    ui.paint_rect(rect.translate(vec2(0.0, 4.0)).expand(4.0), Color::rgba(0.0, 0.0, 0.0, 0.18 * alpha), 14.0);
+    ui.paint_rect(rect, Color::rgba(10.0 / 255.0, 14.0 / 255.0, 30.0 / 255.0, 0.88 * alpha), 10.0);
+    let ink = Color::rgba(1.0, 1.0, 1.0, alpha);
+    for (i, g) in lines.iter().enumerate() {
+        let at = vec2(W as f32 / 2.0 - g.size.x / 2.0, rect.min.y + pad_y + i as f32 * line_h + (line_h - g.size.y) / 2.0);
+        // (Semi-bold, as the web's 600: drawn twice, a little apart)
+        ui.paint_galley(at, g, ink);
+        ui.paint_galley(at + vec2(0.5, 0.0), g, ink);
+    }
+}
+
+/// A fresh app with the demo project open in it: its own data folder and project folder, kept until it's dropped.
+pub struct Demo {
+    pub app: AppCtx,
+    _dir: tempfile::TempDir,
+}
+
+pub fn demo(runtime: &tokio::runtime::Runtime) -> Result<Demo, String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let data = dir.path().join("data");
+    let root = dir.path().join("acme-storefront");
+    crate::demo::make(&root)?;
+    // (A key of its own, so nothing here reads or writes the OS keychain)
+    taskproxy::shell_view::testing::use_throwaway_key("task-proxy-recording-key-not-a-secret");
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(data.clone()), crate::host::NativeHost::default());
+    // Icons from the app's own kept copies, so a loop needn't wait for the CDN
+    if let Ok(kept) = crate::data_dir().map(|dir| dir.join("icons"))
+        && let Ok(entries) = std::fs::read_dir(kept)
+    {
+        let to = data.join("icons");
+        let _ = std::fs::create_dir_all(&to);
+        for entry in entries.flatten() {
+            let _ = std::fs::copy(entry.path(), to.join(entry.file_name()));
+        }
+    }
+    let path = root.to_string_lossy().replace('\\', "/");
+    // Made-up processes in the Task Manager: a recording never shows (or stops) the computer's
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    taskproxy::shell_view::testing::show_processes(&app, crate::demo::processes(now, &path))?;
+    // CI results made up too: a recording never asks GitHub (its remote is a folder beside it, so fetches stay here)
+    taskproxy::shell_view::testing::show_ci(&app, crate::demo::ci_results(&path, &[]))?;
+    let call = |name: &str, args: serde_json::Value| runtime.block_on(async { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args)?).await });
+    // The app's data loaded first, as the app does as it starts (else the first screen to read it loads the file over
+    // what's set here)
+    call("get_app_data", serde_json::json!({}))?;
+    call("get_project_data", serde_json::json!({ "project": { "name": crate::demo::NAME, "path": path } }))?;
+    {
+        let _entered = runtime.enter();
+        taskproxy::shell_view::testing::remember_project(&app, crate::demo::NAME, &path);
+    }
+    let id = taskproxy::shell_view::open_project(&app).map(|p| p.id).unwrap_or_default();
+    call("patch_project_data", serde_json::json!({ "id": id, "patch": { "set": crate::demo::project_data() }, "screen": "record" }))?;
+    call("patch_app_data", serde_json::json!({ "patch": { "set": { "app-current-project": { "display": crate::demo::NAME, "value": path }, "app-git-autosync": true } }, "screen": "record" }))?;
+    // The global secrets the web demo has (made-up values, hidden as secrets are)
+    call("patch_app_data", serde_json::json!({ "patch": { "fields": { "variables": ["github_pat|secret|", "deployToken|secret|"] }, "set": { "github_pat": "ghp_demoTokenValue1234567890", "deployToken": "demo-deploy-token-0000" } }, "screen": "record" }))?;
+    Ok(Demo { app, _dir: dir })
+}
+
+/// A loop's setup (what shows before it starts) or its action.
+type Loop = fn(&mut Recorder) -> Result<(), String>;
+
+/// The demo's Team Onboarding page.
+fn onboarding(r: &mut Recorder) -> Result<(), String> {
+    r.shell.borrow_mut().go(&format!("/{}", crate::demo::ONBOARDING));
+    r.find(Role::Heading, "Team Onboarding")?;
+    r.settle(Duration::from_secs(8))
+}
+
+/// A route of the app, once it has settled.
+fn route(r: &mut Recorder, path: &str) -> Result<(), String> {
+    r.shell.borrow_mut().go(path);
+    r.settle(Duration::from_secs(8))
+}
+
+/// Files with `path` open in it.
+fn files_on(r: &mut Recorder, path: &str) -> Result<(), String> {
+    r.shell.borrow_mut().go("/files");
+    r.find(Role::TreeItem, "README.md")?;
+    r.settle(Duration::from_secs(8))?;
+    r.shell.borrow_mut().files.open(path);
+    r.settle(Duration::from_secs(8))
+}
+
+/// The onboarding page's script that writes the API address.
+const RUN: &str = "Run script: The API address comes from the apiBaseUrl variable, so switching environments on the Variables tab changes what this script writes.";
+
+const CTRL: fabric_ui::Modifiers = fabric_ui::Modifiers::COMMAND;
+
+/// AI set up as the demo has it (`demo::ai_settings`), the project trusted (a command provider runs in it), then
+/// `then`.
+fn with_ai(r: &mut Recorder, then: impl FnOnce(&mut Recorder) -> Result<(), String>) -> Result<(), String> {
+    let answers = std::env::temp_dir().join(format!("task-proxy-ai-answers-{}", std::process::id()));
+    std::fs::create_dir_all(&answers).map_err(|err| err.to_string())?;
+    for (model, text) in crate::demo::AI_REPLIES {
+        std::fs::write(answers.join(format!("{model}.md")), text).map_err(|err| err.to_string())?;
+    }
+    let (providers, app_data) = crate::demo::ai_settings(&answers.to_string_lossy());
+    let app = r.app.clone();
+    let path = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+    let call = |name: &str, args: serde_json::Value| taskproxy::app::block_on(async { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args)?).await });
+    call("ai_save_settings", serde_json::json!({ "settings": providers }))?;
+    let mut set = app_data;
+    set["app-trusted-projects"] = serde_json::json!([path]);
+    call("patch_app_data", serde_json::json!({ "patch": { "set": set }, "screen": "record" }))?;
+    then(r)
+}
+
+/// A command sent as the window sends it.
+fn call(app: &AppCtx, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+    taskproxy::app::block_on(async { taskproxy::commands::from_window(app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args)?).await })
+}
+
+/// Home with no projects: the demo project taken off the list and closed, as before the first is added.
+fn no_projects(r: &mut Recorder) -> Result<(), String> {
+    let app = r.app.clone();
+    let path = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+    call(&app, "remove_project", serde_json::json!({ "path": path }))?;
+    call(&app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-current-project": null } }, "screen": "record" }))?;
+    route(r, "/")
+}
+
+/// A Jira page, its screens the plugin's demo's (`demo::show_jira`).
+fn jira(r: &mut Recorder, path: &str) -> Result<(), String> {
+    crate::demo::show_jira(&r.app)?;
+    route(r, path)
+}
+
+/// The Task Manager open in Tools, on the dashboard.
+fn task_manager(r: &mut Recorder) -> Result<(), String> {
+    route(r, "/")?;
+    r.shell.borrow_mut().open_screen("tasks", None, None);
+    r.settle(Duration::from_secs(8))
+}
+
+fn git_page(r: &mut Recorder) -> Result<(), String> {
+    r.shell.borrow_mut().go("/git-controller");
+    r.find(Role::Button, "Refresh")?;
+    r.settle(Duration::from_secs(8))
+}
+
+/// The loops, by the name of the file each writes: what's set up before, and what's recorded.
+pub const LOOPS: &[(&str, Loop, Loop)] = &[
+    ("git-changes", git_page, |r| {
+        r.click(Role::ToggleButton, "Modify README.md", 1200)?;
+        r.click(Role::ToggleButton, "Modify cart.js src", 1500)
+    }),
+    ("git-commit-ready", git_page, |r| {
+        r.move_to(Role::MultilineTextInput, "Commit Message")?;
+        r.click_here()?;
+        r.type_text("Apply cart discounts\nFeature: Discounts lower the cart total, never below zero\nBug: Quantities were left out of the cart total", 22)?;
+        r.move_to(Role::Button, "Commit")
+    }),
+    ("git-branches", git_page, |r| {
+        r.click(Role::Tab, "Branches", 900)?;
+        r.move_to(Role::Button, "Switch to main")
+    }),
+    ("git-auth", git_page, |r| {
+        r.click(Role::Tab, "Auth", 900)?;
+        let field = r.find(Role::TextInput, "Token")?;
+        r.move_to_point(field.center())?;
+        r.click_here()?;
+        r.type_text("ghp_example_token_for_this_demo", 35)
+    }),
+    ("theme", onboarding, |r| {
+        r.click(Role::Button, "Tools", 900)?;
+        r.click(Role::ToggleButton, "Theme", 1600)?;
+        for (category, theme) in [("Ocean", "Seafoam"), ("Space", "Nebula"), ("Organic", "Forest")] {
+            r.click(Role::Tab, category, 700)?;
+            r.click(Role::ToggleButton, theme, 1600)?;
+        }
+        Ok(())
+    }),
+    ("page-onboarding", onboarding, |r| {
+        r.move_to(Role::Button, "Run script: Installs the packages the storefront needs. Run it again whenever package.json changes.")?;
+        r.wait(900)?;
+        r.move_to(Role::Button, RUN)?;
+        r.wait(900)
+    }),
+    ("page-script-confirm", onboarding, |r| {
+        r.click(Role::Button, RUN, 1100)?;
+        r.move_to(Role::Button, "Trust Project & Run")
+    }),
+    ("page-edit-segment", |r| route(r, &format!("/{}", crate::demo::RELEASE)), |r| {
+        let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment to edit")?;
+        r.move_to_point(edit.rect.center())?;
+        r.click_here()?;
+        r.wait(900)?;
+        r.move_to(Role::MultilineTextInput, "Segment content")?;
+        r.click_here()?;
+        r.press(fabric_ui::Key::End, CTRL, 100)?;
+        r.type_text("\n\nTag the release once every check passes.", 30)?;
+        r.wait(600)
+    }),
+    ("nav-manager", |r| route(r, "/nav-manager"), |r| {
+        r.click(Role::Button, "Add Page", 800)?;
+        r.move_to(Role::TextInput, "Name")?;
+        r.click_here()?;
+        r.press(fabric_ui::Key::A, CTRL, 100)?;
+        r.type_text("Database Reset", 60)?;
+        r.wait(500)?;
+        // (The Navigation Manager's Save, the second: the first is the header's)
+        let save = r.scroll_into_view_nth(Role::Button, "Save", 1)?;
+        r.move_to_point(save.center())
+    }),
+    ("files-script", |r| files_on(r, ".taskproxy/scripts/test.ps1"), |r| {
+        r.type_into(Role::TextInput, "Suite", "e2e", 90)?;
+        r.type_into(Role::TextInput, "Filter", "checkout", 80)?;
+        r.move_to(Role::Button, "Run")
+    }),
+    ("files-markdown", |r| files_on(r, "README.md"), |r| {
+        r.move_to(Role::Code, "Contents of README.md")?;
+        r.click_here()?;
+        r.press(fabric_ui::Key::End, CTRL, 100)?;
+        r.type_text("\n\n## Support\n\nAsk in **#storefront** on chat.", 35)?;
+        r.click(Role::RadioButton, "Preview", 1800)
+    }),
+    ("files", |r| {
+        route(r, "/files")?;
+        r.find(Role::TreeItem, "src").map(|_| ())
+    }, |r| {
+        r.click(Role::TreeItem, "src", 500)?;
+        r.click(Role::TreeItem, "cart.js", 1000)?;
+        r.move_to(Role::Code, "Contents of src/cart.js")?;
+        r.click_here()?;
+        r.press(fabric_ui::Key::End, CTRL, 100)?;
+        r.type_text("\nexport const FREE_SHIPPING = 50;", 35)?;
+        r.wait(500)?;
+        r.press(fabric_ui::Key::F, CTRL, 200)?;
+        r.type_text("total", 60)?;
+        r.wait(900)?;
+        r.press(fabric_ui::Key::Enter, fabric_ui::Modifiers::NONE, 700)?;
+        r.click(Role::Button, "Save", 1500)
+    }),
+    ("files-search", |r| route(r, "/files"), |r| {
+        r.click(Role::RadioButton, "Search", 300)?;
+        r.type_into(Role::TextInput, "Search every file", "cartTotal", 80)?;
+        r.wait(900)?;
+        r.wait(600)
+    }),
+    ("variables-project", onboarding, |r| {
+        r.click(Role::Button, "Tools", 900)?;
+        r.click(Role::ToggleButton, "Variables", 1400)?;
+        r.click(Role::Tab, "Project", 600)?;
+        r.click(Role::ComboBox, "Environment:", 500)?;
+        r.click(Role::ListBoxOption, "staging", 1500)?;
+        r.click(Role::ComboBox, "Environment:", 500)?;
+        r.click(Role::ListBoxOption, "dev", 800)
+    }),
+    ("variables-global", onboarding, |r| {
+        r.click(Role::Button, "Tools", 900)?;
+        r.click(Role::ToggleButton, "Variables", 1400)?;
+        r.click(Role::Tab, "Global", 1500)
+    }),
+    ("terminal-output", |r| files_on(r, ".taskproxy/scripts/test.ps1"), |r| {
+        r.type_into(Role::TextInput, "Suite", "e2e", 60)?;
+        r.move_to(Role::Button, "Run")?;
+        r.show_click()?;
+        r.wait(400)?;
+        let app = r.app.clone();
+        r.play_test_run(&app)?;
+        r.wait(800)
+    }),
+    ("terminal-finished", |r| {
+        files_on(r, ".taskproxy/scripts/test.ps1")?;
+        let app = r.app.clone();
+        let saved = r.encoder.take();
+        r.play_test_run(&app)?;
+        r.encoder = saved;
+        r.shell.borrow_mut().open_screen("terminals", None, None);
+        r.settle(Duration::from_secs(8))
+    }, |r| {
+        r.click(Role::RadioButton, "Finished", 1200)?;
+        r.wait(800)
+    }),
+    ("git-file-preview", git_page, |r| {
+        r.click(Role::ToggleButton, "Modify README.md", 1200)?;
+        r.click(Role::RadioButton, "Preview", 1800)
+    }),
+    ("task-manager", task_manager, |r| {
+        r.click(Role::ComboBox, "Filter", 600)?;
+        r.click(Role::ListBoxOption, "Orphaned", 900)?;
+        r.click_starting(Role::Row, "node 1300", 1200)?;
+        let stop = r.find_starting(Role::Button, "Stop with children")?;
+        r.move_to_point(stop.center())?;
+        r.wait(800)
+    }),
+    ("task-manager-search", task_manager, |r| {
+        r.click(Role::ComboBox, "Filter", 600)?;
+        r.click(Role::ListBoxOption, "All my processes", 600)?;
+        r.type_into(Role::TextInput, "Search name, command, folder, PID, or port", "5173", 140)?;
+        r.wait(900)?;
+        r.click_starting(Role::Row, "node 1220", 1600)
+    }),
+    ("task-manager-tree", |r| {
+        task_manager(r)?;
+        // (Flat to start with, the projects' processes shown)
+        if r.find(Role::ToggleButton, "Tree").is_ok() && r.harness.query(Role::ToggleButton, "Tree").and_then(|n| n.selected) == Some(true) {
+            r.click(Role::ToggleButton, "Tree", 300)?;
+        }
+        r.click(Role::ComboBox, "Filter", 300)?;
+        r.click(Role::ListBoxOption, "In my projects", 300)?;
+        r.settle(Duration::from_secs(4))
+    }, |r| {
+        r.click(Role::ToggleButton, "Tree", 1400)?;
+        let row = r.find_starting(Role::Row, "└ esbuild 1230")?;
+        r.move_to_point(row.center())?;
+        r.wait(900)
+    }),
+    ("task-manager-stop", task_manager, |r| {
+        r.click(Role::ComboBox, "Filter", 600)?;
+        r.click(Role::ListBoxOption, "Orphaned", 900)?;
+        r.click_starting(Role::Row, "node 1300", 1000)?;
+        r.click_starting(Role::Button, "Stop with children", 1000)?;
+        let confirm = r.harness.all(Role::Button).into_iter().rfind(|b| b.label == "Stop").ok_or("No Stop in the question")?;
+        r.move_to_point(confirm.rect.center())?;
+        r.wait(1200)
+    }),
+    ("settings", |r| route(r, "/"), |r| {
+        r.click(Role::Button, "Check for Updates", 1500)
+    }),
+    ("script-performance", |r| route(r, "/"), |r| {
+        r.click(Role::Tab, "Performance", 900)?;
+        r.click(Role::RadioButton, "Low", 900)?;
+        r.click(Role::RadioButton, "Lowest", 900)?;
+        r.drag_slider("CPU threads scripts may use", 1.0, 0.45)?;
+        r.wait(600)
+    }),
+    ("accessibility", onboarding, |r| {
+        r.click(Role::Button, "Tools", 900)?;
+        r.click(Role::ToggleButton, "Accessibility", 1200)?;
+        r.drag_slider("Text size", 0.25, 0.625)?;
+        r.wait(1200)?;
+        r.click(Role::CheckBox, "Underline links", 1000)?;
+        r.move_to_point(vec2(700.0, 300.0))
+    }),
+    ("ai-commit-message", |r| with_ai(r, git_page), |r| {
+        r.move_to(Role::MultilineTextInput, "Commit Message")?;
+        r.wait(500)?;
+        r.click(Role::Button, "Write with AI", 400)?;
+        for _ in 0..600 {
+            if r.harness.query(Role::MultilineTextInput, "Commit Message").and_then(|n| n.value).is_some_and(|v| v.starts_with("Apply discounts")) {
+                break;
+            }
+            r.wait(50)?;
+        }
+        r.wait(600)?;
+        r.move_to(Role::Button, "Commit")
+    }),
+    ("git-review", |r| with_ai(r, git_page), |r| {
+        r.click(Role::Tab, "Review", 700)?;
+        r.type_into(Role::MultilineTextInput, "What to look for this time", "edge cases in the cart total", 40)?;
+        r.click(Role::Button, "Review", 400)?;
+        r.find(Role::Heading, "Summary")?;
+        r.wait(800)
+    }),
+    ("ai-page-draft", |r| with_ai(r, |r| route(r, &format!("/{}", crate::demo::RELEASE))), |r| {
+        let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment to edit")?;
+        r.move_to_point(edit.rect.center())?;
+        r.click_here()?;
+        r.wait(900)?;
+        r.type_into(Role::TextInput, "What should this part of the page say? Describe it, or how to change what is there now.", "Add the steps to tag and publish the release after these checks", 30)?;
+        // (The segment's own Write with AI, after the page's)
+        let write = r.harness.all(Role::Button).into_iter().rfind(|b| b.label == "Write with AI").ok_or("No Write with AI for the segment")?;
+        r.move_to_point(write.rect.center())?;
+        r.click_here()?;
+        for _ in 0..600 {
+            if r.harness.query(Role::MultilineTextInput, "Segment content").and_then(|n| n.value).is_some_and(|v| v.starts_with("Check these")) {
+                break;
+            }
+            r.wait(50)?;
+        }
+        r.wait(600)
+    }),
+    ("first-run-security-key", |r| {
+        // (No projects and no key, as on a first run, the keychain never read)
+        no_projects(r)?;
+        taskproxy::shell_view::testing::forget_key();
+        route(r, "/")?;
+        r.find(Role::Button, "Generate Key").map(|_| ())
+    }, |r| {
+        r.click(Role::Button, "Generate Key", 1200)?;
+        r.move_to(Role::Button, "Save Key")
+    }),
+    ("add-first-project", no_projects, |r| {
+        r.type_into(Role::TextInput, "Project Name", "Acme Storefront", 70)?;
+        r.wait(400)?;
+        r.move_to(Role::Button, "Select Project Folder")
+    }),
+    ("task-manager-filter", task_manager, |r| {
+        r.click(Role::ComboBox, "Filter", 600)?;
+        r.click(Role::ListBoxOption, "Listening on a port", 900)?;
+        r.click(Role::Button, "Filter rules", 900)?;
+        r.click(Role::Button, "Copy to Custom", 800)?;
+        r.click(Role::Button, "Add Rule", 600)?;
+        r.click(Role::ComboBox, "Field 2", 500)?;
+        r.click(Role::ListBoxOption, "Project", 500)?;
+        r.type_into(Role::TextInput, "Value", "Acme", 120)?;
+        r.wait(600)?;
+        r.type_into(Role::TextInput, "Name to save it as", "Storefront servers", 60)?;
+        r.click(Role::Button, "Save Filter", 1400)
+    }),
+    ("favorites", |r| {
+        let app = r.app.clone();
+        let path = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        call(&app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-trusted-projects": [path.clone()], "app-favorite-scripts": crate::demo::favorites(&path) } }, "screen": "record" }))?;
+        onboarding(r)
+    }, |r| {
+        r.click(Role::Button, "Manage favorite scripts", 1000)?;
+        r.click(Role::Button, "Add Script", 1000)?;
+        let add = r.find_starting(Role::Button, "Add Start")?;
+        r.move_to_point(add.center())?;
+        r.click_here()?;
+        r.wait(1200)?;
+        r.move_to(Role::TextInput, "Name")?;
+        r.wait(800)?;
+        // The new favorite, last in the bar, clicked: its run played
+        let icon = r.harness.all(Role::Button).into_iter().rfind(|b| b.rect.min.y > H as f32 - 80.0).ok_or("No favorite in the bar")?;
+        r.move_to_point(icon.rect.center())?;
+        r.show_click()?;
+        let app = r.app.clone();
+        r.play(&app, "favorite-dev", "npm run dev", crate::demo::DEV_RUN, None)?;
+        r.wait(1200)
+    }),
+    ("project-tiles", |r| {
+        let app = r.app.clone();
+        let root = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        let others = crate::demo::make_others(std::path::Path::new(&root))?;
+        {
+            for (name, path) in &others {
+                taskproxy::shell_view::testing::remember_project(&app, name, path);
+            }
+        }
+        taskproxy::shell_view::testing::show_ci(&app, crate::demo::ci_results(&root, &others))?;
+        onboarding(r)
+    }, |r| {
+        r.click(Role::ComboBox, "Project", 900)?;
+        for name in ["Acme Mobile", "Design System", "Payments API"] {
+            r.move_to(Role::ListBoxOption, name)?;
+            r.wait(700)?;
+        }
+        Ok(())
+    }),
+    ("project-icon", |r| {
+        // (No icon yet, as the web loop starts)
+        let app = r.app.clone();
+        let path = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        call(&app, "set_project_icon", serde_json::json!({ "project": path, "icon": null }))?;
+        route(r, "/")
+    }, |r| {
+        let icon = r.find_starting(Role::Button, "Acme Storefront's icon")?;
+        r.move_to_point(icon.center())?;
+        r.click_here()?;
+        r.wait(900)?;
+        r.move_to(Role::Button, "storefront-mono.svg")?;
+        r.wait(500)?;
+        r.click(Role::Button, "storefront-logo.svg", 1200)?;
+        r.move_to(Role::ComboBox, "Project")
+    }),
+    ("ai-providers", |r| {
+        // (Ollama's models made up: a recording never asks it, or shows this computer's)
+        taskproxy::shell_view::testing::show_models(&r.app, &["qwen2.5-coder:7b", "llama3.2:3b", "gemma3:4b"])?;
+        route(r, "/")?;
+        r.click(Role::Tab, "AI", 900)
+    }, |r| {
+        r.click(Role::Button, "Add Provider", 900)?;
+        r.move_to(Role::RadioButton, "Claude Code, with a Claude subscription")?;
+        r.wait(500)?;
+        r.click(Role::RadioButton, "Ollama, free models on your computer", 1000)?;
+        r.move_to(Role::Button, "Run")?;
+        r.wait(900)?;
+        r.click(Role::Button, "Save Providers", 600)?;
+        r.move_to(Role::CheckBox, "qwen2.5-coder:7b")?;
+        r.wait(400)
+    }),
+    ("git-repos", |r| {
+        // A workspace of three repositories, opened as the project
+        let app = r.app.clone();
+        let root = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        let path = crate::demo::make_workspace(std::path::Path::new(&root))?;
+        {
+            taskproxy::shell_view::testing::remember_project(&app, "Acme Platform", &path);
+        }
+        call(&app, "get_project_data", serde_json::json!({ "project": { "name": "Acme Platform", "path": path } }))?;
+        call(&app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-current-project": { "display": "Acme Platform", "value": path } } }, "screen": "record" }))?;
+        git_page(r)
+    }, |r| {
+        r.click(Role::ComboBox, "Repo", 900)?;
+        for repo in ["storefront", "ui-kit"] {
+            r.move_to(Role::ListBoxOption, repo)?;
+            r.wait(800)?;
+        }
+        Ok(())
+    }),
+    ("remote-connections", |r| {
+        // (MyFi played, signed in; this computer named for the recording)
+        taskproxy::shell_view::testing::play_myfi(Some("Sam Rivera"));
+        taskproxy::shell_view::testing::play_computer_name(&r.app, "Sam's Workstation")?;
+        route(r, "/")?;
+        r.click(Role::Tab, "Remote Connections", 900)
+    }, |r| {
+        r.click(Role::Button, "Turn On", 1200)?;
+        taskproxy::shell_view::testing::play_browser_asking(&r.app, "Chrome on Pixel 8")?;
+        r.find(Role::Button, "Approve")?;
+        let code = r.find_starting(Role::Label, "Chrome on Pixel 8")?;
+        r.move_to_point(code.center())?;
+        r.wait(1000)?;
+        r.click(Role::Button, "Approve", 1200)?;
+        r.move_to(Role::Button, "Disconnect").or_else(|_| r.move_to(Role::Button, "Remove"))
+    }),
+    ("account", |r| {
+        taskproxy::shell_view::testing::play_myfi(None);
+        onboarding(r)
+    }, |r| {
+        r.click(Role::Button, "Tools", 900)?;
+        r.click(Role::ToggleButton, "Account", 1200)?;
+        r.click(Role::Button, "Sign in to Stoic Dreams", 800)?;
+        r.move_to(Role::Button, "K7Q-42M")?;
+        r.wait(2200)?;
+        taskproxy::shell_view::testing::approve_myfi("Sam Rivera");
+        let signed_in = r.find_starting(Role::Button, "Signed in as Sam Rivera").or_else(|_| r.find_starting(Role::Label, "Signed in as Sam Rivera"))?;
+        r.move_to_point(signed_in.center())?;
+        r.wait(600)
+    }),
+    ("page-import", |r| with_ai(r, |r| {
+        route(r, "/")?;
+        r.click(Role::Tab, "Import", 900)
+    }), |r| {
+        r.click(Role::ComboBox, "Folder", 700)?;
+        let docs = r.find_starting(Role::ListBoxOption, "docs (")?;
+        r.move_to_point(docs.center())?;
+        r.click_here()?;
+        r.wait(800)?;
+        r.click(Role::Button, "Suggest with AI", 400)?;
+        r.find(Role::Button, "Clear Suggestions")?;
+        r.wait(1000)?;
+        r.click(Role::Button, "Import Pages", 1200)?;
+        r.click(Role::Button, "docs", 900)
+    }),
+    ("jira/my-issues", |r| jira(r, "/plugin/jira/issues"), |r| {
+        r.click(Role::Button, "Filters", 1400)?;
+        r.wait(600)?;
+        r.click(Role::Button, "Filters", 600)?;
+        r.wait(500)
+    }),
+    ("jira/change-in-place", |r| jira(r, "/plugin/jira/issues"), |r| {
+        r.click(Role::Button, "In Progress ▾", 900)?;
+        let options = r.harness.all(Role::ListBoxOption);
+        let (first, second) = (options.first().ok_or("No status options")?.rect, options.get(1).ok_or("One status option")?.rect);
+        r.move_to_point(first.center())?;
+        r.wait(400)?;
+        r.move_to_point(second.center())?;
+        r.wait(500)?;
+        r.press(fabric_ui::Key::Escape, fabric_ui::Modifiers::NONE, 400)
+    }),
+    ("jira/all-issues", |r| jira(r, "/plugin/jira/all"), |r| {
+        r.click(Role::Button, "Filters", 1200)?;
+        r.wait(800)?;
+        r.click(Role::Button, "Filters", 600)
+    }),
+    ("jira/issue", |r| jira(r, "/plugin/jira/issues"), |r| {
+        r.click(Role::Link, "ATL-142", 1600)?;
+        r.find_starting(Role::Heading, "ATL-142").or_else(|_| r.find_starting(Role::Label, "ATL-142 Show CI"))?;
+        let section = r.find_starting(Role::Link, "▾").or_else(|_| r.find_starting(Role::Link, "▸"))?;
+        r.move_to_point(section.center())?;
+        r.wait(800)?;
+        r.click(Role::Button, "Close", 600)
+    }),
+    ("jira/issue-parents", |r| jira(r, "/plugin/jira/issue?key=ATL-142"), |r| {
+        let first = r.find_starting(Role::Link, "▾").or_else(|_| r.find_starting(Role::Link, "▸"))?;
+        r.move_to_point(first.center())?;
+        r.click_here()?;
+        r.wait(900)?;
+        for at in 1..3 {
+            if let Some(next) = r.harness.all(Role::Link).into_iter().filter(|b| b.label.starts_with('▸') || b.label.starts_with('▾')).nth(at) {
+                r.move_to_point(next.rect.center())?;
+                r.wait(600)?;
+            }
+        }
+        Ok(())
+    }),
+    ("jira/views", |r| jira(r, "/plugin/jira/views"), |r| {
+        let row = r.find(Role::Label, "Team view")?;
+        r.move_to_point(row.center())?;
+        r.wait(500)?;
+        let edit = r.harness.all(Role::Link).into_iter().filter(|l| l.label == "Edit").find(|l| (l.rect.center().y - row.center().y).abs() < 20.0).ok_or("No Edit on Team view's row")?;
+        r.move_to_point(edit.rect.center())
+    }),
+    ("jira/create-issue", |r| jira(r, "/plugin/jira/create?project=ATL"), |r| {
+        r.type_into(Role::TextInput, "Summary", "Show deploy status beside CI", 45)?;
+        let description = r.find_starting(Role::MultilineTextInput, "Markdown:")?;
+        r.move_to_point(description.center())?;
+        r.click_here()?;
+        r.type_text("Teams want to see **deploys** next to builds.", 30)?;
+        r.move_to(Role::Button, "Create issue")
+    }),
+    ("jira/comments", |r| jira(r, "/plugin/jira/issues"), |r| {
+        r.click_starting(Role::Link, "Sam Lee: Icons are in.", 1000)?;
+        r.find_starting(Role::Paragraph, "Design is in the Release Visibility doc").or_else(|_| r.find_starting(Role::Label, "Design is in the Release Visibility doc"))?;
+        let body = r.harness.all(Role::MultilineTextInput).into_iter().last().ok_or("No comment box")?;
+        r.move_to_point(body.rect.center())?;
+        r.click_here()?;
+        r.type_text("Ready for review @pr", 60)?;
+        r.find_starting(Role::ListBoxOption, "Priya").or_else(|_| r.harness.all(Role::ListBoxOption).first().map(|o| o.rect).ok_or_else(|| String::from("No mention suggested")))?;
+        r.wait(700)?;
+        r.press(fabric_ui::Key::Enter, fabric_ui::Modifiers::NONE, 200)?;
+        r.type_text("can you take a look?", 60)?;
+        r.wait(900)?;
+        r.press(fabric_ui::Key::Escape, fabric_ui::Modifiers::NONE, 500)
+    }),
+    ("jira/git-controller-card", |r| {
+        // Nothing uncommitted (the Git Controller won't switch over uncommitted work), and a branch named for the issue
+        let root = taskproxy::shell_view::open_project(&r.app).map(|p| p.path).unwrap_or_default();
+        crate::demo::commit_all(std::path::Path::new(&root), "Feature: Discounts")?;
+        crate::demo::branch(std::path::Path::new(&root), "ATL-142-show-ci-status-on-the-dashboard")?;
+        crate::demo::show_jira(&r.app)?;
+        git_page(r)
+    }, |r| {
+        r.click(Role::Tab, "Branches", 600)?;
+        r.click(Role::Button, "Switch to ATL-142-show-ci-status-on-the-dashboard", 1500)?;
+        r.move_to(Role::Link, "ATL-142")
+    }),
+    ("plugins-drawer", |r| {
+        crate::demo::show_jira(&r.app)?;
+        let app = r.app.clone();
+        call(&app, "plugin_save_settings", serde_json::json!({ "id": "jira", "values": { "jira_site": "https://atlas-team.atlassian.net", "jira_email": "sam@atlas.test", "jira_api_token": "demo-token-not-a-secret" } }))?;
+        route(r, "/plugin/jira/issues")
+    }, |r| {
+        r.click(Role::Button, "Tools", 900)?;
+        r.click(Role::ToggleButton, "Plugins", 1400)?;
+        r.type_into(Role::TextInput, "Email", "", 0)?;
+        r.press(fabric_ui::Key::A, CTRL, 100)?;
+        r.type_text("sam.lee@atlas.test", 45)?;
+        r.move_to(Role::Button, "Save settings")?;
+        r.wait(1200)?;
+        r.click(Role::Tab, "Available", 1200)?;
+        r.click(Role::Tab, "Installed (1)", 800)
+    }),
+    ("jira/view-editor", |r| jira(r, "/plugin/jira/views?edit=1"), |r| {
+        // The Grandparent layer's own field list and Add, the third of each
+        let field = r.scroll_into_view_nth(Role::ComboBox, "Add a field", 2)?;
+        r.move_to_point(field.center())?;
+        r.click_here()?;
+        r.wait(400)?;
+        r.click(Role::ListBoxOption, "Status", 500)?;
+        let add = r.scroll_into_view_nth(Role::Button, "Add", 2)?;
+        r.move_to_point(add.center())?;
+        r.click_here()?;
+        r.wait(1200)?;
+        let added = r.harness.all(Role::Label).into_iter().rfind(|l| l.label == "Status").ok_or("No Status row")?;
+        r.move_to_point(added.rect.center())
+    }),
+    ("tools-drawer", onboarding, |r| {
+        r.click(Role::Button, "Tools", 1000)?;
+        for tool in ["Terminals", "Task Manager", "Variables", "Theme"] {
+            r.click(Role::ToggleButton, tool, 1500)?;
+        }
+        Ok(())
+    }),
+];
+
+/// The narrated videos, by the name of the file each writes:
+/// what's set up before, and what's recorded, with captions.
+pub const VIDEOS: &[(&str, Loop, Loop)] = &[
+    ("git-commit-sync", git_page, |r| {
+        r.caption("Every changed file is listed, with its changes beside it", 2200)?;
+        r.click(Role::ToggleButton, "Modify README.md", 1400)?;
+        r.caption("Use the arrow keys to step through the files", 0)?;
+        r.press(fabric_ui::Key::Down, fabric_ui::Modifiers::NONE, 1200)?;
+        r.press(fabric_ui::Key::Down, fabric_ui::Modifiers::NONE, 1600)?;
+        r.caption("Leave a file out of this commit with Exclude", 0)?;
+        r.click(Role::ComboBox, "Include src/nav.json", 400)?;
+        r.click(Role::ListBoxOption, "Exclude", 1500)?;
+        r.caption("Write a message, then Commit", 0)?;
+        r.type_into(Role::MultilineTextInput, "Commit Message", "Apply cart discounts\nFeature: Discounts lower the cart total\nBug: Quantities were left out of the total", 28)?;
+        r.wait(500)?;
+        r.caption("With Sync after commit on, your commit is pulled and pushed straight away", 0)?;
+        r.move_to(Role::Switch, "Sync after commit")?;
+        r.wait(1500)?;
+        r.click(Role::Button, "Commit", 0)?;
+        // (Committed and synced for real, with the demo's remote beside it)
+        r.find(Role::Label, "Files to Commit: 0 of 1")?;
+        r.wait(1500)?;
+        r.caption("Committed and synced. Only the excluded file is left", 3000)
+    }),
+    ("page-script-environment", onboarding, |r| {
+        r.caption("Team pages hold the steps, and the scripts that do them", 2400)?;
+        let run = r.scroll_into_view(Role::Button, RUN)?;
+        r.move_to_point(run.center() + vec2(0.0, 40.0))?;
+        r.caption("This script uses the apiBaseUrl variable", 2200)?;
+        r.caption("Open the Variables tab of Tools to choose an environment", 0)?;
+        r.click(Role::Button, "Tools", 900)?;
+        r.click(Role::ToggleButton, "Variables", 1500)?;
+        r.click(Role::Tab, "Project", 600)?;
+        r.click(Role::ComboBox, "Environment:", 500)?;
+        r.click(Role::ListBoxOption, "staging", 0)?;
+        r.caption("Switching to staging changes every value at once", 2600)?;
+        // (Its own close button, since the open panel lies over the header's Tools)
+        r.click(Role::Button, "Close Tools", 1200)?;
+        r.caption("Run the script from the page", 0)?;
+        r.click(Role::Button, RUN, 1000)?;
+        r.caption("Task Proxy shows what will run, with secrets masked, before it runs", 2400)?;
+        r.click(Role::Button, "Trust Project & Run", 2500)?;
+        r.caption("The script ran with the staging address", 3000)
+    }),
+    ("script-prompt", |r| {
+        route(r, "/files")?;
+        r.find(Role::TreeItem, ".taskproxy").map(|_| ())
+    }, |r| {
+        r.caption("Open any PowerShell script of your project in Files", 2200)?;
+        r.click(Role::TreeItem, ".taskproxy", 300)?;
+        r.click(Role::TreeItem, "scripts", 300)?;
+        r.click(Role::TreeItem, "deploy.ps1", 0)?;
+        r.find(Role::TextInput, "Environment")?;
+        r.wait(800)?;
+        r.caption("Each parameter gets its own input", 0)?;
+        r.type_into(Role::TextInput, "Environment", "staging", 70)?;
+        r.click(Role::CheckBox, "SkipBuild", 1200)?;
+        r.caption("Run it, then open the Terminals tab of Tools", 0)?;
+        r.move_to(Role::Button, "Run")?;
+        r.show_click()?;
+        r.wait(600)?;
+        // (Played: nothing runs)
+        let app = r.app.clone();
+        let terminal = ".taskproxy/scripts/deploy.ps1";
+        let (project, run) = r.play(&app, terminal, "./.taskproxy/scripts/deploy.ps1 -Environment staging -SkipBuild", &[(300, "Deploy the current branch to staging? [y/N]: ")], None)?;
+        r.wait(1500)?;
+        r.caption("When a script asks a question, click the terminal and type your answer", 0)?;
+        r.click(Role::Terminal, "Terminal output", 600)?;
+        r.wait(200)?;
+        // (The answer and Enter played as the terminal shows them: the run is played, so nothing takes keys)
+        r.play_more(&app, (&project, run), terminal, &[(0, "y")], None)?;
+        r.wait(500)?;
+        let mut rest: Vec<(u64, &str)> = vec![(0, "\r\n\x1b[36mDeploying to staging\x1b[0m\r\n"), (500, "Uploading build 1.4.3 ")];
+        rest.extend(std::iter::repeat_n((120, "\x1b[32m█\x1b[0m"), 12));
+        rest.extend([(0, " done\r\n"), (0, "\x1b[32m✔ Published to https://staging.acme.test\x1b[0m\r\n")]);
+        r.play_more(&app, (&project, run), terminal, &rest, Some(0))?;
+        r.wait(2000)?;
+        r.caption("Colors and progress bars show just as they do in your own terminal", 3000)
+    }),
+    ("build-a-page", |r| route(r, "/nav-manager"), |r| {
+        r.caption("Add a page to the project's navigation", 0)?;
+        r.click(Role::Button, "Add Page", 900)?;
+        r.caption("Name it, pick an icon, and save", 0)?;
+        r.move_to(Role::TextInput, "Name")?;
+        r.click_here()?;
+        r.press(fabric_ui::Key::A, CTRL, 100)?;
+        r.type_text("Database Reset", 60)?;
+        r.wait(400)?;
+        r.type_into(Role::TextInput, "Search / Filter Icons", "database", 70)?;
+        r.wait(1500)?;
+        r.click_starting(Role::ToggleButton, "database", 800)?;
+        // (The Navigation Manager's Save, the second: the first is the header's)
+        let save = r.scroll_into_view_nth(Role::Button, "Save", 1)?;
+        r.move_to_point(save.center())?;
+        r.click_here()?;
+        r.wait(1500)?;
+        r.caption("Open the new page and add content", 0)?;
+        r.click(Role::ToggleButton, "Database Reset", 1800)?;
+        r.caption("Click the header to give the page a title", 0)?;
+        r.click(Role::Button, "Edit Title", 700)?;
+        r.type_into(Role::TextInput, "Page Title", "Database Reset", 60)?;
+        r.click(Role::Button, "Done", 900)?;
+        r.caption("Add segments for headings and steps", 0)?;
+        r.click(Role::Button, "Add", 900)?;
+        r.click(Role::RadioButton, "H3", 300)?;
+        r.type_into(Role::TextInput, "Heading text", "Reset your local database", 22)?;
+        r.wait(700)?;
+        r.click(Role::Button, "Edit segment", 900)?;
+        r.click(Role::Button, "Add", 900)?;
+        r.caption("Write steps in markdown. A pwsh block becomes a script with a Run button", 0)?;
+        r.type_into(Role::MultilineTextInput, "Segment content", "Drops and reseeds the local database. Your data is lost.\n\n```pwsh\n$databaseName = 'acme_dev'\nnpm run db:reset -- --database $databaseName\n```", 22)?;
+        r.wait(700)?;
+        let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment")?;
+        r.move_to_point(edit.rect.center())?;
+        r.click_here()?;
+        r.wait(1200)?;
+        r.caption("Save, and commit the page to share it with your team", 0)?;
+        // (The page's Save, the second: the first is the header's)
+        let save = r.scroll_into_view_nth(Role::Button, "Save", 1)?;
+        r.move_to_point(save.center())?;
+        r.click_here()?;
+        r.wait(2500)?;
+        r.caption("", 0)
+    }),
+];
+
+pub fn run(args: &[String]) -> i32 {
+    let Some(folder) = arg(args, "--record").map(std::path::PathBuf::from) else {
+        eprintln!("--record needs a folder to write the loops to.");
+        return 2;
+    };
+    let only = arg(args, "--only");
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("No runtime for the recordings: {err}");
+            return 1;
+        }
+    };
+    taskproxy::app::set_runtime(runtime.handle().clone());
+    let mut failed = 0;
+    // Loops into --record's folder, videos into --videos' (each only when it's given)
+    let videos = arg(args, "--videos").map(std::path::PathBuf::from);
+    let lists = [(Some(&folder), LOOPS, (400, 1200)), (videos.as_ref(), VIDEOS, (0, 600))];
+    for (into, list, held) in lists {
+        let Some(into) = into else { continue };
+        for (name, setup, action) in list {
+            if only.is_some_and(|o| *name != o) {
+                continue;
+            }
+            // (Each in a demo of its own, as it was before anything was done to it)
+            let result = demo(&runtime).and_then(|demo| {
+                let _entered = runtime.enter();
+                let mut r = Recorder::new(&demo.app)?;
+                setup(&mut r)?;
+                r.record_held(into, name, held, action)
+            });
+            match result {
+                Ok(()) => println!("Recorded {name}"),
+                Err(err) => {
+                    failed += 1;
+                    eprintln!("{name} wasn't recorded: {err}");
+                }
+            }
+        }
+    }
+    // (The AI loops' answers, written for them)
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("task-proxy-ai-answers-{}", std::process::id())));
+    i32::from(failed > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loops_are_encoded_as_the_web_captures_were_and_the_pointer_moves_as_a_hand() {
+        let args = fabric_recorder::ffmpeg_args("out.mp4", loop_video(), false);
+        assert!(args.windows(2).any(|w| w[0] == "-s" && w[1] == "1440x900"));
+        assert!(args.windows(2).any(|w| w[0] == "-crf" && w[1] == "24"));
+        assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
+        let (a, b) = (vec2(0.0, 0.0), vec2(100.0, 50.0));
+        assert_eq!((eased(a, b, 0.0), eased(a, b, 1.0), eased(a, b, 0.5)), (a, b, vec2(50.0, 25.0)));
+        assert!(eased(a, b, 0.1).x < 10.0);
+        let mut names: Vec<&str> = LOOPS.iter().chain(VIDEOS).map(|l| l.0).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), LOOPS.len() + VIDEOS.len());
+    }
+}

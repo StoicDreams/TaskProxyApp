@@ -1,0 +1,265 @@
+//! What the web app's `app.js` did for the whole app, natively: reading the app's data and the saved projects as the
+//! app starts (leaving out keys that aren't the app's own or a global variable, switching every variable scope on
+//! for a new install, noting the app's version), opening the project last open, opening and closing projects one at
+//! a time (`app-current-project` as `{display, value}`, the project's last page after), keeping the page shown as
+//! the project's `currentPage`, reading `.taskproxy/` again when it changes on disk, and saving everything when asked.
+
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+
+/// What the core did, for the shell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Done {
+    /// The app's data and projects were read.
+    Started,
+    /// A project opened: the page to show it on.
+    Opened { path: String, page: String },
+    /// The project was closed.
+    Closed,
+    /// Something to say in the app's alerts: its text and variant.
+    Alert(String, &'static str),
+    /// A project didn't open (said in an alert too).
+    Failed,
+}
+
+/// Keys of the app's data that are its own (the rest are global variables).
+pub fn is_app_key(key: &str) -> bool {
+    key.starts_with("app-") || key.starts_with("session-") || ["page-path", "page-title", "page-subtitle", "webui-version"].contains(&key)
+}
+
+/// What a just-read app's data needs changed, as `app.js` changes it: keys that aren't the app's own or a global
+/// variable removed, the version noted, and each variable scope switched on unless the user switched it off.
+pub fn startup_patch(data: &Value, version: Option<&str>) -> Value {
+    let globals: Vec<&str> = data["variables"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|v| v.split('|').next().unwrap_or_default()).collect();
+    let remove: Vec<&String> = data["data"].as_object().into_iter().flatten().map(|(k, _)| k).filter(|k| k.as_str() == "app-terminal-state" || (!is_app_key(k) && !globals.contains(&k.as_str()))).collect();
+    let mut set = serde_json::Map::new();
+    if let Some(version) = version {
+        set.insert(String::from("app-version"), json!(format!("v{version}")));
+    }
+    for key in ["app-env-page-enabled", "app-env-project-enabled", "app-env-global-enabled"] {
+        if data["data"][key].is_null() {
+            set.insert(key.to_string(), json!(true));
+        }
+    }
+    json!({ "set": set, "remove": remove })
+}
+
+/// Pages that were removed, and where their work is done now, for a project last left on one.
+pub fn moved_page(path: &str) -> &str {
+    match path {
+        "/docs" | "/script-manager" => "/files",
+        "/root" | "" => "/",
+        other => other,
+    }
+}
+
+pub struct Core {
+    app: AppCtx,
+    inbox: Arc<Mutex<Vec<Done>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// Project changes run one at a time: the one going on.
+    changing: Arc<tokio::sync::Mutex<()>>,
+    started: bool,
+    /// The page last kept as the project's, so it's written only when it changes.
+    kept_page: Option<(String, String)>,
+    /// A project is opening or closing: the page shown isn't kept as anyone's until the shell has heard it's done.
+    busy: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Core {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Core {
+        Core { app, inbox: Arc::default(), wake, changing: Arc::default(), started: false, kept_page: None, busy: Arc::default() }
+    }
+
+    /// What the core did since last asked.
+    pub fn take(&mut self) -> Vec<Done> {
+        let done = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
+        let finished = done.iter().filter(|d| matches!(d, Done::Opened { .. } | Done::Closed | Done::Failed)).count();
+        if finished > 0 {
+            self.busy.fetch_sub(finished.min(self.busy.load(std::sync::atomic::Ordering::SeqCst)), std::sync::atomic::Ordering::SeqCst);
+        }
+        done
+    }
+
+    /// Whether a project is opening or closing.
+    pub fn busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    fn push(inbox: &Arc<Mutex<Vec<Done>>>, wake: &Arc<dyn Fn() + Send + Sync>, done: Done) {
+        if let Ok(mut i) = inbox.lock() {
+            i.push(done);
+        }
+        wake();
+    }
+
+    async fn run(app: &AppCtx, name: &str, args: Value) -> Result<Value, String> {
+        taskproxy::commands::from_window(app, crate::host::WINDOW, name, Args::new(args)?).await
+    }
+
+    /// Reads the app's data and the saved projects, then opens the project last open. Once.
+    pub fn start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let (app, inbox, wake, changing, busy) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone(), self.busy.clone());
+        taskproxy::app::spawn(async move {
+            let (data, version) = tokio::join!(Core::run(&app, "get_app_data", json!({})), Core::run(&app, "get_version", json!({})));
+            let data = match data {
+                Ok(data) => data,
+                // Carrying on blank could write over what was saved
+                Err(err) => {
+                    Core::push(&inbox, &wake, Done::Alert(err, "danger"));
+                    return;
+                }
+            };
+            let patch = startup_patch(&data, version.ok().as_ref().and_then(Value::as_str));
+            let removed = !patch["remove"].as_array().is_none_or(Vec::is_empty);
+            let _ = Core::run(&app, "patch_app_data", json!({ "patch": patch, "screen": "native-core" })).await;
+            if removed {
+                let _ = taskproxy::lifecycle::save_now(&app).await;
+            }
+            // (A missing key reads as no projects, as the web app has it)
+            if let Err(err) = Core::run(&app, "load_projects", json!({})).await
+                && !err.contains("Failed to retrieve security key")
+            {
+                Core::push(&inbox, &wake, Done::Alert(err, "danger"));
+            }
+            Core::push(&inbox, &wake, Done::Started);
+            let current = taskproxy::shell_view::app_value(&app, "app-current-project");
+            if let (Some(name), Some(path)) = (current["display"].as_str(), current["value"].as_str()) {
+                busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Core::open_now(&app, &inbox, &wake, &changing, name.to_string(), path.replace('\\', "/")).await;
+            }
+        });
+    }
+
+    async fn open_now(app: &AppCtx, inbox: &Arc<Mutex<Vec<Done>>>, wake: &Arc<dyn Fn() + Send + Sync>, changing: &Arc<tokio::sync::Mutex<()>>, name: String, path: String) {
+        let _turn = changing.lock().await;
+        if taskproxy::shell_view::open_project(app).is_some_and(|open| open.path.replace('\\', "/") == path) {
+            Core::push(inbox, wake, Done::Failed);
+            return;
+        }
+        match Core::run(app, "get_project_data", json!({ "project": { "name": name, "path": path } })).await {
+            Ok(project) => {
+                let _ = Core::run(app, "patch_app_data", json!({ "patch": { "set": { "app-current-project": { "display": name, "value": path } } }, "screen": "native-core" })).await;
+                let page = moved_page(project["currentPage"].as_str().unwrap_or("/")).to_string();
+                Core::push(inbox, wake, Done::Opened { path, page });
+            }
+            Err(err) => {
+                Core::push(inbox, wake, Done::Alert(err, "danger"));
+                Core::push(inbox, wake, Done::Failed);
+            }
+        }
+    }
+
+    /// Opens a saved project (after any other change going on), then its last page.
+    pub fn open_project(&mut self, name: &str, path: &str) {
+        let (app, inbox, wake, changing) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone());
+        let (name, path) = (name.to_string(), path.replace('\\', "/"));
+        self.kept_page = None;
+        self.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        taskproxy::app::spawn(async move { Core::open_now(&app, &inbox, &wake, &changing, name, path).await });
+    }
+
+    /// Closes the open project, saving it first, and shows home.
+    pub fn close_project(&mut self) {
+        let (app, inbox, wake, changing) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone());
+        self.kept_page = None;
+        self.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        taskproxy::app::spawn(async move {
+            let _turn = changing.lock().await;
+            let _ = taskproxy::lifecycle::save_now(&app).await;
+            let _ = Core::run(&app, "clear_current_project", json!({})).await;
+            let _ = Core::run(&app, "patch_app_data", json!({ "patch": { "remove": ["app-current-project"] }, "screen": "native-core" })).await;
+            Core::push(&inbox, &wake, Done::Closed);
+        });
+    }
+
+    /// Keeps the page shown as the open project's, so it opens there next time.
+    pub fn page_shown(&mut self, path: &str) {
+        if self.busy() {
+            return;
+        }
+        let Some((id, _)) = taskproxy::shell_view::project_variables(&self.app) else { return };
+        if path.is_empty() || self.kept_page.as_ref().is_some_and(|(i, p)| *i == id && p == path) {
+            return;
+        }
+        self.kept_page = Some((id.clone(), path.to_string()));
+        let app = self.app.clone();
+        let path = path.to_string();
+        taskproxy::app::spawn(async move {
+            let _ = Core::run(&app, "patch_project_data", json!({ "id": id, "patch": { "fields": { "currentPage": path } }, "screen": "native-core" })).await;
+        });
+    }
+
+    /// Saves the app's data and the open project's, saying how it went in the alerts (the header's Save).
+    pub fn save(&mut self) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let (saved_app, saved_project) = taskproxy::lifecycle::save_now(&app).await;
+            for (result, what) in [(saved_project, "Project data"), (saved_app, "App data")] {
+                Core::push(&inbox, &wake, match result {
+                    Ok(()) => Done::Alert(format!("{what} saved."), "success"),
+                    Err(err) => Done::Alert(err, "danger"),
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_leaves_out_what_isnt_the_apps_and_switches_scopes_on() {
+        let data = json!({ "variables": ["token|secret|"], "data": { "app-theme": "x", "token": "t", "stray": 1, "app-terminal-state": {}, "app-env-page-enabled": false } });
+        let patch = startup_patch(&data, Some("2.1.0"));
+        let mut removed: Vec<&str> = patch["remove"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        removed.sort();
+        assert_eq!(removed, ["app-terminal-state", "stray"]);
+        assert_eq!(patch["set"]["app-version"], "v2.1.0");
+        assert_eq!(patch["set"]["app-env-project-enabled"], true);
+        assert!(patch["set"]["app-env-page-enabled"].is_null(), "switched off stays off");
+        assert_eq!(moved_page("/docs"), "/files");
+        assert_eq!(moved_page("/root"), "/");
+        assert_eq!(moved_page("/x"), "/x");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_opens_on_its_last_page_and_the_page_shown_is_kept_for_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let mut core = Core::new(app.clone(), Arc::new(|| {}));
+        core.open_project("Repo", &path);
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(done) = core.take().into_iter().find(|d| matches!(d, Done::Opened { .. })) {
+                    return done;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("opened");
+        assert_eq!(opened, Done::Opened { path: path.clone(), page: String::from("/") });
+        assert_eq!(taskproxy::shell_view::app_value(&app, "app-current-project")["value"], json!(path));
+        core.page_shown("/files");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if taskproxy::shell_view::project_page(&app).as_deref() == Some("/files") {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("kept");
+    }
+}

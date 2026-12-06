@@ -1,0 +1,369 @@
+//! The window on Linux: a GTK window holding the native header and nav (Fabric UI in GTK drawing areas,
+//! `fabric_gtk`), with the isolated web views a native page shows over it, on X11 and Wayland alike. A webview can't be a child of a winit window on
+//! Wayland, and gets no keys in one on X11 (the Hybrid Window Spike).
+
+use crate::shell::{FAVORITES_H, HEADER_H, NAV_W, PANEL_W, Shell};
+use crate::ui::{UiMessage, UiSender};
+use fabric_gtk::gtk::{self, glib, prelude::*};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, mpsc};
+use taskproxy::app::AppCtx;
+use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
+
+/// Messages for the window's thread, which GTK is asked to drain there.
+struct GtkSender(Mutex<mpsc::Sender<UiMessage>>);
+
+impl UiSender for GtkSender {
+    fn send(&self, message: UiMessage) {
+        if let Ok(sender) = self.0.lock() {
+            let _ = sender.send(message);
+        }
+        glib::MainContext::default().invoke(|| {
+            DRAIN.with(|drain| {
+                if let Some(drain) = drain.borrow().as_ref() {
+                    drain();
+                }
+            })
+        });
+    }
+}
+
+thread_local! {
+    /// Drains the messages on the window's thread.
+    static DRAIN: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+pub fn run(
+    app: AppCtx,
+    host: crate::host::NativeHost,
+    listener: Option<std::net::TcpListener>,
+) -> i32 {
+    if let Err(err) = gtk::init() {
+        eprintln!("GTK couldn't start: {err}");
+        return 1;
+    }
+    let (sender, messages) = mpsc::channel::<UiMessage>();
+    let ui: Arc<dyn UiSender> = Arc::new(GtkSender(Mutex::new(sender)));
+    let _ = host.ui.set(ui.clone());
+    crate::ui::close_on_signals(ui.clone());
+    if let Some(listener) = listener {
+        let ui = ui.clone();
+        crate::single::listen(listener, move || ui.send(UiMessage::Show));
+    }
+    let wake: Arc<dyn Fn() + Send + Sync> = {
+        let ui = ui.clone();
+        Arc::new(move || ui.send(UiMessage::Redraw))
+    };
+    let shell = Rc::new(RefCell::new(Shell::new(app.clone(), wake.clone())));
+    // The app's data and projects read, and the project last open opened, as app.js did
+    shell.borrow_mut().core.start();
+    // (The tray icon shows the window and closes it through these)
+    shell.borrow_mut().window = Some(ui.clone());
+
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title("Task Proxy");
+    let state = app
+        .data_dir()
+        .map(|dir| crate::window_state::load(&dir))
+        .unwrap_or_default();
+    window.set_default_size(state.width, state.height);
+    window.set_size_request(
+        crate::window_state::MIN_WIDTH,
+        crate::window_state::MIN_HEIGHT,
+    );
+    if let Some((x, y)) = state.position {
+        window.move_(x, y);
+    }
+    if state.maximized {
+        window.maximize();
+    }
+    // As the web app: the nav down one side, the Tools drawer down the other, and between them the header, the page
+    // and the favorites bar.
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    // Over them all, a drawer that floats over the page rather than docking beside it, as Web UI's undocked drawers
+    let floating = gtk::Overlay::new();
+    floating.add(&columns);
+    window.add(&floating);
+    let area = |draw: fn(&mut Shell, &mut fabric_ui::Ui)| {
+        let shell = shell.clone();
+        fabric_gtk::FabricArea::new(move |ui| draw(&mut shell.borrow_mut(), ui))
+    };
+    let (header, nav, favorites, terminals) = match (
+        area(Shell::header_ui),
+        area(Shell::nav_ui),
+        area(Shell::favorites_ui),
+        area(Shell::panel_ui),
+    ) {
+        (Ok(h), Ok(n), Ok(f), Ok(t)) => (h, n, f, t),
+        (Err(err), ..) | (_, Err(err), ..) | (_, _, Err(err), _) | (.., Err(err)) => {
+            eprintln!("The native UI can't be drawn: {err}");
+            return 1;
+        }
+    };
+    header.widget().set_size_request(-1, HEADER_H as i32);
+    header.widget().set_vexpand(false);
+    favorites.widget().set_size_request(-1, FAVORITES_H as i32);
+    favorites.widget().set_vexpand(false);
+    nav.widget().set_size_request(NAV_W as i32, -1);
+    nav.widget().set_hexpand(false);
+    nav.widget().set_no_show_all(true);
+    nav.widget().set_visible(true);
+    columns.pack_start(nav.widget(), false, false, 0);
+    columns.pack_start(&rows, true, true, 0);
+    rows.pack_start(header.widget(), false, false, 0);
+
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.set_hexpand(true);
+    page.set_vexpand(true);
+    rows.pack_start(&page, true, true, 0);
+    rows.pack_end(favorites.widget(), false, false, 0);
+    // The Tools drawer, beside the page while open.
+    terminals.widget().set_size_request(PANEL_W as i32, -1);
+    terminals.widget().set_hexpand(false);
+    terminals.widget().set_no_show_all(true);
+    columns.pack_start(terminals.widget(), false, false, 0);
+    // Shows, hides and moves the nav and the Tools drawer as the shell has them.
+    let sync_terminals = Rc::new({
+        let (shell, terminals, nav, header, columns, rows, floating) = (shell.clone(), terminals.clone(), nav.clone(), header.clone(), columns.clone(), rows.clone(), floating.clone());
+        move || {
+            let Ok((open, nav_open, nav_right, tools_left, tools_w, nav_docked, tools_docked, nav_want)) = shell
+                .try_borrow()
+                .map(|shell| (shell.panel.is_some(), shell.nav_open, shell.nav_right, shell.tools_left, shell.tools_w, shell.nav_docked, shell.tools_docked, shell.nav_w))
+            else {
+                return;
+            };
+            // Each drawer beside the page when docked, over it when not, at its side
+            for (widget, docked, right) in [(nav.widget().upcast_ref::<gtk::Widget>(), nav_docked, nav_right), (terminals.widget().upcast_ref::<gtk::Widget>(), tools_docked, !tools_left)] {
+                let in_columns = widget.parent().is_some_and(|p| p == *columns.upcast_ref::<gtk::Widget>());
+                if docked && !in_columns {
+                    floating.remove(widget);
+                    columns.pack_start(widget, false, false, 0);
+                } else if !docked && in_columns {
+                    columns.remove(widget);
+                    floating.add_overlay(widget);
+                }
+                if !docked {
+                    widget.set_halign(if right { gtk::Align::End } else { gtk::Align::Start });
+                    widget.set_valign(gtk::Align::Fill);
+                }
+            }
+            // (As wide as it was sized by its edge, where the window has room, as `shell::layout` has it: a size asked
+            // for past that would widen the window)
+            let room = fabric_ui::vec2(columns.allocated_width() as f32, columns.allocated_height() as f32);
+            let (tools_w, nav_w) = if room.x > 1.0 {
+                let l = crate::shell::layout_docked(room, nav_open.then_some(nav_want), Some(tools_w), nav_right, tools_left, nav_docked, tools_docked);
+                (l.tools.map_or(tools_w, |r| r.width()), l.nav.map_or(nav_want, |r| r.width()))
+            } else {
+                (tools_w, nav_want)
+            };
+            // (The nav as wide as its content, as the shell measures it)
+            if nav_open && nav.widget().size_request().0 != nav_w.round() as i32 {
+                nav.widget().set_size_request(nav_w.round() as i32, -1);
+            }
+            if terminals.widget().size_request().0 != tools_w.round() as i32 {
+                terminals.widget().set_size_request(tools_w.round() as i32, -1);
+            }
+            if terminals.widget().is_visible() != open {
+                terminals.widget().set_visible(open);
+            }
+            if nav.widget().is_visible() != nav_open {
+                nav.widget().set_visible(nav_open);
+                // (Its menu button shows while the nav doesn't)
+                header.widget().queue_draw();
+            }
+            // Left to right, as `shell::layout` places them
+            let mut order: Vec<&gtk::Widget> = Vec::new();
+            let (nav_w, tools_w, rows_w) = (nav.widget().upcast_ref::<gtk::Widget>(), terminals.widget().upcast_ref::<gtk::Widget>(), rows.upcast_ref::<gtk::Widget>());
+            match (nav_right, tools_left) {
+                (false, false) => order.extend([nav_w, rows_w, tools_w]),
+                (true, true) => order.extend([tools_w, rows_w, nav_w]),
+                (false, true) => order.extend([nav_w, tools_w, rows_w]),
+                (true, false) => order.extend([rows_w, tools_w, nav_w]),
+            }
+            // (Only those docked are in the row)
+            order.retain(|w| w.parent().is_some_and(|p| p == *columns.upcast_ref::<gtk::Widget>()));
+            for (at, widget) in order.into_iter().enumerate() {
+                if columns.child_property::<i32>(widget, "position") != at as i32 {
+                    columns.reorder_child(widget, at as i32);
+                }
+            }
+            if open {
+                terminals.widget().queue_draw();
+            }
+        }
+    });
+    // The pages the native app draws itself, in the webview's place.
+    let native_page = match fabric_gtk::FabricArea::new({
+        let shell = shell.clone();
+        move |ui| shell.borrow_mut().native_page_ui(ui)
+    }) {
+        Ok(area) => area,
+        Err(err) => {
+            eprintln!("The native UI can't be drawn: {err}");
+            return 1;
+        }
+    };
+    native_page.widget().set_no_show_all(true);
+    // Over it, the isolated web views a native page shows (a website in a page), placed where it draws them
+    let overlay = gtk::Overlay::new();
+    overlay.set_no_show_all(true);
+    overlay.add(native_page.widget());
+    let sites_layer = gtk::Fixed::new();
+    overlay.add_overlay(&sites_layer);
+    overlay.set_overlay_pass_through(&sites_layer, true);
+    sites_layer.show();
+    page.pack_end(&overlay, true, true, 0);
+    let hosted: Rc<RefCell<crate::site_view::Hosted<wry::WebView>>> = Rc::default();
+    let sync_sites: Rc<dyn Fn()> = Rc::new({
+        let (shell, hosted, layer, app, wake) = (shell.clone(), hosted.clone(), sites_layer.clone(), app.clone(), wake.clone());
+        move || {
+            let Ok(frame) = shell.try_borrow_mut().map(|mut shell| shell.take_sites()) else { return };
+            for url in &frame.open {
+                let _ = open::that_detached(url);
+            }
+            let mut hosted = hosted.borrow_mut();
+            for key in hosted.stale(&frame.requests, 600) {
+                let _ = key;
+            }
+            let data_dir = app.data_dir().unwrap_or_default();
+            for request in &frame.requests {
+                // A view showing something else is made again
+                if hosted.views.get(&request.key).is_some_and(|(_, shown)| *shown != request.content) {
+                    hosted.views.remove(&request.key);
+                }
+                let r = request.rect;
+                let bounds = wry::Rect { position: wry::dpi::LogicalPosition::new(r.min.x as f64, r.min.y as f64).into(), size: wry::dpi::LogicalSize::new(r.width() as f64, r.height() as f64).into() };
+                if !hosted.views.contains_key(&request.key) {
+                    let crate::site_view::Hosted { contexts, views, .. } = &mut *hosted;
+                    let context = contexts.entry(request.data.clone()).or_insert_with(|| wry::WebContext::new(Some(crate::site_view::data_folder(&data_dir, &request.data))));
+                    match crate::site_view::builder(context, &request.key, &request.content, frame.events.clone(), wake.clone()).with_bounds(bounds).build_gtk(&layer) {
+                        Ok(view) => {
+                            views.insert(request.key.clone(), (view, request.content.clone()));
+                        }
+                        Err(err) => eprintln!("A website couldn't be shown: {err}"),
+                    }
+                }
+                if let Some((view, _)) = hosted.views.get(&request.key) {
+                    let _ = view.set_bounds(bounds);
+                    let widget = view.webview();
+                    layer.move_(&widget, r.min.x.round() as i32, r.min.y.round() as i32);
+                    widget.set_size_request(r.width().round() as i32, r.height().round() as i32);
+                    let _ = view.set_visible(true);
+                }
+            }
+            for (key, (view, _)) in &hosted.views {
+                if !frame.requests.iter().any(|r| r.key == *key) {
+                    let _ = view.set_visible(false);
+                }
+            }
+            for (key, command) in &frame.commands {
+                if let Some((view, _)) = hosted.views.get(key) {
+                    crate::site_view::run(view, command);
+                }
+            }
+        }
+    });
+
+    // The page is always the native one, with the side panel beside it.
+    native_page.widget().set_visible(true);
+    overlay.set_visible(true);
+    let sync_views = Rc::new({
+        let (native_page, sync_terminals) = (native_page.clone(), sync_terminals.clone());
+        move || {
+            sync_terminals();
+            native_page.widget().queue_draw();
+        }
+    });
+    // What the services, the page and the shell ask the window for.
+    let drain = {
+        let sync_views = sync_views.clone();
+        let (window, header, nav, favorites) = (
+            window.clone(),
+            header.clone(),
+            nav.clone(),
+            favorites.clone(),
+        );
+        move || {
+            let mut redraw = false;
+            while let Ok(message) = messages.try_recv() {
+                match message {
+                    UiMessage::Redraw => redraw = true,
+                    UiMessage::Title(title) => window.set_title(&title),
+                    UiMessage::Closed => gtk::main_quit(),
+                    UiMessage::Show => window.present(),
+                    // (As the close button does: saving first)
+                    UiMessage::CloseRequested => window.close(),
+                }
+            }
+            if redraw {
+                header.widget().queue_draw();
+                nav.widget().queue_draw();
+                favorites.widget().queue_draw();
+                sync_views();
+            }
+        }
+    };
+    // Each area's popups (lists, menus, pickers, tooltips, dialogs, toasts) over the whole window, as the web app
+    // showed them, not cut off at the area's own edges (the nav's project picker is a wide grid over the page).
+    for area in [&header, &nav, &favorites, &terminals, &native_page] {
+        area.show_popups_over(Some(&floating));
+    }
+    // Once a frame is done, the Terminals panel shows or hides as the header's button left it.
+    for (at, area) in [&header, &nav, &favorites, &terminals, &native_page].into_iter().enumerate() {
+        let (sync_views, sync_sites) = (sync_views.clone(), sync_sites.clone());
+        area.on_output(move |_| {
+            sync_views();
+            // (The native page's websites go where it drew them)
+            if at == 4 {
+                sync_sites();
+            }
+        });
+    }
+    DRAIN.with(|slot| *slot.borrow_mut() = Some(Box::new(drain)));
+
+    window.connect_delete_event({
+        let (app, ui, shell) = (app.clone(), ui.clone(), shell.clone());
+        move |window, _| {
+            if let Ok(mut shell) = shell.try_borrow_mut() {
+                shell.flush_for_close();
+            }
+            // Saves everything first, then ends.
+            let app = app.clone();
+            if let Ok(dir) = app.data_dir() {
+                let maximized = window.is_maximized();
+                let (width, height) = window.size();
+                let (x, y) = window.position();
+                // GTK on Wayland doesn't know where the window is, and says 0, 0.
+                let position = (gtk::gdk::Display::default()
+                    .is_some_and(|display| !display.type_().name().contains("Wayland")))
+                .then_some((x, y));
+                let saved = crate::window_state::WindowState {
+                    position,
+                    width,
+                    height,
+                    maximized,
+                };
+                if let Err(err) = crate::window_state::save(&dir, &saved) {
+                    eprintln!("The window's size couldn't be kept: {err}");
+                }
+            }
+            window.set_sensitive(false);
+            let ui = ui.clone();
+            // What the screens keep once typing pauses is sent first, then the backend is told it may save
+            // (it waits for the window, as it did for the web page)
+            taskproxy::app::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "close_ready", taskproxy::commands::Args::new(serde_json::json!({})).expect("args")).await;
+                taskproxy::lifecycle::save_on_close(&app).await;
+                ui.send(UiMessage::Closed);
+            });
+            glib::Propagation::Stop
+        }
+    });
+    window.show_all();
+    gtk::main();
+    taskproxy::lifecycle::shutdown(&app);
+    0
+}

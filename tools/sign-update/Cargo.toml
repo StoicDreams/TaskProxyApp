@@ -1,0 +1,19 @@
+# Signs the release's update files (the AppImage, the Windows installer, the macOS .app.tar.gz) for the app's own
+# updater (services/src/services/self_update.rs), with the minisign key the Tauri app's updater used, so installs of
+# it update to the native app. Run by the release workflow.
+[package]
+name = "sign-update"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+minisign = "0.7"
+base64 = "0.22"
+
+[dev-dependencies]
+minisign-verify = "0.3"
+tempfile = "3"

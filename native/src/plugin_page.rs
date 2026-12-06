@@ -1,0 +1,2334 @@
+//! A plugin's page, drawn natively as `wc/plugin-page.js` draws it: the plugin describes its screens as data (the
+//! SDK's `ui.rs`), and they're built from Task Proxy's own widgets, so no plugin code runs in the window. Plugin text
+//! is only ever drawn as text; markdown is drawn by Fabric UI's parser (no HTML), and its images come only from the
+//! node's own `data:image/...` URIs.
+//!
+//! A page is `/plugin/{id}/{page}?params`. Actions go to the plugin (`plugin_action`) or are Task Proxy's own (`host`):
+//! their answers say a message by the button that ran them, move to another page (or open it beside this one),
+//! open or close a dialog, draw the page or dialog again, or refresh it. Sections' and panels' open state, the split's
+//! ratio and the page left open beside another are kept in `app-plugin-sections`, as the web page keeps them.
+
+use base64::Engine;
+use fabric_ui::{Color, Rect, Response, Sense, Ui, vec2};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+
+const SECTIONS_KEY: &str = "app-plugin-sections";
+const THEMES: [&str; 7] = ["primary", "secondary", "tertiary", "info", "success", "warning", "danger"];
+/// Pages drawn before, kept to show at once when gone back to while loaded again.
+const CACHE_SIZE: usize = 40;
+
+/// The nav's part for plugins, as `pluginNav` in app.js builds it: a folder for each enabled plugin the open project
+/// is set up for, with its pages (those not hidden).
+pub fn plugin_nav(plugins: &Value) -> Vec<taskproxy::shell_view::NavLink> {
+    plugins
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["enabled"].as_bool().unwrap_or(false) && p["manifest"].is_object() && p["configured"] == true)
+        .filter_map(|p| {
+            let m = &p["manifest"];
+            let icon = m["icon"].as_str().unwrap_or("puzzle-piece").to_string();
+            let children: Vec<taskproxy::shell_view::NavLink> = m["pages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|page| !page["hidden"].as_bool().unwrap_or(false))
+                .map(|page| taskproxy::shell_view::NavLink {
+                    name: page["name"].as_str().unwrap_or_default().to_string(),
+                    icon: page["icon"].as_str().map(String::from).unwrap_or_else(|| icon.clone()),
+                    url: Some(format!("/plugin/{}/{}", m["id"].as_str().unwrap_or_default(), page["id"].as_str().unwrap_or_default())),
+                    children: Vec::new(),
+                })
+                .collect();
+            (!children.is_empty()).then(|| taskproxy::shell_view::NavLink { name: m["name"].as_str().unwrap_or_default().to_string(), icon, url: None, children })
+        })
+        .collect()
+}
+
+/// The plugins' part of the nav, listed again when the project changes, a plugin changes, or its settings do.
+pub struct PluginNav {
+    app: AppCtx,
+    listed: Arc<Mutex<Option<Vec<taskproxy::shell_view::NavLink>>>>,
+    stale: Arc<Mutex<bool>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    for_project: Option<String>,
+    pub links: Vec<taskproxy::shell_view::NavLink>,
+}
+
+impl PluginNav {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PluginNav {
+        let stale = Arc::new(Mutex::new(true));
+        {
+            let (stale, wake) = (stale.clone(), wake.clone());
+            taskproxy::events::listen(&app, move |event, _| {
+                if event == "plugins-changed" {
+                    if let Ok(mut s) = stale.lock() {
+                        *s = true;
+                    }
+                    wake();
+                }
+            });
+        }
+        PluginNav { app, listed: Arc::default(), stale, wake, for_project: None, links: Vec::new() }
+    }
+
+    /// Lists them again now.
+    pub fn refresh(&mut self) {
+        if let Ok(mut s) = self.stale.lock() {
+            *s = true;
+        }
+    }
+
+    /// The links as they are now, asking again when they may have changed.
+    pub fn links(&mut self) -> &[taskproxy::shell_view::NavLink] {
+        if let Some(links) = self.listed.lock().ok().and_then(|mut l| l.take()) {
+            self.links = links;
+        }
+        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        let stale = self.stale.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or(false);
+        if stale || project != self.for_project {
+            self.for_project = project.clone();
+            if project.is_none() {
+                self.links.clear();
+            } else {
+                let (app, listed, wake) = (self.app.clone(), self.listed.clone(), self.wake.clone());
+                taskproxy::app::spawn(async move {
+                    if let Ok(list) = taskproxy::commands::from_window(&app, crate::host::WINDOW, "plugin_list", Args::new(json!({})).expect("args")).await
+                        && let Ok(mut l) = listed.lock()
+                    {
+                        *l = Some(plugin_nav(&list));
+                    }
+                    wake();
+                });
+            }
+        }
+        &self.links
+    }
+}
+
+/// A theme a plugin named, when it's one there is.
+pub fn theme(value: &Value) -> Option<&'static str> {
+    let name = value.as_str()?;
+    THEMES.iter().find(|t| **t == name).copied()
+}
+
+/// A plugin page's address, as `pageUrl` makes it.
+pub fn page_url(plugin: &str, page: &str, params: &Map<String, Value>) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in params {
+        let text = match value {
+            Value::Null => continue,
+            Value::String(s) if s.is_empty() => continue,
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        query.append_pair(key, &text);
+    }
+    let query = query.finish();
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>().replace('+', "%20");
+    format!("/plugin/{}/{}{}", enc(plugin), enc(page), if query.is_empty() { String::new() } else { format!("?{query}") })
+}
+
+/// The plugin, page and params of a plugin page's address.
+pub fn parse_url(path: &str) -> Option<(String, String, Map<String, Value>)> {
+    let url = url::Url::parse(&format!("http://local{path}")).ok()?;
+    let mut parts = url.path_segments()?;
+    if parts.next()? != "plugin" {
+        return None;
+    }
+    let decode = |s: &str| url::form_urlencoded::parse(format!("a={s}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default();
+    let plugin = decode(parts.next()?);
+    let page = decode(parts.next()?);
+    if plugin.is_empty() || page.is_empty() {
+        return None;
+    }
+    let params = url.query_pairs().map(|(k, v)| (k.into_owned(), Value::String(v.into_owned()))).collect();
+    Some((plugin, page, params))
+}
+
+/// Text cut to `max` characters with "...", and the tooltip of up to `tip`, as a Clip node shows it.
+pub fn clip(text: &str, max: usize, tip: usize) -> (String, Option<String>) {
+    let chars: Vec<char> = text.chars().collect();
+    let max = max.max(1);
+    let tip = tip.max(max);
+    if chars.len() <= max {
+        return (text.to_string(), None);
+    }
+    let shown = format!("{}...", chars[..max].iter().collect::<String>().trim_end());
+    let title = if chars.len() > tip { format!("{}...", chars[..tip].iter().collect::<String>().trim_end()) } else { text.to_string() };
+    (shown, Some(title))
+}
+
+/// The `@` and letters being typed at the end of a mention field: where the `@` is (in bytes) and the letters.
+pub fn mention_query(text: &str) -> Option<(usize, String)> {
+    let re = regex::Regex::new(r"(?:^|[\s(])@([^\s@]{0,30}(?: [^\s@]{0,30})?)$").ok()?;
+    let m = re.captures(text)?;
+    let q = m.get(1)?;
+    Some((q.start() - 1, q.as_str().to_string()))
+}
+
+/// Every field among a form's children (Inputs nodes, not those of a form inside), for checking required ones.
+fn collect_fields(nodes: &Value) -> Vec<Value> {
+    let mut found = Vec::new();
+    for node in nodes.as_array().into_iter().flatten() {
+        match node["type"].as_str() {
+            Some("inputs") => found.extend(node["fields"].as_array().cloned().unwrap_or_default()),
+            Some("form") => {}
+            _ => found.extend(collect_fields(&node["children"])),
+        }
+    }
+    found
+}
+
+/// A table column's title: its text, or its `label`.
+fn title_of(c: &Value) -> String {
+    c.as_str().map(String::from).unwrap_or_else(|| c["label"].as_str().unwrap_or_default().to_string())
+}
+
+/// The plain text a cell shows, for sizing a table's columns.
+fn plain(node: &Value) -> String {
+    match node["type"].as_str() {
+        Some("link") => node["text"].as_str().unwrap_or_default().to_string(),
+        Some("button") => node["action"]["label"].as_str().unwrap_or_default().to_string(),
+        Some("clip") => clip(node["text"].as_str().unwrap_or_default(), node["max"].as_u64().unwrap_or(30) as usize, 100).0,
+        Some("select") => format!("{} ▾", node["text"].as_str().unwrap_or_default()),
+        Some("row") | Some("stack") | Some("toolbar") => node["children"].as_array().into_iter().flatten().map(plain).collect::<Vec<_>>().join(" "),
+        _ => node["text"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
+/// Web UI's spacing between the parts of a stack, a row, or a form (`var(--padding)`).
+const GAP: f32 = crate::widgets::PADDING;
+
+/// How wide a node is drawn on one line, for sizing a table's columns as the web table's are (as wide as their
+/// values): its text, and what a pill, badge, button, or a row of them adds round it. Rounded up, with a point to
+/// spare, so a cell's own room is never a hair narrower than its text (which wrapped it).
+fn node_width(ui: &mut Ui, node: &Value) -> f32 {
+    let t = ui.theme().clone();
+    let text = node["text"].as_str().unwrap_or_default();
+    let w = match node["type"].as_str() {
+        Some("select") => {
+            let size = t.text_size * 0.9;
+            ui.layout_text(&format!("{text} ▾"), size, None).size.x + size
+        }
+        Some("badge") => ui.layout_text(text, t.text_size, None).size.x + 10.0,
+        Some("button") => {
+            let action = &node["action"];
+            let label = action["label"].as_str().unwrap_or_default();
+            if node["on"].is_boolean() {
+                ui.layout_text(label, t.text_size, None).size.x + t.row_height * 2.0 + t.item_spacing.x
+            } else {
+                match action["icon"].as_str() {
+                    Some(icon) => crate::widgets::Action::icon(label, icon, "secondary").width(ui),
+                    None => crate::widgets::Action::new(label, "secondary").width(ui),
+                }
+            }
+        }
+        Some("row") | Some("toolbar") => {
+            let parts: Vec<f32> = node["children"].as_array().into_iter().flatten().map(|c| node_width(ui, c)).collect();
+            parts.iter().sum::<f32>() + GAP * parts.len().saturating_sub(1) as f32
+        }
+        Some("stack") => node["children"].as_array().into_iter().flatten().map(|c| node_width(ui, c)).fold(0.0, f32::max),
+        Some("text") if node["strong"].as_bool().unwrap_or(false) => ui.layout_text(text, t.text_size, None).size.x + 0.6,
+        Some("clip") if theme(&node["theme"]).is_some() => ui.layout_text(&plain(node), t.text_size, None).size.x + 0.6,
+        _ => ui.layout_text(&plain(node), t.text_size, None).size.x,
+    };
+    w.ceil() + 1.0
+}
+
+/// Bold text, its whole text the label (a `<strong>`, a table's or a property's title): wrapped when `wrap`, else on
+/// one line, cut with "…" and its whole text the tooltip where there's no room.
+fn strong_text(ui: &mut Ui, text: &str, wrap: bool) -> Response {
+    if wrap {
+        let ink = ui.theme().strong_text;
+        ui.rich_label(&fabric_ui::RichText::new().bold(text).color(ink)).response
+    } else {
+        crate::widgets::strong(ui, text)
+    }
+}
+
+/// Text that runs an action, as the web page's links are: in the text's own colour (white or black, whichever the
+/// page is drawn for), underlined, `dotted` for a clip that opens all of it. A link to a screen reader.
+fn text_link(ui: &mut Ui, text: &str, ink: Color, dotted: bool, bold: bool) -> Response {
+    let t = ui.theme().clone();
+    let room = ui.available_width();
+    let (g, cut) = if room.is_finite() && room > 0.0 { ui.layout_text_fitted(text, t.text_size, room) } else { (ui.layout_text(text, t.text_size, None), false) };
+    let extra = if bold { 0.6 } else { 0.0 };
+    let rect = ui.allocate(vec2(g.size.x + extra, g.size.y));
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::CLICK);
+    ui.paint_galley(rect.min, &g, ink);
+    if bold {
+        ui.paint_galley(rect.min + vec2(0.6, 0.0), &g, ink);
+    }
+    let y = rect.max.y - 1.0;
+    if dotted {
+        let mut x = rect.min.x;
+        while x < rect.max.x {
+            ui.paint_rect(Rect::from_min_max(vec2(x, y), vec2((x + 1.5).min(rect.max.x), y + 1.0)), ink, 0.0);
+            x += 3.0;
+        }
+    } else {
+        ui.paint_rect(Rect::from_min_max(vec2(rect.min.x, y), rect.max), ink, 0.0);
+    }
+    if r.hovered {
+        ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+    }
+    ui.access(&r, fabric_ui::Role::Link, text);
+    if cut {
+        ui.tooltip(&r, text);
+    }
+    r
+}
+
+/// A clip's colour for its `theme`, as the web page's `.plugin-clip[data-theme]`: three quarters the theme's colour,
+/// a quarter the text's, so it reads on the page.
+fn tinted(ui: &Ui, name: &str) -> Option<Color> {
+    let text = ui.theme().text;
+    crate::widgets::color(ui, name).map(|c| c.lerp(text, 0.25))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ctx {
+    Page,
+    Dialog,
+}
+
+/// An action to run, from what was clicked this frame.
+struct Run {
+    action: Value,
+    form: Option<Map<String, Value>>,
+    ctx: Ctx,
+    trigger: String,
+}
+
+/// A form's values as typed, what it was drawn with, and the mentions picked in its fields.
+#[derive(Default, Clone)]
+struct Form {
+    values: Map<String, Value>,
+    drawn: Map<String, Value>,
+    mentions: HashMap<String, Map<String, Value>>,
+}
+
+/// An open list of choices: under which control, the choices (value, label), the one current, and what picking runs.
+struct Menu {
+    owner: String,
+    anchor: Rect,
+    choices: Vec<(String, String)>,
+    current: Option<usize>,
+    pick: Pick,
+}
+
+enum Pick {
+    /// A Select node's action, with the choice as `value`.
+    Select(Value, Ctx),
+    /// A mention: the form and field it's written into.
+    Mention(String, String),
+}
+
+enum Image {
+    Decoding,
+    Decoded(fabric_ui::images::DecodedImage),
+    Shown { texture: fabric_ui::TextureId, width: f32, height: f32 },
+    Failed,
+}
+
+enum Incoming {
+    Listed(u64, Result<Value, String>),
+    Rendered(u64, String, Result<Value, String>),
+    Answered { result: Result<Value, String>, ctx: Ctx, trigger: String },
+    Host { result: Result<Value, String>, trigger: String },
+    Options { result: Result<Value, String>, owner: String, anchor: Rect, current: String, pick: Pick },
+    Suggested { result: Result<Value, String>, ask: u64, form: String, field: String, anchor: Rect },
+    Copied(String, Result<Value, String>),
+    Image(String, Option<fabric_ui::images::DecodedImage>),
+}
+
+/// What the page asks of the shell: a page to go to, an alert with nothing near it, or the plugin's settings.
+#[derive(Default)]
+pub struct Asks {
+    pub navigate: Option<String>,
+    pub alerts: Vec<(String, String)>,
+    pub open_settings: Option<String>,
+}
+
+pub struct PluginPage {
+    app: AppCtx,
+    inbox: Arc<Mutex<Vec<Incoming>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    pub plugin: String,
+    pub page: String,
+    pub params: Map<String, Value>,
+    /// The plugin as listed: its name, pages, whether it's set up for this project.
+    info: Option<Value>,
+    /// What shows: None while loading.
+    pub shown: Option<Result<Value, String>>,
+    shown_key: Option<String>,
+    needs_setup: bool,
+    load: u64,
+    cache: Vec<(String, Value)>,
+    forms: HashMap<String, Form>,
+    /// Property values switched to their editors, markdown shown as written, by path.
+    editing: HashSet<String>,
+    raw: HashSet<String>,
+    running: bool,
+    busy: Option<String>,
+    /// What an action said, by the control that ran it.
+    pub notes: HashMap<String, (String, &'static str)>,
+    pub dialog: Option<(String, Value)>,
+    confirm: Option<(String, Run)>,
+    menu: Option<Menu>,
+    images: HashMap<String, Image>,
+    /// The image opened larger.
+    pub large: Option<(String, String)>,
+    /// A mention field's last ask, and when typing in it last changed what's asked.
+    mention_ask: u64,
+    mention_due: Option<(Instant, String, String, String, Rect)>,
+    /// Reorder lists as moved here, by path, the item to focus again once drawn, and an order waiting to be sent.
+    reorders: HashMap<String, Vec<String>>,
+    refocus: Option<String>,
+    reorder_due: Option<(Instant, String, Value, Ctx, Vec<String>)>,
+    /// Heights of table rows drawn last frame, for their backgrounds.
+    row_heights: HashMap<String, f32>,
+    /// Drawing a table's cell, whose text stays on one line as the web table's does.
+    in_cell: bool,
+    /// The page beside this one, whether it covers this one, and the side it belongs to (when this is a side page).
+    pub side: Option<Box<PluginPage>>,
+    pub cover: bool,
+    is_side: bool,
+    /// Kept for a side page's parent to act on: navigate the parent, or refresh it.
+    parent_navigate: Option<(String, Map<String, Value>)>,
+    parent_refresh: bool,
+    /// A card a plugin gave for another screen (the Git Controller's branch cards): one node, no page of its own, so
+    /// a refresh is handed to that screen and a page it opens is navigated to.
+    card: bool,
+    asks: Asks,
+}
+
+impl PluginPage {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PluginPage {
+        PluginPage {
+            app,
+            inbox: Arc::default(),
+            wake,
+            plugin: String::new(),
+            page: String::new(),
+            params: Map::new(),
+            info: None,
+            shown: None,
+            shown_key: None,
+            needs_setup: false,
+            load: 0,
+            cache: Vec::new(),
+            forms: HashMap::new(),
+            editing: HashSet::new(),
+            raw: HashSet::new(),
+            running: false,
+            busy: None,
+            notes: HashMap::new(),
+            dialog: None,
+            confirm: None,
+            menu: None,
+            images: HashMap::new(),
+            large: None,
+            mention_ask: 0,
+            mention_due: None,
+            reorders: HashMap::new(),
+            refocus: None,
+            reorder_due: None,
+            row_heights: HashMap::new(),
+            in_cell: false,
+            side: None,
+            cover: false,
+            is_side: false,
+            parent_navigate: None,
+            parent_refresh: false,
+            card: false,
+            asks: Asks::default(),
+        }
+    }
+
+    /// A plugin's card (`node`, a node of the plugin spec) shown by another screen, as the web app's
+    /// `app-plugin-page`'s `showNode` shows one.
+    pub fn card(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>, plugin: &str, node: Value) -> PluginPage {
+        let mut page = PluginPage::new(app, wake);
+        page.plugin = plugin.to_string();
+        page.card = true;
+        page.draw(node, None);
+        page
+    }
+
+    /// Draws a card (`card`) at its own height; what it asks of the screen, and whether that screen should read its
+    /// cards again (an action answered with a refresh).
+    pub fn card_ui(&mut self, ui: &mut Ui) -> (Asks, bool) {
+        self.take_incoming();
+        let mut runs = Vec::new();
+        if let Some(Ok(node)) = self.shown.clone() {
+            self.node_ui(ui, &node, "p", Ctx::Page, None, &mut runs);
+        }
+        self.overlays_ui(ui, &mut runs);
+        for run in runs {
+            self.start(run);
+        }
+        (std::mem::take(&mut self.asks), std::mem::take(&mut self.parent_refresh))
+    }
+
+    fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
+        let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
+        taskproxy::app::spawn(async move {
+            let result = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
+                Err(err) => Err(err),
+            };
+            if let Some(item) = then(result)
+                && let Ok(mut inbox) = inbox.lock()
+            {
+                inbox.push(item);
+            }
+            wake();
+        });
+    }
+
+    fn cache_key(&self) -> String {
+        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+        let mut params: Vec<(&String, &Value)> = self.params.iter().collect();
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        json!([project, self.plugin, self.page, params]).to_string()
+    }
+
+    /// Opens a page: from the cache at once when it was drawn before, then as the plugin draws it now.
+    pub fn open(&mut self, plugin: &str, page: &str, params: Map<String, Value>) {
+        let same_plugin = plugin == self.plugin;
+        if !same_plugin || page != self.page {
+            self.close_side_state();
+        }
+        self.plugin = plugin.to_string();
+        self.page = page.to_string();
+        self.params = params;
+        self.dialog = None;
+        self.menu = None;
+        self.load_page(false);
+    }
+
+    fn close_side_state(&mut self) {
+        self.side = None;
+        self.cover = false;
+    }
+
+    /// Loads the page; `fresh` (a search or refresh the user asked for) shows nothing from before first.
+    pub fn load_page(&mut self, fresh: bool) {
+        self.load += 1;
+        let load = self.load;
+        let key = self.cache_key();
+        if !fresh && let Some((_, node)) = self.cache.iter().find(|(k, _)| *k == key) {
+            if self.shown_key.as_deref() != Some(key.as_str()) {
+                let node = node.clone();
+                self.draw(node, Some(key.clone()));
+            }
+        } else if (self.shown_key.as_deref() != Some(key.as_str()) || fresh) && (!fresh || self.shown.is_none()) {
+            self.shown = None;
+            self.shown_key = None;
+        }
+        self.call("plugin_list", json!({}), move |r| Some(Incoming::Listed(load, r)));
+    }
+
+    fn render(&mut self) {
+        let load = self.load;
+        let key = self.cache_key();
+        self.call("plugin_render", json!({ "id": self.plugin, "page": self.page, "params": self.params }), move |r| Some(Incoming::Rendered(load, key, r)));
+    }
+
+    fn draw(&mut self, node: Value, key: Option<String>) {
+        self.forms.clear();
+        self.reorders.clear();
+        self.editing.clear();
+        self.shown = Some(Ok(node));
+        self.shown_key = key;
+    }
+
+    fn sections(&self) -> Value {
+        taskproxy::shell_view::app_value(&self.app, SECTIONS_KEY)
+    }
+
+    /// Whether a section or panel is open: as the user left it, or as the plugin starts it.
+    fn saved_open(&self, key: &str, fallback: bool) -> bool {
+        self.sections()[&self.plugin][key].as_bool().unwrap_or(fallback)
+    }
+
+    fn save_section(&self, key: &str, value: Value) {
+        let mut all = self.sections();
+        if !all.is_object() {
+            all = json!({});
+        }
+        if !all[&self.plugin].is_object() {
+            all[&self.plugin] = json!({});
+        }
+        if value.is_null() {
+            all[&self.plugin].as_object_mut().map(|o| o.remove(key));
+        } else {
+            all[&self.plugin][key] = value;
+        }
+        self.call("patch_app_data", json!({ "patch": { "set": { SECTIONS_KEY: all } }, "screen": "native-plugin" }), |_| None);
+    }
+
+    fn side_key(&self) -> String {
+        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+        format!("side:{project}:{}", self.page)
+    }
+
+    /// The page's title and subtitle: the plugin's name, then the page's, as the web page handler sets them.
+    pub fn title(&self) -> (String, String) {
+        let plugin = self.info.as_ref().and_then(|i| i["manifest"]["name"].as_str().map(String::from)).unwrap_or_else(|| self.plugin.clone());
+        (plugin, self.page_name(&self.page))
+    }
+
+    fn page_name(&self, page: &str) -> String {
+        self.info.as_ref().and_then(|i| i["manifest"]["pages"].as_array().cloned()).unwrap_or_default().iter().find(|p| p["id"] == page).and_then(|p| p["name"].as_str().map(String::from)).unwrap_or_else(|| page.to_string())
+    }
+
+    /// Shows another of the plugin's pages beside this one.
+    fn show_side(&mut self, page: &str, params: Map<String, Value>, cover: Option<bool>) {
+        let side = self.side.get_or_insert_with(|| {
+            let mut side = Box::new(PluginPage::new(self.app.clone(), self.wake.clone()));
+            side.is_side = true;
+            side
+        });
+        side.plugin = self.plugin.clone();
+        side.page = page.to_string();
+        // A page beside another has no address, so its params are as its address would carry them.
+        side.params = parse_url(&page_url(&self.plugin, page, &params)).map(|p| p.2).unwrap_or_default();
+        side.dialog = None;
+        side.load_page(false);
+        if let Some(cover) = cover {
+            self.cover = cover;
+        }
+        self.save_side();
+    }
+
+    fn save_side(&self) {
+        let value = match &self.side {
+            Some(side) => {
+                let mut state = json!({ "page": side.page, "params": side.params });
+                if self.cover {
+                    state["cover"] = json!(true);
+                }
+                state
+            }
+            None => Value::Null,
+        };
+        if self.sections()[&self.plugin][self.side_key()] != value {
+            self.save_section(&self.side_key(), value);
+        }
+    }
+
+    pub fn close_side(&mut self) {
+        self.side = None;
+        self.cover = false;
+        self.save_side();
+    }
+
+    fn take_incoming(&mut self) {
+        let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
+        for item in items {
+            match item {
+                Incoming::Listed(load, result) => {
+                    if load != self.load {
+                        continue;
+                    }
+                    let info = result.ok().and_then(|list| list.as_array().and_then(|l| l.iter().find(|p| p["id"] == self.plugin).cloned()));
+                    self.needs_setup = info.as_ref().is_some_and(|i| !i["configured"].as_bool().unwrap_or(true));
+                    self.info = info;
+                    if self.needs_setup {
+                        continue;
+                    }
+                    // The page left open beside this one opens again.
+                    if !self.is_side && self.side.is_none() {
+                        let saved = self.sections()[&self.plugin][self.side_key()].clone();
+                        if let Some(page) = saved["page"].as_str().filter(|p| !p.is_empty()) {
+                            let params = saved["params"].as_object().cloned().unwrap_or_default();
+                            self.show_side(page, params, Some(saved["cover"].as_bool().unwrap_or(false)));
+                        }
+                    }
+                    self.render();
+                }
+                Incoming::Rendered(load, key, result) => {
+                    if load != self.load {
+                        continue;
+                    }
+                    match result {
+                        Ok(node) => {
+                            let same = self.shown_key.as_deref() == Some(key.as_str()) && matches!(&self.shown, Some(Ok(n)) if *n == node);
+                            self.cache.retain(|(k, _)| *k != key);
+                            self.cache.push((key.clone(), node.clone()));
+                            if self.cache.len() > CACHE_SIZE {
+                                self.cache.remove(0);
+                            }
+                            if !same {
+                                self.draw(node, Some(key));
+                            }
+                        }
+                        Err(err) => {
+                            if self.shown_key.as_deref() == Some(key.as_str()) {
+                                // A page shown from before stays, and says it couldn't be brought up to date.
+                                self.asks.alerts.push((err, String::from("danger")));
+                            } else {
+                                self.shown = Some(Err(err));
+                                self.shown_key = None;
+                            }
+                        }
+                    }
+                }
+                Incoming::Answered { result, ctx, trigger } => {
+                    self.running = false;
+                    self.busy = None;
+                    match result {
+                        Ok(answer) => self.apply(answer, ctx, &trigger),
+                        Err(err) => {
+                            self.notes.insert(trigger, (err, "danger"));
+                        }
+                    }
+                }
+                Incoming::Host { result, trigger } => {
+                    self.running = false;
+                    self.busy = None;
+                    match result {
+                        Ok(message) => {
+                            if let Some(text) = message.as_str().filter(|t| !t.is_empty()) {
+                                self.notes.insert(trigger, (text.to_string(), "success"));
+                            }
+                        }
+                        Err(err) => {
+                            self.notes.insert(trigger, (err, "danger"));
+                        }
+                    }
+                }
+                Incoming::Options { result, owner, anchor, current, pick } => {
+                    self.running = false;
+                    self.busy = None;
+                    match result {
+                        Ok(answer) => {
+                            let choices: Vec<(String, String)> = answer["options"].as_array().into_iter().flatten().map(|o| (value_text(&o["value"]), o["label"].as_str().unwrap_or_default().to_string())).collect();
+                            if choices.is_empty() {
+                                self.notes.insert(owner, (String::from("There is nothing to change it to."), "info"));
+                            } else {
+                                let current = choices.iter().position(|c| c.1 == current);
+                                self.menu = Some(Menu { owner, anchor, choices, current, pick });
+                            }
+                        }
+                        Err(err) => {
+                            self.notes.insert(owner, (err, "danger"));
+                        }
+                    }
+                }
+                Incoming::Suggested { result, ask, form, field, anchor } => {
+                    if ask != self.mention_ask {
+                        continue;
+                    }
+                    let choices: Vec<(String, String)> = result.ok().map(|a| a["options"].as_array().into_iter().flatten().map(|o| (value_text(&o["value"]), o["label"].as_str().unwrap_or_default().to_string())).collect()).unwrap_or_default();
+                    self.menu = (!choices.is_empty()).then(|| Menu { owner: format!("{form}/{field}"), anchor, choices, current: None, pick: Pick::Mention(form, field) });
+                }
+                Incoming::Copied(trigger, result) => {
+                    self.notes.insert(
+                        trigger,
+                        match result {
+                            Ok(_) => (String::from("Copied."), "success"),
+                            Err(err) => (format!("It couldn't be copied: {err}"), "danger"),
+                        },
+                    );
+                }
+                Incoming::Image(uri, decoded) => {
+                    self.images.insert(uri, decoded.map(Image::Decoded).unwrap_or(Image::Failed));
+                }
+            }
+        }
+    }
+
+    /// Acts on what the plugin answered.
+    fn apply(&mut self, result: Value, ctx: Ctx, trigger: &str) {
+        let in_dialog = ctx == Ctx::Dialog && self.dialog.is_some();
+        if let Some(text) = result["message"]["text"].as_str().filter(|t| !t.is_empty()) {
+            let leaves = !result["navigate"].is_null() || result["closeDialog"].as_bool().unwrap_or(false) || !result["ui"].is_null() || (result["refresh"].as_bool().unwrap_or(false) && !in_dialog) || !result["dialog"].is_null();
+            let variant = theme(&result["message"]["theme"]).unwrap_or("info");
+            if leaves {
+                self.asks.alerts.push((text.to_string(), variant.to_string()));
+            } else {
+                self.notes.insert(trigger.to_string(), (text.to_string(), variant));
+            }
+        }
+        if result["closeDialog"].as_bool().unwrap_or(false) || (!result["navigate"].is_null() && self.dialog.is_some()) {
+            self.dialog = None;
+        }
+        if result["navigate"].is_object() {
+            let target = &result["navigate"];
+            let page = target["page"].as_str().unwrap_or_default().to_string();
+            let params = target["params"].as_object().cloned().unwrap_or_default();
+            if self.is_side {
+                self.parent_navigate = Some((page, params));
+                return;
+            }
+            if target["side"].as_bool() == Some(true) && !self.card {
+                self.show_side(&page, params, target["cover"].as_bool());
+                return;
+            }
+            let url = page_url(&self.plugin, &page, &params);
+            let here = page_url(&self.plugin, &self.page, &self.params);
+            if url == here {
+                self.load_page(true);
+            } else {
+                self.asks.navigate = Some(url);
+            }
+            return;
+        }
+        if result["dialog"].is_object() {
+            self.dialog = Some((result["dialog"]["title"].as_str().unwrap_or_default().to_string(), result["dialog"]["ui"].clone()));
+            self.forms.retain(|k, _| !k.starts_with('d'));
+        }
+        if !result["ui"].is_null() {
+            if in_dialog && !result["closeDialog"].as_bool().unwrap_or(false) {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.1 = result["ui"].clone();
+                }
+                self.forms.retain(|k, _| !k.starts_with('d'));
+            } else if !in_dialog {
+                self.draw(result["ui"].clone(), None);
+                return;
+            }
+        }
+        if let Some(cover) = result["cover"].as_bool() {
+            if self.is_side {
+                self.parent_navigate = None;
+            }
+            self.cover = cover;
+        }
+        if result["refresh"].as_bool().unwrap_or(false) {
+            if self.card {
+                self.parent_refresh = true;
+                return;
+            }
+            self.load_page(true);
+            if self.is_side {
+                self.parent_refresh = true;
+            }
+        }
+    }
+
+    fn start(&mut self, run: Run) {
+        if self.running {
+            return;
+        }
+        if let Some(question) = run.action["confirm"].as_str().filter(|q| !q.is_empty())
+            && self.confirm.is_none()
+        {
+            self.confirm = Some((question.to_string(), run));
+            return;
+        }
+        self.notes.remove(&run.trigger);
+        if run.action["host"].is_object() {
+            let mut host = run.action["host"].clone();
+            // A form submitted with a host action fills that action's own fields of the same name.
+            if let Some(form) = &run.form {
+                let keys: Vec<String> = host.as_object().map(|o| o.keys().filter(|k| *k != "type").cloned().collect()).unwrap_or_default();
+                for key in keys {
+                    if let Some(v) = form.get(&key) {
+                        host[&key] = v.clone();
+                    }
+                }
+            }
+            self.run_host(host, run.ctx, run.trigger);
+            return;
+        }
+        self.running = true;
+        self.busy = Some(run.trigger.clone());
+        let request = json!({ "page": self.page, "pageParams": self.params, "action": run.action["id"], "params": run.action["params"].as_object().cloned().unwrap_or_default(), "form": run.form.unwrap_or_default() });
+        let (ctx, trigger) = (run.ctx, run.trigger);
+        self.call("plugin_action", json!({ "id": self.plugin, "request": request }), move |result| Some(Incoming::Answered { result, ctx, trigger }));
+    }
+
+    fn run_host(&mut self, host: Value, ctx: Ctx, trigger: String) {
+        match host["type"].as_str() {
+            Some("toggle") => {
+                let key = format!("panel:{}", host["key"].as_str().unwrap_or_default());
+                let fallback = self.panel_defaults(ctx).get(&key).copied().unwrap_or(false);
+                let open = !self.saved_open(&key, fallback);
+                self.save_section(&key, json!(open));
+            }
+            Some("openSettings") => self.asks.open_settings = Some(self.plugin.clone()),
+            Some("copy") => {
+                let text = host["text"].as_str().unwrap_or_default().to_string();
+                self.call("copy_text", json!({ "text": text }), move |r| Some(Incoming::Copied(trigger, r)));
+            }
+            _ => {
+                self.running = true;
+                self.busy = Some(trigger.clone());
+                self.call("plugin_host_action", json!({ "id": self.plugin, "action": host }), move |result| Some(Incoming::Host { result, trigger }));
+            }
+        }
+    }
+
+    /// The panels' keys and whether each starts open, in the page or dialog.
+    fn panel_defaults(&self, ctx: Ctx) -> HashMap<String, bool> {
+        fn walk(node: &Value, out: &mut HashMap<String, bool>) {
+            if node["type"] == "panel" {
+                out.insert(format!("panel:{}", node["key"].as_str().unwrap_or_default()), node["open"].as_bool().unwrap_or(false));
+            }
+            for key in ["children", "buttons"] {
+                for child in node[key].as_array().into_iter().flatten() {
+                    walk(child, out);
+                }
+            }
+            for item in node["items"].as_array().into_iter().flatten() {
+                walk(&item["value"], out);
+                walk(&item["edit"], out);
+                for child in item["children"].as_array().into_iter().flatten() {
+                    walk(child, out);
+                }
+            }
+            for row in node["rows"].as_array().into_iter().flatten() {
+                for cell in row["cells"].as_array().into_iter().flatten() {
+                    walk(cell, out);
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        match ctx {
+            Ctx::Page => {
+                if let Some(Ok(node)) = &self.shown {
+                    walk(node, &mut out);
+                }
+            }
+            Ctx::Dialog => {
+                if let Some((_, node)) = &self.dialog {
+                    walk(node, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Draws the page, with the plugin's settings (from `plugins`) when it isn't set up for this project. Returns
+    /// what it asks of the shell.
+    pub fn ui(&mut self, ui: &mut Ui, plugins: &mut crate::plugins::Plugins) -> Asks {
+        self.take_incoming();
+        let mut runs = Vec::new();
+        if self.side.is_some() && !self.is_side {
+            let ratio = self.sections()[&self.plugin]["split:ratio"].as_f64().filter(|r| *r > 0.0 && *r < 1.0).unwrap_or(0.5) as f32;
+            let width = ui.available_width();
+            let narrow = width < 700.0 || self.cover;
+                if narrow {
+                // The page beside covers this one; a button switches back to it
+                ui.horizontal_wrapped(|ui| {
+                    if crate::widgets::button(ui, &format!("Back to {}", self.page_name(&self.page)), "secondary").clicked() {
+                        self.close_side();
+                    }
+                });
+                if let Some(mut side) = self.side.take() {
+                    self.side_ui(ui, &mut side, plugins);
+                    self.side = Some(side);
+                }
+            } else {
+                let options = fabric_ui::widgets::SplitOptions::horizontal("Page and the page beside it", width * ratio);
+                let mut side = self.side.take();
+                let mut main_runs = Vec::new();
+                let id = self.plugin.clone();
+                // (Each pane drawn in turn, so the page and the plugins are each borrowed once at a time)
+                let this = std::cell::RefCell::new(&mut *self);
+                let tools = std::cell::RefCell::new(&mut *plugins);
+                let out = ui.split(("plugin-split", &id), options, |ui| ui.scroll_area("plugin-main", f32::INFINITY, |ui| this.borrow_mut().page_ui(ui, &mut tools.borrow_mut(), &mut main_runs)), |ui| {
+                    if let Some(side) = side.as_mut() {
+                        this.borrow_mut().side_ui(ui, side, &mut tools.borrow_mut());
+                    }
+                });
+                if out.changed && width > 0.0 {
+                    let first = out.size / width;
+                    this.borrow().save_section("split:ratio", json!(first));
+                }
+                self.side = side;
+                runs.extend(main_runs);
+            }
+        } else {
+            ui.scroll_area(("plugin-page", self.is_side), f32::INFINITY, |ui| self.page_ui(ui, plugins, &mut runs));
+        }
+        self.overlays_ui(ui, &mut runs);
+        for run in runs {
+            self.start(run);
+        }
+        std::mem::take(&mut self.asks)
+    }
+
+    fn side_ui(&mut self, ui: &mut Ui, side: &mut PluginPage, plugins: &mut crate::plugins::Plugins) {
+        let mut close = false;
+        let mut own = false;
+        // Its tools at the top right, above the page, as the web page's `.plugin-split-tools`
+        let size = (ui.theme().text_size * 2.0).round();
+        let (start, width) = (ui.cursor(), ui.available_width());
+        let tools_w = size * 2.0 + 4.0;
+        {
+            let mut c = ui.child_ui(Rect::from_min_size(vec2(start.x + (width - tools_w).max(0.0), start.y), vec2(tools_w, size)), fabric_ui::Direction::Horizontal { wrap: false });
+            if crate::icons::button(&mut c, "expand", size, "Open as its own page").clicked() {
+                own = true;
+            }
+            c.add_space(4.0);
+            if crate::icons::button(&mut c, "xmark", size, "Close").clicked() {
+                close = true;
+            }
+        }
+        ui.allocate(vec2(width, size));
+        let asks = side.ui(ui, plugins);
+        self.asks.alerts.extend(asks.alerts);
+        if asks.open_settings.is_some() {
+            self.asks.open_settings = asks.open_settings;
+        }
+        if let Some((page, params)) = side.parent_navigate.take() {
+            // What a page beside this one navigates to opens beside it, except this page itself.
+            if page == self.page {
+                self.params = params;
+                self.load_page(true);
+            } else {
+                self.show_side(&page, params, None);
+            }
+        }
+        if std::mem::take(&mut side.parent_refresh) {
+            self.load_page(true);
+        }
+        if side.cover != self.cover {
+            self.cover = side.cover;
+            self.save_side();
+        }
+        if own {
+            self.asks.navigate = Some(page_url(&self.plugin, &side.page, &side.params));
+            self.close_side();
+        } else if close {
+            self.close_side();
+        }
+    }
+
+    fn page_ui(&mut self, ui: &mut Ui, plugins: &mut crate::plugins::Plugins, runs: &mut Vec<Run>) {
+        if self.needs_setup {
+            let info = self.info.clone().unwrap_or(Value::Null);
+            let name = info["manifest"]["name"].as_str().or(info["id"].as_str()).unwrap_or_default().to_string();
+            let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.name).unwrap_or_else(|| String::from("this project"));
+            ui.heading(&format!("Set up {name} for {project}"));
+            let needs_settings = info["manifest"]["permissions"]["variables"].as_array().is_some_and(|v| !v.is_empty());
+            ui.wrapped_label(&if !needs_settings {
+                format!("{name} is not turned on for this project.")
+            } else if info["signIns"].as_u64().unwrap_or(0) > 0 {
+                format!("{name} is not set up for this project yet. Use the settings from another project, or enter new ones for this one.")
+            } else {
+                format!("{name} needs a few settings before it can connect. They are kept for this project only.")
+            });
+            if plugins.setup_ui(ui, &self.plugin) {
+                self.load_page(true);
+            }
+            return;
+        }
+        match self.shown.clone() {
+            None => {
+                ui.weak("Loading Content");
+            }
+            Some(Err(err)) => {
+                crate::widgets::alert(ui, &err, "danger", false);
+                if crate::widgets::button(ui, "Try again", "secondary").clicked() {
+                    self.load_page(true);
+                }
+            }
+            Some(Ok(node)) => self.node_ui(ui, &node, "p", Ctx::Page, None, runs),
+        }
+    }
+
+    /// The dialog, the question before an action, the image opened larger, and the open list of choices.
+    fn overlays_ui(&mut self, ui: &mut Ui, runs: &mut Vec<Run>) {
+        if let Some((title, node)) = self.dialog.clone() {
+            let mut open = true;
+            ui.dialog(&mut open, &title, |ui| {
+                ui.scroll_area("plugin-dialog", 480.0, |ui| self.node_ui(ui, &node, "d", Ctx::Dialog, None, runs));
+            });
+            if !open {
+                self.dialog = None;
+                self.menu = None;
+            }
+        }
+        if let Some((question, _)) = &self.confirm {
+            let question = question.clone();
+            let mut open = true;
+            let mut answer = None;
+            ui.dialog(&mut open, "Confirm", |ui| {
+                ui.wrapped_label(&question);
+                let (cancel, confirm) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Confirm", "primary")]);
+                if cancel {
+                    answer = Some(false);
+                }
+                if confirm[0].clicked() {
+                    answer = Some(true);
+                }
+            });
+            if !open || answer.is_some() {
+                let (_, run) = self.confirm.take().expect("asked");
+                if answer == Some(true) {
+                    let mut action = run.action;
+                    action["confirm"] = Value::Null;
+                    runs.push(Run { action, ..run });
+                }
+            }
+        }
+        if let Some((uri, alt)) = self.large.clone() {
+            let mut open = true;
+            let title = if alt.is_empty() { String::from("Image") } else { alt };
+            ui.dialog(&mut open, &title, |ui| {
+                if let Some(Image::Shown { texture, width, height }) = self.images.get(&uri) {
+                    let scale = (900.0 / width).min(600.0 / height).min(1.0);
+                    ui.image_labeled(*texture, vec2(width * scale, height * scale), &title);
+                }
+                if crate::widgets::button(ui, "Copy image", "secondary").clicked() {
+                    self.copy_image(&uri);
+                }
+                if let Some((text, variant)) = self.notes.get("large-image").cloned() {
+                    crate::widgets::alert(ui, &text, variant, false);
+                }
+                if crate::widgets::button(ui, "Close", "primary").clicked() {
+                    ui.close_dialog();
+                }
+            });
+            if !open {
+                self.large = None;
+            }
+        }
+        if let Some(menu) = &self.menu {
+            let labels: Vec<&str> = menu.choices.iter().map(|c| c.1.as_str()).collect();
+            let keys = matches!(menu.pick, Pick::Mention(..));
+            let out = ui.choice_popup(("plugin-menu", &menu.owner), menu.anchor, &labels, menu.current, keys);
+            if let Some(i) = out.picked {
+                let menu = self.menu.take().expect("open");
+                let (value, label) = menu.choices[i].clone();
+                match menu.pick {
+                    Pick::Select(action, ctx) => {
+                        let mut form = Map::new();
+                        form.insert(String::from("value"), json!(value));
+                        runs.push(Run { action, form: Some(form), ctx, trigger: menu.owner });
+                    }
+                    Pick::Mention(form, field) => {
+                        let state = self.forms.entry(form).or_default();
+                        let text = state.values.get(&field).and_then(Value::as_str).unwrap_or_default().to_string();
+                        if let Some((start, _)) = mention_query(&text) {
+                            let written = format!("@{label}");
+                            state.values.insert(field.clone(), json!(format!("{}{written} ", &text[..start])));
+                            state.mentions.entry(field).or_default().insert(written, json!(value));
+                        }
+                    }
+                }
+            } else if out.closed {
+                self.menu = None;
+            }
+        }
+        self.send_reorder(runs);
+        // A mention's letters, asked once typing pauses
+        if let Some((at, form, field, query, anchor)) = self.mention_due.clone() {
+            let wait = Duration::from_millis(200);
+            if at.elapsed() >= wait {
+                self.mention_due = None;
+                self.ask_mentions(&form, &field, &query, anchor);
+            } else {
+                let wake = self.wake.clone();
+                let left = wait - at.elapsed();
+                taskproxy::app::spawn(async move {
+                    tokio::time::sleep(left).await;
+                    wake();
+                });
+            }
+        }
+    }
+
+    fn ask_mentions(&mut self, form: &str, field: &str, query: &str, anchor: Rect) {
+        let suggest = self.field_suggest(form, field);
+        let Some(mut action) = suggest else { return };
+        if !action["params"].is_object() {
+            action["params"] = json!({});
+        }
+        action["params"]["query"] = json!(query);
+        self.mention_ask += 1;
+        let ask = self.mention_ask;
+        let request = json!({ "page": self.page, "pageParams": self.params, "action": action["id"], "params": action["params"], "form": {} });
+        let (form, field) = (form.to_string(), field.to_string());
+        self.call("plugin_action", json!({ "id": self.plugin, "request": request }), move |result| Some(Incoming::Suggested { result, ask, form, field, anchor }));
+    }
+
+    /// A field's `suggest` action, found by the form it's in.
+    fn field_suggest(&self, form: &str, field: &str) -> Option<Value> {
+        self.forms.get(form).and_then(|f| f.drawn.get(&format!("{field}.suggest"))).cloned()
+    }
+
+    fn copy_image(&mut self, uri: &str) {
+        let bytes = uri.split_once(',').and_then(|(_, data)| base64::engine::general_purpose::STANDARD.decode(data).ok());
+        let Some(bytes) = bytes else { return };
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let result = taskproxy::commands::from_window(&app, crate::host::WINDOW, "copy_image", Args::raw(bytes, HashMap::new())).await;
+            if let Ok(mut i) = inbox.lock() {
+                i.push(Incoming::Copied(String::from("large-image"), result.map(|_| Value::Null)));
+            }
+            wake();
+        });
+    }
+
+    fn note_ui(&mut self, ui: &mut Ui, path: &str) {
+        if let Some((text, variant)) = self.notes.get(path).cloned()
+            && crate::widgets::alert(ui, &text, variant, true)
+        {
+            self.notes.remove(path);
+        }
+    }
+
+    /// Draws a node. `form` is the form whose fields an Inputs node among its children adds to.
+    fn node_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, form: Option<&str>, runs: &mut Vec<Run>) {
+        ui.push_id(path, |ui| self.node_inner(ui, node, path, ctx, form, runs));
+    }
+
+    /// Children one after another: down a stack with Web UI's padding between them, as the web page's
+    /// `webui-flex column gap: var(--padding)`, or along a row with the same between them.
+    fn children_ui(&mut self, ui: &mut Ui, children: &Value, path: &str, ctx: Ctx, form: Option<&str>, runs: &mut Vec<Run>) {
+        let along = !matches!(ui.direction(), fabric_ui::Direction::Vertical);
+        let between = (GAP - if along { ui.theme().item_spacing.x } else { ui.theme().item_spacing.y }).max(0.0);
+        for (i, child) in children.as_array().into_iter().flatten().enumerate() {
+            if i > 0 && between > 0.0 && !child["type"].as_str().is_some_and(|t| t == "panel" && !self.saved_open(&format!("panel:{}", child["key"].as_str().unwrap_or_default()), child["open"].as_bool().unwrap_or(false))) {
+                ui.add_space(between);
+            }
+            self.node_ui(ui, child, &format!("{path}/{i}"), ctx, form, runs);
+        }
+    }
+
+    fn node_inner(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, form: Option<&str>, runs: &mut Vec<Run>) {
+        let text = node["text"].as_str().unwrap_or_default();
+        match node["type"].as_str().unwrap_or_default() {
+            "stack" => self.children_ui(ui, &node["children"], path, ctx, form, runs),
+            "row" | "toolbar" => {
+                ui.horizontal_wrapped(|ui| self.children_ui(ui, &node["children"], path, ctx, form, runs));
+            }
+            "heading" => {
+                let level = node["level"].as_u64().unwrap_or(2).clamp(1, 4);
+                if level <= 2 {
+                    // The theme's heading where it fits; wrapped, larger and bold, where it doesn't
+                    let wide = ui.layout_heading(text).size.x;
+                    let room = ui.max_rect().width();
+                    if wide <= room + 0.5 || !room.is_finite() {
+                        ui.heading(text);
+                    } else {
+                        let size = ui.theme().heading_size;
+                        let ink = ui.theme().strong_text;
+                        ui.rich_label(&fabric_ui::RichText::new().bold(text).size(size).color(ink));
+                    }
+                } else {
+                    strong_text(ui, text, true);
+                }
+            }
+            "text" => {
+                let wrap = !self.in_cell;
+                if node["strong"].as_bool().unwrap_or(false) {
+                    strong_text(ui, text, wrap);
+                } else if node["muted"].as_bool().unwrap_or(false) {
+                    let ink = ui.theme().text.alpha(0.75);
+                    if wrap {
+                        ui.rich_label(&fabric_ui::RichText::new().text(text).color(ink));
+                    } else {
+                        ui.colored_label(ink, text);
+                    }
+                } else {
+                    ui.wrapped_label(text);
+                }
+            }
+            "markdown" => self.markdown_ui(ui, node, path),
+            "badge" => {
+                crate::widgets::badge(ui, text, theme(&node["theme"]).unwrap_or("secondary"));
+            }
+            "link" => {
+                let ink = ui.theme().text;
+                if text_link(ui, text, ink, false, false).clicked() {
+                    runs.push(Run { action: node["action"].clone(), form: None, ctx, trigger: path.to_string() });
+                }
+                self.note_ui(ui, path);
+            }
+            "button" => self.button_ui(ui, node, path, ctx, runs),
+            "properties" => self.properties_ui(ui, node, path, ctx, form, runs),
+            "table" => self.table_ui(ui, node, path, ctx, runs),
+            "select" => {
+                let r = ui.add_enabled(!self.running, |ui| crate::widgets::select_pill(ui, text, theme(&node["theme"])));
+                if r.clicked() {
+                    self.notes.remove(path);
+                    self.running = true;
+                    self.busy = Some(path.to_string());
+                    let options = node["options"].clone();
+                    let request = json!({ "page": self.page, "pageParams": self.params, "action": options["id"], "params": options["params"].as_object().cloned().unwrap_or_default(), "form": {} });
+                    let (owner, anchor, current, pick) = (path.to_string(), r.rect, text.to_string(), Pick::Select(node["action"].clone(), ctx));
+                    self.call("plugin_action", json!({ "id": self.plugin, "request": request }), move |result| Some(Incoming::Options { result, owner, anchor, current, pick }));
+                }
+                self.note_ui(ui, path);
+            }
+            "clip" => {
+                let (shown, tip) = clip(text, node["max"].as_u64().unwrap_or(30) as usize, node["tip"].as_u64().unwrap_or(100) as usize);
+                let opens = !node["action"].is_null() && (tip.is_some() || node["always"].as_bool().unwrap_or(false));
+                // On one line, as the web page's `.plugin-clip` (white-space: nowrap): in the text's colour, a
+                // theme's tint and bold, or dimmed when muted; dotted underneath when it opens all of it
+                let tint = theme(&node["theme"]).and_then(|t| tinted(ui, t));
+                let ink = match tint {
+                    Some(c) => c,
+                    None if node["muted"].as_bool().unwrap_or(false) => ui.theme().text.alpha(0.75),
+                    None => ui.theme().text,
+                };
+                let r = if opens {
+                    text_link(ui, &shown, ink, true, tint.is_some())
+                } else if tint.is_some() {
+                    let r = crate::widgets::strong(ui, &shown);
+                    let at = r.rect;
+                    // (Bold in the tint: drawn over in its colour)
+                    let g = ui.layout_text(&shown, ui.theme().text_size, None);
+                    if g.size.x <= at.width() {
+                        ui.paint_galley(at.min, &g, ink);
+                        ui.paint_galley(at.min + vec2(0.6, 0.0), &g, ink);
+                    }
+                    r
+                } else {
+                    ui.colored_label(ink, &shown)
+                };
+                if let Some(tip) = &tip {
+                    ui.tooltip(&r, tip);
+                }
+                if opens && r.clicked() {
+                    runs.push(Run { action: node["action"].clone(), form: None, ctx, trigger: path.to_string() });
+                }
+                self.note_ui(ui, path);
+            }
+            "section" => {
+                let key = node["key"].as_str().unwrap_or_default();
+                let fallback = node["open"].as_bool().unwrap_or(false);
+                let open = self.saved_open(key, fallback);
+                let title = node["title"].as_str().unwrap_or_default();
+                let header = format!("{} {title}", if open { "▾" } else { "▸" });
+                // As the web page's `.plugin-section`: a box with a faint border, its summary the title in bold with
+                // the subtitle dimmed after it, clicked to open or close it
+                let clear = ui.theme().panel_bg.alpha(0.0);
+                let ((), _) = crate::widgets::bordered(ui, clear, None, |ui| {
+                    let r = ui.horizontal_wrapped(|ui| {
+                        let ink = ui.theme().strong_text;
+                        let r = text_link(ui, &header, ink, false, true);
+                        if let Some(sub) = node["subtitle"].as_str() {
+                            let dim = ui.theme().text.alpha(0.75);
+                            ui.colored_label(dim, sub);
+                        }
+                        r
+                    });
+                    if r.clicked() {
+                        self.save_section(key, json!(!open));
+                    }
+                    if open {
+                        ui.add_space(GAP);
+                        self.children_ui(ui, &node["children"], path, ctx, form, runs);
+                    }
+                });
+            }
+            "panel" => {
+                let key = format!("panel:{}", node["key"].as_str().unwrap_or_default());
+                if self.saved_open(&key, node["open"].as_bool().unwrap_or(false)) {
+                    self.children_ui(ui, &node["children"], path, ctx, form, runs);
+                }
+            }
+            "inputs" => {
+                let into = form.map(String::from).unwrap_or_else(|| path.to_string());
+                let fields = node["fields"].as_array().cloned().unwrap_or_default();
+                let mut at = 0;
+                while at < fields.len() {
+                    // Each run of choices as framed boxes side by side, as the web page's `.plugin-inputs` lays them
+                    // out: at least 14em wide each, a row's boxes sharing its width, wrapping onto more rows
+                    let run = fields[at..].iter().take_while(|f| f["kind"] == "multiselect").count();
+                    if run == 0 {
+                        self.field_ui(ui, &fields[at], &into, ctx);
+                        at += 1;
+                        continue;
+                    }
+                    self.choice_boxes_ui(ui, &fields[at..at + run], &into, ctx);
+                    at += run;
+                }
+            }
+            "form" => self.form_ui(ui, node, path, ctx, runs),
+            "reorder" => self.reorder_ui(ui, node, path, ctx, runs),
+            "notice" => {
+                crate::widgets::alert(ui, text, theme(&node["theme"]).unwrap_or("info"), false);
+            }
+            "empty" => {
+                // As the web page's `.plugin-empty`: italic, dimmed
+                let ink = ui.theme().text.alpha(0.75);
+                ui.rich_label(&fabric_ui::RichText::new().italic(text).color(ink));
+            }
+            other => {
+                ui.weak(&format!("(This version of Task Proxy cannot show \"{other}\".)"));
+            }
+        }
+    }
+
+    /// Labels and values as the web page's `.plugin-properties` grid: each label in bold, in a column as wide as the
+    /// longest (at least 8em, at most two fifths of the width), its value beside it an em along, rows half an em
+    /// apart. A label with `edit` switches its value and its editor when clicked.
+    fn properties_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, form: Option<&str>, runs: &mut Vec<Run>) {
+        let items = node["items"].as_array().cloned().unwrap_or_default();
+        let t = ui.theme().clone();
+        let width = ui.available_width();
+        let gap = t.text_size;
+        let longest = items.iter().map(|i| ui.layout_text(i["label"].as_str().unwrap_or_default(), t.text_size, None).size.x.ceil() + 1.6).fold(0.0, f32::max);
+        let label_w = longest.max(t.text_size * 8.0).min((width * 0.4).max(0.0)).floor();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                ui.add_space((t.text_size * 0.5 - t.item_spacing.y).max(0.0));
+            }
+            let at = format!("{path}/{i}");
+            let label = item["label"].as_str().unwrap_or_default();
+            let editing = self.editing.contains(&at);
+            let top = ui.cursor();
+            let (switched, label_bottom) = {
+                let mut c = ui.child_ui(Rect::from_min_size(top, vec2(label_w, 1e5)), fabric_ui::Direction::Vertical);
+                let switched = if item["edit"].is_null() {
+                    strong_text(&mut c, label, true);
+                    false
+                } else {
+                    let ink = c.theme().strong_text;
+                    let r = text_link(&mut c, label, ink, false, true);
+                    c.tooltip(&r, &format!("Edit {label}"));
+                    r.clicked()
+                };
+                (switched, c.used_rect().max.y)
+            };
+            if switched {
+                if editing {
+                    self.editing.remove(&at);
+                } else {
+                    self.editing.insert(at.clone());
+                }
+            }
+            let value_bottom = {
+                let mut c = ui.child_ui(Rect::from_min_max(vec2(top.x + label_w + gap, top.y), vec2(top.x + width.max(label_w + gap), top.y + 1e5)), fabric_ui::Direction::Vertical);
+                if editing {
+                    self.node_ui(&mut c, &item["edit"], &format!("{at}/edit"), ctx, form, runs);
+                } else {
+                    self.node_ui(&mut c, &item["value"], &format!("{at}/value"), ctx, form, runs);
+                }
+                c.used_rect().max.y
+            };
+            ui.allocate(vec2(width, (label_bottom.max(value_bottom) - top.y).max(0.0)));
+        }
+    }
+
+    fn button_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>) {
+        let action = &node["action"];
+        let label = action["label"].as_str().unwrap_or_default();
+        let busy = self.busy.as_deref() == Some(path);
+        let r = if let Some(on) = node["on"].as_bool() {
+            let mut value = on;
+            let r = ui.add_enabled(!self.running, |ui| ui.toggle(&mut value, label));
+            r.clicked() || r.changed()
+        } else {
+            let is_toggle = action["host"]["type"] == "toggle";
+            let pressed = is_toggle && {
+                let key = format!("panel:{}", action["host"]["key"].as_str().unwrap_or_default());
+                let fallback = self.panel_defaults(ctx).get(&key).copied().unwrap_or(false);
+                self.saved_open(&key, fallback)
+            };
+            let theme_name = if pressed { "primary" } else { theme(&node["theme"]).unwrap_or("secondary") };
+            let text = if busy { "Loading Content" } else { label };
+            // The icon inside the button, before its text, as a `webui-button` with a `start-icon`
+            let r = ui.add_enabled(!self.running, |ui| match action["icon"].as_str() {
+                Some(icon) => crate::widgets::icon_button(ui, icon, text, theme_name),
+                None => crate::widgets::button(ui, text, theme_name),
+            });
+            r.clicked()
+        };
+        if r {
+            runs.push(Run { action: action.clone(), form: None, ctx, trigger: path.to_string() });
+        }
+        self.note_ui(ui, path);
+    }
+
+    fn markdown_ui(&mut self, ui: &mut Ui, node: &Value, path: &str) {
+        let text = node["text"].as_str().unwrap_or_default().to_string();
+        if node["toggle"].as_bool().unwrap_or(false) {
+            let raw = self.raw.contains(path);
+            // At the right, above the text, as the web page's `.plugin-markdown-mode`
+            let label = if raw { "Show rendered" } else { "Show raw" };
+            let t = ui.theme().clone();
+            let g = ui.layout_text(label, t.text_size, None);
+            let (start, width) = (ui.cursor(), ui.available_width());
+            let w = (g.size.x.ceil() + 1.0).min(width);
+            let clicked = {
+                let mut c = ui.child_ui(Rect::from_min_size(vec2(start.x + width - w, start.y), vec2(w, g.size.y)), fabric_ui::Direction::Vertical);
+                text_link(&mut c, label, t.text, false, false).clicked()
+            };
+            ui.allocate(vec2(width, g.size.y));
+            if clicked {
+                if raw {
+                    self.raw.remove(path);
+                } else {
+                    self.raw.insert(path.to_string());
+                }
+            }
+            if raw {
+                let bg = ui.theme().code_bg;
+                ui.frame(bg, 6.0, |ui| ui.wrapped_label(&text));
+                return;
+            }
+        }
+        // Images come only from the node's own data URIs, each drawn where its line is
+        let image_line = regex::Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").expect("pattern");
+        let images = node["images"].as_object().cloned().unwrap_or_default();
+        let allowed = regex::Regex::new(r"(?i)^data:image/(png|jpe?g|gif|webp|bmp|avif);base64,[a-z0-9+/=]+$").expect("pattern");
+        let mut chunk = String::new();
+        for line in text.lines() {
+            if image_line.is_match(line) {
+                let rest = image_line.replace_all(line, "");
+                if !chunk.trim().is_empty() {
+                    self.follow_links(ui, &chunk);
+                }
+                chunk.clear();
+                for found in image_line.captures_iter(line) {
+                    let alt = found[1].to_string();
+                    if let Some(uri) = images.get(&found[2]).and_then(Value::as_str).filter(|u| allowed.is_match(u)) {
+                        self.image_ui(ui, uri, &alt);
+                    }
+                }
+                if !rest.trim().is_empty() {
+                    chunk.push_str(&rest);
+                    chunk.push('\n');
+                }
+            } else {
+                chunk.push_str(line);
+                chunk.push('\n');
+            }
+        }
+        if !chunk.trim().is_empty() {
+            self.follow_links(ui, &chunk);
+        }
+    }
+
+    /// Markdown, its links opened in the browser (web addresses only).
+    fn follow_links(&mut self, ui: &mut Ui, text: &str) {
+        if let Some(url) = crate::webui_md::markdown_ui(ui, text)
+            && (url.starts_with("https://") || url.starts_with("http://"))
+        {
+            self.call("open_url", json!({ "url": url }), |_| None);
+        }
+    }
+
+    /// An image from a data URI, decoded off the window's thread; larger while hovered, and opened in a dialog
+    /// (where it can be copied) when clicked.
+    fn image_ui(&mut self, ui: &mut Ui, uri: &str, alt: &str) {
+        if !self.images.contains_key(uri) {
+            self.images.insert(uri.to_string(), Image::Decoding);
+            let (inbox, wake, uri) = (self.inbox.clone(), self.wake.clone(), uri.to_string());
+            taskproxy::app::spawn_blocking(move || {
+                let decoded = uri.split_once(',').and_then(|(_, data)| base64::engine::general_purpose::STANDARD.decode(data).ok()).and_then(|bytes| fabric_ui::images::decode(&bytes).ok());
+                if let Ok(mut i) = inbox.lock() {
+                    i.push(Incoming::Image(uri, decoded));
+                }
+                wake();
+            });
+        }
+        if let Some(Image::Decoded(_)) = self.images.get(uri)
+            && let Some(Image::Decoded(image)) = self.images.remove(uri)
+        {
+            let (w, h) = (image.width as f32, image.height as f32);
+            let shown = match ui.ctx().load_image(image.width, image.height, image.rgba) {
+                Some(texture) => Image::Shown { texture, width: w, height: h },
+                None => Image::Failed,
+            };
+            self.images.insert(uri.to_string(), shown);
+        }
+        match self.images.get(uri) {
+            Some(Image::Shown { texture, width, height }) => {
+                let scale = (160.0 / height).min(ui.available_width() / width).min(1.0);
+                let r = ui.image_labeled(*texture, vec2(width * scale, height * scale), if alt.is_empty() { "Image" } else { alt });
+                let r = ui.interact(r.rect, ui.make_id(("plugin-image", uri.len(), alt)), Sense::CLICK);
+                ui.tooltip(&r, "Open the image larger");
+                if r.clicked() {
+                    self.large = Some((uri.to_string(), alt.to_string()));
+                    self.notes.remove("large-image");
+                }
+            }
+            Some(Image::Failed) => {}
+            _ => {
+                ui.weak("Loading image…");
+            }
+        }
+    }
+
+    fn table_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>) {
+        let columns = node["columns"].as_array().cloned().unwrap_or_default();
+        let rows = node["rows"].as_array().cloned().unwrap_or_default();
+        if columns.is_empty() {
+            return;
+        }
+        let theme_now = ui.theme().clone();
+        // The web table's cell padding (0.4em 0.6em)
+        let pad = vec2((theme_now.text_size * 0.6).round(), (theme_now.text_size * 0.4).round());
+        let angled = node["angled"].as_bool().unwrap_or(false);
+        // Each column as wide as its widest title or value (`node_width`: rounded up with room to spare, as a cell
+        // a hair narrower than its text wrapped it, in some frames and not others as the table moved by fractions of
+        // a point), and at most 360 points
+        let widths: Vec<f32> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                // (Angled titles lean over their columns, so a column is only as wide as its values)
+                let mut w = if angled { 0.0 } else { ui.layout_text(&format!("{} ▲", title_of(c)), theme_now.text_size, None).size.x.ceil() + 1.6 };
+                for row in &rows {
+                    w = w.max(node_width(ui, &row["cells"][i]));
+                }
+                (w + pad.x * 2.0).min(360.0)
+            })
+            .collect();
+        // Across the width it has, as the web page's table (width: 100%), the room left shared by the columns in
+        // proportion; wider than the room, it scrolls sideways, its columns keeping their widths
+        let room = ui.available_width();
+        let width: f32 = widths.iter().sum();
+        if width > room {
+            ui.side_scroll_area(("plugin-table", path), width, |ui| self.table_body(ui, node, path, ctx, runs, &widths, angled, pad));
+        } else {
+            let grow = if width > 0.0 && room.is_finite() { room / width } else { 1.0 };
+            let wide: Vec<f32> = widths.iter().map(|w| (w * grow).floor()).collect();
+            self.table_body(ui, node, path, ctx, runs, &wide, angled, pad);
+        }
+        self.note_ui(ui, path);
+    }
+
+    /// A table's header and rows, its columns `widths` wide, each cell `pad` inside its edges.
+    #[allow(clippy::too_many_arguments)]
+    fn table_body(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>, widths: &[f32], angled: bool, pad: fabric_ui::Vec2) {
+        let columns = node["columns"].as_array().cloned().unwrap_or_default();
+        let rows = node["rows"].as_array().cloned().unwrap_or_default();
+        let theme_now = ui.theme().clone();
+        let start = ui.cursor();
+        let width: f32 = widths.iter().sum();
+        // Each cell's bottom border, as the web table's (`currentColor` 15%)
+        let rule = theme_now.text.alpha(0.15);
+        // Header: the titles in bold, as a `th`; a sortable one underlined while hovered, a button to a screen reader
+        let titles: Vec<String> = columns
+            .iter()
+            .map(|c| {
+                format!("{}{}", title_of(c), match c["sort"].as_str() {
+                    Some("asc") => " ▲",
+                    Some("desc") => " ▼",
+                    _ => "",
+                })
+            })
+            .collect();
+        let lean = std::f32::consts::FRAC_PI_4;
+        let line = ui.layout_text("Ag", theme_now.text_size, None).size.y;
+        let header_h = if angled {
+            // As tall as the longest title leaned at 45 degrees
+            let longest = titles.iter().map(|t| ui.layout_text(t, theme_now.text_size, None).size.x).fold(0.0, f32::max);
+            (longest + theme_now.text_size) * lean.sin() + 8.0
+        } else {
+            line + pad.y * 2.0
+        };
+        let header = Rect::from_min_size(start, vec2(width, header_h));
+        ui.allocate(vec2(width, header_h));
+        let mut x = start.x;
+        for (i, c) in columns.iter().enumerate() {
+            let rect = Rect::from_min_size(vec2(x, start.y), vec2(widths[i], header_h));
+            let title = &titles[i];
+            let sortable = c["action"].is_object();
+            let hit = ui.interact(rect, ui.make_id(("plugin-title", path, i)), if sortable { Sense::CLICK } else { Sense::HOVER });
+            let ink = theme_now.strong_text;
+            let g = ui.layout_text(title, theme_now.text_size, None);
+            if angled {
+                // Leaned up and to the right from the foot of its column, clicked anywhere over it
+                let foot = vec2(rect.min.x + widths[i] / 2.0 - g.size.y * 0.35, rect.max.y - 4.0 - g.size.y * lean.cos());
+                ui.paint_galley_turned(foot, &g, ink, -lean);
+                ui.paint_galley_turned(foot + vec2(0.6, 0.0), &g, ink, -lean);
+            } else {
+                let room = (widths[i] - pad.x * 2.0).max(0.0);
+                let (g, cut) = if g.size.x > room + 0.5 { ui.layout_text_fitted(title, theme_now.text_size, room) } else { (g, false) };
+                let at = vec2(rect.min.x + pad.x, rect.min.y + pad.y);
+                ui.paint_galley(at, &g, ink);
+                ui.paint_galley(at + vec2(0.6, 0.0), &g, ink);
+                if sortable && hit.hovered {
+                    ui.paint_rect(Rect::from_min_size(vec2(at.x, at.y + g.size.y - 1.0), vec2(g.size.x + 0.6, 1.0)), ink, 0.0);
+                }
+                if cut {
+                    ui.tooltip(&hit, title);
+                }
+            }
+            if sortable && hit.hovered {
+                ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+            }
+            ui.access(&hit, if sortable { fabric_ui::Role::Button } else { fabric_ui::Role::Label }, title);
+            if sortable && hit.clicked() {
+                runs.push(Run { action: c["action"].clone(), form: None, ctx, trigger: path.to_string() });
+            }
+            x += widths[i];
+        }
+        ui.paint_rect(Rect::from_min_size(vec2(header.min.x, header.max.y - 1.0), vec2(width, 1.0)), rule, 0.0);
+        // The page beside shows a row: the one whose action (or first link's) has its every param
+        let shown_params: Vec<(String, Value)> = self.side.as_ref().map(|s| s.params.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+        let (active, _) = crate::widgets::active(ui);
+        for (r, row) in rows.iter().enumerate() {
+            let at = format!("{path}/r{r}");
+            let top = ui.cursor().y;
+            let h = self.row_heights.get(&at).copied().unwrap_or(line + pad.y * 2.0);
+            let rect = Rect::from_min_size(vec2(start.x, top), vec2(width, h));
+            let clickable = row["action"].is_object();
+            let id = ui.make_id(("plugin-row", &at));
+            let hit = if clickable { Some(ui.interact(rect, id, Sense::CLICK)) } else { None };
+            let opens = if row["action"].is_object() { row["action"]["params"].clone() } else { row["cells"].as_array().into_iter().flatten().find(|c| c["type"] == "link").map(|c| c["action"]["params"].clone()).unwrap_or(Value::Null) };
+            let current = !shown_params.is_empty() && shown_params.iter().all(|(k, v)| value_text(&opens[k]) == value_text(v));
+            // As the web table's rows: every second one striped, a themed one tinted over its stripe, the one shown
+            // beside in the active colour with a bar down its left, a clickable one shaded while hovered
+            if r % 2 == 1 {
+                ui.paint_rect(rect, theme_now.text.alpha(0.05), 0.0);
+            }
+            if let Some(t) = theme(&row["theme"]).and_then(|t| crate::widgets::color(ui, t)) {
+                ui.paint_rect(rect, t.alpha(0.22), 0.0);
+            }
+            if current {
+                ui.paint_rect(rect, active.alpha(0.22), 0.0);
+                ui.paint_rect(Rect::from_min_size(rect.min, vec2(4.0, rect.height())), active, 0.0);
+            } else if hit.as_ref().is_some_and(|h| h.hovered) {
+                ui.paint_rect(rect, theme_now.text.alpha(0.08), 0.0);
+            }
+            if hit.as_ref().is_some_and(|h| h.hovered) {
+                ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+            }
+            let before = runs.len();
+            let mut x = start.x;
+            let mut tallest: f32 = line;
+            self.in_cell = true;
+            for (i, cell) in row["cells"].as_array().into_iter().flatten().enumerate().take(widths.len()) {
+                let rect = Rect::from_min_max(vec2(x + pad.x, top + pad.y), vec2(x + widths[i] - pad.x, top + 1e5));
+                let mut c = ui.child_ui(rect, fabric_ui::Direction::Vertical);
+                self.node_ui(&mut c, cell, &format!("{at}/{i}"), ctx, None, runs);
+                tallest = tallest.max(c.used_rect().height());
+                drop(c);
+                x += widths[i];
+            }
+            self.in_cell = false;
+            let measured = tallest + pad.y * 2.0;
+            if (measured - h).abs() > 0.5 {
+                self.row_heights.insert(at.clone(), measured);
+                (self.wake)();
+            }
+            ui.paint_rect(Rect::from_min_size(vec2(start.x, top + measured - 1.0), vec2(width, 1.0)), rule, 0.0);
+            ui.allocate(vec2(width, measured));
+            if let Some(hit) = hit
+                && hit.clicked()
+                && runs.len() == before
+            {
+                runs.push(Run { action: row["action"].clone(), form: None, ctx, trigger: path.to_string() });
+            }
+        }
+    }
+
+    /// One field of a form, its value kept in the form's state.
+    fn field_ui(&mut self, ui: &mut Ui, field: &Value, form: &str, ctx: Ctx) {
+        let name = field["name"].as_str().unwrap_or_default().to_string();
+        let label = field["label"].as_str().unwrap_or_default();
+        let help = field["help"].as_str().unwrap_or_default();
+        let placeholder = field["placeholder"].as_str().unwrap_or(label);
+        let kind = field["kind"].as_str().unwrap_or("text");
+        let state = self.forms.entry(form.to_string()).or_default();
+        if !state.drawn.contains_key(&name) {
+            let start = match kind {
+                "checkbox" => json!(field["value"] == true || field["value"] == "true"),
+                "multiselect" => json!(field["value"].as_array().cloned().unwrap_or_default().iter().map(value_text).collect::<Vec<_>>()),
+                "select" => {
+                    let v = value_text(&field["value"]);
+                    json!(if v.is_empty() { field["options"][0]["value"].as_str().map(String::from).unwrap_or_else(|| value_text(&field["options"][0]["value"])) } else { v })
+                }
+                "hidden" => field["value"].clone(),
+                _ => json!(value_text(&field["value"])),
+            };
+            state.drawn.insert(name.clone(), start.clone());
+            state.values.insert(name.clone(), start);
+            if field["suggest"].is_object() {
+                state.drawn.insert(format!("{name}.suggest"), field["suggest"].clone());
+            }
+        }
+        let value = state.values.entry(name.clone()).or_insert(Value::Null);
+        match kind {
+            "hidden" => {}
+            "checkbox" => {
+                let mut on = value.as_bool().unwrap_or(false);
+                let r = ui.checkbox(&mut on, label);
+                if r.changed() {
+                    *value = json!(on);
+                }
+                if !help.is_empty() {
+                    ui.tooltip(&r, help);
+                }
+            }
+            "multiselect" => {
+                ui.label(label);
+                let mut chosen: Vec<String> = value.as_array().into_iter().flatten().map(value_text).collect();
+                for option in field["options"].as_array().into_iter().flatten() {
+                    let v = value_text(&option["value"]);
+                    let mut on = chosen.contains(&v);
+                    if ui.checkbox(&mut on, option["label"].as_str().unwrap_or_default()).changed() {
+                        chosen.retain(|c| *c != v);
+                        if on {
+                            chosen.push(v);
+                        }
+                    }
+                }
+                *value = json!(chosen);
+            }
+            "select" => {
+                let options: Vec<(String, String)> = field["options"].as_array().into_iter().flatten().map(|o| (value_text(&o["value"]), o["label"].as_str().unwrap_or_default().to_string())).collect();
+                let labels: Vec<&str> = options.iter().map(|o| o.1.as_str()).collect();
+                let mut at = options.iter().position(|o| Some(o.0.as_str()) == value.as_str()).unwrap_or(0);
+                let r = crate::widgets::select(ui, label, &mut at, &labels);
+                if r.changed() && let Some(o) = options.get(at) {
+                    *value = json!(o.0);
+                }
+                if !help.is_empty() {
+                    ui.tooltip(&r, help);
+                }
+            }
+            _ => {
+                let mut text = value.as_str().map(String::from).unwrap_or_else(|| value_text(value));
+                // A one-line field as `webui-input-text`: its label before it, the input across the rest of the row
+                let r = match kind {
+                    "textarea" => {
+                        if !label.is_empty() {
+                            ui.label(label);
+                        }
+                        ui.text_edit_multiline(&mut text, placeholder, 4)
+                    }
+                    _ if label.is_empty() => {
+                        if kind == "password" { ui.secret_edit(&mut text, placeholder) } else { ui.text_edit(&mut text, placeholder) }
+                    }
+                    _ => crate::widgets::text_field(ui, label, &mut text, placeholder, kind == "password"),
+                };
+                let changed = r.changed();
+                *value = json!(text);
+                if !help.is_empty() {
+                    ui.small(help);
+                }
+                if changed && field["suggest"].is_object() {
+                    match mention_query(&text) {
+                        Some((_, query)) => self.mention_due = Some((Instant::now(), form.to_string(), name.clone(), query, r.rect)),
+                        None => {
+                            self.mention_due = None;
+                            if self.menu.as_ref().is_some_and(|m| m.owner == format!("{form}/{name}")) {
+                                self.menu = None;
+                            }
+                        }
+                    }
+                }
+                let _ = ctx;
+            }
+        }
+    }
+
+    /// What a form sends: its fields' values, and each mention field's mentions still written in it.
+    fn form_values(&self, form: &str) -> Map<String, Value> {
+        let Some(state) = self.forms.get(form) else { return Map::new() };
+        let mut values: Map<String, Value> = state.values.iter().filter(|(k, _)| !k.ends_with(".suggest")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (field, picked) in &state.mentions {
+            let text = values.get(field).and_then(Value::as_str).unwrap_or_default().to_string();
+            let used: Map<String, Value> = picked.iter().filter(|(written, _)| text.contains(written.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+            values.insert(format!("{field}.mentions"), Value::Object(used));
+        }
+        for (key, v) in &state.drawn {
+            if key.ends_with(".suggest") && !state.mentions.contains_key(key.trim_end_matches(".suggest")) {
+                values.insert(format!("{}.mentions", key.trim_end_matches(".suggest")), json!({}));
+            }
+            let _ = v;
+        }
+        values
+    }
+
+    /// Sets of choices as framed boxes, wrapping: at least 14em wide, the boxes in a row sharing its width.
+    fn choice_boxes_ui(&mut self, ui: &mut Ui, fields: &[Value], form: &str, ctx: Ctx) {
+        let theme = ui.theme().clone();
+        let (gap, pad) = (theme.item_spacing.x.max(8.0), 8.0);
+        let least = theme.text_size * 14.0;
+        let width = ui.available_width();
+        let per_row = (((width + gap) / (least + gap)).floor() as usize).max(1);
+        let start = ui.cursor();
+        let mut y = start.y;
+        for row in fields.chunks(per_row) {
+            let each = (width - gap * (row.len() as f32 - 1.0)) / row.len() as f32;
+            let mut bottom = y;
+            for (i, field) in row.iter().enumerate() {
+                let min = fabric_ui::vec2(start.x + i as f32 * (each + gap), y);
+                let inner = fabric_ui::Rect::from_min_size(min + fabric_ui::vec2(pad, pad), fabric_ui::vec2((each - pad * 2.0).max(0.0), 100_000.0));
+                let mut boxed = ui.child_ui(inner, fabric_ui::Direction::Vertical);
+                self.field_ui(&mut boxed, field, form, ctx);
+                let used = boxed.used_rect().max.y.max(inner.min.y);
+                let frame = fabric_ui::Rect::from_min_max(min, fabric_ui::vec2(min.x + each, used + pad));
+                ui.paint_stroke(frame, theme.text.alpha(0.2), theme.radius * 2.0, 1.0);
+                bottom = bottom.max(frame.max.y);
+            }
+            y = bottom + gap;
+        }
+        ui.reserve(fabric_ui::Rect::from_min_max(start, fabric_ui::vec2(start.x + width, (y - gap).max(start.y))));
+    }
+
+    fn form_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>) {
+        let fields = node["fields"].as_array().cloned().unwrap_or_default();
+        let shown: Vec<&Value> = fields.iter().filter(|f| f["kind"] != "hidden").collect();
+        let extra = node["buttons"].as_array().is_some_and(|b| !b.is_empty()) || node["children"].as_array().is_some_and(|c| !c.is_empty());
+        let inline = node["inline"].as_bool().unwrap_or(false) || (!extra && shown.len() <= 1 && !shown.iter().any(|f| matches!(f["kind"].as_str(), Some("textarea" | "multiselect" | "checkbox")) || f["suggest"].is_object()));
+        let mut submit_clicked = false;
+        let mut cancel_clicked = false;
+        let changed = {
+            let state = self.forms.get(path);
+            state.is_some_and(|s| s.values.iter().any(|(k, v)| !k.ends_with(".suggest") && s.drawn.get(k).is_some_and(|d| d != v)))
+        };
+        let submit = if changed && node["changed"].is_object() { node["changed"].clone() } else { node["submit"].clone() };
+        let label = submit["label"].as_str().unwrap_or("Submit").to_string();
+        let busy = self.busy.as_deref() == Some(path);
+        if inline {
+            // One line, as the web page's inline form: the field (its label, then the input across the width left)
+            // and then its buttons, the submit last, at the right; the buttons under the field, still at the right,
+            // where the line has too little room for the field
+            let t = ui.theme().clone();
+            let sp = t.item_spacing.x;
+            let buttons = node["buttons"].as_array().cloned().unwrap_or_default();
+            let submit_text = if busy { String::from("Loading Content") } else { label.clone() };
+            let cancel_text = node["cancel"]["label"].as_str().unwrap_or("Cancel").to_string();
+            let submit_action = match submit["icon"].as_str() {
+                Some(icon) => crate::widgets::Action::icon(&submit_text, icon, "primary"),
+                None => crate::widgets::Action::new(&submit_text, "primary"),
+            };
+            let mut parts: Vec<f32> = buttons.iter().map(|b| node_width(ui, b)).collect();
+            if node["cancel"].is_object() {
+                parts.push(crate::widgets::Action::new(&cancel_text, "secondary").width(ui).ceil());
+            }
+            parts.push(submit_action.width(ui).ceil());
+            let right_w = parts.iter().sum::<f32>() + sp * parts.len().saturating_sub(1) as f32;
+            let width = ui.available_width();
+            let fields_w = width - right_w - GAP;
+            let one_line = fields_w >= t.text_size * 12.0;
+            let start = ui.cursor();
+            let fields_bottom = {
+                let mut c = ui.child_ui(Rect::from_min_size(start, vec2(if one_line { fields_w } else { width }, 1e5)), fabric_ui::Direction::Vertical);
+                for field in &fields {
+                    self.field_ui(&mut c, field, path, ctx);
+                }
+                c.used_rect().max.y.max(start.y)
+            };
+            let h = crate::widgets::button_height(ui);
+            let at = if one_line { vec2(start.x + width - right_w, start.y + ((fields_bottom - start.y) - h).max(0.0) / 2.0) } else { vec2(start.x + (width - right_w).max(0.0), fields_bottom + GAP) };
+            let bottom = {
+                let mut c = ui.child_ui(Rect::from_min_size(at, vec2(right_w.min(width), 1e5)), fabric_ui::Direction::Horizontal { wrap: true });
+                for (i, button) in buttons.iter().enumerate() {
+                    self.node_ui(&mut c, button, &format!("{path}/b{i}"), ctx, Some(path), runs);
+                }
+                if node["cancel"].is_object() && crate::widgets::button(&mut c, &cancel_text, "secondary").clicked() {
+                    cancel_clicked = true;
+                }
+                let running = self.running;
+                let r = c.add_enabled(!running, |ui| match submit["icon"].as_str() {
+                    Some(icon) => crate::widgets::icon_button(ui, icon, &submit_text, "primary"),
+                    None => crate::widgets::button(ui, &submit_text, "primary"),
+                });
+                submit_clicked |= r.clicked();
+                c.used_rect().max.y.max(fields_bottom)
+            };
+            ui.allocate(vec2(width, (bottom - start.y).max(0.0)));
+        } else {
+            // The form's cancel and its buttons, then its submit, last: in the form's own footer, the cancel at its left
+            // edge and the submit at its right (Erik's standard)
+            for field in &fields {
+                self.field_ui(ui, field, path, ctx);
+            }
+            let submit_text = if busy { String::from("Loading Content") } else { label.clone() };
+            let submit_action = match submit["icon"].as_str() {
+                Some(icon) => crate::widgets::Action::icon(&submit_text, icon, "primary"),
+                None => crate::widgets::Action::new(&submit_text, "primary"),
+            }
+            .enabled(!self.running);
+            let this = &mut *self;
+            let left = |ui: &mut Ui| {
+                let mut cancelled = false;
+                if let Some(cancel) = node["cancel"].as_object() {
+                    cancelled = crate::widgets::button(ui, cancel.get("label").and_then(Value::as_str).unwrap_or("Cancel"), "secondary").clicked();
+                }
+                for (i, button) in node["buttons"].as_array().into_iter().flatten().enumerate() {
+                    this.node_ui(ui, button, &format!("{path}/b{i}"), ctx, Some(path), runs);
+                }
+                cancelled
+            };
+            let (cancelled, r) = crate::widgets::action_row(ui, left, &[submit_action]);
+            cancel_clicked |= cancelled;
+            submit_clicked |= r[0].clicked();
+        }
+        self.note_ui(ui, path);
+        self.children_ui(ui, &node["children"], &format!("{path}/c"), ctx, Some(path), runs);
+        // Enter in a one-line field sends the form, as the web form's submit does
+        let entered = inline && ui.consume_plain_key(fabric_ui::Key::Enter) && self.forms.contains_key(path);
+        if submit_clicked || entered {
+            let values = self.form_values(path);
+            let all = fields.iter().cloned().chain(collect_fields(&node["children"]));
+            let missing = all.into_iter().find(|f| f["required"].as_bool().unwrap_or(false) && f["kind"] != "checkbox" && value_text(values.get(f["name"].as_str().unwrap_or_default()).unwrap_or(&Value::Null)).trim().is_empty());
+            if let Some(missing) = missing {
+                let name = missing["label"].as_str().filter(|l| !l.is_empty()).or(missing["name"].as_str()).unwrap_or_default();
+                self.notes.insert(path.to_string(), (format!("{name} is required."), "warning"));
+            } else {
+                runs.push(Run { action: submit, form: Some(values), ctx, trigger: path.to_string() });
+            }
+        }
+        if cancel_clicked {
+            runs.push(Run { action: node["cancel"].clone(), form: None, ctx, trigger: path.to_string() });
+        }
+    }
+
+    /// Items put in order by dragging their handles, or with Alt+Up and Alt+Down on a focused one, as the web
+    /// page's `webui-reorder`. Once the order settles (quick moves sent as one) its action runs with the ids as
+    /// `order`, and the item moved keeps focus when the plugin draws the list again.
+    fn reorder_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>) {
+        let _ = runs;
+        let items = node["items"].as_array().cloned().unwrap_or_default();
+        let given: Vec<String> = items.iter().map(|i| value_text(&i["id"])).collect();
+        // The order as moved here, until the plugin draws the list again
+        let mut order = self.reorders.get(path).filter(|o| { let mut a = (*o).clone(); let mut b = given.clone(); a.sort(); b.sort(); a == b }).cloned().unwrap_or_else(|| given.clone());
+        let mut moved: Option<(usize, usize)> = None;
+        let theme_now = ui.theme().clone();
+        let alt = fabric_ui::Modifiers { alt: true, ..fabric_ui::Modifiers::NONE };
+        for (pos, id) in order.iter().enumerate() {
+            let Some(item) = items.iter().find(|i| value_text(&i["id"]) == *id) else { continue };
+            let label = item["children"].as_array().into_iter().flatten().find(|c| c["type"] == "text").and_then(|c| c["text"].as_str()).map(String::from).unwrap_or_else(|| id.clone());
+            let row_start = ui.cursor();
+            let width = ui.available_width();
+            ui.horizontal_wrapped(|ui| {
+                let side = theme_now.row_height;
+                let rect = ui.allocate(vec2(side * 0.8, side));
+                let hid = ui.make_id(("plugin-reorder", path, id.as_str()));
+                let r = ui.interact(rect, hid, Sense::CLICK);
+                let g = ui.layout_text("⠿", theme_now.text_size * 1.2, None);
+                let ink = if r.hovered || r.has_focus { theme_now.accent } else { theme_now.text };
+                ui.paint_galley(vec2(rect.center().x - g.size.x / 2.0, rect.center().y - g.size.y / 2.0), &g, ink);
+                ui.access(&r, fabric_ui::Role::Button, &format!("{label}. Drag, or press Alt+Up or Alt+Down, to move it."));
+                ui.tooltip(&r, "Drag, or press Alt+Up or Alt+Down, to move");
+                if self.refocus.as_deref() == Some(id.as_str()) {
+                    self.refocus = None;
+                    ui.ctx().request_focus(hid);
+                }
+                ui.drag_source(&r, Reordering(path.to_string(), pos));
+                if r.has_focus {
+                    if pos > 0 && ui.shortcut(alt, fabric_ui::Key::Up) {
+                        moved = Some((pos, pos - 1));
+                    } else if pos + 1 < order.len() && ui.shortcut(alt, fabric_ui::Key::Down) {
+                        moved = Some((pos, pos + 1));
+                    }
+                }
+                self.children_ui(ui, &item["children"], &format!("{path}/{id}"), ctx, None, runs);
+            });
+            let row = Rect::from_min_max(row_start, vec2(row_start.x + width, ui.cursor().y));
+            if let Some(Reordering(list, from)) = ui.drop_target::<Reordering>(row)
+                && list == path
+                && from != pos
+            {
+                moved = Some((from, pos));
+            }
+        }
+        if let Some((from, to)) = moved {
+            let id = order.remove(from);
+            order.insert(to, id.clone());
+            self.refocus = Some(id);
+            self.reorders.insert(path.to_string(), order.clone());
+            self.reorder_due = Some((Instant::now(), path.to_string(), node["action"].clone(), ctx, given));
+        }
+        self.note_ui(ui, path);
+    }
+
+    /// Sends a list's new order once moves have paused (400 ms), and not while another action runs.
+    fn send_reorder(&mut self, runs: &mut Vec<Run>) {
+        let Some((at, path, action, ctx, drawn)) = self.reorder_due.clone() else { return };
+        let wait = Duration::from_millis(400);
+        if at.elapsed() < wait || self.running {
+            let wake = self.wake.clone();
+            let left = wait.saturating_sub(at.elapsed()).max(Duration::from_millis(20));
+            taskproxy::app::spawn(async move {
+                tokio::time::sleep(left).await;
+                wake();
+            });
+            return;
+        }
+        self.reorder_due = None;
+        let order = self.reorders.get(&path).cloned().unwrap_or_default();
+        if order == drawn {
+            return;
+        }
+        let mut form = Map::new();
+        form.insert(String::from("order"), json!(order));
+        runs.push(Run { action, form: Some(form), ctx, trigger: path });
+    }
+}
+
+/// A Reorder list's item being dragged: the list's path, and where the item is in it.
+struct Reordering(String, usize);
+
+/// A value as the text a field or param holds.
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plugin's page is titled with the plugin's name, then the page's, as the web page handler titles it.
+    #[test]
+    fn a_plugin_page_is_titled_by_its_plugin_then_its_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::NativeHost::default());
+        let mut page = PluginPage::new(app, Arc::new(|| {}));
+        page.plugin = String::from("jira");
+        page.page = String::from("issues");
+        page.info = Some(json!({ "manifest": { "name": "Jira", "pages": [{ "id": "issues", "name": "My Issues" }] } }));
+        assert_eq!(page.title(), (String::from("Jira"), String::from("My Issues")));
+    }
+
+    #[test]
+    fn a_plugin_pages_address_carries_its_params_and_reads_back() {
+        let mut params = Map::new();
+        params.insert(String::from("q"), json!("a b&c"));
+        params.insert(String::from("n"), json!(3));
+        params.insert(String::from("empty"), json!(""));
+        let url = page_url("jira", "issues", &params);
+        assert!(url.starts_with("/plugin/jira/issues?"));
+        assert!(!url.contains("empty"));
+        let (plugin, page, back) = parse_url(&url).unwrap();
+        assert_eq!((plugin.as_str(), page.as_str()), ("jira", "issues"));
+        assert_eq!(back["q"], json!("a b&c"));
+        assert_eq!(back["n"], json!("3"));
+        assert_eq!(parse_url("/files"), None);
+        assert_eq!(page_url("my plugin", "a/b", &Map::new()), "/plugin/my%20plugin/a%2Fb");
+        assert_eq!(parse_url("/plugin/my%20plugin/a%2Fb").unwrap().0, "my plugin");
+    }
+
+    #[test]
+    fn the_nav_lists_the_pages_of_plugins_set_up_for_the_project_only() {
+        let list = json!([
+            { "id": "jira", "enabled": true, "configured": true, "manifest": { "id": "jira", "name": "Jira", "icon": "jira", "pages": [{ "id": "issues", "name": "Issues" }, { "id": "issue", "name": "Issue", "hidden": true }, { "id": "boards", "name": "Boards", "icon": "table" }] } },
+            { "id": "off", "enabled": false, "configured": true, "manifest": { "id": "off", "name": "Off", "pages": [{ "id": "a", "name": "A" }] } },
+            { "id": "unset", "enabled": true, "configured": false, "manifest": { "id": "unset", "name": "Unset", "pages": [{ "id": "a", "name": "A" }] } },
+        ]);
+        let nav = plugin_nav(&list);
+        assert_eq!(nav.len(), 1);
+        assert_eq!(nav[0].name, "Jira");
+        let pages: Vec<(&str, &str, Option<&str>)> = nav[0].children.iter().map(|c| (c.name.as_str(), c.icon.as_str(), c.url.as_deref())).collect();
+        assert_eq!(pages, vec![("Issues", "jira", Some("/plugin/jira/issues")), ("Boards", "table", Some("/plugin/jira/boards"))]);
+    }
+
+    #[test]
+    fn clips_mentions_and_fields_read_as_the_web_page_reads_them() {
+        assert_eq!(clip("short", 30, 100), (String::from("short"), None));
+        let (shown, tip) = clip("a long piece of text that goes on", 6, 10);
+        assert_eq!(shown, "a long...");
+        assert_eq!(tip.as_deref(), Some("a long pie..."));
+        assert_eq!(mention_query("Hi @Ja"), Some((3, String::from("Ja"))));
+        assert_eq!(mention_query("(@Jane D"), Some((1, String::from("Jane D"))));
+        assert_eq!(mention_query("mail@host"), None);
+        let children = json!([{ "type": "stack", "children": [{ "type": "inputs", "fields": [{ "name": "a" }] }] }, { "type": "form", "fields": [{ "name": "b" }], "children": [{ "type": "inputs", "fields": [{ "name": "c" }] }] }]);
+        let names: Vec<Value> = collect_fields(&children).iter().map(|f| f["name"].clone()).collect();
+        assert_eq!(names, vec![json!("a")]);
+        assert_eq!(theme(&json!("danger")), Some("danger"));
+        assert_eq!(theme(&json!("<b>")), None);
+    }
+
+    #[tokio::test]
+    async fn an_answer_says_its_message_by_the_button_or_in_the_alerts_and_moves_where_it_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let mut page = PluginPage::new(app, Arc::new(|| {}));
+        page.plugin = String::from("jira");
+        page.page = String::from("issues");
+        page.apply(json!({ "message": { "text": "Saved", "theme": "success" } }), Ctx::Page, "p/0");
+        assert_eq!(page.notes.get("p/0"), Some(&(String::from("Saved"), "success")));
+        page.apply(json!({ "message": { "text": "Moved" }, "navigate": { "page": "issue", "params": { "key": "A-1" } } }), Ctx::Page, "p/1");
+        assert_eq!(page.asks.alerts, vec![(String::from("Moved"), String::from("info"))]);
+        assert_eq!(page.asks.navigate.as_deref(), Some("/plugin/jira/issue?key=A-1"));
+        page.apply(json!({ "dialog": { "title": "Edit", "ui": { "type": "text", "text": "hi" } } }), Ctx::Page, "p/2");
+        assert_eq!(page.dialog.as_ref().map(|d| d.0.as_str()), Some("Edit"));
+        page.apply(json!({ "closeDialog": true }), Ctx::Dialog, "d/0");
+        assert!(page.dialog.is_none());
+        page.apply(json!({ "ui": { "type": "empty", "text": "Nothing" } }), Ctx::Page, "p/3");
+        assert_eq!(page.shown, Some(Ok(json!({ "type": "empty", "text": "Nothing" }))));
+    }
+
+    /// A table wider than its pane keeps its columns' widths, so no cell is drawn over the next column's, and the
+    /// columns past the pane scroll into view sideways (squeezed to fit, cells overlapped).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_wider_than_its_pane_scrolls_sideways_and_its_cells_never_overlap() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("jira");
+            page.page = String::from("issues");
+            let link = |key: &str| json!({ "type": "link", "text": key, "action": { "id": "open", "params": { "key": key } } });
+            page.shown = Some(Ok(json!({ "type": "table", "columns": ["Key", "Summary", "Status", "Sprint"], "rows": [
+                { "cells": [link("ATL-142"), { "type": "text", "text": "Show CI status on the dashboard" }, { "type": "select", "text": "In Progress", "options": { "id": "cell.options" }, "action": { "id": "cell.set" } }, { "type": "text", "text": "Atlas Sprint 14" }] },
+            ] })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, &mut plugins);
+        });
+        harness.set_size(vec2(300.0, 400.0)).step();
+        harness.step();
+        let (key, status) = (harness.get(Role::Link, "ATL-142").rect, harness.get(Role::Button, "In Progress ▾").rect);
+        let summary = harness.get_label("Show CI status on the dashboard").rect;
+        assert!(key.max.x <= summary.min.x && summary.max.x <= status.min.x, "cells overlap: {key:?} {summary:?} {status:?}");
+        let sprint = harness.get_label("Atlas Sprint 14").rect;
+        assert!(sprint.min.x > 300.0, "past the pane to start with: {sprint:?}");
+        for _ in 0..20 {
+            harness.scroll_at(vec2(150.0, 60.0), vec2(-80.0, 0.0));
+        }
+        assert!(harness.get_label("Atlas Sprint 14").rect.max.x <= 300.0, "scrolled into view");
+    }
+
+    /// A table's columns are as wide as their values, so a date stays on one line in every frame, wherever the table
+    /// is drawn (a pane resized or scrolled sideways puts it at another fraction of a point), and its rows keep their
+    /// height: a column a hair too narrow wrapped the date, doubling its row in some frames and not others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tables_dates_stay_on_one_line_and_its_rows_keep_their_height_frame_after_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        let dates = ["2026-12-03 22:50", "2026-11-28 09:05", "2026-12-01 17:41", "2026-10-30 11:11"];
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("jira");
+            page.page = String::from("issues");
+            let rows: Vec<Value> = dates
+                .iter()
+                .enumerate()
+                .map(|(i, date)| {
+                    json!({ "cells": [
+                        { "type": "link", "text": format!("IR-89{i}5"), "action": { "id": "open", "params": { "key": format!("IR-89{i}5") } } },
+                        { "type": "clip", "text": "Development", "max": 30, "action": { "id": "cell.open" } },
+                        { "type": "clip", "text": date, "muted": true, "max": 30, "action": { "id": "cell.open" } },
+                        { "type": "text", "text": "Sam Lee" },
+                    ] })
+                })
+                .collect();
+            page.shown = Some(Ok(json!({ "type": "table", "columns": ["Key", "Summary", "Updated", "Assignee"], "rows": rows })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        // Where the page is drawn, moved by a fraction of a point each frame
+        let shift = std::rc::Rc::new(std::cell::Cell::new(0.0f32));
+        let at = shift.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let size = ui.max_rect().size();
+            let mut c = ui.child_ui(Rect::from_min_size(vec2(at.get(), 0.0), size), fabric_ui::Direction::Vertical);
+            drawn.borrow_mut().ui(&mut c, &mut plugins);
+        });
+        harness.set_size(vec2(1000.0, 600.0)).step();
+        let line = harness.get_label("Development").rect.height();
+        let mut heights = Vec::new();
+        for frame in 0..60 {
+            shift.set(frame as f32 * 0.173 + 13.0);
+            harness.step();
+            for date in dates {
+                let h = harness.get_label(date).rect.height();
+                assert!(h <= line + 0.5, "{date} wrapped in frame {frame}: {h} tall, a line is {line}");
+            }
+            heights.push(page.borrow().row_heights.values().copied().fold(0.0, f32::max));
+        }
+        assert!(heights.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5), "the rows changed height between frames: {heights:?}");
+    }
+
+    /// As the web page lays an issue out: each property's label beside its value, a one-field form on one line with
+    /// its buttons after the field and the submit last, and a cell's links side by side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn labels_sit_beside_their_values_and_a_fields_buttons_and_a_cells_links_stay_on_its_line() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("jira");
+            page.page = String::from("issue");
+            page.shown = Some(Ok(json!({ "type": "stack", "children": [
+                { "type": "form", "inline": true, "fields": [{ "name": "name", "label": "Branch name", "kind": "text", "value": "IR-8925-development" }],
+                  "buttons": [{ "type": "button", "theme": "secondary", "action": { "id": "branches.open", "label": "Branch format", "icon": "gear" } }],
+                  "submit": { "id": "branch.create", "label": "Create branch" } },
+                { "type": "form", "fields": [{ "name": "transition", "label": "Move to", "kind": "select", "options": [{ "value": "1", "label": "Done" }] }], "submit": { "id": "move", "label": "Move" } },
+                { "type": "properties", "items": [
+                    { "label": "Status", "value": { "type": "select", "text": "Backlog", "options": { "id": "cell.options" }, "action": { "id": "cell.set" } } },
+                    { "label": "Reporter", "value": { "type": "text", "text": "Priya Shah" } },
+                ] },
+                { "type": "table", "columns": ["View", ""], "rows": [{ "cells": [{ "type": "text", "text": "Team view" }, { "type": "row", "children": [
+                    { "type": "link", "text": "Edit", "action": { "id": "views.edit" } }, { "type": "link", "text": "Delete", "action": { "id": "views.delete" } },
+                ] }] }] },
+            ] })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, &mut plugins);
+        });
+        harness.set_size(vec2(900.0, 700.0)).step();
+        harness.step();
+        let same_line = |a: Rect, b: Rect| a.min.y < b.max.y && b.min.y < a.max.y;
+        let field = harness.get(Role::TextInput, "Branch name").rect;
+        let (format, create) = (harness.get(Role::Button, "Branch format").rect, harness.get(Role::Button, "Create branch").rect);
+        assert!(same_line(field, format) && same_line(field, create), "the field and its buttons on one line: {field:?} {format:?} {create:?}");
+        assert!(field.max.x <= format.min.x && format.max.x <= create.min.x, "the field, then its buttons, the submit last: {field:?} {format:?} {create:?}");
+        let (pick, move_to) = (harness.get(Role::ComboBox, "Move to").rect, harness.get(Role::Button, "Move").rect);
+        assert!(same_line(pick, move_to) && pick.max.x <= move_to.min.x, "the select, then its button: {pick:?} {move_to:?}");
+        let (status, value) = (harness.get_label("Status").rect, harness.get(Role::Button, "Backlog ▾").rect);
+        assert!(same_line(status, value) && status.max.x <= value.min.x, "a label beside its value: {status:?} {value:?}");
+        let (reporter, who) = (harness.get_label("Reporter").rect, harness.get_label("Priya Shah").rect);
+        assert!(same_line(reporter, who) && reporter.max.x <= who.min.x && who.min.x >= value.min.x - 0.5, "values in one column: {reporter:?} {who:?}");
+        let (edit, delete) = (harness.get(Role::Link, "Edit").rect, harness.get(Role::Link, "Delete").rect);
+        assert!(same_line(edit, delete) && edit.max.x <= delete.min.x, "a cell's links side by side: {edit:?} {delete:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_required_field_left_empty_is_said_by_the_button_and_a_section_opens_and_stays_open() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("jira");
+            page.page = String::from("issues");
+            page.shown = Some(Ok(json!({ "type": "stack", "children": [
+                { "type": "form", "fields": [{ "name": "summary", "label": "Summary", "kind": "text", "required": true }], "submit": { "id": "create", "label": "Create" } },
+                { "type": "section", "key": "more", "title": "More", "children": [{ "type": "text", "text": "Hidden part" }] },
+            ] })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, &mut plugins);
+        });
+        harness.set_size(vec2(900.0, 700.0)).step();
+        harness.click(Role::Button, "Create").step();
+        assert!(harness.query(Role::Button, "Create").is_some());
+        assert_eq!(page.borrow().notes.get("p/0").map(|n| n.0.as_str()), Some("Summary is required."));
+        assert!(harness.tree().find(Role::Label, "Hidden part").is_none(), "a section starts closed");
+        harness.click_label("▸ More").step();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while taskproxy::shell_view::app_value(&app, SECTIONS_KEY)["jira"]["more"] != json!(true) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("kept open");
+        harness.step();
+        assert!(harness.get_label("Hidden part").label == "Hidden part");
+    }
+}

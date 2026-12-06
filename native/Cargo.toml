@@ -1,0 +1,110 @@
+# Task Proxy: its window, drawn with Fabric UI, running the services (services/), for this computer and for remote
+# browsers, which show its screens through the remote viewer TaskProxy.com serves.
+#
+# A member of the repository's workspace (its Cargo.toml), whose git-ignored .cargo/config.toml can point it at local
+# Fabric checkouts (see the Native App page); without one, their crates come from crates.io.
+[package]
+name = "taskproxy-native"
+version = "0.4.0"
+description = "Stoic Dreams Task Proxy"
+license = "MIT OR Apache-2.0"
+repository = "https://www.github.com/StoicDreams/TaskProxyApp"
+edition = "2024"
+publish = false
+
+
+# The bundles the release workflow makes with cargo-packager (`cargo packager --release` here): an AppImage and a deb
+# on Linux, an NSIS installer on Windows, and an .app and a dmg on macOS. The workflow signs the updater's files
+# itself (tools/sign-update).
+[package.metadata.packager]
+product-name = "Task Proxy"
+identifier = "com.stoic-dreams.task-proxy"
+publisher = "Stoic Dreams"
+authors = ["Stoic Dreams"]
+copyright = "2026 Stoic Dreams"
+category = "DeveloperTool"
+description = "Dev Doc/Script/Workflow Organizer"
+long-description = "Developer tool for organizing developer documentation, scripts, and workflows"
+homepage = "https://www.taskproxy.com"
+# (The workspace's target folder, beside native/: cargo-packager runs in native/)
+out-dir = "../target/packages"
+binaries-dir = "../target/release"
+binaries = [{ path = "taskproxy-native", main = true }]
+icons = ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+resources = [{ src = "THIRD-PARTY-NOTICES.txt", target = "THIRD-PARTY-NOTICES.txt" }]
+
+[package.metadata.packager.windows]
+# Signs the app and its installer with Azure Trusted Signing (the EV_AZURE_ secrets)
+sign-command = "pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File packaging/sign-windows.ps1 %1"
+digest-algorithm = "SHA256"
+allow-downgrades = false
+
+[package.metadata.packager.nsis]
+install-mode = "currentUser"
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+[package.metadata.packager.deb]
+# The isolated web view (wry) and the window (GTK); sound is loaded when played (ALSA)
+depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libasound2"]
+
+[[bin]]
+name = "taskproxy-native"
+path = "src/main.rs"
+
+[dependencies]
+# The services: everything the app does, without its window.
+taskproxy = { path = "../services" }
+# intl: right-to-left text, Arabic, colour emoji and the system's fonts, as Task Proxy needs.
+fabric_ui = { version = "0.1", features = ["intl", "winit", "images", "themes"] }
+# Sound played in Files (WAV, FLAC and Ogg Vorbis so far)
+fabric_media = { version = "0.1", default-features = false, features = ["wav", "flac", "ogg", "vorbis", "opus", "mp3", "mp4", "matroska", "vp8", "vp9", "av1", "output"] }
+# Website loops encoded as Faryn's recordings are (the `record` feature)
+fabric_recorder = { version = "0.1", optional = true }
+wry = "0.57"
+serde_json = "1"
+tokio = { version = "1.44", features = ["full"] }
+base64 = "0.23"
+url = "2"
+# The desktop's folder and save dialogs, and its notifications.
+rfd = "0.15"
+notify-rust = "4"
+open = "5.4"
+# The terminal emulator behind the native Terminals: it reads what scripts print, and Fabric UI draws its screen.
+alacritty_terminal = "0.26"
+# The Task Manager's "matches pattern" rules, as the web one's RegExp.
+regex = "1"
+# Times shown in this computer's time zone (Remote Connections' browsers and activity).
+chrono = "0.4"
+uuid = { version = "1.16", features = ["v4"] }
+
+# The winit window, for Windows and macOS, and on Linux with --backend winit (X11 only), so it's built and checked
+# there too.
+winit = "0.30"
+wgpu = "29.0"
+pollster = "0.4"
+
+# For `--snapshot` (snapshot.rs): a data folder of its own, and a project remembered without saving the list.
+tempfile = { version = "3", optional = true }
+
+[features]
+# `taskproxy-native --snapshot <file.ppm>`: draws the window headless.
+snapshot = ["dep:tempfile", "taskproxy/test-support"]
+# `taskproxy-native --record <folder>`: records TaskProxy.com's loops from the native app (needs ffmpeg).
+record = ["snapshot", "dep:fabric_recorder"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fabric_gtk = "0.1"
+# The tray icon's StatusNotifierItem over D-Bus (tray.rs), as the app's other crates already build it.
+zbus = "5"
+
+[target.'cfg(windows)'.dependencies]
+# The tray icon (tray.rs), the version the services already build.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# (The demo's test checks its remotes as the app reads them: libgit2, as the services crate builds it)
+git2 = { version = "0.19", features = ["vendored-openssl"] }
+tempfile = "3"
+taskproxy = { path = "../services", features = ["test-support"] }

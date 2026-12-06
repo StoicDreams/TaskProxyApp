@@ -1,0 +1,1682 @@
+//! A project's pages drawn natively (the Native UI Plan's Phase 3b), as the web page handler draws them: the page's
+//! top bar (Add, Import, Export, Write with AI, then Revert while there are changes and Save at the right), a warning
+//! while there are unsaved changes, then each segment (dragged by its Edit button: dimmed where it was, a dashed line
+//! where it lands), then the bottom bar (Add, Revert, Save). Leaving with unsaved changes asks first (`ask_to_leave`,
+//! from `Shell::go`). Each segment with its tools down its left (Edit, and Revert once it changed), shown
+//! as markdown or edited beside its preview, and each PowerShell block with Copy and Run. Pages are read and written
+//! in the page format (`page_format`: front matter, `<!-- segment -->`), and unsaved changes are kept with the project
+//! as the web one keeps them (`_pageDrafts`), so either app picks up where the other left off.
+
+use fabric_ui::{Color, Direction, Rect, Role, Sense, Ui, vec2};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+use taskproxy::services::page_format::{self, Page};
+
+#[path = "pages_ai.rs"]
+mod ai_write;
+#[path = "pages_bar.rs"]
+mod bar;
+
+/// How long typing pauses before the draft is kept.
+const DRAFT_DELAY: Duration = Duration::from_millis(400);
+/// What a segment can be, as the web segment's switch names them.
+pub const TYPES: [&str; 8] = ["Segment", "H1", "H2", "H3", "H4", "H5", "H6", "Line Break"];
+
+/// A segment's type: 0 a segment, 1 to 6 a heading of that level, 7 a line break; and its text without its marks,
+/// as it was typed (a space or line at its end kept while it's edited: the page format trims segments when it's
+/// written).
+pub fn kind_of(segment: &str) -> (usize, String) {
+    let trimmed = segment.trim();
+    if trimmed == "---" {
+        return (7, String::new());
+    }
+    if !trimmed.contains('\n') {
+        let start = segment.trim_start();
+        let hashes = start.chars().take_while(|c| *c == '#').count();
+        // (A heading with no text yet is its marks alone: a segment just made one)
+        let rest = &start[hashes..];
+        if (1..=6).contains(&hashes) && (rest.trim().is_empty() || rest.starts_with([' ', '\t'])) {
+            return (hashes, rest.trim_start().to_string());
+        }
+    }
+    (0, segment.to_string())
+}
+
+/// A segment's markdown from its type and text (a heading's first line).
+pub fn segment_of(kind: usize, text: &str) -> String {
+    match kind {
+        1..=6 => format!("{} {}", "#".repeat(kind), text.lines().next().unwrap_or_default().trim_start()),
+        7 => String::from("---"),
+        _ => text.to_string(),
+    }
+}
+
+/// A segment as the web page handler keeps one in a draft: a heading as it is, a line break as `<webui-line>`, and
+/// anything else in `<webui-page-segment>` tags.
+pub fn web_segment(segment: &str) -> String {
+    match kind_of(segment).0 {
+        1..=6 => segment.trim().to_string(),
+        7 => String::from("<webui-line></webui-line>"),
+        _ => format!("<webui-page-segment>\n\n{}\n\n</webui-page-segment>", segment.trim()),
+    }
+}
+
+/// A draft's segment, in the web page handler's form, as a segment of the page format.
+pub fn from_web_segment(md: &str) -> String {
+    let trimmed = md.trim();
+    if trimmed.eq_ignore_ascii_case("<webui-line></webui-line>") {
+        return String::from("---");
+    }
+    if let Some(inner) = trimmed.strip_prefix("<webui-page-segment>").and_then(|rest| rest.strip_suffix("</webui-page-segment>")) {
+        return inner.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// A part of a segment: prose, or a fenced code block with its language.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    Prose(String),
+    Code { language: String, code: String, before: String },
+}
+
+/// The last line of `prose` as the web page handler names a block's run by it (`lastText`): tags taken out, then
+/// `#`, `*`, `` ` ``, `_` and `>`, the last line with text left (2026-12-04: a heading's `###` was left in, so the run
+/// had another name than the web app gives it).
+pub fn last_text(prose: &str) -> String {
+    static TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"<[^>]+>").expect("pattern"));
+    let clean: String = TAGS.replace_all(prose, "").chars().filter(|c| !"#*`_>".contains(*c)).collect();
+    clean.trim().lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_string()
+}
+
+/// A segment's prose and fenced code blocks, in order; each block with the last line of prose before it, which the
+/// web one names its run by.
+pub fn parts(segment: &str) -> Vec<Part> {
+    let mut out = Vec::new();
+    let mut prose: Vec<&str> = Vec::new();
+    let mut lines = segment.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        let fence: String = trimmed.chars().take_while(|c| *c == '`' || *c == '~').collect();
+        if fence.len() >= 3 && fence.chars().all(|c| c == fence.chars().next().unwrap_or('`')) {
+            let language = trimmed[fence.len()..].trim().to_lowercase();
+            let mut code = Vec::new();
+            for inner in lines.by_ref() {
+                if inner.trim_start().starts_with(&fence) && inner.trim().chars().all(|c| fence.starts_with(c)) {
+                    break;
+                }
+                code.push(inner);
+            }
+            let before = last_text(&prose.join("\n"));
+            let text = prose.join("\n");
+            if !text.trim().is_empty() {
+                out.push(Part::Prose(text.trim().to_string()));
+            }
+            prose.clear();
+            out.push(Part::Code { language, code: code.join("\n"), before });
+        } else {
+            prose.push(line);
+        }
+    }
+    let text = prose.join("\n");
+    if !text.trim().is_empty() {
+        out.push(Part::Prose(text.trim().to_string()));
+    }
+    out
+}
+
+/// Whether a code block's language is PowerShell, which pages run.
+pub fn runs(language: &str) -> bool {
+    matches!(language, "pwsh" | "powershell" | "ps1" | "ps")
+}
+
+/// The terminal a page's script runs in, as the web page handler names it: project, page and the line before the
+/// block, kept to 50 characters.
+pub fn run_name(project: &str, page: &str, before: &str) -> String {
+    let (mut project, mut page) = (project.to_string(), page.to_string());
+    let join = |a: &str, b: &str| format!("{a}_{b}_{before}");
+    if join(&project, &page).chars().count() > 50 && project.chars().count() > 18 {
+        project = project.chars().take(18).collect();
+    }
+    if join(&project, &page).chars().count() > 50 && page.chars().count() > 18 {
+        page = page.chars().take(18).collect();
+    }
+    join(&project, &page).chars().take(50).collect()
+}
+
+/// The PowerShell variables a script uses (`$name`), in order, as the web page handler finds them: each a page
+/// variable its block's values are sent for. `$null`, `$true`, `$false` and `$_` aren't.
+pub fn script_vars(script: &str) -> Vec<String> {
+    let re = regex::Regex::new(r"\$([a-zA-Z_][a-zA-Z0-9_]*)").expect("pattern");
+    let mut out: Vec<String> = Vec::new();
+    for found in re.captures_iter(script) {
+        let name = found[1].to_string();
+        if ["null", "true", "false", "_"].contains(&name.to_lowercase().as_str()) || out.contains(&name) {
+            continue;
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// A key as its `{PLACEHOLDER}`, as Web UI's `toSnake` then upper case make it (`gitPat` is `GIT_PAT`).
+pub fn token_of(key: &str) -> String {
+    let mut snake = String::new();
+    for c in key.trim().chars() {
+        if c.is_ascii_uppercase() {
+            snake.push('_');
+            snake.push(c.to_ascii_lowercase());
+        } else {
+            snake.push(c);
+        }
+    }
+    let collapsed = regex::Regex::new(r"[-_ ]+").expect("pattern").replace_all(&snake, "_");
+    collapsed.to_uppercase()
+}
+
+/// Prose with its `{PLACEHOLDERS}` filled in from `values` (key, value; earlier ones first), as Web UI fills a
+/// page's: by each key's token, a few passes so values can hold placeholders, a missing value as nothing. The app's
+/// own (`{APP_*}`, `{SESSION_*}`, `{PAGE_PATH}`) are left as written, as `withoutAppTokens` keeps them.
+pub fn fill(text: &str, values: &[(String, Value)]) -> String {
+    if !text.contains('{') {
+        return text.to_string();
+    }
+    let mut tokens: HashMap<String, &Value> = HashMap::new();
+    for (key, value) in values {
+        tokens.entry(token_of(key)).or_insert(value);
+    }
+    let app = regex::Regex::new(r"^(?:(?:APP|SESSION)_[A-Z0-9_]*|PAGE_PATH)$").expect("pattern");
+    let re = regex::Regex::new(r"\{([^{}\s]+)\}").expect("pattern");
+    let mut text = text.to_string();
+    for _ in 0..5 {
+        let mut replaced = false;
+        let next = re
+            .replace_all(&text, |c: &regex::Captures| {
+                let token = &c[1];
+                match tokens.get(token).filter(|_| !app.is_match(token)) {
+                    Some(value) => {
+                        replaced = true;
+                        match value {
+                            Value::Null => String::new(),
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        }
+                    }
+                    None => c[0].to_string(),
+                }
+            })
+            .into_owned();
+        text = next;
+        if !replaced {
+            break;
+        }
+    }
+    text
+}
+
+/// A segment dragged to another place: its place now.
+struct MovingSegment(usize);
+
+/// The warning shown while the page has changes that aren't saved, as the web page's by its Save.
+pub const UNSAVED_NOTE: &str = "This page has changes that aren't saved. They are kept, even when you leave the page, until you save or revert them.";
+
+/// Where a segment dragged onto the segment at `over` lands, from where it was (`from`): before it (`before`, the
+/// pointer over its top half) or after it. None when it stays where it is.
+pub fn drop_place(from: usize, over: usize, before: bool) -> Option<usize> {
+    let to = match (before, from < over) {
+        (true, true) => over - 1,
+        (true, false) => over,
+        (false, true) => over,
+        (false, false) => over + 1,
+    };
+    (to != from).then_some(to)
+}
+
+/// Leaving the page while it has unsaved changes: where to, and whether its changes are being saved first (Save and
+/// Leave), or why they couldn't be.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Leave {
+    pub to: String,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+/// The page as read: its file, what it holds, and what's shown now.
+struct Loaded {
+    id: String,
+    file: String,
+    /// The file's text as read, for the draft's `base`.
+    base: String,
+    saved: Page,
+    now: Page,
+    /// What each segment shown goes back to with its own Revert ("" for one added).
+    segment_saved: Vec<String>,
+}
+
+enum Incoming {
+    Read { id: String, file: String, text: Result<String, String> },
+    Saved { text: String },
+    SaveFailed(String),
+    Preview { script: String, masked: String },
+    Started { id: String, project: String },
+    Note(String, &'static str),
+    AiModels(Result<Vec<crate::ai::AiModel>, String>),
+    Written { id: String, result: Result<String, String> },
+    Trusted(usize),
+    Imported { body: String, before: bool, name: String },
+    ImportSaved { text: String, name: String },
+    PageWritten { id: String, result: Result<String, String> },
+}
+
+/// A code block's tokens, line by line: each a length and a class.
+type LineTokens = Vec<Vec<(u32, u16)>>;
+
+pub struct Pages {
+    app: AppCtx,
+    inbox: Arc<Mutex<Vec<Incoming>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    loaded: Option<Loaded>,
+    /// The page asked for, while it's read.
+    asked: Option<String>,
+    /// Segments being edited.
+    pub editing: BTreeSet<usize>,
+    /// What the bar's last action did.
+    pub note: Option<(String, &'static str)>,
+    /// A script waiting for the project to be trusted, which the user is asked first (its text, the line before it,
+    /// and its place), as the web page asks before running a script from a project not trusted yet.
+    pub ask_trust: Option<(String, String, usize)>,
+    draft_changed: Option<Instant>,
+    /// Scripts filled with their values and masked, by the script.
+    previews: HashMap<String, String>,
+    asked_previews: BTreeSet<String>,
+    /// Code blocks' tokens, by their language and text.
+    tokens: HashMap<(String, String), LineTokens>,
+    /// A script just started: its run's terminal and project, for Terminals to show.
+    pub started: Option<(String, String)>,
+    /// The title and subtitle are being edited.
+    pub editing_title: bool,
+    /// A page of the app a link in the page went to, for the shell to show.
+    pub follow: Option<String>,
+    /// A segment just moved by the keys, whose Edit button keeps focus.
+    focus_segment: Option<usize>,
+    /// The page's own variables' values, set in Variables' Page scope (or by the page's front matter), for its
+    /// scripts and placeholders; gone when another page opens, as the web page's are.
+    pub values: BTreeMap<String, String>,
+    /// Write with AI for the segment edited.
+    pub ai: ai_write::AiState,
+    /// The page bar's Import, Export and Write with AI.
+    pub bar: bar::BarState,
+    /// Websites in the page, in isolated web views.
+    pub sites: crate::site_view::Sites,
+    /// The project the page shown is in (its id), which keeps its unsaved changes.
+    project: Option<String>,
+    /// A segment's Delete pressed, done once every segment is drawn (the list can't change while it's drawn).
+    delete: Option<usize>,
+    /// The page bar's Revert pressed: whether to discard the changes is asked first.
+    ask_revert: bool,
+    /// Leaving the page while it has unsaved changes, asked about first (Unsaved Changes).
+    pub leave: Option<Leave>,
+    /// A page to go to that was chosen in Unsaved Changes, which goes without asking again.
+    leave_approved: Option<String>,
+}
+
+impl Pages {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Pages {
+        Pages {
+            ask_trust: None,
+            app,
+            inbox: Arc::default(),
+            wake,
+            loaded: None,
+            asked: None,
+            editing: BTreeSet::new(),
+            note: None,
+            draft_changed: None,
+            previews: HashMap::new(),
+            asked_previews: BTreeSet::new(),
+            tokens: HashMap::new(),
+            started: None,
+            editing_title: false,
+            follow: None,
+            focus_segment: None,
+            values: BTreeMap::new(),
+            ai: ai_write::AiState::default(),
+            bar: bar::BarState::default(),
+            sites: crate::site_view::Sites::default(),
+            project: None,
+            delete: None,
+            ask_revert: false,
+            leave: None,
+            leave_approved: None,
+        }
+    }
+
+    /// Shows a page of `segments` whose file has `saved`, in the project open now, without reading a file.
+    #[cfg(test)]
+    pub fn show_for_test(&mut self, saved: Vec<String>, segments: Vec<String>) {
+        let page = Page { segments: saved.clone(), ..Page::default() };
+        let now = Page { segments, ..Page::default() };
+        self.loaded = Some(Loaded { id: String::from("p"), file: String::from(".taskproxy/pages/p.md"), base: String::new(), saved: page, now, segment_saved: saved });
+        self.project = self.open_project_id();
+    }
+
+    /// The open project's id.
+    fn open_project_id(&self) -> Option<String> {
+        taskproxy::shell_view::open_project(&self.app).map(|p| p.id)
+    }
+
+    /// Whether going to `path` waits for the Unsaved Changes question: the page has changes that aren't saved, in the
+    /// project still open (a project closed or another opened leaves its page as it is), and `path` wasn't chosen in
+    /// that question already. Asks it when so.
+    pub fn ask_to_leave(&mut self, path: &str) -> bool {
+        if self.leave_approved.as_deref() == Some(path) {
+            self.leave_approved = None;
+            return false;
+        }
+        if !self.changed() || self.open_project_id() != self.project {
+            return false;
+        }
+        self.leave = Some(Leave { to: path.to_string(), ..Leave::default() });
+        true
+    }
+
+    fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
+        let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
+        taskproxy::app::spawn(async move {
+            let result = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
+                Err(err) => Err(err),
+            };
+            if let Some(item) = then(result)
+                && let Ok(mut inbox) = inbox.lock()
+            {
+                inbox.push(item);
+            }
+            wake();
+        });
+    }
+
+    /// Shows the page `id` (a project page's route without its `/`), read from its file.
+    pub fn open(&mut self, id: &str) {
+        if self.loaded.as_ref().is_some_and(|l| l.id == id) || self.asked.as_deref() == Some(id) {
+            return;
+        }
+        self.keep_draft();
+        self.values.clear();
+        self.asked = Some(id.to_string());
+        self.editing.clear();
+        self.editing_title = false;
+        self.note = None;
+        let (id, file) = (id.to_string(), format!(".taskproxy/pages/{id}.md"));
+        self.call("get_project_file", json!({ "filePath": file }), move |result| {
+            Some(Incoming::Read { id, file, text: result.map(|v| v.as_str().unwrap_or_default().to_string()) })
+        });
+    }
+
+    /// The page's variables and their values, as the web page lists them for Variables: its front matter's own
+    /// fields, its scripts' `$variables`, and the project's and global variables its text names as `{PLACEHOLDERS}`.
+    pub fn variables(&self) -> Vec<(String, String)> {
+        let Some(loaded) = &self.loaded else { return Vec::new() };
+        let mut names: Vec<String> = loaded.now.fields.iter().map(|(k, _)| k.clone()).collect();
+        let text = loaded.now.segments.join("\n\n");
+        for segment in &loaded.now.segments {
+            for part in parts(segment) {
+                if let Part::Code { language, code, .. } = part
+                    && runs(&language)
+                {
+                    names.extend(script_vars(&code));
+                }
+            }
+        }
+        let (project, global) = taskproxy::shell_view::variable_values(&self.app);
+        let mut scoped: Vec<&String> = project.keys().chain(global.keys()).collect();
+        scoped.sort();
+        for key in scoped {
+            if text.contains(&format!("{{{}}}", token_of(key))) {
+                names.push(key.clone());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        names.retain(|n| seen.insert(n.clone()));
+        names
+            .into_iter()
+            .map(|name| {
+                let value = self.values.get(&name).cloned().or_else(|| loaded.now.fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())).unwrap_or_default();
+                (name, value)
+            })
+            .collect()
+    }
+
+    /// The page values a script is sent with: those of its `$variables` the page has.
+    fn page_values(&self, script: &str) -> Value {
+        let mut out = serde_json::Map::new();
+        for name in script_vars(script) {
+            let value = self.values.get(&name).cloned().or_else(|| self.loaded.as_ref().and_then(|l| l.now.fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())));
+            if let Some(value) = value {
+                out.insert(name, Value::String(value));
+            }
+        }
+        Value::Object(out)
+    }
+
+    /// Sets one of the page's variables (from Variables' Page scope): its scripts' values are filled again.
+    pub fn set_value(&mut self, key: &str, value: &str) {
+        self.values.insert(key.to_string(), value.to_string());
+        self.previews.clear();
+        self.asked_previews.clear();
+    }
+
+    /// What `{PLACEHOLDERS}` in the page's prose are filled with: the page's values, then the project's, then the
+    /// global ones.
+    fn fill_values(&self) -> Vec<(String, Value)> {
+        let (project, global) = taskproxy::shell_view::variable_values(&self.app);
+        let page_on = taskproxy::shell_view::app_value(&self.app, "app-env-page-enabled") != Value::Bool(false);
+        let mut out: Vec<(String, Value)> = Vec::new();
+        if page_on {
+            if let Some(l) = &self.loaded {
+                out.extend(l.now.fields.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))));
+            }
+            out.splice(0..0, self.values.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))));
+        }
+        let mut project: Vec<(String, Value)> = project.into_iter().collect();
+        project.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut global: Vec<(String, Value)> = global.into_iter().filter(|(k, _)| !k.starts_with("app-") && !k.starts_with("session-")).collect();
+        global.sort_by(|a, b| a.0.cmp(&b.0));
+        out.extend(project);
+        out.extend(global);
+        out
+    }
+
+    /// The page shown: its title and subtitle.
+    pub fn title(&self) -> Option<(String, String)> {
+        self.loaded.as_ref().map(|l| (l.now.title.clone(), l.now.subtitle.clone()))
+    }
+
+    /// Whether the page differs from its file.
+    pub fn changed(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.now != l.saved)
+    }
+
+    fn drafts(&self) -> Value {
+        taskproxy::shell_view::project_value(&self.app, "_pageDrafts").map(|(_, v)| v).unwrap_or(Value::Null)
+    }
+
+    fn receive(&mut self, item: Incoming) {
+        match item {
+            Incoming::Read { id, file, text } => {
+                if self.asked.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                self.asked = None;
+                let text = match text {
+                    Ok(text) => text,
+                    // (A page added to the navigation has no file until it's saved: it opens empty, as the web one's)
+                    Err(err) if err.contains("File not found") => String::new(),
+                    Err(err) => {
+                        self.note = Some((err, "danger"));
+                        String::new()
+                    }
+                };
+                let saved = page_format::parse(&text);
+                let mut now = saved.clone();
+                let mut segment_saved = saved.segments.clone();
+                // Changes kept from before: shown, with what each goes back to
+                let draft = self.drafts()[&id].clone();
+                if let Some(list) = draft["segments"].as_array() {
+                    now.segments = list.iter().map(|s| from_web_segment(s["md"].as_str().unwrap_or_default())).collect();
+                    segment_saved = list.iter().map(|s| from_web_segment(s["saved"].as_str().unwrap_or_default())).collect();
+                    if draft["base"].as_str().is_some_and(|base| base != text) {
+                        self.note = Some((String::from("This page has unsaved changes from before its file changed. Saving them replaces the file as it is now, and Revert shows the file as it is now."), "warning"));
+                    }
+                }
+                self.loaded = Some(Loaded { id, file, base: text, saved, now, segment_saved });
+                self.project = self.open_project_id();
+            }
+            Incoming::Saved { text } => {
+                if let Some(l) = self.loaded.as_mut() {
+                    l.saved = page_format::parse(&text);
+                    l.now = l.saved.clone();
+                    l.segment_saved = l.now.segments.clone();
+                    l.base = text;
+                }
+                self.forget_draft();
+                self.editing.clear();
+                self.note = Some((String::from("Page saved."), "success"));
+                // Save and Leave: saved, so on to where it was going
+                if let Some(leave) = self.leave.take_if(|l| l.saving) {
+                    self.follow = Some(leave.to);
+                }
+            }
+            Incoming::SaveFailed(err) => match self.leave.as_mut().filter(|l| l.saving) {
+                Some(leave) => {
+                    leave.saving = false;
+                    leave.error = Some(err);
+                }
+                None => self.note = Some((err, "danger")),
+            },
+            Incoming::Preview { script, masked } => {
+                self.previews.insert(script, masked);
+            }
+            Incoming::Started { id, project } => self.started = Some((id, project)),
+            Incoming::Note(note, variant) => self.note = Some((note, variant)),
+            Incoming::AiModels(result) => self.ai_models_read(result),
+            Incoming::Written { id, result } => self.written(id, result),
+            Incoming::Trusted(at) => self.trusted_then_write(at),
+            Incoming::Imported { body, before, name } => self.imported(&body, before, &name),
+            Incoming::ImportSaved { text, name } => {
+                self.receive(Incoming::Saved { text });
+                self.note = Some((format!("Imported {name} into this page."), "success"));
+            }
+            Incoming::PageWritten { id, result } => self.page_written(id, result),
+        }
+    }
+
+    /// Keeps the page's changes with the project, as the web page handler keeps them, or forgets them once there are
+    /// none.
+    pub fn keep_draft(&mut self) {
+        self.ai.instructions.flush();
+        self.draft_changed = None;
+        let Some(l) = &self.loaded else { return };
+        if l.now == l.saved {
+            self.forget_draft();
+            return;
+        }
+        let segments: Vec<Value> = l
+            .now
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(at, s)| json!({ "md": web_segment(s), "saved": l.segment_saved.get(at).map(|s| web_segment(s)).unwrap_or_default() }))
+            .collect();
+        let mut drafts = self.drafts();
+        if !drafts.is_object() {
+            drafts = json!({});
+        }
+        drafts[&l.id] = json!({ "segments": segments, "base": l.base });
+        self.patch(json!({ "_pageDrafts": drafts }));
+    }
+
+    fn forget_draft(&mut self) {
+        let Some(l) = &self.loaded else { return };
+        let mut drafts = self.drafts();
+        if let Some(o) = drafts.as_object_mut()
+            && o.remove(&l.id).is_some()
+        {
+            self.patch(json!({ "_pageDrafts": drafts }));
+        }
+    }
+
+    /// The project the page's changes are kept in: its own, while it's the one open (one opened since has drafts of
+    /// its own).
+    fn drafts_project(&self) -> Option<String> {
+        self.open_project_id().filter(|open| self.project.as_ref() == Some(open))
+    }
+
+    fn patch(&self, fields: Value) {
+        let Some(project) = self.drafts_project() else { return };
+        let app = self.app.clone();
+        taskproxy::app::spawn(async move {
+            let patch = json!({ "id": project, "patch": { "set": fields }, "screen": "native-pages" });
+            if let Ok(args) = Args::new(patch) {
+                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
+            }
+        });
+    }
+
+    fn changed_now(&mut self) {
+        self.draft_changed = Some(Instant::now());
+        let wake = self.wake.clone();
+        taskproxy::app::spawn(async move {
+            tokio::time::sleep(DRAFT_DELAY).await;
+            wake();
+        });
+    }
+
+    /// Saves the page to its file.
+    pub fn save(&mut self) {
+        let Some(l) = &self.loaded else { return };
+        let text = page_format::write(&l.now);
+        let saved = text.clone();
+        self.call("save_page_file", json!({ "filePath": l.file, "contents": text }), move |result| {
+            Some(match result {
+                Ok(_) => Incoming::Saved { text: saved },
+                Err(err) => Incoming::SaveFailed(err),
+            })
+        });
+    }
+
+    /// Puts the whole page back as its file has it.
+    pub fn revert(&mut self) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.now = l.saved.clone();
+            l.segment_saved = l.now.segments.clone();
+        }
+        self.editing.clear();
+        self.forget_draft();
+        self.note = None;
+    }
+
+    /// Moves the segment at `from` to `to`, with what it goes back to and whether it's edited.
+    pub fn move_segment(&mut self, from: usize, to: usize) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let count = l.now.segments.len();
+        if from >= count || to >= count || from == to {
+            return;
+        }
+        let segment = l.now.segments.remove(from);
+        l.now.segments.insert(to, segment);
+        if from < l.segment_saved.len() && to < l.segment_saved.len() {
+            let saved = l.segment_saved.remove(from);
+            l.segment_saved.insert(to, saved);
+        }
+        // Each segment edited stays edited where it is now
+        let mut order: Vec<usize> = (0..count).collect();
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        self.editing = order.iter().enumerate().filter(|(_, old)| self.editing.contains(old)).map(|(new, _)| new).collect();
+        self.changed_now();
+    }
+
+    /// Adds a segment being edited: at the start of the page (the top bar's Add), or at its end (the bottom bar's).
+    pub fn add(&mut self, at_start: bool) {
+        if let Some(l) = self.loaded.as_mut() {
+            if at_start {
+                l.now.segments.insert(0, String::new());
+                l.segment_saved.insert(0, String::new());
+                self.editing = self.editing.iter().map(|e| e + 1).collect();
+                self.editing.insert(0);
+            } else {
+                l.now.segments.push(String::new());
+                l.segment_saved.push(String::new());
+                self.editing.insert(l.now.segments.len() - 1);
+            }
+            self.changed_now();
+        }
+    }
+
+    /// Takes the segment at `at` out of the page.
+    fn delete_segment(&mut self, at: usize) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        if at >= l.now.segments.len() {
+            return;
+        }
+        l.now.segments.remove(at);
+        if at < l.segment_saved.len() {
+            l.segment_saved.remove(at);
+        }
+        self.editing = self.editing.iter().filter(|e| **e != at).map(|e| if *e > at { e - 1 } else { *e }).collect();
+        self.changed_now();
+    }
+
+    /// Follows a link in the page: one of the app's pages (`/...`) in the app, a website in the browser.
+    fn link(&mut self, url: &str) {
+        if url.starts_with('/') {
+            self.follow = Some(url.to_string());
+        } else if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
+            self.call("open_url", json!({ "url": url }), |result| result.err().map(|err| Incoming::Note(err, "danger")));
+        }
+    }
+
+    /// Runs a page's script, with its values filled in by the services.
+    fn run(&mut self, script: &str, before: &str, index: usize) {
+        // Page scripts come from the repository, so a project not trusted yet is asked about first
+        let open = taskproxy::shell_view::open_project(&self.app);
+        let trusted = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects");
+        if let Some(open) = &open
+            && !trusted.as_array().is_some_and(|t| t.iter().any(|p| p.as_str() == Some(open.path.as_str())))
+        {
+            self.ask_trust = Some((script.to_string(), before.to_string(), index));
+            return;
+        }
+        self.start_run(script, before, index, None);
+    }
+
+    /// Runs a page script; with `trust`, the project trusted first (that patch sent before the run, which Rust checks).
+    fn start_run(&mut self, script: &str, before: &str, index: usize, trust: Option<Value>) {
+        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.name).unwrap_or_else(|| String::from("Project"));
+        let page = self.loaded.as_ref().map(|l| l.now.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| String::from("Page"));
+        let last = if before.is_empty() { format!("#{index}") } else { before.to_string() };
+        let name = run_name(&project, &page, &last);
+        let args = json!({ "terminalId": name, "script": script, "pageValues": self.page_values(script) });
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let call = |name: &'static str, args: Value| {
+                let app = app.clone();
+                async move { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, Args::new(args)?).await }
+            };
+            if let Some(trusted) = trust
+                && let Err(err) = call("patch_app_data", json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-pages" })).await
+            {
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(Incoming::Note(err, "danger"));
+                }
+                wake();
+                return;
+            }
+            let result = call("run_page_script", args).await;
+            let item = match result {
+                Ok(run) => Incoming::Started {
+                    id: run["id"].as_str().unwrap_or_default().to_string(),
+                    project: run["projectId"].as_str().unwrap_or_default().to_string(),
+                },
+                Err(err) => Incoming::Note(err, "warning"),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(item);
+            }
+            wake();
+        });
+    }
+
+    /// The question before running a script from a project not trusted yet, as the web page's.
+    fn trust_ui(&mut self, ui: &mut Ui) {
+        let Some((script, before, index)) = self.ask_trust.clone() else { return };
+        let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+        let mut open = true;
+        let mut run = false;
+        ui.dialog(&mut open, "Run Script From This Project?", |ui| {
+            ui.wrapped_label(&format!("This script comes from the files in {path} and can do anything your user account can do. Only continue if you trust this project."));
+            let mut shown = script.clone();
+            ui.scroll_area("trust-script", 240.0, |ui| {
+                ui.add_enabled(false, |ui| ui.text_edit_multiline(&mut shown, "The script", 6));
+            });
+            let (cancel, trust) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Trust Project & Run", "primary")]);
+            if cancel {
+                self.ask_trust = None;
+            }
+            if trust[0].clicked() {
+                run = true;
+            }
+        });
+        if !open {
+            self.ask_trust = None;
+        }
+        if run {
+            self.ask_trust = None;
+            let mut trusted = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects").as_array().cloned().unwrap_or_default();
+            trusted.push(Value::String(path));
+            self.start_run(&script, &before, index, Some(Value::Array(trusted)));
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
+        for item in items {
+            self.receive(item);
+        }
+        if self.draft_changed.is_some_and(|at| at.elapsed() >= DRAFT_DELAY) {
+            self.keep_draft();
+        }
+        if self.loaded.is_none() {
+            ui.weak(if self.asked.is_some() { "Reading the page…" } else { "Choose a page." });
+            return;
+        }
+        // The page's top bar: Add and the page's tools at the left, Revert and Save at the right, as the web page's
+        self.page_bar_ui(ui, true);
+        self.bar_dialogs_ui(ui);
+        self.trust_ui(ui);
+        self.revert_ui(ui);
+        self.leave_ui(ui);
+        if crate::ai::is_on(&self.app, "pages") && self.ai.models.is_none() {
+            self.load_ai_models();
+        }
+        if self.changed() {
+            crate::widgets::alert(ui, UNSAVED_NOTE, "warning", false);
+        }
+        if let Some((note, variant)) = self.note.clone()
+            && crate::widgets::alert(ui, &note, variant, true)
+        {
+            self.note = None;
+        }
+        if self.editing_title {
+            self.title_ui(ui);
+        }
+        let screen = std::cell::RefCell::new(&mut *self);
+        ui.scroll_area("page", f32::INFINITY, |ui| {
+            let count = screen.borrow().loaded.as_ref().map_or(0, |l| l.now.segments.len());
+            for at in 0..count {
+                ui.push_id(("segment", at), |ui| screen.borrow_mut().segment_ui(ui, at));
+                ui.add_space(6.0);
+            }
+            // The bottom bar: Add at the left, Revert and Save at the right
+            ui.push_id("bottom-bar", |ui| screen.borrow_mut().page_bar_ui(ui, false));
+        });
+        // (Taken out once every segment is drawn: the list can't change while it's drawn)
+        if let Some(at) = self.delete.take() {
+            self.delete_segment(at);
+        }
+    }
+
+    /// One of the page's bars, as the web page's: Add (at the start of the page from the top bar, at its end from
+    /// the bottom one), the top bar's tools, then at the right Revert (while there are changes) and Save.
+    fn page_bar_ui(&mut self, ui: &mut Ui, top: bool) {
+        let changed = self.changed();
+        let save = crate::widgets::Action::new("Save", "primary").enabled(changed);
+        let actions = if changed { vec![crate::widgets::Action::new("Revert", "warning"), save] } else { vec![save] };
+        let (_, pressed) = crate::widgets::action_row(
+            ui,
+            |ui| {
+                let r = crate::widgets::button(ui, "Add", "secondary");
+                ui.tooltip(&r, if top { "Add a segment at the start of the page" } else { "Add a segment at the end of the page" });
+                if r.clicked() {
+                    self.add(top);
+                }
+                if top {
+                    self.bar_tools_ui(ui);
+                }
+            },
+            &actions,
+        );
+        if changed {
+            ui.tooltip(&pressed[0], "Discard every unsaved change to this page");
+        }
+        ui.tooltip(pressed.last().expect("Save"), if changed { "Save Page" } else { "This page has no changes to save" });
+        if changed && pressed[0].clicked() {
+            self.ask_revert = true;
+        }
+        if pressed.last().is_some_and(|r| r.clicked()) {
+            self.save();
+        }
+    }
+
+    /// Revert This Page?, asked before the page's unsaved changes are discarded, since they can't be brought back.
+    fn revert_ui(&mut self, ui: &mut Ui) {
+        if !self.ask_revert {
+            return;
+        }
+        let mut open = true;
+        let mut revert = false;
+        ui.dialog(&mut open, "Revert This Page?", |ui| {
+            ui.wrapped_label("Every change to this page that isn't saved is discarded, and the page shows as it is saved.");
+            let (keep, go) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Keep Changes"), &[crate::widgets::Action::new("Revert", "warning")]);
+            if keep {
+                self.ask_revert = false;
+            }
+            revert = go[0].clicked();
+        });
+        if !open {
+            self.ask_revert = false;
+        }
+        if revert {
+            self.ask_revert = false;
+            self.revert();
+            self.note = Some((String::from("Reverted this page to how it is saved."), "success"));
+        }
+    }
+
+    /// Unsaved Changes, asked before leaving the page while it has changes that aren't saved: stay, leave them kept
+    /// for later, or save them and go.
+    fn leave_ui(&mut self, ui: &mut Ui) {
+        let Some(leave) = self.leave.clone() else { return };
+        let mut open = true;
+        let (mut stay, mut without, mut save) = (false, false, false);
+        ui.dialog(&mut open, "Unsaved Changes", |ui| {
+            ui.wrapped_label("This page has changes that aren't saved. Save them before leaving?");
+            ui.wrapped_label("Leaving without saving keeps them here, unsaved, for when you come back.");
+            if let Some(err) = &leave.error {
+                crate::widgets::alert(ui, err, "danger", false);
+            }
+            let (s, pressed) = crate::widgets::action_row(
+                ui,
+                |ui| crate::widgets::dialog_cancel(ui, "Stay on Page"),
+                &[crate::widgets::Action::new("Leave Without Saving", "secondary").enabled(!leave.saving), crate::widgets::Action::new("Save and Leave", "primary").enabled(!leave.saving)],
+            );
+            stay = s;
+            without = pressed[0].clicked();
+            save = pressed[1].clicked();
+        });
+        if stay || !open {
+            self.leave = None;
+        } else if without {
+            // Kept with the project, for when the page is shown again
+            self.keep_draft();
+            self.leave = None;
+            self.leave_approved = Some(leave.to.clone());
+            self.follow = Some(leave.to);
+        } else if save {
+            self.leave = Some(Leave { saving: true, error: None, ..leave });
+            self.save();
+        }
+    }
+
+    /// The title and subtitle, edited above the page.
+    fn title_ui(&mut self, ui: &mut Ui) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let mut edited = false;
+        edited |= ui.text_edit(&mut l.now.title, "Page Title").changed();
+        edited |= ui.text_edit(&mut l.now.subtitle, "Page Subtitle").changed();
+        if crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::plain("Done")]).1[0].clicked() {
+            self.editing_title = false;
+        }
+        if edited {
+            self.changed_now();
+        }
+    }
+
+    /// A segment: its tools down its left, and its markdown shown, or edited beside what it shows.
+    fn segment_ui(&mut self, ui: &mut Ui, at: usize) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        let segment = l.now.segments[at].clone();
+        let saved = l.segment_saved.get(at).cloned().unwrap_or_default();
+        let editing = self.editing.contains(&at);
+        let changed = segment != saved;
+        let theme = ui.theme().clone();
+        let tools_w = 36.0;
+        let start = ui.cursor();
+        let width = ui.available_width();
+        let body = Rect::from_min_max(vec2(start.x + tools_w + 8.0, start.y), vec2(start.x + width, ui.max_rect().max.y));
+        let mut b = ui.child_ui(body, Direction::Vertical);
+        if editing {
+            let half = (body.width() - 8.0) / 2.0;
+            let edit_rect = Rect::from_min_max(body.min, vec2(body.min.x + half, body.max.y));
+            let mut e = b.child_ui(edit_rect, Direction::Vertical);
+            self.editor_ui(&mut e, at);
+            let used = e.used_rect();
+            drop(e);
+            let shown_rect = Rect::from_min_max(vec2(body.min.x + half + 8.0, body.min.y), body.max);
+            let mut s = b.child_ui(shown_rect, Direction::Vertical);
+            self.shown_ui(&mut s, at);
+            let used2 = s.used_rect();
+            drop(s);
+            b.reserve(Rect::from_min_max(body.min, vec2(body.max.x, used.max.y.max(used2.max.y))));
+        } else {
+            self.shown_ui(&mut b, at);
+        }
+        let used = b.used_rect();
+        drop(b);
+        let height = (used.max.y - start.y).max(tools_w);
+        // The tools: Edit, and Revert while it's edited
+        let info = crate::widgets::color(ui, "info").unwrap_or(theme.accent);
+        let edit = Rect::from_min_size(start, vec2(tools_w, if editing { (height - 4.0) / 2.0 } else { height }));
+        let id = ui.make_id(("edit", at));
+        let r = ui.interact(edit, id, Sense::CLICK);
+        ui.paint_rect(edit, if r.hovered { fabric_ui::widgets::mix(info, Color::WHITE, 0.85) } else { info }, theme.radius);
+        if changed {
+            let warn = crate::widgets::color(ui, "warning").unwrap_or(theme.accent);
+            ui.paint_rect(Rect::from_min_size(edit.min, vec2(3.0, edit.height())), warn, 0.0);
+        }
+        let side = 20.0;
+        crate::icons::paint(ui, "pencil", Rect::from_min_size(vec2(edit.center().x - side / 2.0, edit.min.y + 8.0), vec2(side, side)), Color::WHITE);
+        ui.access(&r, Role::Button, "Edit segment");
+        ui.tooltip(&r, "Edit segment. Drag, or press Alt+Up or Alt+Down, to move it");
+        if self.focus_segment == Some(at) {
+            self.focus_segment = None;
+            ui.ctx().request_focus(id);
+        }
+        // Moved by dragging its Edit button onto another segment, or by Alt+Up and Alt+Down on it: while it's dragged
+        // it stays where it was, dimmed, its first line following the pointer
+        if ui.drag_source(&r, MovingSegment(at)) {
+            ghost_ui(ui, &segment);
+        }
+        if r.has_focus {
+            let alt = fabric_ui::Modifiers { alt: true, ..fabric_ui::Modifiers::NONE };
+            if at > 0 && ui.shortcut(alt, fabric_ui::Key::Up) {
+                self.move_segment(at, at - 1);
+                self.focus_segment = Some(at - 1);
+            } else if ui.shortcut(alt, fabric_ui::Key::Down) && at + 1 < self.loaded.as_ref().map_or(0, |l| l.now.segments.len()) {
+                self.move_segment(at, at + 1);
+                self.focus_segment = Some(at + 1);
+            }
+        }
+        // Over another segment: a dashed line across the page where the one dragged would land, before it (its top
+        // half) or after it
+        let whole = Rect::from_min_size(start, vec2(width, height));
+        let dragged = ui.drag_payload::<MovingSegment>().map(|m| m.0);
+        if dragged.is_some_and(|from| from != at)
+            && ui.drag_hovering::<MovingSegment>(whole)
+            && let (Some(from), Some(p)) = (dragged, ui.pointer())
+        {
+            let before = p.y < whole.center().y;
+            if let Some(to) = drop_place(from, at, before) {
+                let color = crate::widgets::color(ui, "primary").unwrap_or(theme.accent);
+                // (In the gap between segments, as the web page's)
+                let y = if before { whole.min.y - 3.0 } else { whole.max.y + 3.0 };
+                ui.paint_dashed_stroke(Rect::from_min_max(vec2(whole.min.x, y - 1.0), vec2(whole.max.x, y + 1.0)), color, 0.0, 1.0);
+                if ui.drop_target_unmarked::<MovingSegment>(whole).is_some() {
+                    self.move_segment(from, to);
+                }
+            }
+        }
+        if r.clicked() {
+            if editing {
+                self.editing.remove(&at);
+            } else {
+                self.editing.insert(at);
+            }
+        }
+        if editing {
+            let undo = Rect::from_min_size(vec2(start.x, edit.max.y + 4.0), vec2(tools_w, (height - 4.0) / 2.0));
+            let id = ui.make_id(("undo", at));
+            let ur = ui.interact(undo, id, if changed { Sense::CLICK } else { Sense::HOVER });
+            let warn = crate::widgets::color(ui, "warning").unwrap_or(theme.accent);
+            ui.paint_rect(undo, if changed { warn } else { warn.alpha(0.4) }, theme.radius);
+            crate::icons::paint(ui, "circle_arrow|rotate:180|bordered|inverted|theme:warning", Rect::from_min_size(vec2(undo.center().x - side / 2.0, undo.min.y + 8.0), vec2(side, side)), Color::WHITE);
+            ui.access(&ur, Role::Button, "Revert segment");
+            ui.tooltip(&ur, if changed { "Put this segment back as it is saved" } else { "This segment has no changes to revert" });
+            if changed && ur.clicked() {
+                if let Some(l) = self.loaded.as_mut() {
+                    l.now.segments[at] = saved;
+                }
+                self.changed_now();
+            }
+        }
+        if dragged == Some(at) {
+            let dim = ui.theme().panel_bg.alpha(0.6);
+            ui.paint_rect(whole, dim, 0.0);
+        }
+        ui.reserve(Rect::from_min_max(start, vec2(start.x + width, start.y + height)));
+    }
+
+    /// The segment edited: its type, its text, and Delete.
+    fn editor_ui(&mut self, ui: &mut Ui, at: usize) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let (mut kind, mut text) = kind_of(&l.now.segments[at]);
+        let mut edited = false;
+        let mut delete = false;
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.segmented(&mut kind, &TYPES);
+            ui.tooltip(&r, "Segment type");
+            edited |= r.changed();
+            if crate::widgets::button(ui, "Delete", "danger").clicked() {
+                delete = true;
+            }
+        });
+        match kind {
+            1..=6 => edited |= ui.text_edit(&mut text, "Heading text").changed(),
+            7 => {}
+            _ => {
+                let rows = text.lines().count().clamp(6, 30);
+                edited |= crate::widgets::message_field(ui, &mut text, None, "Segment content", rows, "").changed();
+            }
+        }
+        if delete {
+            self.delete = Some(at);
+        }
+        if edited {
+            l.now.segments[at] = segment_of(kind, &text);
+            self.changed_now();
+        }
+        self.ai_ui(ui, at);
+    }
+
+    /// The segment shown: its markdown, a heading or a line, and its code blocks with Copy (and Run, for PowerShell).
+    fn shown_ui(&mut self, ui: &mut Ui, at: usize) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        let segment = l.now.segments[at].clone();
+        let (kind, text) = kind_of(&segment);
+        match kind {
+            7 => {
+                ui.separator();
+                return;
+            }
+            // Headings bold in the theme's heading font and the text's colour, never with the theme's heading mark
+            // (Erik, 2026-12-06: text is black or white, never a decorative colour such as a pink heading)
+            1..=6 => {
+                crate::webui_md::markdown_ui(ui, &segment);
+                return;
+            }
+            _ => {}
+        }
+        if text.is_empty() {
+            ui.weak("Empty segment.");
+            return;
+        }
+        let mut index = 0;
+        let values = self.fill_values();
+        // (In the theme's segment look, see-through, Web UI's 1.5 × padding inside, as the web page's segments)
+        ui.segment(12.0, |ui| {
+            for part in parts(&text) {
+                match part {
+                    Part::Prose(prose) => {
+                        if let Some(url) = crate::webui_md::markdown_ui(ui, &fill(&prose, &values)) {
+                            self.link(&url);
+                        }
+                    }
+                    Part::Code { language, code, before } => {
+                        index += 1;
+                        ui.push_id(("code", index), |ui| self.code_ui(ui, &language, &code, &before, index));
+                    }
+                }
+            }
+        });
+    }
+
+    /// A code block, as the web page draws one: a bar with Copy (and Run for PowerShell) and its language, over the
+    /// code, highlighted. A PowerShell block shows its values filled in and masked, as they'll run.
+    fn code_ui(&mut self, ui: &mut Ui, language: &str, code: &str, before: &str, index: usize) {
+        // A website, in the isolated web view
+        if language == "taskproxy-website" {
+            let settings = crate::site_view::block_settings(code);
+            let url = settings.get("url").cloned().unwrap_or_default();
+            let height = settings.get("height").and_then(|h| h.trim_end_matches("px").parse::<f32>().ok()).unwrap_or(480.0).clamp(160.0, 2000.0);
+            let page = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
+            if crate::site_view::allowed(&url) {
+                let data = crate::site_view::data_name(&self.app);
+                self.sites.ui(ui, &format!("{page}#{index}#{url}"), &url, height, &data);
+            } else {
+                ui.weak("This website block needs a url: setting with an http or https address.");
+            }
+            return;
+        }
+        let theme = ui.theme().clone();
+        let runs_here = runs(language);
+        let shown = if runs_here {
+            match self.previews.get(code) {
+                Some(masked) => masked.clone(),
+                None => {
+                    if self.asked_previews.insert(code.to_string()) {
+                        let script = code.to_string();
+                        self.call("page_script_preview", json!({ "script": script, "pageValues": self.page_values(&script) }), move |result| {
+                            result.ok().and_then(|v| v.as_str().map(String::from)).map(|masked| Incoming::Preview { script, masked })
+                        });
+                    }
+                    code.to_string()
+                }
+            }
+        } else {
+            code.to_string()
+        };
+        let mut run = false;
+        let copy = crate::code_block::bar(ui, "", language, "Copy code", |row| {
+            if runs_here {
+                let label = format!("Run script: {}", if before.is_empty() { format!("#{index}") } else { before.to_string() });
+                run = crate::icons::button_tip(row, "play", theme.row_height, &label, "Run Script").clicked();
+            }
+        });
+        if copy {
+            let shown = shown.clone();
+            self.call("copy_text", json!({ "text": shown }), |result| result.err().map(|err| Incoming::Note(err, "danger")));
+        }
+        if run {
+            self.run(code, before, index);
+        }
+        // The code, highlighted as Files highlights it
+        let key = (language.to_string(), shown.clone());
+        let tokens = self.tokens.entry(key).or_insert_with(|| crate::code_block::highlight(&format!("block.{}", if runs_here { "ps1" } else { language }), &shown));
+        crate::code_block::lines(ui, &shown, tokens, false);
+    }
+}
+
+/// What follows the pointer while a segment is dragged: the pencil and its first line (ended with "…" past 240
+/// points), as the Nav Manager's ghost.
+fn ghost_ui(ui: &mut Ui, segment: &str) {
+    let (_, text) = kind_of(segment);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Empty segment").to_string();
+    ui.drag_ghost(move |ui| {
+        let theme = ui.theme().clone();
+        let (galley, _) = ui.layout_text_fitted(&line, theme.text_size, 240.0);
+        let side = 20.0;
+        let h = galley.size.y.max(side);
+        let rect = ui.allocate(vec2(side + 6.0 + galley.size.x, h));
+        crate::icons::paint(ui, "pencil", Rect::from_min_size(vec2(rect.min.x, rect.center().y - side / 2.0), vec2(side, side)), theme.text);
+        ui.paint_galley(vec2(rect.min.x + side + 6.0, rect.center().y - galley.size.y / 2.0), &galley, theme.text);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_ui::Harness;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Page scripts come from the repository: one from a project not trusted yet is asked about first, as the web
+    /// page does, and runs only once the project is trusted (2026-12-04: the native page only said it wasn't).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_from_a_project_not_trusted_asks_first_and_trusting_it_runs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "P", "path": path } })).unwrap()).await.unwrap();
+        let pages = Rc::new(RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
+        let page = Page { title: String::from("Dev"), segments: vec![String::from("Run it:\n\n```pwsh\nWrite-Host hi\n```")], ..Page::default() };
+        pages.borrow_mut().loaded = Some(Loaded { id: String::from("p"), file: String::from("f"), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::new()] });
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 700.0)).step();
+        harness.click(Role::Button, "Run script: Run it:").step();
+        harness.step();
+        harness.get(Role::Dialog, "Run Script From This Project?");
+        harness.click(Role::Button, "Cancel").step();
+        assert!(pages.borrow().ask_trust.is_none());
+        assert!(taskproxy::shell_view::app_value(&app, "app-trusted-projects").is_null());
+        harness.click(Role::Button, "Run script: Run it:").step();
+        harness.step();
+        harness.click(Role::Button, "Trust Project & Run").step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !taskproxy::shell_view::app_value(&app, "app-trusted-projects").as_array().is_some_and(|t| t.iter().any(|p| p.as_str() == Some(path.as_str()))) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the project trusted");
+    }
+
+    /// The page bar's Write with AI and a segment's each have Instructions for AI, opening the pages' own, as the web
+    /// rows do (2026-12-05: the native rows had no Instructions button, and the bar no model picker).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_page_bar_and_a_segment_open_the_pages_instructions_for_ai() {
+        use crate::ai_instructions::LABEL;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "P", "path": path } })).unwrap()).await.unwrap();
+        let on = Args::new(json!({ "patch": { "set": { "app-ai-integrations": { "pages": true } } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", on).await.unwrap();
+        let pages = Rc::new(RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
+        let page = Page { title: String::from("Dev"), segments: vec![String::from("Some words.")], ..Page::default() };
+        pages.borrow_mut().loaded = Some(Loaded { id: String::from("p"), file: String::from("f"), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::new()] });
+        // (A provider's model, without reading the providers, which needs the keychain)
+        pages.borrow_mut().ai.models = Some(vec![crate::ai::AiModel { provider: String::from("p1"), model: String::from("m"), label: String::from("P1: m"), command: false }]);
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 800.0)).step();
+        // The bar's: its model, Write with AI, then Instructions
+        assert_eq!(harness.all(Role::Button).iter().filter(|b| b.label == LABEL).count(), 1);
+        assert!(harness.query(Role::ComboBox, "Model").is_some(), "the bar's model picker");
+        harness.click(Role::Button, "Edit segment").step();
+        harness.step();
+        let books: Vec<_> = harness.all(Role::Button).into_iter().filter(|b| b.label == LABEL).collect();
+        assert_eq!(books.len(), 2, "the bar's and the segment's");
+        harness.click_at(books[1].rect.center()).step();
+        harness.step();
+        harness.get(Role::Dialog, LABEL);
+        assert!(harness.query(Role::Tab, "Pages").is_some(), "the pages' own instructions");
+        assert!(harness.query(Role::Tab, "Commit Messages").is_none());
+    }
+
+    /// A page's scripts ran with no page values (2026-12-04): what Variables' Page scope set never reached them.
+    #[tokio::test]
+    async fn a_scripts_page_values_are_those_set_for_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let mut pages = Pages::new(app, Arc::new(|| {}));
+        let page = Page { title: String::from("Dev"), subtitle: String::new(), fields: vec![(String::from("Port"), String::from("8080"))], segments: vec![String::from("Run it:\n\n```pwsh\nWrite-Host $Name $Port $Other\n```")] };
+        pages.loaded = Some(Loaded { id: String::from("p"), file: String::from("f"), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::new()] });
+        pages.set_value("Name", "Ada");
+        assert_eq!(pages.page_values("Write-Host $Name $Port $Other"), json!({ "Name": "Ada", "Port": "8080" }));
+        let listed = pages.variables();
+        assert_eq!(listed, vec![(String::from("Port"), String::from("8080")), (String::from("Name"), String::from("Ada")), (String::from("Other"), String::new())]);
+    }
+
+    #[test]
+    fn page_variables_are_found_and_placeholders_filled_as_the_web_page_does() {
+        assert_eq!(script_vars("Write-Host $Name $null $_ $count $Name $True"), vec!["Name", "count"]);
+        assert_eq!(token_of("gitPat"), "GIT_PAT");
+        assert_eq!(token_of("my-var name"), "MY_VAR_NAME");
+        let values = vec![(String::from("name"), json!("Ada")), (String::from("greeting"), json!("Hi {NAME}")), (String::from("name"), json!("later"))];
+        assert_eq!(fill("{GREETING}! {MISSING} {APP_TRUSTED}", &values), "Hi Ada! {MISSING} {APP_TRUSTED}");
+        let with_app = vec![(String::from("app-trusted"), json!("secret")), (String::from("pagePath"), json!("/x"))];
+        assert_eq!(fill("{APP_TRUSTED} {PAGE_PATH}", &with_app), "{APP_TRUSTED} {PAGE_PATH}");
+    }
+
+    #[test]
+    fn a_segment_reads_as_its_type_and_text_and_back() {
+        assert_eq!(kind_of("## Install"), (2, String::from("Install")));
+        assert_eq!(kind_of("---"), (7, String::new()));
+        assert_eq!(kind_of("Some text\n## not a heading"), (0, String::from("Some text\n## not a heading")));
+        assert_eq!(segment_of(3, "Title\nmore"), "### Title");
+        assert_eq!(segment_of(7, "x"), "---");
+        assert_eq!(kind_of("##   Install"), (2, String::from("Install")));
+        // A heading chosen for a segment with no text yet stays a heading
+        assert_eq!(kind_of(&segment_of(3, "")), (3, String::new()));
+        assert_eq!(kind_of("#hashtag"), (0, String::from("#hashtag")));
+    }
+
+    #[test]
+    fn text_typed_into_a_segment_keeps_each_space_and_line_as_it_is_typed() {
+        // (2026-12-04: each key wrote the segment back trimmed, so a space or line typed at its end went)
+        for (kind, typed) in [(3, "Reset your local database"), (0, "Drops the database.\n\n```pwsh\nnpm run db:reset\n```")] {
+            let mut segment = segment_of(kind, "");
+            for c in typed.chars() {
+                let (k, mut text) = kind_of(&segment);
+                assert_eq!(k, kind);
+                text.push(c);
+                segment = segment_of(kind, &text);
+            }
+            assert_eq!(kind_of(&segment), (kind, typed.to_string()));
+        }
+    }
+
+    #[test]
+    fn drafts_keep_segments_in_the_web_page_handlers_form() {
+        for segment in ["## Head", "---", "Text and\n\nmore"] {
+            assert_eq!(from_web_segment(&web_segment(segment)), segment);
+        }
+        assert_eq!(web_segment("---"), "<webui-line></webui-line>");
+        assert!(web_segment("Text").starts_with("<webui-page-segment>"));
+    }
+
+    #[test]
+    fn code_blocks_are_found_with_the_line_before_them() {
+        let found = parts("Install the tools\n\n```pwsh\nnpm install\n```\nAfter.");
+        assert_eq!(found, vec![
+            Part::Prose(String::from("Install the tools")),
+            Part::Code { language: String::from("pwsh"), code: String::from("npm install"), before: String::from("Install the tools") },
+            Part::Prose(String::from("After.")),
+        ]);
+        assert!(runs("pwsh") && runs("powershell") && !runs("rust"));
+        // Named as the web app names it: markdown and tags taken out
+        let found = parts("### Start the **storefront**\n<b>now</b>\n\n```pwsh\nnpm run dev\n```");
+        assert!(matches!(&found[1], Part::Code { before, .. } if before == "now"));
+        let found = parts("### Start the `dev_server`\n```pwsh\nnpm run dev\n```");
+        assert!(matches!(&found[1], Part::Code { before, .. } if before == "Start the devserver"));
+    }
+
+    #[test]
+    fn a_moved_segment_takes_what_it_goes_back_to_and_its_editing_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let mut pages = Pages::new(app, Arc::new(|| {}));
+        let page = Page { segments: vec![String::from("a"), String::from("b"), String::from("c")], ..Page::default() };
+        pages.loaded = Some(Loaded { id: String::from("p"), file: String::new(), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::from("a"), String::from("b"), String::from("c")] });
+        pages.editing.insert(0);
+        pages.move_segment(0, 2);
+        let l = pages.loaded.as_ref().unwrap();
+        assert_eq!(l.now.segments, vec!["b", "c", "a"]);
+        assert_eq!(l.segment_saved, vec!["b", "c", "a"]);
+        assert_eq!(pages.editing.iter().copied().collect::<Vec<_>>(), vec![2]);
+        assert!(pages.changed());
+    }
+
+    /// The page drawn in a harness, from its file's segments `saved` and the segments shown now.
+    fn drawn_page(app: AppCtx, saved: &[&str], now: &[&str]) -> (Rc<RefCell<Pages>>, Harness<'static>) {
+        let pages = Rc::new(RefCell::new(Pages::new(app, Arc::new(|| {}))));
+        pages.borrow_mut().show_for_test(saved.iter().map(|s| s.to_string()).collect(), now.iter().map(|s| s.to_string()).collect());
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 1200.0)).step();
+        harness.step();
+        (pages, harness)
+    }
+
+    fn segments(pages: &Rc<RefCell<Pages>>) -> Vec<String> {
+        pages.borrow().loaded.as_ref().unwrap().now.segments.clone()
+    }
+
+    /// A segment's Delete takes it out of the page (2026-12-06: clicking it did nothing, since the segment was taken
+    /// out while the page's segments were being drawn, and the frame drawing them failed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_segments_delete_takes_it_out_of_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (pages, mut harness) = drawn_page(app, &["One.", "Two.", "Three."], &["One.", "Two.", "Three."]);
+        for (at, left) in [(1, vec!["One.", "Three."]), (1, vec!["One."])] {
+            let edits = harness.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").collect::<Vec<_>>();
+            harness.click_at(edits[at].rect.center()).step();
+            harness.step();
+            harness.click(Role::Button, "Delete").step();
+            harness.step();
+            assert_eq!(segments(&pages), left);
+            assert!(pages.borrow().editing.is_empty());
+        }
+        assert!(pages.borrow().changed());
+    }
+
+    /// Revert is in both bars, by Save, only while the page has unsaved changes; it asks first, then puts the page back
+    /// as it's saved and says so, as the web page's (2026-12-06: the bars had no Revert by Save).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_page_bars_revert_shows_with_changes_and_puts_the_page_back_once_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (pages, mut harness) = drawn_page(app, &["Saved."], &["Saved."]);
+        let reverts = |h: &Harness| h.all(Role::Button).into_iter().filter(|b| b.label == "Revert").count();
+        assert_eq!(reverts(&harness), 0, "no Revert without changes");
+        // Added from the bottom bar: at the end, and now both bars have Revert
+        let adds: Vec<_> = harness.all(Role::Button).into_iter().filter(|b| b.label == "Add").collect();
+        assert_eq!(adds.len(), 2, "the top bar's and the bottom one's");
+        harness.click_at(adds[1].rect.center()).step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["Saved.", ""]);
+        assert_eq!(reverts(&harness), 2);
+        // Kept, when asked not to
+        harness.click(Role::Button, "Revert").step();
+        harness.step();
+        harness.get(Role::Dialog, "Revert This Page?");
+        harness.click(Role::Button, "Keep Changes").step();
+        harness.step();
+        assert!(harness.query(Role::Dialog, "Revert This Page?").is_none());
+        assert!(pages.borrow().changed());
+        harness.click(Role::Button, "Revert").step();
+        harness.step();
+        let dialog = harness.get(Role::Dialog, "Revert This Page?");
+        let confirm = harness.all(Role::Button).into_iter().filter(|b| b.label == "Revert" && dialog.rect.contains(b.rect.center())).collect::<Vec<_>>();
+        harness.click_at(confirm[0].rect.center()).step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["Saved."]);
+        assert!(!pages.borrow().changed());
+        assert_eq!(pages.borrow().note, Some((String::from("Reverted this page to how it is saved."), "success")));
+        assert_eq!(reverts(&harness), 0);
+    }
+
+    /// Leaving a page with unsaved changes asks first, as the web page did: Stay on Page stays, Leave Without Saving
+    /// goes and keeps them with the project, and Save and Leave saves them, then goes (2026-12-06: the native page
+    /// went without asking).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_a_page_with_unsaved_changes_asks_to_stay_leave_or_save_and_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let (pages, mut harness) = drawn_page(app.clone(), &["Saved."], &["Saved.", "New."]);
+        // The warning while there are changes
+        harness.get(Role::Label, UNSAVED_NOTE);
+        // Stay on Page
+        assert!(pages.borrow_mut().ask_to_leave("/files"));
+        harness.step();
+        harness.step();
+        harness.get(Role::Dialog, "Unsaved Changes");
+        harness.click(Role::Button, "Stay on Page").step();
+        harness.step();
+        assert!(pages.borrow().leave.is_none() && pages.borrow().follow.is_none());
+        // Leave Without Saving: goes, the changes kept with the project, and going there doesn't ask again
+        assert!(pages.borrow_mut().ask_to_leave("/files"));
+        harness.step();
+        harness.step();
+        harness.click(Role::Button, "Leave Without Saving").step();
+        assert_eq!(pages.borrow_mut().follow.take().as_deref(), Some("/files"));
+        assert!(!pages.borrow_mut().ask_to_leave("/files"), "the page chosen goes on");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pages.borrow().drafts()["p"]["segments"].as_array().map(Vec::len) != Some(2) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the changes kept with the project");
+        // Save and Leave: saved, then on
+        assert!(pages.borrow_mut().ask_to_leave("/"));
+        harness.step();
+        harness.step();
+        harness.click(Role::Button, "Save and Leave").step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pages.borrow().follow.is_none() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saved, then on");
+        assert_eq!(pages.borrow().follow.as_deref(), Some("/"));
+        assert!(!pages.borrow().changed());
+        let written = std::fs::read_to_string(root.join(".taskproxy/pages/p.md")).unwrap();
+        assert!(written.trim_end().ends_with("New."), "{written}");
+        assert!(!pages.borrow_mut().ask_to_leave("/files"), "nothing to ask once saved");
+    }
+
+    /// A page's unsaved changes stay with its own project: once another is open, its page isn't asked about, and its
+    /// changes aren't kept in the other's data (2026-12-06: opening a page after switching projects kept the last
+    /// page's changes in the project just opened).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pages_changes_are_never_kept_in_another_project_opened_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let open = |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+            json!({ "project": { "name": name, "path": root.to_string_lossy().replace('\\', "/") } })
+        };
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(open("a")).unwrap()).await.unwrap();
+        let mut pages = Pages::new(app.clone(), Arc::new(|| {}));
+        pages.show_for_test(vec![String::from("Saved.")], vec![String::from("Changed.")]);
+        let first = taskproxy::shell_view::open_project(&app).map(|p| p.id);
+        assert!(first.is_some());
+        assert_eq!(pages.drafts_project(), first, "its own project");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(open("b")).unwrap()).await.unwrap();
+        assert!(!pages.ask_to_leave("/"), "another project open");
+        assert_eq!(pages.drafts_project(), None, "nowhere to keep them");
+    }
+
+    /// While a segment is dragged by its Edit button it lands where the pointer is let go: before the segment under it
+    /// (its top half) or after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dragged_segment_lands_before_or_after_the_segment_its_let_go_over() {
+        assert_eq!(drop_place(0, 1, true), None);
+        assert_eq!(drop_place(0, 1, false), Some(1));
+        assert_eq!(drop_place(2, 0, true), Some(0));
+        assert_eq!(drop_place(2, 0, false), Some(1));
+        assert_eq!(drop_place(2, 1, false), None);
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (pages, mut harness) = drawn_page(app, &["a", "b", "c"], &["a", "b", "c"]);
+        let edits = |h: &Harness| h.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").map(|b| b.rect).collect::<Vec<_>>();
+        // a onto the bottom half of b
+        let at = edits(&harness);
+        harness.drag_hold(at[0].center(), at[0].center() + vec2(0.0, 10.0));
+        harness.release_at(vec2(at[1].center().x + 200.0, at[1].max.y - 2.0));
+        assert_eq!(segments(&pages), vec!["b", "a", "c"]);
+        // c onto the top half of b
+        let at = edits(&harness);
+        harness.drag_hold(at[2].center(), at[2].center() - vec2(0.0, 10.0));
+        harness.release_at(vec2(at[0].center().x + 200.0, at[0].min.y + 2.0));
+        assert_eq!(segments(&pages), vec!["c", "b", "a"]);
+    }
+
+    #[test]
+    fn a_runs_name_is_kept_to_50_characters_as_the_web_one_is() {
+        assert_eq!(run_name("Repo", "Dev", "Run Native"), "Repo_Dev_Run Native");
+        let long = run_name(&"P".repeat(30), &"Q".repeat(30), "Step");
+        assert!(long.chars().count() <= 50);
+        assert!(long.starts_with(&"P".repeat(18)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_added_to_the_navigation_opens_empty_before_its_file_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let pages = std::rc::Rc::new(std::cell::RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
+        pages.borrow_mut().open("new-page");
+        let drawn = pages.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pages.borrow().loaded.is_none() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pages.borrow().note, None, "no alert");
+        assert_eq!(pages.borrow().loaded.as_ref().map(|l| l.now.segments.len()), Some(0));
+    }
+
+    /// A segment's headings show only their text, in a theme with a heading mark too: Web UI drew a theme's mark only
+    /// beside a page's own h2, never in a segment (2026-12-05: a square showed before every segment's `##`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_segments_headings_have_no_mark_before_their_text_in_a_theme_with_one() {
+        assert!(crate::look::mark_of("graphite").is_some(), "a theme with a heading mark");
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(json!({ "patch": { "set": { "session-theme": "graphite" } }, "screen": "test" })).unwrap()).await.unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join(".taskproxy/pages/p1.md"), "---\ntitle: Dev\nsubtitle: \"\"\n---\n\n## Run\n\n<!-- segment -->\n\n## Check\n\nSome words.\n\n### Then\n\nMore.\n").unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let pages = Rc::new(RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
+        pages.borrow_mut().open("p1");
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| {
+            crate::look::apply(ui, &app);
+            drawn.borrow_mut().ui(ui);
+        });
+        harness.set_size(vec2(900.0, 800.0));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pages.borrow().loaded.is_none() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        harness.step();
+        // (Each heading starts where the text beside it does: no mark before it)
+        let text = harness.get(Role::Paragraph, "Some words.").rect.min.x;
+        for name in ["Check", "Then"] {
+            assert!((harness.get(Role::Heading, name).rect.min.x - text).abs() < 0.01, "{name} is its text alone");
+        }
+        assert!(harness.get(Role::Heading, "Run").rect.min.x <= text, "Run is its text alone");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_is_read_edited_kept_as_a_draft_and_saved_in_the_page_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join(".taskproxy/pages/p1.md"), "---\ntitle: Dev\nsubtitle: \"\"\n---\n\n## Run\n\n<!-- segment -->\n\nRun it\n\n```pwsh\nWrite-Host hi\n```\n").unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let pages = std::rc::Rc::new(std::cell::RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
+        pages.borrow_mut().open("p1");
+        let drawn = pages.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 800.0));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pages.borrow().loaded.is_none() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pages.borrow().title(), Some((String::from("Dev"), String::new())));
+        harness.step();
+        assert!(harness.query(Role::Button, "Run script: Run it").is_some());
+        // Edited, it's changed; saved, the file is the page format
+        harness.click(Role::Button, "Add").step();
+        {
+            let mut p = pages.borrow_mut();
+            let l = p.loaded.as_mut().unwrap();
+            let last = l.now.segments.len() - 1;
+            l.now.segments[last] = String::from("New words.");
+        }
+        assert!(pages.borrow().changed());
+        harness.step();
+        harness.click(Role::Button, "Save").step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pages.borrow().changed() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let written = std::fs::read_to_string(root.join(".taskproxy/pages/p1.md")).unwrap();
+        assert!(written.starts_with("---\ntitle: \"Dev\""), "{written}");
+        assert!(written.trim_end().ends_with("New words."), "{written}");
+    }
+}

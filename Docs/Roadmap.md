@@ -22,7 +22,7 @@ Still to decide:
 
 ### Task Manager, built in
 
-The Task Manager was planned as a plugin, drafted as plugin spec 0.1.4. It was built into the app instead, as a header drawer between Terminals and the alerts (`wc/task-manager.js`, `services/task_manager.rs`), since processes belong to the whole machine rather than a project, and stopping any of the user's processes is too much to hand to plugin code. The spec draft stays for a plugin that ever needs processes.
+The Task Manager was planned as a plugin, drafted as plugin spec 0.1.4. It was built into the app instead, as a header drawer between Terminals and the alerts (now `native/src/task_manager.rs`, `services/task_manager.rs`), since processes belong to the whole machine rather than a project, and stopping any of the user's processes is too much to hand to plugin code. The spec draft stays for a plugin that ever needs processes.
 
 Still to decide:
 

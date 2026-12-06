@@ -1,0 +1,2613 @@
+//! The native Git Controller (the Hybrid Native UI Plan's Phase 3), drawn in the page's place as the web one
+//! (`wc/git-manager.js`) is: the project's repos, the remote's state with Fetch, Pull, Force Pull, Push and Sync,
+//! Revert All, Stash and Pop Stash, and tabs: Commit (the message, the changed files to include, exclude or always
+//! leave out, each file's diff, and Commit through Rust's commit queue), Branches, Ignore, Auth and Queue. It keeps
+//! the web one's project data (`selectedGitRepo`, `_gitCommitMessages`, `_gitIgnoreFiles`, `_gitBeforeCommit`,
+//! `_gitTab`) and app data (`app-git-queue`, `app-git-autosync`), so either app picks up where the other left off.
+
+use crate::git_model::{self, Change, ChangeKind, Inclusion, Sides};
+use fabric_ui::{Color, Direction, Rect, Ui, Variant, vec2};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+
+#[path = "git_tabs.rs"]
+mod tabs;
+
+/// How long typing in the message pauses before it's kept in the project's data, as the web one waits.
+const MESSAGE_DELAY: Duration = Duration::from_millis(500);
+/// How often the remote is fetched quietly while changes load, at most.
+const FETCH_EVERY: Duration = Duration::from_secs(60);
+/// How long after a CI run was seen going it's checked again.
+const CI_AGAIN: Duration = Duration::from_secs(60);
+/// The changes list's width.
+/// Web UI's `--padding`: the space between the page's parts, and inside the status box.
+const PAD: f32 = 8.0;
+/// The changed files' share of the commit panes (the web one's `minmax(320px, 2fr) 3fr`), and the least they take.
+const LIST_SHARE: f32 = 0.4;
+const LIST_MIN: f32 = 320.0;
+
+/// A changed file's lines added and removed, and its sizes, as `get_git_change_stats` gives them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: bool,
+    pub size: Option<u64>,
+    pub saved_size: Option<u64>,
+}
+
+/// The tabs, in order (Review shows only while its AI integration is on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Commit,
+    Review,
+    Branches,
+    Ignore,
+    Auth,
+    Queue,
+}
+
+impl Tab {
+    /// Its id, as the web one keeps it in `_gitTab`.
+    fn id(self) -> &'static str {
+        match self {
+            Tab::Commit => "tab-commit",
+            Tab::Review => "tab-review",
+            Tab::Branches => "tab-branches",
+            Tab::Ignore => "tab-ignore",
+            Tab::Auth => "tab-remote",
+            Tab::Queue => "tab-queue",
+        }
+    }
+
+    fn of(id: &str) -> Option<Tab> {
+        [
+            Tab::Commit,
+            Tab::Review,
+            Tab::Branches,
+            Tab::Ignore,
+            Tab::Auth,
+            Tab::Queue,
+        ]
+        .into_iter()
+        .find(|tab| tab.id() == id)
+    }
+}
+
+/// A git action that changes the repo, run from a button (after a confirmation where one is asked).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Confirm {
+    RevertAll,
+    ForcePull,
+    RevertFile(String),
+    DeleteFile(String),
+    Merge(String),
+    DeleteBranch(String),
+    /// The branch couldn't be deleted unmerged: the error, to delete it anyway.
+    DeleteUnmerged(String, String),
+    NewBranch(String),
+    DeleteToken,
+}
+
+pub(super) enum Incoming {
+    Repos(Result<Vec<String>, String>),
+    RepoStatus(Value),
+    Changes {
+        repo: String,
+        result: Result<Vec<String>, String>,
+        excluded: BTreeSet<String>,
+    },
+    Stats {
+        repo: String,
+        result: Result<Value, String>,
+    },
+    Remote {
+        repo: String,
+        result: Result<Value, String>,
+    },
+    Diff {
+        repo: String,
+        path: String,
+        sides: Result<Sides, String>,
+    },
+    /// An action finished: its message, and what to load again.
+    Done {
+        result: Result<String, String>,
+        reload: Reload,
+    },
+    Jobs(Value),
+    Enqueued(Result<Value, String>),
+    Cancelled(Result<Value, String>),
+    Tab(tabs::Incoming),
+    /// Plugins' cards about the current branch (`plugin_branch_info`), for the load that asked.
+    Cards(u64, Result<Value, String>),
+    /// A changed image, read to preview.
+    Image { path: String, result: Result<fabric_ui::images::DecodedImage, String> },
+    /// The project is trusted: the commit that waited for it goes on.
+    Trusted(Result<Value, String>),
+    Wake,
+}
+
+/// What an action's end loads again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reload {
+    Nothing,
+    Remote,
+    Changes,
+    Branches,
+}
+
+pub struct Git {
+    /// The diff shows the whole file, not only the changes and the lines round them.
+    pub full_file: bool,
+    pub(super) app: AppCtx,
+    pub(super) inbox: Arc<Mutex<Vec<Incoming>>>,
+    pub(super) wake: Arc<dyn Fn() + Send + Sync>,
+    listener: u64,
+    /// The project shown: another opened starts everything again.
+    pub project: Option<String>,
+    pub repos: Option<Vec<String>>,
+    pub repo: Option<String>,
+    /// Each repo's changes, ahead and behind, and CI, for the repo picker.
+    pub repo_status: Value,
+    pub changes: Vec<Change>,
+    /// The repo `changes` are of (None: still loading).
+    pub changes_repo: Option<String>,
+    pub stats: Option<Result<BTreeMap<String, Stats>, String>>,
+    pub filter: String,
+    pub selected: Option<String>,
+    pub sides: Option<Result<Sides, String>>,
+    pub remote: Option<Result<Value, String>>,
+    pub message: String,
+    message_changed: Option<Instant>,
+    pub tab: Tab,
+    /// The commit queue's jobs, as `commit_jobs` and `commit-jobs-changed` give them.
+    pub jobs: Value,
+    pub note: Option<(String, Variant)>,
+    pub confirm: Option<Confirm>,
+    /// The name typed for a new branch.
+    pub branch_name: String,
+    last_fetch: BTreeMap<String, Instant>,
+    pub(super) tabs: tabs::State,
+    /// Open in Files was asked for, for the window to show Files.
+    pub open_files: bool,
+    /// Run Before Commit waits for the project to be trusted, which the user is asked to do.
+    pub trust: bool,
+    /// When CI is checked again, while a run is going.
+    ci_again: Option<Instant>,
+    /// Plugins' cards about the current branch (the Jira issue it's for), under the status, as the web one's; the
+    /// load asked for last.
+    pub cards: Vec<crate::plugin_page::PluginPage>,
+    cards_load: u64,
+    /// What a card asked the window for: a page to open, and alerts.
+    pub navigate: Option<String>,
+    pub alerts: Vec<(String, String)>,
+    /// Raw | Preview of a file that can be drawn (markdown, HTML, SVG, a Web UI icon), as the web one's toggle, for
+    /// every file; what's drawn, made again when the file changes; a changed image read to preview (by its path);
+    /// and the isolated web view HTML and media previews show in.
+    pub render_preview: bool,
+    drawing: Option<crate::files::preview::Drawing>,
+    image: Option<(String, Option<crate::files::preview::Preview>)>,
+    pub sites: crate::site_view::Sites,
+    /// A file the arrow keys moved to: it takes focus once drawn, and its row is brought into sight.
+    step_to: Option<(String, usize)>,
+}
+
+impl Drop for Git {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
+/// Commit messages AI wrote for a project that wasn't open when they came, by `path|repo`, kept in app data (as the
+/// web Git Controller keeps them) until that project opens.
+pub const PENDING_DRAFTS: &str = "app-ai-pending-commit-messages";
+pub const CHANGED_WHILE_WRITING: &str = "The commit message changed while AI was writing, so the draft wasn't used, to keep your changes. Write with AI again to replace it.";
+
+/// One side of a diff row: its line (number and text), its tint and number colours, and what it's read as.
+type DiffSide<'a> = (&'a Option<(usize, String)>, fabric_ui::Color, fabric_ui::Color, &'a str);
+
+/// The drafts kept for projects not open, as last written, by the app's data folder: saving them is a patch that
+/// lands later, so two drafts kept close together, or drafts applied on one frame and asked for again on the next,
+/// read what was written, not the app data from before it (2026-12-04: one draft of two was lost, and one applied
+/// was applied again, said as changed while writing).
+static PENDING: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
+
+fn pending_key(app: &AppCtx) -> String {
+    app.data_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The drafts kept, as last written here, or as the app's data has them.
+fn pending(app: &AppCtx) -> serde_json::Map<String, Value> {
+    let kept = PENDING.lock().ok().and_then(|p| p.get(&pending_key(app)).cloned());
+    kept.unwrap_or_else(|| taskproxy::shell_view::app_value(app, PENDING_DRAFTS)).as_object().cloned().unwrap_or_default()
+}
+
+/// Writes the drafts kept: here at once, and to the app's data, each save sending what's kept when it runs, so saves
+/// that run out of order still leave the last.
+fn set_pending(app: &AppCtx, all: serde_json::Map<String, Value>) {
+    let key = pending_key(app);
+    if let Ok(mut p) = PENDING.lock() {
+        p.insert(key.clone(), Value::Object(all));
+    }
+    let app = app.clone();
+    taskproxy::app::spawn(async move {
+        // (One save at a time, so the one reading the latest is the one that lands last)
+        let _saving = SAVING_PENDING.lock().await;
+        let all = PENDING.lock().ok().and_then(|p| p.get(&key).cloned()).unwrap_or_default();
+        let patch = if all.as_object().is_none_or(|a| a.is_empty()) { json!({ "set": {}, "remove": [PENDING_DRAFTS] }) } else { json!({ "set": { PENDING_DRAFTS: all }, "remove": [] }) };
+        if let Ok(args) = taskproxy::commands::Args::new(json!({ "patch": patch, "screen": "native-git" })) {
+            let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
+        }
+    });
+}
+
+/// Keeps a draft for a project that isn't open, until it is.
+pub fn defer_draft(app: &AppCtx, path: &str, repo: &str, draft: &str, before: &str) {
+    let _one = PENDING_WRITE.lock();
+    let mut all = pending(app);
+    all.insert(format!("{path}|{repo}"), json!({ "path": path, "repo": repo, "draft": draft, "before": before }));
+    set_pending(app, all);
+}
+
+static SAVING_PENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// One change to the drafts kept at a time.
+static PENDING_WRITE: Mutex<()> = Mutex::new(());
+
+/// Puts the drafts kept for the open project in its repos' messages (each only when its message is still what it
+/// was), and forgets them. What wasn't used, for the alerts.
+pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
+    let _one = PENDING_WRITE.lock();
+    let all = pending(app);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let all = &all;
+    let Some(open) = taskproxy::shell_view::open_project(app).map(|p| p.path.replace('\\', "/")) else { return Vec::new() };
+    let Some((id, mut messages)) = taskproxy::shell_view::project_value(app, "_gitCommitMessages").map(|(id, v)| (id, v.as_object().cloned().unwrap_or_default())) else { return Vec::new() };
+    let mut rest = all.clone();
+    let mut notes = Vec::new();
+    let mut placed = false;
+    for (key, entry) in all {
+        if entry["path"].as_str() != Some(open.as_str()) {
+            continue;
+        }
+        rest.remove(key);
+        let repo = entry["repo"].as_str().unwrap_or_default();
+        if git_model::place_draft(&mut messages, repo, entry["before"].as_str().unwrap_or_default(), entry["draft"].as_str().unwrap_or_default()) {
+            placed = true;
+        } else {
+            notes.push(format!("{}: {CHANGED_WHILE_WRITING}", repo_name(repo)));
+        }
+    }
+    if rest.len() == all.len() {
+        return notes;
+    }
+    if placed {
+        let app2 = app.clone();
+        taskproxy::app::spawn(async move {
+            if let Ok(args) = taskproxy::commands::Args::new(json!({ "id": id, "patch": { "set": { "_gitCommitMessages": messages } }, "screen": "native-git" })) {
+                let _ = taskproxy::commands::from_window(&app2, crate::host::WINDOW, "patch_project_data", args).await;
+            }
+        });
+    }
+    set_pending(app, rest);
+    notes
+}
+
+/// The repo picker's name for a repo: Root for the project's own.
+pub fn repo_name(repo: &str) -> String {
+    if repo.is_empty() {
+        String::from("Root")
+    } else {
+        repo.rsplit('/').next().unwrap_or(repo).to_string()
+    }
+}
+
+/// A repo's markers in the picker, as the web one's badges say them: CI, changes, behind, ahead.
+pub fn repo_markers(status: &Value, ci: &Value) -> String {
+    let mut marks = Vec::new();
+    match ci["state"].as_str() {
+        Some("running") => marks.push(String::from("CI running")),
+        Some("success") => marks.push(String::from("CI passed")),
+        Some("failure") => marks.push(String::from("CI failed")),
+        _ => {}
+    }
+    for (key, what) in [
+        ("changes", "changed"),
+        ("behind", "behind"),
+        ("ahead", "ahead"),
+    ] {
+        if let Some(n) = status[key].as_u64().filter(|n| *n > 0) {
+            marks.push(format!("{n} {what}"));
+        }
+    }
+    marks.join(", ")
+}
+
+/// A remote's address without the name and token some carry (`https://user:token@host/...`).
+pub fn shown_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+            let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+            if path.is_empty() {
+                format!("{scheme}://{host}")
+            } else {
+                format!("{scheme}://{host}/{path}")
+            }
+        }
+        None => url.to_string(),
+    }
+}
+
+/// What the remote's state reads as: its badge text and how it's drawn.
+pub fn sync_status(remote: &Value) -> (String, Variant) {
+    if !remote["hasUpstream"].as_bool().unwrap_or(false) {
+        return (
+            String::from("No remote tracking branch set. Publish this branch to synchronize."),
+            Variant::Error,
+        );
+    }
+    let (ahead, behind) = (
+        remote["ahead"].as_u64().unwrap_or(0),
+        remote["behind"].as_u64().unwrap_or(0),
+    );
+    match (ahead, behind) {
+        (0, 0) => (String::from("Up to date with remote"), Variant::Success),
+        (a, 0) => (format!("{a} Commits Ahead (Pending Push)"), Variant::Info),
+        (0, b) => (
+            format!("{b} Commits Behind (Pending Pull)"),
+            Variant::Warning,
+        ),
+        (a, b) => (
+            format!("{a} Commits Ahead (Pending Push), {b} Commits Behind (Pending Pull)"),
+            Variant::Warning,
+        ),
+    }
+}
+
+impl Git {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Git {
+        let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
+        let listener = {
+            let (inbox, wake) = (inbox.clone(), wake.clone());
+            taskproxy::events::listen(&app, move |event, payload| {
+                if event == "commit-jobs-changed" {
+                    if let Ok(mut inbox) = inbox.lock() {
+                        inbox.push(Incoming::Jobs(payload.clone()));
+                    }
+                    wake();
+                }
+            })
+        };
+        Git {
+            full_file: false,
+            app,
+            inbox,
+            wake,
+            listener,
+            project: None,
+            repos: None,
+            repo: None,
+            repo_status: Value::Null,
+            changes: Vec::new(),
+            changes_repo: None,
+            stats: None,
+            filter: String::new(),
+            selected: None,
+            sides: None,
+            remote: None,
+            message: String::new(),
+            message_changed: None,
+            tab: Tab::Commit,
+            jobs: Value::Null,
+            note: None,
+            confirm: None,
+            branch_name: String::new(),
+            last_fetch: BTreeMap::new(),
+            tabs: tabs::State::default(),
+            open_files: false,
+            trust: false,
+            ci_again: None,
+            cards: Vec::new(),
+            cards_load: 0,
+            navigate: None,
+            alerts: Vec::new(),
+            render_preview: false,
+            drawing: None,
+            image: None,
+            sites: crate::site_view::Sites::default(),
+            step_to: None,
+        }
+    }
+
+    pub(super) fn call(
+        &self,
+        name: &str,
+        args: Value,
+        then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static,
+    ) {
+        let (app, inbox, wake, name) = (
+            self.app.clone(),
+            self.inbox.clone(),
+            self.wake.clone(),
+            name.to_string(),
+        );
+        taskproxy::app::spawn(async move {
+            let result = match Args::new(args) {
+                Ok(args) => {
+                    taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await
+                }
+                Err(err) => Err(err),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(then(result));
+            }
+            wake();
+        });
+    }
+
+    fn wake_after(&self, delay: Duration) {
+        let (inbox, wake) = (self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Wake);
+            }
+            wake();
+        });
+    }
+
+    /// A value of the open project's data.
+    pub(super) fn data(&self, key: &str) -> Value {
+        taskproxy::shell_view::project_value(&self.app, key)
+            .map(|(_, value)| value)
+            .unwrap_or(Value::Null)
+    }
+
+    /// Sets values of the open project's data.
+    pub(super) fn set_data(&self, values: Value) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.call(
+            "patch_project_data",
+            json!({ "id": project, "patch": { "set": values }, "screen": "native-git" }),
+            |result| match result {
+                Ok(_) => Incoming::Wake,
+                Err(err) => Incoming::Done {
+                    result: Err(err),
+                    reload: Reload::Nothing,
+                },
+            },
+        );
+    }
+
+    /// Starts again for the project open now.
+    fn load_project(&mut self) {
+        let id = taskproxy::shell_view::open_project(&self.app).map(|project| project.id);
+        if id == self.project {
+            return;
+        }
+        let (app, wake) = (self.app.clone(), self.wake.clone());
+        *self = Git::new(app, wake);
+        self.project = id;
+        if self.project.is_none() {
+            return;
+        }
+        self.tab = self
+            .data("_gitTab")
+            .as_str()
+            .and_then(Tab::of)
+            .unwrap_or(Tab::Commit);
+        self.call("get_git_repos", json!({}), |result| {
+            Incoming::Repos(result.map(|list| {
+                list.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r.as_str().map(String::from))
+                    .collect()
+            }))
+        });
+        self.call("commit_jobs", json!({}), |result| {
+            Incoming::Jobs(result.unwrap_or(Value::Null))
+        });
+    }
+
+    /// Loads the repos again (Refresh).
+    pub fn refresh(&mut self) {
+        self.project = None;
+        self.load_project();
+    }
+
+    /// Shows `repo`: its message, its changes, its remote and its branches.
+    pub fn choose_repo(&mut self, repo: &str) {
+        self.repo = Some(repo.to_string());
+        self.set_data(json!({ "selectedGitRepo": repo }));
+        self.message = self.data("_gitCommitMessages")[repo]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.selected = None;
+        self.sides = None;
+        self.load_changes(BTreeSet::new());
+        self.tabs_repo_chosen();
+    }
+
+    /// The full paths (`repo/file`) always left out of commits.
+    fn ignored(&self) -> Vec<String> {
+        self.data("_gitIgnoreFiles")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str().map(String::from))
+            .collect()
+    }
+
+    /// Loads the repo's changes again, keeping `excluded` left out.
+    pub fn load_changes(&mut self, excluded: BTreeSet<String>) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        self.stats = None;
+        let (r, ex) = (repo.clone(), excluded);
+        self.call("get_git_changes", json!({ "path": repo }), move |result| {
+            Incoming::Changes {
+                repo: r,
+                result: result.map(|list| {
+                    list.as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|l| l.as_str().map(String::from))
+                        .collect()
+                }),
+                excluded: ex,
+            }
+        });
+        let r = repo.clone();
+        self.call(
+            "get_git_change_stats",
+            json!({ "repo": repo }),
+            move |result| Incoming::Stats { repo: r, result },
+        );
+        self.load_remote();
+        // At most once a minute, the remote is fetched quietly, and its state read again after
+        let due = self
+            .last_fetch
+            .get(&repo)
+            .is_none_or(|at| at.elapsed() >= FETCH_EVERY);
+        if due {
+            self.last_fetch.insert(repo.clone(), Instant::now());
+            self.call("git_fetch", json!({ "repo": repo }), |_| Incoming::Done {
+                result: Ok(String::new()),
+                reload: Reload::Remote,
+            });
+        }
+        self.call("reload_project_files", json!({}), |_| Incoming::Wake);
+    }
+
+    fn load_remote(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let r = repo.clone();
+        self.call(
+            "get_git_remote_status",
+            json!({ "repo": repo }),
+            move |result| Incoming::Remote { repo: r, result },
+        );
+        self.call("get_git_repo_status", json!({}), |result| {
+            Incoming::RepoStatus(result.unwrap_or(Value::Null))
+        });
+        self.call("get_git_repo_ci_status", json!({}), |result| {
+            Incoming::RepoStatus(json!({ "ci": result.unwrap_or(Value::Null) }))
+        });
+    }
+
+    fn receive(&mut self, item: Incoming) {
+        match item {
+            Incoming::Repos(Ok(repos)) => {
+                let saved = self.data("selectedGitRepo");
+                let saved = saved.as_str().or(saved["value"].as_str()).map(String::from);
+                let repo = saved
+                    .filter(|r| repos.contains(r))
+                    .or_else(|| repos.first().cloned());
+                self.repos = Some(repos);
+                if let Some(repo) = repo {
+                    self.choose_repo(&repo);
+                }
+            }
+            Incoming::Repos(Err(err)) => {
+                self.repos = Some(Vec::new());
+                self.note = Some((err, Variant::Error));
+            }
+            Incoming::RepoStatus(value) => {
+                if let Some(ci) = value.get("ci") {
+                    self.repo_status["ci"] = ci.clone();
+                    // While a run is going, CI is checked again in a minute
+                    let running = ci
+                        .as_object()
+                        .is_some_and(|all| all.values().any(|c| c["state"] == "running"));
+                    self.ci_again = running.then(|| Instant::now() + CI_AGAIN);
+                    if running {
+                        self.wake_after(CI_AGAIN);
+                    }
+                } else {
+                    let ci = self.repo_status["ci"].take();
+                    self.repo_status = json!({ "status": value, "ci": ci });
+                }
+            }
+            Incoming::Changes {
+                repo,
+                result,
+                excluded,
+            } => {
+                if Some(&repo) != self.repo.as_ref() {
+                    return;
+                }
+                match result {
+                    Ok(lines) => {
+                        let ignored = self.ignored();
+                        self.changes = lines
+                            .iter()
+                            .filter_map(|line| git_model::parse_change(line))
+                            .map(|mut change| {
+                                if ignored.contains(&format!("{repo}/{}", change.path)) {
+                                    change.include = Inclusion::Ignore;
+                                } else if excluded.contains(&change.path) {
+                                    change.include = Inclusion::Exclude;
+                                }
+                                change
+                            })
+                            .collect();
+                        self.changes_repo = Some(repo);
+                        // The file chosen stays chosen; gone, the first is
+                        let keep = self
+                            .selected
+                            .clone()
+                            .filter(|s| self.changes.iter().any(|c| &c.path == s));
+                        match keep.or_else(|| self.changes.first().map(|c| c.path.clone())) {
+                            Some(path) => self.select(&path),
+                            None => {
+                                self.selected = None;
+                                self.sides = None;
+                            }
+                        }
+                    }
+                    Err(err) => self.note = Some((err, Variant::Error)),
+                }
+            }
+            Incoming::Stats { repo, result } => {
+                if Some(&repo) != self.repo.as_ref() {
+                    return;
+                }
+                self.stats = Some(result.map(|list| {
+                    list.as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| {
+                            Some((
+                                s["path"].as_str()?.to_string(),
+                                Stats {
+                                    additions: s["additions"].as_u64().unwrap_or(0),
+                                    deletions: s["deletions"].as_u64().unwrap_or(0),
+                                    binary: s["binary"].as_bool().unwrap_or(false),
+                                    size: s["size"].as_u64(),
+                                    saved_size: s["savedSize"].as_u64(),
+                                },
+                            ))
+                        })
+                        .collect()
+                }));
+            }
+            Incoming::Remote { repo, result } => {
+                if Some(&repo) == self.repo.as_ref() {
+                    self.remote = Some(result);
+                }
+            }
+            Incoming::Diff { repo, path, sides } => {
+                if Some(&repo) == self.repo.as_ref() && Some(&path) == self.selected.as_ref() {
+                    self.sides = Some(sides);
+                }
+            }
+            Incoming::Done { result, reload } => {
+                match result {
+                    Ok(message) if !message.is_empty() => {
+                        self.note = Some((message, Variant::Success))
+                    }
+                    Ok(_) => {}
+                    // (A token missing or refused: the Auth tab, to give one)
+                    Err(err) if err.contains("Credentials Missing/Invalid") => {
+                        self.note = Some((
+                            String::from(
+                                "Your personal access token (PAT) is missing or invalid. Save one here, then try again.",
+                            ),
+                            Variant::Warning,
+                        ));
+                        self.tab = Tab::Auth;
+                    }
+                    Err(err) => self.note = Some((err, Variant::Error)),
+                }
+                match reload {
+                    Reload::Nothing => {}
+                    Reload::Remote => self.load_remote(),
+                    Reload::Changes => self.load_changes(BTreeSet::new()),
+                    Reload::Branches => {
+                        self.load_changes(BTreeSet::new());
+                        self.load_branches();
+                    }
+                }
+            }
+            Incoming::Jobs(jobs) => self.set_jobs(jobs),
+            Incoming::Image { path, result } => {
+                if let Some((shown, preview)) = &mut self.image
+                    && *shown == path
+                {
+                    *preview = Some(match result {
+                        Ok(image) => crate::files::preview::Preview::Decoded(image),
+                        Err(err) => crate::files::preview::Preview::Failed(err),
+                    });
+                }
+            }
+            Incoming::Cards(load, result) => {
+                if load == self.cards_load {
+                    let list = result.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                    self.cards = list
+                        .into_iter()
+                        .filter(|item| item["card"].is_object())
+                        .map(|item| crate::plugin_page::PluginPage::card(self.app.clone(), self.wake.clone(), item["id"].as_str().unwrap_or_default(), item["card"].clone()))
+                        .collect();
+                }
+            }
+            Incoming::Enqueued(Err(err)) => self.note = Some((err, Variant::Error)),
+            Incoming::Enqueued(Ok(_)) => {}
+            Incoming::Cancelled(result) => {
+                self.note = Some(match result {
+                    Ok(Value::Bool(false)) => (
+                        String::from(
+                            "That commit was already being made or had finished, so there was nothing to cancel.",
+                        ),
+                        Variant::Info,
+                    ),
+                    Ok(_) => (
+                        String::from(
+                            "The commit was taken out of the queue, so nothing was committed.",
+                        ),
+                        Variant::Info,
+                    ),
+                    Err(err) => (err, Variant::Error),
+                });
+            }
+            Incoming::Tab(item) => self.receive_tab(item),
+            Incoming::Trusted(Ok(_)) => self.commit(),
+            Incoming::Trusted(Err(err)) => self.note = Some((err, Variant::Error)),
+            Incoming::Wake => {}
+        }
+    }
+
+    /// The commit queue's jobs changed: an older answer than what's shown is passed over, and a job of this
+    /// project that just ended says how, and reloads the changes when it committed.
+    fn set_jobs(&mut self, jobs: Value) {
+        if jobs["rev"].as_u64() < self.jobs["rev"].as_u64() {
+            return;
+        }
+        let ended: Vec<Value> = jobs["finished"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|job| {
+                let id = &job["id"];
+                self.jobs["active"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|j| &j["id"] == id))
+            })
+            .cloned()
+            .collect();
+        self.jobs = jobs;
+        let project_path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        for job in ended {
+            if job["projectPath"].as_str() != project_path.as_deref() {
+                continue;
+            }
+            let outcome = &job["outcome"];
+            if outcome["state"] == "cancelled" {
+                continue;
+            }
+            let variant = match outcome["theme"].as_str() {
+                Some("success") => Variant::Success,
+                Some("danger") => Variant::Error,
+                Some("warning") => Variant::Warning,
+                _ => Variant::Info,
+            };
+            self.note = Some((
+                outcome["text"].as_str().unwrap_or_default().to_string(),
+                variant,
+            ));
+            if job["committed"].as_bool().unwrap_or(false) {
+                // The message sent is cleared, unless it was changed since
+                let repo = job["repo"].as_str().unwrap_or_default();
+                if self.repo.as_deref() == Some(repo)
+                    && self.message.trim() == job["message"].as_str().unwrap_or_default().trim()
+                {
+                    self.message.clear();
+                    self.keep_message();
+                }
+            }
+            if job["repo"].as_str() == self.repo.as_deref() {
+                self.load_changes(self.excluded());
+            }
+        }
+    }
+
+    /// The files shown left out of this commit.
+    fn excluded(&self) -> BTreeSet<String> {
+        self.changes
+            .iter()
+            .filter(|c| c.include == Inclusion::Exclude)
+            .map(|c| c.path.clone())
+            .collect()
+    }
+
+    /// The active job of this project and repo, when there is one.
+    pub fn job(&self) -> Option<&Value> {
+        let path = taskproxy::shell_view::open_project(&self.app)?.path;
+        self.jobs["active"].as_array()?.iter().find(|job| {
+            job["projectPath"].as_str() == Some(path.as_str())
+                && job["repo"].as_str() == self.repo.as_deref()
+        })
+    }
+
+    /// Keeps the message in the project's data, by repo.
+    pub fn keep_message(&mut self) {
+        self.tabs.instructions.flush();
+        self.message_changed = None;
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let mut messages = self
+            .data("_gitCommitMessages")
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if self.message.is_empty() {
+            messages.remove(&repo);
+        } else {
+            messages.insert(repo, Value::String(self.message.clone()));
+        }
+        self.set_data(json!({ "_gitCommitMessages": messages }));
+    }
+
+    /// Chooses a changed file and reads its two sides.
+    pub fn select(&mut self, path: &str) {
+        self.selected = Some(path.to_string());
+        self.sides = None;
+        let (Some(repo), Some(change)) = (
+            self.repo.clone(),
+            self.changes.iter().find(|c| c.path == path).cloned(),
+        ) else {
+            return;
+        };
+        // (A folder has no diff)
+        if path.ends_with('/') {
+            self.sides = Some(Err(String::from(
+                "A folder: choose a file in it to see its changes.",
+            )));
+            return;
+        }
+        let full = if repo.is_empty() {
+            path.to_string()
+        } else {
+            format!("{repo}/{path}")
+        };
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let path = path.to_string();
+        taskproxy::app::spawn(async move {
+            let ask = |name: &'static str, args: Value| {
+                let app = app.clone();
+                async move {
+                    match Args::new(args) {
+                        Ok(args) => {
+                            taskproxy::commands::from_window(&app, crate::host::WINDOW, name, args)
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            };
+            let diff = if change.kind == ChangeKind::Add {
+                Ok(Value::String(String::new()))
+            } else {
+                ask("get_git_file_diff", json!({ "repo": repo, "file": path })).await
+            };
+            let text = if change.kind == ChangeKind::Delete {
+                None
+            } else {
+                ask("get_project_file", json!({ "filePath": full }))
+                    .await
+                    .ok()
+            };
+            let sides = match (diff, &text) {
+                (Err(err), _) => Err(err),
+                // (Not text: a binary file, or one too large)
+                (Ok(_), None) if change.kind != ChangeKind::Delete => Err(String::from(
+                    "This file isn't text, so its changes can't be shown here. Open it in Files to see it.",
+                )),
+                (Ok(diff), text) => Ok(git_model::sides(
+                    change.kind,
+                    diff.as_str().unwrap_or_default(),
+                    text.as_ref().and_then(Value::as_str),
+                )),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Diff { repo, path, sides });
+            }
+            wake();
+        });
+    }
+
+    /// Sets whether a file goes in the commit; Ignore is kept in the project's data.
+    pub fn set_include(&mut self, path: &str, include: Inclusion) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let Some(change) = self.changes.iter_mut().find(|c| c.path == path) else {
+            return;
+        };
+        let was = change.include;
+        change.include = include;
+        if (was == Inclusion::Ignore) != (include == Inclusion::Ignore) {
+            let full = format!("{repo}/{path}");
+            let mut ignored = self.ignored();
+            ignored.retain(|f| *f != full);
+            if include == Inclusion::Ignore {
+                ignored.push(full);
+            }
+            self.set_data(json!({ "_gitIgnoreFiles": ignored }));
+        }
+    }
+
+    /// The changes the filter shows, as indexes.
+    pub fn shown(&self) -> Vec<usize> {
+        let filter = self.filter.to_lowercase();
+        (0..self.changes.len())
+            .filter(|&i| filter.is_empty() || self.changes[i].path.to_lowercase().contains(&filter))
+            .collect()
+    }
+
+    /// Why Commit can't be pressed now, when it can't.
+    pub fn commit_blocked(&self) -> Option<&'static str> {
+        if self.repo.is_none() {
+            Some("No repo is set")
+        } else if self.changes_repo != self.repo {
+            Some("The changes are still loading")
+        } else if self.message.trim().is_empty() {
+            Some("Write a commit message to commit")
+        } else if !self.changes.iter().any(|c| c.include == Inclusion::Include) {
+            Some("Include at least one file to commit")
+        } else {
+            None
+        }
+    }
+
+    /// Sends the commit to Rust's queue, after Run Before Commit's checks.
+    pub fn commit(&mut self) {
+        if let Some(why) = self.commit_blocked() {
+            self.note = Some((format!("{why}."), Variant::Warning));
+            return;
+        }
+        if self.job().is_some() {
+            return;
+        }
+        let Some(project) = taskproxy::shell_view::open_project(&self.app) else {
+            return;
+        };
+        let repo = self.repo.clone().unwrap_or_default();
+        let Some(script) = self.before_commit_script() else {
+            return;
+        };
+        let files: Vec<&str> = self
+            .changes
+            .iter()
+            .filter(|c| c.include == Inclusion::Include)
+            .map(|c| c.path.as_str())
+            .collect();
+        let app_bool = |key: &str| {
+            taskproxy::shell_view::app_value(&self.app, key)
+                .as_bool()
+                .unwrap_or(false)
+        };
+        let args = json!({
+            "project": project.path,
+            "repo": repo,
+            "message": self.message.trim(),
+            "files": files,
+            "excluded": self.excluded(),
+            "ignored": self.ignored(),
+            "syncAfter": app_bool("app-git-autosync"),
+            "script": script,
+            "queue": app_bool("app-git-queue"),
+        });
+        self.note = None;
+        self.call("commit_enqueue", args, Incoming::Enqueued);
+    }
+
+    /// Trusts the open project to run its scripts, then commits.
+    fn trust_project(&mut self) {
+        let Some(project) = taskproxy::shell_view::open_project(&self.app) else {
+            return;
+        };
+        let mut trusted: Vec<Value> =
+            taskproxy::shell_view::app_value(&self.app, "app-trusted-projects")
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        if !trusted
+            .iter()
+            .any(|p| p.as_str() == Some(project.path.as_str()))
+        {
+            trusted.push(Value::String(project.path));
+        }
+        self.call(
+            "patch_app_data",
+            json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-git" }),
+            Incoming::Trusted,
+        );
+    }
+
+    /// Cancels this repo's job: out of the queue, or its script stopped.
+    pub fn cancel_job(&mut self, id: &str) {
+        self.call("commit_cancel", json!({ "id": id }), Incoming::Cancelled);
+    }
+
+    /// Sets an app value (`app-git-queue`, `app-git-autosync`).
+    fn set_app(&self, key: &str, value: Value) {
+        self.call(
+            "patch_app_data",
+            json!({ "patch": { "set": { key: value } }, "screen": "native-git" }),
+            |result| match result {
+                Ok(_) => Incoming::Wake,
+                Err(err) => Incoming::Done {
+                    result: Err(err),
+                    reload: Reload::Nothing,
+                },
+            },
+        );
+    }
+
+    /// Runs a git action on the repo, then loads again what it changed.
+    pub fn action(&mut self, command: &str, extra: Value, reload: Reload) {
+        let Some(repo) = self.repo.clone() else {
+            self.note = Some((String::from("No repo is set!"), Variant::Error));
+            return;
+        };
+        let mut args = json!({ "repo": repo });
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            args.extend(extra.clone());
+        }
+        self.note = None;
+        self.call(command, args, move |result| Incoming::Done {
+            result: result.map(|v| v.as_str().unwrap_or_default().to_string()),
+            reload,
+        });
+    }
+
+    /// A confirmed action, run.
+    fn confirmed(&mut self, what: Confirm) {
+        match what {
+            Confirm::RevertAll => {
+                let repo = self.repo.clone().unwrap_or_default();
+                let prefix = format!("{repo}/");
+                let kept: Vec<String> = self
+                    .ignored()
+                    .iter()
+                    .filter_map(|f| f.strip_prefix(&prefix).map(String::from))
+                    .collect();
+                self.action("git_restore_all", json!({ "kept": kept }), Reload::Changes);
+            }
+            Confirm::ForcePull => self.action("git_pull_overwrite", json!({}), Reload::Changes),
+            Confirm::RevertFile(file) => {
+                self.action("git_restore_file", json!({ "file": file }), Reload::Changes)
+            }
+            Confirm::DeleteFile(file) => {
+                self.action("git_delete_file", json!({ "file": file }), Reload::Changes)
+            }
+            other => self.confirmed_tab(other),
+        }
+    }
+
+    /// The screen, filling `ui`'s region.
+    pub fn ui(&mut self, ui: &mut Ui) {
+        self.load_project();
+        let incoming = self
+            .inbox
+            .lock()
+            .map(|mut inbox| std::mem::take(&mut *inbox))
+            .unwrap_or_default();
+        for item in incoming {
+            self.receive(item);
+        }
+        if self.ci_again.is_some_and(|at| Instant::now() >= at) {
+            self.ci_again = None;
+            self.call("get_git_repo_ci_status", json!({}), |result| {
+                Incoming::RepoStatus(json!({ "ci": result.unwrap_or(Value::Null) }))
+            });
+        }
+        if self
+            .message_changed
+            .is_some_and(|at| at.elapsed() >= MESSAGE_DELAY)
+        {
+            self.keep_message();
+        }
+        if self.project.is_none() {
+            ui.heading("Git Controller");
+            ui.wrapped_label("Open a project to see its repos.");
+            return;
+        }
+        self.top_ui(ui);
+        gap(ui);
+        self.status_ui(ui);
+        gap(ui);
+        self.cards_ui(ui);
+        if let Some((note, variant)) = self.note.clone() {
+            let variant = match variant {
+                Variant::Success => "success",
+                Variant::Error => "danger",
+                Variant::Warning => "warning",
+                _ => "info",
+            };
+            if crate::widgets::alert(ui, &note, variant, true) {
+                self.note = None;
+            }
+        }
+        self.confirm_ui(ui);
+        let tabs = self.tabs_shown();
+        let names: Vec<String> = tabs.iter().map(|tab| self.tab_name(*tab)).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut at = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+        if ui.tabs(&mut at, &names).changed() {
+            self.tab = tabs[at];
+            self.set_data(json!({ "_gitTab": self.tab.id() }));
+            self.tab_opened();
+        }
+        match self.tab {
+            Tab::Commit => self.commit_ui(ui),
+            Tab::Queue => self.queue_ui(ui),
+            tab => self.tab_ui(ui, tab),
+        }
+    }
+
+    fn tab_name(&self, tab: Tab) -> String {
+        match tab {
+            Tab::Commit => String::from("Commit"),
+            Tab::Review => String::from("Review"),
+            Tab::Branches => String::from("Branches"),
+            Tab::Ignore => String::from("Ignore"),
+            Tab::Auth => String::from("Auth"),
+            Tab::Queue => match self.jobs["active"].as_array().map_or(0, Vec::len) {
+                0 => String::from("Queue"),
+                n => format!("Queue ({n})"),
+            },
+        }
+    }
+
+    /// Refresh, the repo picker, Revert All, Stash and Pop Stash, on one row as the web one's.
+    fn top_ui(&mut self, ui: &mut Ui) {
+        let pending = !self.changes.is_empty();
+        // (As tall as the repo picker, a select field at least 2em tall)
+        let row_h = (ui.theme().row_height + 4.0).max(ui.theme().text_size * 2.0);
+        let row = ui.allocate(vec2(ui.available_width(), row_h));
+        // Refresh and "Repo" on the left, the three buttons on the right, the list between them
+        let right_w = 300.0_f32.min(row.width() * 0.4);
+        let left = Rect::from_min_size(row.min, vec2(130.0, row_h));
+        let right = Rect::from_min_max(vec2(row.max.x - right_w, row.min.y), row.max);
+        let middle = Rect::from_min_max(vec2(left.max.x, row.min.y), vec2(right.min.x - 8.0, row.max.y));
+        {
+            // (The buttons centred on the row, as the web row's `align="center"`)
+            let drop_by = ((row_h - ui.theme().row_height) / 2.0).max(0.0);
+            let mut l = ui.child_ui(left.translate(vec2(0.0, drop_by)), Direction::Horizontal { wrap: false });
+            if crate::widgets::button(&mut l, "Refresh", "info").clicked() {
+                self.refresh();
+            }
+            // ("Repo" centred on the row, as the web select's label is)
+            let g = l.layout_text("Repo", l.theme().text_size, None);
+            let at = l.allocate(vec2(g.size.x, row_h - drop_by * 2.0));
+            let color = l.theme().text;
+            l.paint_galley(vec2(at.min.x, at.center().y - g.size.y / 2.0), &g, color);
+        }
+        {
+            let mut m = ui.child_ui(middle, Direction::Vertical);
+            if let Some(repos) = self.repos.clone().filter(|r| !r.is_empty()) {
+                // Each repo with its git status as badges, as the web picker's
+                let labels: Vec<String> = repos.iter().map(|repo| repo_name(repo)).collect();
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let titles: Vec<&str> = repos.iter().map(|repo| if repo.is_empty() { "The project folder" } else { repo.as_str() }).collect();
+                let mut at = self.repo.as_ref().and_then(|r| repos.iter().position(|x| x == r)).unwrap_or(0);
+                let status = self.repo_status.clone();
+                let look = fabric_ui::TileSelect { titles: Some(&titles), ..Default::default() };
+                let r = m.tile_select_with("", &mut at, &labels, look, |ui, i, part, row| match (part, repos.get(i)) {
+                    (fabric_ui::TilePart::Badge, Some(repo)) => crate::widgets::git_markers(ui, &status["status"][repo.as_str()], &status["ci"][repo.as_str()], row),
+                    _ => 0.0,
+                });
+                let said = repos.get(at).map(|repo| repo_markers(&status["status"][repo.as_str()], &status["ci"][repo.as_str()])).unwrap_or_default();
+                m.access(&r, fabric_ui::Role::ComboBox, "Repo").description = (!said.is_empty()).then_some(said);
+                m.tooltip(&r, "Repos");
+                if r.changed() {
+                    let repo = repos[at].clone();
+                    self.choose_repo(&repo);
+                }
+            } else if self.repos.is_some() {
+                m.weak("This project has no git repos.");
+            }
+        }
+        let drop_by = ((row_h - ui.theme().row_height) / 2.0).max(0.0);
+        let mut r = ui.child_ui(right.translate(vec2(0.0, drop_by)), Direction::Horizontal { wrap: false });
+        if r.add_enabled(pending, |ui| crate::widgets::button(ui, "Revert All", "danger")).clicked() {
+            self.confirm = Some(Confirm::RevertAll);
+        }
+        if r.add_enabled(pending, |ui| crate::widgets::button(ui, "Stash", "warning")).clicked() {
+            let message = self.message.trim().to_string();
+            self.message.clear();
+            self.keep_message();
+            self.action("git_stash", json!({ "message": message }), Reload::Changes);
+        }
+        if crate::widgets::button(&mut r, "Pop Stash", "secondary").clicked() {
+            self.action("git_stash_pop", json!({}), Reload::Changes);
+        }
+    }
+
+    /// The remote's address, branch and state, what's changed, and the sync actions, in a box as the web one's.
+    /// Reads the plugins' cards about the current branch again.
+    pub(super) fn load_cards(&mut self) {
+        self.cards_load += 1;
+        let load = self.cards_load;
+        self.call("plugin_branch_info", json!({}), move |result| Incoming::Cards(load, result));
+    }
+
+    fn cards_ui(&mut self, ui: &mut Ui) {
+        let mut again = false;
+        for (i, card) in self.cards.iter_mut().enumerate() {
+            let (asks, refresh) = ui.push_id(("plugin-branch-card", i), |ui| card.card_ui(ui));
+            again |= refresh;
+            self.alerts.extend(asks.alerts);
+            if asks.navigate.is_some() {
+                self.navigate = asks.navigate;
+            }
+            gap(ui);
+        }
+        if again {
+            self.load_cards();
+        }
+    }
+
+    fn status_ui(&mut self, ui: &mut Ui) {
+        let edge = crate::widgets::color(ui, "info").unwrap_or(ui.theme().accent);
+        let start = ui.cursor();
+        let width = ui.available_width();
+        // As the web box: its padding all round, the two lines of status on the left and the sync buttons on the
+        // right beside them, or under them when the box is too narrow for both
+        let inner = Rect::from_min_max(start + vec2(PAD, PAD), vec2(start.x + width - PAD, ui.max_rect().max.y));
+        let sync_w = sync_width(ui);
+        let beside = inner.width() >= sync_w * 2.0 + PAD;
+        let lines_rect = if beside { Rect::from_min_max(inner.min, vec2(inner.max.x - sync_w - PAD, inner.max.y)) } else { inner };
+        let mut b = ui.child_ui(lines_rect, Direction::Vertical);
+        // (Lines 0.25rem apart, as the web one's)
+        let spacing = b.theme().item_spacing.y;
+        b.ctx().theme.item_spacing.y = 4.0;
+        self.status_lines_ui(&mut b);
+        b.ctx().theme.item_spacing.y = spacing;
+        let lines = b.used_rect();
+        drop(b);
+        let buttons_top = if beside { lines.center().y - ui.theme().row_height / 2.0 } else { lines.max.y + PAD };
+        let buttons = Rect::from_min_max(vec2(inner.min.x, buttons_top), vec2(inner.max.x, inner.max.y));
+        let mut s = ui.child_ui(buttons, Direction::Horizontal { wrap: true });
+        s.add_space((s.available_width() - sync_w).max(0.0));
+        self.sync_buttons_ui(&mut s);
+        let used = s.used_rect();
+        drop(s);
+        let bottom = lines.max.y.max(used.max.y) + PAD;
+        let frame = Rect::from_min_max(start, vec2(start.x + width, bottom));
+        ui.paint_stroke(frame, edge, 4.0, 1.0);
+        ui.reserve(frame);
+    }
+
+    /// The remote's address, branch and state; then the files and lines to commit.
+    fn status_lines_ui(&mut self, b: &mut Ui) {
+        // (Its parts 1.5rem apart, as the web one's)
+        b.horizontal_wrapped(|ui| {
+            match &self.remote {
+                None => {
+                    ui.weak("Checking remote sync status...");
+                }
+                Some(Err(_)) => {
+                    crate::widgets::badge(ui, "Failed to retrieve remote status.", "danger");
+                }
+                Some(Ok(remote)) => {
+                    let url = remote["remoteUrl"].as_str().unwrap_or_default();
+                    crate::widgets::term(ui, "Remote URL:", &if url.is_empty() { String::from("No origin defined") } else { shown_url(url) });
+                    ui.add_space(TERM_GAP);
+                    let branch = remote["upstreamName"].as_str().filter(|b| !b.is_empty()).unwrap_or("None");
+                    crate::widgets::term(ui, "Tracking Branch:", branch);
+                    ui.add_space(TERM_GAP);
+                    // (The status and its badges wrap together, as the web one's span)
+                    let badges: Vec<String> = if !remote["hasUpstream"].as_bool().unwrap_or(false) {
+                        vec![sync_status(remote).0]
+                    } else {
+                        let (ahead, behind) = (remote["ahead"].as_u64().unwrap_or(0), remote["behind"].as_u64().unwrap_or(0));
+                        let mut b = Vec::new();
+                        if ahead == 0 && behind == 0 {
+                            b.push(String::from("Up to date with remote"));
+                        }
+                        if ahead > 0 {
+                            b.push(format!("{ahead} Commits Ahead (Pending Push)"));
+                        }
+                        if behind > 0 {
+                            b.push(format!("{behind} Commits Behind (Pending Pull)"));
+                        }
+                        b
+                    };
+                    let size = ui.theme().text_size;
+                    let spacing = ui.theme().item_spacing.x;
+                    let need = std::iter::once("Sync Status:".to_string()).chain(badges).map(|s| ui.layout_text(&s, size, None).size.x + 10.0 + spacing).sum::<f32>();
+                    if ui.available_width() < need {
+                        let rest = ui.available_width();
+                        ui.allocate(vec2(rest, 0.0));
+                    }
+                    crate::widgets::term(ui, "Sync Status:", "");
+                    if !remote["hasUpstream"].as_bool().unwrap_or(false) {
+                        crate::widgets::badge(ui, &sync_status(remote).0, "danger");
+                    } else {
+                        let (ahead, behind) = (remote["ahead"].as_u64().unwrap_or(0), remote["behind"].as_u64().unwrap_or(0));
+                        if ahead == 0 && behind == 0 {
+                            crate::widgets::badge(ui, "Up to date with remote", "success");
+                        }
+                        if ahead > 0 {
+                            crate::widgets::badge(ui, &format!("{ahead} Commits Ahead (Pending Push)"), "info");
+                        }
+                        if behind > 0 {
+                            crate::widgets::badge(ui, &format!("{behind} Commits Behind (Pending Pull)"), "warning");
+                        }
+                    }
+                }
+            }
+        });
+        b.horizontal_wrapped(|ui| {
+            let included = self.changes.iter().filter(|c| c.include == Inclusion::Include).count();
+            let files = if self.changes.is_empty() { String::from("No changes") } else { format!("{included} of {}", self.changes.len()) };
+            let r = crate::widgets::term(ui, "Files to Commit:", &files);
+            // (Read as one line, as the web one's)
+            ui.access(&r, fabric_ui::Role::Label, &format!("Files to Commit: {files}"));
+            ui.add_space(TERM_GAP);
+            crate::widgets::term(ui, "Lines Changed:", "");
+            match &self.stats {
+                None => {
+                    ui.weak("Counting");
+                }
+                Some(Err(_)) => {
+                    ui.weak("Unavailable");
+                }
+                Some(Ok(stats)) => {
+                    let (mut adds, mut dels, mut binary) = (0, 0, 0);
+                    for change in self.changes.iter().filter(|c| c.include == Inclusion::Include) {
+                        if let Some(s) = stats.get(&change.path) {
+                            if s.binary {
+                                binary += 1;
+                            } else {
+                                adds += s.additions;
+                                dels += s.deletions;
+                            }
+                        }
+                    }
+                    crate::widgets::badge(ui, &format!("+{adds}"), "success");
+                    crate::widgets::badge(ui, &format!("-{dels}"), "danger");
+                    if binary > 0 {
+                        ui.weak(&format!("({binary} binary {} not counted)", if binary == 1 { "file" } else { "files" }));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Fetch, Pull, Force Pull, Push and Sync.
+    fn sync_buttons_ui(&mut self, ui: &mut Ui) {
+        if crate::widgets::button(ui, "Fetch", "info").clicked() {
+            self.action("git_fetch", json!({}), Reload::Remote);
+        }
+        if crate::widgets::button(ui, "Pull", "tertiary").clicked() {
+            self.action("git_pull", json!({}), Reload::Changes);
+        }
+        let r = crate::widgets::button(ui, "Force Pull", "danger");
+        ui.tooltip(&r, "Pull and overwrite local changes");
+        if r.clicked() {
+            self.confirm = Some(Confirm::ForcePull);
+        }
+        if crate::widgets::button(ui, "Push", "secondary").clicked() {
+            self.action("git_push", json!({}), Reload::Remote);
+        }
+        if crate::widgets::button(ui, "Sync", "success").clicked() {
+            self.action("git_sync", json!({}), Reload::Changes);
+        }
+    }
+
+    /// What's being confirmed, with Cancel on the left and the action on the right.
+    fn confirm_ui(&mut self, ui: &mut Ui) {
+        let Some(what) = self.confirm.clone() else {
+            return;
+        };
+        let (question, warning, action) = match &what {
+            Confirm::RevertAll => (
+                String::from("Discard all uncommitted changes in this repository?"),
+                "This can't be undone. Every changed tracked file and every new file is reverted or deleted. Files you always leave out of commits, and other repositories inside this one, are kept.",
+                "Revert All",
+            ),
+            Confirm::ForcePull => (
+                String::from("Pull and overwrite all local changes?"),
+                "This can't be undone.",
+                "Overwrite",
+            ),
+            Confirm::RevertFile(file) => (
+                format!("Discard all uncommitted changes in {file}?"),
+                "This can't be undone.",
+                "Revert",
+            ),
+            Confirm::DeleteFile(file) => (
+                format!("Permanently delete {file}?"),
+                "This can't be undone.",
+                "Delete",
+            ),
+            other => match self.confirm_text(other) {
+                Some(text) => text,
+                None => return,
+            },
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&question);
+            if !warning.is_empty() {
+                ui.colored_label(ui.theme().variant(Variant::Error).border, warning);
+            }
+            if matches!(what, Confirm::NewBranch(_)) {
+                ui.text_edit(&mut self.branch_name, "New Branch Name");
+            }
+        });
+        // Cancel at the left edge, the action at the right
+        let (cancel, act) = crate::widgets::action_row(ui, |ui| ui.small_button("Cancel"), &[crate::widgets::Action::plain(action)]);
+        if cancel.clicked() {
+            self.confirm = None;
+        }
+        if act[0].clicked() {
+            self.confirm = None;
+            self.confirmed(what);
+        }
+    }
+
+    /// The message, Commit, the changed files and the chosen file's two sides.
+    fn commit_ui(&mut self, ui: &mut Ui) {
+        // (Below what's drawn above it: 2026-12-04, from the page's top, it was drawn over them)
+        let area = Rect::from_min_max(ui.cursor(), ui.max_rect().max);
+        ui.reserve(area);
+        let list_w = ((area.width() - PAD) * LIST_SHARE).max(LIST_MIN).min(area.width());
+        let list = Rect::from_min_max(area.min, vec2(area.min.x + list_w, area.max.y));
+        let preview = Rect::from_min_max(vec2(list.max.x + PAD, area.min.y), area.max);
+        self.commit_side_ui(&mut ui.child_ui(list, Direction::Vertical));
+        self.preview_ui(&mut ui.child_ui(preview, Direction::Vertical));
+    }
+
+    fn commit_side_ui(&mut self, ui: &mut Ui) {
+        // As the web one (`webui-input-message theme="title"`): on paper under a bar in the title colour
+        if crate::widgets::message_field(ui, &mut self.message, Some("Commit Message"), "Commit Message", 4, "title").changed() {
+            self.message_changed = Some(Instant::now());
+            self.wake_after(MESSAGE_DELAY);
+        }
+        self.ai_message_ui(ui);
+        self.before_commit_ui(ui);
+        let job = self.job().cloned();
+        if job.is_none() {
+            // The switches at the left edge, Commit at the right
+            let blocked = self.commit_blocked();
+            let ((), commit) = crate::widgets::action_row(
+                ui,
+                |ui| {
+                    for (key, label) in [
+                        ("app-git-queue", "Queue"),
+                        ("app-git-autosync", "Sync after commit"),
+                    ] {
+                        let mut on = taskproxy::shell_view::app_value(&self.app, key)
+                            .as_bool()
+                            .unwrap_or(false);
+                        if ui.toggle(&mut on, label).changed() {
+                            self.set_app(key, Value::Bool(on));
+                        }
+                    }
+                },
+                &[crate::widgets::Action::new("Commit", "primary").enabled(blocked.is_none())],
+            );
+            if let Some(why) = blocked {
+                ui.tooltip(&commit[0], why);
+            }
+            if commit[0].clicked() {
+                self.commit();
+            }
+        }
+        if let Some(job) = &job {
+            ui.horizontal_wrapped(|ui| {
+                let state = match job["state"].as_str() {
+                    Some("script") => format!(
+                        "Running {}",
+                        job["script"]["path"].as_str().unwrap_or("the script")
+                    ),
+                    Some("committing") => String::from("Processing Commit"),
+                    _ => match job["ahead"].as_u64() {
+                        Some(0) | None => String::from("Currently Queued, next"),
+                        Some(n) => format!("Currently Queued, {n} ahead of it"),
+                    },
+                };
+                ui.weak(&state);
+                let queued = job["state"] == "queued";
+                if ui
+                    .small_button(if queued { "Cancel Queue" } else { "Cancel" })
+                    .clicked()
+                {
+                    let id = job["id"].as_str().unwrap_or_default().to_string();
+                    self.cancel_job(&id);
+                }
+            });
+        }
+        if self.trust {
+            ui.wrapped_label("Run Before Commit runs a script from this project, which can do anything your user account can. Only trust a project you know.");
+            // Cancel at the left edge, the action at the right
+            let (cancel, trust) = crate::widgets::action_row(ui, |ui| ui.small_button("Cancel"), &[crate::widgets::Action::plain("Trust Project and Commit")]);
+            if cancel.clicked() {
+                self.trust = false;
+            }
+            if trust[0].clicked() {
+                self.trust = false;
+                self.trust_project();
+            }
+        }
+        let shown = self.shown();
+        ui.horizontal_wrapped(|ui| {
+            let any = shown
+                .iter()
+                .any(|&i| self.changes[i].include != Inclusion::Ignore);
+            if ui
+                .add_enabled(any, |ui| crate::widgets::button(ui, "Toggle All", "info"))
+                .clicked()
+            {
+                git_model::toggle_all(&mut self.changes, &shown);
+            }
+            ui.text_edit(&mut self.filter, "Filter files");
+        });
+        let mut chosen = None;
+        let mut include: Option<(String, Inclusion)> = None;
+        let mut revert_change: Option<Change> = None;
+        let stats = self.stats.as_ref().and_then(|s| s.as_ref().ok()).cloned();
+        let selected = self.selected.clone();
+        let mut selection = fabric_ui::widgets::Selection::default();
+        let changes = &self.changes;
+        // Up and down move through the files shown, from the one with focus, as the web one's
+        let mut step: Option<usize> = None;
+        let mut focus_to = self.step_to.as_ref().map(|(path, _)| path.clone());
+        let mut options = fabric_ui::widgets::ListOptions::new("Changed files", shown.len()).not_selectable();
+        if let Some((_, row)) = &self.step_to {
+            options = options.reveal(*row);
+        }
+        ui.virtual_list(
+            "changes",
+            options,
+            &mut selection,
+            |ui, row| {
+                let change = &changes[shown[row.index]];
+                ui.push_id(&change.path, |ui| {
+                    // Include, Exclude or Ignore; the change and the file, in the change's colour; then Revert or
+                    // Delete, as the web one's row
+                    let row_h = ui.theme().row_height + 2.0;
+                    let rect = ui.allocate(vec2(ui.available_width(), row_h));
+                    let include_w = 86.0;
+                    let revert_w = row_h + 8.0;
+                    let mut state = match change.include {
+                        Inclusion::Exclude => 0,
+                        Inclusion::Include => 1,
+                        Inclusion::Ignore => 2,
+                    };
+                    let theme = ["info", "success", "warning"][state];
+                    {
+                        let mut c = ui.child_ui(Rect::from_min_size(rect.min, vec2(include_w, row_h)), Direction::Vertical);
+                        let r = crate::widgets::themed_combo(&mut c, &format!("Include {}", change.path), theme, include_w, &mut state, &["Exclude", "Include", "Ignore"]);
+                        c.tooltip(&r, "Include: commit this file. Exclude: leave it out of this commit. Ignore: always leave it out.");
+                        if r.changed() {
+                            include = Some((change.path.clone(), [Inclusion::Exclude, Inclusion::Include, Inclusion::Ignore][state]));
+                        }
+                    }
+                    let file = Rect::from_min_max(vec2(rect.min.x + include_w + 2.0, rect.min.y), vec2(rect.max.x - revert_w - 2.0, rect.max.y));
+                    let kind_theme = match change.kind {
+                        ChangeKind::Add => "success",
+                        ChangeKind::Delete => "danger",
+                        ChangeKind::Conflict => "warning",
+                        ChangeKind::Modify => "info",
+                    };
+                    let (bg, ink) = crate::widgets::filled(ui, kind_theme).unwrap_or((ui.theme().accent, Color::WHITE));
+                    let fid = ui.make_id(("file", &change.path));
+                    let fr = ui.interact(file, fid, fabric_ui::Sense::CLICK);
+                    ui.paint_rect(file, bg, ui.theme().radius);
+                    let is_selected = selected.as_deref() == Some(change.path.as_str());
+                    if is_selected {
+                        ui.paint_stroke(file.expand(-2.0), ink, ui.theme().radius, 2.0);
+                    }
+                    let size = stats.as_ref().and_then(|s| s.get(&change.path)).map(|s| git_model::size_text(s.size, s.saved_size)).unwrap_or_default();
+                    let text_size = ui.theme().text_size;
+                    let small = ui.theme().small_text_size;
+                    let mut x = file.min.x + 8.0;
+                    let end = file.max.x - 6.0;
+                    let mut text_ui = ui.child_ui_clipped(file.expand(-2.0), Direction::Vertical);
+                    // The change, the name, its folder and its size, each ended with "…" where the row has no more room
+                    // (the size kept whole while there's room for it after the name)
+                    let size_w = if size.is_empty() { 0.0 } else { text_ui.layout_text(&size, small, None).size.x + 8.0 };
+                    let parts = [(change.kind.label().to_string(), text_size, false), (change.name.clone(), text_size, true), (change.folder.clone(), small, false), (size, small, false)];
+                    for (i, (text, size, bold)) in parts.iter().enumerate() {
+                        if text.is_empty() || x >= end - 4.0 {
+                            continue;
+                        }
+                        // (The name and folder leave the size its room)
+                        let keep = if i == 1 || i == 2 { size_w } else { 0.0 };
+                        let room = (end - x - keep).max(40.0).min(end - x);
+                        let (g, _) = text_ui.layout_text_fitted(text, *size, room);
+                        let at = vec2(x, file.center().y - g.size.y / 2.0);
+                        text_ui.paint_galley(at, &g, ink);
+                        if *bold {
+                            text_ui.paint_galley(at + vec2(0.6, 0.0), &g, ink);
+                        }
+                        x += g.size.x + 8.0;
+                    }
+                    drop(text_ui);
+                    let label = format!("{} {} {}", change.kind.label(), change.name, change.folder);
+                    ui.access(&fr, fabric_ui::Role::ToggleButton, label.trim()).selected = Some(is_selected);
+                    ui.tooltip(&fr, &change.path);
+                    if focus_to.as_deref() == Some(change.path.as_str()) {
+                        focus_to = None;
+                        ui.ctx().request_focus(fid);
+                    }
+                    if fr.clicked() {
+                        chosen = Some(change.path.clone());
+                        // (Focus stays on the file, as a button clicked keeps it, for the arrow keys)
+                        ui.ctx().request_focus(fid);
+                    }
+                    if fr.has_focus {
+                        if ui.consume_plain_key(fabric_ui::Key::Down) {
+                            step = Some(row.index + 1);
+                        } else if ui.consume_plain_key(fabric_ui::Key::Up) {
+                            step = row.index.checked_sub(1);
+                        }
+                    }
+                    let (what, tip, icon) = if change.kind == ChangeKind::Add {
+                        ("Delete", "Delete new file", "trash")
+                    } else {
+                        ("Revert", "Revert changes to this file", "undo")
+                    };
+                    let revert = Rect::from_min_max(vec2(rect.max.x - revert_w, rect.min.y), rect.max);
+                    let rid = ui.make_id(("revert", &change.path));
+                    let rr = ui.interact(revert, rid, fabric_ui::Sense::CLICK);
+                    let danger = crate::widgets::color(ui, "danger").unwrap_or(ui.theme().accent);
+                    ui.paint_rect(revert, if rr.hovered { fabric_ui::widgets::mix(danger, Color::WHITE, 0.85) } else { danger }, ui.theme().radius);
+                    let side = row_h * 0.7;
+                    crate::icons::paint(ui, icon, Rect::from_min_size(revert.center() - vec2(side, side) * 0.5, vec2(side, side)), Color::WHITE);
+                    ui.access(&rr, fabric_ui::Role::Button, &format!("{what} {}", change.name));
+                    ui.tooltip(&rr, tip);
+                    if rr.clicked() {
+                        revert_change = Some(change.clone());
+                    }
+                });
+            },
+        );
+        if let Some((path, to)) = include {
+            self.set_include(&path, to);
+        }
+        // (Drawn and focused: brought into sight no longer)
+        if focus_to.is_none() {
+            self.step_to = None;
+        }
+        if let Some(row) = step.filter(|&row| row < shown.len()) {
+            let path = self.changes[shown[row]].path.clone();
+            self.step_to = Some((path.clone(), row));
+            self.select(&path);
+        }
+        if let Some(path) = chosen {
+            self.select(&path);
+        }
+        if let Some(change) = revert_change {
+            self.confirm = Some(if change.kind == ChangeKind::Add {
+                Confirm::DeleteFile(change.path)
+            } else {
+                Confirm::RevertFile(change.path)
+            });
+        }
+    }
+
+    /// The chosen file's two sides, side by side, added lines marked on the new side and removed ones on the old.
+    fn preview_ui(&mut self, ui: &mut Ui) {
+        let Some(path) = self.selected.clone() else {
+            ui.weak("Choose a changed file to see its changes.");
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(&path);
+            let deleted = self
+                .changes
+                .iter()
+                .any(|c| c.path == path && c.kind == ChangeKind::Delete);
+            if !deleted && ui.small_button("Open in Files").clicked() {
+                self.open_in_files(&path);
+            }
+        });
+        let deleted = self.changes.iter().any(|c| c.path == path && c.kind == ChangeKind::Delete);
+        let full = match self.repo.as_deref() {
+            Some(repo) if !repo.is_empty() => format!("{repo}/{path}"),
+            _ => path.clone(),
+        };
+        let sides = match &self.sides {
+            None => {
+                ui.weak("Reading…");
+                return;
+            }
+            Some(Err(err)) => {
+                // A file that isn't text previewed as it is, as the web one's: an image drawn, a video or audio played
+                let err = err.clone();
+                if !deleted && self.not_text_ui(ui, &full) {
+                    return;
+                }
+                ui.wrapped_label(&err);
+                return;
+            }
+            Some(Ok(sides)) => sides.clone(),
+        };
+        // Raw | Preview, for a file that can be drawn: the new file (a deleted one as it was)
+        if let Some(kind) = crate::files::preview::drawn_kind(&path) {
+            let mut shown = usize::from(self.render_preview);
+            if ui.segmented(&mut shown, &["Raw", "Preview"]).changed() {
+                self.render_preview = shown == 1;
+            }
+            if self.render_preview {
+                let lines = if deleted { &sides.old } else { &sides.new };
+                let text = lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
+                let clicked = crate::files::preview::draw_text(ui, &mut self.sites, &format!("git:{full}"), &full, kind, &text, &mut self.drawing);
+                match clicked.and_then(|url| crate::files::preview::link_target(&full, &url)) {
+                    Some(Ok(url)) => self.call("open_url", json!({ "url": url }), |_| Incoming::Wake),
+                    Some(Err(file)) => self.open_in_files(&file),
+                    None => {}
+                }
+                return;
+            }
+        }
+        ui.checkbox(&mut self.full_file, "Show Full File");
+        let pairs = git_model::aligned(&sides);
+        let rows = git_model::shown_rows(&pairs, self.full_file, 3);
+        diff_ui(ui, &pairs, &rows);
+    }
+
+    /// Previews a changed file that isn't text, at `full` in the project: an image read and drawn, a video or audio
+    /// played in the isolated web view from the local file server. False for another file.
+    fn not_text_ui(&mut self, ui: &mut Ui, full: &str) -> bool {
+        use crate::files::preview;
+        if preview::is_image(full) {
+            if self.image.as_ref().is_none_or(|(shown, _)| shown != full) {
+                self.image = Some((full.to_string(), Some(preview::Preview::Reading)));
+                let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), full.to_string());
+                taskproxy::app::spawn_blocking(move || {
+                    let result = preview::read_image(&app, &path);
+                    if let Ok(mut inbox) = inbox.lock() {
+                        inbox.push(Incoming::Image { path, result });
+                    }
+                    wake();
+                });
+            }
+            let name = full.rsplit('/').next().unwrap_or_default().to_string();
+            if let Some((_, image)) = &mut self.image {
+                preview::image_ui(ui, image, &name);
+            }
+            return true;
+        }
+        if let (Some(kind), Some(base)) = (preview::media_kind(full), taskproxy::shell_view::file_server_base()) {
+            let html = preview::media_page(&preview::file_url(&base, full), kind);
+            let height = ui.available_height().max(120.0);
+            self.sites.html_ui(ui, &format!("git:{full}"), &html, height, "previews");
+            return true;
+        }
+        false
+    }
+
+    /// Opens a changed file in Files, as the web one's Open in Files does: through `_explorer`, then the page.
+    pub(super) fn open_in_files(&mut self, path: &str) {
+        let repo = self.repo.clone().unwrap_or_default();
+        let full = if repo.is_empty() {
+            path.to_string()
+        } else {
+            format!("{repo}/{path}")
+        };
+        let mut explorer = self.data("_explorer");
+        if !explorer.is_object() {
+            explorer = json!({});
+        }
+        let mut open: Vec<Value> = explorer["open"].as_array().cloned().unwrap_or_default();
+        if !open.iter().any(|p| p.as_str() == Some(full.as_str())) {
+            open.push(Value::String(full.clone()));
+        }
+        let mut expanded: BTreeSet<String> = explorer["expanded"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().map(String::from))
+            .collect();
+        let mut dir = full.as_str();
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            expanded.insert(parent.to_string());
+            dir = parent;
+        }
+        explorer["open"] = Value::Array(open);
+        explorer["active"] = Value::String(full);
+        explorer["expanded"] = json!(expanded);
+        self.set_data(json!({ "_explorer": explorer }));
+        self.open_files = true;
+    }
+
+    /// The queue's jobs, running and finished.
+    fn queue_ui(&mut self, ui: &mut Ui) {
+        let active: Vec<Value> = self.jobs["active"].as_array().cloned().unwrap_or_default();
+        let finished: Vec<Value> = self.jobs["finished"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        ui.heading("Queued and Running");
+        if active.is_empty() {
+            ui.weak("No commits are queued or running. Turn on Queue beside Commit to queue them.");
+        }
+        let mut cancel = None;
+        for job in &active {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(&job_summary(job));
+                let state = match job["state"].as_str() {
+                    Some("script") => format!(
+                        "Running {}",
+                        job["script"]["path"].as_str().unwrap_or("the script")
+                    ),
+                    Some("committing") => String::from("Processing Commit"),
+                    _ => match job["place"].as_u64() {
+                        Some(1) | None => String::from("Queued, next"),
+                        Some(n) => format!("Queued, number {n}"),
+                    },
+                };
+                ui.weak(&state);
+                if ui
+                    .small_button(&format!("Cancel {}", job_title(job)))
+                    .clicked()
+                {
+                    cancel = job["id"].as_str().map(String::from);
+                }
+            });
+        }
+        if let Some(id) = cancel {
+            self.cancel_job(&id);
+        }
+        ui.heading("Finished");
+        for job in &finished {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(&job_summary(job));
+                ui.weak(job["outcome"]["state"].as_str().unwrap_or_default());
+                ui.weak(job["outcome"]["text"].as_str().unwrap_or_default());
+            });
+        }
+    }
+}
+
+/// A job's message's first line.
+fn job_title(job: &Value) -> String {
+    job["message"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A job as the queue lists it: project, repo, message, script, and whether it syncs after.
+fn job_summary(job: &Value) -> String {
+    format!(
+        "{} \u{b7} {} \u{b7} {} \u{b7} Before: {} \u{b7} Sync: {}",
+        job["projectName"].as_str().unwrap_or_default(),
+        repo_name(job["repo"].as_str().unwrap_or_default()),
+        job_title(job),
+        job["script"]["path"].as_str().unwrap_or("None"),
+        if job["syncAfter"].as_bool().unwrap_or(false) {
+            "Yes"
+        } else {
+            "No"
+        },
+    )
+}
+
+/// The two sides of a file side by side, as the web compare (`webui-content-compare`) draws them: each row the old line
+/// and the new, each with its number in a gutter, removed lines on a soft red and added ones on a soft green (with the
+/// empty side of a change faintly tinted), long lines wrapped, and rows left out shown as "...". A file only added or
+/// only removed shows its one side across the width.
+/// The sync buttons' labels.
+const SYNC_LABELS: [&str; 5] = ["Fetch", "Pull", "Force Pull", "Push", "Sync"];
+
+/// How wide the sync buttons are in a row, which the status lines leave free beside them.
+fn sync_width(ui: &mut Ui) -> f32 {
+    let theme = ui.theme().clone();
+    let texts: f32 = SYNC_LABELS.iter().map(|l| ui.layout_text(l, theme.text_size, None).size.x + theme.button_padding.x * 2.0).sum();
+    (texts + theme.item_spacing.x * (SYNC_LABELS.len() - 1) as f32).ceil() + 1.0
+}
+/// The space between the status lines' parts (the web one's `column-gap: 1.5rem`), less the spacing between widgets.
+const TERM_GAP: f32 = 24.0 - 6.0;
+
+/// Web UI's `--padding` between the page's parts, less the spacing a UI leaves between widgets.
+fn gap(ui: &mut Ui) {
+    let spacing = ui.theme().item_spacing.y;
+    ui.add_space((PAD - spacing).max(0.0));
+}
+
+fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>]) {
+    let theme = ui.theme().clone();
+    // (The web compare's colours, which suit every theme)
+    let removed = fabric_ui::Color::rgba(248.0 / 255.0, 81.0 / 255.0, 73.0 / 255.0, 0.15);
+    let added = fabric_ui::Color::rgba(46.0 / 255.0, 160.0 / 255.0, 67.0 / 255.0, 0.15);
+    let removed_num = fabric_ui::Color::rgb(1.0, 0x7b as f32 / 255.0, 0x72 as f32 / 255.0);
+    let added_num = fabric_ui::Color::rgb(0x7e as f32 / 255.0, 0xe7 as f32 / 255.0, 0x87 as f32 / 255.0);
+    let muted = fabric_ui::Color::rgb(0x85 as f32 / 255.0, 0x85 as f32 / 255.0, 0x85 as f32 / 255.0);
+    let has_old = pairs.iter().any(|p| p.old.is_some());
+    let has_new = pairs.iter().any(|p| p.new.is_some());
+    let digits = pairs.iter().filter_map(|p| p.new.as_ref().or(p.old.as_ref())).map(|(n, _)| n.to_string().len()).max().unwrap_or(1);
+    let code = theme.code_font;
+    let char_w = ui.ctx().fonts.layout("0", code, theme.text_size * 0.85, None).size.x.max(1.0);
+    let gutter = (char_w * digits as f32).max(45.0) + 16.0;
+    // (Between and below the rows: a shade off the page, as Web UI's compare mixes 9% of the page's text colour into
+    // it; opaque, so nothing drawn under the pane shows through)
+    let shade = theme.panel_bg.lerp(theme.text, 0.09);
+    // (From where the rows start: the file's name and its buttons are above, already drawn)
+    let full = ui.max_rect();
+    let full = Rect::from_min_max(vec2(full.min.x, ui.cursor().y.max(full.min.y)), full.max);
+    ui.paint_rect(full, shade, 0.0);
+    let mut selection = fabric_ui::widgets::Selection::default();
+    ui.virtual_list(
+        "diff",
+        fabric_ui::widgets::ListOptions::new("Changes", rows.len()).not_selectable().measured(),
+        &mut selection,
+        |ui, row| {
+            let top = row.rect.min.y;
+            let Some(at) = rows[row.index] else {
+                let g = ui.layout_text("...", theme.text_size, None);
+                ui.paint_galley(vec2(row.rect.center().x - g.size.x / 2.0, top + 2.0), &g, muted);
+                ui.reserve(Rect::from_min_size(vec2(row.rect.min.x, top), vec2(1.0, g.size.y + 4.0)));
+                return;
+            };
+            let pair = &pairs[at];
+            let sides: Vec<DiffSide> = [(&pair.old, removed, removed_num, "Removed: "), (&pair.new, added, added_num, "Added: ")]
+                .into_iter()
+                .zip([has_old, has_new])
+                .filter(|(_, shown)| *shown || !(has_old || has_new))
+                .map(|(side, _)| side)
+                .collect();
+            let count = sides.len().max(1) as f32;
+            let width = (row.rect.width() - 2.0 * (count - 1.0)) / count;
+            // Laid out first, to know the row's height
+            let size = theme.text_size * 0.85;
+            let mut laid = Vec::new();
+            let mut height = size * 1.5 + 4.0;
+            for (line, ..) in &sides {
+                let galley = line.as_ref().map(|(_, text)| ui.ctx().fonts.layout(text, code, size, Some((width - gutter - 8.0).max(20.0))));
+                if let Some(g) = &galley {
+                    height = height.max(g.size.y.max(size * 1.5) + 4.0);
+                }
+                laid.push(galley);
+            }
+            for (k, ((line, tint, number_color, said), galley)) in sides.iter().zip(laid).enumerate() {
+                let cell = Rect::from_min_size(vec2(row.rect.min.x + k as f32 * (width + 2.0), top), vec2(width, height));
+                let bg = match (pair.changed, line.is_some()) {
+                    (true, true) => *tint,
+                    (true, false) => tint.alpha(0.05),
+                    _ => theme.panel_bg,
+                };
+                if !pair.changed || line.is_none() {
+                    ui.paint_rect(cell, theme.panel_bg, 0.0);
+                }
+                ui.paint_rect(cell, bg, 0.0);
+                let Some((number, text)) = line else { continue };
+                // The gutter: the line's number, right-aligned, and a line after it
+                let numbers = if pair.changed { *number_color } else { muted };
+                let n = ui.ctx().fonts.layout(&number.to_string(), code, size, None);
+                ui.paint_galley(vec2(cell.min.x + gutter - 8.0 - n.size.x, top + 2.0), &n, numbers);
+                ui.paint_rect(Rect::from_min_size(vec2(cell.min.x + gutter, top), vec2(1.0, height)), if pair.changed { numbers } else { theme.text.alpha(0.12) }, 0.0);
+                if let Some(g) = galley {
+                    ui.paint_galley(vec2(cell.min.x + gutter + 8.0, top + 2.0), &g, theme.text);
+                }
+                // (Colour alone shows what changed, which a screen reader can't see: it's said)
+                let id = ui.make_id(("diff-cell", row.index, k));
+                let r = ui.interact(cell, id, fabric_ui::Sense::HOVER);
+                ui.access(&r, fabric_ui::Role::Label, &if pair.changed { format!("{said}{text}") } else { text.clone() });
+            }
+            ui.reserve(Rect::from_min_size(vec2(row.rect.min.x, top), vec2(1.0, height + 2.0)));
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_ui::{Harness, Role};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    /// A project that is a git repo with one commit, then a file changed and one added.
+    async fn project() -> (AppCtx, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "First"]);
+        std::fs::write(root.join("a.txt"), "one\n2\nthree\n").unwrap();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
+            Ok(dir.path().join("data")),
+            crate::host::NativeHost::default(),
+        );
+        let path = root.to_string_lossy().replace('\\', "/");
+        let args = Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args)
+            .await
+            .unwrap();
+        (app, dir)
+    }
+
+    /// A draft AI wrote for a project closed meanwhile is kept, and put in its repo's message when it opens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_for_a_closed_project_goes_in_when_it_opens_again() {
+        let (app, dir) = project().await;
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let repo = format!("{path}/");
+        defer_draft(&app, &path, &repo, "Feature: Kept", "");
+        defer_draft(&app, "/other/project", "/other/project/", "Not this one", "");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if taskproxy::shell_view::app_value(&app, PENDING_DRAFTS).as_object().is_some_and(|a| a.len() == 2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("kept");
+        assert!(apply_pending_drafts(&app).is_empty());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let messages = taskproxy::shell_view::project_value(&app, "_gitCommitMessages").map(|(_, v)| v).unwrap_or_default();
+                let pending = taskproxy::shell_view::app_value(&app, PENDING_DRAFTS);
+                if messages[&repo] == "Feature: Kept" && pending.as_object().is_some_and(|a| a.len() == 1 && a.contains_key("/other/project|/other/project/")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("put in its repo, the other project's kept");
+    }
+
+    /// A changed markdown file has Raw | Preview, as the web one's, and a changed image is drawn, not called not text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_file_that_can_be_drawn_is_previewed_and_an_image_is_shown() {
+        use base64::Engine;
+        let (app, dir) = project().await;
+        let root = dir.path().join("repo");
+        std::fs::write(root.join("README.md"), "# Storefront\n\nHello\n").unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==").unwrap();
+        std::fs::write(root.join("logo.png"), png).unwrap();
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| ["README.md", "logo.png"].iter().all(|f| g.changes.iter().any(|c| c.path == *f))).await;
+        git.borrow_mut().select("README.md");
+        until(&git, &mut harness, |g| matches!(g.sides, Some(Ok(_)))).await;
+        harness.step();
+        harness.click(fabric_ui::Role::RadioButton, "Preview").step();
+        harness.step();
+        assert!(git.borrow().render_preview);
+        assert!(git.borrow().drawing.is_some());
+        assert!(harness.query(fabric_ui::Role::CheckBox, "Show Full File").is_none());
+        git.borrow_mut().select("logo.png");
+        until(&git, &mut harness, |g| g.sides.is_some()).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                harness.step();
+                if harness.all(fabric_ui::Role::Label).iter().any(|n| n.label == "1 × 1 pixels") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the image shown");
+    }
+
+    /// Plugins' cards about the branch show under the status, as the web one's; an answer to an older load is left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plugins_branch_cards_show_under_the_status() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.repo.is_some()).await;
+        let load = git.borrow().cards_load;
+        let card = |text: &str| json!([{ "id": "jira", "card": { "type": "stack", "children": [{ "type": "text", "text": text }] } }, { "id": "other", "card": null }]);
+        if let Ok(mut inbox) = git.borrow().inbox.lock() {
+            inbox.push(Incoming::Cards(load.wrapping_sub(1), Ok(card("Old card"))));
+            inbox.push(Incoming::Cards(load, Ok(card("PROJ-7 Fix the login"))));
+        }
+        harness.step();
+        harness.step();
+        assert_eq!(git.borrow().cards.len(), 1);
+        harness.get_label("PROJ-7 Fix the login");
+        assert!(!harness.all(fabric_ui::Role::Label).iter().any(|n| n.label == "Old card"));
+    }
+
+    async fn until(git: &Rc<RefCell<Git>>, harness: &mut Harness<'_>, done: impl Fn(&Git) -> bool) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                harness.step();
+                if done(&git.borrow()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the services answered");
+    }
+
+    fn screen(app: &AppCtx) -> (Rc<RefCell<Git>>, Harness<'static>) {
+        let git = Rc::new(RefCell::new(Git::new(app.clone(), Arc::new(|| {}))));
+        let drawn = git.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 800.0));
+        (git, harness)
+    }
+
+    /// The commit message's and the review's Write with AI rows each open their own Instructions for AI, as the web
+    /// rows do (2026-12-05: the native rows had no Instructions button).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ai_rows_open_their_own_instructions_for_ai() {
+        use crate::ai_instructions::LABEL;
+        let (app, _dir) = project().await;
+        let on = Args::new(json!({ "patch": { "set": { "app-ai-integrations": { "git": true, "review": true } } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", on).await.unwrap();
+        let (git, mut harness) = screen(&app);
+        // (No providers: their settings would be read with the keychain)
+        git.borrow_mut().tabs.models = Some(Vec::new());
+        until(&git, &mut harness, |g| g.changes.len() == 2).await;
+        harness.step();
+        assert!(harness.query(Role::Button, "Write with AI").is_some());
+        harness.click(Role::Button, LABEL).step();
+        harness.step();
+        harness.get(Role::Dialog, LABEL);
+        assert!(harness.query(Role::Tab, "Commit Messages").is_some(), "the commit message's own instructions");
+        assert!(harness.query(Role::Tab, "Code Reviews").is_none());
+        harness.click(Role::Button, "Done").step();
+        harness.step();
+        assert!(harness.query(Role::Dialog, LABEL).is_none(), "Done closes it");
+        harness.click(Role::Tab, "Review").step();
+        harness.step();
+        assert!(harness.query(Role::Button, "Review").is_some());
+        harness.click(Role::Button, LABEL).step();
+        harness.step();
+        assert!(harness.query(Role::Tab, "Code Reviews").is_some(), "the review's own instructions");
+        assert!(harness.query(Role::Tab, "Commit Messages").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sync_buttons_sit_beside_the_status_lines_when_there_is_room_and_under_them_when_not() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.remote.is_some() && g.changes.len() == 2).await;
+        harness.step();
+        let remote = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Remote URL:")).expect("the remote's line").rect;
+        let files = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Files to Commit:")).expect("the files' line").rect;
+        let fetch = harness.get(Role::Button, "Fetch").rect;
+        assert!(fetch.min.x > remote.max.x && fetch.center().y > remote.min.y && fetch.center().y < files.max.y, "beside the lines: {fetch:?} {remote:?} {files:?}");
+        // The commit panes are the web one's 2 to 3: the files take 40% of the page
+        let message = harness.get_label("Commit Message").rect;
+        assert!((message.width() - (1200.0 - 8.0) * 0.4).abs() < 2.0, "{message:?}");
+        harness.set_size(vec2(600.0, 800.0)).step();
+        harness.step();
+        let files = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Files to Commit:")).expect("the files' line").rect;
+        assert!(harness.get(Role::Button, "Fetch").rect.min.y >= files.max.y, "under the lines when narrow");
+        // A status's badges stay on the row with it
+        let status = harness.all(Role::Label).into_iter().find(|n| n.label == "Sync Status:").expect("the sync status").rect;
+        let badge = harness.all(Role::Label).into_iter().find(|n| n.rect.min.x > status.max.x - 1.0 && (n.rect.center().y - status.center().y).abs() < 6.0);
+        assert!(badge.is_some(), "the status's badge beside it");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_commit_tab_is_drawn_below_the_top_rows_so_their_buttons_take_their_clicks() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes.len() == 2 && g.sides.is_some()).await;
+        harness.step();
+        // (2026-12-04: Commit's message and the changed files were drawn from the page's top, over these, so the
+        // pointer reached whichever was drawn last)
+        let overlap = |a: Rect, b: Rect| { let i = a.intersect(&b); i.width() > 0.0 && i.height() > 0.0 };
+        let message = harness.get_label("Commit Message").rect;
+        for top in ["Refresh", "Revert All", "Fetch", "Sync"] {
+            assert!(!overlap(harness.get(Role::Button, top).rect, message), "{top} is under the message");
+        }
+        harness.click(Role::Button, "Revert All").step();
+        assert_eq!(git.borrow().confirm, Some(Confirm::RevertAll));
+        git.borrow_mut().confirm = None;
+        harness.step();
+        harness.click(Role::Button, "Force Pull").step();
+        assert_eq!(git.borrow().confirm, Some(Confirm::ForcePull));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_arrow_keys_step_through_the_files_from_the_one_clicked() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes.len() == 2 && g.sides.is_some()).await;
+        harness.step();
+        harness.click(Role::ToggleButton, "Modify a.txt").step();
+        harness.press(fabric_ui::Key::Down).step();
+        assert_eq!(git.borrow().selected.as_deref(), Some("new.txt"));
+        assert_eq!(harness.focused().map(|n| n.label), Some(String::from("Add new.txt")), "focus goes with it");
+        // (Past the last, nothing moves)
+        harness.press(fabric_ui::Key::Down).step();
+        assert_eq!(git.borrow().selected.as_deref(), Some("new.txt"));
+        harness.press(fabric_ui::Key::Up).step();
+        assert_eq!(git.borrow().selected.as_deref(), Some("a.txt"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_show_their_sides_and_a_commit_takes_only_those_included() {
+        let (app, dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| {
+            g.changes.len() == 2 && g.sides.is_some()
+        })
+        .await;
+        // The first is chosen, its two sides read
+        let sides = git.borrow().sides.clone().unwrap().unwrap();
+        assert_eq!(git.borrow().selected.as_deref(), Some("a.txt"));
+        assert_eq!(
+            sides
+                .old
+                .iter()
+                .map(|(_, l)| l.as_str())
+                .collect::<Vec<_>>(),
+            vec!["one", "two", "three", ""]
+        );
+        assert_eq!(
+            (sides.added.clone(), sides.removed.clone()),
+            (vec![2], vec![2])
+        );
+        harness.step();
+        assert!(
+            harness
+                .query(Role::Label, "Files to Commit: 2 of 2")
+                .is_some()
+        );
+        // The new file left out, a message written, and Commit
+        git.borrow_mut().set_include("new.txt", Inclusion::Exclude);
+        git.borrow_mut().message = String::from("Change a");
+        harness.step();
+        harness.click(Role::Button, "Commit").step();
+        until(&git, &mut harness, |g| {
+            g.changes.len() == 1 && g.job().is_none() && g.message.is_empty()
+        })
+        .await;
+        assert_eq!(git.borrow().changes[0].path, "new.txt");
+        assert_eq!(
+            git.borrow().changes[0].include,
+            Inclusion::Exclude,
+            "still left out"
+        );
+        let log = std::process::Command::new("git")
+            .args(["log", "--format=%s"])
+            .current_dir(dir.path().join("repo"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout).lines().next(),
+            Some("Change a")
+        );
+        // Delete new file asks first, then deletes it
+        harness.click(Role::Button, "Delete new.txt").step();
+        assert_eq!(
+            git.borrow().confirm,
+            Some(Confirm::DeleteFile(String::from("new.txt")))
+        );
+        harness.click(Role::Button, "Delete").step();
+        until(&git, &mut harness, |g| {
+            g.changes.is_empty() && g.changes_repo.is_some()
+        })
+        .await;
+        assert!(!dir.path().join("repo/new.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ignore_files_are_edited_and_checked_tokens_saved_by_scope_and_a_file_opened_in_files()
+    {
+        let (app, dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes.len() == 2).await;
+        git.borrow_mut().tab = Tab::Ignore;
+        git.borrow_mut().tab_opened();
+        until(&git, &mut harness, |g| g.tabs.ignore_saved.is_some()).await;
+        harness.step();
+        assert!(
+            harness
+                .query(
+                    Role::Label,
+                    "This file is empty or not made yet. Save to write it."
+                )
+                .is_some()
+        );
+        git.borrow_mut().tabs.ignore_text = String::from("new.txt\n");
+        harness.step();
+        harness.click(Role::Button, "Save").step();
+        // (new.txt is ignored now, and .gitignore itself is new)
+        until(&git, &mut harness, |g| {
+            !g.changes.iter().any(|c| c.path == "new.txt")
+                && g.changes.iter().any(|c| c.path == ".gitignore")
+        })
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("repo/.gitignore")).unwrap_or_default(),
+            "new.txt\n"
+        );
+        git.borrow_mut().tabs.check_path = String::from("new.txt");
+        harness.step();
+        harness.click(Role::Button, "Check").step();
+        until(&git, &mut harness, |g| g.tabs.checked.is_some()).await;
+        assert_eq!(
+            git.borrow().tabs.checked.as_deref(),
+            Some("new.txt is ignored: git will not add it.")
+        );
+        // A token saved for the project, with its server named as tokens are kept
+        git.borrow_mut().tab = Tab::Auth;
+        git.borrow_mut().tabs.token = String::from("secret-token");
+        git.borrow_mut().tabs.token_host = String::from("https://GitHub.com/");
+        harness.step();
+        harness.click(Role::Button, "Save Token").step();
+        until(&git, &mut harness, |g| {
+            g.data("git_pat") == json!("secret-token")
+        })
+        .await;
+        assert_eq!(git.borrow().data("git_pat_host"), json!("github.com"));
+        // Open in Files names the file for Files
+        git.borrow_mut().tab = Tab::Commit;
+        git.borrow_mut().select(".gitignore");
+        harness.step();
+        git.borrow_mut().open_in_files("a.txt");
+        until(&git, &mut harness, |g| {
+            g.data("_explorer")["active"] == json!("a.txt")
+        })
+        .await;
+        assert!(git.borrow().open_files);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_before_commit_asks_to_trust_the_project_then_runs_the_script_with_its_values() {
+        let (app, dir) = project().await;
+        let root = dir.path().join("repo");
+        std::fs::write(
+            root.join("check.ps1"),
+            "param([Parameter(Mandatory)][string]$Name)\nSet-Content -Path ran.txt -Value $Name\n",
+        )
+        .unwrap();
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| {
+            g.changes.len() == 3 && !g.tabs.scripts.is_empty()
+        })
+        .await;
+        assert!(
+            git.borrow()
+                .tabs
+                .scripts
+                .contains(&String::from("check.ps1"))
+        );
+        git.borrow_mut()
+            .choose_script(Some(String::from("check.ps1")));
+        until(&git, &mut harness, |g| {
+            g.tabs.script.as_ref().is_some_and(|(_, p)| p.is_some())
+        })
+        .await;
+        git.borrow_mut().message = String::from("Checked");
+        harness.step();
+        // A value it needs, missing
+        harness.click(Role::Button, "Commit").step();
+        assert!(
+            git.borrow()
+                .note
+                .as_ref()
+                .is_some_and(|(n, _)| n.starts_with("Fill in Name"))
+        );
+        git.borrow_mut().set_before_commit(
+            None,
+            Some(json!({ "Name": "Erik" }).as_object().unwrap().clone()),
+        );
+        until(&git, &mut harness, |g| {
+            g.before_commit_values().contains_key("Name")
+        })
+        .await;
+        harness.click(Role::Button, "Commit").step();
+        assert!(git.borrow().trust);
+        harness
+            .click(Role::Button, "Trust Project and Commit")
+            .step();
+        until(&git, &mut harness, |g| {
+            g.job().is_none() && g.message.is_empty()
+        })
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(root.join("ran.txt"))
+                .unwrap()
+                .trim(),
+            "Erik"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_going_is_checked_again_and_one_done_isnt() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes_repo.is_some()).await;
+        git.borrow_mut().receive(Incoming::RepoStatus(
+            json!({ "ci": { "": { "state": "running" } } }),
+        ));
+        assert!(git.borrow().ci_again.is_some());
+        git.borrow_mut().receive(Incoming::RepoStatus(
+            json!({ "ci": { "": { "state": "success" } } }),
+        ));
+        assert!(git.borrow().ci_again.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_token_opens_auth_to_give_one() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes_repo.is_some()).await;
+        git.borrow_mut().receive(Incoming::Done {
+            result: Err(String::from("Credentials Missing/Invalid")),
+            reload: Reload::Nothing,
+        });
+        assert_eq!(git.borrow().tab, Tab::Auth);
+        harness.step();
+        assert!(harness.query(Role::Button, "Save Token").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn branches_are_made_switched_to_and_deleted_unmerged_only_when_asked_again() {
+        let (app, dir) = project().await;
+        let root = dir.path().join("repo");
+        git(&root, &["checkout", "-q", "--", "."]);
+        std::fs::remove_file(root.join("new.txt")).unwrap();
+        let (git_screen, mut harness) = screen(&app);
+        until(&git_screen, &mut harness, |g| {
+            g.changes_repo.is_some() && g.tabs.branches.is_some()
+        })
+        .await;
+        git_screen.borrow_mut().tab = Tab::Branches;
+        harness.step();
+        harness.click(Role::Button, "New from main").step();
+        git_screen.borrow_mut().branch_name = String::from("feature");
+        harness.step();
+        harness.click(Role::Button, "Create").step();
+        until(&git_screen, &mut harness, |g| {
+            g.tabs
+                .branches
+                .as_ref()
+                .and_then(|b| b.as_ref().ok())
+                .is_some_and(|b| b["branches"].as_array().is_some_and(|l| l.len() == 2))
+        })
+        .await;
+        // Made from main, it's the branch checked out; a commit only on it, then back to main
+        assert_eq!(
+            git_screen.borrow().tabs.branches.clone().unwrap().unwrap()["currentBranch"],
+            "feature"
+        );
+        std::fs::write(root.join("f.txt"), "f\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "On feature"]);
+        git_screen.borrow_mut().load_branches();
+        until(&git_screen, &mut harness, |g| {
+            g.tabs
+                .branches
+                .as_ref()
+                .and_then(|b| b.as_ref().ok())
+                .is_some()
+        })
+        .await;
+        harness.step();
+        harness.click(Role::Button, "Switch to main").step();
+        until(&git_screen, &mut harness, |g| {
+            g.tabs
+                .branches
+                .as_ref()
+                .and_then(|b| b.as_ref().ok())
+                .is_some_and(|b| b["currentBranch"] == "main")
+        })
+        .await;
+        harness.step();
+        // Deleting feature asks again, as it isn't merged
+        harness.click(Role::Button, "Delete feature").step();
+        harness.click(Role::Button, "Delete").step();
+        until(&git_screen, &mut harness, |g| {
+            matches!(g.confirm, Some(Confirm::DeleteUnmerged(..)))
+        })
+        .await;
+        harness.step();
+        harness.click(Role::Button, "Delete Anyway").step();
+        until(&git_screen, &mut harness, |g| {
+            g.tabs
+                .branches
+                .as_ref()
+                .and_then(|b| b.as_ref().ok())
+                .is_some_and(|b| b["branches"].as_array().is_some_and(|l| l.len() == 1))
+        })
+        .await;
+    }
+
+    #[test]
+    fn the_status_reads_as_the_web_ones_badges_do() {
+        assert_eq!(
+            shown_url("https://me:token@github.com/a/b.git"),
+            "https://github.com/a/b.git"
+        );
+        assert_eq!(
+            shown_url("git@github.com:a/b.git"),
+            "git@github.com:a/b.git"
+        );
+        assert_eq!(
+            sync_status(&json!({ "hasUpstream": true, "ahead": 0, "behind": 0 })).0,
+            "Up to date with remote"
+        );
+        assert_eq!(
+            sync_status(&json!({ "hasUpstream": true, "ahead": 2, "behind": 0 })).0,
+            "2 Commits Ahead (Pending Push)"
+        );
+        assert_eq!(
+            sync_status(&json!({ "hasUpstream": false })).1,
+            Variant::Error
+        );
+        assert_eq!(repo_name(""), "Root");
+        assert_eq!(repo_name("libs/core"), "core");
+        assert_eq!(
+            repo_markers(
+                &json!({ "changes": 3, "ahead": 1 }),
+                &json!({ "state": "success" })
+            ),
+            "CI passed, 3 changed, 1 ahead"
+        );
+    }
+}

@@ -1,0 +1,582 @@
+//! What the native app's shell (its nav and header) shows, read from the services' state. The shell changes things
+//! by sending commands (`commands::from_window`) or through the webview, never by changing this state itself.
+
+use crate::prelude::*;
+
+/// A saved project, as the project picker lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectEntry {
+    pub name: String,
+    pub path: String,
+}
+
+/// A link in the open project's navigation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavLink {
+    pub name: String,
+    pub icon: String,
+    /// The page's route, or None for a folder of links.
+    pub url: Option<String>,
+    pub children: Vec<NavLink>,
+}
+
+/// The project open in the app.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenProject {
+    /// The id the services know it by, as runs name their project.
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub navigation: Vec<NavLink>,
+}
+
+/// The emoji an icon named `emoji-{shortcode}` shows (`red_circle`), as Web UI's `webui-emoji` draws it.
+pub fn emoji(shortcode: &str) -> Option<&'static str> {
+    ::emojis::get_by_shortcode(shortcode).map(|e| e.as_str())
+}
+
+/// A new page's id: a random UUID (version 4), as the web app makes one.
+pub fn new_page_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// This year, on this computer's clock (for the copyright).
+pub fn current_year() -> i32 {
+    use chrono::Datelike;
+    chrono::Local::now().year()
+}
+
+/// A new security key, as Settings generates one: five groups of four characters, each drawn at random by the
+/// system, of letters, digits and symbols.
+pub fn new_security_key() -> String {
+    use ring::rand::SecureRandom;
+    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*-_=+?~";
+    let random = ring::rand::SystemRandom::new();
+    let mut groups = Vec::new();
+    for _ in 0..5 {
+        let mut bytes = [0u8; 16];
+        // (The system's randomness never fails where the app runs; zeros would still make a key)
+        let _ = random.fill(&mut bytes);
+        let group: String = bytes
+            .chunks(4)
+            .map(|chunk| CHARSET[(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize) % CHARSET.len()] as char)
+            .collect();
+        groups.push(group);
+    }
+    groups.join(" ")
+}
+
+/// The saved projects, sorted by name as the app keeps them.
+pub fn projects(app: &AppCtx) -> Vec<ProjectEntry> {
+    app.try_state::<SharedProjects>()
+        .and_then(|projects| projects.lock().ok().map(|list| list.clone()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|project| ProjectEntry {
+            name: project.name,
+            path: project.path,
+        })
+        .collect()
+}
+
+fn links(items: &[ProjectNavItem]) -> Vec<NavLink> {
+    items
+        .iter()
+        .map(|item| NavLink {
+            name: item.name.clone(),
+            icon: item.icon.clone(),
+            url: item.url.clone().filter(|url| !url.trim().is_empty()),
+            children: links(item.children.as_deref().unwrap_or_default()),
+        })
+        .collect()
+}
+
+/// The open project, or None when none is.
+pub fn open_project(app: &AppCtx) -> Option<OpenProject> {
+    let (id, path, navigation) = {
+        let project = app.try_state::<CurrentProject>()?.lock().ok()?;
+        if project.id.is_empty() || project.path.is_empty() {
+            return None;
+        }
+        (
+            project.id.clone(),
+            project.path.clone(),
+            links(&project.navigation),
+        )
+    };
+    let name = projects(app)
+        .into_iter()
+        .find(|entry| entry.path.replace('\\', "/") == path.replace('\\', "/"))
+        .map(|entry| entry.name)
+        .unwrap_or_else(|| {
+            Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone())
+        });
+    Some(OpenProject {
+        id,
+        name,
+        path,
+        navigation,
+    })
+}
+
+/// Saves the open project's navigation, as the Navigation Manager's Save does: kept as the project's, and written to
+/// its `.taskproxy/Navigation.json` (refused, as the web save is, when the file changed underneath).
+pub async fn save_navigation(app: &AppCtx, navigation: &[NavLink]) -> Result<String, String> {
+    fn item(link: &NavLink) -> crate::datatypes::ProjectNavItem {
+        crate::datatypes::ProjectNavItem {
+            name: link.name.clone(),
+            icon: link.icon.clone(),
+            url: link.url.clone(),
+            children: if link.url.is_some() { None } else { Some(link.children.iter().map(item).collect()) },
+        }
+    }
+    let data = {
+        let state = app.try_state::<CurrentProject>().ok_or_else(|| String::from("No project is open."))?;
+        let mut project = state.lock().map_err(|err| err.to_string())?;
+        if project.id.is_empty() {
+            return Err(String::from("No project is open."));
+        }
+        project.navigation = navigation.iter().map(item).collect();
+        project.clone()
+    };
+    crate::services::projects::persist_project_data(data, app).await
+}
+
+/// The open project's markdown files (what Settings' Import offers), by their paths in it.
+pub fn project_docs(app: &AppCtx) -> Vec<String> {
+    app.try_state::<CurrentProject>()
+        .and_then(|p| p.lock().ok().map(|p| p.docs.clone()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.replace('\\', "/"))
+        .collect()
+}
+
+/// Saves the open project's navigation as an import gave it (JSON, as the web app keeps it).
+pub async fn save_navigation_value(app: &AppCtx, navigation: Value) -> Result<String, String> {
+    let items: Vec<crate::datatypes::ProjectNavItem> = serde_json::from_value(navigation).map_err(|err| err.to_string())?;
+    let data = {
+        let state = app.try_state::<CurrentProject>().ok_or_else(|| String::from("No project is open."))?;
+        let mut project = state.lock().map_err(|err| err.to_string())?;
+        if project.id.is_empty() {
+            return Err(String::from("No project is open."));
+        }
+        project.navigation = items;
+        project.clone()
+    };
+    crate::services::projects::persist_project_data(data, app).await
+}
+
+/// The open project's navigation as the web app keeps it (JSON), for an import to add to.
+pub fn navigation_value(app: &AppCtx) -> Value {
+    app.try_state::<CurrentProject>()
+        .and_then(|p| p.lock().ok().map(|p| serde_json::to_value(&p.navigation).unwrap_or(Value::Null)))
+        .unwrap_or(Value::Null)
+}
+
+/// A value kept in the open project's data, such as Files' open tabs (`_explorer`) or drafts (`_fileDrafts`), with
+/// the project's id. None when no project is open.
+pub fn project_value(app: &AppCtx, key: &str) -> Option<(String, Value)> {
+    let project = app.try_state::<CurrentProject>()?.lock().ok()?;
+    if project.id.is_empty() {
+        return None;
+    }
+    let value = project.data.get(key).cloned().unwrap_or(Value::Null);
+    let value = match app.browser_key() {
+        Some(_) => browser_project_values(app, &project, [(key.to_string(), value)].into()).remove(key).unwrap_or(Value::Null),
+        None => value,
+    };
+    Some((project.id.clone(), value))
+}
+
+/// Project values as a remote browser is sent them: its secret variables (and global ones, and the tokens) hidden,
+/// in its values and its environments'.
+fn browser_project_values(app: &AppCtx, project: &ProjectData, values: HashMap<String, Value>) -> HashMap<String, Value> {
+    let mut only = project.clone();
+    only.data = values;
+    crate::services::secrets::redact_project_data(&only, &app_variables(app)).data
+}
+
+/// App data's values as a remote browser is sent them: every global variable's hidden.
+fn browser_app_values(data: &TaskProxyData) -> HashMap<String, Value> {
+    crate::services::secrets::redact_app_data(data).data
+}
+
+/// A value kept in the app's data, such as which projects are trusted (`app-trusted-projects`). A remote browser's
+/// screen (`AppCtx::for_browser`) reads a global variable's as hidden, as a browser is sent it.
+pub fn app_value(app: &AppCtx, key: &str) -> Value {
+    app.try_state::<SharedAppData>()
+        .and_then(|data| {
+            data.lock().ok().and_then(|data| {
+                let value = data.data.get(key).cloned()?;
+                match app.browser_key() {
+                    Some(_) if !crate::services::secrets::is_app_key(key) => Some(crate::services::secrets::marker()),
+                    _ => Some(value),
+                }
+            })
+        })
+        .unwrap_or(Value::Null)
+}
+
+/// The instructions Task Proxy always sends for an AI instruction block, before anything typed: `shared`, what Task
+/// Proxy is, and each integration's own (`git`, `review`, `pages`, `scripts`, `files`, `markdown`). None for another.
+pub fn ai_built_in(block: &str) -> Option<&'static str> {
+    if block == "shared" {
+        return Some(crate::services::ai::TASK_PROXY_CONTEXT);
+    }
+    crate::services::ai::INTEGRATIONS.iter().find(|(name, _)| *name == block).map(|(_, text)| *text)
+}
+
+/// The values of the open project's variables and of the global ones, for a page's `{PLACEHOLDERS}`: each scope's
+/// only while it's switched on (`app-env-project-enabled`, `app-env-global-enabled`, on unless set off).
+pub fn variable_values(app: &AppCtx) -> (HashMap<String, Value>, HashMap<String, Value>) {
+    let on = |key: &str| app_value(app, key) != Value::Bool(false);
+    let browser = app.browser_key().is_some();
+    let project = on("app-env-project-enabled")
+        .then(|| {
+            app.try_state::<CurrentProject>().and_then(|p| {
+                p.lock().ok().filter(|p| !p.id.is_empty()).map(|p| if browser { browser_project_values(app, &p, p.data.clone()) } else { p.data.clone() })
+            })
+        })
+        .flatten()
+        .unwrap_or_default();
+    let global = on("app-env-global-enabled")
+        .then(|| app.try_state::<SharedAppData>().and_then(|d| d.lock().ok().map(|d| if browser { browser_app_values(&d) } else { d.data.clone() })))
+        .flatten()
+        .unwrap_or_default();
+    (project, global)
+}
+
+/// The page the open project was last left on (its `currentPage`).
+pub fn project_page(app: &AppCtx) -> Option<String> {
+    let project = app.try_state::<CurrentProject>()?.lock().ok()?;
+    (!project.id.is_empty()).then(|| project.current_page.clone())
+}
+
+/// Where the local file server answers (with its token), for a native screen's preview of a project's file.
+pub fn file_server_base() -> Option<String> {
+    crate::services::file_server::get_file_server_base().ok()
+}
+
+/// Whether the app's data has been read (or begun anew), so what it holds is the user's, not the defaults.
+pub fn app_data_loaded(app: &AppCtx) -> bool {
+    app.try_state::<SharedAppData>().and_then(|d| d.lock().ok().map(|d| d.is_saved)).unwrap_or(false)
+}
+
+/// The open project's variable definitions (`key|type|default`, as `.taskproxy/Variables.json` keeps them), with
+/// the project's id. None when no project is open.
+pub fn project_variables(app: &AppCtx) -> Option<(String, Vec<String>)> {
+    let project = app.try_state::<CurrentProject>()?.lock().ok()?;
+    if project.id.is_empty() {
+        return None;
+    }
+    Some((project.id.clone(), project.variables.clone()))
+}
+
+/// The global variable definitions (`key|type|default`).
+pub fn app_variables(app: &AppCtx) -> Vec<String> {
+    app.try_state::<SharedAppData>()
+        .and_then(|data| data.lock().ok().map(|data| data.variables.clone()))
+        .unwrap_or_default()
+}
+
+/// One of a saved project's images that could be its icon (`project` its path), as bytes: for a favorite's image,
+/// checked as the file server checks one (`project_icons::is_icon_image`: inside the project, an image, small).
+pub fn saved_project_image(app: &AppCtx, project: &str, path: &str) -> Result<Vec<u8>, String> {
+    let root = projects(app)
+        .into_iter()
+        .find(|p| p.path == project)
+        .map(|p| std::path::PathBuf::from(p.path))
+        .ok_or_else(|| String::from("That project isn't saved."))?;
+    if !crate::services::project_icons::is_icon_image(&root, path) {
+        return Err(format!("'{path}' isn't an image of the project that can be its icon."));
+    }
+    std::fs::read(root.join(path)).map_err(|err| err.to_string())
+}
+
+/// A file of the open project whole, as bytes, when it's no larger than `most`: for a native screen's preview of an
+/// image. Checked as Files' commands are: a path inside the project, never through a link out of it.
+pub fn project_file_bytes(app: &AppCtx, path: &str, most: u64) -> Result<Vec<u8>, String> {
+    let root = {
+        let project = app
+            .try_state::<CurrentProject>()
+            .ok_or_else(|| String::from("No project is open."))?
+            .lock()
+            .map_err(|err| format!("State failure: {err}"))?;
+        if project.path.is_empty() {
+            return Err(String::from("No project is open."));
+        }
+        PathBuf::from(&project.path)
+    };
+    crate::services::explorer::read_bytes(&root, path, most)
+}
+
+/// What another crate's tests set up in the app's state, without saving it (saving reads the OS keychain, which
+/// tests never touch).
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use super::*;
+
+    /// Uses `key` as the security key for the whole process, so nothing it does reads or writes the OS keychain, and
+    /// what it saves is encrypted with that key: for a process working only in a data folder of its own (the native
+    /// app's recordings and snapshots), never the app.
+    pub fn use_throwaway_key(key: &str) {
+        crate::appdata::use_memory_passphrase(key);
+    }
+
+    /// Leaves the process with no security key, as on a first run, without the OS keychain being read (and never
+    /// read again by this process): for a recording of the first run.
+    pub fn forget_key() {
+        crate::appdata::forget_memory_passphrase();
+    }
+
+    /// Starts a run of `terminal_id` in the open project that runs nothing (`script` shown as what it ran), for its
+    /// output to be played with `play_output` and `play_end`: the native app's recordings, as the web capture plays a
+    /// script's. Its project and run.
+    pub fn play_run(app: &AppCtx, terminal_id: &str, script: &str) -> Result<(String, u64), String> {
+        crate::services::runs::play(app, terminal_id, script)
+    }
+
+    /// A batch of a played run's output, sent to every screen as a script's is.
+    pub fn play_output(app: &AppCtx, project_id: &str, terminal_id: &str, run: u64, data: &str) {
+        crate::services::runs::output(app, project_id, terminal_id, run, data.to_string());
+    }
+
+    /// A played run ends with `code`.
+    pub fn play_end(app: &AppCtx, project_id: &str, terminal_id: &str, run: u64, code: i32) {
+        crate::services::runs::finished(app, project_id, terminal_id, run, Some(code));
+    }
+
+    /// Shows `list` (`list_processes`' form: `processes`, `cpuCount`, `cpu`, `memoryTotal`, `memoryUsed`, `portsRead`)
+    /// in `app`'s Task Manager in place of the computer's processes, which `stop_process` then stops in it: for the
+    /// native app's recordings, which must never show or stop the computer's.
+    pub fn show_processes(app: &AppCtx, list: serde_json::Value) -> Result<(), String> {
+        crate::services::task_manager::show_processes(app.state(), list)
+    }
+
+    /// Gives `results` (CI results by project path, and by `repo:<path>` for the open project's repos: `{ state:
+    /// "success" | "running" | "failure", service, url }`) as
+    /// every project's CI in `app`, in place of asking GitHub or GitLab: for the native app's recordings, which must
+    /// never reach an outside service.
+    pub fn show_ci(app: &AppCtx, results: serde_json::Value) -> Result<(), String> {
+        crate::services::ci_status::show_ci(app.state(), results)
+    }
+
+    /// Lists `models` (their ids) for every AI provider in `app`, in place of asking its server (Ollama's on this
+    /// computer included): for the native app's recordings.
+    pub fn show_models(app: &AppCtx, models: &[&str]) -> Result<(), String> {
+        crate::services::ai::show_models(app.state(), models)
+    }
+
+    /// Plays MyFi (api.myfi.ws) for the whole process from now on, signed in as `name` or signed out: the account
+    /// shown, a sign-in that shows its code and waits for `approve_myfi`, and Remote Connections turning on without
+    /// registering. For the native app's recordings, which must never reach it.
+    pub fn play_myfi(name: Option<&str>) {
+        crate::services::myfi::play(name.map(|name| crate::services::myfi::MyFiAccount { id: 1, display_name: name.to_string() }));
+    }
+
+    /// Approves the played sign-in waiting, as `name`.
+    pub fn approve_myfi(name: &str) {
+        crate::services::myfi::approve_played(crate::services::myfi::MyFiAccount { id: 1, display_name: name.to_string() });
+    }
+
+    /// Names this computer `name` in Remote Connections, so a recording never shows the computer's own name.
+    pub fn play_computer_name(app: &AppCtx, name: &str) -> Result<(), String> {
+        crate::remote::service::play_name(app, name)
+    }
+
+    /// A browser named `name` asks this computer to connect, waiting for approval, as one would through MyFi.
+    pub fn play_browser_asking(app: &AppCtx, name: &str) -> Result<(), String> {
+        crate::remote::service::play_browser_asking(app, name)
+    }
+
+    /// Shows `manifests` (plugin.json files) as plugins installed and set up for every project, drawing `render(id,
+    /// page, params)` and answering `action(id, request)` in place of running them, with `branch_cards(app)` for the
+    /// Git Controller's branch now and `catalog` for the Plugins tab: for the native app's recordings, which never run a plugin or reach
+    /// what it calls.
+    pub fn show_plugins(
+        app: &AppCtx,
+        manifests: Vec<serde_json::Value>,
+        render: impl Fn(&str, &str, &serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+        action: impl Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+        branch_cards: impl Fn(&AppCtx) -> Vec<serde_json::Value> + Send + Sync + 'static,
+        catalog: serde_json::Value,
+    ) -> Result<(), String> {
+        crate::plugins::commands::show_plugins(app, manifests, Box::new(render), Box::new(action), Box::new(branch_cards), catalog)
+    }
+
+    /// Adds a project to the saved list, in memory only.
+    pub fn remember_project(app: &AppCtx, name: &str, path: &str) {
+        if let Ok(mut projects) = app.state::<SharedProjects>().lock() {
+            projects.push(Project::new(name, path));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_projects_image_is_read_only_when_it_could_be_its_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("img")).unwrap();
+        std::fs::write(repo.join("img/logo.png"), b"\x89PNG\r\n\x1a\npixels").unwrap();
+        std::fs::write(repo.join("notes.md"), "# private").unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let path = repo.to_string_lossy().replace('\\', "/");
+        assert!(saved_project_image(&app, &path, "img/logo.png").is_err(), "not a saved project yet");
+        app.state::<SharedProjects>().lock().unwrap().push(Project::new("Repo", &path));
+        assert_eq!(saved_project_image(&app, &path, "img/logo.png").unwrap(), b"\x89PNG\r\n\x1a\npixels");
+        assert!(saved_project_image(&app, &path, "notes.md").is_err(), "not an image");
+        assert!(saved_project_image(&app, &path, "../repo/img/logo.png").is_err(), "outside the project");
+    }
+
+    #[test]
+    fn every_ai_block_has_its_built_in_instructions_and_nothing_else_does() {
+        assert!(ai_built_in("shared").is_some_and(|text| text.contains("Task Proxy")));
+        for block in ["git", "review", "pages", "scripts", "files", "markdown"] {
+            assert!(ai_built_in(block).is_some_and(|text| !text.is_empty()), "{block}");
+        }
+        assert_eq!(ai_built_in("other"), None);
+    }
+
+    #[test]
+    fn emoji_icons_are_found_by_their_shortcode() {
+        assert_eq!(emoji("red_circle"), Some("🔴"));
+        assert_eq!(emoji("no_such_emoji"), None);
+    }
+
+    #[test]
+    fn a_new_security_key_is_five_groups_of_four_and_differs_each_time() {
+        let key = new_security_key();
+        let groups: Vec<&str> = key.split(' ').collect();
+        assert_eq!(groups.len(), 5);
+        assert!(groups.iter().all(|g| g.chars().count() == 4));
+        assert_ne!(key, new_security_key());
+    }
+
+    fn item(
+        name: &str,
+        url: Option<&str>,
+        children: Option<Vec<ProjectNavItem>>,
+    ) -> ProjectNavItem {
+        ProjectNavItem {
+            name: name.into(),
+            icon: "page".into(),
+            url: url.map(String::from),
+            children,
+        }
+    }
+
+    #[test]
+    fn variable_definitions_are_read_for_the_open_project_and_globally() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        assert_eq!(project_variables(&app), None);
+        app.state::<SharedAppData>().lock().unwrap().variables = vec!["token|secret|".into()];
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = "1".into();
+            project.variables = vec!["name|text|Erik".into()];
+        }
+        assert_eq!(
+            project_variables(&app),
+            Some(("1".into(), vec!["name|text|Erik".into()]))
+        );
+        assert_eq!(app_variables(&app), vec!["token|secret|"]);
+    }
+
+    #[test]
+    fn the_open_project_is_named_from_the_saved_list_with_its_navigation_nested() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        assert_eq!(open_project(&app), None);
+        app.state::<SharedProjects>()
+            .lock()
+            .unwrap()
+            .push(Project::new("Repo", "C:\\code\\repo"));
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = "1".into();
+            project.path = "C:/code/repo".into();
+            project.navigation = vec![
+                item("Start", Some("/a"), None),
+                item(
+                    "Docs",
+                    Some(" "),
+                    Some(vec![item("Setup", Some("/b"), None)]),
+                ),
+            ];
+        }
+        assert_eq!(
+            projects(&app),
+            vec![ProjectEntry {
+                name: "Repo".into(),
+                path: "C:\\code\\repo".into()
+            }]
+        );
+        let open = open_project(&app).unwrap();
+        assert_eq!(
+            (open.name.as_str(), open.path.as_str()),
+            ("Repo", "C:/code/repo")
+        );
+        assert_eq!(open.navigation[0].url.as_deref(), Some("/a"));
+        assert_eq!(open.navigation[1].url, None);
+        assert_eq!(open.navigation[1].children[0].name, "Setup");
+    }
+
+    #[test]
+    fn a_value_of_the_open_projects_data_is_read_with_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        assert_eq!(project_value(&app, "_explorer"), None);
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = "1".into();
+            project
+                .data
+                .insert("_explorer".into(), serde_json::json!({ "active": "a.rs" }));
+        }
+        assert_eq!(
+            project_value(&app, "_explorer"),
+            Some((String::from("1"), serde_json::json!({ "active": "a.rs" })))
+        );
+        assert_eq!(
+            project_value(&app, "_fileDrafts"),
+            Some((String::from("1"), Value::Null))
+        );
+    }
+
+    #[test]
+    fn a_value_of_the_apps_data_is_read_or_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        assert_eq!(app_value(&app, "app-trusted-projects"), Value::Null);
+        app.state::<SharedAppData>()
+            .lock()
+            .unwrap()
+            .data
+            .insert("app-trusted-projects".into(), serde_json::json!(["/repo"]));
+        assert_eq!(
+            app_value(&app, "app-trusted-projects"),
+            serde_json::json!(["/repo"])
+        );
+    }
+
+    #[test]
+    fn a_project_missing_from_the_saved_list_is_named_by_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = "1".into();
+            project.path = "/home/me/tools".into();
+        }
+        assert_eq!(open_project(&app).unwrap().name, "tools");
+    }
+}

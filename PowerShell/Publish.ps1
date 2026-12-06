@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Prepares Task Proxy for a commit: updates the Rust dependencies, minifies the CSS and JavaScript, runs the tests that CI runs, increments the version, and starts updating the website's images and videos.
+Prepares Task Proxy for a commit: updates the Rust dependencies and the third-party notices the bundles ship, bundles the Web UI icons, minifies any CSS and JavaScript (Task Proxy has none since its web frontend was removed, so Minify.ps1 says so), runs the tests that CI runs, increments the version, and starts updating the website's videos.
 
 .DESCRIPTION
 Select this script in Task Proxy's Git Controller to run it before every commit. If any step fails, the commit is cancelled.
@@ -14,15 +14,20 @@ Do not run cargo update, so Cargo.lock keeps the dependency versions it has.
 .PARAMETER SkipIncrementVersion
 Leave the version as it is.
 
+.PARAMETER SkipIcons
+Do not download the Web UI icons into the bundle the app is built with (UpdateIcons.ps1). Otherwise they are brought up to
+date first, so the build and the tests use them, when this project has that script.
+
 .PARAMETER SkipMinify
-Do not regenerate the .min.js and .min.css files.
+Do not run Minify.ps1, which regenerates any .min.js and .min.css files.
 
 .PARAMETER SkipTests
-Do not run the tests that the deploy workflow runs. They run on the minified files and the new version.
+Do not run the tests that the deploy workflow runs: the PowerShell scripts' (with Pester), the services' and the native
+app's.
 
 .PARAMETER NoCache
-Run every UI test. Otherwise a test is skipped when nothing it uses has changed since it last passed (tests/support/
-test-cache.mjs). A minor or major version always runs them all.
+Kept so Publish takes the same switches as other Stoic Dreams projects'. Task Proxy has no test cache, so every test
+runs every time either way.
 
 .PARAMETER SkipScreenshots
 Do not update the TaskProxy.com images and videos with screenshots.ps1, for a commit whose UI changes are not worth
@@ -40,6 +45,7 @@ param(
     [string]$Version = 'patch',
     [switch]$SkipCargoUpdate,
     [switch]$SkipIncrementVersion,
+    [switch]$SkipIcons,
     [switch]$SkipMinify,
     [switch]$SkipTests,
     [switch]$NoCache,
@@ -68,15 +74,17 @@ function Invoke-Check([string]$Name, [scriptblock]$Command) {
 
 # The same tests the deploy workflow runs, found from the project, so a push that would fail CI is caught here first.
 function Invoke-Tests {
-    if (Test-Path 'src-tauri') {
-        # The backend embeds dist/, so it has to exist before the Rust tests compile.
-        if (-not (Test-Path 'dist')) { Invoke-Check 'Build the frontend' { trunk build } }
-        # --lib: the tests are all in the library. Without it, cargo also builds main.rs's test binary and the doc tests,
-        # which have none, and that doubles the build after a version bump. CI's release build still compiles main.rs.
+    # The PowerShell scripts' tests, with Pester (TestScripts.ps1).
+    if (Test-Path 'tests/powershell') { Invoke-Step "Run the scripts' tests" 'TestScripts.ps1' }
+    if (Test-Path 'services/Cargo.toml') {
         Invoke-Check 'Run the Rust tests' { cargo test -p taskproxy --lib }
     }
     elseif (Test-Path 'Cargo.toml') {
         Invoke-Check 'Run the Rust tests' { cargo test }
+    }
+    # The native app's screens' tests, with the recorder's
+    if (Test-Path 'native/Cargo.toml') {
+        Invoke-Check "Run the native app's tests" { cargo test -p taskproxy-native --features record }
     }
     if (Test-Path 'package.json') {
         if (-not (Test-Path 'node_modules') -and (Test-Path 'package-lock.json')) { Invoke-Check 'Install the test tools' { npm ci } }
@@ -120,6 +128,9 @@ try {
     # First, so the build and the tests below use the updated dependencies. It moves Cargo.lock to the newest
     # semver-compatible versions, which picks up security fixes such as the ones Dependabot reports.
     if (-not $SkipCargoUpdate -and (Test-Path 'Cargo.toml')) { Invoke-Check 'Update the Rust dependencies' { cargo update } }
+    # From the dependencies just updated, so the notices the bundles ship name what they hold (CI checks it's current).
+    if (Test-Path (Join-Path $PSScriptRoot 'Notices.ps1')) { Invoke-Step 'Write the third-party notices' 'Notices.ps1' }
+    if (-not $SkipIcons -and (Test-Path (Join-Path $PSScriptRoot 'UpdateIcons.ps1'))) { Invoke-Step 'Bundle the Web UI icons' 'UpdateIcons.ps1' }
     if (-not $SkipMinify) { Invoke-Step 'Minify CSS and JavaScript' 'Minify.ps1' }
     if (-not $SkipTests) { Invoke-Tests }
     # Last, once everything has passed, so a Publish that fails leaves the version alone and running it again bumps it

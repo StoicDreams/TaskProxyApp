@@ -1,8 +1,0 @@
-/Docs
-Cargo.toml
-src-tauri/Cargo.toml
-.fastembed_cache
-node_modules
-test-results
-playwright-report
-tests

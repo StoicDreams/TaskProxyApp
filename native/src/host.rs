@@ -1,0 +1,213 @@
+//! What the app's window gives the services (`Host`): the desktop's dialogs and notifications, opening files in the
+//! file manager, updates, the files built in, and closing.
+
+use crate::ui::{UiMessage, UiSender};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use taskproxy::app::{AppUpdate, BoxFuture, Host, Installed};
+use taskproxy::services::self_update;
+
+/// The label the app's window goes by, which what the services keep per window is kept under.
+pub const WINDOW: &str = "taskproxy";
+
+#[derive(Clone, Default)]
+pub struct NativeHost {
+    /// The window, once it is made: the services start before it.
+    pub ui: Arc<OnceLock<Arc<dyn UiSender>>>,
+}
+
+impl NativeHost {
+    fn send(&self, message: UiMessage) {
+        if let Some(ui) = self.ui.get() {
+            ui.send(message);
+        }
+    }
+}
+
+impl Host for NativeHost {
+    fn emit(&self, _event: &str, _payload: &Value, _except: Option<&str>) {
+        // (The native screens hear events through `events::listen`.) What they show may have changed: a project
+        // opened, or its pages saved.
+        self.send(UiMessage::Redraw);
+    }
+
+    fn version(&self) -> String {
+        crate::VERSION.to_string()
+    }
+
+    fn set_title(&self, _window: &str, title: &str) {
+        self.send(UiMessage::Title(title.to_string()));
+    }
+
+    fn update_key(&self) -> Option<String> {
+        Some(self_update::UPDATE_KEY.to_string()).filter(|key| !key.is_empty())
+    }
+
+    fn pick_folders(&self, many: bool) -> BoxFuture<'_, Option<Vec<PathBuf>>> {
+        Box::pin(async move {
+            let dialog = rfd::AsyncFileDialog::new();
+            if many {
+                dialog.pick_folders().await.map(|folders| {
+                    folders
+                        .into_iter()
+                        .map(|folder| folder.path().to_path_buf())
+                        .collect()
+                })
+            } else {
+                dialog
+                    .pick_folder()
+                    .await
+                    .map(|folder| vec![folder.path().to_path_buf()])
+            }
+        })
+    }
+
+    fn save_file(
+        &self,
+        name: String,
+        filter: (String, Vec<String>),
+    ) -> BoxFuture<'_, Option<PathBuf>> {
+        Box::pin(async move {
+            rfd::AsyncFileDialog::new()
+                .set_title("Export the page")
+                .set_file_name(name)
+                .add_filter(filter.0, &filter.1)
+                .save_file()
+                .await
+                .map(|file| file.path().to_path_buf())
+        })
+    }
+
+    fn reveal(&self, path: &Path) -> Result<(), String> {
+        reveal(path)
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        let _ = notify_rust::Notification::new()
+            .summary(title)
+            .body(body)
+            .show();
+    }
+
+    fn check_update(&self) -> BoxFuture<'_, Result<Option<AppUpdate>, String>> {
+        Box::pin(async {
+            let offer = self_update::check(
+                self_update::UPDATE_ENDPOINT,
+                &platform(),
+                crate::VERSION,
+            )
+            .await?;
+            Ok(offer.map(|offer| AppUpdate {
+                version: offer.version,
+                current_version: crate::VERSION.to_string(),
+                notes: offer.notes,
+            }))
+        })
+    }
+
+    fn install_update(&self) -> BoxFuture<'_, Result<Installed, String>> {
+        Box::pin(async {
+            let Some(offer) = self_update::check(
+                self_update::UPDATE_ENDPOINT,
+                &platform(),
+                crate::VERSION,
+            )
+            .await?
+            else {
+                return Ok(Installed::Nothing);
+            };
+            let key = self
+                .update_key()
+                .ok_or("This build of Task Proxy has no signing key, so it can't update itself.")?;
+            let bytes = self_update::download(&offer, &key).await?;
+            let version = offer.version.clone();
+            let restart =
+                taskproxy::app::spawn_blocking(move || self_update::install(&bytes, &version))
+                    .await
+                    .map_err(|err| err.to_string())??;
+            Ok(if restart {
+                Installed::Restart
+            } else {
+                Installed::Exit
+            })
+        })
+    }
+
+    fn exit(&self, code: i32) {
+        std::process::exit(code);
+    }
+}
+
+/// The native app's downloads in update.json, beside the Tauri app's.
+fn platform() -> String {
+    self_update::platform()
+}
+
+/// Shows a file or folder in the system's file manager, selected where the file manager can.
+fn reveal(path: &Path) -> Result<(), String> {
+    let result = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    } else if cfg!(windows) {
+        let mut select = std::ffi::OsString::from("/select,");
+        select.push(path);
+        std::process::Command::new("explorer")
+            .arg(select)
+            .spawn()
+            .map(|_| ())
+    } else {
+        let folder = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        open::that_detached(folder)
+    };
+    result.map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Sent(Mutex<Vec<UiMessage>>);
+
+    impl UiSender for Sent {
+        fn send(&self, message: UiMessage) {
+            self.0.lock().unwrap().push(message);
+        }
+    }
+
+    #[test]
+    fn each_event_has_the_shell_draw_again() {
+        let host = NativeHost::default();
+        let sent = Arc::new(Sent::default());
+        host.ui.set(sent.clone()).ok().unwrap();
+        host.emit("run-changed", &serde_json::json!({ "id": "a'b" }), None);
+        host.emit("data-changed", &serde_json::json!(1), Some(WINDOW));
+        assert_eq!(*sent.0.lock().unwrap(), vec![UiMessage::Redraw, UiMessage::Redraw]);
+    }
+
+    #[test]
+    fn updates_come_from_the_cdns_list_for_this_platform() {
+        assert!(["linux-", "windows-", "darwin-"].iter().any(|os| platform().starts_with(os)), "{}", platform());
+        assert!(
+            self_update::UPDATE_ENDPOINT.starts_with("https://"),
+            "{}",
+            self_update::UPDATE_ENDPOINT
+        );
+    }
+
+    #[test]
+    fn the_version_and_the_update_key_are_the_apps() {
+        let host = NativeHost::default();
+        assert_eq!(host.version(), env!("CARGO_PKG_VERSION"));
+        assert!(host.update_key().is_some());
+    }
+}

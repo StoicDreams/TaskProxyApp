@@ -17,12 +17,10 @@ taskproxy_live_*
 # Downloaded embedding models
 .fastembed_cache/
 
-# Ignore test tooling output
-node_modules
-test-results
-playwright-report
-
-tests/.cache-check/
+# Points the Fabric crates at local checkouts until they're on crates.io (see the Native App page)
+/.cargo/config.toml
 
 # Claude Code notes for this checkout only
 CLAUDE.local.md
+# Written by PowerShell/AppImageNotices.ps1 when the AppImage is built
+native/LINUX-LIBRARY-NOTICES.txt

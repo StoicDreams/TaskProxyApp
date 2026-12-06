@@ -1,0 +1,420 @@
+//! Files' previews of images (PNG, JPEG, GIF and WebP), as the web Files shows them: read whole through the
+//! services' checks (`shell_view::project_file_bytes`), decoded off the window's thread by Fabric UI's own decoders,
+//! scaled down when larger than a texture may be, and given to the context with `load_image`, freed when the tab
+//! closes or the screen starts again for another project.
+
+use super::{Files, Incoming};
+use fabric_ui::images::DecodedImage;
+use fabric_ui::widgets::{Icon, RichText};
+use fabric_ui::{TextureId, Ui, vec2};
+
+/// The largest image file read to preview.
+pub const MOST_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// The largest side an image is given to the GPU with: every device takes textures this large.
+const MOST_SIDE: u32 = 4096;
+
+/// A tab's image, from being read to being shown.
+#[derive(Debug)]
+pub enum Preview {
+    Reading,
+    /// Decoded, waiting for the next frame to give it to the context.
+    Decoded(DecodedImage),
+    Shown {
+        texture: TextureId,
+        width: u32,
+        height: u32,
+    },
+    Failed(String),
+}
+
+/// Whether a file is a video or audio, by its name, as `isMediaFile` in app.js has them.
+pub fn media_kind(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit_once('.')?.1.to_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "wmv" | "mpg" | "mpeg" | "ogv" | "3gp" | "3g2" => Some("video"),
+        "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "oga" | "opus" | "weba" | "aif" | "aiff" => Some("audio"),
+        _ => None,
+    }
+}
+
+/// A file's address on the local file server, as `projectFileUrl` in app.js makes it.
+pub fn file_url(base: &str, path: &str) -> String {
+    format!("{base}/{}", url::form_urlencoded::byte_serialize(path.replace('\\', "/").as_bytes()).collect::<String>().replace('+', "%20"))
+}
+
+/// A page that plays a video or audio file from `url` with the player's own controls, for the isolated web view
+/// (which runs no scripts in a preview). Until the media library plays them natively.
+pub fn media_page(url: &str, kind: &str) -> String {
+    let src = url.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#111;display:flex;align-items:center;justify-content:center;height:100vh\"><{kind} controls src=\"{src}\" style=\"max-width:100%;max-height:100vh\"></{kind}></body></html>"
+    )
+}
+
+/// A text file Files can draw (Raw | Preview), by its name: markdown, an SVG, a Web UI icon, or HTML (in the
+/// isolated web view, with no scripts and going nowhere).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Drawn {
+    Markdown,
+    Svg,
+    WebUiIcon,
+    Html,
+}
+
+pub fn drawn_kind(path: &str) -> Option<Drawn> {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        Some(Drawn::Markdown)
+    } else if lower.ends_with(".svg") {
+        Some(Drawn::Svg)
+    } else if lower.ends_with(".webui") {
+        Some(Drawn::WebUiIcon)
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        Some(Drawn::Html)
+    } else {
+        None
+    }
+}
+
+/// A text file drawn, with the text it was drawn from, so it's made again only when that changes.
+pub struct Drawing {
+    text: String,
+    made: Made,
+}
+
+impl Drawing {
+    /// The picture it shows, when one is uploaded (freed when the drawing goes).
+    pub fn texture(&self) -> Option<fabric_ui::TextureId> {
+        match &self.made {
+            Made::Picture(Ok(picture)) => picture.texture,
+            _ => None,
+        }
+    }
+}
+
+/// An SVG drawn in full colour, as a browser draws it: the pixels until they're uploaded, then the texture.
+struct Picture {
+    pixels: Option<DecodedImage>,
+    texture: Option<fabric_ui::TextureId>,
+    size: (u32, u32),
+}
+
+/// How many pixels an SVG preview is drawn at, across its longer side.
+const SVG_PREVIEW_PX: f32 = 1024.0;
+
+/// `text`, an SVG, drawn in full colour at its own shape, `SVG_PREVIEW_PX` across its longer side.
+fn svg_picture(text: &str) -> Result<Picture, String> {
+    let (w, h) = fabric_ui::svg::size(text).map_err(|err| format!("{err:?}"))?;
+    let scale = SVG_PREVIEW_PX / w.max(h).max(1.0);
+    let size = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
+    let pixels = fabric_ui::svg::rasterize(text, size.0, size.1).map_err(|err| format!("{err:?}"))?;
+    Ok(Picture { pixels: Some(pixels), texture: None, size })
+}
+
+enum Made {
+    Rich(RichText),
+    Icon(Result<Icon, String>),
+    Picture(Result<Picture, String>),
+    Html,
+}
+
+/// Where a link in a markdown file at `from` leads: a web address as it is, or a file of the project from the
+/// file's folder (without its `#part`). None for a link out of the project or to nowhere.
+pub fn link_target(from: &str, url: &str) -> Option<Result<String, String>> {
+    // (A link to a file of the project, as Fabric UI resolved it from the file's place)
+    if let Some(path) = url
+        .strip_prefix(FILE_SCHEME)
+        .and_then(|rest| rest.strip_prefix(":///"))
+    {
+        let path = path.split(['#', '?']).next().unwrap_or_default();
+        return (!path.is_empty()).then(|| Err(path.to_string()));
+    }
+    if ["https://", "http://", "mailto:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+    {
+        return Some(Ok(url.to_string()));
+    }
+    let path = url.split(['#', '?']).next().unwrap_or("");
+    if path.is_empty() || path.contains(':') {
+        return None;
+    }
+    let mut parts: Vec<&str> = if path.starts_with('/') {
+        Vec::new()
+    } else {
+        from.rsplit_once('/')
+            .map(|(dir, _)| dir.split('/').collect())
+            .unwrap_or_default()
+    };
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| Err(parts.join("/")))
+}
+
+/// The scheme a markdown file's links to the project's files resolve on.
+const FILE_SCHEME: &str = "taskproxy-file";
+
+/// Whether a file is an image Files previews, by its name.
+pub fn is_image(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// `image` scaled down (nearest pixel) to fit `MOST_SIDE` a side, keeping its shape.
+pub fn fit(image: DecodedImage) -> DecodedImage {
+    let side = image.width.max(image.height);
+    if side <= MOST_SIDE {
+        return image;
+    }
+    let scale = MOST_SIDE as f64 / side as f64;
+    let width = ((image.width as f64 * scale).round() as u32).max(1);
+    let height = ((image.height as f64 * scale).round() as u32).max(1);
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        let from_y = ((y as f64 + 0.5) / scale) as u32;
+        let row = from_y.min(image.height - 1) as usize * image.width as usize;
+        for x in 0..width {
+            let from_x = (((x as f64 + 0.5) / scale) as u32).min(image.width - 1) as usize;
+            let at = (row + from_x) * 4;
+            rgba.extend_from_slice(&image.rgba[at..at + 4]);
+        }
+    }
+    DecodedImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// Draws `text`, a file at `path` of `kind` (Raw | Preview's Preview), made again only when the text changes
+/// (`drawing` keeps it): markdown as rich text, an SVG or Web UI icon as its picture, HTML in the isolated web view
+/// (`key`, with no scripts and going nowhere). The link clicked in markdown, as written, when one is.
+pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, path: &str, kind: Drawn, text: &str, drawing: &mut Option<Drawing>) -> Option<String> {
+    if drawing.as_ref().is_none_or(|d| d.text != text) {
+        if let Some(texture) = drawing.as_ref().and_then(Drawing::texture) {
+            ui.ctx().free_image(texture);
+        }
+        let made = match kind {
+            // (Links to the project's files are from the file's own place, on a scheme of their own)
+            Drawn::Markdown => {
+                let base = format!("{FILE_SCHEME}:///{path}");
+                let links = fabric_ui::widgets::MarkdownLinks {
+                    base: Some(&base),
+                    schemes: &["https", "http", "mailto", FILE_SCHEME],
+                };
+                Made::Rich(fabric_ui::widgets::markdown_with(text, &links).selectable(true))
+            }
+            // (In full colour, gradients and filters included, as a browser shows it)
+            Drawn::Svg => Made::Picture(svg_picture(text)),
+            Drawn::WebUiIcon => Made::Icon(Icon::from_webui(text).map_err(|err| err.to_string())),
+            Drawn::Html => Made::Html,
+        };
+        *drawing = Some(Drawing { text: text.to_string(), made });
+    }
+    let name = path.rsplit('/').next().unwrap_or_default().to_string();
+    let mut clicked = None;
+    if let Some(Drawing { made: Made::Picture(Ok(picture)), .. }) = drawing.as_mut()
+        && let Some(pixels) = picture.pixels.take()
+    {
+        picture.texture = ui.ctx().load_image(pixels.width, pixels.height, pixels.rgba);
+    }
+    match drawing.as_ref().map(|d| &d.made) {
+        // HTML in the isolated web view, as tall as the room there is
+        Some(Made::Html) => {
+            let height = ui.available_height().max(120.0);
+            sites.html_ui(ui, key, text, height, "previews");
+        }
+        Some(Made::Rich(rich)) => {
+            ui.scroll_area(("preview", path), f32::INFINITY, |ui| {
+                clicked = ui.rich_label(rich).clicked_link;
+            });
+        }
+        Some(Made::Icon(Ok(icon))) => {
+            let size = ui.available_width().min(ui.available_height()).clamp(16.0, 512.0);
+            ui.icon_labeled(icon, size, &name);
+        }
+        Some(Made::Picture(Ok(Picture { texture: Some(texture), size: (w, h), .. }))) => {
+            let room = ui.available_width().min(ui.available_height()).clamp(16.0, 512.0);
+            let scale = room / (*w).max(*h).max(1) as f32;
+            ui.image_labeled(*texture, fabric_ui::vec2(*w as f32 * scale, *h as f32 * scale), &name);
+        }
+        Some(Made::Picture(Ok(_))) => {}
+        Some(Made::Icon(Err(err))) | Some(Made::Picture(Err(err))) => {
+            ui.wrapped_label(&format!("This can't be drawn: {err}"));
+        }
+        None => {}
+    }
+    clicked
+}
+
+/// Reads an image file of the open project and decodes it, fitted to what a texture may be (off the window's thread).
+pub fn read_image(app: &taskproxy::app::AppCtx, path: &str) -> Result<DecodedImage, String> {
+    taskproxy::shell_view::project_file_bytes(app, path, MOST_IMAGE_BYTES).and_then(|bytes| {
+        fabric_ui::images::decode(&bytes)
+            .map(fit)
+            .map_err(|err| format!("This image couldn't be read: {err:?}"))
+    })
+}
+
+/// An image (`preview`, as read) fitted to the room there is and never drawn larger than it is, named `name`.
+pub fn image_ui(ui: &mut Ui, preview: &mut Option<Preview>, name: &str) {
+    if let Some(Preview::Decoded(image)) = preview {
+        let image = std::mem::replace(image, DecodedImage { width: 0, height: 0, rgba: Vec::new() });
+        let (width, height) = (image.width, image.height);
+        *preview = Some(match ui.ctx().load_image(image.width, image.height, image.rgba) {
+            Some(texture) => Preview::Shown { texture, width, height },
+            None => Preview::Failed(String::from("This image has no pixels to show.")),
+        });
+    }
+    match preview {
+        Some(Preview::Reading) | Some(Preview::Decoded(_)) => {
+            ui.weak("Reading…");
+        }
+        Some(Preview::Failed(err)) => {
+            ui.wrapped_label(err);
+        }
+        Some(Preview::Shown { texture, width, height }) => {
+            let (texture, width, height) = (*texture, *width as f32, *height as f32);
+            ui.weak(&format!("{width} × {height} pixels"));
+            let (room_w, room_h) = (ui.available_width(), ui.available_height());
+            let scale = (room_w / width).min(room_h / height).min(1.0);
+            ui.image_labeled(texture, vec2(width * scale, height * scale), name);
+        }
+        None => {}
+    }
+}
+
+impl Files {
+    /// A markdown file, an SVG or a Web UI icon drawn from its text as it is in the editor.
+    pub(super) fn drawn_ui(&mut self, ui: &mut Ui, at: usize, kind: Drawn) {
+        let tab = &mut self.tabs[at];
+        let Some(text) = tab.editor.as_ref().map(|editor| editor.text()) else {
+            return;
+        };
+        let path = tab.path.clone();
+        let clicked = draw_text(ui, &mut self.sites, &format!("files:{path}"), &path, kind, &text, &mut tab.drawing);
+        match clicked.and_then(|url| link_target(&path, &url)) {
+            Some(Ok(url)) => {
+                self.call(
+                    "open_url",
+                    serde_json::json!({ "url": url }),
+                    |result| match result {
+                        Ok(_) => Incoming::Wake,
+                        Err(err) => Incoming::Failed(err),
+                    },
+                )
+            }
+            Some(Err(file)) => self.open(&file),
+            None => {}
+        }
+    }
+
+    /// Reads and decodes an image file for its tab.
+    pub(super) fn read_image(&self, path: &str) {
+        let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
+        taskproxy::app::spawn_blocking(move || {
+            let result = read_image(&app, &path);
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Decoded { path, result });
+            }
+            wake();
+        });
+    }
+
+    /// The tab's image, fitted to the room there is and never drawn larger than it is.
+    pub(super) fn image_ui(&mut self, ui: &mut Ui, at: usize) {
+        let name = self.tabs[at].path.rsplit('/').next().unwrap_or_default().to_string();
+        image_ui(ui, &mut self.tabs[at].image, &name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_markdown_files_links_lead_to_the_web_or_to_files_of_the_project_from_its_folder() {
+        assert_eq!(drawn_kind("docs/README.MD"), Some(Drawn::Markdown));
+        assert_eq!(drawn_kind("art/logo.svg"), Some(Drawn::Svg));
+        assert_eq!(drawn_kind("icons/plug.webui"), Some(Drawn::WebUiIcon));
+        assert_eq!(drawn_kind("index.html"), Some(Drawn::Html));
+        assert_eq!(media_kind("clip.MP4"), Some("video"));
+        assert_eq!(media_kind("song.flac"), Some("audio"));
+        assert_eq!(media_kind("notes.txt"), None);
+        assert_eq!(file_url("http://127.0.0.1:9/t", "a b/c&d.mp4"), "http://127.0.0.1:9/t/a%20b%2Fc%26d.mp4");
+        assert!(media_page("http://x/\"><script>", "video").contains("src=\"http://x/&quot;>&lt;script>\""));
+        let to = |url: &str| link_target("docs/guide/README.md", url);
+        assert_eq!(
+            to("https://example.com/a"),
+            Some(Ok("https://example.com/a".into()))
+        );
+        assert_eq!(
+            to("setup.md#install"),
+            Some(Err("docs/guide/setup.md".into()))
+        );
+        assert_eq!(to("../../src/./main.rs"), Some(Err("src/main.rs".into())));
+        assert_eq!(to("/LICENSE"), Some(Err("LICENSE".into())));
+        assert_eq!(to("../../../outside.md"), None);
+        assert_eq!(to("#top"), None);
+        assert_eq!(to("javascript:alert(1)"), None);
+        assert_eq!(
+            link_target("a.md", "taskproxy-file:///docs/b.md#top"),
+            Some(Err("docs/b.md".into()))
+        );
+    }
+
+    /// An SVG file's preview is its picture in full colour, at its own shape, as a browser shows it: a red square
+    /// on a wide blue one comes out red and blue, twice as wide as tall (not one colour, square).
+    #[test]
+    fn an_svg_is_previewed_in_its_own_colours_and_shape() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect width="200" height="100" fill="#0000ff"/><rect x="20" y="20" width="40" height="40" fill="#ff0000"/></svg>"##;
+        let picture = svg_picture(svg).unwrap();
+        assert_eq!(picture.size, (1024, 512));
+        let pixels = picture.pixels.unwrap();
+        let at = |x: u32, y: u32| {
+            let i = ((y * pixels.width + x) * 4) as usize;
+            [pixels.rgba[i], pixels.rgba[i + 1], pixels.rgba[i + 2]]
+        };
+        assert_eq!(at(200, 200), [255, 0, 0]);
+        assert_eq!(at(800, 400), [0, 0, 255]);
+        // Drawn in Preview as an image named by the file
+        let mut sites = crate::site_view::Sites::default();
+        let mut drawing = None;
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            draw_text(ui, &mut sites, "k", "art/logo.svg", Drawn::Svg, svg, &mut drawing);
+        });
+        harness.step();
+        assert!(harness.query(fabric_ui::Role::Image, "logo.svg").is_some());
+    }
+
+    #[test]
+    fn images_are_told_by_name_and_a_large_one_is_scaled_to_fit_keeping_its_shape() {
+        assert!(is_image("art/Logo.PNG") && is_image("a.jpeg") && is_image("b.webp"));
+        assert!(!is_image("notes.md") && !is_image("png"));
+        let wide = DecodedImage {
+            width: 8192,
+            height: 2,
+            rgba: (0..8192 * 2)
+                .flat_map(|i| [(i % 256) as u8, 0, 0, 255])
+                .collect(),
+        };
+        let fitted = fit(wide);
+        assert_eq!((fitted.width, fitted.height), (4096, 1));
+        assert_eq!(fitted.rgba.len(), 4096 * 4);
+        let small = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        assert_eq!(fit(small.clone()), small);
+    }
+}

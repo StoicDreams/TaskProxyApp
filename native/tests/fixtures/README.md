@@ -1,0 +1,1 @@
+A 96 by 64 VP8 clip with Opus sound (`clip.webm`, from Fabric Media's `FabricMatroska/tests/fixtures/vp8.webm`) and a silent AV1 clip in MP4 (`clip-av1.mp4`, from `FabricMp4/tests/fixtures/av1.mp4`), for Files' video player test.

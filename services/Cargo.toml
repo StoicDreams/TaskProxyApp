@@ -1,0 +1,92 @@
+[package]
+name = "taskproxy"
+version = "0.4.0"
+description = "Stoic Dreams Task Proxy"
+authors = [
+    "Erik Gassler <erik@stoicdreams.com>",
+    "Stoic Dreams <support@stoicdreams.com>",
+]
+license = "MIT OR Apache-2.0"
+repository = "https://www.github.com/StoicDreams/TaskProxyApp"
+edition = "2024"
+
+# Task Proxy's services: everything the app does, without its window. The native app (native/) draws its screens and
+# runs these, for its own window and for remote browsers.
+[lib]
+name = "taskproxy"
+
+[features]
+# What another crate's tests need of this one's state (the native app's): never on in a build.
+test-support = []
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+regex = "1.13"
+serde_json = "1.0"
+url = "2"
+postcard = "1.1"
+keyring = { version = "4.2", features = [
+    "apple-native-keyring-store",
+    "windows-native-keyring-store",
+    "dbus-secret-service-keyring-store",
+] }
+tokio = { version = "1.44", features = ["full"] }
+aes-gcm = "0.10"
+secrecy = { version = "0.10", features = ["serde"] }
+rand = "0.10"
+hex = "0.4"
+thiserror = "2.0"
+sha2 = "0.11"
+uuid = { version = "1.16", features = ["v4", "v7"] }
+base64 = "0.23"
+fastembed = { version = "6.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
+emojis = "0.9"
+git2 = { version = "0.19", features = ["vendored-openssl"] }
+chrono = "0.4"
+ignore = "0.4"
+portable-pty = "0.9"
+# Asks Git servers for CI results, and the CDN for updates, plugins and docs. TLS through rustls with aws-lc-rs
+# (`common::use_tls`), whose key exchange includes post-quantum X25519MLKEM768.
+reqwest = { version = "0.13", default-features = false, features = ["json", "cookies", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# Checks the signatures of updates, and of plugins and language packs from their catalogs.
+minisign-verify = "0.3"
+# Runs plugins. Without its own HTTP and file access, so a plugin only reaches Task Proxy through its host calls.
+extism = { version = "1.41.0", default-features = false, features = ["wasmtime-default-features"] }
+# The Task Manager: processes on Linux, macOS, and Windows, read only for what it shows.
+sysinfo = { version = "0.40", default-features = false, features = ["system", "user", "network"] }
+# The ports each process listens on, for the Task Manager.
+listeners = "0.6"
+# Remote Connections: signs this computer's answers and checks browsers' offers (ECDSA P-256), as rustls does.
+ring = "0.17"
+# Remote Connections: keeps the computer from sleeping while it is on.
+keepawake = "0.6"
+# Remote Connections: WebRTC to a browser. Its OpenSSL backend reuses the OpenSSL git2 already vendors, so it adds the
+# least to the app.
+str0m = { version = "0.25", default-features = false, features = ["openssl", "vendored"] }
+# Copies images to the system clipboard, which WebKitGTK's own Copy Image leaves empty on Wayland.
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+# Reads the images copied, in more formats than arboard's own PNG.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# The File Explorer's editor: highlighting from Sublime Text syntaxes, with bat's set of them (two-face), which adds
+# PowerShell, TypeScript, TOML and others. Pure-Rust regex, so no C library is built.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "yaml-load"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+# The File Explorer deletes to the system's trash.
+trash = "5.4"
+# The file preview server's responses.
+http = "1"
+# Opens links in the computer's browser.
+open = "5.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Limits the scripts Task Proxy runs to the CPU threads and priority chosen in Settings (services/performance.rs).
+# Also ends what an AI command leaves running, in a job object (services/ai.rs), and renames without replacing
+# what is there (services/explorer.rs).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }

@@ -1,0 +1,196 @@
+//! Web UI's icons, drawn as `webui-icon` draws them: each named icon's `.webui` file from the services
+//! (`web_icons`: kept in the data folder, read from cdn.myfi.ws once), and its piped form (`circle_check|backing`)
+//! drawn with Fabric UI's `IconStyle`, in the theme's colours. One store for every screen, so an icon is read once.
+
+use fabric_ui::widgets::Icon;
+use fabric_ui::{Color, IconColors, IconSpec, Rect, Response, Role, Sense, Ui, vec2};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use taskproxy::app::AppCtx;
+
+/// What `webui-icon` draws for an icon it can't find.
+const NOT_FOUND: &str = "WEBUI-ICON-NOT-FOUND\nM0 -70Q25 -45 25 -45Q45 -25 45 -25Q70 0 70 0Q50 20 50 20Q25 45 25 45Q0 70 0 70Q-35 35 -35 35Q-70 0 -70 0Q-45 -25 -45 -25Q-25 -45 -25 -45Q0 -70 0 -70z";
+
+enum State {
+    Loading,
+    Ready(Arc<Icon>),
+}
+
+#[derive(Default)]
+struct Store {
+    app: Option<AppCtx>,
+    icons: HashMap<String, State>,
+    wakes: Vec<Arc<dyn Fn() + Send + Sync>>,
+}
+
+static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
+
+/// Lets icons be read for `app`; `wake` is called when one has been, to draw again. Each window area calls it.
+pub fn init(app: &AppCtx, wake: Arc<dyn Fn() + Send + Sync>) {
+    if let Ok(mut store) = STORE.lock() {
+        // (The desktop's context, never a remote browser's screen's, which goes when its screen does)
+        if store.app.is_none() || app.browser_key().is_none() {
+            store.app = Some(app.clone());
+        }
+        store.wakes.push(wake);
+    }
+}
+
+fn not_found() -> Arc<Icon> {
+    static ICON: LazyLock<Arc<Icon>> = LazyLock::new(|| Arc::new(Icon::from_webui(NOT_FOUND).expect("the not-found icon reads")));
+    ICON.clone()
+}
+
+/// Puts `text` (a `.webui` file, or None when there's none) as icon `name`.
+fn settle(name: &str, text: Option<&str>) {
+    let icon = text.and_then(|t| Icon::from_webui(t).ok()).map_or_else(not_found, Arc::new);
+    let wakes = match STORE.lock() {
+        Ok(mut store) => {
+            store.icons.insert(name.to_string(), State::Ready(icon));
+            store.wakes.clone()
+        }
+        Err(_) => return,
+    };
+    for wake in wakes {
+        wake();
+    }
+}
+
+/// Icon `name`'s paths: None until read (it's asked for the first time it's wanted), the not-found icon when it
+/// can't be.
+pub fn glyph(name: &str) -> Option<Arc<Icon>> {
+    let app = {
+        let mut store = STORE.lock().ok()?;
+        match store.icons.get(name) {
+            Some(State::Ready(icon)) => return Some(icon.clone()),
+            Some(State::Loading) => return None,
+            None => {}
+        }
+        if !taskproxy::services::web_icons::is_icon_name(name) {
+            store.icons.insert(name.to_string(), State::Ready(not_found()));
+            return Some(not_found());
+        }
+        store.icons.insert(name.to_string(), State::Loading);
+        store.app.clone()
+    };
+    let name = name.to_string();
+    match app {
+        Some(app) => {
+            taskproxy::app::spawn(async move {
+                let text = taskproxy::services::web_icons::icon_definition(&app, &name).await.ok();
+                settle(&name, text.as_deref());
+            });
+        }
+        None => settle(&name, None),
+    }
+    None
+}
+
+/// Sets icon `name` as `text` has it, without reading it: for tests.
+#[cfg(test)]
+pub fn put(name: &str, text: &str) {
+    settle(name, Some(text));
+}
+
+/// The colours `spec`'s icon is drawn in: its `theme` colour when it names one, otherwise `color`.
+pub fn colors(ui: &Ui, spec: &IconSpec, color: Color) -> IconColors {
+    let theme = ui.theme();
+    let name = spec.style.theme.as_deref().unwrap_or_default();
+    let named = crate::widgets::color(ui, name);
+    let main = named.unwrap_or(color);
+    // What a named colour's text is drawn in on it (Web UI's `-offset`)
+    let offset = crate::widgets::offset(ui, name).unwrap_or(theme.panel_bg);
+    // A count is filled with the colour and written in its offset (Web UI's `--theme-color-offset` behind
+    // `--theme-color`, which a theme sets to the colour and its offset), info's without one
+    let (count_bg, count_text) = match named {
+        Some(main) => (main, offset),
+        None => (
+            crate::widgets::color(ui, "info").unwrap_or(theme.accent),
+            crate::widgets::offset(ui, "info").unwrap_or(Color::WHITE),
+        ),
+    };
+    IconColors { main, offset, count_bg, count_text }
+}
+
+/// Draws `spec` (an icon's piped form) filling `rect`, in `color` unless it names a theme colour; an `emoji-` name
+/// as its emoji. Nothing while its icon is read.
+pub fn paint(ui: &mut Ui, spec: &str, rect: Rect, color: Color) {
+    let spec = IconSpec::parse(spec);
+    if spec.name.is_empty() {
+        return;
+    }
+    // An emoji, drawn as its character in the emoji font, filling the square
+    if let Some(code) = spec.name.strip_prefix("emoji-") {
+        if let Some(emoji) = taskproxy::shell_view::emoji(code) {
+            let g = ui.layout_text(emoji, rect.height() * 0.8, None);
+            ui.paint_galley(rect.center() - fabric_ui::vec2(g.size.x, g.size.y) * 0.5, &g, Color::WHITE);
+        }
+        return;
+    }
+    let Some(glyph) = glyph(&spec.name) else { return };
+    let colors = colors(ui, &spec, color);
+    ui.paint_styled_icon(&glyph, &spec.style, rect, &colors);
+}
+
+/// A button showing only `spec`'s icon, `size` points square, named `label` (and showing it as a tooltip), as the
+/// web app's icon buttons are.
+pub fn button(ui: &mut Ui, spec: &str, size: f32, label: &str) -> Response {
+    button_tip(ui, spec, size, label, label)
+}
+
+/// `button`, with `tip` as its tooltip.
+pub fn button_tip(ui: &mut Ui, spec: &str, size: f32, label: &str, tip: &str) -> Response {
+    let rect = ui.allocate(vec2(size, size));
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::CLICK);
+    let theme = ui.theme().clone();
+    if r.hovered && r.enabled {
+        ui.paint_rect(rect, theme.button.hovered.bg.alpha(0.5), theme.radius);
+        ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+    }
+    let pad = (size * 0.12).round();
+    paint(ui, spec, rect.expand(-pad), theme.text);
+    ui.access(&r, Role::Button, label);
+    ui.tooltip(&r, tip);
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_ui::{Harness, Theme};
+
+    #[test]
+    fn a_theme_colour_is_used_and_its_offset_reads_on_it() {
+        let mut harness = Harness::new(|ui| {
+            let spec = IconSpec::parse("bell|theme:danger");
+            let c = colors(ui, &spec, Color::BLACK);
+            assert_eq!(Some(c.main), crate::widgets::color(ui, "danger"));
+            assert_eq!(c.offset, Color::WHITE);
+            let plain = colors(ui, &IconSpec::parse("bell"), Color::BLACK);
+            assert_eq!(plain.main, Color::BLACK);
+        });
+        harness.ctx().theme = Theme::dark();
+        harness.step();
+    }
+
+    #[test]
+    fn a_bad_name_is_the_not_found_icon_without_asking() {
+        assert_eq!(glyph("../x").as_deref(), Some(&*not_found()));
+        put("test-bell", "WEBUI-ICON-BELL\nM0 0L10 10");
+        assert_eq!(glyph("test-bell").map(|i| i.path_count()), Some(1));
+        // (A file that isn't an icon is the not-found one)
+        put("test-broken", "<html>");
+        assert_eq!(glyph("test-broken").as_deref(), Some(&*not_found()));
+    }
+
+    #[test]
+    fn an_icon_button_is_a_button_named_by_its_label() {
+        put("test-save", "WEBUI-ICON-SAVE\nM0 0L10 10");
+        let mut harness = Harness::new(|ui| {
+            button(ui, "test-save|backing", 32.0, "Save");
+        });
+        harness.step();
+        harness.click(Role::Button, "Save").step();
+    }
+}

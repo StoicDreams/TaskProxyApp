@@ -2,7 +2,7 @@
 
 <img src="https://www.taskproxy.com/ms-icon-310x310.png" alt="Stoic Dreams Task Proxy Logo" title="Stoic Dreams Task Proxy Logo" style="float:right;margin-top:-50px;height:60px;width:60px">
 
-[Version: 0.3.24](https://github.com/StoicDreams/TaskProxyApp)
+[Version: 0.4.0](https://github.com/StoicDreams/TaskProxyApp)
 
 [![Task Proxy GitHub Actions][gh-image]][gh-checks]
 
@@ -11,7 +11,7 @@
 
 **Supercharge Your Developer Workflow**
 
-Task Proxy is a lightweight, cross-platform developer tool designed to manage documentation, scripts, and productivity features. It helps organize, simplify, and automate your workflows without adding friction. Built in [Rust](https://www.rust-lang.org/) and the [Tauri framework](https://tauri.app/) with [Web UI](https://webui.stoicdreams.com/), Task Proxy delivers native speed and reliability across Windows, Mac, and Linux.
+Task Proxy is a lightweight, cross-platform developer tool designed to manage documentation, scripts, and productivity features. It helps organize, simplify, and automate your workflows without adding friction. Built in [Rust](https://www.rust-lang.org/), its window drawn with [Fabric UI](https://github.com/Wyrdloom/FabricUI), Task Proxy delivers native speed and reliability across Windows, Mac, and Linux.
 
 ## Why Choose Task Proxy?
 
@@ -62,108 +62,45 @@ If you want to build Task Proxy from source or contribute to the project, follow
 
 > All terminal commands examples are written as if starting from the root folder of this solution.
 
-### Rust and Tauri
+### Rust
 
-Install Rust and various related tooling needed and recommended for development.
+Install Rust and the tooling the app needs.
 
 ```PowerShell
 # Install rustup / rustc / cargo
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-# Install compilers required by Tauri
-sudo pacman -Syu --needed base-devel curl wget file openssl appmenu-gtk-module gtk3 libappindicator-gtk3 librsvg libvips webkit2gtk-4.1
+# Linux: the GTK and WebKitGTK the window and its website views need (Arch shown; Debian/Ubuntu: libgtk-3-dev libwebkit2gtk-4.1-dev)
+sudo pacman -Syu --needed base-devel gtk3 webkit2gtk-4.1
 # Install clippy linter and code formatter
 rustup component add clippy rustfmt
-# Install wasm target
-rustup target add wasm32-unknown-unknown
-# Recommended binary installer to use for dependencies
-cargo install cargo-binstall
-# Install Tauri tooling using binstall
-cargo binstall cargo-cache trunk wasm-pack tauri-cli wasm-bindgen-cli -y
 ```
 
-### Tools
+### Project Layout
 
-Name | Description
+Folder | What it is
 --- | ---
-Zed | Our choice of IDE for Rust / HTML / JavaScript development.
-Visual Studio Code (VSC) | Common IDE for development.
-
-### Solution Setup &amp; Configure
-
-Visit the [Tauri Website](https://tauri.app/start/) for instructions on how to setup your local machine for developing Tauri applications.
-
-```terminal
-# Install trunk to serve web components for app
-cargo intall trunk --lock
-
-# Install tauri cli to run developer build
-cargo install tauri-cli
-```
-
-### Updates
-
-Commands to run to update tools and dependencies
-
-Update trunk
-
-```termanal
-cargo install --locked trunk
-```
-
-### Build Project
-
-```terminal
-cargo tauri build
-```
+`services/` | The services (the `taskproxy` crate): everything the app does, without its window.
+`native/` | The app: its window and every screen, drawn with [Fabric UI](https://github.com/Wyrdloom/FabricUI).
+`tools/sign-update/` | Signs the release's update files.
 
 ### Run Project
 
-Use `cargo tauri dev` to build and run the Tauri app being developed.
-
 ```terminal
-cargo tauri dev
+cargo run -p taskproxy-native
 ```
 
 ### Testing
 
-Backend tests are Rust tests. Run `trunk build` once first on a new checkout, because the tests embed `dist/`.
-
 ```terminal
-cargo test -p taskproxy
+cargo test -p taskproxy --lib
+cargo test -p taskproxy-native
 ```
 
-UI tests need no running app, since they serve the frontend straight from the repo and stand in for the backend. They test the minified files the app loads, and load the shared Web UI components from cdn.myfi.ws, so they need network access.
-
-- **Unit tests** ([Vitest](https://vitest.dev) with [jsdom](https://github.com/jsdom/jsdom)) run the app in a simulated browser. Most tests are here.
-- **Browser tests** ([Playwright](https://playwright.dev)) cover what needs a real browser: layout, drag and drop, the mouse, media, the terminal, and the flows that start the whole app.
+The PowerShell scripts' tests use [Pester](https://pester.dev), which `TestScripts.ps1` installs for your user the first time, and Node.js for the tests of `Minify.ps1`.
 
 ```terminal
-npm install
-npx playwright install chromium
+pwsh ./PowerShell/TestScripts.ps1
 ```
-
-On Linux the browser tests use `/usr/bin/chromium` if it exists, so the second command can be skipped. Set `PW_CHROMIUM_PATH` to use a different browser. Set `WEBUI_CDN_ROOT` to the `cdn` folder of a MyFiCDN checkout to test against Web UI changes before they are deployed.
-
-| Command | Purpose |
-|---|---|
-| `npm test` | Run the unit tests, then the browser tests. `npm run test:min` is the same, for Publish and CI |
-| `npm run test:unit` | Run only the unit tests (`npx vitest` watches them) |
-| `npm run test:browser` | Run only the browser tests |
-| `npm run test:ui` | Open the interactive runner for the browser tests |
-| `npm run test:report` | Open the last browser test report, with a screenshot and trace for each failure |
-| `npx vitest run tests/unit/components/git-manager.test.mjs` | Run one unit test file |
-| `npx playwright test tests/browser/components/git-manager.spec.mjs` | Run one browser test file |
-| `npx vitest run -t "commit"`, `npx playwright test -g "commit"` | Run tests by name |
-
-## Tauri Docs
-
-This project uses the Tauri Framework which enables us to use our web development expertise in HTML, CSS, and JavaScript to quickly and easily build our front-end, while using Rust as our backend for interactions with the System and performing any intensive processing in the low-level systems language that rust is.
-
-Link | Details
---- | ---
-[https://v2.tauri.app/start/](https://v2.tauri.app/start/) | Start page for Tauri V2 documentation
-[https://tauri.app/develop/calling-rust/](https://tauri.app/develop/calling-rust/) | Learn more about Tauri commands.
-[https://v2.tauri.app/plugin/](https://v2.tauri.app/plugin/) | Plugins that enable additional features.
 
 ---
 

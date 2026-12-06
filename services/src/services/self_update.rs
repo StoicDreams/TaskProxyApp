@@ -1,0 +1,322 @@
+//! The app's updates: `update.json` on the CDN (`UPDATE_ENDPOINT`) gives the newest version, its notes, and a signed
+//! download per platform (`linux-x86_64`, `windows-x86_64`, `darwin-aarch64`), each checked with `UPDATE_KEY`
+//! (minisign, as `tools/sign-update` signs them) before it's installed. The list is the one the Tauri app read, in the
+//! same form, so the Tauri app's last update installs the native app over it.
+
+use crate::prelude::*;
+use minisign_verify::{PublicKey, Signature};
+
+/// Where the list of releases is.
+pub const UPDATE_ENDPOINT: &str = "https://cdn.myfi.ws/apps/task-proxy/update.json";
+
+/// The key app updates, plugins and language packs are signed with (minisign's public key, as base64).
+pub const UPDATE_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIzMEM2NTAwMUY4MjFGRTMKUldUakg0SWZBR1VNSTdCanplL3VFL3pKS3hYakhJNmZrcURiNDVod0RBaTdmc0RPWWlIM1pmTGYK";
+
+/// The largest download taken as an update.
+const MOST: usize = 512 * 1024 * 1024;
+
+/// A newer release, and where its download is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    pub version: String,
+    pub notes: Option<String>,
+    pub url: String,
+    pub signature: String,
+}
+
+/// This computer's platform, as `update.json` names it.
+pub fn platform() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    format!("{}-{}", os, std::env::consts::ARCH)
+}
+
+/// A version's three numbers, or None when it isn't one.
+fn numbers(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-', '+']);
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+/// Whether `offered` is newer than `current`.
+pub fn is_newer(offered: &str, current: &str) -> bool {
+    matches!((numbers(offered), numbers(current)), (Some(offered), Some(current)) if offered > current)
+}
+
+/// The release `update.json` offers for `platform`, when it is newer than `current`.
+pub fn read_manifest(body: &[u8], platform: &str, current: &str) -> Result<Option<Offer>, String> {
+    let manifest: Value = serde_json::from_slice(body)
+        .map_err(|err| format!("The update list could not be read: {err}"))?;
+    let version = manifest["version"].as_str().unwrap_or_default();
+    if !is_newer(version, current) {
+        return Ok(None);
+    }
+    let download = &manifest["platforms"][platform];
+    let (Some(url), Some(signature)) = (download["url"].as_str(), download["signature"].as_str())
+    else {
+        return Err(format!(
+            "Task Proxy {version} has no download for this computer ({platform}) yet."
+        ));
+    };
+    if !url.starts_with("https://") {
+        return Err(String::from(
+            "The update's download isn't on https, so it wasn't used.",
+        ));
+    }
+    Ok(Some(Offer {
+        version: version.to_string(),
+        notes: manifest["notes"]
+            .as_str()
+            .map(str::trim)
+            .filter(|notes| !notes.is_empty())
+            .map(String::from),
+        url: url.to_string(),
+        signature: signature.to_string(),
+    }))
+}
+
+fn decode(text: &str) -> Result<String, String> {
+    let bytes = general_purpose::STANDARD
+        .decode(text.trim())
+        .map_err(|_| String::from("The update's signature is not valid base64."))?;
+    String::from_utf8(bytes).map_err(|_| String::from("The update's signature is not text."))
+}
+
+/// Checks a download against its signature, both as base64 (minisign's text, as `tools/sign-update` writes it).
+pub fn verify(data: &[u8], signature: &str, public_key: &str) -> Result<(), String> {
+    let key = PublicKey::decode(&decode(public_key)?)
+        .map_err(|err| format!("The signing key could not be read: {err}"))?;
+    let signature = Signature::decode(&decode(signature)?)
+        .map_err(|err| format!("The update's signature could not be read: {err}"))?;
+    key.verify(data, &signature, false)
+        .map_err(|_| String::from("The update's signature doesn't match, so it wasn't installed."))
+}
+
+/// Asks `endpoint` for a release of `platform` newer than `current`.
+pub async fn check(endpoint: &str, platform: &str, current: &str) -> Result<Option<Offer>, String> {
+    crate::common::use_tls();
+    let response = reqwest::Client::new()
+        .get(endpoint)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .map_err(|err| format!("Updates couldn't be checked: {err}"))?;
+    let body = response
+        .bytes()
+        .await
+        .map_err(|err| format!("Updates couldn't be checked: {err}"))?;
+    read_manifest(&body, platform, current)
+}
+
+/// Downloads the offer, and checks it was signed with `public_key`.
+pub async fn download(offer: &Offer, public_key: &str) -> Result<Vec<u8>, String> {
+    crate::common::use_tls();
+    let mut response = reqwest::Client::new()
+        .get(&offer.url)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .map_err(|err| format!("The update couldn't be downloaded: {err}"))?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("The update couldn't be downloaded: {err}"))?
+    {
+        if bytes.len() + chunk.len() > MOST {
+            return Err(String::from("The update is larger than an update can be."));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    verify(&bytes, &offer.signature, public_key)?;
+    Ok(bytes)
+}
+
+/// Replaces the AppImage at `path` with `bytes`, keeping it runnable. The new file is written beside it and moved
+/// over it, so a failure leaves the old one.
+pub fn replace_appimage(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let next = path.with_extension("update");
+    fs::write(&next, bytes).map_err(|err| format!("The update couldn't be written: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o755))
+            .map_err(|err| format!("The update couldn't be made runnable: {err}"))?;
+    }
+    fs::rename(&next, path).map_err(|err| {
+        let _ = fs::remove_file(&next);
+        format!("The update couldn't replace Task Proxy: {err}")
+    })
+}
+
+/// Installs a verified download for this computer. Returns whether the app should restart into it; on Windows the
+/// installer is started instead, and it replaces the app once this copy ends.
+pub fn install(bytes: &[u8], version: &str) -> Result<bool, String> {
+    if cfg!(target_os = "linux") {
+        let Some(appimage) = std::env::var_os("APPIMAGE") else {
+            return Err(String::from(
+                "This copy of Task Proxy was installed by a package manager, so update it there.",
+            ));
+        };
+        replace_appimage(Path::new(&appimage), bytes)?;
+        Ok(true)
+    } else if cfg!(windows) {
+        let installer = std::env::temp_dir().join(format!("Task Proxy {version} setup.exe"));
+        fs::write(&installer, bytes)
+            .map_err(|err| format!("The installer couldn't be written: {err}"))?;
+        // NSIS's passive mode shows progress without asking anything.
+        std::process::Command::new(&installer)
+            .arg("/P")
+            .spawn()
+            .map_err(|err| format!("The installer couldn't start: {err}"))?;
+        Ok(false)
+    } else {
+        // A macOS update is the .app bundle as a .tar.gz, unpacked over the running one.
+        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        let bundle = exe
+            .ancestors()
+            .find(|path| path.extension().is_some_and(|ext| ext == "app"))
+            .ok_or_else(|| {
+                String::from(
+                    "Task Proxy isn't running from an app bundle, so it can't update itself.",
+                )
+            })?
+            .to_path_buf();
+        let parent = bundle.parent().ok_or("The app bundle has no folder.")?;
+        let archive = std::env::temp_dir().join(format!("task-proxy-{version}.app.tar.gz"));
+        fs::write(&archive, bytes)
+            .map_err(|err| format!("The update couldn't be written: {err}"))?;
+        let status = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(parent)
+            .status()
+            .map_err(|err| format!("The update couldn't be unpacked: {err}"))?;
+        let _ = fs::remove_file(&archive);
+        if !status.success() {
+            return Err(String::from("The update couldn't be unpacked."));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = include_str!("../../tests/fixtures/plugins/test-signing.key.pub");
+    const SIGNED: &[u8] = include_bytes!("../../tests/fixtures/plugins/test/plugin.wasm");
+    const SIGNATURE: &str = include_str!("../../tests/fixtures/plugins/test/plugin.wasm.sig");
+
+    fn manifest(version: &str, url: &str) -> Vec<u8> {
+        serde_json::json!({
+            "version": version,
+            "notes": "  Fixes.  ",
+            "platforms": {
+                "linux-x86_64": { "url": url, "signature": "c2ln" },
+                "darwin-aarch64": { "url": "https://cdn.example/other.app.tar.gz", "signature": "c2ln" }
+            }
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn only_a_newer_version_is_offered() {
+        assert!(is_newer("2.3.10", "2.3.9"));
+        assert!(is_newer("v3.0.0", "2.9.9"));
+        assert!(!is_newer("2.3.9", "2.3.9"));
+        assert!(!is_newer("2.3.8", "2.3.9"));
+        assert!(!is_newer("not a version", "2.3.9"));
+    }
+
+    #[test]
+    fn the_download_for_this_platform_is_offered_with_its_notes() {
+        let body = manifest("2.4.0", "https://cdn.example/native.AppImage");
+        let offer = read_manifest(&body, "linux-x86_64", "2.3.9")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            offer,
+            Offer {
+                version: "2.4.0".into(),
+                notes: Some("Fixes.".into()),
+                url: "https://cdn.example/native.AppImage".into(),
+                signature: "c2ln".into()
+            }
+        );
+        assert_eq!(
+            read_manifest(&body, "linux-x86_64", "2.4.0").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_release_with_no_download_here_or_one_not_on_https_says_so() {
+        let body = manifest("2.4.0", "https://cdn.example/native.AppImage");
+        assert!(
+            read_manifest(&body, "windows-x86_64", "2.3.9")
+                .unwrap_err()
+                .contains("no download for this computer")
+        );
+        let plain = manifest("2.4.0", "http://cdn.example/native.AppImage");
+        assert!(
+            read_manifest(&plain, "linux-x86_64", "2.3.9")
+                .unwrap_err()
+                .contains("https")
+        );
+        assert!(read_manifest(b"not json", "linux-x86_64", "2.3.9").is_err());
+    }
+
+    #[test]
+    fn a_download_is_used_only_with_its_own_signature() {
+        verify(SIGNED, SIGNATURE, KEY).unwrap();
+        let mut changed = SIGNED.to_vec();
+        changed[0] ^= 1;
+        assert!(
+            verify(&changed, SIGNATURE, KEY)
+                .unwrap_err()
+                .contains("doesn't match")
+        );
+        assert!(verify(SIGNED, "not base64!", KEY).is_err());
+    }
+
+    #[test]
+    fn this_platform_is_named_as_update_json_names_it() {
+        let name = platform();
+        assert!(
+            ["linux-", "windows-", "darwin-"]
+                .iter()
+                .any(|os| name.starts_with(os)),
+            "{name}"
+        );
+        assert!(!name.contains("macos"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_appimage_is_replaced_whole_and_stays_runnable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Task Proxy.AppImage");
+        fs::write(&path, b"old").unwrap();
+        replace_appimage(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

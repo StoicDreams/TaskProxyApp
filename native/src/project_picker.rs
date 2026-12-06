@@ -1,0 +1,244 @@
+//! The nav's project picker, as the web one (`app-project-dropdown`, a `webui-select`): each saved project with its
+//! icon (or a tile of its initials) and its git status (CI, changed files, commits behind and ahead) as badges. The
+//! status is read every 30 seconds, and the remotes fetched every five minutes, as the web one does; icons are read
+//! when the projects change.
+
+use fabric_ui::{Rect, Response, Role, TextureId, Ui};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+use taskproxy::shell_view::ProjectEntry;
+
+const STATUS_EVERY: Duration = Duration::from_secs(30);
+const FETCH_EVERY: Duration = Duration::from_secs(300);
+
+enum Incoming {
+    Status(Value),
+    Ci(Value),
+    Icons(Vec<(String, Vec<u8>)>),
+    Fetched,
+}
+
+pub struct ProjectPicker {
+    app: AppCtx,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    inbox: Arc<Mutex<Vec<Incoming>>>,
+    /// Each project's status and CI result, by its path.
+    pub status: Value,
+    pub ci: Value,
+    /// Each project's icon as read (its bytes), and as given to the context (None: none, or it can't be drawn).
+    icon_bytes: HashMap<String, Vec<u8>>,
+    icons: HashMap<String, Option<TextureId>>,
+    /// Pictures no longer shown, let go with the next frame.
+    stale: Vec<TextureId>,
+    /// The projects the icons were read for.
+    icons_for: Vec<String>,
+    asked: Option<Instant>,
+    fetched: Option<Instant>,
+}
+
+/// Paths as Rust compares them: either slash.
+fn key(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+impl ProjectPicker {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> ProjectPicker {
+        ProjectPicker {
+            app,
+            wake,
+            inbox: Arc::default(),
+            status: Value::Null,
+            ci: Value::Null,
+            icon_bytes: HashMap::new(),
+            icons: HashMap::new(),
+            stale: Vec::new(),
+            icons_for: Vec::new(),
+            asked: None,
+            fetched: None,
+        }
+    }
+
+    fn call(&self, name: &'static str, args: Value, done: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let result = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, name, args).await,
+                Err(err) => Err(err),
+            };
+            if let Some(item) = done(result)
+                && let Ok(mut inbox) = inbox.lock()
+            {
+                inbox.push(item);
+            }
+            wake();
+        });
+    }
+
+    /// The open project's repo chosen in the Git Controller, which its status is of.
+    fn current_repo(&self) -> Value {
+        let repo = taskproxy::shell_view::project_value(&self.app, "selectedGitRepo").map(|(_, v)| v).unwrap_or_default();
+        match repo {
+            Value::Object(o) => o.get("value").cloned().unwrap_or_default(),
+            Value::String(s) => Value::String(s),
+            _ => Value::Null,
+        }
+    }
+
+    /// Asks again when it's time, and takes in what came.
+    pub fn tick(&mut self, projects: &[ProjectEntry]) {
+        let items: Vec<Incoming> = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
+        for item in items {
+            match item {
+                Incoming::Status(v) => self.status = v,
+                Incoming::Ci(v) => self.ci = v,
+                Incoming::Icons(list) => {
+                    self.stale.extend(self.icons.drain().filter_map(|(_, t)| t));
+                    self.icon_bytes = list.into_iter().collect();
+                }
+                // (New ahead and behind counts once the remotes are fetched)
+                Incoming::Fetched => self.asked = None,
+            }
+        }
+        if projects.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = projects.iter().map(|p| key(&p.path)).collect();
+        if paths != self.icons_for {
+            self.icons_for = paths;
+            self.read_icons();
+            self.asked = None;
+        }
+        if self.fetched.is_none_or(|at| at.elapsed() >= FETCH_EVERY) {
+            self.fetched = Some(Instant::now());
+            self.call("fetch_project_remotes", json!({}), |_| Some(Incoming::Fetched));
+        }
+        if self.asked.is_none_or(|at| at.elapsed() >= STATUS_EVERY) {
+            self.asked = Some(Instant::now());
+            let repo = self.current_repo();
+            self.call("get_project_git_status", json!({ "currentRepo": repo }), |r| r.ok().map(Incoming::Status));
+            self.call("get_project_ci_status", json!({ "currentRepo": repo }), |r| r.ok().map(Incoming::Ci));
+            let wake = self.wake.clone();
+            taskproxy::app::spawn(async move {
+                tokio::time::sleep(STATUS_EVERY).await;
+                wake();
+            });
+        }
+    }
+
+    /// Reads every project's icon again (a project's icon was changed).
+    pub fn read_icons(&mut self) {
+        self.call("get_project_icons", json!({}), |r| {
+            let list = r.ok()?.as_array().cloned().unwrap_or_default();
+            let icons = list
+                .iter()
+                .filter_map(|item| {
+                    let path = key(item["path"].as_str()?);
+                    let (_, encoded) = item["icon"].as_str()?.split_once(";base64,")?;
+                    use base64::Engine;
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+                    Some((path, bytes))
+                })
+                .collect();
+            Some(Incoming::Icons(icons))
+        });
+    }
+
+    /// A project's icon in `rect`, when it has one that can be drawn: more than 0 then (else the picker draws its
+    /// monogram).
+    fn icon(&mut self, ui: &mut Ui, path: &str, rect: Rect) -> f32 {
+        let path = key(path);
+        let texture = match self.icons.get(&path) {
+            Some(t) => *t,
+            None => {
+                let t = self.icon_bytes.get(&path).and_then(|bytes| crate::widgets::decode_picture(bytes)).and_then(|image| ui.ctx().load_image(image.width, image.height, image.rgba));
+                self.icons.insert(path.clone(), t);
+                t
+            }
+        };
+        match texture {
+            Some(t) => {
+                ui.paint_image(t, rect, fabric_ui::Color::WHITE);
+                1.0
+            }
+            None => 0.0,
+        }
+    }
+
+    /// The picker across the nav, on the project `open` (none: nothing chosen); the project picked, when one is.
+    pub fn ui(&mut self, ui: &mut Ui, projects: &[ProjectEntry], open: Option<&str>) -> Option<usize> {
+        self.tick(projects);
+        for texture in std::mem::take(&mut self.stale) {
+            ui.ctx().free_image(texture);
+        }
+        let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+        let mut at = open.and_then(|o| projects.iter().position(|p| key(&p.path) == key(o))).unwrap_or(usize::MAX);
+        let before = at;
+        let (status, ci) = (self.status.clone(), self.ci.clone());
+        // Tiles 8 times the text size, as the web picker's (`item-size="8em"`)
+        let look = fabric_ui::TileSelect { item_size: Some(ui.theme().text_size * 8.0), ..Default::default() };
+        let picker: Response = ui.tile_select_with("", &mut at, &names, look, |ui, i, part, rect| {
+            let Some(project) = projects.get(i) else { return 0.0 };
+            match part {
+                fabric_ui::TilePart::Picture => self.icon(ui, &project.path, rect),
+                fabric_ui::TilePart::Badge => crate::widgets::git_markers(ui, &status[&project.path], &ci[&project.path], rect),
+            }
+        });
+        // (Named Project for a screen reader, its status said with the project)
+        let said = projects.get(at).map(|p| crate::git::repo_markers(&status[&p.path], &ci[&p.path])).unwrap_or_default();
+        ui.access(&picker, Role::ComboBox, "Project").description = (!said.is_empty()).then_some(said);
+        (picker.changed() && at != before && at < projects.len()).then_some(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_ui::Harness;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn the_picker_lists_the_projects_and_says_which_was_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let picker = Rc::new(RefCell::new(ProjectPicker::new(app, Arc::new(|| {}))));
+        let projects = vec![
+            ProjectEntry { name: "Acme Storefront".into(), path: "/a".into() },
+            ProjectEntry { name: "Docs".into(), path: "/b".into() },
+        ];
+        // (Its status as the services gave it, with nothing asked again for a while)
+        {
+            let mut p = picker.borrow_mut();
+            p.status = json!({ "/a": { "changes": 2, "ahead": 1 } });
+            (p.asked, p.fetched, p.icons_for) = (Some(Instant::now()), Some(Instant::now()), vec![String::from("/a"), String::from("/b")]);
+        }
+        let picked = Rc::new(RefCell::new(None));
+        let (drawn, seen) = (picker.clone(), picked.clone());
+        let mut harness = Harness::new(move |ui| {
+            if let Some(i) = drawn.borrow_mut().ui(ui, &projects, Some("/a")) {
+                *seen.borrow_mut() = Some(i);
+            }
+        });
+        harness.step();
+        let field = harness.get(Role::ComboBox, "Project");
+        assert_eq!(field.value.as_deref(), Some("Acme Storefront"));
+        assert_eq!(field.description.as_deref(), Some("2 changed, 1 ahead"));
+        harness.click(Role::ComboBox, "Project").step();
+        harness.step();
+        harness.click(Role::ListBoxOption, "Docs").step();
+        assert_eq!(*picked.borrow(), Some(1));
+    }
+
+    #[test]
+    fn badges_are_as_web_ui_has_them() {
+        assert_eq!(
+            crate::widgets::git_marker_specs(&json!({ "changes": 3, "behind": 0, "ahead": 1 }), &json!({ "state": "failure" })),
+            ["xmark|theme:danger", "code-commit|theme:info|count:3", "upload|theme:success|count:1"]
+        );
+        assert!(crate::widgets::git_marker_specs(&Value::Null, &Value::Null).is_empty());
+    }
+}

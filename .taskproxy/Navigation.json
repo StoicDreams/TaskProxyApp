@@ -6,6 +6,12 @@
     "children": null
   },
   {
+    "name": "Review",
+    "icon": "clipboard-check",
+    "url": "/d3a69b84-c943-4ee8-a892-dc29851dc1a8",
+    "children": null
+  },
+  {
     "name": "Onboarding",
     "icon": "user-gear",
     "url": "/606e629f-1c20-49b5-9456-ee672ce34b87",
@@ -30,21 +36,27 @@
     "children": null
   },
   {
-    "name": "Hybrid Native UI Plan",
+    "name": "Native UI Plan",
     "icon": "scale-balanced",
     "url": "/8c310070-bfc3-4f53-8bb2-1ba5a4dead27",
     "children": null
   },
   {
-    "name": "Hybrid Window Spike",
-    "icon": "test",
-    "url": "/c0fc946a-4452-4e66-b650-956d5a39313f",
+    "name": "Native App",
+    "icon": "window",
+    "url": "/3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47",
     "children": null
   },
   {
     "name": "Release",
     "icon": "package",
     "url": "/901091c2-ba23-481a-8fd2-534467758277",
+    "children": null
+  },
+  {
+    "name": "Feature Ideas",
+    "icon": "feather",
+    "url": "/8b060e60-6e3c-49ef-b5bd-94af4cbeb387",
     "children": null
   }
 ]
