@@ -1,10 +1,11 @@
-//! Files' sound preview: a WAV, FLAC, MP3 (or MP2), Ogg (Vorbis, or FLAC in Ogg) or Matroska audio (FLAC, Vorbis or MP3)
-//! file decoded off the window's thread by Fabric Media and played by its
-//! player, with Play and Pause, Stop, a slider for where it is (dragged to seek) and one for its volume. One sound
-//! plays at a time; it stops when another file shows, the tab closes or the project changes. Other sound and video
-//! formats still play in the isolated web view until Fabric Media decodes them.
+//! The sound player (`media::Media`, in Files and the Git Controller): a WAV, FLAC, MP3 (or MP2), Ogg (Vorbis, Opus,
+//! or FLAC in Ogg), Matroska audio (FLAC, Vorbis, Opus, MP3 or AAC), M4A or AAC file decoded off the window's thread by
+//! Fabric Media (AAC by the computer's own decoder) and played by its player, with Play and Pause, Stop, a slider for
+//! where it is (dragged to seek) and one for its volume. One sound plays at a time; it stops when another file shows,
+//! the tab closes or the project changes. A sound it can't decode (AAC on Linux without FFmpeg's libavcodec) says why,
+//! and plays in the isolated web view below, as other sound formats do.
 
-use super::{Files, Incoming};
+use super::media::{Media, Read};
 use fabric_media::fabric_audio::{Format, Player, State};
 use fabric_ui::Ui;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ pub const MOST_SOUND_BYTES: u64 = 500 * 1024 * 1024;
 /// Whether Files plays a file itself, by its name.
 pub fn plays_natively(path: &str) -> bool {
     let lower = path.to_lowercase();
-    [".wav", ".flac", ".mp3", ".mp2", ".ogg", ".oga", ".opus", ".mka"].iter().any(|ext| lower.ends_with(ext))
+    [".wav", ".flac", ".mp3", ".mp2", ".ogg", ".oga", ".opus", ".mka", ".m4a", ".aac"].iter().any(|ext| lower.ends_with(ext))
 }
 
 /// A sound file, from being read to being played.
@@ -31,14 +32,14 @@ pub fn clock(seconds: f64) -> String {
     format!("{}:{:02}", whole / 60, whole % 60)
 }
 
-impl Files {
+impl Media {
     /// Reads and decodes a sound file for playing.
     fn read_sound(&self, path: &str) {
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
         taskproxy::app::spawn_blocking(move || {
-            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_SOUND_BYTES).and_then(|bytes| fabric_media::decode_audio(&bytes));
+            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_SOUND_BYTES).and_then(|bytes| super::preview::unpanicked(|| fabric_media::decode_audio(&bytes)));
             if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Sound { path, result });
+                inbox.push(Read::Sound { path, result });
             }
             wake();
         });
@@ -61,8 +62,9 @@ impl Files {
         self.sound = None;
     }
 
-    /// The sound file at `path`: read once, then its player.
-    pub(super) fn sound_ui(&mut self, ui: &mut Ui, path: &str) {
+    /// The sound file at `path`: read once, then its player. False when it can't be decoded and the web view may play
+    /// it instead (below what's said of why).
+    pub(super) fn sound_ui(&mut self, ui: &mut Ui, path: &str) -> bool {
         if self.sound.as_ref().is_none_or(|(shown, _)| shown != path) {
             self.stop_sound();
             self.sound = Some((path.to_string(), Sound::Reading));
@@ -72,11 +74,11 @@ impl Files {
             Some(Sound::Ready { format, samples }) => (*format, samples.clone()),
             Some(Sound::Failed(err)) => {
                 ui.wrapped_label(&format!("This sound can't be played: {err}"));
-                return;
+                return super::preview::media_kind(path).is_none();
             }
             _ => {
                 ui.weak("Reading…");
-                return;
+                return true;
             }
         };
         let frames = samples.len() / usize::from(format.channels.max(1));
@@ -138,6 +140,7 @@ impl Files {
                 wake();
             });
         }
+        true
     }
 }
 
@@ -150,6 +153,7 @@ mod tests {
         assert!(plays_natively("song.FLAC") && plays_natively("a/b.wav") && plays_natively("theme.ogg") && plays_natively("live.mka"));
         assert!(plays_natively("song.mp3") && plays_natively("old.MP2"));
         assert!(plays_natively("voice.opus") && !plays_natively("clip.mp4"));
+        assert!(plays_natively("song.M4A") && plays_natively("radio.aac"));
         assert_eq!((clock(0.0), clock(61.9), clock(3600.0)), ("0:00".into(), "1:01".into(), "60:00".into()));
     }
 }

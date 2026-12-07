@@ -1,14 +1,13 @@
 //! Pictures and videos in a project's pages: a line that is only `![name](path)`, with `path` a file of the project
 //! (as pasting or dropping one into a segment writes it, `taskproxy::services::page_media`), shows the picture, or
 //! plays the video with Fabric Media's player, as Files does (`files_video`): read only once Play is pressed, one at a
-//! a time, its sound in step. A video it can't play, or another kind of file, says so with Open in Files, where it
-//! plays in the isolated web view. Pictures are read and decoded off the window's thread, kept as textures by path,
-//! and freed when the page changes.
+//! a time, its sound in step, its frames decoded on a thread of their own (`files_video::Frames`). A video it can't
+//! play, or another kind of file, says so with Open in Files, where it plays in the isolated web view. Pictures are
+//! read and decoded off the window's thread, kept as textures by path, and freed when the page changes.
 
 use crate::files::preview::{Preview, read_image};
-use crate::files::video::{Clip, MOST_VIDEO_BYTES, clock_position, may_play_natively};
+use crate::files::video::{Clip, Frames, MOST_VIDEO_BYTES, clock_position, may_play_natively};
 use fabric_media::fabric_audio::{Format, Player, State};
-use fabric_media::video::Playback;
 use fabric_ui::{Color, Rect, TextureId, Ui, vec2};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -63,7 +62,10 @@ enum Video {
 }
 
 struct Playing {
-    playback: Playback,
+    video: Arc<fabric_media::video::Video>,
+    /// Its frames, decoded on a thread of their own (never the window's: H.264's decoder may take a dozen frames
+    /// before it gives the first).
+    frames: Frames,
     sound: Option<(Format, Arc<Vec<f32>>)>,
     /// The picture drawn, and which frame it is.
     texture: Option<(TextureId, usize)>,
@@ -151,7 +153,8 @@ impl PageMedia {
                         let video = match result {
                             Ok(clip) => Video::Ready(Box::new(Playing {
                                 sound: clip.audio.map(|a| (Format { sample_rate: a.sample_rate, channels: a.channels }, Arc::new(a.samples))),
-                                playback: Playback::new(clip.video),
+                                frames: Frames::start(clip.video.clone(), self.wake.clone()),
+                                video: clip.video,
                                 texture: None,
                                 at: 0.0,
                                 since: None,
@@ -266,7 +269,7 @@ impl PageMedia {
     fn video_ui(&mut self, ui: &mut Ui, alt: &str, path: &str) {
         let label = if alt.is_empty() { path.to_string() } else { alt.to_string() };
         if !may_play_natively(path) {
-            self.cant_show(ui, path, &format!("Task Proxy can't play {label} here: it plays WebM, Matroska, MP4, MOV and IVF videos in VP8, VP9 or AV1."));
+            self.cant_show(ui, path, &format!("Task Proxy can't play {label} here: it plays WebM, Matroska, MP4, MOV and IVF videos in VP8, VP9, AV1, H.264 or HEVC."));
             return;
         }
         let active = self.video.as_ref().is_some_and(|(p, _)| p == path);
@@ -306,7 +309,7 @@ impl PageMedia {
             }
             Video::Ready(playing) => playing,
         };
-        let duration = playing.playback.video().duration;
+        let duration = playing.video.duration;
         let state = match (&playing.sound, &self.player) {
             (Some(_), Some(player)) => player.state(),
             (Some(_), None) => State::Stopped,
@@ -325,15 +328,19 @@ impl PageMedia {
             Some(_) => self.player.as_ref().map_or(0.0, |p| p.seconds()),
             None => clock_position(playing.at, playing.since.map(|s| s.elapsed().as_secs_f64()), duration),
         };
-        let (width, height) = (playing.playback.video().width.max(1) as f32, playing.playback.video().height.max(1) as f32);
-        if let Some(shown) = playing.playback.frame_at(position) {
-            let (index, w, h, rgba) = (shown.index, shown.width, shown.height, shown.rgba.clone());
-            if playing.texture.is_none_or(|(_, at)| at != index)
-                && let Some(texture) = ui.ctx().load_image(w, h, rgba)
-                && let Some((old, _)) = playing.texture.replace((texture, index))
-            {
-                ui.ctx().free_image(old);
-            }
+        let (width, height) = (playing.video.width.max(1) as f32, playing.video.height.max(1) as f32);
+        // The picture for this moment, decoded off the window's thread and drawn once it comes
+        playing.frames.ask_at(&playing.video, position);
+        let (shown, failed) = playing.frames.take();
+        if let Some(shown) = shown
+            && playing.texture.is_none_or(|(_, at)| at != shown.index)
+            && let Some(texture) = ui.ctx().load_image(shown.width, shown.height, shown.rgba)
+            && let Some((old, _)) = playing.texture.replace((texture, shown.index))
+        {
+            ui.ctx().free_image(old);
+        }
+        if let Some(failed) = failed {
+            ui.wrapped_label(&failed);
         }
         let scale = (ui.available_width().min(960.0) / width).min(1.0);
         match playing.texture {
@@ -465,5 +472,39 @@ mod tests {
         assert!(h.tree().dump().contains("can't play Old here"));
         h.click(Role::Link, "Open in Files").step();
         assert_eq!(media.borrow_mut().open_in_files.take().as_deref(), Some(".taskproxy/media/old.avi"));
+    }
+
+    /// A page's H.264 video, once Play is pressed, is read and its frames decoded off the window's thread (2026-12-07:
+    /// a page's video decoded its frames on the window's), its first frame drawn. (Its own Play isn't pressed: a test
+    /// makes no sound.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pages_video_is_decoded_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/media")).unwrap();
+        std::fs::write(root.join(".taskproxy/media/clip.mp4"), include_bytes!("../tests/fixtures/clip-h264.mp4")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let media = std::rc::Rc::new(std::cell::RefCell::new(PageMedia::new(app, Arc::new(|| {}))));
+        let drawn = media.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut m = drawn.borrow_mut();
+            m.tick(ui);
+            m.ui(ui, "Clip", ".taskproxy/media/clip.mp4");
+        });
+        h.set_size(vec2(900.0, 1200.0)).step();
+        h.click(Role::Button, "Play Clip").step();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while h.query(Role::Image, "Clip").is_none() {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("its first frame drawn: {}", h.tree().dump()));
+        assert!(media.borrow().shown(".taskproxy/media/clip.mp4"));
+        assert_eq!(crate::files::video::FRAMES_DECODED_HERE.with(|n| n.get()), 0, "a frame was decoded on the window's thread");
+        assert!(h.query(Role::Button, "Play").is_some());
     }
 }

@@ -190,7 +190,8 @@ impl<'a> Action<'a> {
         }
     }
 
-    fn ui(&self, ui: &mut Ui) -> Response {
+    /// Draws it where `ui` places it (an `action_row` places its own).
+    pub fn ui(&self, ui: &mut Ui) -> Response {
         ui.add_enabled(self.enabled, |ui| match self.look {
             ActionLook::Text => button(ui, self.text, self.theme),
             ActionLook::Plain => ui.button(self.text),
@@ -284,6 +285,33 @@ pub fn row_label(ui: &mut Ui, text: &str) -> Response {
     centred_in_row(ui, vec2(w.ceil(), size.y), |ui| ui.label(text))
 }
 
+/// Bold text in a row of buttons, centred on the row as they are, ending with "…" (its whole text the tooltip) where
+/// the row is too narrow for it, as a `<strong>` beside the web app's buttons.
+pub fn row_strong(ui: &mut Ui, text: &str) -> Response {
+    let t = ui.theme().clone();
+    let size = ui.layout_text(text, t.text_size, None).size;
+    let room = ui.max_rect().width();
+    let w = if room.is_finite() && room > 0.0 { (size.x + 1.0).min(room) } else { size.x + 1.0 };
+    centred_in_row(ui, vec2(w.ceil(), size.y), |ui| strong(ui, text))
+}
+
+/// Draws `f` in Web UI's small text, with buttons and rows to match (`font-size: 0.85rem` with smaller padding).
+pub fn small<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = ui.theme();
+    let saved = (t.text_size, t.button_padding, t.row_height);
+    let small = t.small_text_size;
+    {
+        let t = &mut ui.ctx().theme;
+        t.text_size = small;
+        t.button_padding = vec2(saved.1.x * 0.625, saved.1.y * 0.5);
+        t.row_height = saved.2 * (5.0 / 6.0);
+    }
+    let r = f(ui);
+    let t = &mut ui.ctx().theme;
+    (t.text_size, t.button_padding, t.row_height) = saved;
+    r
+}
+
 /// A small label on one of Web UI's colours, in its paired text colour, as the web app's status badges are.
 pub fn badge(ui: &mut Ui, text: &str, theme: &str) -> Response {
     let t = ui.theme().clone();
@@ -301,8 +329,9 @@ pub fn badge(ui: &mut Ui, text: &str, theme: &str) -> Response {
 /// Text after a bold term, as the web app's `<strong>Term:</strong> value` lines: one label to a screen reader.
 pub fn term(ui: &mut Ui, term: &str, value: &str) -> Response {
     let t = ui.theme().clone();
-    // (Ended with "…" when the room left can't hold it, the whole as its tooltip)
-    let room = ui.available_width();
+    // (Ended with "…" when the room left can't hold it, the whole as its tooltip. In a row that wraps, what doesn't
+    // fit what's left of the row goes on the next, with the whole row's width)
+    let room = term_room(ui, term, value);
     let (bold, cut_term) = ui.layout_text_fitted(term, t.text_size, room);
     let (rest, cut_value) = ui.layout_text_fitted(value, t.text_size, (room - bold.size.x - 5.0).max(0.0));
     let rect = ui.allocate(vec2(bold.size.x + 5.0 + rest.size.x, bold.size.y.max(rest.size.y)));
@@ -317,6 +346,20 @@ pub fn term(ui: &mut Ui, term: &str, value: &str) -> Response {
     }
     ui.access(&r, Role::Label, format!("{term} {value}").trim());
     r
+}
+
+/// The room a `term` has: what's left of the row, or in a row that wraps, the whole row's width when it doesn't fit
+/// in what's left (the next row's, where it goes).
+fn term_room(ui: &mut Ui, term: &str, value: &str) -> f32 {
+    let left = ui.available_width();
+    let wraps = matches!(ui.direction(), fabric_ui::Direction::Horizontal { wrap: true });
+    let row_start = ui.cursor().x <= ui.max_rect().min.x + 0.5;
+    if !wraps || row_start {
+        return left;
+    }
+    let size = ui.theme().text_size;
+    let need = ui.layout_text(term, size, None).size.x + 5.0 + ui.layout_text(value, size, None).size.x;
+    if need <= left { left } else { ui.max_rect().width() }
 }
 
 /// A list to choose from drawn in one of Web UI's colours (`theme`), named `label` for a screen reader: what `combo`
@@ -1054,11 +1097,21 @@ pub fn icon_buttons_width(ui: &mut Ui, texts: &[&str], gap: f32) -> f32 {
 /// rest of the row (the label above it when the row is under 400 points, as Web UI's container query has it),
 /// `hint` showing while it's empty, and its value drawn as dots when `secret`. Named by its label.
 pub fn text_field(ui: &mut Ui, label: &str, text: &mut String, hint: &str, secret: bool) -> Response {
+    let stacked = ui.available_width() < 400.0;
+    text_field_as(ui, label, text, hint, secret, stacked)
+}
+
+/// `text_field` with its label always above it, as fields side by side in a row are (lined up along their bottoms
+/// with the row's buttons).
+pub fn text_field_above(ui: &mut Ui, label: &str, text: &mut String, hint: &str, secret: bool) -> Response {
+    text_field_as(ui, label, text, hint, secret, true)
+}
+
+fn text_field_as(ui: &mut Ui, label: &str, text: &mut String, hint: &str, secret: bool, stacked: bool) -> Response {
     let t = ui.theme().clone();
     let size = (t.text_size * 0.9).round();
     let w = ui.available_width();
     let g = ui.layout_text(label, size, None);
-    let stacked = w < 400.0;
     let start = ui.cursor();
     let label_w = if stacked { w } else { (g.size.x + PADDING).min(w * 0.4) };
     let label_rect = if stacked { Rect::from_min_size(start, vec2(w, g.size.y)) } else { Rect::from_min_size(start, vec2(label_w, t.row_height)) };
@@ -1153,6 +1206,26 @@ mod tests {
         let (left, right) = (at(2), at(px - 3));
         assert!(left[0] > 230 && left[2] < 25 && left[3] == 255, "red at the left: {left:?}");
         assert!(right[2] > 230 && right[0] < 25 && right[3] == 255, "blue at the right: {right:?}");
+    }
+
+    /// A term at the end of a row that wraps, too wide for what's left of it, goes whole onto the next row (it was cut
+    /// to "…" there, as the Git Controller's Sync Status was, 2026-12-07).
+    #[test]
+    fn a_term_too_wide_for_the_rest_of_a_wrapping_row_goes_whole_onto_the_next() {
+        let whole = Rc::new(Cell::new(0.0f32));
+        let seen = whole.clone();
+        let mut harness = Harness::new(move |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let w = ui.available_width();
+                ui.allocate(vec2(w - 40.0, 10.0));
+                let size = ui.theme().text_size;
+                seen.set(ui.layout_text("Sync Status:", size, None).size.x + 5.0 + ui.layout_text("Up to date", size, None).size.x);
+                term(ui, "Sync Status:", "Up to date");
+            });
+        });
+        harness.step();
+        let node = harness.get(Role::Label, "Sync Status: Up to date");
+        assert!(node.rect.width() >= whole.get() - 0.5, "shown whole: {:?}, {}", node.rect, whole.get());
     }
 
     #[test]

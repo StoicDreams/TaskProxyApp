@@ -34,6 +34,11 @@ thread_local! {
     static DRAIN: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
+/// The areas' places in the window's list of them (`[header, nav, favorites, Tools, page]`).
+const NAV: usize = 1;
+const TOOLS: usize = 3;
+const PAGE: usize = 4;
+
 pub fn run(
     app: AppCtx,
     host: crate::host::NativeHost,
@@ -128,28 +133,38 @@ pub fn run(
     terminals.widget().set_hexpand(false);
     terminals.widget().set_no_show_all(true);
     columns.pack_start(terminals.widget(), false, false, 0);
-    // Shows, hides and moves the nav and the Tools drawer as the shell has them.
+    // Shows, hides and moves the nav and the Tools drawer as the shell has them. After a frame that had input in area
+    // `from` (its place in `[header, nav, favorites, Tools, page]`), or a message (None), the drawers shown draw again
+    // (but `from` itself): it may have changed what they show. Not after other frames (an animation's), or two areas
+    // would draw each other without end.
+    
+    let shown_nav = Rc::new(std::cell::Cell::new(true));
     let sync_terminals = Rc::new({
-        let (shell, terminals, nav, header, columns, rows, floating) = (shell.clone(), terminals.clone(), nav.clone(), header.clone(), columns.clone(), rows.clone(), floating.clone());
-        move || {
-            let Ok((open, nav_open, nav_right, tools_left, tools_w, nav_docked, tools_docked, nav_want)) = shell
-                .try_borrow()
-                .map(|shell| (shell.panel.is_some(), shell.nav_open, shell.nav_right, shell.tools_left, shell.tools_w, shell.nav_docked, shell.tools_docked, shell.nav_w))
-            else {
+        let (shell, terminals, nav, header, columns, rows, floating, shown_nav) = (shell.clone(), terminals.clone(), nav.clone(), header.clone(), columns.clone(), rows.clone(), floating.clone(), shown_nav.clone());
+        move |from: Option<usize>, changed: bool| {
+            let Ok((open, nav_open, nav_right, tools_left, tools_w, nav_docked, tools_docked, nav_want, tools_leaving, nav_leaving)) = shell.try_borrow().map(|shell| {
+                (shell.panel.is_some(), shell.nav_open, shell.nav_right, shell.tools_left, shell.tools_w, shell.nav_docked, shell.tools_docked, shell.nav_w, shell.drawer_leaving(1), shell.drawer_leaving(0))
+            }) else {
                 return;
             };
-            // Each drawer beside the page when docked, over it when not, at its side
-            for (widget, docked, right) in [(nav.widget().upcast_ref::<gtk::Widget>(), nav_docked, nav_right), (terminals.widget().upcast_ref::<gtk::Widget>(), tools_docked, !tools_left)] {
+            // Each drawer beside the page when docked, over it when not, at its side. Floating, its area is see-through
+            // where it doesn't draw, so the page shows around the drawer as it slides in and out
+            for (area, docked, right) in [(&nav, nav_docked, nav_right), (&terminals, tools_docked, !tools_left)] {
+                let widget = area.widget().upcast_ref::<gtk::Widget>();
                 let in_columns = widget.parent().is_some_and(|p| p == *columns.upcast_ref::<gtk::Widget>());
                 if docked && !in_columns {
                     floating.remove(widget);
                     columns.pack_start(widget, false, false, 0);
+                    area.set_clear_color(None);
                 } else if !docked && in_columns {
                     columns.remove(widget);
                     floating.add_overlay(widget);
+                    area.set_clear_color(Some(fabric_ui::Color::TRANSPARENT));
                 }
-                if !docked {
-                    widget.set_halign(if right { gtk::Align::End } else { gtk::Align::Start });
+                // (Only when they change: setting them asks GTK to lay the window out again, and draw it)
+                let side = if right { gtk::Align::End } else { gtk::Align::Start };
+                if !docked && (widget.halign() != side || widget.valign() != gtk::Align::Fill) {
+                    widget.set_halign(side);
                     widget.set_valign(gtk::Align::Fill);
                 }
             }
@@ -169,13 +184,17 @@ pub fn run(
             if terminals.widget().size_request().0 != tools_w.round() as i32 {
                 terminals.widget().set_size_request(tools_w.round() as i32, -1);
             }
-            if terminals.widget().is_visible() != open {
-                terminals.widget().set_visible(open);
+            // (Shown while a floating drawer slides out, too)
+            let tools_shown = open || tools_leaving;
+            if terminals.widget().is_visible() != tools_shown {
+                terminals.widget().set_visible(tools_shown);
             }
-            if nav.widget().is_visible() != nav_open {
-                nav.widget().set_visible(nav_open);
+            if nav.widget().is_visible() != (nav_open || nav_leaving) {
+                nav.widget().set_visible(nav_open || nav_leaving);
+            }
+            if nav_open != shown_nav.replace(nav_open) {
                 // (Its menu button shows while the nav doesn't)
-                header.widget().queue_draw();
+                header.redraw();
             }
             // Left to right, as `shell::layout` places them
             let mut order: Vec<&gtk::Widget> = Vec::new();
@@ -193,8 +212,11 @@ pub fn run(
                     columns.reorder_child(widget, at as i32);
                 }
             }
-            if open {
-                terminals.widget().queue_draw();
+            if changed && tools_shown && from != Some(TOOLS) {
+                terminals.redraw();
+            }
+            if changed && (nav_open || nav_leaving) && from != Some(NAV) {
+                nav.redraw();
             }
         }
     });
@@ -275,9 +297,11 @@ pub fn run(
     overlay.set_visible(true);
     let sync_views = Rc::new({
         let (native_page, sync_terminals) = (native_page.clone(), sync_terminals.clone());
-        move || {
-            sync_terminals();
-            native_page.widget().queue_draw();
+        move |from: Option<usize>, changed: bool| {
+            sync_terminals(from, changed);
+            if changed && from != Some(PAGE) {
+                native_page.redraw();
+            }
         }
     });
     // What the services, the page and the shell ask the window for.
@@ -307,11 +331,12 @@ pub fn run(
                     UiMessage::Paste(_) => {}
                 }
             }
+            // (Each drawn when its surface is next ready for a frame, however often asked)
             if redraw {
-                header.widget().queue_draw();
-                nav.widget().queue_draw();
-                favorites.widget().queue_draw();
-                sync_views();
+                header.redraw();
+                nav.redraw();
+                favorites.redraw();
+                sync_views(None, true);
             }
         }
     };
@@ -322,11 +347,12 @@ pub fn run(
     }
     // Once a frame is done, the Terminals panel shows or hides as the header's button left it.
     for (at, area) in [&header, &nav, &favorites, &terminals, &native_page].into_iter().enumerate() {
-        let (sync_views, sync_sites) = (sync_views.clone(), sync_sites.clone());
+        let (sync_views, sync_sites, this) = (sync_views.clone(), sync_sites.clone(), area.downgrade());
         area.on_output(move |_| {
-            sync_views();
+            let changed = this.upgrade().is_some_and(|a| a.last_frame_had_input());
+            sync_views(Some(at), changed);
             // (The native page's websites go where it drew them)
-            if at == 4 {
+            if at == PAGE {
                 sync_sites();
             }
         });

@@ -124,12 +124,14 @@ pub fn bar(ui: &mut Ui, title: &str, language: &str, copy_label: &str, more: imp
     r.clicked()
 }
 
-/// `code` in the theme's code box under a `bar`, in the code font, coloured by `tokens` (from `highlight`), each line
-/// wrapped where it's wider than the box when `wrap` (Web UI's `pre-wrap`), or left to run on.
+/// `code` in the theme's code box under a `bar`, in the code font, coloured by `tokens` (from `highlight`): all its
+/// lines one text (selected, copied and read by a screen reader as one block, 2026-12-07: each line was a text of its
+/// own), each line wrapped where it's wider than the box when `wrap` (Web UI's `pre-wrap`), or else the box scrolled
+/// sideways when the longest is wider.
 pub fn lines(ui: &mut Ui, code: &str, tokens: &LineTokens, wrap: bool) {
     let code_theme = ui.theme().code.clone();
     let font = ui.theme().code_font;
-    // (Its lines are made once for the code, its tokens and the theme's colours, not every frame)
+    // (Its text is made once for the code, its tokens and the theme's colours, not every frame)
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -146,9 +148,17 @@ pub fn lines(ui: &mut Ui, code: &str, tokens: &LineTokens, wrap: bool) {
         }
         made.entry(key).or_insert_with(|| std::rc::Rc::new(rich_lines(code, tokens, wrap, &code_theme, font))).clone()
     });
+    // (As wide as its longest line in the monospaced font, not laid out again each frame to know)
+    let advance = ui.layout_text_in("M", font, ui.theme().text_size, None).size.x;
+    let longest = code.split('\n').map(|l| l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()).max().unwrap_or(0);
+    let content_w = (longest + 1) as f32 * advance;
     ui.frame(code_theme.bg, 10.0, |ui| {
-        for rich in made.iter() {
-            ui.rich_label(rich);
+        if wrap {
+            ui.rich_label(&made);
+        } else {
+            ui.side_scroll_area("code", content_w, |ui| {
+                ui.rich_label(&made);
+            });
         }
     });
 }
@@ -161,19 +171,21 @@ thread_local! {
 
 thread_local! {
     /// Code blocks' lines as drawn, by what they're made from.
-    static MADE: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Vec<fabric_ui::widgets::RichText>>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static MADE: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<fabric_ui::widgets::RichText>>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// `code`'s lines, each coloured by its `tokens` in `font`.
-fn rich_lines(code: &str, tokens: &LineTokens, wrap: bool, code_theme: &fabric_ui::widgets::CodeTheme, font: fabric_ui::FontId) -> Vec<fabric_ui::widgets::RichText> {
+/// `code`'s lines as one text, each coloured by its `tokens` in `font`.
+fn rich_lines(code: &str, tokens: &LineTokens, wrap: bool, code_theme: &fabric_ui::widgets::CodeTheme, font: fabric_ui::FontId) -> fabric_ui::widgets::RichText {
     #[cfg(test)]
     LINES_MADE.with(|n| n.set(n.get() + 1));
     let all: Vec<&str> = if code.is_empty() { vec![""] } else { code.lines().collect() };
-    let mut out = Vec::with_capacity(all.len());
+    let mut rich = fabric_ui::widgets::RichText::new();
+    if !wrap {
+        rich = rich.no_wrap();
+    }
     for (n, line) in all.into_iter().enumerate() {
-        let mut rich = fabric_ui::widgets::RichText::new();
-        if !wrap {
-            rich = rich.no_wrap();
+        if n > 0 {
+            rich = rich.newline().font(font);
         }
         let utf16: Vec<u16> = line.encode_utf16().collect();
         let mut at = 0usize;
@@ -186,12 +198,35 @@ fn rich_lines(code: &str, tokens: &LineTokens, wrap: bool, code_theme: &fabric_u
         if at < utf16.len() {
             rich = rich.text(String::from_utf16_lossy(&utf16[at..])).color(code_theme.text).font(font);
         }
-        if line.is_empty() {
-            rich = rich.text(" ").font(font);
-        }
-        out.push(rich);
     }
-    out
+    rich
+}
+
+/// The name a code block of `language` is highlighted as (its extension saying the language): PowerShell's names as
+/// `.ps1`, and a language's name as the extension its files have (`rust` as `.rs`), since the highlighter knows
+/// languages by their files' extensions (2026-12-07: a ```` ```rust ```` block was plain).
+pub fn block_path(language: &str) -> String {
+    let language = language.trim().to_lowercase();
+    let ext = match language.as_str() {
+        "pwsh" | "powershell" | "ps" | "ps1" => "ps1",
+        "rust" => "rs",
+        "python" | "py" => "py",
+        "javascript" | "js" | "node" => "js",
+        "typescript" | "ts" => "ts",
+        "bash" | "shell" | "sh" | "zsh" | "console" => "sh",
+        "csharp" | "c#" | "cs" => "cs",
+        "fsharp" | "f#" => "fs",
+        "cpp" | "c++" => "cpp",
+        "golang" | "go" => "go",
+        "ruby" | "rb" => "rb",
+        "kotlin" | "kt" => "kt",
+        "markdown" | "md" => "md",
+        "yaml" | "yml" => "yaml",
+        "dockerfile" | "docker" => "Dockerfile",
+        "" => "txt",
+        other => return format!("block.{other}"),
+    };
+    format!("block.{ext}")
 }
 
 #[cfg(test)]

@@ -76,40 +76,82 @@ fn closing(text: &str, name: &str, from: usize) -> Option<(usize, usize)> {
     }
 }
 
+/// How markdown is read: Web UI's way (each line a paragraph of its own, as it makes a `<p>` of each, web and mail
+/// links only) for the app's pages and help, or a file's (CommonMark's paragraphs, front matter at its start, links
+/// relative to `base` too).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Reading<'a> {
+    /// A paragraph's lines joined, as CommonMark reads them (rather than each a paragraph, as Web UI does).
+    pub joined: bool,
+    /// Front matter at the very start read as such (shown as a small table of its fields with values).
+    pub front_matter: bool,
+    /// Where a file's relative links are from (`taskproxy-file:///path`): links to the project's files.
+    pub base: Option<&'a str>,
+}
+
+impl Reading<'_> {
+    /// Web UI's markdown: the app's pages, its help, and a page's segments.
+    pub const WEB: Reading<'static> = Reading { joined: false, front_matter: false, base: None };
+}
+
+/// The schemes a markdown file's links may have: the web's, mail, and the project's files.
+const FILE_SCHEMES: [&str; 4] = ["https", "http", "mailto", "taskproxy-file"];
+
 /// Markdown drawn as the app's pages draw it, as Web UI's markdown is: each line a paragraph of its own, paragraphs
-/// `PARAGRAPH_GAP` apart, quotes beside a bar of their theme's colour, tables with a header row in the info colour,
-/// and inline code on Web UI's code colours. Text is the theme's text colour, headings and links too (links
-/// underlined): Erik's rule (2026-12-06) is black or white text, never a decorative colour. A link clicked in it.
+/// `PARAGRAPH_GAP` apart, headings by level with room above them, code blocks highlighted with Copy, lists with their
+/// markers beside their items, quotes beside a bar of their theme's colour, tables with a header row in the info
+/// colour, and inline code on Web UI's code colours. Text is the theme's text colour, headings and links too (links
+/// underlined): Erik's rule (2026-12-06) is black or white text, never a decorative colour. HTML comments and tags
+/// show only their text. Drawn by Fabric UI's `markdown_view`, the one markdown renderer. A link clicked in it.
 pub fn markdown_ui(ui: &mut Ui, text: &str) -> Option<String> {
-    let mut clicked = None;
-    let blocks = parsed(text);
-    markdown_blocks_ui(ui, &blocks, None, &mut clicked);
-    clicked
+    markdown_read_ui(ui, text, Reading::WEB)
+}
+
+/// Markdown read as `reading` says, drawn as `markdown_ui` draws it. A link clicked in it.
+pub fn markdown_read_ui(ui: &mut Ui, text: &str, reading: Reading) -> Option<String> {
+    let blocks = parsed(text, reading);
+    let style = web_style(ui, reading.front_matter);
+    ui.markdown_view(&blocks, &style, &mut CodeBlocks)
 }
 
 /// How many texts' markdown is kept read, before all are let go.
 const MOST_PARSED: usize = 2048;
 
+/// Markdown read, kept by a hash of how it was read and its text, with the text to be sure.
+type Parsed = HashMap<u64, (String, std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>>)>;
+
 thread_local! {
     /// Markdown read, by its text: drawn every frame, it's read once (2026-12-06: a long page's segments were read
     /// again each frame).
-    static PARSED: RefCell<HashMap<String, std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>>>> = RefCell::new(HashMap::new());
+    static PARSED: RefCell<Parsed> = RefCell::new(HashMap::new());
 }
 
-/// `text`'s markdown blocks, read once for it.
-fn parsed(text: &str) -> std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>> {
+/// `text`'s markdown blocks, read once for it as `reading` says.
+fn parsed(text: &str, reading: Reading) -> std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (reading, text).hash(&mut h);
+    let key = h.finish();
     PARSED.with(|kept| {
         let mut kept = kept.borrow_mut();
-        if let Some(blocks) = kept.get(text) {
+        if let Some((kept_text, blocks)) = kept.get(&key)
+            && kept_text == text
+        {
             return blocks.clone();
         }
         if kept.len() >= MOST_PARSED {
             kept.clear();
         }
-        let blocks = std::rc::Rc::new(fabric_ui::widgets::markdown_blocks(text, &options()));
+        let links = match reading.base {
+            Some(base) => fabric_ui::widgets::MarkdownLinks { base: Some(base), schemes: &FILE_SCHEMES },
+            None => fabric_ui::widgets::MarkdownLinks::default(),
+        };
+        let line_breaks = if reading.joined { fabric_ui::widgets::LineBreaks::Joined } else { fabric_ui::widgets::LineBreaks::Paragraphs };
+        let options = fabric_ui::widgets::MarkdownOptions { links, line_breaks, front_matter: reading.front_matter };
+        let blocks = std::rc::Rc::new(fabric_ui::widgets::markdown_blocks(text, &options));
         #[cfg(test)]
         MARKDOWN_READ.with(|n| n.set(n.get() + 1));
-        kept.insert(text.to_string(), blocks.clone());
+        kept.insert(key, (text.to_string(), blocks.clone()));
         blocks
     })
 }
@@ -129,176 +171,77 @@ const HEADING_EMS: [f32; 6] = [2.0, 1.6, 1.3, 1.15, 1.05, 1.0];
 /// The theme of a quote with none of its own (`> [success] ...` names one), as Web UI's markdown has it.
 const QUOTE_THEME: &str = "info";
 
-/// How Web UI's markdown is read: each line is a paragraph (it makes a `<p>` of each line).
-fn options() -> fabric_ui::widgets::MarkdownOptions<'static> {
-    fabric_ui::widgets::MarkdownOptions { line_breaks: fabric_ui::widgets::LineBreaks::Paragraphs, ..Default::default() }
-}
-
-/// Draws `blocks`, `quote` the theme of the quote they're in.
-fn markdown_blocks_ui(ui: &mut Ui, blocks: &[fabric_ui::widgets::MarkdownBlock], quote: Option<&str>, clicked: &mut Option<String>) {
-    use fabric_ui::widgets::MarkdownBlock;
-    let gap = (ui.theme().text_size * PARAGRAPH_GAP - ui.theme().item_spacing.y).max(0.0);
-    for (k, block) in blocks.iter().enumerate() {
-        if k > 0 {
-            ui.add_space(gap);
-        }
-        let rich = match block {
-            MarkdownBlock::Heading { level, text } => segment_heading(ui, text, *level),
-            // (Code in a quote is on the quote's colour, as Web UI's `[theme] code` is, and elsewhere on the subtle code
-            // background)
-            MarkdownBlock::Text(text) => web_text(ui, text, quote),
-            MarkdownBlock::Quote(inner) => {
-                quote_ui(ui, QUOTE_THEME, |ui| markdown_blocks_ui(ui, inner, Some(QUOTE_THEME), clicked));
-                continue;
-            }
-            MarkdownBlock::Table { header, align, rows } => {
-                // (A table is `theme="info"`, so its code is on that colour, or on its quote's)
-                table_ui(ui, header, align, rows, quote.unwrap_or("info"), clicked);
-                continue;
-            }
-        };
-        if let Some(url) = ui.rich_label(&rich).clicked_link {
-            *clicked = Some(url);
-        }
+/// Web UI's look for markdown: headings bold at its sizes, in the theme's heading font (and capitals) to h4 as
+/// `--font-family-display` is, in the text's colour (`color: inherit`); links in the text's colour, underlined; a
+/// quote's bar in the info colour on a faint shade; tables `theme="info"`, so their header row is the info colour;
+/// and code inside something with a theme on that colour in the colour drawn on it (`[theme] code`), elsewhere on the
+/// theme's subtle code background (2026-12-06: it was always on the info colour, which reads as selected text).
+fn web_style(ui: &Ui, front_matter: bool) -> fabric_ui::widgets::MarkdownStyle {
+    let info = crate::widgets::color(ui, QUOTE_THEME).unwrap_or(ui.theme().accent);
+    let ink = crate::widgets::offset(ui, QUOTE_THEME).unwrap_or(ui.theme().strong_text);
+    fabric_ui::widgets::MarkdownStyle {
+        heading_ems: HEADING_EMS,
+        display_headings: 4,
+        headings_in_text_color: true,
+        heading_rules: 0,
+        block_gap: PARAGRAPH_GAP,
+        heading_gap: 0.5,
+        item_gap: 0.25,
+        links_in_text_color: true,
+        quote_bar: Some(info),
+        quote_bg: Some(ui.theme().text.alpha(0.06)),
+        quote_weak: false,
+        quote_code: Some((info, ink)),
+        table_code: Some((info, ink)),
+        table_head: Some((info, ink)),
+        front_matter,
+        selectable: false,
     }
 }
 
-/// A heading as Web UI draws one in a segment: bold, its level's size, in the theme's heading font (and capitals) to
-/// h4 as `--font-family-display` is, and in the text's colour (`color: inherit`).
-fn segment_heading(ui: &Ui, text: &fabric_ui::RichText, level: u32) -> fabric_ui::RichText {
-    let theme = ui.theme();
-    let size = theme.text_size * HEADING_EMS[(level.clamp(1, 6) - 1) as usize];
-    let display = level <= 4;
-    let mut rich = text.clone();
-    for span in &mut rich.spans {
-        span.size = Some(span.size.unwrap_or(size));
-        span.weight = Some(span.weight.unwrap_or(700));
-        if display && !span.code {
-            span.font = span.font.or(theme.heading_font);
-            if theme.heading_caps {
-                span.text = span.text.to_uppercase();
-            }
-        }
-        span.color = Some(span.color.unwrap_or(theme.text));
-        span.underline |= span.link.is_some();
+/// Code blocks in markdown drawn as pages draw theirs (Web UI's `webui-code`): a bar in the info colour with Copy
+/// and the language, over the code in the theme's code box, highlighted by its language off the window's thread.
+struct CodeBlocks;
+
+impl fabric_ui::widgets::MarkdownHooks for CodeBlocks {
+    fn code_block(&mut self, ui: &mut Ui, language: &str, code: &str) -> bool {
+        code_ui(ui, language, code);
+        true
     }
-    rich
 }
 
-/// `text` with its links in the text's colour, underlined, and its code as Web UI's `code`: inside an element with a
-/// `theme`, on that colour in the colour drawn on it (`[theme] code`); otherwise on the theme's subtle code background
-/// in the text's colour (2026-12-06: it was always on the info colour, which reads as selected text).
-fn web_text(ui: &Ui, text: &fabric_ui::RichText, theme: Option<&str>) -> fabric_ui::RichText {
-    let (bg, ink) = theme.map(|t| (crate::widgets::color(ui, t), crate::widgets::offset(ui, t))).unwrap_or((None, None));
-    let color = ui.theme().text;
-    let mut rich = text.clone();
-    for span in rich.spans.iter_mut() {
-        if span.code {
-            span.background = span.background.or(bg);
-            span.color = span.color.or(ink);
-        } else if span.link.is_some() {
-            span.color = span.color.or(Some(color));
-            span.underline = true;
-        }
+/// A code block of `language` as pages draw one, with Copy and no Run: a bar in the info colour with Copy and the
+/// language, over the code, highlighted off the window's thread (plain until it is).
+pub fn code_ui(ui: &mut Ui, language: &str, code: &str) {
+    let language = language.to_lowercase();
+    if crate::code_block::bar(ui, "", &language, "Copy code", |_| {}) {
+        ui.copy_text(code);
     }
-    rich
-}
-
-/// A table as Web UI draws markdown's (`<table theme="info">`): its header row in the info colour, its text the colour
-/// drawn on that and bold, every row `var(--padding) calc(1.5 * var(--padding))` inside its cells with a line under
-/// it, every other row faintly shaded, and each column as wide as its widest cell (narrowed in proportion, its text
-/// wrapping, when the table is wider than the space), its cells aligned as the line under the header says.
-fn table_ui(ui: &mut Ui, header: &[fabric_ui::RichText], align: &[fabric_ui::widgets::ColumnAlign], rows: &[Vec<fabric_ui::RichText>], code: &str, clicked: &mut Option<String>) {
-    use fabric_ui::widgets::ColumnAlign;
-    let theme = ui.theme().clone();
-    let (pad_x, pad_y) = (theme.text_size * 0.75, theme.text_size * 0.5);
-    let cols = header.len().max(1);
-    let spacing = theme.item_spacing.x;
-    let natural: Vec<f32> = (0..cols)
-        .map(|c| {
-            std::iter::once(header).chain(rows.iter().map(Vec::as_slice)).filter_map(|row| row.get(c)).map(|cell| cell_width(ui, cell)).fold(0.0, f32::max)
-        })
-        .collect();
-    let room = (ui.available_width() - spacing * (cols - 1) as f32 - pad_x * 2.0 * cols as f32).max(cols as f32 * 24.0);
-    let total: f32 = natural.iter().sum();
-    let scale = if total > room { room / total } else { 1.0 };
-    let widths: Vec<f32> = natural.iter().map(|w| (w * scale).max(24.0) + pad_x * 2.0).collect();
-    let table_w: f32 = widths.iter().sum::<f32>() + spacing * (cols - 1) as f32;
-    let (head_bg, head_ink) = (crate::widgets::color(ui, "info").unwrap_or(theme.accent), crate::widgets::offset(ui, "info").unwrap_or(theme.strong_text));
-    let line = theme.separator;
-    let item_y = theme.item_spacing.y;
-    for (r, row) in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)).enumerate() {
-        let bg = match r {
-            0 => head_bg,
-            r if r % 2 == 0 => theme.text.alpha(0.04),
-            _ => fabric_ui::Color::TRANSPARENT,
-        };
-        let (_, rect) = ui.push_id(("row", r), |ui| {
-            ui.vertical_sized(table_w, |ui| {
-                ui.frame(bg, 0.0, |ui| {
-                    ui.horizontal(|ui| {
-                        for (c, width) in widths.iter().enumerate() {
-                            ui.vertical_sized(*width, |ui| {
-                                // (The column's whole width, whatever its cell holds)
-                                ui.allocate(fabric_ui::vec2(*width, 0.0));
-                                ui.add_space(pad_y - item_y);
-                                let Some(cell) = row.get(c) else { return };
-                                let mut rich = web_text(ui, cell, Some(code));
-                                if r == 0 {
-                                    for span in rich.spans.iter_mut().filter(|s| !s.code) {
-                                        span.color = Some(head_ink);
-                                        span.weight = Some(span.weight.unwrap_or(700));
-                                    }
-                                }
-                                let inner = width - pad_x * 2.0;
-                                let shown = cell_width(ui, cell);
-                                let lead = match align.get(c).copied().unwrap_or_default() {
-                                    ColumnAlign::Center => ((inner - shown) / 2.0).max(0.0),
-                                    ColumnAlign::Right => (inner - shown).max(0.0),
-                                    _ => 0.0,
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.add_space(pad_x + lead);
-                                    ui.vertical_sized(inner - lead, |ui| {
-                                        if let Some(url) = ui.rich_label(&rich).clicked_link {
-                                            *clicked = Some(url);
-                                        }
-                                    });
-                                });
-                                ui.add_space(pad_y - item_y);
-                            });
-                        }
-                    });
-                })
-            })
-        });
-        // (A line under each row)
-        ui.paint_rect(fabric_ui::Rect::from_min_size(fabric_ui::vec2(rect.min.x, rect.max.y - 1.0), fabric_ui::vec2(rect.width(), 1.0)), line, 0.0);
-        ui.add_space(-item_y);
-    }
-    ui.add_space(item_y);
-}
-
-/// About how wide `cell` is on one line: each span in its font (code in the code font), a little more for bold text
-/// and code's boxes.
-fn cell_width(ui: &mut Ui, cell: &fabric_ui::RichText) -> f32 {
-    let (size, code) = (ui.theme().text_size, ui.theme().code_font);
-    cell.spans.iter().map(|s| ui.layout_text_in(&s.text, if s.code { code } else { s.font.unwrap_or(fabric_ui::FontId::DEFAULT) }, s.size.unwrap_or(size), None).size.x + if s.code { size * 0.5 } else { 0.0 }).sum::<f32>() * 1.08
-}
-
-/// A quote as Web UI's `webui-quote` draws one: a bar of its `theme`'s colour (`calc(2 * var(--padding))` wide) down
-/// its left, and what `f` draws beside it, `var(--padding)` inside.
-fn quote_ui(ui: &mut Ui, theme: &str, f: impl FnOnce(&mut Ui)) {
-    let bar = crate::widgets::color(ui, theme).unwrap_or(ui.theme().accent);
-    let (bg, pad) = (ui.theme().text.alpha(0.06), ui.theme().text_size * 0.5);
-    let bar_w = pad * 2.0;
-    let (_, frame) = ui.frame(bg, pad, |ui| {
-        ui.horizontal(|ui| {
-            ui.add_space(bar_w);
-            ui.vertical(f);
-        });
+    let path = crate::code_block::block_path(&language);
+    HIGHLIGHTS.with(|h| {
+        let mut h = h.borrow_mut();
+        let h = h.get_or_insert_with(|| crate::code_block::Highlights::new(Arc::new(wake_all)));
+        crate::code_block::lines(ui, code, h.tokens(&path, code), false);
     });
-    ui.paint_rect(fabric_ui::Rect::from_min_size(frame.min, fabric_ui::vec2(bar_w, frame.height())), bar, 0.0);
+}
+
+thread_local! {
+    /// Code blocks' highlighting in markdown, done off the window's thread.
+    static HIGHLIGHTS: RefCell<Option<crate::code_block::Highlights>> = const { RefCell::new(None) };
+}
+
+/// Wakes every window that asked to be (`init`): something they draw is ready.
+fn wake_all() {
+    let wakes = LOADER.lock().map(|loader| loader.wakes.clone()).unwrap_or_default();
+    for wake in wakes {
+        wake();
+    }
+}
+
+/// Whether every code block drawn in markdown on this thread is highlighted, for tests.
+#[cfg(test)]
+pub fn highlighted() -> bool {
+    HIGHLIGHTS.with(|h| h.borrow_mut().as_mut().is_none_or(crate::code_block::Highlights::ready))
 }
 
 /// The elements read as blocks of their own.
@@ -306,6 +249,7 @@ const ELEMENTS: [&str; 7] = ["webui-tabs", "webui-alert", "webui-page-segment", 
 
 /// Reads a file into blocks.
 pub fn parse(text: &str) -> Vec<Block> {
+    let fenced = fences(text);
     let mut out = Vec::new();
     let mut rest = 0;
     let mut markdown = String::new();
@@ -317,12 +261,11 @@ pub fn parse(text: &str) -> Vec<Block> {
         markdown.clear();
     };
     while rest < text.len() {
-        // The next of the elements read on their own
+        // The next of the elements read on their own, not in fenced code (an example of one is code, 2026-12-07)
         let next = ELEMENTS
             .iter()
-            .filter_map(|name| text[rest..].find(&format!("<{name}")).map(|i| (i + rest, name.to_string())))
-            .chain(text[rest..].find("<app-").map(|i| {
-                let at = i + rest;
+            .filter_map(|name| find_outside(text, rest, &format!("<{name}"), &fenced).map(|i| (i, name.to_string())))
+            .chain(find_outside(text, rest, "<app-", &fenced).map(|at| {
                 let name: String = text[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
                 (at, name)
             }))
@@ -365,6 +308,50 @@ pub fn parse(text: &str) -> Vec<Block> {
     }
     flush(&mut markdown, &mut out);
     out
+}
+
+/// The byte ranges of `text`'s fenced code blocks (from the fence's line to the end of its closing one, or the
+/// text's end).
+fn fences(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut open: Option<(usize, char, usize)> = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        let run = |mark: char| t.chars().take_while(|c| *c == mark).count();
+        match open {
+            Some((start, mark, len)) => {
+                if run(mark) >= len && t[run(mark)..].trim().is_empty() {
+                    out.push((start, at + line.len()));
+                    open = None;
+                }
+            }
+            None => {
+                for mark in ['`', '~'] {
+                    if run(mark) >= 3 && line.len() - t.len() < 4 {
+                        open = Some((at, mark, run(mark)));
+                    }
+                }
+            }
+        }
+        at += line.len();
+    }
+    if let Some((start, _, _)) = open {
+        out.push((start, text.len()));
+    }
+    out
+}
+
+/// Where `pat` is next in `text` from byte `from`, outside the `fenced` ranges.
+fn find_outside(text: &str, from: usize, pat: &str, fenced: &[(usize, usize)]) -> Option<usize> {
+    let mut at = from;
+    loop {
+        let found = text[at..].find(pat)? + at;
+        match fenced.iter().find(|(a, b)| (*a..*b).contains(&found)) {
+            Some((_, end)) => at = *end,
+            None => return Some(found),
+        }
+    }
 }
 
 /// A `<webui-tabs>`'s tabs: each `<webui-button slot="tabs">`'s text, and the `<webui-content slot="content">` after it.
@@ -450,9 +437,44 @@ thread_local! {
 
 /// Draws `blocks` as `ui` does, the app's components in them drawn by `component` (given each one's name).
 pub fn ui_with(ui: &mut Ui, file: &str, blocks: &[Block], component: &mut dyn FnMut(&mut Ui, &str)) -> Option<String> {
+    read_ui(ui, file, blocks, Reading::WEB, component)
+}
+
+/// Draws `blocks` as `ui_with` does, their markdown read as `reading` says (front matter only at their start).
+pub fn read_ui(ui: &mut Ui, file: &str, blocks: &[Block], reading: Reading, component: &mut dyn FnMut(&mut Ui, &str)) -> Option<String> {
     let mut counter = 0;
-    draw(ui, file, blocks, &mut counter, component);
+    draw(ui, file, blocks, &mut counter, component, reading);
     CLICKED.with(|c| c.borrow_mut().take())
+}
+
+thread_local! {
+    /// Texts read into blocks (`parse`), by their text, for what's drawn every frame from a text that changes (a
+    /// file's preview, a page's segments).
+    static BLOCKS: RefCell<HashMap<String, std::rc::Rc<Vec<Block>>>> = RefCell::new(HashMap::new());
+}
+
+/// `text` read into blocks once (`parse`), kept by its text.
+pub fn parsed_blocks(text: &str) -> std::rc::Rc<Vec<Block>> {
+    BLOCKS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if let Some(blocks) = kept.get(text) {
+            return blocks.clone();
+        }
+        if kept.len() >= MOST_PARSED {
+            kept.clear();
+        }
+        let blocks = std::rc::Rc::new(parse(text));
+        kept.insert(text.to_string(), blocks.clone());
+        blocks
+    })
+}
+
+/// Markdown with Web UI's elements in it (`parse`), as a page's prose or a file holds it, drawn as `read_ui` draws
+/// it, read once for its text: the app's own components (`<app-files>`), which only the app's screens draw, show
+/// nothing. `file` names its tabs chosen. A link clicked in it.
+pub fn prose_ui(ui: &mut Ui, file: &str, text: &str, reading: Reading) -> Option<String> {
+    let blocks = parsed_blocks(text);
+    read_ui(ui, file, &blocks, reading, &mut |_, _| {})
 }
 
 /// Draws `blocks`, `file` naming them for the tabs chosen. A link clicked in them, for the caller to follow.
@@ -461,11 +483,14 @@ pub fn ui(ui: &mut Ui, file: &str, blocks: &[Block]) -> Option<String> {
 }
 
 /// Draws `blocks`, `counter` numbering their tabs.
-fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, component: &mut dyn FnMut(&mut Ui, &str)) {
-    for block in blocks {
+fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, component: &mut dyn FnMut(&mut Ui, &str), reading: Reading) {
+    let inner_reading = Reading { front_matter: false, ..reading };
+    for (k, block) in blocks.iter().enumerate() {
+        // (Front matter only at the very start)
+        let reading = if k == 0 { reading } else { inner_reading };
         match block {
             Block::Markdown(text) => {
-                if let Some(url) = markdown_ui(ui, text) {
+                if let Some(url) = ui.push_id(("markdown", k), |ui| markdown_read_ui(ui, text, reading)) {
                     CLICKED.with(|c| *c.borrow_mut() = Some(url));
                 }
             }
@@ -475,17 +500,17 @@ fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, componen
             Block::Quote { variant, text } => crate::widgets::quote(ui, text, variant),
             Block::Segment(inner) => {
                 // (A webui-page-segment: the theme's segment look, see-through)
-                ui.segment(12.0, |ui| draw(ui, file, inner, counter, component));
+                ui.segment(12.0, |ui| draw(ui, file, inner, counter, component, inner_reading));
             }
             Block::Data { .. } | Block::Help { .. } => {}
             Block::Component(name) => component(ui, name),
             // (The app's own file, for an address in it)
             Block::Remote(url) if !url.starts_with("https://") => {
                 let inner = app_file(url);
-                draw(ui, url, &inner, &mut 0, component);
+                draw(ui, url, &inner, &mut 0, component, Reading::WEB);
             }
             Block::Remote(url) => match remote(url) {
-                Some(Ok(inner)) => draw(ui, url, &inner, &mut 0, component),
+                Some(Ok(inner)) => draw(ui, url, &inner, &mut 0, component, Reading::WEB),
                 Some(Err(err)) => {
                     crate::widgets::alert(ui, &err, "warning", false);
                 }
@@ -504,7 +529,7 @@ fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, componen
                     CHOSEN.with(|c| c.borrow_mut().insert(key, chosen));
                 }
                 if let Some((_, inner)) = tabs.get(chosen) {
-                    draw(ui, file, inner, counter, component);
+                    draw(ui, file, inner, counter, component, inner_reading);
                 }
             }
         }
@@ -602,29 +627,16 @@ mod tests {
     /// theme (a quote, a table), whose colour it takes. It was always on the info colour, which reads as selected text.
     #[test]
     fn code_takes_a_colour_only_inside_something_with_a_theme() {
-        use fabric_ui::widgets::MarkdownBlock;
         let mut harness = fabric_ui::Harness::new_state(
-            |ui, seen: &mut Vec<(bool, bool)>| {
-                seen.clear();
-                for block in parsed("Run `cargo test` now.
-
-```
-let a = 1;
-```").iter() {
-                    if let MarkdownBlock::Text(text) = block {
-                        for theme in [None, Some("info")] {
-                            let code: Vec<_> = web_text(ui, text, theme).spans.into_iter().filter(|s| s.code).collect();
-                            assert!(!code.is_empty());
-                            seen.push((theme.is_some(), code.iter().all(|s| s.background.is_none() && s.color.is_none())));
-                        }
-                    }
-                }
+            |ui, seen: &mut Option<(bool, bool)>| {
+                let style = web_style(ui, false);
+                let info = crate::widgets::color(ui, "info");
+                *seen = Some((style.quote_code.map(|c| c.0) == info, style.table_code.map(|c| c.0) == info));
             },
-            Vec::new(),
+            None,
         );
         harness.step();
-        // (Left to the theme's code background and the text's colour, only where nothing gives it a theme)
-        assert_eq!(harness.state(), &vec![(false, true), (true, false), (false, true), (true, false)]);
+        assert_eq!(harness.state(), &Some((true, true)));
     }
 
     /// A page's text is selected with the mouse as a web page's is, from its heading across its paragraphs and list

@@ -260,8 +260,8 @@ aws-lc-sys
   Texts: [43] LICENSE
 
 base64
-  Licence: MIT/Apache-2.0; MIT OR Apache-2.0
-  By: Alice Maz <alice@alicemaz.com>, Marshall Pierce <marshall@mpierce.org>
+  Licence: MIT OR Apache-2.0; MIT/Apache-2.0
+  By: Marshall Pierce <marshall@mpierce.org>, Alice Maz <alice@alicemaz.com>
   Source: https://github.com/marshallpierce/rust-base64
   Texts: [2] LICENSE-APACHE, [44] LICENSE-MIT, [45] LICENSE-MIT
 
@@ -287,10 +287,10 @@ bit-vec
   Licence: Apache-2.0 OR MIT
   By: Alexis Beingessner <a.beingessner@gmail.com>
   Source: https://github.com/contain-rs/bit-vec
-  Texts: [48] LICENSE-APACHE, [50] LICENSE-MIT
+  Texts: [48] LICENSE-APACHE, [49] LICENSE-MIT
 
 bitflags
-  Licence: MIT/Apache-2.0; MIT OR Apache-2.0
+  Licence: MIT OR Apache-2.0; MIT/Apache-2.0
   By: The Rust Project Developers
   Source: https://github.com/bitflags/bitflags
   Texts: [2] LICENSE-APACHE, [51] LICENSE-MIT
@@ -305,7 +305,7 @@ block-padding
   Licence: MIT OR Apache-2.0
   By: RustCrypto Developers
   Source: https://github.com/RustCrypto/utils
-  Texts: [7] LICENSE-APACHE, [52] LICENSE-MIT, [53] LICENSE-MIT
+  Texts: [7] LICENSE-APACHE, [53] LICENSE-MIT, [52] LICENSE-MIT
 
 block2
   Licence: MIT
@@ -547,7 +547,7 @@ cpufeatures
   Licence: MIT OR Apache-2.0
   By: RustCrypto Developers
   Source: https://github.com/RustCrypto/utils
-  Texts: [7] LICENSE-APACHE, [80] LICENSE-MIT, [89] LICENSE-MIT
+  Texts: [7] LICENSE-APACHE, [89] LICENSE-MIT, [80] LICENSE-MIT
 
 cranelift-assembler-x64
   Licence: Apache-2.0 WITH LLVM-exception
@@ -884,7 +884,7 @@ either
 
 embedded-io
   Licence: MIT OR Apache-2.0
-  Source: https://github.com/rust-embedded/embedded-hal, https://github.com/embassy-rs/embedded-io
+  Source: https://github.com/embassy-rs/embedded-io, https://github.com/rust-embedded/embedded-hal
   Texts: [2] LICENSE-APACHE, [129] LICENSE-MIT, [130] LICENSE-MIT
 
 emojis
@@ -1067,6 +1067,11 @@ fabric_shape
   Source: https://github.com/Wyrdloom/FabricUI
   Texts: [31] LICENSE-APACHE, [143] LICENSE-MIT, [145] LICENSE-UNICODE
 
+fabric_system_codecs
+  Licence: MIT OR Apache-2.0
+  Source: https://github.com/Wyrdloom/FabricMedia
+  Texts: [31] LICENSE-APACHE, [143] LICENSE-MIT
+
 fabric_text
   Licence: (MIT OR Apache-2.0) AND OFL-1.1
   Source: https://github.com/Wyrdloom/FabricUI
@@ -1150,7 +1155,7 @@ filedescriptor
   Texts: [154] LICENSE.md
 
 fixedbitset
-  Licence: MIT/Apache-2.0; MIT OR Apache-2.0
+  Licence: MIT OR Apache-2.0; MIT/Apache-2.0
   By: bluss
   Source: https://github.com/petgraph/fixedbitset
   Texts: [2] LICENSE-APACHE, [155] LICENSE-MIT
@@ -1495,7 +1500,7 @@ hmac
   Licence: MIT OR Apache-2.0
   By: RustCrypto Developers
   Source: https://github.com/RustCrypto/MACs
-  Texts: [7] LICENSE-APACHE, [114] LICENSE-MIT
+  Texts: [7] LICENSE-APACHE, [113] LICENSE-MIT
 
 home
   Licence: MIT OR Apache-2.0
@@ -2191,7 +2196,7 @@ objc-sys
 
 objc2
   Licence: MIT
-  By: Steven Sheldon, Mads Marquart <mads@marquart.dk>
+  By: Mads Marquart <mads@marquart.dk>, Steven Sheldon
   Source: https://github.com/madsmtm/objc2
   Texts: [39] the standard MIT text
 
@@ -2288,9 +2293,9 @@ objc2-symbols
   Texts: [39] the standard MIT text
 
 objc2-ui-kit
-  Licence: Zlib OR Apache-2.0 OR MIT; MIT
+  Licence: MIT; Zlib OR Apache-2.0 OR MIT
   Source: https://github.com/madsmtm/objc2
-  Texts: [119] the standard Zlib text, [31] the standard Apache-2.0 text, [39] the standard MIT text
+  Texts: [39] the standard MIT text, [119] the standard Zlib text, [31] the standard Apache-2.0 text
 
 objc2-uniform-type-identifiers
   Licence: MIT
@@ -2721,14 +2726,14 @@ rand_chacha
 rand_core
   Licence: MIT OR Apache-2.0
   By: The Rand Project Developers, The Rust Project Developers
-  Source: https://github.com/rust-random/rand_core, https://github.com/rust-random/rand
-  Texts: [286] COPYRIGHT, [287] LICENSE-APACHE, [288] LICENSE-MIT, [283] COPYRIGHT, [285] LICENSE-MIT
+  Source: https://github.com/rust-random/rand, https://github.com/rust-random/rand_core
+  Texts: [283] COPYRIGHT, [286] LICENSE-APACHE, [285] LICENSE-MIT, [287] COPYRIGHT, [288] LICENSE-MIT
 
 rand_pcg
   Licence: MIT OR Apache-2.0
   By: The Rand Project Developers
   Source: https://github.com/rust-random/rngs
-  Texts: [283] COPYRIGHT, [287] LICENSE-APACHE, [289] LICENSE-MIT
+  Texts: [283] COPYRIGHT, [286] LICENSE-APACHE, [289] LICENSE-MIT
 
 range-alloc
   Licence: MIT OR Apache-2.0
@@ -2772,7 +2777,7 @@ rayon-core
 redox_syscall
   Licence: MIT
   By: Jeremy Soller <jackpot51@gmail.com>
-  Source: https://gitlab.redox-os.org/redox-os/kernel, https://gitlab.redox-os.org/redox-os/syscall
+  Source: https://gitlab.redox-os.org/redox-os/syscall, https://gitlab.redox-os.org/redox-os/kernel
   Texts: [295] LICENSE
 
 redox_users
@@ -2847,10 +2852,10 @@ rustc-demangle
   Texts: [2] LICENSE-APACHE, [67] LICENSE-MIT
 
 rustc-hash
-  Licence: Apache-2.0 OR MIT; Apache-2.0/MIT
+  Licence: Apache-2.0/MIT; Apache-2.0 OR MIT
   By: The Rust Project Developers
-  Source: https://github.com/rust-lang/rustc-hash, https://github.com/rust-lang-nursery/rustc-hash
-  Texts: [17] LICENSE-APACHE, [6] LICENSE-MIT, [2] LICENSE-APACHE
+  Source: https://github.com/rust-lang-nursery/rustc-hash, https://github.com/rust-lang/rustc-hash
+  Texts: [2] LICENSE-APACHE, [6] LICENSE-MIT, [17] LICENSE-APACHE
 
 rustix
   Licence: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
@@ -3021,7 +3026,7 @@ serde_repr
 serde_spanned
   Licence: MIT OR Apache-2.0
   Source: https://github.com/toml-rs/toml
-  Texts: [74] LICENSE-APACHE, [322] LICENSE-MIT, [323] LICENSE-APACHE
+  Texts: [322] LICENSE-APACHE, [323] LICENSE-MIT, [74] LICENSE-APACHE
 
 serde_urlencoded
   Licence: MIT/Apache-2.0
@@ -3383,29 +3388,29 @@ tokio-util
 toml
   Licence: MIT OR Apache-2.0
   Source: https://github.com/toml-rs/toml
-  Texts: [323] LICENSE-APACHE, [322] LICENSE-MIT, [74] LICENSE-APACHE
+  Texts: [74] LICENSE-APACHE, [323] LICENSE-MIT, [322] LICENSE-APACHE
 
 toml_datetime
   Licence: MIT OR Apache-2.0
   By: Alex Crichton <alex@alexcrichton.com>
   Source: https://github.com/toml-rs/toml
-  Texts: [2] LICENSE-APACHE, [67] LICENSE-MIT, [323] LICENSE-APACHE, [322] LICENSE-MIT, [74] LICENSE-APACHE
+  Texts: [2] LICENSE-APACHE, [67] LICENSE-MIT, [322] LICENSE-APACHE, [323] LICENSE-MIT, [74] LICENSE-APACHE
 
 toml_edit
   Licence: MIT OR Apache-2.0
   By: Andronik Ordian <write@reusable.software>, Ed Page <eopage@gmail.com>
   Source: https://github.com/toml-rs/toml
-  Texts: [323] LICENSE-APACHE, [322] LICENSE-MIT, [74] LICENSE-APACHE
+  Texts: [74] LICENSE-APACHE, [323] LICENSE-MIT, [322] LICENSE-APACHE
 
 toml_parser
   Licence: MIT OR Apache-2.0
   Source: https://github.com/toml-rs/toml
-  Texts: [323] LICENSE-APACHE, [322] LICENSE-MIT
+  Texts: [322] LICENSE-APACHE, [323] LICENSE-MIT
 
 toml_writer
   Licence: MIT OR Apache-2.0
   Source: https://github.com/toml-rs/toml
-  Texts: [323] LICENSE-APACHE, [322] LICENSE-MIT
+  Texts: [322] LICENSE-APACHE, [323] LICENSE-MIT
 
 tower
   Licence: MIT
@@ -7766,7 +7771,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 The MIT License (MIT)
 
-Copyright (c) 2015 Alice Maz
+Copyright (c) 2025 Alice Maz, Marshall Pierce
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -7790,7 +7795,7 @@ THE SOFTWARE.
 
 The MIT License (MIT)
 
-Copyright (c) 2025 Alice Maz, Marshall Pierce
+Copyright (c) 2015 Alice Maz
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -8069,7 +8074,7 @@ limitations under the License.
 
 ---- [49] ----
 
-Copyright (c) 2026 The Rust Project Developers
+Copyright (c) 2023 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -8097,7 +8102,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [50] ----
 
-Copyright (c) 2023 The Rust Project Developers
+Copyright (c) 2026 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -9242,7 +9247,7 @@ limitations under the License.
 
 ---- [70] ----
 
-Copyright (c) 2016-2020 RustCrypto Developers
+Copyright (c) 2016-2025 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -9270,7 +9275,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [71] ----
 
-Copyright (c) 2016-2025 RustCrypto Developers
+Copyright (c) 2016-2020 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -12308,7 +12313,6 @@ SOFTWARE.
 
 ---- [113] ----
 
-Copyright (c) 2017-2025 RustCrypto Developers
 Copyright (c) 2017 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -12337,6 +12341,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [114] ----
 
+Copyright (c) 2017-2025 RustCrypto Developers
 Copyright (c) 2017 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -13202,7 +13207,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [129] ----
 
-Copyright (c) 2023 The embedded-io authors
+Copyright (c) 2022 The embedded-io authors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -13230,7 +13235,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [130] ----
 
-Copyright (c) 2022 The embedded-io authors
+Copyright (c) 2023 The embedded-io authors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -14821,7 +14826,7 @@ limitations under the License.
 
 ---- [166] ----
 
-Copyright (c) 2018-2026 The rust-random Project Developers
+Copyright (c) 2018-2024 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -14850,7 +14855,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [167] ----
 
-Copyright (c) 2018-2024 The rust-random Project Developers
+Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -16279,7 +16284,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [194] ----
 
-Copyright (c) 2022-2025 The RustCrypto Project Developers
+Copyright (c) 2022 The RustCrypto Project Developers
 Copyright (c) 2022 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -16308,7 +16313,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [195] ----
 
-Copyright (c) 2022 The RustCrypto Project Developers
+Copyright (c) 2022-2025 The RustCrypto Project Developers
 Copyright (c) 2022 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -20948,18 +20953,6 @@ DEALINGS IN THE SOFTWARE.
 
 ---- [286] ----
 
-Copyrights in the Rand project are retained by their contributors. No
-copyright assignment is required to contribute to the Rand project.
-
-For full authorship information, see the version control history.
-
-Except as otherwise noted (below and/or in individual files), Rand is
-licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
-<http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
-<LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
-
----- [287] ----
-
                               Apache License
                         Version 2.0, January 2004
                      https://www.apache.org/licenses/
@@ -21147,6 +21140,18 @@ APPENDIX: How to apply the Apache License to your work.
    file or class name and description of purpose be included on the
    same "printed page" as the copyright notice for easier
    identification within third-party archives.
+
+---- [287] ----
+
+Copyrights in the Rand project are retained by their contributors. No
+copyright assignment is required to contribute to the Rand project.
+
+For full authorship information, see the version control history.
+
+Except as otherwise noted (below and/or in individual files), Rand is
+licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
+<http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
 ---- [288] ----
 
@@ -21606,7 +21611,7 @@ limitations under the License.
 
 ---- [299] ----
 
-Copyright (c) 2016-2025 Sean McArthur
+Copyright (c) 2016-2026 Sean McArthur
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -21628,7 +21633,7 @@ THE SOFTWARE.
 
 ---- [300] ----
 
-Copyright (c) 2016-2026 Sean McArthur
+Copyright (c) 2016-2025 Sean McArthur
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -22753,28 +22758,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ---- [322] ----
 
-Copyright (c) Individual contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
----- [323] ----
-
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -22976,6 +22959,28 @@ SOFTWARE.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+---- [323] ----
+
+Copyright (c) Individual contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ---- [324] ----
 

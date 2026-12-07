@@ -2,6 +2,7 @@
 //! services (`taskproxy::shell_view`) and from the page, and act by asking the window to run a script in the page,
 //! which goes to its pages and opens projects as its own links and picker did.
 
+use fabric_ui::widgets::Motion;
 use fabric_ui::{Color, Direction, Rect, Role, Sense, Ui, Vec2, vec2};
 use taskproxy::app::AppCtx;
 use taskproxy::shell_view::{self, NavLink};
@@ -240,6 +241,8 @@ pub struct Shell {
     help_grab: Option<(Vec2, bool)>,
     /// What's held of the Help panel (its header or corner): where the pointer took it, and whether it moved.
     help_panel_grab: Option<(Vec2, bool)>,
+    /// The Help panel's corner is what's held (sizing it), not its header (moving it).
+    help_panel_sizing: bool,
     help_restored: bool,
     /// The Feedback dialog, while it's open: the message typed, and what sending it said.
     pub feedback: Option<(String, Option<(String, &'static str)>)>,
@@ -273,6 +276,11 @@ pub struct Shell {
     /// While the Tools drawer's edge is dragged: how far into the drawer it was taken hold of, so the edge stays that
     /// far from the pointer.
     tools_grab: Option<f32>,
+    /// The floating nav and Tools drawers coming in, where each is drawn in an area of its own (GTK's).
+    drawer_motion: [DrawerMotion; 2],
+    /// The window is being drawn whole (`window_ui`): floating drawers are popup areas there, which come and go by
+    /// themselves.
+    whole: bool,
     /// The drawers' sides and the Tools width were read from the app's data (`app-drawer-nav`, `app-drawer-shared`,
     /// as the web app keeps them).
     drawers_restored: bool,
@@ -332,6 +340,7 @@ impl Shell {
             help_panel: None,
             help_grab: None,
             help_panel_grab: None,
+            help_panel_sizing: false,
             help_restored: false,
             feedback: None,
             feedback_inbox: std::sync::Arc::default(),
@@ -350,6 +359,8 @@ impl Shell {
             floating: Vec::new(),
             tools_w: PANEL_W,
             tools_grab: None,
+            drawer_motion: Default::default(),
+            whole: false,
             drawers_restored: false,
             open_groups: std::collections::HashSet::new(),
             nav_opened_for: (String::new(), 0),
@@ -514,7 +525,15 @@ impl Shell {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
         self.restore_drawers();
-        let l = layout_docked(size, self.nav_open.then_some(self.nav_w), self.panel.is_some().then_some(self.tools_w), self.nav_right, self.tools_left, self.nav_docked, self.tools_docked);
+        let mut l = layout_docked(size, self.nav_open.then_some(self.nav_w), self.panel.is_some().then_some(self.tools_w), self.nav_right, self.tools_left, self.nav_docked, self.tools_docked);
+        // The Tools drawer being sized is drawn at the pointer of this frame, not where it was last frame
+        if let Some(w) = self.tools_w_dragged(ui, l.tools)
+            && w != self.tools_w
+        {
+            self.tools_w = w;
+            l = layout_docked(size, self.nav_open.then_some(self.nav_w), self.panel.is_some().then_some(self.tools_w), self.nav_right, self.tools_left, self.nav_docked, self.tools_docked);
+        }
+        self.whole = true;
         // (A floating drawer is drawn last, over the page, and takes the pointer where it is)
         self.floating = [(l.nav, self.nav_docked), (l.tools, self.tools_docked)].into_iter().filter_map(|(r, docked)| r.filter(|_| !docked)).collect();
         if let Some(nav) = l.nav.filter(|_| self.nav_docked) {
@@ -529,12 +548,99 @@ impl Shell {
             if self.tools_docked {
                 self.panel_ui(&mut ui.child_ui(tools, Direction::Vertical));
             } else {
-                ui.floating_area("tools-floating", tools, |ui| self.panel_ui(ui));
+                // (Sliding in from its edge as it opens, and back out as it closes)
+                let out = if self.tools_left { -tools.width() } else { tools.width() };
+                ui.floating_area("tools-floating", tools, |ui| {
+                    self.panel_ui(ui);
+                    ui.area_motion(Motion::slide(vec2(out, 0.0)));
+                });
             }
         }
         if let Some(nav) = l.nav.filter(|_| !self.nav_docked) {
-            ui.floating_area("nav-floating", nav, |ui| self.nav_ui(ui));
+            let out = if self.nav_right { nav.width() } else { -nav.width() };
+            ui.floating_area("nav-floating", nav, |ui| {
+                self.nav_ui(ui);
+                ui.area_motion(Motion::slide(vec2(out, 0.0)));
+            });
         }
+        self.whole = false;
+    }
+
+    /// While the Tools drawer's edge is held (laid out at `tools`): the width the pointer gives it now, as `panel_ui`
+    /// works it out once drawn, so it's drawn sized this frame rather than the next.
+    fn tools_w_dragged(&self, ui: &mut Ui, tools: Option<Rect>) -> Option<f32> {
+        let (grab, tools) = (self.tools_grab?, tools?);
+        let input = ui.ctx().input();
+        let p = input.pointer.filter(|_| input.primary.down)?;
+        let reach = if self.tools_left { p.x - tools.min.x } else { tools.max.x - p.x };
+        Some((reach - grab).clamp(TOOLS_MIN_W, TOOLS_MAX_W))
+    }
+
+    /// How far in a floating drawer (`which`: 0 the nav, 1 Tools) drawn in an area of its own (GTK's) has come, eased:
+    /// it slides in from its edge as it opens (`ENTER`), asking for frames meanwhile. 1 when docked, closed, drawn in
+    /// a window drawn whole (its popup area moves it there, `area_motion`), or with motion reduced.
+    fn drawer_shown(&mut self, ui: &mut Ui, which: usize) -> f32 {
+        self.watch_drawers();
+        let floating_open = if which == 0 { self.nav_open && !self.nav_docked } else { self.panel.is_some() && !self.tools_docked };
+        let reduced = ui.theme().reduce_motion;
+        let m = &mut self.drawer_motion[which];
+        // Closed while floating: it slides back out, its area shown until it's out (`drawer_leaving`)
+        if m.leaving {
+            let now = ui.ctx().input().time;
+            let since = *m.out_since.get_or_insert(now);
+            let t = ((now - since).max(0.0) / fabric_ui::widgets::animate::EXIT) as f32;
+            if reduced || t >= 1.0 {
+                (m.leaving, m.out_since) = (false, None);
+                return 0.0;
+            }
+            ui.request_repaint();
+            return 1.0 - fabric_ui::widgets::animate::ease_out(t);
+        }
+        let still = self.whole || !floating_open || reduced;
+        if still {
+            (m.fresh, m.since) = (false, None);
+            return 1.0;
+        }
+        let now = ui.ctx().input().time;
+        // (Timed by the clock of the area it's drawn in)
+        if std::mem::take(&mut m.fresh) {
+            m.since = Some(now);
+        }
+        let Some(since) = m.since else { return 1.0 };
+        let t = ((now - since).max(0.0) / fabric_ui::widgets::animate::ENTER) as f32;
+        if t >= 1.0 {
+            m.since = None;
+            return 1.0;
+        }
+        ui.request_repaint();
+        fabric_ui::widgets::animate::ease_out(t)
+    }
+
+    /// Notes each floating drawer opening (seen closed, then open), whichever area's frame sees it first: the drawer
+    /// starts to come in its own area's next frame.
+    fn watch_drawers(&mut self) {
+        let open = [self.nav_open && !self.nav_docked, self.panel.is_some() && !self.tools_docked];
+        let floating = [!self.nav_docked, !self.tools_docked];
+        let whole = self.whole;
+        for ((m, open), floating) in self.drawer_motion.iter_mut().zip(open).zip(floating) {
+            if open && !m.seen {
+                (m.fresh, m.leaving, m.out_since) = (true, false, None);
+            }
+            // (Closed, not docked: in an area of its own it slides out; a window drawn whole slides its popup out)
+            if !open && m.seen && floating && !whole {
+                (m.leaving, m.out_since, m.since) = (true, None, None);
+            }
+            m.seen = open;
+        }
+    }
+
+    /// Whether floating drawer `which` (0 the nav, 1 Tools), drawn in an area of its own (GTK's), is closed but still
+    /// sliding out, so its area stays shown until it's out. It closed in any area's frame: the drawer's own area sees
+    /// it on its next.
+    pub fn drawer_leaving(&self, which: usize) -> bool {
+        let m = &self.drawer_motion[which];
+        let (open, floating) = if which == 0 { (self.nav_open, !self.nav_docked) } else { (self.panel.is_some(), !self.tools_docked) };
+        floating && !open && (m.leaving || m.seen)
     }
 
     /// Closes the floating drawers when the pointer is pressed in `ui` outside them, as Web UI's app closes a drawer
@@ -549,7 +655,9 @@ impl Shell {
         let input = ui.ctx().input();
         let (pressed, at) = (input.primary.pressed || input.secondary.pressed, input.pointer);
         let Some(at) = at.filter(|_| pressed) else { return };
-        if !ui.max_rect().contains(at) || except.is_some_and(|r| r.contains(at)) || self.floating.iter().any(|r| r.contains(at)) || ui.ctx().popup_rects().iter().any(|(_, r)| r.contains(at)) {
+        // (A popup counts only where it takes the pointer: the Help bubble floats over the whole page, taking it only
+        // on itself)
+        if !ui.max_rect().contains(at) || except.is_some_and(|r| r.contains(at)) || self.floating.iter().any(|r| r.contains(at)) || ui.ctx().on_popup(at) {
             return;
         }
         if !self.tools_docked && own != Some("tools") && self.panel.is_some() {
@@ -665,7 +773,7 @@ impl Shell {
         let pill = Rect::from_min_size(vec2(x, y), vec2(w, h));
         // The button and the panel are one, as Web UI's: opened, the button grows into the panel, and closed, the
         // panel shrinks back into it (no button meanwhile)
-        let open = ui.animate_bool("page-help-open", self.help_open, fabric_ui::widgets::animate::TRANSITION);
+        let open = ui.animate_bool_timed("page-help-open", self.help_open, fabric_ui::widgets::animate::ENTER, fabric_ui::widgets::animate::EXIT);
         if open > 0.0 {
             self.help_grab = None;
             self.help_panel_ui(ui, area, heading, &parts, open, pill);
@@ -742,7 +850,19 @@ impl Shell {
             let h = (area.height() * 0.7).max(min_h.min(area.height()));
             Rect::from_min_size(vec2(area.max.x - w - 16.0, area.min.y + 16.0), vec2(w, h))
         };
-        let kept = self.help_panel.map(|r| r.translate(area.min)).unwrap_or(default);
+        let mut kept = self.help_panel.map(|r| r.translate(area.min)).unwrap_or(default);
+        // Held by its header or corner, it's drawn where the pointer is this frame, never a frame behind it
+        let input = ui.ctx().input();
+        if open >= 1.0
+            && let (Some(p), true, Some((g, _))) = (input.pointer, input.primary.down, self.help_panel_grab)
+        {
+            kept = if self.help_panel_sizing {
+                let max = p + g;
+                Rect::from_min_max(kept.min, vec2(max.x.max(kept.min.x + min_w), max.y.max(kept.min.y + min_h)))
+            } else {
+                Rect::from_min_size(p - g, kept.size())
+            };
+        }
         // (Kept in the page as it's sized)
         let size = vec2(kept.width().clamp(min_w.min(area.width()), area.width()), kept.height().clamp(min_h.min(area.height()), area.height()));
         let at = vec2(kept.min.x.clamp(area.min.x, area.max.x - size.x), kept.min.y.clamp(area.min.y, area.max.y - size.y));
@@ -778,6 +898,7 @@ impl Shell {
             let pointer = ui.pointer();
             if hr.pressed {
                 new_grab = pointer.map(|p| (p - rect.min, false));
+                self.help_panel_sizing = false;
             }
             if whole
                 && (hr.is_pointer_down || hr.drag_released)
@@ -824,6 +945,7 @@ impl Shell {
             }
             if cr.pressed {
                 new_grab = pointer.map(|p| (rect.max - p, false));
+                self.help_panel_sizing = true;
             }
             if whole
                 && (cr.is_pointer_down || cr.drag_released)
@@ -1334,6 +1456,13 @@ impl Shell {
     pub fn panel_ui(&mut self, outer: &mut Ui) {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(outer, &self.app);
+        // Floating in an area of its own, it slides in from its edge as it opens
+        let shown = self.drawer_shown(outer, 1);
+        let out = if self.tools_left { -outer.max_rect().width() } else { outer.max_rect().width() };
+        outer.transformed(Motion::slide(vec2(out, 0.0)), shown, |outer| self.panel_body(outer));
+    }
+
+    fn panel_body(&mut self, outer: &mut Ui) {
         self.close_floating_on_press(outer, Some("tools"));
         let full = outer.max_rect();
         let bg = outer.theme().panel_bg;
@@ -1584,6 +1713,7 @@ impl Shell {
     }
 
     pub fn header_ui(&mut self, ui: &mut Ui) {
+        self.watch_drawers();
         self.sync_tray();
         self.tick();
         // (Not the Tools button at the header's end, which opens and closes the drawer itself)
@@ -1710,6 +1840,13 @@ impl Shell {
     pub fn nav_ui(&mut self, ui: &mut Ui) {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
+        // Floating in an area of its own, it slides in from its edge as it opens
+        let shown = self.drawer_shown(ui, 0);
+        let out = if self.nav_right { ui.max_rect().width() } else { -ui.max_rect().width() };
+        ui.transformed(Motion::slide(vec2(out, 0.0)), shown, |ui| self.nav_body(ui));
+    }
+
+    fn nav_body(&mut self, ui: &mut Ui) {
         self.close_floating_on_press(ui, Some("nav"));
         let full = ui.max_rect();
         let bg = ui.theme().panel_bg;
@@ -1959,6 +2096,21 @@ pub struct Layout {
     pub page: Rect,
     pub favorites: Rect,
     pub tools: Option<Rect>,
+}
+
+/// A floating drawer coming in where it's drawn in an area of its own (`Shell::drawer_shown`).
+#[derive(Default, Clone, Copy)]
+struct DrawerMotion {
+    /// It was open (floating) when last looked at.
+    seen: bool,
+    /// It has opened since its area last drew it: it starts to come in that area's next frame.
+    fresh: bool,
+    /// When it started to come in, by its area's clock, while it's coming.
+    since: Option<f64>,
+    /// It closed while floating, and is sliding out of its area.
+    leaving: bool,
+    /// When it started to go, by its area's clock.
+    out_since: Option<f64>,
 }
 
 /// The nav down one side (when open), the Tools drawer down the other (when open), and between them the header, the
@@ -2633,10 +2785,8 @@ mod tests {
         h.run(UiInput { pointer: Some(from), primary: ButtonState { down: true, pressed: true, released: false }, ..Default::default() });
         for k in 1..=40 {
             let to = from + vec2(-4.0 * k as f32, 3.0 * k as f32);
-            // (A frame for the move, and one drawn after it, as asked)
-            for _ in 0..2 {
-                h.run(UiInput { pointer: Some(to), primary: held, ..Default::default() });
-            }
+            // (One frame for the move: it's drawn where the pointer is in that frame, not a frame behind it, 2026-12-07)
+            h.run(UiInput { pointer: Some(to), primary: held, ..Default::default() });
             let at = h.get(Role::Button, "Move help").rect.min;
             assert!((at - (to - grab)).length() < 1.0, "move {k}: its header at {at:?}, the pointer at {to:?} taken {grab:?} in");
         }
@@ -2959,6 +3109,117 @@ mod tests {
             // A press elsewhere in the drawer sizes nothing
             frame(&mut harness, at - outward * 100.0, ButtonState::default());
             assert_eq!(shell.borrow().tools_w, PANEL_W - 30.0);
+        }
+    }
+
+    /// In a window drawn whole, the Tools drawer's edge held is drawn where the pointer is in each frame, not a frame
+    /// behind it.
+    #[test]
+    fn a_whole_windows_tools_drawer_is_sized_at_the_pointer_of_each_frame() {
+        use fabric_ui::{ButtonState, UiInput};
+        let (app, _dir) = app();
+        let size = vec2(1400.0, 800.0);
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().open_screen("alerts", None, None);
+        let drawn = shell.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        h.set_size(size).steps(20);
+        let edge = h.get(Role::Splitter, "Resize Tools").rect;
+        let from = edge.center();
+        h.run(UiInput { pointer: Some(from), primary: ButtonState { down: true, pressed: true, released: false }, ..Default::default() });
+        for k in 1..=8 {
+            let to = from - vec2(12.0 * k as f32, 0.0);
+            h.run(UiInput { pointer: Some(to), primary: ButtonState { down: true, pressed: false, released: false }, ..Default::default() });
+            let at = h.get(Role::Splitter, "Resize Tools").rect.center().x;
+            assert!((at - to.x).abs() < 0.5, "move {k}: the edge at {at}, the pointer at {}", to.x);
+        }
+    }
+
+    /// A floating drawer in a window drawn whole slides out as it closes, taking nothing meanwhile: its widgets are
+    /// gone at once, and a press where it was isn't one on a popup. Then it's gone.
+    #[test]
+    fn a_floating_drawer_slides_out_taking_nothing_then_is_gone() {
+        let (app, _dir) = app();
+        let size = vec2(1400.0, 800.0);
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        h.ctx().set_separate_popups(true);
+        h.set_size(size).steps(5);
+        let before = h.output().popups.len();
+        shell.borrow_mut().open_screen("alerts", None, None);
+        h.steps(20);
+        assert_eq!(h.output().popups.len(), before + 1, "the drawer floats");
+        let inside = h.get(Role::Splitter, "Resize Tools").rect.center() + vec2(40.0, 0.0);
+        shell.borrow_mut().set_panel(None);
+        h.step();
+        assert_eq!(h.output().popups.len(), before + 1, "drawn sliding out");
+        assert!(h.query(Role::Splitter, "Resize Tools").is_none(), "its widgets gone at once");
+        assert!(!h.ctx().on_popup(inside), "taking no presses");
+        h.steps(20);
+        assert_eq!(h.output().popups.len(), before, "and gone");
+    }
+
+    /// Drawn in an area of its own (GTK's), a floating drawer slides in as it opens, asking for frames only until it's
+    /// in; with motion reduced (the Accessibility tool's Reduce motion) it's in at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_floating_drawer_in_its_own_area_slides_in_then_rests() {
+        for reduced in [false, true] {
+            let (app, _dir) = app();
+            if reduced {
+                crate::look::save_accessibility(&app, "reduceMotion", serde_json::json!(true));
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while taskproxy::shell_view::app_value(&app, "app-accessibility")["reduceMotion"] != serde_json::json!(true) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("saved");
+            }
+            let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+            let drawn = shell.clone();
+            let mut h = Harness::new(move |ui| drawn.borrow_mut().panel_ui(ui));
+            h.step();
+            shell.borrow_mut().open_screen("alerts", None, None);
+            h.step();
+            assert_eq!(shell.borrow().drawer_motion[1].since.is_some(), !reduced, "coming in (reduced: {reduced})");
+            h.steps(20);
+            assert!(shell.borrow().drawer_motion[1].since.is_none(), "in (reduced: {reduced})");
+        }
+    }
+
+    /// Drawn in an area of its own (GTK's), a floating drawer closed slides back out, its area kept shown
+    /// (`drawer_leaving`) and asking for frames until it's out; with motion reduced it's out at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_floating_drawer_in_its_own_area_slides_out_then_its_area_can_go() {
+        for reduced in [false, true] {
+            let (app, _dir) = app();
+            if reduced {
+                crate::look::save_accessibility(&app, "reduceMotion", serde_json::json!(true));
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while taskproxy::shell_view::app_value(&app, "app-accessibility")["reduceMotion"] != serde_json::json!(true) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("saved");
+            }
+            let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+            shell.borrow_mut().tools_docked = false;
+            let drawn = shell.clone();
+            let mut h = Harness::new(move |ui| drawn.borrow_mut().panel_ui(ui));
+            h.step();
+            shell.borrow_mut().open_screen("alerts", None, None);
+            h.steps(20);
+            assert!(!shell.borrow().drawer_leaving(1), "open (reduced: {reduced})");
+            // Closed in another area's frame: its area stays until it has slid out
+            shell.borrow_mut().set_panel(None);
+            assert!(shell.borrow().drawer_leaving(1), "going (reduced: {reduced})");
+            h.step();
+            assert_eq!(shell.borrow().drawer_leaving(1), !reduced, "sliding out (reduced: {reduced})");
+            assert_eq!(h.output().needs_repaint || h.output().repaint_after.is_some(), !reduced, "asking for frames meanwhile (reduced: {reduced})");
+            h.steps(20);
+            assert!(!shell.borrow().drawer_leaving(1), "out (reduced: {reduced})");
         }
     }
 

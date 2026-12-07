@@ -677,7 +677,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }),
     ("git-auth", git_page, |r| {
         r.click(Role::Tab, "Auth", 900)?;
-        let field = r.find(Role::TextInput, "Token")?;
+        let field = r.find(Role::TextInput, "Personal Access Token (PAT)")?;
         r.move_to_point(field.center())?;
         r.click_here()?;
         r.type_text("ghp_example_token_for_this_demo", 35)

@@ -1,0 +1,261 @@
+//! A markdown file's Preview in Files (and the Git Controller), drawn by the app's one markdown renderer
+//! (`webui_md`, through Fabric UI's `markdown_view`) as GitHub or VS Code show one rendered, in the theme: front
+//! matter as a small table of its fields with values, HTML comments left out, tags showing only their text, Web UI's
+//! elements the app knows drawn as they are (`webui_md::parse`), code blocks highlighted with Copy, and links to the
+//! web or the project's files. A project's page file (`.taskproxy/pages/*.md`) is drawn as the page view draws it:
+//! its title and subtitle, then each segment (a heading, a rule, or the segment's prose, code blocks and pictures in
+//! the theme's segment look), never its front matter or `<!-- segment -->` lines.
+
+use super::{Files, Incoming, preview};
+use crate::webui_md::{self, Reading};
+use fabric_ui::Ui;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use taskproxy::services::page_format;
+
+/// The scheme a markdown file's links to the project's files resolve on (`files_preview`'s, which `link_target`
+/// reads).
+const FILE_SCHEME: &str = "taskproxy-file";
+
+/// Whether `path` is one of a project's Task Proxy pages, which preview as the page view draws them.
+pub fn is_page(path: &str) -> bool {
+    let path = path.replace('\\', "/").to_lowercase();
+    (path.starts_with(".taskproxy/pages/") || path.contains("/.taskproxy/pages/")) && path.ends_with(".md")
+}
+
+/// A page read for its preview: its title and subtitle, and each segment's type (`pages::kind_of`), markdown and
+/// parts.
+struct PagePreview {
+    title: String,
+    subtitle: String,
+    segments: Vec<(usize, String, Vec<crate::pages::Part>)>,
+}
+
+/// How many pages' previews are kept read, before all are let go.
+const MOST_KEPT: usize = 64;
+
+thread_local! {
+    /// Pages read for their previews, by their text: drawn every frame, each is read once.
+    static PAGES: RefCell<HashMap<String, Rc<PagePreview>>> = RefCell::new(HashMap::new());
+}
+
+/// `text`, a page, read once for its preview.
+fn page_of(text: &str) -> Rc<PagePreview> {
+    PAGES.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if let Some(page) = kept.get(text) {
+            return page.clone();
+        }
+        if kept.len() >= MOST_KEPT {
+            kept.clear();
+        }
+        let page = page_format::parse(text);
+        let segments = page
+            .segments
+            .iter()
+            .map(|segment| {
+                let (kind, inner) = crate::pages::kind_of(segment);
+                let parts = if kind == 0 { crate::pages::parts(&inner) } else { Vec::new() };
+                (kind, segment.clone(), parts)
+            })
+            .collect();
+        let read = Rc::new(PagePreview { title: page.title, subtitle: page.subtitle, segments });
+        kept.insert(text.to_string(), read.clone());
+        read
+    })
+}
+
+/// Draws `text`, a markdown file at `path`, rendered (`key` naming its scroll place and tabs chosen). A link clicked
+/// in it, as `preview::link_target` reads one.
+pub fn preview_ui(ui: &mut Ui, key: &str, path: &str, text: &str) -> Option<String> {
+    let base = format!("{FILE_SCHEME}:///{path}");
+    let mut clicked = None;
+    ui.scroll_area(("markdown-preview", key), f32::INFINITY, |ui| {
+        clicked = if is_page(path) {
+            page_ui(ui, key, text, &base)
+        } else {
+            webui_md::prose_ui(ui, key, text, Reading { joined: true, front_matter: true, base: Some(&base) })
+        };
+    });
+    clicked
+}
+
+/// A page file as the page view shows it: its title and subtitle, then its segments, each read as Web UI's markdown.
+fn page_ui(ui: &mut Ui, key: &str, text: &str, base: &str) -> Option<String> {
+    let page = page_of(text);
+    let reading = Reading { base: Some(base), ..Reading::WEB };
+    let mut clicked = None;
+    if !page.title.is_empty() {
+        let title = fabric_ui::widgets::RichText::new().heading_level(page.title.clone(), 1);
+        ui.rich_label(&title);
+    }
+    if !page.subtitle.is_empty() {
+        ui.weak(&page.subtitle);
+    }
+    let gap = ui.theme().text_size * 0.75;
+    for (k, (kind, segment, parts)) in page.segments.iter().enumerate() {
+        if k > 0 || !page.title.is_empty() || !page.subtitle.is_empty() {
+            ui.add_space(gap);
+        }
+        ui.push_id(("segment", k), |ui| match kind {
+            7 => ui.separator(),
+            1..=6 => {
+                if let Some(url) = webui_md::markdown_read_ui(ui, segment, reading) {
+                    clicked = Some(url);
+                }
+            }
+            _ => {
+                ui.segment(12.0, |ui| {
+                    for (p, part) in parts.iter().enumerate() {
+                        ui.push_id(("part", p), |ui| {
+                            if let Some(url) = part_ui(ui, key, part, reading) {
+                                clicked = Some(url);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+    clicked
+}
+
+/// A part of a page's segment: prose as Web UI's markdown (its elements drawn, the app's components not), a code
+/// block highlighted with Copy (a `taskproxy-` block quietly named, as only the page view runs it), or a picture or
+/// video named by its text.
+fn part_ui(ui: &mut Ui, key: &str, part: &crate::pages::Part, reading: Reading) -> Option<String> {
+    match part {
+        crate::pages::Part::Prose(prose) => webui_md::prose_ui(ui, key, prose, reading),
+        crate::pages::Part::Code { language, code, .. } if language.starts_with("taskproxy-") => {
+            let what = match language.as_str() {
+                "taskproxy-website" => {
+                    let url = crate::site_view::block_settings(code).get("url").cloned().unwrap_or_default();
+                    format!("A website, shown in the page: {url}")
+                }
+                other => format!("A Task Proxy block ({}), shown in the page.", other.trim_start_matches("taskproxy-")),
+            };
+            ui.weak(&what);
+            None
+        }
+        crate::pages::Part::Code { language, code, .. } => {
+            webui_md::code_ui(ui, language, code);
+            None
+        }
+        crate::pages::Part::Media { alt, path } => {
+            let name = if alt.is_empty() { path.rsplit('/').next().unwrap_or(path) } else { alt };
+            ui.weak(&format!("Picture or video: {name}"));
+            None
+        }
+    }
+}
+
+impl Files {
+    /// A markdown file drawn from its text as it is in the editor (`preview_ui`), its links opened: the web's in the
+    /// browser, the project's files in Files.
+    pub(super) fn markdown_ui(&mut self, ui: &mut Ui, at: usize) {
+        let tab = &self.tabs[at];
+        let Some(text) = tab.editor.as_ref().map(|editor| editor.text()) else {
+            return;
+        };
+        let path = tab.path.clone();
+        let clicked = preview_ui(ui, &format!("files:{path}"), &path, &text);
+        match clicked.and_then(|url| preview::link_target(&path, &url)) {
+            Some(Ok(url)) => self.call("open_url", serde_json::json!({ "url": url }), |result| match result {
+                Ok(_) => Incoming::Wake,
+                Err(err) => Incoming::Failed(err),
+            }),
+            Some(Err(file)) => self.open(&file),
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_ui::{Harness, Role};
+
+    const PAGE: &str = "---\ntitle: \"Dev Guide\"\nsubtitle: \"\"\n---\n\n### Run Project\n\n<!-- segment -->\n\nRun the app.\n\n<app-files data-path=\"src\"></app-files>\n<webui-dropdown label=\"Pick\" data-options=\"a,b\"></webui-dropdown>\n\n```pwsh\n./PowerShell/RunNative.ps1\nWrite-Host done\n```\n\n<!-- segment -->\n\n---\n\n<!-- segment -->\n\n<webui-alert variant=\"warning\">Careful now.</webui-alert>\n";
+
+    /// A page file previews as the page view shows it: its title, its segments' text, its heading as a heading and
+    /// its code as one block, while its front matter, `<!-- segment -->` lines and the tags of components show
+    /// nowhere (2026-12-07: they showed as text, the front matter as a bold heading).
+    #[test]
+    fn a_page_file_previews_as_its_page_without_front_matter_comments_or_tags() {
+        let mut harness = Harness::new(|ui| {
+            preview_ui(ui, "k", ".taskproxy/pages/0a57.md", PAGE);
+        });
+        harness.step();
+        let tree = harness.tree().dump();
+        assert!(harness.query(Role::Heading, "Dev Guide").is_some(), "{tree}");
+        assert!(harness.query(Role::Heading, "Run Project").is_some(), "{tree}");
+        assert!(harness.query(Role::Paragraph, "Run the app.").is_some(), "{tree}");
+        assert!(harness.query(Role::Paragraph, "./PowerShell/RunNative.ps1\nWrite-Host done").is_some(), "the code is one block: {tree}");
+        assert!(harness.query(Role::Button, "Copy code").is_some(), "{tree}");
+        assert!(tree.contains("Careful now."), "{tree}");
+        for hidden in ["title:", "subtitle", "segment", "app-files", "webui-dropdown", "data-path", "<", "---"] {
+            assert!(!tree.contains(hidden), "{hidden} shows: {tree}");
+        }
+    }
+
+    /// A README previews as GitHub draws it: its front matter as fields (none of its `---`), a heading, paragraphs,
+    /// a fenced block as one block of code with Copy that copies it all, a list's items with a nested one, a task, and
+    /// HTML's text without its tags or comments (2026-12-07: each code line was a strip of inline code of its own,
+    /// and tags and comments showed as written).
+    #[test]
+    fn a_readme_previews_as_github_draws_it() {
+        let readme = "---\nlayout: docs\n---\n# Project\n\n<p align=\"center\"><img src=\"logo.png\" alt=\"The Logo\"></p>\n\n<!-- a note for editors -->\nSome **bold** text\nthat runs on.\n\n`install.sh`\n\n```bash\nnpm install\nnpm test\n```\n\n- One\n  - Inner\n- [x] Done\n\n> Quoted\n";
+        let mut harness = Harness::new(move |ui| {
+            preview_ui(ui, "r", "README.md", readme);
+        });
+        harness.step();
+        let tree = harness.tree().dump();
+        assert!(harness.query(Role::Heading, "Project").is_some(), "{tree}");
+        assert!(harness.query(Role::Paragraph, "Some bold text that runs on.").is_some(), "{tree}");
+        assert!(harness.query(Role::Paragraph, "The Logo").is_some(), "{tree}");
+        assert!(harness.query(Role::Paragraph, "npm install\nnpm test").is_some(), "the code is one block: {tree}");
+        assert!(harness.query(Role::Paragraph, "Inner").is_some() && harness.query(Role::Paragraph, "Quoted").is_some(), "{tree}");
+        assert_eq!(harness.query(Role::CheckBox, "Done").and_then(|n| n.toggled), Some(true.into()));
+        assert!(tree.contains("layout") && tree.contains("docs"), "front matter as fields: {tree}");
+        for hidden in ["---", "<p", "<img", "a note for editors", "```"] {
+            assert!(!tree.contains(hidden), "{hidden} shows: {tree}");
+        }
+        harness.click(Role::Button, "Copy code").step();
+        assert_eq!(harness.take_copied().as_deref(), Some("npm install\nnpm test"));
+    }
+
+    /// A preview drawn frame after frame reads its markdown once, and highlights its code off the window's thread
+    /// (plain until it's done), as pages do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_reads_its_markdown_once_and_highlights_off_the_windows_thread() {
+        let readme = "# Once\n\nRead **once**.\n\n```rust\nfn preview_plain_first() {}\n```\n";
+        let mut harness = Harness::new(move |ui| {
+            preview_ui(ui, "once", "ONCE.md", readme);
+        });
+        let (read, highlighted) = (crate::webui_md::MARKDOWN_READ.with(|n| n.get()), crate::code_block::HIGHLIGHTED_HERE.with(|n| n.get()));
+        harness.step();
+        assert!(harness.tree().dump().contains("fn preview_plain_first"), "the code shows before it's highlighted");
+        let first = crate::webui_md::MARKDOWN_READ.with(|n| n.get()) - read;
+        for _ in 0..5 {
+            harness.step();
+        }
+        assert_eq!(crate::webui_md::MARKDOWN_READ.with(|n| n.get()) - read, first, "read once, not every frame");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !crate::webui_md::highlighted() {
+                harness.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("highlighted");
+        harness.step();
+        assert_eq!(crate::code_block::HIGHLIGHTED_HERE.with(|n| n.get()), highlighted, "nothing highlighted on the window's thread");
+    }
+
+    #[test]
+    fn pages_are_told_by_their_place_in_the_project() {
+        assert!(is_page(".taskproxy/pages/0a57.md") && is_page("repo/.taskproxy/pages/sub/x.MD"));
+        assert!(!is_page("README.md") && !is_page(".taskproxy/Navigation.json"));
+    }
+}

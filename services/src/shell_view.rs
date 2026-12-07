@@ -357,6 +357,11 @@ pub fn project_file_bytes(app: &AppCtx, path: &str, most: u64) -> Result<Vec<u8>
 /// tests never touch).
 #[cfg(feature = "test-support")]
 pub mod testing {
+    /// Sends `event` as the services send it, to every listener (a native screen's, a browser's), for a test.
+    pub fn send_event(app: &crate::app::AppCtx, event: &str, payload: serde_json::Value) {
+        crate::events::send(app, event, payload);
+    }
+
     use super::*;
 
     /// Uses `key` as the security key for the whole process, so nothing it does reads or writes the OS keychain, and

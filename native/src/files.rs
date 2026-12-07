@@ -17,6 +17,10 @@ use taskproxy::commands::Args;
 mod ai_write;
 #[path = "files_assist.rs"]
 mod assist;
+#[path = "files_markdown.rs"]
+pub mod markdown;
+#[path = "files_media.rs"]
+pub mod media;
 #[path = "files_preview.rs"]
 pub mod preview;
 #[path = "files_sound.rs"]
@@ -208,16 +212,6 @@ enum Incoming {
         kind: String,
         list: Vec<Place>,
     },
-    /// A video file, read to play, or why it can't be played here.
-    Video {
-        path: String,
-        result: Result<video::Clip, String>,
-    },
-    /// A sound file, decoded to play, or why it couldn't be.
-    Sound {
-        path: String,
-        result: Result<fabric_media::Audio, String>,
-    },
     /// An image file, decoded to preview, or why it couldn't be.
     Decoded {
         path: String,
@@ -333,11 +327,8 @@ pub fn marks_of(lines: &[(String, String)]) -> BTreeMap<String, char> {
 pub struct Files {
     /// HTML previews, in isolated web views.
     pub sites: crate::site_view::Sites,
-    /// The sound file read to play (its path), and its player once it has played.
-    sound: Option<(String, sound::Sound)>,
-    /// The video file read to play (its path), as it is.
-    video: Option<(String, video::Watch)>,
-    player: Option<fabric_media::fabric_audio::Player>,
+    /// The sound or video file played (the Git Controller has one too).
+    pub media: media::Media,
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -562,9 +553,7 @@ impl Files {
         }
         Files {
             sites: crate::site_view::Sites::default(),
-            sound: None,
-            video: None,
-            player: None,
+            media: media::Media::new(app.clone(), wake.clone()),
             app,
             inbox,
             wake,
@@ -824,8 +813,7 @@ impl Files {
             let _ = self.highlight.send(Highlight::Close { path: tab.path });
         }
         // (Nothing of the project left goes on playing)
-        self.stop_sound();
-        self.stop_video();
+        self.media.stop();
         self.project = Some(id);
         self.folders.clear();
         self.expanded = explorer["expanded"]
@@ -900,11 +888,8 @@ impl Files {
             return;
         }
         let tab = self.tabs.remove(at);
-        if self.sound.as_ref().is_some_and(|(path, _)| *path == tab.path) {
-            self.stop_sound();
-        }
-        if self.video.as_ref().is_some_and(|(path, _)| *path == tab.path) {
-            self.stop_video();
+        if self.media.shows(&tab.path) {
+            self.media.stop();
         }
         if let Some(preview::Preview::Shown { texture, .. }) = tab.image {
             self.unused_textures.push(texture);
@@ -978,6 +963,7 @@ impl Files {
     /// The images the tabs show, and those waiting to be freed, to free.
     fn shown_textures(&mut self) -> Vec<fabric_ui::TextureId> {
         let mut all = std::mem::take(&mut self.unused_textures);
+        all.extend(self.media.release());
         all.extend(self.tabs.iter().filter_map(|tab| match tab.image {
             Some(preview::Preview::Shown { texture, .. }) => Some(texture),
             _ => None,
@@ -1224,8 +1210,6 @@ impl Files {
             Incoming::AiModels(result) => self.ai_models_read(result),
             Incoming::WrapSaved => self.wrap_switched = None,
             Incoming::Help { path, at, help } => self.show_help(&path, at, help),
-            Incoming::Sound { path, result } => self.sound_read(path, result),
-            Incoming::Video { path, result } => self.video_read(path, result),
             Incoming::Decoded { path, result } => {
                 if let Some(tab) = self.tab_mut(&path) {
                     tab.image = Some(match result {
@@ -1829,6 +1813,7 @@ impl Files {
         for texture in std::mem::take(&mut self.unused_textures) {
             ui.ctx().free_image(texture);
         }
+        self.media.free_unused(ui);
         let incoming = self
             .inbox
             .lock()
@@ -2333,18 +2318,17 @@ impl Files {
             }
         }
         // (A sound or video plays only while its file shows)
-        if self.sound.as_ref().is_some_and(|(shown, _)| *shown != path) {
-            self.stop_sound();
-        }
-        if self.video.as_ref().is_some_and(|(shown, _)| *shown != path) {
-            self.stop_video();
+        if !self.media.shows(&path) {
+            self.media.stop();
         }
         if let Some(reason) = self.tabs[at].not_text.clone() {
-            // Sound Fabric Media decodes, and video whose picture it decodes (VP8), play here; others in the isolated
-            // web view, from the local file server
-            if sound::plays_natively(&path) {
-                self.sound_ui(ui, &path);
-            } else if video::may_play_natively(&path) && self.video_ui(ui, &path) {
+            // Sound Fabric Media decodes, and video whose picture it decodes, play here; others in the isolated web
+            // view, from the local file server
+            let played = self.media.ui(ui, &path);
+            if let Some(note) = self.media.note.take() {
+                self.note = Some(note);
+            }
+            if played {
                 // (Played here)
             } else if let (Some(kind), Some(base)) = (preview::media_kind(&path), taskproxy::shell_view::file_server_base()) {
                 let html = preview::media_page(&preview::file_url(&base, &path), kind);
@@ -2366,7 +2350,12 @@ impl Files {
                 self.tabs[at].previewing = shown == 1;
             }
             if self.tabs[at].previewing {
-                self.drawn_ui(ui, at, kind);
+                // (Markdown by the app's one markdown renderer, as pages draw it)
+                if kind == preview::Drawn::Markdown {
+                    self.markdown_ui(ui, at);
+                } else {
+                    self.drawn_ui(ui, at, kind);
+                }
                 return;
             }
         }
@@ -3428,8 +3417,8 @@ mod tests {
         .await;
     }
 
-    /// A WAV file opens to its player (read and decoded by Fabric Media), and a sound it can't decode says so. (Play
-    /// isn't pressed: a test makes no sound.)
+    /// A WAV file opens to its player (read and decoded by Fabric Media), as does AAC in M4A (by the computer's own
+    /// decoder), and a sound it can't decode says so. (Play isn't pressed: a test makes no sound.)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sound_file_opens_to_its_player() {
         let (app, dir) = project().await;
@@ -3438,14 +3427,21 @@ mod tests {
         std::fs::write(dir.path().join("repo/broken.flac"), b"fLaC\0").unwrap();
         let (files, mut harness) = screen(&app);
         files.borrow_mut().open("tone.wav");
-        until(&files, &mut harness, |files| matches!(files.sound, Some((_, sound::Sound::Ready { .. })))).await;
+        until(&files, &mut harness, |files| matches!(files.media.sound, Some((_, sound::Sound::Ready { .. })))).await;
         harness.step();
         assert!(harness.query(Role::Label, "8000 Hz, 1 channel, 0:01").is_some());
         assert!(harness.query(Role::Button, "Play").is_some());
         assert!(harness.query(Role::Label, "0:00 / 0:01").is_some());
+        // AAC in M4A, by the computer's own decoder (FFmpeg's libavcodec on Linux)
+        std::fs::write(dir.path().join("repo/tone-aac.m4a"), include_bytes!("../tests/fixtures/tone-aac.m4a")).unwrap();
+        files.borrow_mut().open("tone-aac.m4a");
+        until(&files, &mut harness, |files| matches!(files.media.sound, Some((ref path, ref sound)) if path == "tone-aac.m4a" && !matches!(sound, sound::Sound::Reading))).await;
+        assert!(matches!(files.borrow().media.sound, Some((_, sound::Sound::Ready { .. }))), "decoded");
+        harness.step();
+        assert!(harness.query(Role::Label, "44100 Hz, 2 channels, 0:02").is_some(), "{}", harness.tree().dump());
         // Another file showing stops it and lets it go
         files.borrow_mut().open("broken.flac");
-        until(&files, &mut harness, |files| matches!(files.sound, Some((ref path, sound::Sound::Failed(_))) if path == "broken.flac")).await;
+        until(&files, &mut harness, |files| matches!(files.media.sound, Some((ref path, sound::Sound::Failed(_))) if path == "broken.flac")).await;
         harness.step();
         assert!(harness.all(Role::Label).iter().any(|l| l.label.starts_with("This sound can't be played:")));
     }
@@ -3457,8 +3453,10 @@ mod tests {
         std::fs::write(dir.path().join("repo/other.mkv"), b"not a video Fabric Media decodes").unwrap();
         let (files, mut harness) = screen(&app);
         files.borrow_mut().open("clip.webm");
-        until(&files, &mut harness, |files| matches!(files.video, Some((_, video::Watch::Ready(_))))).await;
-        harness.step();
+        // (Its frames are decoded on a thread of their own, never the window's: a large video's took long enough to
+        // stall the window, and a decoder's panic there took the app down)
+        until(&files, &mut harness, |files| matches!(files.media.video, Some((_, video::Watch::Ready(ref ready))) if ready.drawn())).await;
+        assert_eq!(video::FRAMES_DECODED_HERE.with(|n| n.get()), 0, "a frame was decoded on the window's thread");
         harness.step();
         assert!(harness.all(Role::Label).iter().any(|l| l.label == "96 × 64 pixels, 0:01, with sound"), "{}", harness.tree().dump());
         assert!(harness.query(Role::Button, "Play").is_some());
@@ -3466,16 +3464,25 @@ mod tests {
         // An AV1 video in MP4, with no sound, plays here too
         std::fs::write(dir.path().join("repo/clip-av1.mp4"), include_bytes!("../tests/fixtures/clip-av1.mp4")).unwrap();
         files.borrow_mut().open("clip-av1.mp4");
-        until(&files, &mut harness, |files| matches!(files.video, Some((ref path, video::Watch::Ready(_))) if path == "clip-av1.mp4")).await;
-        harness.step();
+        until(&files, &mut harness, |files| matches!(files.media.video, Some((ref path, video::Watch::Ready(ref ready))) if path == "clip-av1.mp4" && ready.drawn())).await;
         harness.step();
         assert!(harness.all(Role::Label).iter().any(|l| l.label.starts_with("96 × 64 pixels, 0:0") && !l.label.ends_with("with sound")), "{}", harness.tree().dump());
         assert!(harness.query(Role::Image, "clip-av1.mp4").is_some(), "its first frame drawn");
-        // Another file showing stops it and lets its picture go; one it can't decode plays in the web view
+        // H.264 with AAC sound in MP4 plays here too, by the computer's own decoder (FFmpeg's libavcodec on Linux),
+        // not in the web view (2026-12-07: H.264 and AAC went to the web view, which can't play them on Linux)
+        std::fs::write(dir.path().join("repo/clip-h264.mp4"), include_bytes!("../tests/fixtures/clip-h264.mp4")).unwrap();
+        files.borrow_mut().open("clip-h264.mp4");
+        until(&files, &mut harness, |files| matches!(files.media.video, Some((ref path, video::Watch::Ready(ref ready))) if path == "clip-h264.mp4" && ready.drawn()) || matches!(files.media.video, Some((_, video::Watch::Web(_))))).await;
+        assert!(files.borrow().media.video_state("clip-h264.mp4") == Some((true, false)), "played here, not in the web view");
+        harness.step();
+        assert!(harness.all(Role::Label).iter().any(|l| l.label == "96 × 72 pixels, 0:02, with sound"), "{}", harness.tree().dump());
+        assert!(harness.query(Role::Image, "clip-h264.mp4").is_some(), "its first frame drawn");
+        // Another file showing stops it and lets its picture go; one it can't decode plays in the web view, saying why
         files.borrow_mut().open("other.mkv");
-        until(&files, &mut harness, |files| matches!(files.video, Some((ref path, video::Watch::Web)) if path == "other.mkv")).await;
+        until(&files, &mut harness, |files| matches!(files.media.video, Some((ref path, video::Watch::Web(_))) if path == "other.mkv")).await;
         harness.step();
         assert!(harness.query(Role::Button, "Play").is_none());
+        assert!(harness.all(Role::Label).iter().any(|l| l.label.starts_with("Played by the web view: ")), "{}", harness.tree().dump());
     }
 
     #[tokio::test(flavor = "multi_thread")]

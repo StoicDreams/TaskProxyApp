@@ -347,6 +347,10 @@ struct Loaded {
 
 enum Incoming {
     Read { id: String, file: String, text: Result<String, String> },
+    /// Files of the project's `.taskproxy/` changed on disk (`project-files-changed`), as through git or an editor.
+    FilesChanged(Vec<String>),
+    /// The page shown, read again after its file changed on disk.
+    Reread { id: String, text: String },
     Saved { text: String },
     SaveFailed(String),
     Preview { script: String, masked: String },
@@ -375,6 +379,8 @@ pub enum PageAction {
 
 pub struct Pages {
     app: AppCtx,
+    /// What hears its project's files change on disk.
+    listener: u64,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     loaded: Option<Loaded>,
@@ -451,14 +457,36 @@ pub struct Pages {
     pub start_writing: Option<String>,
 }
 
+impl Drop for Pages {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl Pages {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Pages {
         let run_on_app = app.clone();
         let media_app = app.clone();
+        let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
+        // The page shown follows its file changed on disk, as the web page did
+        let listener = {
+            let (inbox, wake) = (inbox.clone(), wake.clone());
+            taskproxy::events::listen(&app, move |event, payload| {
+                if event != "project-files-changed" {
+                    return;
+                }
+                let files: Vec<String> = payload["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(Incoming::FilesChanged(files));
+                }
+                wake();
+            })
+        };
         Pages {
             ask_trust: None,
             app,
-            inbox: Arc::default(),
+            listener,
+            inbox,
             wake: wake.clone(),
             loaded: None,
             asked: None,
@@ -682,6 +710,32 @@ impl Pages {
 
     fn receive(&mut self, item: Incoming) {
         match item {
+            Incoming::FilesChanged(files) => {
+                let Some(l) = &self.loaded else { return };
+                if files.contains(&l.file) {
+                    let (id, file) = (l.id.clone(), l.file.clone());
+                    self.call("get_project_file", json!({ "filePath": file }), move |result| {
+                        result.ok().map(|v| Incoming::Reread { id, text: v.as_str().unwrap_or_default().to_string() })
+                    });
+                }
+            }
+            Incoming::Reread { id, text } => {
+                let Some(l) = self.loaded.as_mut().filter(|l| l.id == id && l.base != text) else { return };
+                let read = page_format::parse(&text);
+                if l.now == l.saved {
+                    // Nothing changed here: the page is the file as it is now, scripts included
+                    l.saved = read;
+                    l.now = l.saved.clone();
+                    l.segment_saved = l.now.segments.clone();
+                    l.base = text;
+                    self.editing.clear();
+                } else {
+                    // Changes made here are kept; Revert shows the file as it is now, and Save replaces it
+                    l.saved = read;
+                    l.base = text;
+                    self.note = Some((String::from("This page's file changed on disk while it has unsaved changes here. Saving them replaces the file as it is now, and Revert shows the file as it is now."), "warning"));
+                }
+            }
             Incoming::Read { id, file, text } => {
                 if self.asked.as_deref() != Some(id.as_str()) {
                     return;
@@ -1123,11 +1177,16 @@ impl Pages {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
+    /// What arrived since the last frame.
+    fn take_incoming(&mut self) {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
             self.receive(item);
         }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        self.take_incoming();
         if self.draft_changed.is_some_and(|at| at.elapsed() >= DRAFT_DELAY) {
             self.keep_draft();
         }
@@ -1585,14 +1644,16 @@ impl Pages {
             return;
         }
         let mut index = 0;
+        let page_key = format!("page:{}#{at}", l.id);
         let found = self.parts(&text);
         // (In the theme's segment look, see-through, Web UI's 1.5 × padding inside, as the web page's segments)
         ui.segment(12.0, |ui| {
             for part in found.iter() {
                 match part {
+                    // (With Web UI's elements it holds drawn, as Files' Preview draws a page file: one renderer)
                     Part::Prose(prose) => {
                         let filled = self.filled(prose);
-                        if let Some(url) = crate::webui_md::markdown_ui(ui, &filled) {
+                        if let Some(url) = crate::webui_md::prose_ui(ui, &page_key, &filled, crate::webui_md::Reading::WEB) {
                             self.link(&url);
                         }
                     }
@@ -1656,7 +1717,7 @@ impl Pages {
             self.run(code, before, index);
         }
         // The code, highlighted as Files highlights it
-        let tokens = self.highlights.tokens(&format!("block.{}", if runs_here { "ps1" } else { language }), &shown);
+        let tokens = self.highlights.tokens(&crate::code_block::block_path(language), &shown);
         crate::code_block::lines(ui, &shown, tokens, false);
     }
 }
@@ -1758,6 +1819,46 @@ mod tests {
         .expect("highlighted");
         harness.step();
         assert_eq!(crate::code_block::HIGHLIGHTED_HERE.with(|n| n.get()), highlighted, "nothing highlighted on the window's thread");
+    }
+
+    /// The page shown follows its file changed on disk (through git, an editor or Claude), so a script run from it is
+    /// the file's as it is now; with changes made here, they're kept and it says the file changed (2026-12-07: a page
+    /// kept the text it was opened with, and its Publish script ran an old list of crates).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_page_shown_follows_its_file_changed_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        let file = ".taskproxy/pages/p.md";
+        std::fs::write(root.join(file), "# Old\n\nThe old list.\n").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let mut pages = Pages::new(app.clone(), Arc::new(|| {}));
+        pages.open("p");
+        let text = |pages: &Pages| pages.loaded.as_ref().map(|l| l.now.segments.join("\n")).unwrap_or_default();
+        let settle = |pages: &mut Pages, done: &dyn Fn(&Pages) -> bool| {
+            let started = std::time::Instant::now();
+            while !done(pages) && started.elapsed() < Duration::from_secs(10) {
+                pages.take_incoming();
+                std::thread::yield_now();
+            }
+        };
+        settle(&mut pages, &|p| text(p).contains("The old list."));
+        std::fs::write(root.join(file), "# New\n\nThe new list.\n").unwrap();
+        taskproxy::shell_view::testing::send_event(&app, "project-files-changed", json!({ "root": path, "files": [file] }));
+        settle(&mut pages, &|p| text(p).contains("The new list."));
+        assert!(text(&pages).contains("The new list."), "{}", text(&pages));
+        assert!(!pages.changed());
+        // Changes made here stay, and it says the file changed
+        if let Some(l) = pages.loaded.as_mut() {
+            l.now.segments[0] = String::from("Typed here.");
+        }
+        std::fs::write(root.join(file), "# Newer\n\nThe newest list.\n").unwrap();
+        taskproxy::shell_view::testing::send_event(&app, "project-files-changed", json!({ "root": path, "files": [file] }));
+        settle(&mut pages, &|p| p.loaded.as_ref().is_some_and(|l| l.base.contains("newest")));
+        assert_eq!(pages.loaded.as_ref().map(|l| l.now.segments[0].clone()).as_deref(), Some("Typed here."));
+        assert!(pages.note.as_ref().is_some_and(|(n, _)| n.contains("changed on disk")));
     }
 
     /// Page scripts come from the repository: one from a project not trusted yet is asked about first, as the web

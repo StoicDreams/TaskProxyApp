@@ -6,7 +6,7 @@ on:
       - main
 
 env:
-  VERSION: 0.4.0
+  VERSION: 0.4.1
 
 jobs:
   test:
@@ -25,9 +25,10 @@ jobs:
             . -> target
             . -> target
       - name: install dependencies
+        # (ffmpeg for its libavcodec, which the native app's tests play H.264, HEVC and AAC with, loaded at run time)
         run: |
           sudo apt update
-          sudo apt install build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev xvfb
+          sudo apt install build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev xvfb ffmpeg
       - name: run the services' tests
         # The tests are all in the library.
         run: cargo test -p taskproxy --lib
@@ -69,7 +70,7 @@ jobs:
       - name: build the app
         run: cargo build --release -p taskproxy-native
       # The exe is "Task Proxy.exe", as the Tauri app's was, so an update replaces it in place and the shortcuts to it
-      # keep working (the installer removes the "taskproxy-native.exe" 0.4.0 installed beside it).
+      # keep working (the installer removes the "taskproxy-native.exe" the first native release installed beside it).
       - name: name the exe
         working-directory: native
         shell: pwsh
@@ -190,6 +191,11 @@ jobs:
           mkdir -p ~/.cache/.cargo-packager/AppImage
           curl -fsSL -o ~/.cache/.cargo-packager/AppImage/AppRun-x86_64 https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
           chmod 755 ~/.cache/.cargo-packager/AppImage/AppRun-x86_64
+      # The AppImage's WebKit starts its helper programs from inside it (native/Cargo.toml's appimage section): this
+      # repo's plugin, put where cargo-packager looks before it downloads one.
+      - name: use this repo's webkit plugin
+        run: |
+          install -m 755 native/packaging/linuxdeploy-plugin-webkit.sh ~/.cache/.cargo-packager/AppImage/linuxdeploy-plugin-webkit.sh
       - name: make the bundles
         working-directory: native
         # (linuxdeploy's strip can't read newer libraries' .relr.dyn sections, so the libraries are bundled unstripped)

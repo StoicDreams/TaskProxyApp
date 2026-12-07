@@ -47,6 +47,12 @@ pub fn startup_patch(data: &Value, version: Option<&str>) -> Value {
 }
 
 /// Pages that were removed, and where their work is done now, for a project last left on one.
+/// Whether a `project-files-changed` payload names the project's navigation or variable definitions, which the
+/// services read again (`reload_project_files`).
+pub fn reloads_project(payload: &Value) -> bool {
+    payload["files"].as_array().into_iter().flatten().any(|f| matches!(f.as_str(), Some(".taskproxy/Navigation.json" | ".taskproxy/Variables.json")))
+}
+
 pub fn moved_page(path: &str) -> &str {
     match path {
         "/docs" | "/script-manager" => "/files",
@@ -105,6 +111,21 @@ impl Core {
             return;
         }
         self.started = true;
+        // The navigation and the variables follow their files changed on disk (through git, an editor or Claude), as
+        // the web app had them: read again by the services, which every screen draws from
+        {
+            let (reader, wake) = (self.app.clone(), self.wake.clone());
+            taskproxy::events::listen(&self.app, move |event, payload| {
+                if event != "project-files-changed" || !reloads_project(payload) {
+                    return;
+                }
+                let (app, wake) = (reader.clone(), wake.clone());
+                taskproxy::app::spawn(async move {
+                    let _ = Core::run(&app, "reload_project_files", json!({})).await;
+                    wake();
+                });
+            });
+        }
         let (app, inbox, wake, changing, busy) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone(), self.busy.clone());
         taskproxy::app::spawn(async move {
             let (data, version) = tokio::join!(Core::run(&app, "get_app_data", json!({})), Core::run(&app, "get_version", json!({})));
@@ -214,6 +235,15 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The navigation and variables are read again when their files change on disk, and not for a page's file.
+    #[test]
+    fn the_navigation_and_variables_are_read_again_when_their_files_change() {
+        assert!(super::reloads_project(&json!({ "files": [".taskproxy/Navigation.json"] })));
+        assert!(super::reloads_project(&json!({ "files": [".taskproxy/pages/a.md", ".taskproxy/Variables.json"] })));
+        assert!(!super::reloads_project(&json!({ "files": [".taskproxy/pages/a.md"] })));
+        assert!(!super::reloads_project(&json!({})));
+    }
 
     #[test]
     fn startup_leaves_out_what_isnt_the_apps_and_switches_scopes_on() {

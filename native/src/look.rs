@@ -212,7 +212,7 @@ pub fn accessibility_ui(ui: &mut Ui, app: &AppCtx) {
         (
             "reduceMotion",
             "Reduce motion",
-            "Panels, menus and tabs change without sliding or fading.",
+            "Menus, dialogs, drawers, tooltips, messages and tabs come and go at once, without growing, sliding or fading.",
             now.reduce_motion,
         ),
         (

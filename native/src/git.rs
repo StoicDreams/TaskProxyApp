@@ -211,6 +211,8 @@ pub struct Git {
     drawing: Option<crate::files::preview::Drawing>,
     image: Option<(String, Option<crate::files::preview::Preview>)>,
     pub sites: crate::site_view::Sites,
+    /// A changed sound or video file's player, as Files plays them (Fabric Media); others play in `sites`.
+    pub media: crate::files::media::Media,
     /// A file the arrow keys moved to: it takes focus once drawn, and its row is brought into sight.
     step_to: Option<(String, usize)>,
 }
@@ -277,6 +279,14 @@ static SAVING_PENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// One change to the drafts kept at a time.
 static PENDING_WRITE: Mutex<()> = Mutex::new(());
 
+/// Keeps a review AI finished for a project that isn't open, until it is.
+pub fn defer_review(app: &AppCtx, path: &str, repo: &str, review: Value) {
+    let _one = PENDING_WRITE.lock();
+    let mut all = pending(app);
+    all.insert(format!("review|{path}|{repo}"), json!({ "path": path, "repo": repo, "review": review }));
+    set_pending(app, all);
+}
+
 /// Puts the drafts kept for the open project in its repos' messages (each only when its message is still what it
 /// was), and forgets them. What wasn't used, for the alerts.
 pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
@@ -288,15 +298,23 @@ pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
     let all = &all;
     let Some(open) = taskproxy::shell_view::open_project(app).map(|p| p.path.replace('\\', "/")) else { return Vec::new() };
     let Some((id, mut messages)) = taskproxy::shell_view::project_value(app, "_gitCommitMessages").map(|(id, v)| (id, v.as_object().cloned().unwrap_or_default())) else { return Vec::new() };
+    let mut reviews = taskproxy::shell_view::project_value(app, "_aiReviews").and_then(|(_, v)| v.as_object().cloned()).unwrap_or_default();
     let mut rest = all.clone();
     let mut notes = Vec::new();
     let mut placed = false;
+    let mut reviewed = false;
     for (key, entry) in all {
         if entry["path"].as_str() != Some(open.as_str()) {
             continue;
         }
         rest.remove(key);
         let repo = entry["repo"].as_str().unwrap_or_default();
+        // A review finished while another project was open
+        if let Some(review) = entry.get("review") {
+            reviews.insert(repo.to_string(), review.clone());
+            reviewed = true;
+            continue;
+        }
         if git_model::place_draft(&mut messages, repo, entry["before"].as_str().unwrap_or_default(), entry["draft"].as_str().unwrap_or_default()) {
             placed = true;
         } else {
@@ -306,10 +324,17 @@ pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
     if rest.len() == all.len() {
         return notes;
     }
-    if placed {
+    if placed || reviewed {
+        let mut set = serde_json::Map::new();
+        if placed {
+            set.insert(String::from("_gitCommitMessages"), Value::Object(messages));
+        }
+        if reviewed {
+            set.insert(String::from("_aiReviews"), Value::Object(reviews));
+        }
         let app2 = app.clone();
         taskproxy::app::spawn(async move {
-            if let Ok(args) = taskproxy::commands::Args::new(json!({ "id": id, "patch": { "set": { "_gitCommitMessages": messages } }, "screen": "native-git" })) {
+            if let Ok(args) = taskproxy::commands::Args::new(json!({ "id": id, "patch": { "set": set }, "screen": "native-git" })) {
                 let _ = taskproxy::commands::from_window(&app2, crate::host::WINDOW, "patch_project_data", args).await;
             }
         });
@@ -438,6 +463,7 @@ impl Git {
                 wake();
             })
         };
+        let media = crate::files::media::Media::new(app.clone(), wake.clone());
         Git {
             full_file: false,
             app,
@@ -481,6 +507,7 @@ impl Git {
             drawing: None,
             image: None,
             sites: crate::site_view::Sites::default(),
+            media,
             step_to: None,
         }
     }
@@ -554,7 +581,10 @@ impl Git {
             return;
         }
         let (app, wake) = (self.app.clone(), self.wake.clone());
+        // (Nothing of the project left goes on playing, and its video's picture is freed)
+        let unused = self.media.release();
         *self = Git::new(app, wake);
+        self.media.adopt(unused);
         self.project = id;
         if self.project.is_none() {
             return;
@@ -985,6 +1015,10 @@ impl Git {
     pub fn select(&mut self, path: &str) {
         let same = self.selected.as_deref() == Some(path);
         self.selected = Some(path.to_string());
+        // (A sound or video plays only while its file shows)
+        if !same {
+            self.media.stop();
+        }
         self.diff = None;
         self.sides = None;
         // (A file shown again, as after a refresh, keeps its notes while they're read again)
@@ -1230,6 +1264,7 @@ impl Git {
     /// The screen, filling `ui`'s region.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load_project();
+        self.media.free_unused(ui);
         let incoming = self
             .inbox
             .lock()
@@ -1283,10 +1318,24 @@ impl Git {
             self.set_data(json!({ "_gitTab": self.tab.id() }));
             self.tab_opened();
         }
-        match self.tab {
-            Tab::Commit => self.commit_ui(ui),
-            Tab::Queue => self.queue_ui(ui),
-            tab => self.tab_ui(ui, tab),
+        if self.tab == Tab::Commit {
+            self.commit_ui(ui);
+            return;
+        }
+        // The other tabs keep Web UI's padding from the page's right edge, so their last button isn't against it
+        let start = ui.cursor();
+        let edge = ui.max_rect().max;
+        let inner = Rect::from_min_max(start, vec2((edge.x - crate::widgets::PADDING).max(start.x), edge.y));
+        let used = {
+            let mut child = ui.child_ui(inner, Direction::Vertical);
+            match self.tab {
+                Tab::Queue => self.queue_ui(&mut child),
+                tab => self.tab_ui(&mut child, tab),
+            }
+            child.used_rect()
+        };
+        if used.height() > 0.0 {
+            ui.reserve(Rect::from_min_max(start, vec2(edge.x, used.max.y)));
         }
     }
 
@@ -1319,8 +1368,9 @@ impl Git {
         // (As tall as the repo picker, a select field at least 2em tall)
         let row_h = (ui.theme().row_height + 4.0).max(ui.theme().text_size * 2.0);
         let row = ui.allocate(vec2(ui.available_width(), row_h));
-        // Refresh and "Repo" on the left, the three buttons on the right, the list between them
-        let right_w = 300.0_f32.min(row.width() * 0.4);
+        // Refresh and "Repo" on the left, the three buttons at the right edge (the web row's `margin-left: auto`), the
+        // list between them
+        let right_w = (crate::widgets::buttons_width(ui, &["Revert All", "Stash", "Pop Stash"]) + 1.0).min(row.width() * 0.4);
         let left = Rect::from_min_size(row.min, vec2(130.0, row_h));
         let right = Rect::from_min_max(vec2(row.max.x - right_w, row.min.y), row.max);
         let middle = Rect::from_min_max(vec2(left.max.x, row.min.y), vec2(right.min.x - 8.0, row.max.y));
@@ -1610,21 +1660,37 @@ impl Git {
                 None => return,
             },
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(&question);
+        // In a dialog, as the web one asked: the question, what can't be undone, Cancel at the left and the action at
+        // the right in its colour
+        let (title, theme) = match &what {
+            Confirm::RevertAll => ("Revert All Changes?", "danger"),
+            Confirm::ForcePull => ("Force Pull?", "danger"),
+            Confirm::RevertFile(_) => ("Revert File?", "danger"),
+            Confirm::DeleteFile(_) => ("Delete File?", "danger"),
+            Confirm::Merge(_) => ("Merge Branch?", "warning"),
+            Confirm::DeleteBranch(_) => ("Delete Branch?", "danger"),
+            Confirm::DeleteUnmerged(..) => ("Delete Unmerged Branch?", "danger"),
+            Confirm::NewBranch(_) => ("New Branch", "primary"),
+            Confirm::DeleteToken => ("Delete Token?", "danger"),
+        };
+        let mut open = true;
+        let (mut cancel, mut act) = (false, false);
+        ui.dialog(&mut open, title, |ui| {
+            ui.wrapped_label(&question);
             if !warning.is_empty() {
-                ui.colored_label(ui.theme().variant(Variant::Error).border, warning);
+                crate::widgets::alert(ui, warning, "danger", false);
             }
             if matches!(what, Confirm::NewBranch(_)) {
                 ui.text_edit(&mut self.branch_name, "New Branch Name");
             }
+            let (cancelled, chosen) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new(action, theme)]);
+            cancel = cancelled;
+            act = chosen[0].clicked();
         });
-        // Cancel at the left edge, the action at the right
-        let (cancel, act) = crate::widgets::action_row(ui, |ui| ui.small_button("Cancel"), &[crate::widgets::Action::plain(action)]);
-        if cancel.clicked() {
+        if cancel || !open {
             self.confirm = None;
         }
-        if act[0].clicked() {
+        if act {
             self.confirm = None;
             self.confirmed(what);
         }
@@ -1935,7 +2001,12 @@ impl Git {
                 let Some(Ok(sides)) = &self.sides else { return };
                 let lines = if deleted { &sides.old } else { &sides.new };
                 let text = lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
-                let clicked = crate::files::preview::draw_text(ui, &mut self.sites, &format!("git:{full}"), &full, kind, &text, &mut self.drawing);
+                // (Markdown by the app's one markdown renderer, as Files previews it)
+                let clicked = if kind == crate::files::preview::Drawn::Markdown {
+                    crate::files::markdown::preview_ui(ui, &format!("git:{full}"), &full, &text)
+                } else {
+                    crate::files::preview::draw_text(ui, &mut self.sites, &format!("git:{full}"), &full, kind, &text, &mut self.drawing)
+                };
                 match clicked.and_then(|url| crate::files::preview::link_target(&full, &url)) {
                     Some(Ok(url)) => self.call("open_url", json!({ "url": url }), |_| Incoming::Wake),
                     Some(Err(file)) => self.open_in_files(&file),
@@ -1958,8 +2029,9 @@ impl Git {
         diff_ui(ui, &diff.0, &diff.1);
     }
 
-    /// Previews a changed file that isn't text, at `full` in the project: an image read and drawn, a video or audio
-    /// played in the isolated web view from the local file server. False for another file.
+    /// Previews a changed file that isn't text, at `full` in the project: an image read and drawn, sound or video played
+    /// here when Fabric Media decodes it, else in the isolated web view from the local file server. False for another
+    /// file.
     fn not_text_ui(&mut self, ui: &mut Ui, full: &str) -> bool {
         use crate::files::preview;
         if preview::is_image(full) {
@@ -1979,6 +2051,16 @@ impl Git {
                 preview::image_ui(ui, image, &name);
             }
             return true;
+        }
+        // Sound and video Fabric Media decodes play here, as in Files; others in the isolated web view
+        if crate::files::media::Media::may_play(full) {
+            let played = self.media.ui(ui, full);
+            if let Some(note) = self.media.note.take() {
+                self.note = Some((note, Variant::Error));
+            }
+            if played {
+                return true;
+            }
         }
         if let (Some(kind), Some(base)) = (preview::media_kind(full), taskproxy::shell_view::file_server_base()) {
             let html = preview::media_page(&preview::file_url(&base, full), kind);
@@ -2003,52 +2085,133 @@ impl Git {
     }
 
     /// The queue's jobs, running and finished.
+    /// The Queue tab, as the web one: the commits running and waiting, in every project and repo, then those that
+    /// ended this session, each a table of what it commits and how it's going.
     fn queue_ui(&mut self, ui: &mut Ui) {
         let active: Vec<Value> = self.jobs["active"].as_array().cloned().unwrap_or_default();
-        let finished: Vec<Value> = self.jobs["finished"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let finished: Vec<Value> = self.jobs["finished"].as_array().cloned().unwrap_or_default();
+        ui.add_space(PAD);
         ui.heading("Queued and Running");
+        let mut cancel = None;
         if active.is_empty() {
             ui.weak("No commits are queued or running. Turn on Queue beside Commit to queue them.");
-        }
-        let mut cancel = None;
-        for job in &active {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(&job_summary(job));
-                let state = match job["state"].as_str() {
-                    Some("script") => format!(
-                        "Running {}",
-                        job["script"]["path"].as_str().unwrap_or("the script")
-                    ),
-                    Some("committing") => String::from("Processing Commit"),
-                    _ => match job["place"].as_u64() {
-                        Some(1) | None => String::from("Queued, next"),
-                        Some(n) => format!("Queued, number {n}"),
-                    },
-                };
-                ui.weak(&state);
-                if ui
-                    .small_button(&format!("Cancel {}", job_title(job)))
-                    .clicked()
-                {
-                    cancel = job["id"].as_str().map(String::from);
-                }
-            });
+        } else {
+            cancel = queue_table(ui, "git-queue-active", "Queued and Running", "State", &active, false);
         }
         if let Some(id) = cancel {
             self.cancel_job(&id);
         }
-        ui.heading("Finished");
-        for job in &finished {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(&job_summary(job));
-                ui.weak(job["outcome"]["state"].as_str().unwrap_or_default());
-                ui.weak(job["outcome"]["text"].as_str().unwrap_or_default());
-            });
+        if !finished.is_empty() {
+            ui.add_space(PAD);
+            ui.heading("Finished");
+            queue_table(ui, "git-queue-finished", "Finished", "Result", &finished, true);
         }
     }
+}
+
+/// How a job in the queue is going, as the web Queue says it.
+fn job_state(job: &Value) -> String {
+    match job["state"].as_str() {
+        Some("script") => {
+            let path = job["script"]["path"].as_str().unwrap_or("the script");
+            format!("Running {}", path.rsplit(['/', '\\']).next().unwrap_or(path))
+        }
+        Some("committing") => String::from("Processing Commit"),
+        _ => match job["place"].as_u64() {
+            Some(1) => String::from("Queued, next"),
+            Some(n) if n > 1 => format!("Queued, number {n}"),
+            _ => String::from("Queued"),
+        },
+    }
+}
+
+/// A table of commit jobs (the web Queue's `queue-table`): project, repo, message, script, sync and how it's going or
+/// went; jobs going end with their Cancel, those `finished` with the time they ended and what happened. The id of the
+/// job whose Cancel was clicked.
+fn queue_table(ui: &mut Ui, id: &str, label: &str, last: &str, jobs: &[Value], finished: bool) -> Option<String> {
+    let t = ui.theme().clone();
+    // (Within the rows' view, beside their scrollbar, so nothing scrolls sideways)
+    let width = (ui.available_width() - t.scrollbar_width - 4.0).max(0.0);
+    let action_w = crate::widgets::small(ui, |ui| crate::widgets::buttons_width(ui, &["Cancel Queue"])) + 16.0;
+    let end_w = if finished { 110.0 } else { action_w };
+    let (project_w, repo_w, script_w, sync_w, state_w) = (width * 0.14, width * 0.1, width * 0.16, 60.0, width * 0.2);
+    let message_w = (width - project_w - repo_w - script_w - sync_w - state_w - end_w).max(120.0);
+    let columns = [
+        fabric_ui::widgets::Column::new("project", "Project", project_w).unsortable(),
+        fabric_ui::widgets::Column::new("repo", "Repo", repo_w).unsortable(),
+        fabric_ui::widgets::Column::new("message", "Message", message_w).unsortable(),
+        fabric_ui::widgets::Column::new("script", "Run Before Commit", script_w).unsortable(),
+        fabric_ui::widgets::Column::new("sync", "Sync", sync_w).unsortable(),
+        fabric_ui::widgets::Column::new("state", last, state_w).unsortable(),
+        fabric_ui::widgets::Column::new("end", if finished { "Ended" } else { "Actions" }, end_w).unsortable(),
+    ];
+    // (A finished job's row has room for what happened under its result)
+    let row_h = if finished { t.row_height + t.small_text_size + 4.0 } else { t.row_height + 4.0 };
+    let height = (jobs.len() as f32 + 1.0) * (row_h + 4.0) + 8.0;
+    let mut sort = None;
+    let mut selection = fabric_ui::widgets::Selection::new();
+    let mut cancel = None;
+    ui.table(
+        id,
+        fabric_ui::widgets::ListOptions::new(label, jobs.len()).height(height).row_height(row_h).not_selectable(),
+        &columns,
+        &mut sort,
+        &mut selection,
+        |ui, cell| {
+            let Some(job) = jobs.get(cell.row) else { return };
+            match cell.column {
+                0 => {
+                    ui.label(job["projectName"].as_str().unwrap_or_default());
+                }
+                1 => {
+                    ui.label(&repo_name(job["repo"].as_str().unwrap_or_default()));
+                }
+                2 => {
+                    let r = ui.label(&job_title(job));
+                    ui.tooltip(&r, job["message"].as_str().unwrap_or_default());
+                }
+                3 => {
+                    ui.label(job["script"]["path"].as_str().unwrap_or("None"));
+                }
+                4 => {
+                    ui.label(if job["syncAfter"].as_bool().unwrap_or(false) { "Yes" } else { "No" });
+                }
+                5 if finished => {
+                    ui.label(job["outcome"]["state"].as_str().unwrap_or_default());
+                    let detail = job["outcome"]["text"].as_str().unwrap_or_default();
+                    if !detail.is_empty() {
+                        crate::widgets::weak_sized(ui, detail, ui.theme().small_text_size);
+                    }
+                }
+                5 => {
+                    ui.label(&job_state(job));
+                }
+                _ if finished => {
+                    let ended = job["endedAt"].as_i64().and_then(chrono::DateTime::from_timestamp_millis);
+                    if let Some(ended) = ended {
+                        ui.weak(&ended.with_timezone(&chrono::Local).format("%-I:%M:%S %p").to_string());
+                    }
+                }
+                _ => {
+                    let text = match job["state"].as_str() {
+                        Some("script") => "Cancel",
+                        Some("queued") | None => "Cancel Queue",
+                        _ => return,
+                    };
+                    crate::widgets::small(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let r = crate::widgets::button(ui, text, "danger");
+                            ui.access(&r, fabric_ui::Role::Button, &format!("Cancel {}", job_title(job)));
+                            if r.clicked() {
+                                cancel = job["id"].as_str().map(String::from);
+                            }
+                        });
+                    });
+                }
+            }
+        },
+    );
+    cancel
 }
 
 /// A job's message's first line.
@@ -2060,22 +2223,6 @@ fn job_title(job: &Value) -> String {
         .next()
         .unwrap_or_default()
         .to_string()
-}
-
-/// A job as the queue lists it: project, repo, message, script, and whether it syncs after.
-fn job_summary(job: &Value) -> String {
-    format!(
-        "{} \u{b7} {} \u{b7} {} \u{b7} Before: {} \u{b7} Sync: {}",
-        job["projectName"].as_str().unwrap_or_default(),
-        repo_name(job["repo"].as_str().unwrap_or_default()),
-        job_title(job),
-        job["script"]["path"].as_str().unwrap_or("None"),
-        if job["syncAfter"].as_bool().unwrap_or(false) {
-            "Yes"
-        } else {
-            "No"
-        },
-    )
 }
 
 /// The two sides of a file side by side, as the web compare (`webui-content-compare`) draws them: each row the old line
@@ -2288,6 +2435,81 @@ mod tests {
         .expect("put in its repo, the other project's kept");
     }
 
+    /// A review AI finished after its project was closed is kept, and shown in that repo's Review once the project
+    /// opens again, not put in the project open when it finished.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_review_for_a_closed_project_goes_in_when_it_opens_again() {
+        let (app, dir) = project().await;
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let repo = format!("{path}/");
+        defer_review(&app, &path, &repo, json!({ "markdown": "Looks good", "scope": "changes", "focus": "" }));
+        defer_review(&app, "/other/project", "/other/project/", json!({ "markdown": "Not this one" }));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while taskproxy::shell_view::app_value(&app, PENDING_DRAFTS).as_object().is_none_or(|a| a.len() != 2) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("kept");
+        assert!(apply_pending_drafts(&app).is_empty());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let reviews = taskproxy::shell_view::project_value(&app, "_aiReviews").map(|(_, v)| v).unwrap_or_default();
+                let pending = taskproxy::shell_view::app_value(&app, PENDING_DRAFTS);
+                if reviews[&repo]["markdown"] == "Looks good" && pending.as_object().is_some_and(|a| a.len() == 1 && a.contains_key("review|/other/project|/other/project/")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("put in its repo's review, the other project's kept");
+    }
+
+    /// Each project's and repo's AI requests have ids of their own, so one started in another project never stops one
+    /// here as "still running" (2026-12-07: every project's commit messages and reviews shared one id).
+    #[test]
+    fn ai_requests_in_different_projects_and_repos_have_ids_of_their_own() {
+        let ids = [
+            super::tabs::request_id("message", &super::tabs::busy_key("/a", "/a/")),
+            super::tabs::request_id("message", &super::tabs::busy_key("/b", "/b/")),
+            super::tabs::request_id("message", &super::tabs::busy_key("/a", "/a/lib")),
+            super::tabs::request_id("review", &super::tabs::busy_key("/a", "/a/")),
+        ];
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    }
+
+    /// A changed video Fabric Media decodes plays here, as in Files (H.264 by the computer's own decoder), and one it
+    /// can't goes to the web view (2026-12-07: every video went to the web view).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_video_plays_here_as_in_files_and_one_it_cant_decode_goes_to_the_web_view() {
+        let (app, dir) = project().await;
+        let root = dir.path().join("repo");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/clip.webm"), root.join("clip.webm")).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/clip-h264.mp4"), root.join("clip-h264.mp4")).unwrap();
+        // (Bytes that aren't text, as a video's are: a file that reads as text shows its diff)
+        std::fs::write(root.join("other.mkv"), [0x1a, 0x45, 0xdf, 0xa3, 0x00, 0xff, 0x00, 0x80, 0x00]).unwrap();
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| ["clip.webm", "clip-h264.mp4", "other.mkv"].iter().all(|f| g.changes.iter().any(|c| c.path == *f))).await;
+        // (Named by its place in the project, as Files names it)
+        let repo = git.borrow().repo.clone().unwrap_or_default();
+        let full = |name: &str| if repo.is_empty() { name.to_string() } else { format!("{repo}/{name}") };
+        git.borrow_mut().select("clip.webm");
+        let clip = full("clip.webm");
+        until(&git, &mut harness, |g| g.media.video_state(&clip) == Some((true, false))).await;
+        assert!(harness.query(fabric_ui::Role::Button, "Play").is_some(), "its player shows");
+        // H.264 with AAC, by the computer's own decoder (FFmpeg's libavcodec on Linux), plays here too
+        git.borrow_mut().select("clip-h264.mp4");
+        let h264 = full("clip-h264.mp4");
+        until(&git, &mut harness, |g| g.media.video_state(&h264).is_some_and(|(drawn, web)| drawn || web)).await;
+        assert_eq!(git.borrow().media.video_state(&h264), Some((true, false)), "played here, not in the web view");
+        git.borrow_mut().select("other.mkv");
+        let other = full("other.mkv");
+        until(&git, &mut harness, |g| g.media.video_state(&other) == Some((false, true))).await;
+        assert_eq!(git.borrow().media.video_state(&clip), None, "the first stopped when another file showed");
+    }
+
     /// A changed markdown file has Raw | Preview, as the web one's, and a changed image is drawn, not called not text.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_changed_file_that_can_be_drawn_is_previewed_and_an_image_is_shown() {
@@ -2305,7 +2527,7 @@ mod tests {
         harness.click(fabric_ui::Role::RadioButton, "Preview").step();
         harness.step();
         assert!(git.borrow().render_preview);
-        assert!(git.borrow().drawing.is_some());
+        assert!(harness.query(fabric_ui::Role::Heading, "Storefront").is_some(), "the markdown drawn");
         assert!(harness.query(fabric_ui::Role::CheckBox, "Show Full File").is_none());
         git.borrow_mut().select("logo.png");
         until(&git, &mut harness, |g| g.sides.is_some()).await;
@@ -2573,12 +2795,19 @@ mod tests {
             String::from_utf8_lossy(&log.stdout).lines().next(),
             Some("Change a")
         );
-        // Delete new file asks first, then deletes it
+        // Delete new file asks first, in a dialog (2026-12-07: the question was a line above the tabs), and Cancel
+        // keeps it; then deletes it
         harness.click(Role::Button, "Delete new.txt").step();
         assert_eq!(
             git.borrow().confirm,
             Some(Confirm::DeleteFile(String::from("new.txt")))
         );
+        harness.step();
+        assert!(harness.query(Role::Dialog, "Delete File?").is_some(), "asked in a dialog");
+        harness.click(Role::Button, "Cancel").steps(2);
+        assert_eq!(git.borrow().confirm, None);
+        assert!(git.borrow().changes.iter().any(|c| c.path == "new.txt"), "kept");
+        harness.click(Role::Button, "Delete new.txt").steps(2);
         harness.click(Role::Button, "Delete").step();
         until(&git, &mut harness, |g| {
             g.changes.is_empty() && g.changes_repo.is_some()
@@ -2618,6 +2847,13 @@ mod tests {
             std::fs::read_to_string(dir.path().join("repo/.gitignore")).unwrap_or_default(),
             "new.txt\n"
         );
+        // What saving did is said in the tab, by its buttons, not above the tabs
+        until(&git, &mut harness, |g| g.tabs.said.is_some()).await;
+        let said = git.borrow().tabs.said.clone();
+        assert!(matches!(&said, Some((Tab::Ignore, _, Variant::Success))), "{said:?}");
+        assert!(git.borrow().note.is_none());
+        harness.step();
+        harness.get_label(&said.map(|s| s.1).unwrap_or_default());
         git.borrow_mut().tabs.check_path = String::from("new.txt");
         harness.step();
         harness.click(Role::Button, "Check").step();
@@ -2637,6 +2873,8 @@ mod tests {
         })
         .await;
         assert_eq!(git.borrow().data("git_pat_host"), json!("github.com"));
+        harness.step();
+        harness.get_label("PAT successfully saved to project scope.");
         // Open in Files names the file for Files
         git.borrow_mut().tab = Tab::Commit;
         git.borrow_mut().select(".gitignore");
@@ -2812,6 +3050,33 @@ mod tests {
     }
 
     /// The Git Controller leads to Git Across Repos, with a project open or not.
+    /// The Queue lists the jobs going and those ended in tables, each going one with its Cancel, named by its message,
+    /// and Finished only once one has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_queue_lists_jobs_in_tables_with_their_cancel() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes_repo.is_some()).await;
+        let job = |id: &str, message: &str, state: &str| json!({ "id": id, "projectName": "Demo", "projectPath": "/nowhere", "repo": "", "message": message, "syncAfter": true, "state": state, "place": 2 });
+        let mut done = job("3", "Ended one", "finished");
+        done["outcome"] = json!({ "state": "Committed", "text": "Committed 2 files." });
+        done["endedAt"] = json!(1_765_100_000_000_i64);
+        git.borrow_mut().receive(Incoming::Jobs(json!({ "rev": 1, "active": [job("1", "Fix the login\nMore", "queued"), job("2", "Being made", "committing")], "finished": [] })));
+        git.borrow_mut().tab = Tab::Queue;
+        harness.step();
+        harness.get(Role::Table, "Queued and Running");
+        harness.get(Role::Button, "Cancel Fix the login");
+        harness.get_label("Queued, number 2");
+        // (Being committed: too late to cancel)
+        assert!(harness.query(Role::Button, "Cancel Being made").is_none());
+        assert!(harness.query(Role::Table, "Finished").is_none());
+        git.borrow_mut().receive(Incoming::Jobs(json!({ "rev": 2, "active": [], "finished": [done] })));
+        harness.step();
+        harness.get(Role::Table, "Finished");
+        harness.get_label("Committed 2 files.");
+        harness.get_label("No commits are queued or running. Turn on Queue beside Commit to queue them.");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn git_across_repos_is_a_click_away() {
         let dir = tempfile::tempdir().unwrap();

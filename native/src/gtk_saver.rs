@@ -22,8 +22,6 @@ pub fn seen_of(kind: gdk::EventType, root: Option<(f64, f64)>) -> Option<Seen> {
 #[derive(Default)]
 pub struct GtkSaver {
     windows: Vec<(gtk::Window, fabric_gtk::FabricArea)>,
-    /// One GPU device for the savers' areas, made the first time and kept.
-    device: Option<(wgpu::Device, wgpu::Queue)>,
     shown_at: Option<Instant>,
     wake: Wake,
 }
@@ -35,15 +33,14 @@ pub fn show(saver: &Rc<RefCell<GtkSaver>>, app: &AppCtx) {
     }
     let Some(display) = gdk::Display::default() else { return };
     let kind = screen_saver::config(app).saver;
-    if saver.borrow().device.is_none() {
-        match fabric_ui::offscreen::headless_device() {
-            Ok(device) => saver.borrow_mut().device = Some(device),
-            Err(err) => {
-                eprintln!("The screen saver can't be drawn: {err}");
-                return;
-            }
+    // (On the GPU the window's areas share, presenting on each monitor's window at its rate)
+    let gpu = match fabric_gtk::Gpu::shared() {
+        Ok(gpu) => gpu,
+        Err(err) => {
+            eprintln!("The screen saver can't be drawn: {err}");
+            return;
         }
-    }
+    };
     let started = Instant::now();
     let blank = gdk::Cursor::for_display(&display, gdk::CursorType::BlankCursor);
     let mut windows = Vec::new();
@@ -58,14 +55,10 @@ pub fn show(saver: &Rc<RefCell<GtkSaver>>, app: &AppCtx) {
         window.set_skip_pager_hint(true);
         window.move_(g.x(), g.y());
         window.set_default_size(g.width(), g.height());
-        let area = {
-            let s = saver.borrow();
-            let (device, queue) = s.device.as_ref().expect("made above");
-            fabric_gtk::FabricArea::with_device(device, queue, move |ui| {
-                let rect = ui.max_rect();
-                saver_art::paint(ui, kind, rect, started.elapsed().as_secs_f64(), Pace::Full, false);
-            })
-        };
+        let area = fabric_gtk::FabricArea::with_gpu(&gpu, move |ui| {
+            let rect = ui.max_rect();
+            saver_art::paint(ui, kind, rect, started.elapsed().as_secs_f64(), Pace::Full, false);
+        });
         area.set_clear_color(Some(fabric_ui::Color::BLACK));
         // (The area sets its own pointer on its first frame: hidden again after each)
         area.on_output({

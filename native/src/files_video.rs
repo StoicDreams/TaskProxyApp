@@ -1,15 +1,18 @@
-//! Files' video preview: a WebM, Matroska, MP4, MOV or IVF file whose video Fabric Media decodes (VP8, VP9, AV1)
-//! played here, its picture drawn frame by frame and its sound (Opus, Vorbis, FLAC or MP3 beside it) played in step
-//! by Fabric Media's player, whose position is the clock; with no sound, the clock is the computer's. Play and Pause,
-//! Stop, and a slider for where it is (dragged to seek, from the nearest key frame). A video it can't decode (H.264
-//! for now), or whose sound it can't (AAC), plays in the isolated web view as before, so a video never plays without
-//! its sound. One plays at a time; it stops when another file shows, its tab closes or the project changes.
+//! The video player (`media::Media`, in Files and the Git Controller): a WebM, Matroska, MP4, MOV or IVF file whose
+//! video Fabric Media decodes (VP8, VP9 and AV1 its own; H.264 and HEVC by the computer's decoders, with
+//! `system-codecs`) played here, its picture drawn frame by frame and its sound (Opus, Vorbis, FLAC, MP3 or AAC beside
+//! it) played in step by Fabric Media's player, whose position is the clock; with no sound, the clock is the
+//! computer's. Play and Pause, Stop, and a slider for where it is (dragged to seek, from the nearest key frame). A
+//! video it can't decode (Linux without FFmpeg's libavcodec, for H.264), or whose sound it can't, plays in the isolated
+//! web view as before, with why above it, so a video never plays without its sound. One plays at a time; it stops when
+//! another file shows, its tab closes or the project changes.
 
-use super::{Files, Incoming};
+use super::media::{Media, Read};
 use fabric_media::fabric_audio::{Format, Player, State};
-use fabric_media::video::{Playback, Video};
+use fabric_media::video::{Playback, Shown, Video};
 use fabric_ui::{TextureId, Ui, vec2};
-use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// The largest video file read to play here.
@@ -33,12 +36,14 @@ pub enum Watch {
     Reading,
     /// Played here.
     Ready(Box<Ready>),
-    /// Played in the isolated web view (this can't decode it).
-    Web,
+    /// Played in the isolated web view (this can't decode it: why).
+    Web(String),
 }
 
 pub struct Ready {
-    playback: Playback,
+    video: Arc<Video>,
+    /// Its frames, decoded on a thread of its own.
+    frames: Frames,
     sound: Option<(Format, Arc<Vec<f32>>)>,
     /// The picture drawn, and which frame it is.
     texture: Option<(TextureId, usize)>,
@@ -48,10 +53,110 @@ pub struct Ready {
 }
 
 impl Ready {
-    fn new(clip: Clip) -> Ready {
-        let sound = clip.audio.map(|a| (Format { sample_rate: a.sample_rate, channels: a.channels }, Arc::new(a.samples)));
-        Ready { playback: Playback::new(clip.video), sound, texture: None, at: 0.0, since: None }
+    /// Whether a picture of it is drawn.
+    #[cfg(test)]
+    pub fn drawn(&self) -> bool {
+        self.texture.is_some()
     }
+
+    fn new(clip: Clip, wake: Arc<dyn Fn() + Send + Sync>) -> Ready {
+        let sound = clip.audio.map(|a| (Format { sample_rate: a.sample_rate, channels: a.channels }, Arc::new(a.samples)));
+        Ready { frames: Frames::start(clip.video.clone(), wake), video: clip.video, sound, texture: None, at: 0.0, since: None }
+    }
+}
+
+/// What the decoding thread gives the window: the newest picture not yet drawn, or why it stopped.
+#[derive(Default)]
+struct Decoded {
+    shown: Option<Shown>,
+    failed: Option<String>,
+}
+
+/// A video's frames, decoded on a thread of its own (never the window's: a frame of a large video takes a while, and
+/// a decoder that fails must never take the app with it). The window asks for the frame of a moment, and draws the
+/// newest picture the thread has made; the thread ends when this is dropped.
+pub(crate) struct Frames {
+    ask: Sender<usize>,
+    /// The frame last asked for.
+    asked: Option<usize>,
+    decoded: Arc<Mutex<Decoded>>,
+}
+
+impl Frames {
+    pub(crate) fn start(video: Arc<Video>, wake: Arc<dyn Fn() + Send + Sync>) -> Frames {
+        let (ask, asks) = channel::<usize>();
+        let decoded = Arc::new(Mutex::new(Decoded::default()));
+        let given = decoded.clone();
+        let started = std::thread::Builder::new().name(String::from("video frames")).spawn(move || {
+            let mut playback = Playback::new(video);
+            while let Ok(mut index) = asks.recv() {
+                // (Only the newest moment asked for: the window may ask faster than frames decode)
+                while let Ok(newer) = asks.try_recv() {
+                    index = newer;
+                }
+                let Some(time) = playback.video().frames.get(index).map(|f| f.time) else { continue };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_frame(&mut playback, index, time)));
+                let Ok(mut out) = given.lock() else { return };
+                match result {
+                    Ok(Some(shown)) => out.shown = Some(shown),
+                    Ok(None) => continue,
+                    Err(panic) => {
+                        out.failed = Some(format!("This video's frames couldn't be decoded{}.", super::preview::panic_reason(&*panic)));
+                        drop(out);
+                        wake();
+                        return;
+                    }
+                }
+                drop(out);
+                wake();
+            }
+        });
+        if started.is_err() {
+            decoded.lock().map(|mut d| d.failed = Some(String::from("A thread to decode this video couldn't be started."))).ok();
+        }
+        Frames { ask, asked: None, decoded }
+    }
+
+    /// Asks for the frame shown at `seconds` of `video`, when it isn't the one asked for last.
+    pub(crate) fn ask_at(&mut self, video: &Video, seconds: f64) {
+        let Some(index) = frame_index(video, seconds) else { return };
+        if self.asked != Some(index) {
+            self.asked = Some(index);
+            let _ = self.ask.send(index);
+        }
+    }
+
+    /// The newest picture decoded since last taken, and why decoding stopped, when it has.
+    pub(crate) fn take(&self) -> (Option<Shown>, Option<String>) {
+        self.decoded.lock().map(|mut d| (d.shown.take(), d.failed.clone())).unwrap_or((None, Some(String::from("This video's frames couldn't be decoded."))))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Frames decoded on this thread (a test's window thread decodes none).
+    pub static FRAMES_DECODED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A frame's data that makes a test's decoder fail as a decoder with a bug would: by panicking.
+#[cfg(test)]
+pub const PANICS_IN_A_TEST: &[u8] = b"a frame a test's decoder panics on";
+
+/// The picture for the moment of frame `index` (at `time`), when there's a new one.
+fn decode_frame(playback: &mut Playback, index: usize, time: f64) -> Option<Shown> {
+    #[cfg(test)]
+    {
+        FRAMES_DECODED_HERE.with(|n| n.set(n.get() + 1));
+        assert!(playback.video().frames.get(index).is_none_or(|f| f.data != PANICS_IN_A_TEST), "a decoder bug");
+    }
+    let _ = index;
+    playback.frame_at(time).cloned()
+}
+
+/// The frame of `video` shown at `seconds`: the last whose time has come (the first, before it), in the order frames
+/// are shown (which B-frames store them out of).
+pub fn frame_index(video: &Video, seconds: f64) -> Option<usize> {
+    video.index_at(seconds)
 }
 
 /// Where a video without sound is: `at`, plus the time since it started again when it's playing, no further than its
@@ -60,22 +165,29 @@ pub fn clock_position(at: f64, playing_for: Option<f64>, duration: f64) -> f64 {
     (at + playing_for.unwrap_or(0.0)).min(duration.max(0.0))
 }
 
-impl Files {
+/// A video file's frames and sound, read off the window's thread. A file Fabric Media can't read (a codec it doesn't
+/// decode, one the computer has no decoder for, a damaged file, or one it fails on) says why, and plays in the web
+/// view instead.
+pub fn read_clip(bytes: &[u8]) -> Result<Clip, String> {
+    super::preview::unpanicked(|| {
+        let video = fabric_media::video::read_video(bytes)?;
+        // (Sound it can't decode plays in the web view with the picture, rather than not at all)
+        let audio = match fabric_media::decode_audio(bytes) {
+            Ok(audio) => Some(audio),
+            Err(err) if err == fabric_media::NO_SOUND => None,
+            Err(err) => return Err(err),
+        };
+        Ok(Clip { video: Arc::new(video), audio })
+    })
+}
+
+impl Media {
     fn read_video(&self, path: &str) {
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
         taskproxy::app::spawn_blocking(move || {
-            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_VIDEO_BYTES).and_then(|bytes| {
-                let video = fabric_media::video::read_video(&bytes)?;
-                // (Sound it can't decode plays in the web view with the picture, rather than not at all)
-                let audio = match fabric_media::decode_audio(&bytes) {
-                    Ok(audio) => Some(audio),
-                    Err(err) if err == fabric_media::NO_SOUND => None,
-                    Err(err) => return Err(err),
-                };
-                Ok(Clip { video: Arc::new(video), audio })
-            });
+            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_VIDEO_BYTES).and_then(|bytes| read_clip(&bytes));
             if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Video { path, result });
+                inbox.push(Read::Video { path, result });
             }
             wake();
         });
@@ -85,8 +197,8 @@ impl Files {
     pub(super) fn video_read(&mut self, path: String, result: Result<Clip, String>) {
         if self.video.as_ref().is_some_and(|(shown, _)| *shown == path) {
             let watch = match result {
-                Ok(clip) => Watch::Ready(Box::new(Ready::new(clip))),
-                Err(_) => Watch::Web,
+                Ok(clip) => Watch::Ready(Box::new(Ready::new(clip, self.wake.clone()))),
+                Err(why) => Watch::Web(why),
             };
             self.video = Some((path, watch));
         }
@@ -115,10 +227,14 @@ impl Files {
                 ui.weak("Reading…");
                 return true;
             }
-            Watch::Web => return false,
+            Watch::Web(why) => {
+                // (Why it isn't played here, above the web view's player: H.264 on Linux needs FFmpeg's libavcodec)
+                ui.weak(&format!("Played by the web view: {why}"));
+                return false;
+            }
             Watch::Ready(ready) => ready,
         };
-        let duration = ready.playback.video().duration;
+        let duration = ready.video.duration;
         let state = match (&ready.sound, &self.player) {
             (Some(_), Some(player)) => player.state(),
             (Some(_), None) => State::Stopped,
@@ -138,17 +254,20 @@ impl Files {
             Some(_) => self.player.as_ref().map_or(0.0, |p| p.seconds()),
             None => clock_position(ready.at, ready.since.map(|s| s.elapsed().as_secs_f64()), duration),
         };
-        // The picture for this moment, drawn once it changes
-        let (width, height) = (ready.playback.video().width.max(1) as f32, ready.playback.video().height.max(1) as f32);
-        if let Some(shown) = ready.playback.frame_at(position) {
-            let (index, w, h, rgba) = (shown.index, shown.width, shown.height, shown.rgba.clone());
-            if let Some(texture) = ui.ctx().load_image(w, h, rgba)
-                && let Some((old, _)) = ready.texture.replace((texture, index))
-            {
-                ui.ctx().free_image(old);
-            }
+        // The picture for this moment, decoded off the window's thread and drawn once it comes
+        let (width, height) = (ready.video.width.max(1) as f32, ready.video.height.max(1) as f32);
+        ready.frames.ask_at(&ready.video, position);
+        let (shown, failed) = ready.frames.take();
+        if let Some(shown) = shown
+            && let Some(texture) = ui.ctx().load_image(shown.width, shown.height, shown.rgba)
+            && let Some((old, _)) = ready.texture.replace((texture, shown.index))
+        {
+            ui.ctx().free_image(old);
         }
         let name = path.rsplit('/').next().unwrap_or(path);
+        if let Some(failed) = failed {
+            ui.wrapped_label(&failed);
+        }
         ui.weak(&format!("{} × {} pixels, {}{}", width as u32, height as u32, super::sound::clock(duration), if ready.sound.is_some() { ", with sound" } else { "" }));
         let room = vec2(ui.available_width(), (ui.available_height() - 110.0).max(60.0));
         let scale = (room.x / width).min(room.y / height).min(1.0);
@@ -238,6 +357,69 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waits_for(frames: &Frames, done: impl Fn(&(Option<Shown>, Option<String>)) -> bool) -> (Option<Shown>, Option<String>) {
+        let started = Instant::now();
+        loop {
+            let got = frames.take();
+            if done(&got) {
+                return got;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the decoding thread never answered");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A decoder that panics on a frame stops that video's pictures with a reason, and nothing else: the thread it ran
+    /// on is its own, never the window's, so the app goes on.
+    #[test]
+    fn a_decoder_that_panics_stops_only_its_video_and_says_why() {
+        let frame = |time: f64, data: &[u8]| fabric_media::video::VideoFrame { time, key: true, data: data.to_vec() };
+        let video = Arc::new(Video { codec: fabric_media::video::Codec::Vp8, config: Vec::new(), width: 16, height: 16, frames: vec![frame(0.0, b"not vp8"), frame(0.5, PANICS_IN_A_TEST)], order: Vec::new(), duration: 1.0 });
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = woken.clone();
+        let mut frames = Frames::start(video.clone(), Arc::new(move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        frames.ask_at(&video, 0.7);
+        let (_, failed) = waits_for(&frames, |(_, failed)| failed.is_some());
+        assert_eq!(failed.as_deref(), Some("This video's frames couldn't be decoded (a decoder bug)."));
+        assert!(woken.load(std::sync::atomic::Ordering::SeqCst) > 0, "the window was woken to say so");
+        // Asking again is harmless (the thread has ended)
+        frames.ask_at(&video, 0.0);
+        assert!(frames.take().1.is_some());
+        assert_eq!(FRAMES_DECODED_HERE.with(|n| n.get()), 0, "nothing decoded on the asking thread");
+    }
+
+    #[test]
+    fn the_frame_for_a_moment_is_the_last_whose_time_has_come() {
+        let frame = |time: f64| fabric_media::video::VideoFrame { time, key: true, data: Vec::new() };
+        let video = Video { codec: fabric_media::video::Codec::Vp8, config: Vec::new(), width: 1, height: 1, frames: vec![frame(0.0), frame(0.5), frame(1.0)], order: Vec::new(), duration: 1.5 };
+        assert_eq!([-1.0, 0.0, 0.49, 0.5, 9.0, f64::NAN].map(|t| frame_index(&video, t)), [Some(0), Some(0), Some(0), Some(1), Some(2), Some(0)]);
+        // Frames stored out of the order they're shown (B-frames): the one shown, by its time
+        let stored = Video { frames: vec![frame(0.0), frame(1.0), frame(0.5)], order: vec![0, 2, 1], ..video.clone() };
+        assert_eq!([-1.0, 0.0, 0.49, 0.5, 0.99, 9.0].map(|t| frame_index(&stored, t)), [Some(0), Some(0), Some(0), Some(2), Some(2), Some(1)]);
+        assert_eq!(frame_index(&Video { frames: Vec::new(), ..video }, 1.0), None);
+    }
+
+    /// H.264 with AAC in MP4 plays here, by this computer's decoder (FFmpeg's libavcodec on Linux, installed where
+    /// the tests run): its frames, stored out of the order they're shown, and its sound.
+    #[test]
+    fn an_h264_video_with_aac_sound_is_read_to_play_here() {
+        let clip = read_clip(include_bytes!("../tests/fixtures/clip-h264.mp4")).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!((clip.video.codec, clip.video.width, clip.video.height), (fabric_media::video::Codec::H264, 96, 72));
+        assert!(!clip.video.order.is_empty(), "B-frames: stored out of the order shown");
+        let audio = clip.audio.expect("its AAC sound");
+        assert_eq!((audio.sample_rate, audio.channels, audio.samples.len()), (44_100, 2, 88_200 * 2));
+        // Its first frame, decoded off the asking thread
+        let mut frames = Frames::start(clip.video.clone(), Arc::new(|| {}));
+        frames.ask_at(&clip.video, 0.0);
+        let (shown, failed) = waits_for(&frames, |(shown, failed)| shown.is_some() || failed.is_some());
+        assert_eq!(failed, None);
+        let shown = shown.unwrap();
+        assert_eq!((shown.index, shown.width, shown.height, shown.rgba.len()), (0, 96, 72, 96 * 72 * 4));
+        assert_eq!(FRAMES_DECODED_HERE.with(|n| n.get()), 0, "nothing decoded on the asking thread");
+    }
 
     #[test]
     fn files_tries_webm_matroska_and_ivf_itself_and_a_silent_clock_stops_at_the_end() {

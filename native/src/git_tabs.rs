@@ -4,9 +4,9 @@
 //! (the AI's review of what's changed, kept by repo in `_aiReviews`), Run Before Commit (a project script run before
 //! the commit, with its parameters' values kept in `_gitBeforeCommit`), and Write with AI for the message.
 
-use super::{Confirm, Git, Incoming as Outer, Reload, Tab};
+use super::{Confirm, Git, Incoming as Outer, PAD, Reload, Tab};
 use crate::git_model::{self, Inclusion, ParamKind, ScriptParam};
-use fabric_ui::{Ui, Variant};
+use fabric_ui::{Direction, Rect, Response, Ui, Variant, vec2};
 use serde_json::{Map, Value, json};
 
 pub(crate) enum Incoming {
@@ -44,17 +44,29 @@ pub(crate) enum Incoming {
         result: Result<Value, String>,
     },
     Review {
+        path: String,
         repo: String,
+        /// What was asked: the whole project or the changes, and what to look for.
+        scope: &'static str,
+        focus: String,
         result: Result<Value, String>,
     },
     Models(Vec<crate::ai::AiModel>),
     /// What saving a review as a page did.
     ReviewSaved(String, Variant),
+    /// What a tab's action did, said beside its buttons (as the web tabs' own alerts), then what to read again.
+    Said {
+        tab: Tab,
+        result: Result<String, String>,
+        reload: Reload,
+    },
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     pub branches: Option<Result<Value, String>>,
+    /// The Branches table's sort, as its headers were clicked.
+    pub branch_sort: Option<fabric_ui::widgets::TableSort>,
     pub ignores: Vec<String>,
     pub ignore_file: Option<String>,
     pub ignore_text: String,
@@ -69,18 +81,22 @@ pub(crate) struct State {
     pub scripts: Vec<String>,
     /// The script chosen for this repo, its text read and its parameters.
     pub script: Option<(String, Option<Vec<ScriptParam>>)>,
-    pub writing: bool,
+    /// The commit messages AI is writing, and the reviews it's writing, by project path and repo (`busy_key`): each
+    /// project's own, so one started in another project doesn't stop one here.
+    pub writing: std::collections::HashSet<String>,
     /// A review is being saved as a page (a second click would write a second page).
     pub saving_review: bool,
     pub review_scope_project: bool,
     pub review_focus: String,
-    pub reviewing: bool,
+    pub reviewing: std::collections::HashSet<String>,
     /// The AI providers' models, once read, and the one chosen for each integration.
     pub models: Option<Vec<crate::ai::AiModel>>,
     models_asked: bool,
     pub chosen: std::collections::BTreeMap<String, (String, String)>,
     /// Instructions for AI, for the commit message's row and the review's.
     pub instructions: crate::ai_instructions::Instructions,
+    /// What a tab's action last did, shown in that tab by its buttons until closed or said again.
+    pub said: Option<(Tab, String, Variant)>,
 }
 
 /// A token shown hidden: its first and last three characters.
@@ -128,6 +144,8 @@ pub fn checked_text(path: &str, answer: &Value) -> String {
 impl Git {
     /// What the tabs load when a repo is chosen.
     pub(super) fn tabs_repo_chosen(&mut self) {
+        // (What was said of another repo's tab goes with it)
+        self.tabs.said = None;
         self.tabs.branches = None;
         self.tabs.ignore_file = None;
         self.tabs.ignore_saved = None;
@@ -264,7 +282,7 @@ impl Git {
                             self.read_ignore(&file);
                         }
                     }
-                    Err(err) => self.note = Some((err, Variant::Error)),
+                    Err(err) => self.say(Tab::Ignore, err, Variant::Error),
                 }
             }
             Incoming::IgnoreText { repo, file, result } => {
@@ -318,7 +336,7 @@ impl Git {
                 before,
                 result,
             } => {
-                self.tabs.writing = false;
+                self.tabs.writing.remove(&busy_key(&path, &repo));
                 match result {
                     // Into the repo it was written for, whichever is shown now, or kept until its project opens
                     Ok(draft) => {
@@ -352,30 +370,46 @@ impl Git {
             Incoming::Models(models) => self.tabs.models = Some(models),
             Incoming::ReviewSaved(text, variant) => {
                 self.tabs.saving_review = false;
-                self.note = Some((text, variant));
+                self.say(Tab::Review, text, variant);
             }
-            Incoming::Review { repo, result } => {
-                self.tabs.reviewing = false;
+            Incoming::Said { tab, result, reload } => {
+                match result {
+                    Ok(text) if text.is_empty() => {}
+                    Ok(text) => self.say(tab, text, Variant::Success),
+                    Err(err) => self.say(tab, err, Variant::Error),
+                }
+                self.receive(Outer::Done { result: Ok(String::new()), reload });
+            }
+            Incoming::Review { path, repo, scope, focus, result } => {
+                self.tabs.reviewing.remove(&busy_key(&path, &repo));
                 match result {
                     Ok(markdown) => {
-                        let mut reviews = self
-                            .data("_aiReviews")
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default();
-                        reviews.insert(
-                            repo,
-                            json!({
-                                "markdown": markdown.as_str().unwrap_or_default(),
-                                "scope": if self.tabs.review_scope_project { "project" } else { "changes" },
-                                "focus": self.tabs.review_focus,
-                                "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
-                            }),
-                        );
-                        self.set_data(json!({ "_aiReviews": reviews }));
+                        let review = json!({
+                            "markdown": markdown.as_str().unwrap_or_default(),
+                            "scope": scope,
+                            "focus": focus,
+                            "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+                        });
+                        // Into the project it was written for: kept until it opens when another is open now
+                        let open = taskproxy::shell_view::open_project(&self.app).map(|p| p.path.replace('\\', "/"));
+                        if open.as_deref() != Some(path.as_str()) {
+                            super::defer_review(&self.app, &path, &repo, review);
+                            self.note = Some((
+                                format!("AI finished reviewing {} after its project was closed. The review shows when that project opens again.", super::repo_name(&repo)),
+                                Variant::Info,
+                            ));
+                        } else {
+                            let mut reviews = self
+                                .data("_aiReviews")
+                                .as_object()
+                                .cloned()
+                                .unwrap_or_default();
+                            reviews.insert(repo, review);
+                            self.set_data(json!({ "_aiReviews": reviews }));
+                        }
                     }
                     Err(err) if err == "Cancelled." => {}
-                    Err(err) => self.note = Some((err, Variant::Error)),
+                    Err(err) => self.say(Tab::Review, err, Variant::Error),
                 }
             }
         }
@@ -512,30 +546,94 @@ impl Git {
         let pending = !self.changes.is_empty();
         let mut chosen: Option<Confirm> = None;
         let mut switch = None;
-        for branch in branches["branches"].as_array().into_iter().flatten() {
-            let name = branch["name"].as_str().unwrap_or_default().to_string();
-            let current = branch["isCurrent"].as_bool().unwrap_or(false);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(&if current {
-                    format!("\u{2605} {name} (Active)")
-                } else {
-                    name.clone()
-                });
-                ui.weak(branch["updatedDate"].as_str().unwrap_or_default());
-                if !current && crate::widgets::button(ui, &format!("Switch to {name}"), "info").clicked() {
-                    switch = Some(name.clone());
-                }
-                if crate::widgets::button(ui, &format!("New from {name}"), "secondary").clicked() {
-                    chosen = Some(Confirm::NewBranch(name.clone()));
-                }
-                if !current && crate::widgets::button(ui, &format!("Merge {name}"), "warning").clicked() {
-                    chosen = Some(Confirm::Merge(name.clone()));
-                }
-                if !current && crate::widgets::button(ui, &format!("Delete {name}"), "danger").clicked() {
-                    chosen = Some(Confirm::DeleteBranch(name.clone()));
-                }
+        // As the web Branches tab: a bordered table, Branch and Updated sortable, each row's actions at its right
+        let mut rows: Vec<(String, String, bool)> = branches["branches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|b| (b["name"].as_str().unwrap_or_default().to_string(), b["updatedDate"].as_str().unwrap_or_default().to_string(), b["isCurrent"].as_bool().unwrap_or(false)))
+            .collect();
+        if let Some(sort) = &self.tabs.branch_sort {
+            rows.sort_by(|a, b| {
+                let order = if sort.column == "updated" { a.1.cmp(&b.1) } else { a.0.to_lowercase().cmp(&b.0.to_lowercase()) };
+                if sort.direction == fabric_ui::SortDirection::Descending { order.reverse() } else { order }
             });
         }
+        let actions_w = crate::widgets::small(ui, |ui| {
+            let t = ui.theme().clone();
+            let w = |ui: &mut Ui, text: &str| ui.layout_text(text, t.text_size, None).size.x + t.button_padding.x * 2.0 + t.item_spacing.x;
+            ["Switch", "New", "Merge", "Delete"].iter().map(|text| w(ui, text)).sum::<f32>() + 16.0
+        });
+        let updated_w = 120.0;
+        // (Within the rows' view, beside their scrollbar: wider, the table scrolled sideways)
+        let name_w = (ui.available_width() - ui.theme().scrollbar_width - 2.0 - updated_w - actions_w - 4.0).max(160.0);
+        let columns = [
+            fabric_ui::widgets::Column::new("branch", "Branch", name_w),
+            fabric_ui::widgets::Column::new("updated", "Updated", updated_w),
+            fabric_ui::widgets::Column::new("actions", "Actions", actions_w).unsortable(),
+        ];
+        let height = (rows.len() as f32 + 1.0) * (ui.theme().row_height + 4.0) + 8.0;
+        let mut sort = self.tabs.branch_sort.take();
+        let mut selection = fabric_ui::widgets::Selection::new();
+        ui.table(
+            "git-branches",
+            fabric_ui::widgets::ListOptions::new("Branches", rows.len()).height(height).not_selectable(),
+            &columns,
+            &mut sort,
+            &mut selection,
+            |ui, cell| {
+                let Some((name, updated, current)) = rows.get(cell.row) else { return };
+                match cell.column {
+                    0 => {
+                        ui.horizontal(|ui| {
+                            if *current {
+                                let side = ui.theme().text_size;
+                                let rect = ui.allocate(fabric_ui::vec2(side, side));
+                                let star = crate::widgets::color(ui, "warning").unwrap_or(ui.theme().accent);
+                                crate::icons::paint(ui, "star|fill", rect, star);
+                            }
+                            ui.label(name);
+                        });
+                    }
+                    1 => {
+                        ui.label(updated);
+                    }
+                    _ => {
+                        crate::widgets::small(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if *current {
+                                    crate::widgets::badge(ui, "Active", "success");
+                                } else {
+                                    let r = crate::widgets::button(ui, "Switch", "info");
+                                    ui.access(&r, fabric_ui::Role::Button, &format!("Switch to {name}"));
+                                    if r.clicked() {
+                                        switch = Some(name.clone());
+                                    }
+                                }
+                                let r = crate::widgets::button(ui, "New", "secondary");
+                                ui.access(&r, fabric_ui::Role::Button, &format!("New from {name}"));
+                                if r.clicked() {
+                                    chosen = Some(Confirm::NewBranch(name.clone()));
+                                }
+                                if !*current {
+                                    let r = crate::widgets::button(ui, "Merge", "warning");
+                                    ui.access(&r, fabric_ui::Role::Button, &format!("Merge {name}"));
+                                    if r.clicked() {
+                                        chosen = Some(Confirm::Merge(name.clone()));
+                                    }
+                                    let r = crate::widgets::button(ui, "Delete", "danger");
+                                    ui.access(&r, fabric_ui::Role::Button, &format!("Delete {name}"));
+                                    if r.clicked() {
+                                        chosen = Some(Confirm::DeleteBranch(name.clone()));
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+            },
+        );
+        self.tabs.branch_sort = sort;
         let blocked = "Cannot change branches with uncommitted changes. Please commit or stash your changes first.";
         if let Some(name) = switch {
             if pending {
@@ -557,7 +655,36 @@ impl Git {
         }
     }
 
+    /// What a tab's action did, beside its buttons.
+    pub(super) fn say(&mut self, tab: Tab, text: impl Into<String>, variant: Variant) {
+        self.tabs.said = Some((tab, text.into(), variant));
+    }
+
+    /// What `tab`'s action last did, as an alert where it's drawn, closed with its ×.
+    fn said_ui(&mut self, ui: &mut Ui, tab: Tab) {
+        let Some((at, text, variant)) = self.tabs.said.clone() else { return };
+        if at != tab {
+            return;
+        }
+        let variant = match variant {
+            Variant::Success => "success",
+            Variant::Error => "danger",
+            Variant::Warning => "warning",
+            _ => "info",
+        };
+        if ui.push_id(("said", tab.id()), |ui| crate::widgets::alert(ui, &text, variant, true)) {
+            self.tabs.said = None;
+        }
+    }
+
     fn ignore_ui(&mut self, ui: &mut Ui) {
+        // As the web panel: a column at most 60em wide, a padding below the tabs
+        ui.add_space(PAD);
+        let spare = (ui.available_width() - IGNORE_MAX_W).max(0.0);
+        crate::widgets::inset(ui, 0.0, spare, |ui| self.ignore_panel_ui(ui));
+    }
+
+    fn ignore_panel_ui(&mut self, ui: &mut Ui) {
         let unsaved = self
             .tabs
             .ignore_saved
@@ -586,57 +713,57 @@ impl Git {
             .as_ref()
             .and_then(|f| files.iter().position(|x| x == f))
             .unwrap_or(0);
+        // The file chosen and New .gitignore
         ui.horizontal_wrapped(|ui| {
-            if !files.is_empty() && crate::widgets::select(ui, ".gitignore file", &mut at, &labels).changed() {
-                if unsaved {
-                    self.note = Some((
-                        String::from("Save or revert your changes before choosing another file."),
-                        Variant::Warning,
-                    ));
-                } else {
-                    let file = files[at].clone();
-                    self.read_ignore(&file);
+            if !files.is_empty() {
+                let r = crate::widgets::select(ui, ".gitignore file", &mut at, &labels);
+                ui.tooltip(&r, "The .gitignore files in this repo");
+                if r.changed() {
+                    if unsaved {
+                        self.say(Tab::Ignore, "Save or revert your changes before choosing another file.", Variant::Warning);
+                    } else {
+                        let file = files[at].clone();
+                        self.read_ignore(&file);
+                    }
                 }
             }
-            if ui.small_button("New .gitignore").clicked() {
+            let r = crate::widgets::button(ui, "New .gitignore", "");
+            ui.tooltip(&r, "Make a .gitignore for a folder that has none");
+            if r.clicked() {
                 self.tabs.new_ignore_folder = match self.tabs.new_ignore_folder {
                     Some(_) => None,
                     None => Some(String::new()),
                 };
             }
         });
+        // A folder for a new one, and Create at its end
         if let Some(mut folder) = self.tabs.new_ignore_folder.take() {
             let mut keep = true;
-            ui.horizontal_wrapped(|ui| {
-                ui.text_edit(&mut folder, "Folder");
-                if crate::widgets::button(ui, "Create", "success").clicked() {
-                    keep = false;
-                    let folder = folder.trim().trim_matches('/').replace('\\', "/");
-                    if unsaved {
-                        self.note = Some((
-                            String::from(
-                                "Save or revert your changes before making another .gitignore.",
-                            ),
-                            Variant::Warning,
-                        ));
-                    } else if folder.split('/').any(|part| part == "..") {
-                        self.note = Some((
-                            String::from("A folder cannot be outside the repo."),
-                            Variant::Error,
-                        ));
-                    } else {
-                        let file = if folder.is_empty() {
-                            String::from(".gitignore")
-                        } else {
-                            format!("{folder}/.gitignore")
-                        };
-                        // (Written only when it's saved)
-                        self.tabs.ignore_file = Some(file);
-                        self.tabs.ignore_text.clear();
-                        self.tabs.ignore_saved = Some(String::new());
-                    }
+            let create = field_and_button(ui, "Create", "success", |ui| {
+                let r = ui.text_edit(&mut folder, "Folder, such as src. Leave empty for the top level");
+                if let Some(node) = ui.access_get(r.id) {
+                    node.label = String::from("Folder for the new .gitignore");
                 }
             });
+            if create.clicked() {
+                keep = false;
+                let folder = folder.trim().trim_matches('/').replace('\\', "/");
+                if unsaved {
+                    self.say(Tab::Ignore, "Save or revert your changes before making another .gitignore.", Variant::Warning);
+                } else if folder.split('/').any(|part| part == "..") {
+                    self.say(Tab::Ignore, "A folder cannot be outside the repo.", Variant::Error);
+                } else {
+                    let file = if folder.is_empty() {
+                        String::from(".gitignore")
+                    } else {
+                        format!("{folder}/.gitignore")
+                    };
+                    // (Written only when it's saved)
+                    self.tabs.ignore_file = Some(file);
+                    self.tabs.ignore_text.clear();
+                    self.tabs.ignore_saved = Some(String::new());
+                }
+            }
             if keep {
                 self.tabs.new_ignore_folder = Some(folder);
             }
@@ -644,94 +771,145 @@ impl Git {
         if self.tabs.ignore_saved.as_deref() == Some("") && self.tabs.ignore_text.is_empty() {
             ui.weak("This file is empty or not made yet. Save to write it.");
         }
-        ui.text_edit_multiline(&mut self.tabs.ignore_text, "Patterns", 14);
-        // Revert at the left edge, Save at the right
+        // The patterns, about 20em tall as the web one's
+        let r = ui.text_edit_multiline(&mut self.tabs.ignore_text, "One pattern per line, such as node_modules/ or *.log. A # starts a comment.", 14);
+        if let Some(node) = ui.access_get(r.id) {
+            node.label = String::from("Patterns in the chosen .gitignore");
+        }
+        // Revert at the left edge, with whether it's saved, and Save at the right
         let (revert, save) = crate::widgets::action_row(
             ui,
             |ui| {
-                let revert = ui.add_enabled(unsaved, |ui| ui.small_button("Revert")).clicked();
+                let r = ui.add_enabled(unsaved, |ui| crate::widgets::button(ui, "Revert", ""));
+                ui.tooltip(&r, "Put back the text as it was saved");
                 if unsaved {
-                    crate::widgets::row_label(ui, "Not saved");
+                    crate::widgets::row_strong(ui, "Not saved");
                 }
-                revert
+                r.clicked()
             },
             &[crate::widgets::Action::new("Save", "primary").enabled(unsaved)],
         );
+        ui.tooltip(&save[0], "Write the .gitignore file");
         if revert {
             self.tabs.ignore_text = self.tabs.ignore_saved.clone().unwrap_or_default();
         }
+        if save[0].clicked()
+            && let (Some(file), Some(repo)) = (self.tabs.ignore_file.clone(), self.repo.clone())
         {
-            if save[0].clicked()
-                && let (Some(file), Some(repo)) = (self.tabs.ignore_file.clone(), self.repo.clone())
-            {
-                self.tabs.ignore_saved = Some(self.tabs.ignore_text.clone());
-                self.call(
-                    "git_save_gitignore",
-                    json!({ "repo": repo, "file": file, "contents": self.tabs.ignore_text }),
-                    |result| Outer::Done {
-                        result: result.map(|m| m.as_str().unwrap_or_default().to_string()),
-                        reload: Reload::Changes,
-                    },
-                );
-                self.load_ignores();
-            }
+            self.tabs.ignore_saved = Some(self.tabs.ignore_text.clone());
+            self.call(
+                "git_save_gitignore",
+                json!({ "repo": repo, "file": file, "contents": self.tabs.ignore_text }),
+                |result| Outer::Tab(Incoming::Said {
+                    tab: Tab::Ignore,
+                    result: result.map(|m| m.as_str().unwrap_or_default().to_string()),
+                    reload: Reload::Changes,
+                }),
+            );
+            self.load_ignores();
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.text_edit(&mut self.tabs.check_path, "Check a path");
-            if ui.small_button("Check").clicked()
-                && let Some(repo) = self.repo.clone()
-            {
-                let path = self.tabs.check_path.trim().to_string();
-                let p = path.clone();
-                self.call(
-                    "git_check_ignored",
-                    json!({ "repo": repo, "path": path }),
-                    move |result| Outer::Tab(Incoming::Checked { path: p, result }),
-                );
+        self.said_ui(ui, Tab::Ignore);
+        // Checking a path: the path, Check at its end, then what git says of it
+        ui.add_space(PAD);
+        ui.heading("Check a path");
+        let check = field_and_button(ui, "Check", "", |ui| {
+            let r = ui.text_edit(&mut self.tabs.check_path, "A file or folder, such as build/app.log");
+            if let Some(node) = ui.access_get(r.id) {
+                node.label = String::from("Path to check");
             }
         });
+        if check.clicked()
+            && let Some(repo) = self.repo.clone()
+        {
+            let path = self.tabs.check_path.trim().to_string();
+            let p = path.clone();
+            self.call(
+                "git_check_ignored",
+                json!({ "repo": repo, "path": path }),
+                move |result| Outer::Tab(Incoming::Checked { path: p, result }),
+            );
+        }
         if let Some(checked) = &self.tabs.checked {
             ui.wrapped_label(checked);
         }
+        ui.weak("Patterns apply to the folder their .gitignore is in, and to the folders below it. A file that git already tracks stays in the repo, whatever the patterns say.");
     }
 
     fn auth_ui(&mut self, ui: &mut Ui) {
+        ui.add_space(PAD);
         ui.heading("Authentication Settings");
-        ui.wrapped_label("A personal access token (PAT) lets Task Proxy push and pull over https. It's only sent to the server named here, over https: github.com when none is.");
+        ui.wrapped_label("Set your Personal Access Token (PAT) for remote Git operations. It is only sent to the server named here, over https: github.com when none is given.");
         let saved = if self.tabs.token_global {
             taskproxy::shell_view::app_value(&self.app, "git_pat")
         } else {
             self.data("git_pat")
         };
         let saved = saved.as_str().unwrap_or_default().to_string();
-        ui.horizontal_wrapped(|ui| {
-            let hint = if saved.is_empty() {
-                String::from("Token")
-            } else {
-                masked(&saved)
-            };
-            ui.text_edit(&mut self.tabs.token, &hint);
-            ui.text_edit(&mut self.tabs.token_host, "Server (github.com)");
-            let mut scope = usize::from(self.tabs.token_global);
-            if ui
-                .push_id("scope", |ui| crate::widgets::select(ui, "Scope", &mut scope, &["Project Level", "Global Level"]))
-                .changed()
+        let hint = if saved.is_empty() { String::new() } else { masked(&saved) };
+        // As the web grid: the token filling the row, the server, the scope, then Delete Token and Save Token (the
+        // primary action last, at the right), lined up along their bottoms; one under another when narrow
+        let actions = [
+            crate::widgets::Action::icon("Delete Token", "trash", "danger").enabled(!saved.is_empty()),
+            crate::widgets::Action::new("Save Token", "success").enabled(!self.tabs.token.trim().is_empty()),
+        ];
+        let spacing = ui.theme().item_spacing.x;
+        let buttons_w: f32 = actions.iter().map(|a| a.width(ui)).sum::<f32>() + spacing + 1.0;
+        let width = ui.available_width();
+        let token_w = width - AUTH_SERVER_W - AUTH_SCOPE_W - buttons_w - PAD * 3.0;
+        let mut scope = usize::from(self.tabs.token_global);
+        let (scope_changed, pressed) = if token_w >= AUTH_TOKEN_MIN_W {
+            let start = ui.cursor();
+            let t = ui.theme().clone();
+            let label_h = ui.layout_text("Ag", (t.text_size * 0.9).round(), None).size.y + 2.0;
+            let (field_h, select_h, button_h) = (t.row_height, select_height(ui), crate::widgets::button_height(ui));
+            let content_h = field_h.max(select_h).max(button_h);
+            // Each part's rect, its bottom on the row's
+            let part = |x: f32, w: f32, h: f32| Rect::from_min_size(vec2(x, start.y + label_h + content_h - h), vec2(w, h + 1e3));
+            let mut x = start.x;
             {
-                self.tabs.token_global = scope == 1;
+                let mut c = ui.child_ui(part(x, token_w, label_h + field_h), Direction::Vertical);
+                crate::widgets::text_field_above(&mut c, "Personal Access Token (PAT)", &mut self.tabs.token, &hint, false);
             }
-        });
-        // Delete Token at the left edge, Save Token at the right
-        let (delete, save) = crate::widgets::action_row(
-            ui,
-            |ui| ui.add_enabled(!saved.is_empty(), |ui| crate::widgets::button(ui, "Delete Token", "danger")).clicked(),
-            &[crate::widgets::Action::new("Save Token", "success").enabled(!self.tabs.token.trim().is_empty())],
-        );
-        if delete {
+            x += token_w + PAD;
+            {
+                let mut c = ui.child_ui(part(x, AUTH_SERVER_W, label_h + field_h), Direction::Vertical);
+                let r = crate::widgets::text_field_above(&mut c, "Server", &mut self.tabs.token_host, "github.com", false);
+                c.tooltip(&r, SERVER_TIP);
+            }
+            x += AUTH_SERVER_W + PAD;
+            let changed = {
+                let mut c = ui.child_ui(part(x, AUTH_SCOPE_W, label_h + select_h), Direction::Vertical);
+                let g = c.layout_text("Scope", (t.text_size * 0.9).round(), None);
+                let at = c.cursor();
+                c.paint_galley(at, &g, t.text);
+                c.ctx().theme.item_spacing.y = 2.0;
+                c.allocate(vec2(g.size.x, g.size.y));
+                c.ctx().theme.item_spacing.y = t.item_spacing.y;
+                scope_select(&mut c, "", &mut scope)
+            };
+            x += AUTH_SCOPE_W + PAD;
+            let pressed: Vec<fabric_ui::Response> = {
+                let mut c = ui.child_ui(part(x, buttons_w, button_h), Direction::Horizontal { wrap: false });
+                actions.iter().map(|a| a.ui(&mut c)).collect()
+            };
+            ui.reserve(Rect::from_min_max(start, vec2(start.x + width, start.y + label_h + content_h)));
+            (changed, pressed)
+        } else {
+            crate::widgets::text_field_above(ui, "Personal Access Token (PAT)", &mut self.tabs.token, &hint, false);
+            let r = crate::widgets::text_field_above(ui, "Server", &mut self.tabs.token_host, "github.com", false);
+            ui.tooltip(&r, SERVER_TIP);
+            crate::widgets::action_row(ui, |ui| scope_select(ui, "Scope", &mut scope), &actions)
+        };
+        if scope_changed {
+            self.tabs.token_global = scope == 1;
+        }
+        if pressed[0].clicked() {
             self.confirm = Some(Confirm::DeleteToken);
         }
-        if save[0].clicked() {
+        if pressed[1].clicked() {
             self.save_token();
         }
+        self.said_ui(ui, Tab::Auth);
     }
 
     fn save_token(&mut self) {
@@ -744,32 +922,28 @@ impl Git {
         };
         if self.tabs.token_global {
             self.set_data(json!({ "git_pat": null, "git_pat_host": null }));
-            self.call("patch_app_data", json!({ "patch": { "set": { "git_pat": token, "git_pat_host": host_value } }, "screen": "native-git" }), |result| Outer::Done {
+            self.call("patch_app_data", json!({ "patch": { "set": { "git_pat": token, "git_pat_host": host_value } }, "screen": "native-git" }), |result| Outer::Tab(Incoming::Said {
+                tab: Tab::Auth,
                 result: result.map(|_| String::from("PAT successfully saved to global scope.")),
                 reload: Reload::Nothing,
-            });
+            }));
         } else {
             self.set_data(json!({ "git_pat": token, "git_pat_host": host_value }));
-            self.note = Some((
-                String::from("PAT successfully saved to project scope."),
-                Variant::Success,
-            ));
+            self.say(Tab::Auth, "PAT successfully saved to project scope.", Variant::Success);
         }
         self.tabs.token.clear();
     }
 
     fn delete_token(&mut self) {
         if self.tabs.token_global {
-            self.call("patch_app_data", json!({ "patch": { "set": { "git_pat": null, "git_pat_host": null } }, "screen": "native-git" }), |result| Outer::Done {
+            self.call("patch_app_data", json!({ "patch": { "set": { "git_pat": null, "git_pat_host": null } }, "screen": "native-git" }), |result| Outer::Tab(Incoming::Said {
+                tab: Tab::Auth,
                 result: result.map(|_| String::from("Global PAT successfully deleted.")),
                 reload: Reload::Nothing,
-            });
+            }));
         } else {
             self.set_data(json!({ "git_pat": null, "git_pat_host": null }));
-            self.note = Some((
-                String::from("Project PAT successfully deleted."),
-                Variant::Success,
-            ));
+            self.say(Tab::Auth, "Project PAT successfully deleted.", Variant::Success);
         }
     }
 
@@ -834,6 +1008,13 @@ impl Git {
         }
     }
 
+    /// The open project's path and the repo shown, as `busy_key` names them (None with no repo).
+    fn busy_here(&self) -> Option<String> {
+        let repo = self.repo.clone()?;
+        let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path.replace('\\', "/")).unwrap_or_default();
+        Some(busy_key(&path, &repo))
+    }
+
     /// Write with AI for the commit message, while the git integration is on.
     pub(super) fn ai_message_ui(&mut self, ui: &mut Ui) {
         if !crate::ai::is_on(&self.app, "git") {
@@ -842,13 +1023,15 @@ impl Git {
         ui.horizontal_wrapped(|ui| {
             self.model_ui(ui, "git");
             let look = crate::ai_instructions::Look { busy: "Writing the message", ..crate::ai_instructions::WRITE };
-            match crate::ai_instructions::action_ui(ui, &look, crate::ai_instructions::State::of(self.tabs.writing, false), &mut self.tabs.instructions, &self.app, &self.wake, "git") {
+            let key = self.busy_here();
+            let busy = key.as_ref().is_some_and(|k| self.tabs.writing.contains(k));
+            match crate::ai_instructions::action_ui(ui, &look, crate::ai_instructions::State::of(busy, false), &mut self.tabs.instructions, &self.app, &self.wake, "git") {
                 Some(crate::ai_instructions::Pressed::Write) => self.write_message(),
-                Some(crate::ai_instructions::Pressed::Cancel) => self.call(
-                    "ai_cancel",
-                    json!({ "requestId": "native-git-message" }),
-                    |_| Outer::Wake,
-                ),
+                Some(crate::ai_instructions::Pressed::Cancel) => {
+                    if let Some(key) = key {
+                        self.call("ai_cancel", json!({ "requestId": request_id("message", &key) }), |_| Outer::Wake);
+                    }
+                }
                 None => {}
             }
         });
@@ -874,9 +1057,11 @@ impl Git {
         let Some(model) = self.ai_model("git") else {
             return;
         };
-        self.tabs.writing = true;
+        let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path.replace('\\', "/")).unwrap_or_default();
+        let key = busy_key(&path, &repo);
+        self.tabs.writing.insert(key.clone());
         let request = json!({
-            "requestId": "native-git-message",
+            "requestId": request_id("message", &key),
             "integration": "git",
             "model": model,
             "instructions": crate::ai::instructions_for(&self.app, "git"),
@@ -884,7 +1069,6 @@ impl Git {
             "files": files,
         });
         let (r, before) = (repo.clone(), self.message.clone());
-        let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path.replace('\\', "/")).unwrap_or_default();
         self.call("ai_write", json!({ "request": request }), move |result| {
             Outer::Tab(Incoming::Draft {
                 path,
@@ -897,60 +1081,84 @@ impl Git {
 
     fn review_ui(&mut self, ui: &mut Ui) {
         let repo = self.repo.clone().unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            let mut scope = usize::from(self.tabs.review_scope_project);
-            if ui
-                .segmented(
-                    &mut scope,
-                    &[
-                        "The changes included for the next commit",
-                        "The entire project",
-                    ],
-                )
-                .changed()
-            {
-                self.tabs.review_scope_project = scope == 1;
-            }
-        });
-        ui.text_edit_multiline(&mut self.tabs.review_focus, "What to look for this time", 3);
-        ui.horizontal_wrapped(|ui| {
-            self.model_ui(ui, "review");
-            let look = crate::ai_instructions::Look { label: "Review", icon: "clipboard-check", busy: "Reviewing" };
-            match crate::ai_instructions::action_ui(ui, &look, crate::ai_instructions::State::of(self.tabs.reviewing, false), &mut self.tabs.instructions, &self.app, &self.wake, "review") {
-                Some(crate::ai_instructions::Pressed::Write) => self.review(),
-                Some(crate::ai_instructions::Pressed::Cancel) => self.call(
-                    "ai_cancel",
-                    json!({ "requestId": "native-git-review" }),
-                    |_| Outer::Wake,
-                ),
-                None => {}
-            }
-        });
-        let report = self.data("_aiReviews")[repo.as_str()]["markdown"]
-            .as_str()
-            .map(String::from);
-        if let Some(markdown) = report {
+        let report = self.data("_aiReviews")[repo.as_str()].clone();
+        let markdown = report["markdown"].as_str().filter(|m| !m.is_empty()).map(String::from);
+        // As the web one: Web UI's padding all round, its parts a padding apart
+        ui.add_space(PAD);
+        crate::widgets::inset(ui, PAD, PAD, |ui| {
+            ui.wrapped_label("Review the changes you are about to commit, or the whole project, with the AI model you choose. The review follows your review instructions, and anything you add below for this review.");
             ui.horizontal_wrapped(|ui| {
-                ui.heading("Review");
-                if ui.small_button("Copy").clicked() {
-                    self.call("copy_text", json!({ "text": markdown }), |_| Outer::Wake);
-                }
-                if ui.add_enabled(!self.tabs.saving_review, |ui| crate::widgets::button(ui, "Save as Page", "success")).clicked() {
-                    self.save_review(&repo);
-                }
-                if ui.small_button("Clear").clicked() {
-                    let mut reviews = self
-                        .data("_aiReviews")
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                    reviews.remove(&repo);
-                    self.set_data(json!({ "_aiReviews": reviews }));
+                for (i, text) in ["The changes included for the next commit", "The entire project"].into_iter().enumerate() {
+                    let on = usize::from(self.tabs.review_scope_project) == i;
+                    if ui.radio(on, text).clicked() {
+                        self.tabs.review_scope_project = i == 1;
+                    }
+                    ui.add_space(PAD);
                 }
             });
-            let rich = fabric_ui::widgets::RichText::from_markdown(&markdown).selectable(true);
-            ui.scroll_area("review", f32::INFINITY, |ui| {
-                ui.rich_label(&rich);
+            ui.label("What to look for this time (optional)");
+            let r = ui.text_edit_multiline(&mut self.tabs.review_focus, "Such as security, error handling, or how well it follows our naming rules.", 3);
+            if let Some(node) = ui.access_get(r.id) {
+                node.label = String::from("What to look for this time");
+            }
+            ui.horizontal_wrapped(|ui| {
+                self.model_ui(ui, "review");
+                let look = crate::ai_instructions::Look { label: "Review", icon: "clipboard-check", busy: "Reviewing" };
+                let key = self.busy_here();
+                let busy = key.as_ref().is_some_and(|k| self.tabs.reviewing.contains(k));
+                match crate::ai_instructions::action_ui(ui, &look, crate::ai_instructions::State::of(busy, false), &mut self.tabs.instructions, &self.app, &self.wake, "review") {
+                    Some(crate::ai_instructions::Pressed::Write) => self.review(),
+                    Some(crate::ai_instructions::Pressed::Cancel) => {
+                        if let Some(key) = key {
+                            self.call("ai_cancel", json!({ "requestId": request_id("review", &key) }), |_| Outer::Wake);
+                        }
+                    }
+                    None => {}
+                }
+            });
+            let Some(markdown) = &markdown else {
+                self.said_ui(ui, Tab::Review);
+                return;
+            };
+            // What the report is, then Clear, Copy and Save as Page (the primary action last, at the right)
+            let heading = review_heading(&report);
+            let (_, pressed) = crate::widgets::action_row(
+                ui,
+                |ui| crate::widgets::row_strong(ui, &heading),
+                &[
+                    crate::widgets::Action::icon("Clear", "xmark", "secondary"),
+                    crate::widgets::Action::icon("Copy", "copy", "secondary"),
+                    crate::widgets::Action::icon("Save as Page", "save", "success").enabled(!self.tabs.saving_review),
+                ],
+            );
+            if pressed[0].clicked() {
+                let mut reviews = self.data("_aiReviews").as_object().cloned().unwrap_or_default();
+                reviews.remove(&repo);
+                self.set_data(json!({ "_aiReviews": reviews }));
+                self.tabs.said = None;
+            }
+            if pressed[1].clicked() {
+                self.call("copy_text", json!({ "text": markdown }), |result| {
+                    Outer::Tab(Incoming::Said {
+                        tab: Tab::Review,
+                        result: result.map(|_| String::from("Copied the review.")).map_err(|err| format!("The review couldn't be copied: {err}")),
+                        reload: Reload::Nothing,
+                    })
+                });
+            }
+            if pressed[2].clicked() {
+                self.save_review(&repo);
+            }
+            self.said_ui(ui, Tab::Review);
+        });
+        if let Some(markdown) = markdown {
+            // (By the app's one markdown renderer, read once rather than every frame: its code blocks as blocks)
+            let area = Rect::from_min_max(ui.cursor() + vec2(PAD, 0.0), ui.max_rect().max - vec2(PAD, 0.0));
+            ui.reserve(area);
+            let mut c = ui.child_ui(area, Direction::Vertical);
+            let reading = crate::webui_md::Reading { joined: true, ..crate::webui_md::Reading::WEB };
+            c.scroll_area("review", f32::INFINITY, |ui| {
+                crate::webui_md::markdown_read_ui(ui, &markdown, reading);
             });
         }
     }
@@ -1004,30 +1212,29 @@ impl Git {
             .map(|c| c.path.clone())
             .collect();
         if !self.tabs.review_scope_project && files.is_empty() {
-            self.note = Some((
-                String::from(
-                    "Include at least one changed file to review, or review the entire project.",
-                ),
-                Variant::Warning,
-            ));
+            self.say(Tab::Review, "Include at least one changed file to review, or review the entire project.", Variant::Warning);
             return;
         }
         let Some(model) = self.ai_model("review") else {
             return;
         };
-        self.tabs.reviewing = true;
+        let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path.replace('\\', "/")).unwrap_or_default();
+        let key = busy_key(&path, &repo);
+        self.tabs.reviewing.insert(key.clone());
+        let scope = if self.tabs.review_scope_project { "project" } else { "changes" };
+        let focus = self.tabs.review_focus.clone();
         let request = json!({
-            "requestId": "native-git-review",
+            "requestId": request_id("review", &key),
             "model": model,
             "instructions": crate::ai::instructions_for(&self.app, "review"),
             "repo": repo,
-            "scope": if self.tabs.review_scope_project { "project" } else { "changes" },
+            "scope": scope,
             "files": files,
-            "focus": self.tabs.review_focus,
+            "focus": focus,
         });
         let r = repo.clone();
         self.call("ai_review", json!({ "request": request }), move |result| {
-            Outer::Tab(Incoming::Review { repo: r, result })
+            Outer::Tab(Incoming::Review { path, repo: r, scope, focus, result })
         });
     }
 
@@ -1215,6 +1422,77 @@ impl Git {
         Some(
             json!({ "path": path, "content": git_model::before_commit_script(&path, &params, &values) }),
         )
+    }
+}
+
+/// What an AI request for a project's repo is known by: its path and the repo.
+pub(super) fn busy_key(path: &str, repo: &str) -> String {
+    format!("{path}|{repo}")
+}
+
+/// The id an AI request for `key` (`busy_key`) is sent with: one of its own for each project and repo, so requests in
+/// different projects run together (2026-12-07: every project's had one id, so a second was refused as still running).
+pub(super) fn request_id(kind: &str, key: &str) -> String {
+    format!("native-git-{kind}:{key}")
+}
+
+/// The Ignore tab's widest, as the web panel's `max-width: 60em`.
+const IGNORE_MAX_W: f32 = 960.0;
+/// The Auth row's server field (the web grid's `minmax(10em, max-content)`), scope, and the least the token can have
+/// before the row is drawn one part under another.
+const AUTH_SERVER_W: f32 = 200.0;
+const AUTH_SCOPE_W: f32 = 190.0;
+const AUTH_TOKEN_MIN_W: f32 = 240.0;
+const SERVER_TIP: &str = "The server the token is for, such as gitlab.example.com. It is never sent to any other.";
+
+/// A field filling a row with a button in Web UI's colour `theme` at its end, as the web tabs' `flex: 1` inputs
+/// beside their buttons; the button's response.
+fn field_and_button(ui: &mut Ui, text: &str, theme: &str, field: impl FnOnce(&mut Ui)) -> Response {
+    let start = ui.cursor();
+    let width = ui.available_width();
+    let button_w = crate::widgets::buttons_width(ui, &[text]) + 1.0;
+    let h = crate::widgets::button_height(ui);
+    let field_w = (width - button_w - PAD).max(0.0);
+    let field_h = ui.theme().row_height;
+    let field_used = {
+        let mut c = ui.child_ui(Rect::from_min_size(vec2(start.x, start.y + ((h - field_h) / 2.0).max(0.0)), vec2(field_w, 1e3)), Direction::Vertical);
+        field(&mut c);
+        c.used_rect()
+    };
+    let (r, used) = {
+        let mut c = ui.child_ui(Rect::from_min_size(vec2(start.x + field_w + PAD, start.y), vec2(button_w, h)), Direction::Horizontal { wrap: false });
+        (crate::widgets::button(&mut c, text, theme), c.used_rect())
+    };
+    let bottom = field_used.max.y.max(used.max.y).max(start.y + h);
+    ui.reserve(Rect::from_min_max(start, vec2(start.x + width, bottom)));
+    r
+}
+
+/// How tall a select is: Web UI's field, at least 2em.
+fn select_height(ui: &Ui) -> f32 {
+    ui.theme().row_height.max(ui.theme().text_size * 2.0)
+}
+
+/// The token's scope, the project's or every project's; true when it was changed. Without a `label` shown, it's
+/// still named Scope.
+fn scope_select(ui: &mut Ui, label: &str, scope: &mut usize) -> bool {
+    let r = ui.push_id("scope", |ui| crate::widgets::select(ui, label, scope, &["Project Level", "Global Level"]));
+    if label.is_empty() {
+        ui.access(&r, fabric_ui::Role::ComboBox, "Scope");
+    }
+    r.changed()
+}
+
+/// What a review shown is, as the web one heads it: what it looked at, and when.
+fn review_heading(report: &Value) -> String {
+    let what = if report["scope"] == "project" { "Project review" } else { "Review of the changes" };
+    let at = report["at"]
+        .as_i64()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .or_else(|| report["at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.to_utc()));
+    match at {
+        Some(at) => format!("{what}, {}", at.with_timezone(&chrono::Local).format("%-m/%-d/%Y, %-I:%M:%S %p")),
+        None => what.to_string(),
     }
 }
 

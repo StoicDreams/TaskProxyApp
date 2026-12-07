@@ -223,19 +223,7 @@ fn button_w(ui: &mut Ui, text: &str) -> f32 {
 
 /// `f` with small text and padding, as a small button has them (Web UI's switches are in small text).
 fn small<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
-    let t = ui.theme();
-    let saved = (t.text_size, t.button_padding, t.row_height);
-    let small = t.small_text_size;
-    {
-        let t = &mut ui.ctx().theme;
-        t.text_size = small;
-        t.button_padding = fabric_ui::vec2(saved.1.x * 0.625, saved.1.y * 0.5);
-        t.row_height = saved.2 * (5.0 / 6.0);
-    }
-    let r = f(ui);
-    let t = &mut ui.ctx().theme;
-    (t.text_size, t.button_padding, t.row_height) = saved;
-    r
+    crate::widgets::small(ui, f)
 }
 
 /// How wide `toggle_icon` draws one named `label`.
@@ -1288,7 +1276,9 @@ impl Terminals {
             return;
         };
         if let Some(text) = status["instructions"].as_str() {
-            ui.rich_label(&fabric_ui::widgets::markdown(text));
+            // (By the app's one markdown renderer: its install commands as code blocks with Copy)
+            let reading = crate::webui_md::Reading { joined: true, ..crate::webui_md::Reading::WEB };
+            crate::webui_md::markdown_read_ui(ui, text, reading);
         }
         if status["canAutoInstall"].as_bool().unwrap_or(false) {
             ui.add_space(PADDING * 2.0);

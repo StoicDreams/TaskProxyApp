@@ -687,20 +687,28 @@ impl Variables {
 
     fn ask_ui(&mut self, ui: &mut Ui) {
         let Some(ask) = self.ask.clone() else { return };
-        let (question, action) = match &ask {
-            Ask::Clear(_, key) => (format!("Clear the value of {key}?"), "Clear"),
+        let (title, question, action, theme) = match &ask {
+            Ask::Clear(_, key) => ("Clear Value?", format!("Clear the value of {key}?"), "Clear", "warning"),
             Ask::Delete(_, key) => (
+                "Delete Variable?",
                 format!("Delete the variable {key}? This can't be undone."),
                 "Delete",
+                "danger",
             ),
         };
-        ui.wrapped_label(&question);
-        // Cancel at the left edge, the action at the right
-        let (cancel, act) = crate::widgets::action_row(ui, |ui| ui.small_button("Cancel"), &[crate::widgets::Action::plain(action)]);
-        if cancel.clicked() {
+        // In a dialog: Cancel at the left edge, the action at the right in its colour
+        let mut open = true;
+        let (mut cancel, mut act) = (false, false);
+        ui.dialog(&mut open, title, |ui| {
+            ui.wrapped_label(&question);
+            let (cancelled, chosen) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new(action, theme)]);
+            cancel = cancelled;
+            act = chosen[0].clicked();
+        });
+        if cancel || !open {
             self.ask = None;
         }
-        if act[0].clicked() {
+        if act {
             self.ask = None;
             match ask {
                 Ask::Clear(scope, key) => self.set(scope, &key, ""),
@@ -903,6 +911,39 @@ mod tests {
         })
         .await
         .expect("the services answered");
+    }
+
+    /// Deleting a variable asks in a dialog (2026-12-07: the question was a line in the panel), and Cancel keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_variable_asks_in_a_dialog() {
+        let (app, _dir) = project().await;
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Variables::new(app.clone(), Arc::new(|| {}))));
+        shown.lock().unwrap().scope = Scope::Global;
+        shown.lock().unwrap().set(Scope::Global, "token", "abc");
+        let drawn = shown.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let mut v = drawn.lock().unwrap();
+            v.scope_for = taskproxy::shell_view::project_variables(&v.app).map(|(id, _)| id).unwrap_or_default();
+            v.ui(ui)
+        });
+        harness.set_size(fabric_ui::vec2(700.0, 600.0)).step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while {
+                harness.step();
+                harness.query(fabric_ui::Role::Button, "Delete token").is_none()
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the row's Delete");
+        harness.click(fabric_ui::Role::Button, "Delete token").steps(2);
+        assert!(harness.query(fabric_ui::Role::Dialog, "Delete Variable?").is_some(), "asked in a dialog");
+        harness.click(fabric_ui::Role::Button, "Cancel").steps(2);
+        assert!(shown.lock().unwrap().ask.is_none());
+        assert!(harness.query(fabric_ui::Role::Dialog, "Delete Variable?").is_none());
+        assert!(harness.query(fabric_ui::Role::Button, "Delete token").is_some(), "kept");
     }
 
     /// A global variable's row has its Sync switch, which switches it on.

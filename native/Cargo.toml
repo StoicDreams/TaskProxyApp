@@ -5,7 +5,7 @@
 # Fabric checkouts (see the Native App page); without one, their crates come from crates.io.
 [package]
 name = "taskproxy-native"
-version = "0.4.0"
+version = "0.4.1"
 description = "Stoic Dreams Task Proxy"
 license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"
@@ -42,7 +42,7 @@ allow-downgrades = false
 [package.metadata.packager.nsis]
 installer-mode = "currentUser"
 # The app's exe is "Task Proxy.exe" on Windows, as the Tauri app's was (deploy.yml names it so before packaging), so an
-# update replaces it and its pinned and Start menu shortcuts keep working. 0.4.0 installed "taskproxy-native.exe"
+# update replaces it and its pinned and Start menu shortcuts keep working. The first native release installed "taskproxy-native.exe"
 # beside it, which an update removes, waiting while that copy is still closing.
 preinstall-section = """
 Section RemoveOtherExes
@@ -62,6 +62,13 @@ SectionEnd
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
 
+[package.metadata.packager.appimage]
+# WebKit's helper programs, which the isolated web view starts, copied in and the bundled library pointed at them by
+# the webkit plugin (packaging/linuxdeploy-plugin-webkit.sh, which deploy.yml puts in cargo-packager's tools folder
+# first). Without them, the first web view aborted the app wherever WebKit lives elsewhere than on the computer that
+# made the AppImage (Ubuntu's /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1; Arch's is /usr/lib/webkit2gtk-4.1).
+linuxdeploy-plugins = { webkit = "https://raw.githubusercontent.com/StoicDreams/TaskProxyApp/main/native/packaging/linuxdeploy-plugin-webkit.sh" }
+
 [package.metadata.packager.deb]
 # The isolated web view (wry) and the window (GTK); sound is loaded when played (ALSA)
 depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libasound2"]
@@ -75,8 +82,10 @@ path = "src/main.rs"
 taskproxy = { path = "../services" }
 # intl: right-to-left text, Arabic, colour emoji and the system's fonts, as Task Proxy needs.
 fabric_ui = { version = "0.1", features = ["intl", "winit", "images", "themes"] }
-# Sound played in Files (WAV, FLAC and Ogg Vorbis so far)
-fabric_media = { version = "0.1", default-features = false, features = ["wav", "flac", "ogg", "vorbis", "opus", "mp3", "mp4", "matroska", "vp8", "vp9", "av1", "output"] }
+# Sound and video played in Files, the Git Controller and pages: Fabric Media's own decoders, and H.264, HEVC and AAC by
+# the computer's own (system-codecs: FFmpeg's libavcodec loaded at run time on Linux, never linked; Media Foundation;
+# VideoToolbox and AudioToolbox)
+fabric_media = { version = "0.1", default-features = false, features = ["wav", "flac", "ogg", "vorbis", "opus", "mp3", "mp4", "matroska", "vp8", "vp9", "av1", "output", "system-codecs"] }
 # Website loops encoded as Faryn's recordings are (the `record` feature)
 fabric_recorder = { version = "0.1", optional = true }
 wry = "0.57"

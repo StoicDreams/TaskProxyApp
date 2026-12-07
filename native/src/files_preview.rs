@@ -259,10 +259,24 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
 /// Reads an image file of the open project and decodes it, fitted to what a texture may be (off the window's thread).
 pub fn read_image(app: &taskproxy::app::AppCtx, path: &str) -> Result<DecodedImage, String> {
     taskproxy::shell_view::project_file_bytes(app, path, MOST_IMAGE_BYTES).and_then(|bytes| {
-        fabric_ui::images::decode(&bytes)
-            .map(fit)
-            .map_err(|err| format!("This image couldn't be read: {err:?}"))
+        unpanicked(|| {
+            fabric_ui::images::decode(&bytes)
+                .map(fit)
+                .map_err(|err| format!("This image couldn't be read: {err:?}"))
+        })
     })
+}
+
+/// Runs a decoder on a file's bytes, off the window's thread: a decoder that panics on a file it doesn't expect gives
+/// a reason, so what waits for it says so rather than "Reading…" for good.
+pub fn unpanicked<T>(decode: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|panic| Err(format!("This file couldn't be read{}.", panic_reason(&*panic))))
+}
+
+/// What a caught panic said, as " (its message)", or nothing when it said nothing readable.
+pub fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
+    let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+    if why.is_empty() { String::new() } else { format!(" ({why})") }
 }
 
 /// An image (`preview`, as read) fitted to the room there is and never drawn larger than it is, named `name`.
@@ -340,6 +354,17 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decoder that panics on a file (on a thread off the window's) gives a reason, so the image, sound or video
+    /// waiting for it says it can't be read rather than "Reading…" for good.
+    #[test]
+    fn a_decoder_that_panics_gives_a_reason() {
+        let failed: Result<(), String> = unpanicked(|| panic!("index out of bounds"));
+        assert_eq!(failed, Err(String::from("This file couldn't be read (index out of bounds).")));
+        let failed: Result<(), String> = unpanicked(|| std::panic::panic_any(7));
+        assert_eq!(failed, Err(String::from("This file couldn't be read.")));
+        assert_eq!(unpanicked(|| Ok(2)), Ok(2));
+    }
 
     #[test]
     fn a_markdown_files_links_lead_to_the_web_or_to_files_of_the_project_from_its_folder() {
