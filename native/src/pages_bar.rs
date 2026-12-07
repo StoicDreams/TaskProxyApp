@@ -116,7 +116,13 @@ impl Pages {
             self.export(FORMATS[(at - 1) / 2].0, (at - 1) % 2 == 0);
         }
         // Page: this page's place in the project, a select shown as Page as Export is
-        let pages = [("Page", "file", "Make, rename or delete pages"), ("New Page", "plus", "Make a page after this one in the navigation"), ("Rename Page", "pen", "Rename this page in the navigation and its title"), ("Delete Page", "trash", "Delete this page: its file goes to the system's trash"), ("Manage Navigation", "circle_list-tree", "Move pages and folders in the Navigation Manager")];
+        let web = taskproxy::services::web_media::allowed(&self.app);
+        let web_item = if web {
+            ("Hide Web Pictures", "images", "Stop this project's pages loading pictures and videos from the web")
+        } else {
+            ("Show Web Pictures", "images", "Let this project's pages load pictures and videos from the web: loading one tells its server this computer's address")
+        };
+        let pages = [("Page", "file", "Make, rename or delete pages"), ("New Page", "plus", "Make a page after this one in the navigation"), ("Rename Page", "pen", "Rename this page in the navigation and its title"), ("Delete Page", "trash", "Delete this page: its file goes to the system's trash"), ("Manage Navigation", "circle_list-tree", "Move pages and folders in the Navigation Manager"), web_item];
         let labels: Vec<&str> = pages.iter().map(|p| p.0).collect();
         let icons: Vec<&str> = pages.iter().map(|p| p.1).collect();
         let titles: Vec<&str> = pages.iter().map(|p| p.2).collect();
@@ -124,7 +130,9 @@ impl Pages {
         let look = fabric_ui::TileSelect { item_size: Some(ui.theme().text_size * 9.0), titles: Some(&titles), ..Default::default() };
         let r = ui.push_id("page-menu", |ui| crate::widgets::select_with(ui, "", &mut at, &labels, &icons, look));
         ui.access(&r, fabric_ui::Role::ComboBox, "Page");
-        if r.changed() {
+        if r.changed() && at == 5 {
+            self.media.allow_web(!web);
+        } else if r.changed() {
             self.page_action = [None, Some(super::PageAction::New), Some(super::PageAction::Rename), Some(super::PageAction::Delete), Some(super::PageAction::ManageNavigation)][at.min(4)];
         }
         if crate::ai::is_on(&self.app, "pages") {

@@ -54,6 +54,8 @@ pub struct Settings {
     pub note: Option<(String, Variant)>,
     /// The header's Check for Updates dialog, while it's open.
     pub ask: Option<Ask>,
+    /// What the header's Check for Updates found when there's nothing to offer: said in an alert, not a dialog.
+    pub said: Option<(String, &'static str)>,
     /// Counts the dialog's openings, so an answer to one asked in an earlier opening never moves this one.
     opened: u64,
     /// What Start Now said.
@@ -71,9 +73,8 @@ fn current_version(app: &AppCtx) -> String {
 /// Where the header's Check for Updates dialog is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
+    /// Asking (no dialog shows until an update is found).
     Checking,
-    /// No newer version.
-    Latest,
     /// The update found (`update`), to install or not.
     Offer,
     Installing,
@@ -107,6 +108,7 @@ impl Settings {
             note: None,
             ask: None,
             opened: 0,
+            said: None,
             saver_note: None,
             saver_sent: None,
         }
@@ -158,7 +160,10 @@ impl Settings {
                 Incoming::Info(info) if !info.is_null() => self.info = Some(info),
                 Incoming::Info(_) => {}
                 Incoming::Update(asked, Ok(Value::Null)) => {
-                    self.asked_now(asked, Ask::Latest);
+                    if self.asking(asked) {
+                        self.ask = None;
+                        self.said = Some((format!("v{} is the newest Task Proxy.", current_version(&self.app)), "info"));
+                    }
                     self.update = None;
                     self.note = Some((String::from("App is up to date."), Variant::Info));
                 }
@@ -178,6 +183,11 @@ impl Settings {
                     self.asked_now(asked, Ask::Done(message.clone()));
                     self.update = None;
                     self.note = Some((message, Variant::Success));
+                }
+                Incoming::Update(asked, Err(err)) if self.ask == Some(Ask::Checking) && self.asking(asked) => {
+                    self.ask = None;
+                    self.said = Some((format!("Task Proxy couldn't check for updates: {err}"), "danger"));
+                    self.note = Some((err, Variant::Error))
                 }
                 Incoming::Update(asked, Err(err)) | Incoming::Installed(asked, Err(err)) => {
                     self.asked_now(asked, Ask::Failed(err.clone()));
@@ -274,9 +284,14 @@ impl Settings {
         self.ask = Some(Ask::Checking);
     }
 
+    /// Whether an answer asked in opening `asked` is for the dialog open now.
+    fn asking(&self, asked: u64) -> bool {
+        self.ask.is_some() && asked == self.opened
+    }
+
     /// Moves the open dialog on to what the services answered, when it was asked in this opening of it.
     fn asked_now(&mut self, asked: u64, now: Ask) {
-        if self.ask.is_some() && asked == self.opened {
+        if self.asking(asked) {
             self.ask = Some(now);
         }
     }
@@ -295,13 +310,12 @@ impl Settings {
     /// Update (Cancel at the left), or that this is the newest, or why it couldn't tell. A link clicked in the notes.
     pub fn update_dialog_ui(&mut self, ui: &mut Ui) -> Option<String> {
         self.take_incoming();
-        let ask = self.ask.clone()?;
+        // (Nothing shows while checking: only an update found opens the dialog, and the newest is said in an alert)
+        let ask = self.ask.clone().filter(|ask| *ask != Ask::Checking)?;
         let mut link = None;
         let current = current_version(&self.app);
         let title = match &ask {
-            Ask::Checking => "Checking for Updates",
-            Ask::Latest => "Task Proxy Is Up to Date",
-            Ask::Offer => "Update Available",
+            Ask::Checking | Ask::Offer => "Update Available",
             Ask::Installing | Ask::Done(_) => "Installing Update",
             Ask::Failed(_) => "Couldn't Update",
         };
@@ -310,13 +324,7 @@ impl Settings {
         let width = (ui.max_rect().width() * 0.8).clamp(320.0, 640.0);
         fabric_ui::widgets::Dialog::new(title).width(width).show(ui, &mut open, |ui| {
             match &ask {
-                Ask::Checking => {
-                    ui.wrapped_label(&format!("Asking whether there's a newer Task Proxy than v{current}…"));
-                }
-                Ask::Latest => {
-                    ui.wrapped_label(&format!("v{current} is the newest Task Proxy."));
-                }
-                Ask::Offer => {
+                Ask::Checking | Ask::Offer => {
                     let found = self.update.clone().unwrap_or(Value::Null);
                     ui.wrapped_label(&format!(
                         "Task Proxy v{} is available. This is v{current}.",
@@ -500,7 +508,7 @@ mod tests {
             drawn.borrow_mut().update_dialog_ui(ui);
         });
         harness.set_size(fabric_ui::vec2(1000.0, 700.0)).step();
-        assert!(harness.query(Role::Dialog, "Checking for Updates").is_none(), "nothing until asked");
+        assert!(harness.all(Role::Dialog).is_empty(), "nothing until asked");
         // (Asked as the header asks, with the answer given here rather than by the update server)
         let answer = |settings: &Rc<RefCell<Settings>>, update: Value| {
             let asked = settings.borrow().opened;
@@ -508,7 +516,7 @@ mod tests {
         };
         settings.borrow_mut().open_dialog();
         harness.step();
-        harness.get(Role::Dialog, "Checking for Updates");
+        assert!(harness.all(Role::Dialog).is_empty(), "no dialog while checking");
         answer(&settings, json!({ "version": "2.3.1", "currentVersion": "2.3.0", "notes": "Faster pages." }));
         harness.steps(2);
         harness.get(Role::Dialog, "Update Available");
@@ -518,16 +526,24 @@ mod tests {
         // (Install Update installs: the played computer has no update to download, so it may answer already)
         harness.click(Role::Button, "Install Update").step();
         assert!(matches!(settings.borrow().ask, Some(Ask::Installing | Ask::Done(_) | Ask::Failed(_))), "{:?}", settings.borrow().ask);
-        // Opened again: no newer version says so, and the install's answer, coming late, never moves it
-        // (2026-12-07: it turned the new dialog into "Installing Update")
+        // Asked again: no newer version is said in an info alert, with no dialog (2026-12-07: a dialog said so), and
+        // the install's answer, coming late, never moves it (2026-12-07: it opened "Installing Update")
         let earlier = settings.borrow().opened;
         settings.borrow_mut().open_dialog();
         answer(&settings, Value::Null);
         settings.borrow().inbox.lock().unwrap().push(Incoming::Installed(earlier, Ok(json!("App is up to date."))));
         harness.steps(2);
-        harness.get(Role::Dialog, "Task Proxy Is Up to Date");
-        harness.click(Role::Button, "Close").step();
+        assert!(harness.all(Role::Dialog).is_empty(), "{}", harness.tree().dump());
         assert_eq!(settings.borrow().ask, None);
+        let (said, variant) = settings.borrow_mut().said.take().expect("said");
+        assert!(said.ends_with("is the newest Task Proxy.") && !said.contains("vv") && variant == "info", "{said}");
+        // A check that fails says why in an alert too
+        settings.borrow_mut().open_dialog();
+        let asked = settings.borrow().opened;
+        settings.borrow().inbox.lock().unwrap().push(Incoming::Update(asked, Err(String::from("No network."))));
+        harness.steps(2);
+        assert!(harness.all(Role::Dialog).is_empty());
+        assert_eq!(settings.borrow_mut().said.take().map(|s| s.1), Some("danger"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

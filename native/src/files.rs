@@ -337,6 +337,8 @@ pub struct Files {
     pub project: Option<String>,
     pub folders: BTreeMap<String, Vec<Entry>>,
     pub expanded: BTreeSet<String>,
+    /// The chosen entry is scrolled into sight once its row is drawn (a tab shown: its file).
+    reveal: bool,
     pub hide_ignored: bool,
     /// The name filter ("Find files by name"), when it was last changed, and the files it found (None: the tree).
     pub filter: String,
@@ -561,6 +563,7 @@ impl Files {
             project: None,
             folders: BTreeMap::new(),
             expanded: BTreeSet::new(),
+            reveal: false,
             hide_ignored: false,
             filter: String::new(),
             filter_changed: None,
@@ -846,10 +849,24 @@ impl Files {
         }
     }
 
-    /// Opens `path` in a tab, or shows its tab when it is open already.
+    /// Opens `path` in a tab, or shows its tab when it is open already, and shows it in the tree.
     pub fn open(&mut self, path: &str) {
         self.open_tab(path, true);
+        self.reveal(path);
         self.unsynced = Some(Instant::now());
+    }
+
+    /// Chooses `path` in the tree, opening the folders it's in and scrolling it into sight.
+    fn reveal(&mut self, path: &str) {
+        self.chosen = Some(path.to_string());
+        let mut folder = parent_of(path);
+        while !folder.is_empty() {
+            if self.expanded.insert(folder.clone()) && !self.folders.contains_key(&folder) {
+                self.list(&folder);
+            }
+            folder = parent_of(&folder);
+        }
+        self.reveal = true;
     }
 
     fn open_tab(&mut self, path: &str, show: bool) {
@@ -1825,6 +1842,7 @@ impl Files {
         self.search();
         self.sync();
         self.complete_when_due();
+        self.fix_when_open();
         if self.project.is_none() {
             ui.heading("Files");
             ui.wrapped_label("Open a project to see its files.");
@@ -2085,6 +2103,10 @@ impl Files {
                 unsaved: !entry.dir && self.is_unsaved(&entry.path),
             };
             let response = crate::widgets::tree_row(ui, &row);
+            if chosen && self.reveal {
+                ui.scroll_to_rect(response.rect);
+                self.reveal = false;
+            }
             ui.context_menu(&response, |ui| self.tree_menu(ui, &entry.path, entry.dir));
             ui.drag_source(&response, Moving(entry.path.clone()));
             if entry.dir {
@@ -2273,6 +2295,8 @@ impl Files {
         }
         if let Some(at) = show {
             self.active = Some(at);
+            let path = self.tabs[at].path.clone();
+            self.reveal(&path);
             self.unsynced = Some(Instant::now());
         }
         if let Some(at) = close {
@@ -2453,10 +2477,13 @@ impl Files {
             return;
         }
         let mut chosen = None;
+        let mut fix = None;
+        // (One file is written with AI at a time)
+        let busy = self.ai.job.is_some() || self.ai.fix.is_some();
         ui.scroll_area("problems", f32::INFINITY, |ui| {
             for (path, list) in &self.problems {
                 ui.label(path);
-                for place in list {
+                for (at, place) in list.iter().enumerate() {
                     let (severity, message) = place
                         .text
                         .split_once('\u{1}')
@@ -2468,14 +2495,26 @@ impl Files {
                         severity,
                         message
                     );
-                    if ui.selectable(false, &text).clicked() {
-                        chosen = Some(place.clone());
-                    }
+                    ui.push_id(("problem", path, at), |ui| {
+                        ui.horizontal(|ui| {
+                            let r = ui.add_enabled(!busy, |ui| crate::widgets::button(ui, "Fix with AI", "info"));
+                            ui.tooltip(&r, "Write the file with AI, asked to fix this problem, for you to check");
+                            if r.clicked() {
+                                fix = Some(place.clone());
+                            }
+                            if ui.selectable(false, &text).clicked() {
+                                chosen = Some(place.clone());
+                            }
+                        });
+                    });
                 }
             }
         });
         if let Some(place) = chosen {
             self.go_to_place(place);
+        }
+        if let Some(place) = fix {
+            self.fix_with_ai(place);
         }
     }
 
@@ -2835,6 +2874,29 @@ mod tests {
         assert!(!tab.dirty);
     }
 
+    /// A tab chosen shows its file in the tree: its folders opened, the file chosen and scrolled into sight
+    /// (2026-12-07: the tree stayed on the file chosen before).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tab_chosen_shows_its_file_chosen_in_the_tree() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        {
+            let mut files = files.borrow_mut();
+            files.open("src/main.rs");
+            files.open("README.md");
+            files.expanded.remove("src");
+        }
+        harness.step();
+        assert!(harness.query(Role::TreeItem, "main.rs").is_none(), "src closed");
+        harness.click(Role::Tab, "main.rs").step();
+        until(&files, &mut harness, |files| files.folders.contains_key("src")).await;
+        harness.step();
+        assert_eq!(files.borrow().chosen.as_deref(), Some("src/main.rs"));
+        assert_eq!(harness.get(Role::TreeItem, "main.rs").selected, Some(true), "{}", harness.tree().dump());
+        assert_ne!(harness.get(Role::TreeItem, "README.md").selected, Some(true));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_is_kept_as_a_draft_and_saved_with_the_files_own_line_endings() {
         let (app, dir) = project().await;
@@ -3127,6 +3189,33 @@ mod tests {
         let ran = runs.lock().unwrap()[0].clone();
         assert!(ran.script.contains("Write-Host \"Hello $Name\""), "{ran:?}");
         assert_eq!(ran.args, ["-Name", "Erik", "-Loud"]);
+    }
+
+    /// Each problem has Fix with AI, which opens its file and writes it with AI asked to fix that problem.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_problems_fix_with_ai_writes_its_file_asked_to_fix_it() {
+        let (app, _dir) = project().await;
+        let on = Args::new(json!({ "patch": { "set": { "app-ai-integrations": { "files": true } } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", on).await.unwrap();
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        files.borrow_mut().open("README.md");
+        until(&files, &mut harness, |files| files.ai.models.is_some()).await;
+        {
+            let mut files = files.borrow_mut();
+            files.ai.models = Some(vec![ai_write::AiModel { provider: "p2".into(), model: "qwen".into(), label: "p2: qwen".into(), command: false }]);
+            let place = Place { path: String::from("src/main.rs"), line: 1, ch: 4, end_line: 1, end_ch: 11, text: String::from("warning\u{1}The macro is never used.") };
+            files.problems.insert(String::from("src/main.rs"), vec![place]);
+        }
+        harness.step();
+        harness.click(Role::Button, "Fix with AI").step();
+        // (Sent once its file is open: with no provider set up here, the services refuse it)
+        until(&files, &mut harness, |files| files.ai.fix.is_none() && (files.ai.job.is_some() || files.note.is_some())).await;
+        let files = files.borrow();
+        assert!(files.ai.job.as_ref().is_none_or(|job| job.path == "src/main.rs"));
+        assert!(files.note.as_deref().is_none_or(|note| !note.starts_with("Set up") && !note.starts_with("Say what")), "{:?}", files.note);
+        assert_eq!(files.ai.asked, "Fix this warning at line 2, column 5: The macro is never used.");
+        assert!(files.tabs.iter().any(|tab| tab.path == "src/main.rs"), "its file opened");
     }
 
     #[tokio::test(flavor = "multi_thread")]

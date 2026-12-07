@@ -77,13 +77,14 @@ pub fn from_web_segment(md: &str) -> String {
     trimmed.to_string()
 }
 
-/// A part of a segment: prose, a fenced code block with its language, or a picture or video of the project on a line
-/// of its own (`page_media::media_line`).
+/// A part of a segment: prose, a fenced code block with its language, a picture or video (of the project or the web)
+/// on a line of its own (`page_media::media_line`), or a gallery of them, on lines next to each other.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
     Prose(String),
     Code { language: String, code: String, before: String },
-    Media { alt: String, path: String },
+    Media(crate::page_media::Media),
+    Gallery(Vec<crate::page_media::Media>),
 }
 
 /// The last line of `prose` as the web page handler names a block's run by it (`lastText`): tags taken out, then
@@ -131,6 +132,8 @@ pub fn parts(segment: &str) -> Vec<Part> {
     // (The prose since the last code block, pictures between them included, for the block's name)
     let mut since_code: Vec<&str> = Vec::new();
     let mut lines = segment.lines().peekable();
+    // (Whether the line before was a picture or video)
+    let mut since_media = false;
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
         let fence: String = trimmed.chars().take_while(|c| *c == '`' || *c == '~').collect();
@@ -151,16 +154,29 @@ pub fn parts(segment: &str) -> Vec<Part> {
             prose.clear();
             since_code.clear();
             out.push(Part::Code { language, code: code.join("\n"), before });
-        } else if let Some((alt, path)) = crate::page_media::media_line(line) {
+            since_media = false;
+        } else if let Some(media) = crate::page_media::media_line(line) {
             let text = prose.join("\n");
+            let after_media = prose.is_empty() && matches!(out.last(), Some(Part::Media(_) | Part::Gallery(_))) && since_media;
             if !text.trim().is_empty() {
                 out.push(Part::Prose(text.trim().to_string()));
             }
             prose.clear();
-            out.push(Part::Media { alt, path });
+            // (Lines of pictures with nothing between them are a gallery)
+            match out.last_mut() {
+                Some(Part::Gallery(items)) if after_media => items.push(media),
+                Some(last @ Part::Media(_)) if after_media => {
+                    let Part::Media(first) = std::mem::replace(last, Part::Gallery(Vec::new())) else { unreachable!() };
+                    *last = Part::Gallery(vec![first, media]);
+                }
+                _ => out.push(Part::Media(media)),
+            }
+            since_media = true;
+            continue;
         } else {
             prose.push(line);
             since_code.push(line);
+            since_media = false;
         }
     }
     let text = prose.join("\n");
@@ -1191,8 +1207,12 @@ impl Pages {
             self.keep_draft();
         }
         self.media.tick(ui);
+        self.media.large_ui(ui);
         if let Some(note) = self.media.note.take() {
             self.note = Some((note, "warning"));
+        }
+        if let Some(url) = self.media.open_url.take() {
+            self.link(&url);
         }
         if let Some(path) = self.media.open_in_files.take() {
             crate::files::open_in_files(&self.app, &path);
@@ -1661,7 +1681,8 @@ impl Pages {
                         index += 1;
                         ui.push_id(("code", index), |ui| self.code_ui(ui, language, code, before, index));
                     }
-                    Part::Media { alt, path } => ui.push_id(("media", path), |ui| self.media.ui(ui, alt, path)),
+                    Part::Media(media) => ui.push_id(("media", &media.path), |ui| self.media.ui(ui, media)),
+                    Part::Gallery(items) => ui.push_id(("gallery", &items[0].path), |ui| self.media.gallery_ui(ui, items)),
                 }
             }
         });
@@ -2416,7 +2437,7 @@ mod tests {
         let found = parts("Look:\n![Shot](../media/shot.png)\n```pwsh\nnpm test\n```");
         assert_eq!(found, vec![
             Part::Prose(String::from("Look:")),
-            Part::Media { alt: String::from("Shot"), path: String::from(".taskproxy/media/shot.png") },
+            Part::Media(crate::page_media::Media { alt: String::from("Shot"), path: String::from(".taskproxy/media/shot.png"), ..Default::default() }),
             Part::Code { language: String::from("pwsh"), code: String::from("npm test"), before: String::from("Look:") },
         ]);
     }
@@ -2543,15 +2564,36 @@ mod tests {
 
     /// The page bar's Page menu asks the shell for New Page, Rename, Delete and the Navigation Manager.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_page_menu_asks_for_new_rename_and_delete() {
+    async fn the_page_menu_asks_for_new_rename_and_delete_and_switches_web_pictures() {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let (pages, mut harness) = drawn_page(app, &["A"], &["A"]);
         harness.click(Role::ComboBox, "Page").step();
         harness.step();
         harness.click(Role::ListBoxOption, "Rename Page").step();
         harness.step();
         assert_eq!(pages.borrow_mut().page_action.take(), Some(PageAction::Rename));
+        // Pictures from the web: off for a project not trusted, switched on (and off) from the menu, per project
+        let app = pages.borrow().app.clone();
+        assert!(!taskproxy::services::web_media::allowed(&app));
+        harness.click(Role::ComboBox, "Page").step();
+        harness.step();
+        harness.click(Role::ListBoxOption, "Show Web Pictures").step();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !taskproxy::services::web_media::allowed(&app) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("switched on");
+        harness.steps(2);
+        harness.click(Role::ComboBox, "Page").step();
+        harness.step();
+        assert!(harness.query(Role::ListBoxOption, "Hide Web Pictures").is_some());
     }
 
     /// Typing into a saved page's segment keeps going into it once the page shows its unsaved-changes warning above

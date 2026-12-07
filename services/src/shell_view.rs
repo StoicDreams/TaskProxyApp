@@ -177,6 +177,17 @@ pub fn navigation_value(app: &AppCtx) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// Whether the open project is trusted to run its own scripts (in `app-trusted-projects`).
+pub fn open_project_trusted(app: &AppCtx) -> bool {
+    let Some(project) = open_project(app) else {
+        return false;
+    };
+    let normalize = |path: &str| path.replace('\\', "/");
+    app_value(app, "app-trusted-projects")
+        .as_array()
+        .is_some_and(|trusted| trusted.iter().filter_map(Value::as_str).any(|known| normalize(known) == normalize(&project.path)))
+}
+
 /// A value kept in the open project's data, such as Files' open tabs (`_explorer`) or drafts (`_fileDrafts`), with
 /// the project's id. None when no project is open.
 pub fn project_value(app: &AppCtx, key: &str) -> Option<(String, Value)> {

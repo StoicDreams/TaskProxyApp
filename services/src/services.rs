@@ -20,6 +20,7 @@ pub mod page_document;
 pub mod page_format;
 pub(crate) mod page_import;
 pub mod page_media;
+pub mod web_media;
 pub(crate) mod page_scripts;
 pub mod performance;
 pub(crate) mod project_icons;

@@ -258,12 +258,15 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
 
 /// Reads an image file of the open project and decodes it, fitted to what a texture may be (off the window's thread).
 pub fn read_image(app: &taskproxy::app::AppCtx, path: &str) -> Result<DecodedImage, String> {
-    taskproxy::shell_view::project_file_bytes(app, path, MOST_IMAGE_BYTES).and_then(|bytes| {
-        unpanicked(|| {
-            fabric_ui::images::decode(&bytes)
-                .map(fit)
-                .map_err(|err| format!("This image couldn't be read: {err:?}"))
-        })
+    taskproxy::shell_view::project_file_bytes(app, path, MOST_IMAGE_BYTES).and_then(|bytes| decode_image(&bytes))
+}
+
+/// An image file's bytes decoded, fitted to what a texture may be (off the window's thread).
+pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, String> {
+    unpanicked(|| {
+        fabric_ui::images::decode(bytes)
+            .map(fit)
+            .map_err(|err| format!("This image couldn't be read: {err:?}"))
     })
 }
 

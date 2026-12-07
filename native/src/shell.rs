@@ -1244,6 +1244,9 @@ impl Shell {
         if let Some(url) = self.home.settings.update_dialog_ui(ui) {
             self.open_url(&url);
         }
+        if let Some((text, variant)) = self.home.settings.said.take() {
+            self.alert(text, variant.to_string());
+        }
     }
 
     /// What the page bar's Page menu chose, for the page shown.
@@ -2587,7 +2590,14 @@ mod tests {
         let page = shell.borrow().native_page;
         harness.click(Role::Button, "Check for Updates").step();
         assert_eq!(shell.borrow().native_page, page);
-        assert!(shell.borrow().home.settings.ask.is_some() && shell.borrow().shows_native());
+        // (The played computer has no update server: what it found, or why not, is said in an alert)
+        let started = std::time::Instant::now();
+        while shell.borrow().home.settings.ask.is_some() && started.elapsed() < std::time::Duration::from_secs(10) {
+            harness.step();
+            std::thread::yield_now();
+        }
+        assert!(harness.all(Role::Dialog).is_empty());
+        assert!(shell.borrow().alerts.iter().any(|(text, _)| text.contains("check for updates") || text.contains("newest")), "{:?}", shell.borrow().alerts);
     }
 
     #[test]

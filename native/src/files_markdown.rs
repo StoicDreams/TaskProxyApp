@@ -142,9 +142,13 @@ fn part_ui(ui: &mut Ui, key: &str, part: &crate::pages::Part, reading: Reading) 
             webui_md::code_ui(ui, language, code);
             None
         }
-        crate::pages::Part::Media { alt, path } => {
-            let name = if alt.is_empty() { path.rsplit('/').next().unwrap_or(path) } else { alt };
-            ui.weak(&format!("Picture or video: {name}"));
+        crate::pages::Part::Media(media) => {
+            ui.weak(&format!("Picture or video: {}", media.label()));
+            None
+        }
+        crate::pages::Part::Gallery(items) => {
+            let names: Vec<String> = items.iter().map(|m| m.label()).collect();
+            ui.weak(&format!("A gallery: {}", names.join(", ")));
             None
         }
     }

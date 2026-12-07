@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use taskproxy::app::AppCtx;
 use taskproxy::services::page_media::{MediaKind, kind_of};
+use taskproxy::services::web_media::{self, is_web_address};
 
 /// Where a page's own file is, which its pictures' addresses are from.
 const PAGES_DIR: &str = ".taskproxy/pages";
@@ -34,24 +35,100 @@ pub fn from_root(path: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// A line that's only a picture or video of the project: its name and its path from the project's root. A web
-/// address, a `data:` one, one from the computer's root, or one out of the project isn't.
-pub fn media_line(line: &str) -> Option<(String, String)> {
+/// A picture or video a page shows on a line of its own: `![alt](address "settings")`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Media {
+    pub alt: String,
+    /// A path from the project's root, or an https address.
+    pub path: String,
+    /// At most this wide, in points (`width: 960`).
+    pub width: Option<f32>,
+    /// What a video shows until Play: the one given (`poster: clip.jpg`), else the same name as the video's with
+    /// `.jpg`, when there is one.
+    pub poster: Option<String>,
+}
+
+impl Media {
+    /// Whether it's from the web.
+    pub fn is_web(&self) -> bool {
+        is_web_address(&self.path)
+    }
+
+    /// Its name: its alt text, else its file's name.
+    pub fn label(&self) -> String {
+        if self.alt.is_empty() { file_name(&self.path).to_string() } else { self.alt.clone() }
+    }
+
+    /// Whether it's a picture or a video, by its file's extension.
+    pub fn kind(&self) -> MediaKind {
+        kind_of(file_name(&self.path))
+    }
+}
+
+/// An address's file name, without a query or fragment.
+fn file_name(address: &str) -> &str {
+    let address = address.split(['?', '#']).next().unwrap_or(address);
+    address.rsplit('/').next().unwrap_or(address)
+}
+
+/// An address in a page (from the page's file, or https) as a path from the project's root or the web address; None
+/// for one out of the project, from the computer's root, or of another kind (`data:`, `http:`).
+fn resolve(address: &str) -> Option<String> {
+    if is_web_address(address) {
+        return Some(address.to_string());
+    }
+    if address.is_empty() || address.contains(':') || address.starts_with('/') || address.starts_with('\\') {
+        return None;
+    }
+    from_root(address)
+}
+
+/// The settings after an address (`"width: 960; poster: clip.jpg"`), by name.
+fn settings(title: &str) -> Vec<(String, String)> {
+    title
+        .split([';', ','])
+        .filter_map(|part| part.split_once(':'))
+        .map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string()))
+        .collect()
+}
+
+/// A line that's only a picture or video of the project or the web: its name, address and settings.
+pub fn media_line(line: &str) -> Option<Media> {
     let line = line.trim();
     let rest = line.strip_prefix("![")?;
     let (alt, rest) = rest.split_once("](")?;
     let inner = rest.strip_suffix(')')?;
-    // (`<path with spaces>`, and a `"title"` after the path, as markdown has them)
-    let path = match inner.strip_prefix('<') {
-        Some(quoted) => quoted.split_once('>')?.0,
-        None => inner.split_whitespace().next().unwrap_or_default(),
-    };
-    let path = path.trim();
-    if path.is_empty() || path.contains(':') || path.starts_with('/') || path.starts_with('\\') || alt.contains(']') {
+    if alt.contains(']') {
         return None;
     }
-    let path = from_root(path)?;
-    (kind_of(&path) != MediaKind::Other).then(|| (alt.to_string(), path))
+    // (`<path with spaces>`, and a `"title"` after the path, as markdown has them)
+    let (address, title) = match inner.strip_prefix('<') {
+        Some(quoted) => quoted.split_once('>')?,
+        None => inner.trim().split_once(char::is_whitespace).unwrap_or((inner.trim(), "")),
+    };
+    let title = title.trim().trim_matches(|c| c == '"' || c == '\'');
+    let path = resolve(address.trim())?;
+    let found = settings(title);
+    let get = |name: &str| found.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    let width = get("width").and_then(|w| w.trim_end_matches("px").trim().parse::<f32>().ok()).filter(|w| *w >= 16.0);
+    let mut media = Media { alt: alt.to_string(), path, width, poster: None };
+    match media.kind() {
+        MediaKind::Other => return None,
+        MediaKind::Image => {}
+        MediaKind::Video => {
+            media.poster = match get("poster") {
+                Some(poster) => resolve(poster),
+                None => {
+                    let (stem, after) = match media.path.find(['?', '#']) {
+                        Some(at) => media.path.split_at(at),
+                        None => (media.path.as_str(), ""),
+                    };
+                    stem.rsplit_once('.').map(|(stem, _)| format!("{stem}.jpg{after}"))
+                }
+            };
+        }
+    }
+    Some(media)
 }
 
 /// A video, from being read to being played.
@@ -83,7 +160,7 @@ pub struct PageMedia {
     app: AppCtx,
     wake: Arc<dyn Fn() + Send + Sync>,
     inbox: Arc<Mutex<Vec<Loaded>>>,
-    /// Pictures by path.
+    /// Pictures (and videos' posters) by path or address.
     images: HashMap<String, Preview>,
     /// The one video read, by its path.
     video: Option<(String, Video)>,
@@ -94,13 +171,20 @@ pub struct PageMedia {
     pub note: Option<String>,
     /// A file to open in Files (Open in Files pressed).
     pub open_in_files: Option<String>,
+    /// A web address to open in the browser (a picture's or video's not loaded from the web).
+    pub open_url: Option<String>,
+    /// The picture or video opened larger, in a dialog.
+    pub large: Option<Media>,
     /// Why a picture couldn't be copied.
     copy_notes: Arc<Mutex<Vec<String>>>,
 }
 
+/// How wide a gallery's thumbnails are, unless its pictures say.
+pub const THUMBNAIL: f32 = 200.0;
+
 impl PageMedia {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PageMedia {
-        PageMedia { app, wake, inbox: Arc::default(), images: HashMap::new(), video: None, player: None, unused: Vec::new(), note: None, open_in_files: None, copy_notes: Arc::default() }
+        PageMedia { app, wake, inbox: Arc::default(), images: HashMap::new(), video: None, player: None, unused: Vec::new(), note: None, open_in_files: None, open_url: None, large: None, copy_notes: Arc::default() }
     }
 
     /// Lets every picture and video go (another page, or another project): freed on the next frame.
@@ -110,6 +194,7 @@ impl PageMedia {
                 self.unused.push(texture);
             }
         }
+        self.large = None;
         self.stop();
     }
 
@@ -175,24 +260,168 @@ impl PageMedia {
         wake();
     }
 
-    /// The picture or video at `path`, named `alt`.
-    pub fn ui(&mut self, ui: &mut Ui, alt: &str, path: &str) {
-        match kind_of(path) {
-            MediaKind::Image => self.image_ui(ui, alt, path),
-            _ => self.video_ui(ui, alt, path),
+    /// Whether the open project shows pictures and videos from the web.
+    fn web_allowed(&self) -> bool {
+        web_media::allowed(&self.app)
+    }
+
+    /// Turns the open project's choice to show pictures and videos from the web on or off.
+    pub fn allow_web(&self, on: bool) {
+        let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, web_media::CHOICE) else { return };
+        let (app, wake) = (self.app.clone(), self.wake.clone());
+        let notes = self.copy_notes.clone();
+        taskproxy::app::spawn(async move {
+            let args = taskproxy::commands::Args::new(serde_json::json!({ "id": id, "patch": { "set": { web_media::CHOICE: on } }, "screen": "native-pages" }));
+            let result = match args {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let (Err(err), Ok(mut notes)) = (result, notes.lock()) {
+                notes.push(format!("The choice couldn't be kept: {err}"));
+            }
+            wake();
+        });
+    }
+
+    /// The picture or video `media` names, on a line of its own.
+    pub fn ui(&mut self, ui: &mut Ui, media: &Media) {
+        if media.is_web() && !self.web_allowed() {
+            self.not_loaded_ui(ui, media);
+            return;
+        }
+        match media.kind() {
+            MediaKind::Image => {
+                let most = media.width.unwrap_or(f32::INFINITY).min(ui.available_width());
+                if let Some(r) = self.picture_ui(ui, media, vec2(most, f32::INFINITY)) {
+                    self.picture_menu(ui, &r, media);
+                }
+            }
+            _ => self.video_ui(ui, media),
         }
     }
 
-    fn image_ui(&mut self, ui: &mut Ui, alt: &str, path: &str) {
-        if !self.images.contains_key(path) {
-            self.images.insert(path.to_string(), Preview::Reading);
-            let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
+    /// Pictures and videos on lines next to each other: a grid of thumbnails the same size, each opened larger when
+    /// clicked.
+    pub fn gallery_ui(&mut self, ui: &mut Ui, items: &[Media]) {
+        let allowed = self.web_allowed();
+        ui.horizontal_wrapped(|ui| {
+            for (at, media) in items.iter().enumerate() {
+                let side = media.width.unwrap_or(THUMBNAIL).min(ui.available_width().max(48.0));
+                ui.push_id(("gallery", at), |ui| {
+                    if media.is_web() && !allowed {
+                        ui.vertical(|ui| self.not_loaded_ui(ui, media));
+                        return;
+                    }
+                    let shows = match media.kind() {
+                        MediaKind::Image => Some(media.path.clone()),
+                        _ => media.poster.clone(),
+                    };
+                    let rect = ui.allocate(vec2(side, side));
+                    let id = ui.make_id(("thumb", &media.path));
+                    let r = ui.interact(rect, id, fabric_ui::Sense::CLICK);
+                    ui.paint_rect(rect, ui.theme().group_bg, ui.theme().radius);
+                    if let Some(shows) = shows
+                        && let Some((texture, width, height)) = self.texture(ui, &shows)
+                    {
+                        let scale = (side / width).min(side / height);
+                        let size = vec2(width * scale, height * scale);
+                        let at = Rect::from_min_size(rect.center() - size * 0.5, size);
+                        ui.paint_image(texture, at, Color::WHITE);
+                    } else if media.kind() == MediaKind::Image {
+                        let reading = matches!(self.images.get(&media.path), Some(Preview::Reading) | None);
+                        let text = if reading { format!("Reading {}…", media.label()) } else { format!("{} can't be shown", media.label()) };
+                        let (size, weak) = (ui.theme().text_size * 0.85, ui.theme().weak_text);
+                        let galley = ui.layout_text(&text, size, Some(side - 16.0));
+                        ui.paint_galley(rect.min + vec2(8.0, 8.0), &galley, weak);
+                    }
+                    if media.kind() == MediaKind::Video {
+                        let play = Rect::from_min_size(rect.center() - vec2(20.0, 20.0), vec2(40.0, 40.0));
+                        crate::icons::paint(ui, "play|fill", play, Color::WHITE);
+                    }
+                    let name = format!("Open {} larger", media.label());
+                    ui.access(&r, fabric_ui::Role::Button, &name);
+                    ui.tooltip(&r, &name);
+                    if r.hovered {
+                        ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        self.large = Some(media.clone());
+                    }
+                    if media.kind() == MediaKind::Image {
+                        self.picture_menu(ui, &r, media);
+                    }
+                });
+            }
+        });
+    }
+
+    /// The picture or video opened larger, in a dialog over the page.
+    pub fn large_ui(&mut self, ui: &mut Ui) {
+        let Some(media) = self.large.clone() else { return };
+        let mut open = true;
+        let title = media.label();
+        fabric_ui::widgets::Dialog::new(&title).width(1400.0).show(ui, &mut open, |ui| {
+            match media.kind() {
+                MediaKind::Image => {
+                    let room = vec2(ui.available_width(), ui.available_width() * 0.7);
+                    if let Some(r) = self.picture_ui(ui, &media, room) {
+                        self.picture_menu(ui, &r, &media);
+                    }
+                }
+                _ => self.video_ui(ui, &media),
+            }
+            if crate::widgets::button(ui, "Close", "primary").clicked() {
+                ui.close_dialog();
+            }
+        });
+        if !open {
+            if self.video.as_ref().is_some_and(|(p, _)| *p == media.path) {
+                self.stop();
+            }
+            self.large = None;
+        }
+    }
+
+    /// A picture or video from the web the project doesn't load: its name and address, with Load from the Web.
+    fn not_loaded_ui(&mut self, ui: &mut Ui, media: &Media) {
+        ui.weak(&media.label());
+        if crate::widgets::link(ui, &media.path).clicked() {
+            self.open_url = Some(media.path.clone());
+        }
+        let r = crate::widgets::button(ui, "Load from the Web", "secondary");
+        ui.tooltip(&r, "Show this project's pictures and videos from the web. Loading one tells its server this computer's address.");
+        if r.clicked() {
+            self.allow_web(true);
+        }
+    }
+
+    /// Starts reading the picture at `path` (of the project, or the web) once.
+    fn read_picture(&mut self, path: &str) {
+        if self.images.contains_key(path) {
+            return;
+        }
+        self.images.insert(path.to_string(), Preview::Reading);
+        let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
+        if is_web_address(&path) {
+            taskproxy::app::spawn(async move {
+                let result = match web_media::fetch(&app, &path, web_media::MOST_PICTURE_BYTES).await {
+                    Ok(bytes) => taskproxy::app::spawn_blocking(move || crate::files::preview::decode_image(&bytes)).await.unwrap_or_else(|err| Err(err.to_string())),
+                    Err(err) => Err(err),
+                };
+                PageMedia::push(&inbox, &wake, Loaded::Image(path, result));
+            });
+        } else {
             taskproxy::app::spawn_blocking(move || {
                 let result = read_image(&app, &path);
                 PageMedia::push(&inbox, &wake, Loaded::Image(path, result));
             });
         }
-        let Some(preview) = self.images.get_mut(path) else { return };
+    }
+
+    /// The picture at `path` as a texture with its size, once it's read; reading it the first time.
+    fn texture(&mut self, ui: &mut Ui, path: &str) -> Option<(TextureId, f32, f32)> {
+        self.read_picture(path);
+        let preview = self.images.get_mut(path)?;
         if let Preview::Decoded(image) = preview {
             let image = std::mem::replace(image, fabric_ui::images::DecodedImage { width: 0, height: 0, rgba: Vec::new() });
             let (width, height) = (image.width, image.height);
@@ -201,37 +430,63 @@ impl PageMedia {
                 None => Preview::Failed(String::from("This picture has no pixels to show.")),
             };
         }
-        let label = if alt.is_empty() { path } else { alt };
         match preview {
-            Preview::Shown { texture, width, height } => {
-                let (texture, width, height) = (*texture, *width as f32, *height as f32);
-                let scale = (ui.available_width() / width).min(1.0);
-                let r = ui.image_labeled(texture, vec2(width * scale, height * scale), label);
-                // Right-clicked: Copy image, as the web page's pictures offered
-                if ui.context_menu(&r, |ui| ui.menu_item("Copy image").clicked()) == Some(true) {
-                    self.copy_image(path);
+            Preview::Shown { texture, width, height } => Some((*texture, *width as f32, *height as f32)),
+            _ => None,
+        }
+    }
+
+    /// A picture fitted within `room` and never drawn larger than it is, clicked to open larger; or why it can't
+    /// show.
+    fn picture_ui(&mut self, ui: &mut Ui, media: &Media, room: fabric_ui::Vec2) -> Option<fabric_ui::Response> {
+        let label = media.label();
+        match self.texture(ui, &media.path) {
+            Some((texture, width, height)) => {
+                let scale = (room.x / width).min(room.y / height).min(1.0);
+                let r = ui.image_labeled(texture, vec2(width * scale, height * scale), &label);
+                let r = ui.interact(r.rect, ui.make_id(("picture", &media.path)), fabric_ui::Sense::CLICK);
+                if self.large.as_ref() != Some(media) {
+                    ui.tooltip(&r, "Open the picture larger");
+                    if r.clicked() {
+                        self.large = Some(media.clone());
+                    }
                 }
+                Some(r)
             }
-            Preview::Failed(err) => {
-                let err = err.clone();
-                self.cant_show(ui, path, &format!("{label} can't be shown: {err}"));
-            }
-            _ => {
-                ui.weak(&format!("Reading {label}…"));
+            None => {
+                match self.images.get(&media.path) {
+                    Some(Preview::Failed(err)) => {
+                        let err = err.clone();
+                        self.cant_show(ui, media, &format!("{label} can't be shown: {err}"));
+                    }
+                    _ => {
+                        ui.weak(&format!("Reading {label}…"));
+                    }
+                }
+                None
             }
         }
     }
 
-    /// Copies the picture at `path` to the clipboard.
+    /// A picture's right-click menu: Copy image, as the web page's pictures offered.
+    fn picture_menu(&mut self, ui: &mut Ui, r: &fabric_ui::Response, media: &Media) {
+        if ui.context_menu(r, |ui| ui.menu_item("Copy image").clicked()) == Some(true) {
+            self.copy_image(&media.path);
+        }
+    }
+
+    /// Copies the picture at `path` (of the project, or the web) to the clipboard.
     fn copy_image(&self, path: &str) {
         let (app, wake, path) = (self.app.clone(), self.wake.clone(), path.to_string());
         let notes = self.copy_notes.clone();
         taskproxy::app::spawn(async move {
-            let read = {
+            let read = if is_web_address(&path) {
+                web_media::fetch(&app, &path, web_media::MOST_PICTURE_BYTES).await
+            } else {
                 let (app, path) = (app.clone(), path.clone());
-                taskproxy::app::spawn_blocking(move || taskproxy::shell_view::project_file_bytes(&app, &path, crate::files::preview::MOST_IMAGE_BYTES)).await
+                taskproxy::app::spawn_blocking(move || taskproxy::shell_view::project_file_bytes(&app, &path, crate::files::preview::MOST_IMAGE_BYTES)).await.map_err(|err| err.to_string()).and_then(|r| r)
             };
-            let result = match read.map_err(|err| err.to_string()).and_then(|r| r) {
+            let result = match read {
                 Ok(bytes) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "copy_image", taskproxy::commands::Args::raw(bytes, HashMap::new())).await.map(|_| ()),
                 Err(err) => Err(err),
             };
@@ -242,42 +497,62 @@ impl PageMedia {
         });
     }
 
-    /// Says why a file can't show here, with Open in Files.
-    fn cant_show(&mut self, ui: &mut Ui, path: &str, why: &str) {
+    /// Says why a picture or video can't show here: with Open in Files for the project's, and its address for the
+    /// web's.
+    fn cant_show(&mut self, ui: &mut Ui, media: &Media, why: &str) {
         crate::widgets::alert(ui, why, "warning", false);
-        if crate::widgets::link(ui, "Open in Files").clicked() {
-            self.open_in_files = Some(path.to_string());
+        if media.is_web() {
+            if crate::widgets::link(ui, &media.path).clicked() {
+                self.open_url = Some(media.path.clone());
+            }
+        } else if crate::widgets::link(ui, "Open in Files").clicked() {
+            self.open_in_files = Some(media.path.clone());
         }
     }
 
     fn read_video(&self, path: &str) {
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
-        taskproxy::app::spawn_blocking(move || {
-            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_VIDEO_BYTES).and_then(|bytes| {
-                let video = crate::media_codecs::read_video(&bytes)?;
-                let audio = match crate::media_codecs::decode_audio(&bytes) {
-                    Ok(audio) => Some(audio),
-                    Err(err) if err == fabric_media::NO_SOUND => None,
-                    Err(err) => return Err(err),
-                };
-                Ok(Clip { video: Arc::new(video), audio })
-            });
+        taskproxy::app::spawn(async move {
+            let bytes = if is_web_address(&path) {
+                web_media::fetch(&app, &path, web_media::MOST_VIDEO_BYTES).await
+            } else {
+                let (app, path) = (app.clone(), path.clone());
+                taskproxy::app::spawn_blocking(move || taskproxy::shell_view::project_file_bytes(&app, &path, MOST_VIDEO_BYTES)).await.map_err(|err| err.to_string()).and_then(|r| r)
+            };
+            let result = match bytes {
+                Ok(bytes) => taskproxy::app::spawn_blocking(move || crate::files::video::read_clip(&bytes)).await.unwrap_or_else(|err| Err(err.to_string())),
+                Err(err) => Err(err),
+            };
             PageMedia::push(&inbox, &wake, Loaded::Video(path, result));
         });
     }
 
-    fn video_ui(&mut self, ui: &mut Ui, alt: &str, path: &str) {
-        let label = if alt.is_empty() { path.to_string() } else { alt.to_string() };
-        if !may_play_natively(path) {
-            self.cant_show(ui, path, &format!("Task Proxy can't play {label} here: it plays WebM, Matroska, MP4, MOV and IVF videos in VP8, VP9, AV1, H.264 or HEVC."));
+    fn video_ui(&mut self, ui: &mut Ui, media: &Media) {
+        let (label, path) = (media.label(), media.path.as_str());
+        if !may_play_natively(file_name(path)) {
+            let why = format!("Task Proxy can't play {label} here: it plays WebM, Matroska, MP4, MOV and IVF videos in VP8, VP9, AV1, H.264 or HEVC.");
+            self.cant_show(ui, media, &why);
             return;
         }
+        let room = media.width.unwrap_or(960.0).min(ui.available_width());
         let active = self.video.as_ref().is_some_and(|(p, _)| p == path);
         if !active {
-            // Not read until it's played: a box the video's place, with Play
-            let width = ui.available_width().min(640.0);
-            let rect = ui.allocate(vec2(width, width * 9.0 / 16.0));
-            ui.paint_rect(rect, Color::BLACK.alpha(0.85), ui.theme().radius);
+            // Not read until it's played: its poster, else a box the video's place, with Play
+            let width = room.min(640.0);
+            let poster = media.poster.as_deref().and_then(|poster| self.texture(ui, poster));
+            let rect = match poster {
+                Some((texture, w, h)) => {
+                    let scale = (room / w).min(1.0);
+                    let rect = ui.allocate(vec2(w * scale, h * scale));
+                    ui.paint_image(texture, rect, Color::WHITE);
+                    rect
+                }
+                None => {
+                    let rect = ui.allocate(vec2(width, width * 9.0 / 16.0));
+                    ui.paint_rect(rect, Color::BLACK.alpha(0.85), ui.theme().radius);
+                    rect
+                }
+            };
             let id = ui.make_id(("video", path));
             let side = 56.0;
             let play = Rect::from_min_size(rect.center() - vec2(side / 2.0, side / 2.0), vec2(side, side));
@@ -303,8 +578,8 @@ impl PageMedia {
                 return;
             }
             Video::Failed(err) => {
-                let err = err.clone();
-                self.cant_show(ui, path, &format!("{label} can't be played here: {err}"));
+                let why = format!("{label} can't be played here: {err}");
+                self.cant_show(ui, media, &why);
                 return;
             }
             Video::Ready(playing) => playing,
@@ -342,7 +617,7 @@ impl PageMedia {
         if let Some(failed) = failed {
             ui.wrapped_label(&failed);
         }
-        let scale = (ui.available_width().min(960.0) / width).min(1.0);
+        let scale = (room / width).min(1.0);
         match playing.texture {
             Some((texture, _)) => {
                 ui.image_labeled(texture, vec2(width * scale, height * scale), &label);
@@ -422,11 +697,20 @@ mod tests {
     #[test]
     fn a_line_of_only_a_projects_picture_or_video_is_media() {
         // (From the page's file in .taskproxy/pages, as the web app read them)
-        assert_eq!(media_line("![Shot](../media/shot.png)"), Some((String::from("Shot"), String::from(".taskproxy/media/shot.png"))));
-        assert_eq!(media_line("  ![](../../docs/clip.webm \"A clip\")  "), Some((String::new(), String::from("docs/clip.webm"))));
-        assert_eq!(media_line("![a](<../../my media/a b.png>)"), Some((String::from("a"), String::from("my media/a b.png"))));
-        assert_eq!(media_line("![a](./b.png)"), Some((String::from("a"), String::from(".taskproxy/pages/b.png"))));
-        for not in ["![x](https://example.com/a.png)", "![x](data:image/png;base64,AA)", "![x](../../../outside.png)", "![x](/etc/a.png)", "Text ![x](a.png)", "![x](../media/notes.pdf)", "[x](a.png)"] {
+        let at = |line: &str| media_line(line).map(|m| (m.alt, m.path));
+        assert_eq!(at("![Shot](../media/shot.png)"), Some((String::from("Shot"), String::from(".taskproxy/media/shot.png"))));
+        assert_eq!(at("  ![](../../docs/clip.webm \"A clip\")  "), Some((String::new(), String::from("docs/clip.webm"))));
+        assert_eq!(at("![a](<../../my media/a b.png>)"), Some((String::from("a"), String::from("my media/a b.png"))));
+        assert_eq!(at("![a](./b.png)"), Some((String::from("a"), String::from(".taskproxy/pages/b.png"))));
+        // From the web: https only, with its width, and a video's poster given or beside it
+        let web = media_line("![Site](https://example.com/shots/a.webp \"width: 960\")").unwrap();
+        assert_eq!((web.path.as_str(), web.width), ("https://example.com/shots/a.webp", Some(960.0)));
+        let clip = media_line("![Clip](https://example.com/v/clip.mp4?x=1)").unwrap();
+        assert_eq!(clip.poster.as_deref(), Some("https://example.com/v/clip.jpg?x=1"));
+        let clip = media_line("![Clip](../media/clip.webm \"poster: ../media/still.png; width: 300px\")").unwrap();
+        assert_eq!((clip.poster.as_deref(), clip.width), (Some(".taskproxy/media/still.png"), Some(300.0)));
+        assert_eq!(media_line("![a](../media/a.png \"A picture\")").unwrap().width, None, "a title that isn't settings sets nothing");
+        for not in ["![x](http://example.com/a.png)", "![x](https://example.com/notes.pdf)", "![x](data:image/png;base64,AA)", "![x](../../../outside.png)", "![x](/etc/a.png)", "Text ![x](a.png)", "![x](../media/notes.pdf)", "[x](a.png)"] {
             assert_eq!(media_line(not), None, "{not}");
         }
     }
@@ -452,9 +736,9 @@ mod tests {
         let mut h = Harness::new(move |ui| {
             let mut m = drawn.borrow_mut();
             m.tick(ui);
-            m.ui(ui, "Shot", ".taskproxy/media/shot.png");
-            m.ui(ui, "Clip", ".taskproxy/media/clip.webm");
-            m.ui(ui, "Old", ".taskproxy/media/old.avi");
+            m.ui(ui, &media_line("![Shot](../../.taskproxy/media/shot.png)").unwrap());
+            m.ui(ui, &media_line("![Clip](../../.taskproxy/media/clip.webm)").unwrap());
+            m.ui(ui, &media_line("![Old](../../.taskproxy/media/old.avi)").unwrap());
         });
         h.set_size(vec2(900.0, 1200.0)).step();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -491,7 +775,7 @@ mod tests {
         let mut h = Harness::new(move |ui| {
             let mut m = drawn.borrow_mut();
             m.tick(ui);
-            m.ui(ui, "Clip", ".taskproxy/media/clip.mp4");
+            m.ui(ui, &media_line("![Clip](../../.taskproxy/media/clip.mp4)").unwrap());
         });
         h.set_size(vec2(900.0, 1200.0)).step();
         h.click(Role::Button, "Play Clip").step();
@@ -506,5 +790,64 @@ mod tests {
         assert!(media.borrow().shown(".taskproxy/media/clip.mp4"));
         assert_eq!(crate::files::video::FRAMES_DECODED_HERE.with(|n| n.get()), 0, "a frame was decoded on the window's thread");
         assert!(h.query(Role::Button, "Play").is_some());
+    }
+
+    /// A picture from the web loads only once the project allows it (a trusted project does until switched off),
+    /// downloaded through the computer; pictures on lines next to each other are a gallery, and a picture clicked
+    /// opens larger.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_from_the_web_loads_once_allowed_and_a_gallery_opens_one_larger() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let played = taskproxy::os::play(&app);
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 255, 255, 63, 144, 0, 0, 15, 249, 3,
+            253, 29, 51, 51, 112, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        for name in ["a", "b", "c"] {
+            played.answer(&format!("https://example.com/{name}.png"), 200, png.to_vec());
+        }
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let parts = crate::pages::parts("![A](https://example.com/a.png)\n\n![B](https://example.com/b.png)\n![C](https://example.com/c.png)");
+        assert!(matches!(&parts[..], [crate::pages::Part::Media(_), crate::pages::Part::Gallery(items)] if items.len() == 2), "{parts:?}");
+        let media = std::rc::Rc::new(std::cell::RefCell::new(PageMedia::new(app.clone(), Arc::new(|| {}))));
+        let drawn = media.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut m = drawn.borrow_mut();
+            m.tick(ui);
+            m.large_ui(ui);
+            for part in &parts {
+                match part {
+                    crate::pages::Part::Media(one) => m.ui(ui, one),
+                    crate::pages::Part::Gallery(items) => m.gallery_ui(ui, items),
+                    _ => {}
+                }
+            }
+        });
+        h.set_size(vec2(900.0, 1200.0)).step();
+        // (Not trusted: nothing asked of the web until Load from the Web)
+        assert!(played.asked().is_empty(), "nothing asked of the web before it's allowed");
+        assert!(!media.borrow().shown("https://example.com/a.png"));
+        h.click(Role::Button, "Load from the Web").step();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !(media.borrow().shown("https://example.com/a.png") && media.borrow().shown("https://example.com/c.png")) {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the pictures shown: {}", h.tree().dump()));
+        h.step();
+        assert!(h.query(Role::Image, "A").is_some());
+        h.click(Role::Button, "Open C larger").step();
+        h.get(Role::Dialog, "C");
+        h.click(Role::Button, "Close").steps(2);
+        assert!(media.borrow().large.is_none());
+        // Kept: read again from the data folder with the server gone
+        played.answer("https://example.com/a.png", 404, Vec::new());
+        assert!(web_media::fetch(&app, "https://example.com/a.png", web_media::MOST_PICTURE_BYTES).await.is_ok());
     }
 }

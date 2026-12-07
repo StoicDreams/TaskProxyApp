@@ -76,10 +76,7 @@ impl Terminals {
     }
 
     fn project_trusted(&self) -> bool {
-        let Some(project) = taskproxy::shell_view::open_project(&self.app) else { return false };
-        taskproxy::shell_view::app_value(&self.app, "app-trusted-projects")
-            .as_array()
-            .is_some_and(|trusted| trusted.iter().any(|known| known.as_str() == Some(project.path.as_str())))
+        taskproxy::shell_view::open_project_trusted(&self.app)
     }
 
     /// Sends the script shown, with what was asked, to the model chosen.

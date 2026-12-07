@@ -4,7 +4,7 @@
 //! the file changed while it was written, so nothing typed meanwhile is lost. A PowerShell script is written with the
 //! instructions for scripts, any other text file with those for files.
 
-use super::{DRAFT_DELAY, Files, Incoming};
+use super::{DRAFT_DELAY, Files, Incoming, Place};
 use fabric_ui::Ui;
 use fabric_ui::widgets::code_editor::{Change, Pos};
 use serde_json::json;
@@ -41,6 +41,8 @@ pub struct AiState {
     after_trust: bool,
     /// Instructions for AI, for the file's integration.
     pub instructions: crate::ai_instructions::Instructions,
+    /// A problem's Fix with AI: written once its file is open and shown, `(path, what's asked)`.
+    pub fix: Option<(String, String)>,
 }
 
 /// Which instructions a file is written with: those for scripts, or those for files.
@@ -107,16 +109,28 @@ impl Files {
     }
 
     fn project_trusted(&self) -> bool {
-        let Some(project) = taskproxy::shell_view::open_project(&self.app) else {
-            return false;
-        };
-        taskproxy::shell_view::app_value(&self.app, "app-trusted-projects")
-            .as_array()
-            .is_some_and(|trusted| {
-                trusted
-                    .iter()
-                    .any(|known| known.as_str() == Some(project.path.as_str()))
-            })
+        taskproxy::shell_view::open_project_trusted(&self.app)
+    }
+
+    /// A problem's Fix with AI: its file opened at the problem, then written with AI asked to fix it.
+    pub fn fix_with_ai(&mut self, place: Place) {
+        let (severity, message) = place.text.split_once('\u{1}').unwrap_or(("error", place.text.as_str()));
+        let asked = format!("Fix this {severity} at line {}, column {}: {message}", place.line + 1, place.ch + 1);
+        self.ai.fix = Some((place.path.clone(), asked));
+        self.go_to_place(place);
+        self.fix_when_open();
+    }
+
+    /// Writes the fix asked for once its file is open and shown.
+    pub fn fix_when_open(&mut self) {
+        let Some((path, _)) = &self.ai.fix else { return };
+        let shown = self.active.and_then(|at| self.tabs.get(at)).is_some_and(|tab| tab.path == *path && tab.editor.is_some());
+        if !shown {
+            return;
+        }
+        let Some((_, asked)) = self.ai.fix.take() else { return };
+        self.ai.asked = asked;
+        self.write_with_ai();
     }
 
     /// Sends the file shown, with what was asked, to the model chosen.
