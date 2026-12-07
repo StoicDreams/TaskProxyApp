@@ -3,6 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
+#[path = "src/win_resources.rs"]
+mod win_resources;
+
 fn files(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -40,6 +44,37 @@ fn main() {
         code,
     )
     .unwrap();
+    windows_resources(&manifest);
+}
+
+/// The exe's icon and version information on Windows (`win_resources`), as a `.res` file the MSVC linker takes.
+fn windows_resources(manifest: &Path) {
+    let target = |name: &str| std::env::var(name).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") != "windows" {
+        return;
+    }
+    if target("CARGO_CFG_TARGET_ENV") != "msvc" {
+        println!("cargo:warning=The exe's icon and version information are only built in with the MSVC toolchain.");
+        return;
+    }
+    let ico = manifest.join("icons/icon.ico");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    let version = target("CARGO_PKG_VERSION");
+    let res = win_resources::res_file(
+        &fs::read(&ico).unwrap(),
+        &win_resources::VersionInfo {
+            version: &version,
+            product: "Task Proxy",
+            company: "Stoic Dreams",
+            copyright: "2026 Stoic Dreams",
+            description: "Task Proxy",
+            file_name: "Task Proxy.exe",
+        },
+    )
+    .unwrap();
+    let out = PathBuf::from(target("OUT_DIR")).join("taskproxy.res");
+    fs::write(&out, res).unwrap();
+    println!("cargo:rustc-link-arg-bins={}", out.display());
 }
 
 fn write_files(code: &mut String, name: &str, doc: &str, found: &[(String, PathBuf)]) {

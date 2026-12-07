@@ -265,6 +265,7 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::plugins::commands::PluginsShown::default())
         .manage(crate::remote::Remote::default())
         .manage(crate::remote::peers::Peers::default())
+        .manage(crate::remote::variable_sync::VariableSync::default())
         .manage(crate::remote::screens::RemoteScreens::default())
         .manage(crate::events::Listeners::default())
 }

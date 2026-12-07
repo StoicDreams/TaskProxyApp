@@ -173,6 +173,8 @@ pub struct Git {
     pub remote: Option<Result<Value, String>>,
     pub message: String,
     message_changed: Option<Instant>,
+    /// How wide the Queue and Sync after commit switches drew last, to place them just left of Commit.
+    switches_w: f32,
     pub tab: Tab,
     /// The commit queue's jobs, as `commit_jobs` and `commit-jobs-changed` give them.
     pub jobs: Value,
@@ -456,6 +458,7 @@ impl Git {
             remote: None,
             message: String::new(),
             message_changed: None,
+            switches_w: 0.0,
             tab: Tab::Commit,
             jobs: Value::Null,
             note: None,
@@ -1250,11 +1253,13 @@ impl Git {
         if self.project.is_none() {
             ui.heading("Git Controller");
             ui.wrapped_label("Open a project to see its repos.");
+            self.across_link(ui);
             return;
         }
         self.top_ui(ui);
         gap(ui);
         self.status_ui(ui);
+        self.across_link(ui);
         gap(ui);
         self.cards_ui(ui);
         if let Some((note, variant)) = self.note.clone() {
@@ -1282,6 +1287,15 @@ impl Git {
             Tab::Commit => self.commit_ui(ui),
             Tab::Queue => self.queue_ui(ui),
             tab => self.tab_ui(ui, tab),
+        }
+    }
+
+    /// Git Across Repos: the same pull, branch, commit, push or script in many projects at once.
+    fn across_link(&mut self, ui: &mut Ui) {
+        let r = crate::widgets::link(ui, "Git Across Repos");
+        ui.tooltip(&r, "Pull, branch, commit, push and run scripts in many projects at once");
+        if r.clicked() {
+            self.navigate = Some(String::from("/repos"));
         }
     }
 
@@ -1638,11 +1652,19 @@ impl Git {
         self.before_commit_ui(ui);
         let job = self.job().cloned();
         if job.is_none() {
-            // The switches at the left edge, Commit at the right
+            // The switches just left of Commit, at the right (moved over by their width last drawn)
             let blocked = self.commit_blocked();
+            let action = crate::widgets::Action::new("Commit", "primary").enabled(blocked.is_none());
+            let commit_w = action.width(ui);
             let ((), commit) = crate::widgets::action_row(
                 ui,
                 |ui| {
+                    let gap = ui.theme().item_spacing.x;
+                    let room = ui.available_width() - commit_w - gap - self.switches_w;
+                    if self.switches_w > 0.0 && room > 0.0 {
+                        ui.add_space(room);
+                    }
+                    let mut drawn: Option<fabric_ui::Rect> = None;
                     for (key, label) in [
                         ("app-git-queue", "Queue"),
                         ("app-git-autosync", "Sync after commit"),
@@ -1650,12 +1672,19 @@ impl Git {
                         let mut on = taskproxy::shell_view::app_value(&self.app, key)
                             .as_bool()
                             .unwrap_or(false);
-                        if ui.toggle(&mut on, label).changed() {
+                        let toggle = ui.toggle(&mut on, label);
+                        drawn = Some(drawn.map_or(toggle.rect, |d| d.union(&toggle.rect)));
+                        if toggle.changed() {
                             self.set_app(key, Value::Bool(on));
                         }
                     }
+                    let width = drawn.map_or(0.0, |d| d.width());
+                    if (width - self.switches_w).abs() > 0.5 {
+                        self.switches_w = width;
+                        ui.request_repaint();
+                    }
                 },
-                &[crate::widgets::Action::new("Commit", "primary").enabled(blocked.is_none())],
+                &[action],
             );
             if let Some(why) = blocked {
                 ui.tooltip(&commit[0], why);
@@ -1968,28 +1997,7 @@ impl Git {
         } else {
             format!("{repo}/{path}")
         };
-        let mut explorer = self.data("_explorer");
-        if !explorer.is_object() {
-            explorer = json!({});
-        }
-        let mut open: Vec<Value> = explorer["open"].as_array().cloned().unwrap_or_default();
-        if !open.iter().any(|p| p.as_str() == Some(full.as_str())) {
-            open.push(Value::String(full.clone()));
-        }
-        let mut expanded: BTreeSet<String> = explorer["expanded"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.as_str().map(String::from))
-            .collect();
-        let mut dir = full.as_str();
-        while let Some((parent, _)) = dir.rsplit_once('/') {
-            expanded.insert(parent.to_string());
-            dir = parent;
-        }
-        explorer["open"] = Value::Array(open);
-        explorer["active"] = Value::String(full);
-        explorer["expanded"] = json!(expanded);
+        let explorer = crate::files::explorer_opening(self.data("_explorer"), &full);
         self.set_data(json!({ "_explorer": explorer }));
         self.open_files = true;
     }
@@ -2801,6 +2809,17 @@ mod tests {
                 .is_some_and(|b| b["branches"].as_array().is_some_and(|l| l.len() == 1))
         })
         .await;
+    }
+
+    /// The Git Controller leads to Git Across Repos, with a project open or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn git_across_repos_is_a_click_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (git, mut harness) = screen(&app);
+        harness.step();
+        harness.click(Role::Link, "Git Across Repos").step();
+        assert_eq!(git.borrow_mut().navigate.take().as_deref(), Some("/repos"));
     }
 
     #[test]

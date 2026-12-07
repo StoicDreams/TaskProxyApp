@@ -32,6 +32,7 @@
         - **Run on**: Once a connected computer has the open project too, found by the project's git remote, page scripts, favorites and saved scripts in Terminals show a **Run on** choice. Chosen, the script runs there from that computer's own copy of the project (a page's script needs the project open there), and its output shows in Terminals here as that computer's name and the terminal's, with Stop sent there.
         - **Its AI**: On the **AI** tab, **A provider on another of your computers** writes with one of that computer's providers, such as its Ollama, sending what's being written to that computer. Its keys never leave it.
         - **No loops**: A command passed on from computer to computer is refused once it comes back to a computer it passed through, or has passed through more than 3, so computers that use each other can never send it round and round.
+        - **Sync Variables**: Lists the computers approved to sync variables with this one, with when each last synced. **Approve for Sync** adds one of your computers connected with Remote Connections, either way; approve this computer on that one too. Sync is apart from what a computer may do there: any approved computer may sync, whatever its level, and only computers approved here, never a browser. **Remove from Sync** stops your computers sending it changes, and it keeps what it has until you clear it there. **Sync Now** syncs with every one connected. Which variables sync is chosen in the Variables tool.
         </webui-page-segment>
     </webui-content>
 

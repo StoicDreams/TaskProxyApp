@@ -17,7 +17,7 @@ use crate::remote::dispatch::{
 use crate::services::secrets::{self, redact_app_data, redact_project_data};
 use crate::services::shared_data::DataPatch;
 use crate::services::{
-    ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
+    across_repos, ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
     git_controller, highlight, languages, lsp, myfi, ollama, page_export, page_format, page_import,
     page_scripts, performance, project_icons, projects, runs, script_controller, shared_data,
     task_manager, terminal_controller, updates,
@@ -34,6 +34,9 @@ pub(crate) enum Access {
     Desktop,
     /// Only browsers, which the window has no use for.
     BrowserOnly,
+    /// Only another of the account's computers approved for sync here (`remote::variable_sync`), whatever its level.
+    /// Never a browser, and never the window.
+    Sync,
 }
 
 /// Who sent a command.
@@ -135,6 +138,9 @@ macro_rules! access {
     (BrowserOnly) => {
         Access::BrowserOnly
     };
+    (Sync) => {
+        Access::Sync
+    };
 }
 
 macro_rules! commands {
@@ -155,7 +161,9 @@ macro_rules! commands {
 commands! {
     |app, from, a|
     // View: look, without changing anything.
-    View get_app_data => crate::appdata::get_app_data(app.clone(), app.state()).await.map(|data| {
+    View get_app_data => crate::appdata::get_app_data(app.clone(), app.state()).await.inspect(|_| {
+        crate::remote::variable_sync::opened(app);
+    }).map(|data| {
         if from.is_browser() { redact_app_data(&data) } else { data }
     });
     View get_projects => projects::get_projects(app.state());
@@ -165,7 +173,9 @@ commands! {
     // A browser can't open another project yet: the desktop's window would not know the project changed.
     View get_project_data => match from {
         Sender::Browser(_) => current_project(app, a.get::<Project>("project")?),
-        Sender::Window(_) => projects::get_project_data(app.clone(), app.state(), a.get("project")?).await,
+        Sender::Window(_) => projects::get_project_data(app.clone(), app.state(), a.get("project")?).await.inspect(|_| {
+            crate::remote::variable_sync::opened(app);
+        }),
     };
     View reload_project_files => match projects::reload_project_files(app.state()).await {
         Ok(project) if from.is_browser() => Ok(redact_project_data(&project, &global_definitions(app)?)),
@@ -218,8 +228,11 @@ commands! {
     View get_project_ci_status => ci_status::get_project_ci_status(a.get("currentRepo")?, app.clone(), app.state(), app.state()).await;
     View get_git_repo_ci_status => ci_status::get_git_repo_ci_status(app.clone(), app.state()).await;
     View fetch_project_remotes => git_controller::fetch_project_remotes(app.clone(), app.state(), app.state()).await;
-    View get_git_change_stats => git_controller::get_git_change_stats(a.get("repo")?, app.state()).await;
-    View get_git_file_diff => git_controller::get_git_file_diff(a.get("repo")?, a.get("file")?, app.state()).await;
+    View get_git_change_stats => git_controller::get_git_change_stats(a.get("repo")?, a.get("project")?, app.state(), app.state()).await;
+    View get_git_file_diff => git_controller::get_git_file_diff(a.get("repo")?, a.get("file")?, a.get("project")?, app.state(), app.state()).await;
+    // Git Across Repos: each chosen saved project's repo status (sent as each is read), and what each commits with.
+    View repos_status => across_repos::repos_status(app.clone(), a.get("projects")?).await;
+    View repos_details => across_repos::repos_details(app.clone(), a.get("projects")?).await;
     View get_git_repos => git_controller::get_git_repos(app.state()).await;
     View get_git_branches => git_controller::get_git_branches(a.get("repo")?, app.state()).await;
     View get_git_remote_status => git_controller::get_git_remote_status(a.get("repo")?, app.state()).await;
@@ -265,15 +278,20 @@ commands! {
         if from.is_browser() {
             check_app_patch(app, &patch)?;
         }
-        shared_data::apply_app_patch(app.clone(), app.state(), app.state(), patch, screen(from, a)?, from.window()).await
+        // (Synced values changed are compared before anything from another computer is applied)
+        let screen = screen(from, a)?;
+        crate::remote::variable_sync::edit(
+            app, &patch, shared_data::apply_app_patch(app.clone(), app.state(), app.state(), patch.clone(), screen, from.window()),
+        ).await
     };
     Work patch_project_data => {
         let patch: DataPatch = a.get("patch")?;
         if from.is_browser() {
             check_project_patch(app, &patch)?;
         }
-        shared_data::apply_project_patch(
-            app.clone(), app.state(), app.state(), a.get("id")?, patch, screen(from, a)?, from.window(),
+        let screen = screen(from, a)?;
+        crate::remote::variable_sync::edit(
+            app, &patch, shared_data::apply_project_patch(app.clone(), app.state(), app.state(), a.get("id")?, patch.clone(), screen, from.window()),
         ).await
     };
     Work set_project_icon => project_icons::set_project_icon(app.state(), app.state(), a.get("project")?, a.get("icon")?).await;
@@ -328,6 +346,16 @@ commands! {
             app.clone(), app.state(), app.state(), app.state(), a.get("terminalId")?, script, a.get("pageValues")?,
         ).await
     };
+    // A script in each chosen project, in a terminal of its own there: only in trusted projects, and from a browser
+    // only one of each project's own script files, never a command it typed.
+    Work repos_script => {
+        let script: across_repos::Script = a.get("script")?;
+        if from.is_browser() && matches!(script, across_repos::Script::Command(_)) {
+            return Err(String::from("Only the projects' own script files can run from here."));
+        }
+        across_repos::repos_script(app.clone(), a.get("batch")?, a.get("projects")?, script).await
+    };
+    Work repos_cancel => across_repos::repos_cancel(app.clone(), a.get("batch")?);
     Work run_favorite => favorites::run_favorite(app.clone(), app.state(), app.state(), app.state(), a.get("favorite")?).await;
     Work stop_run => runs::stop_run(app.clone(), app.state(), app.state(), app.state(), a.get("terminalId")?, a.get("projectId")?);
     Work kill_all_scripts => runs::kill_all_scripts(app.clone(), app.state(), app.state(), app.state()).await;
@@ -367,24 +395,27 @@ commands! {
     // Commit: change git, the repository's files, and branches.
     Commit commit_enqueue => {
         let project: Option<String> = a.get("project")?;
-        let mut script: Option<commit_queue::JobScript> = a.get("script")?;
-        if from.is_browser()
-            && let Some(job) = script.as_mut().filter(|script| !script.content.trim().is_empty())
-        {
-            require_trusted(app, project.as_deref())?;
-            // Only the Git Controller's call of the project's own script file, with its parameters, runs from here,
-            // never other text the browser sent.
-            require_script_file(app, project.as_deref(), &job.path)?;
-            if !commit_queue::is_script_call(&job.content, &job.path) {
-                return Err(String::from("Only the project's own Run Before Commit script can run from here."));
-            }
-        }
+        let script: Option<commit_queue::JobScript> = a.get("script")?;
+        check_commit_script(app, from, project.as_deref(), script.as_ref())?;
         commit_queue::commit_enqueue(
             app.clone(), app.state(), app.state(), app.state(), project, a.get("repo")?, a.get("message")?,
             a.get("files")?, a.get::<Option<Vec<String>>>("excluded")?.unwrap_or_default(),
             a.get::<Option<Vec<String>>>("ignored")?.unwrap_or_default(),
             a.get::<Option<bool>>("syncAfter")?.unwrap_or(false), script, a.get::<Option<bool>>("queue")?.unwrap_or(false),
         )
+    };
+    // Git Across Repos: pull, push, check out a branch and commit in each chosen project, four at a time, each one's
+    // result sent as it ends. Commits go through the commit queue, each project's Run Before Commit checked as above.
+    Commit repos_pull => across_repos::repos_pull(app.clone(), a.get("batch")?, a.get("projects")?).await;
+    Commit repos_push => across_repos::repos_push(app.clone(), a.get("batch")?, a.get("projects")?).await;
+    Commit repos_pull_requests => across_repos::repos_pull_requests(app.clone(), a.get("batch")?, a.get("projects")?, a.get("ask")?).await;
+    Commit repos_branch => across_repos::repos_branch(app.clone(), a.get("batch")?, a.get("projects")?, a.get("branch")?).await;
+    Commit repos_commit => {
+        let items: Vec<across_repos::CommitItem> = a.get("items")?;
+        for item in &items {
+            check_commit_script(app, from, Some(&item.project), item.script.as_ref())?;
+        }
+        across_repos::repos_commit(app.clone(), a.get("batch")?, a.get("message")?, items).await
     };
     Commit commit_cancel => commit_queue::commit_cancel(app.clone(), app.state(), app.state(), app.state(), a.get("id")?);
     Commit git_push => git_controller::git_push(a.get("repo")?, a.get("project")?, app.state(), app.state(), app.clone()).await;
@@ -438,6 +469,10 @@ commands! {
     Desktop copy_text => clipboard::copy_text(a.get("text")?).await;
     Desktop copy_html => clipboard::copy_html(a.get("html")?, a.get("text")?).await;
     Desktop copy_image_url => clipboard::copy_image_url(a.get("url")?).await;
+    Desktop read_clipboard_text => clipboard::read_text().await;
+    // Pictures and files put into a page: pasted from the desktop's clipboard, or dropped from its file manager.
+    Desktop page_media_paste => crate::services::page_media::page_media_paste(app.state()).await;
+    Desktop page_media_import => crate::services::page_media::page_media_import(app.state(), a.get("files")?).await;
     // Saves to a file chosen in the desktop's own save dialog. A remote browser saves exports itself.
     Desktop export_save => page_export::export_save(app.clone(), a.bytes(), &a.headers).await;
     Desktop export_copy_file => page_export::export_copy_file(app.clone(), a.bytes(), &a.headers).await;
@@ -460,6 +495,20 @@ commands! {
     Desktop remote_settings => crate::remote::service::remote_settings(app.clone(), a.get("settings")?).await;
     // The account's other computers this one connects to, and commands sent on to them (at the level each gave this
     // one there): the desktop's alone, so a browser can't reach past this computer.
+    // Variables synced between your computers: the window's switches and lists, and the exchange another computer
+    // approved for sync asks for.
+    Desktop sync_status => crate::remote::variable_sync::sync_status(app.clone()).await;
+    Desktop sync_set => crate::remote::variable_sync::sync_set(app.clone(), a.get("scope")?, a.get("name")?, a.get("on")?).await;
+    Desktop sync_computer => crate::remote::variable_sync::sync_computer(app.clone(), a.get("key")?, a.get("on")?).await;
+    Desktop sync_resolve => crate::remote::variable_sync::sync_resolve(
+        app.clone(), a.get("scope")?, a.get::<Option<String>>("env")?.unwrap_or_default(), a.get("name")?, a.get("choice")?,
+    ).await;
+    Desktop sync_link => crate::remote::variable_sync::sync_link(app.clone(), a.get("syncId")?).await;
+    Desktop sync_now => crate::remote::variable_sync::sync_now(app.clone()).await;
+    Sync sync_exchange => match from.browser() {
+        Some(caller) => crate::remote::variable_sync::sync_exchange(app, caller, serde_json::from_value(Value::Object(a.values.clone())).map_err(|err| err.to_string())?).await,
+        None => Err(String::from("Only your other computers sync this way.")),
+    };
     Desktop peer_list => crate::remote::peers::peer_list(app.clone()).await;
     Desktop peer_connect => crate::remote::peers::peer_connect(app.clone(), a.get("desktopId")?).await;
     Desktop peer_disconnect => crate::remote::peers::peer_disconnect(app.clone(), a.get("desktopId")?).await;
@@ -496,6 +545,31 @@ commands! {
     Desktop git_check_ignored => git_controller::git_check_ignored(a.get("repo")?, a.get("path")?, app.state()).await;
 }
 
+/// Refuses a commit's Run Before Commit script that a browser may not run: anything but the Git Controller's call of
+/// the project's own script file, with its parameters, in a trusted project. The desktop's are checked as they're
+/// queued (`commit_queue::commit_enqueue`).
+fn check_commit_script(
+    app: &AppCtx,
+    from: &Sender,
+    project: Option<&str>,
+    script: Option<&commit_queue::JobScript>,
+) -> Result<(), String> {
+    let Some(job) = script.filter(|script| !script.content.trim().is_empty()) else {
+        return Ok(());
+    };
+    if !from.is_browser() {
+        return Ok(());
+    }
+    require_trusted(app, project)?;
+    // Only the Git Controller's call of the project's own script file, with its parameters, runs from here,
+    // never other text the browser sent.
+    require_script_file(app, project, &job.path)?;
+    if !commit_queue::is_script_call(&job.content, &job.path) {
+        return Err(String::from("Only the project's own Run Before Commit script can run from here."));
+    }
+    Ok(())
+}
+
 /// Who may send `name`.
 pub(crate) fn access(name: &str) -> Option<Access> {
     COMMANDS
@@ -518,6 +592,7 @@ pub async fn from_window(
     match access(name) {
         None => Err(format!("Task Proxy has no command '{}'.", name)),
         Some(Access::BrowserOnly) => Err(format!("'{}' is only for remote browsers.", name)),
+        Some(Access::Sync) => Err(format!("'{}' is only for your other computers approved for sync.", name)),
         Some(_) => run(app, &Sender::Window(window.to_string()), name, &args).await,
     }
 }

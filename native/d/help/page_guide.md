@@ -7,14 +7,29 @@
         - **Edit**: Click the pencil beside a segment. The editor opens on the left and the result updates on the right as you type.
         - **Type**: Choose **segment**, a heading from **h1** to **h6**, or **line break** with the switch at the top. Text carries over when you change the type.
         - **Revert**: Click the arrow below the pencil to put the segment back as the page is saved and close the editor. It is only on while the segment has changes, which a mark beside the segment shows.
-        - **Delete**: Click **Delete** in the editor. **Revert** in the top bar brings it back until the page is saved.
-        - **Add**: Click **Add** in the top bar to add a segment at the top, or in the bottom bar to add one at the end.
-        - **Move**: Drag a segment by its pencil, or focus the pencil and press Alt+Up or Alt+Down.
+        - **Delete**: Click **Delete** in the editor. **Undo Delete** above the page puts it back where it was, and **Revert** in the top bar brings it back until the page is saved.
+        - **Add**: Click **Add** in the top bar to add a segment at the top, or in the bottom bar to add one at the end. **Add Below** in a segment's editor adds one right after it. A new segment opens ready to type in.
+        - **Move**: Click **Move Up** or **Move Down** in a segment's editor, drag a segment by its pencil, or focus the pencil and press Alt+Up or Alt+Down.
+        - **Duplicate, Split and Merge**: **Duplicate** adds a copy after the segment. **Split** cuts it in two where the caret is. **Merge Down** joins the next segment into it.
+        - **Segment menu**: Right-click a segment's pencil to add a segment above or below it, duplicate, move, merge or delete it without opening its editor.
         - **Title**: Click the page title at the top of the window to change the title and subtitle.
-        - **Save**: Click **Save** in the top or bottom bar. It is only on while the page has changes. Closing a segment's editor does not save the page.
+        - **Save**: Press Ctrl+S (Cmd+S on a Mac), or click **Save** in the top or bottom bar. It is only on while the page has changes. Closing a segment's editor does not save the page.
         - **Unsaved changes**: Changes are kept until you save or revert them, even when you leave the page or close Task Proxy. Following a link away asks whether to save them first. **Revert** beside **Save** discards them all.
         - **Write with AI**: With AI on for pages (Settings, **AI**), **Write with AI** in the top bar rewrites the whole page from what you ask, and the one in a segment's editor writes that segment. Check the draft, then save or revert it.
         - **Export**: Choose **Export** in the top bar to save the page as a file, or copy it, as a PDF, a web page (HTML), Markdown without Task Proxy's components, the page's own Web UI Markdown file, or plain text. A copied PDF pastes as a file; copied HTML pastes formatted. Variables are exported as their `{NAME}`, never their values.
+
+        **Pictures and videos**
+
+        - **Paste**: Copy a picture (a screenshot, or Copy Image in a browser) and press Ctrl+V (Cmd+V on a Mac) in a segment's editor. Files copied in a file manager paste the same way when it copies no text with them.
+        - **Drop**: Drag pictures, videos or other files from your file manager onto a segment. Dropped below every segment, they go into a new segment at the end.
+        - **Where they go**: Each file is copied into the project's `.taskproxy/media` folder, so it is committed with the page, under a safe name that never replaces another file. The segment gets `![name](../media/name.png)` where the caret is, or at its end: addresses are from the page's own file in `.taskproxy/pages`, so the page shows them in a repository too.
+        - **In the page**: A picture on a line of its own shows in the page. A video shows a play button and plays in the page: WebM, Matroska, MP4, MOV and IVF videos in VP8, VP9 or AV1, with their sound. Other videos say so, with **Open in Files**. Other files become links. Right-click a picture to copy it.
+
+        **Pages**
+
+        - **New Page**: Choose **New Page** from the **Page** menu in the top bar to add a page after this one, click **New Page** at the bottom of the navigation to add one at the end, or right-click a page or folder in the navigation.
+        - **Rename and delete**: The **Page** menu and a page's right-click menu in the navigation rename the page (its link and its title) or delete it. A deleted page's file goes to the system's trash, where it can be restored.
+        - **Move**: Right-click a page or folder in the navigation and choose **Move Up** or **Move Down**, or choose **Manage Navigation** to drag pages into and out of folders.
 
         Content that is not a heading or line break is kept in a segment. When a page opens, any loose content is wrapped in a segment that runs until the next heading, line break, or segment.
         </webui-page-segment>

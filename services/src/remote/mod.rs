@@ -13,6 +13,8 @@
 //! - `dispatch.rs` runs a browser's commands at its level, with secrets redacted.
 //! - `hub.rs` sends events to the window and to browsers, and `audit.rs` logs every command a browser sends.
 //! - `screens.rs` runs the app's own screens for a browser, drawn on this computer and shown in the browser.
+//! - `sync.rs` merges synced variables' values, and `variable_sync.rs` keeps them and passes them between the
+//!   computers approved for sync.
 //! - `awake.rs` keeps the computer from sleeping while Remote Connections is on.
 //! - `service.rs` talks to api.myfi.ws, turns Remote Connections on and off, and has the Settings panel's commands.
 //!
@@ -31,6 +33,8 @@ pub mod screens;
 pub(crate) mod service;
 pub(crate) mod signal;
 pub(crate) mod stun;
+pub(crate) mod sync;
+pub(crate) mod variable_sync;
 pub(crate) mod webrtc;
 
 use crate::prelude::*;
@@ -160,6 +164,23 @@ impl Remote {
             for connection in connections
                 .values_mut()
                 .filter(|connection| connection.ready)
+            {
+                connection.seq += 1;
+                let _ = connection.sender.send(DesktopMessage::Event {
+                    event: event.into(),
+                    payload: payload.clone(),
+                    seq: connection.seq,
+                });
+            }
+        }
+    }
+
+    /// Sends an event only to the connections, said hello, of the browsers or computers with these keys.
+    pub(crate) fn send_event_to(&self, keys: &[String], event: &str, payload: &Value) {
+        if let Ok(mut connections) = self.connections.lock() {
+            for connection in connections
+                .values_mut()
+                .filter(|connection| connection.ready && keys.contains(&connection.caller.key))
             {
                 connection.seq += 1;
                 let _ = connection.sender.send(DesktopMessage::Event {
@@ -318,6 +339,7 @@ pub(crate) async fn load(app: AppCtx) {
         }
         Err(err) => eprintln!("{}", err),
     }
+    variable_sync::load(&app).await;
     service::resume(app).await;
 }
 

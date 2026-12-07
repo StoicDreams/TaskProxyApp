@@ -109,6 +109,10 @@ pub struct NavManager {
     note: Arc<Mutex<Option<(String, &'static str)>>>,
     /// Where the item being dragged was, while one is.
     dragging: Option<At>,
+    /// A page whose Delete was pressed: whether to delete its file too is asked first.
+    ask_delete: Option<At>,
+    /// Pages deleted (their routes), whose files go to the system's trash when the navigation is saved.
+    pub trash: Vec<String>,
 }
 
 /// How tall a place to drop an item into a folder, or before or after it, is.
@@ -126,6 +130,8 @@ impl NavManager {
             chosen: None,
             note: Arc::default(),
             dragging: None,
+            ask_delete: None,
+            trash: Vec::new(),
         }
     }
 
@@ -140,6 +146,7 @@ impl NavManager {
         self.saved = open.map(|o| o.navigation).unwrap_or_default();
         self.nav = self.saved.clone();
         self.chosen = None;
+        self.trash.clear();
     }
 
     pub fn changed(&self) -> bool {
@@ -148,9 +155,26 @@ impl NavManager {
 
     fn save(&mut self) {
         let (app, wake, note, nav) = (self.app.clone(), self.wake.clone(), self.note.clone(), self.nav.clone());
+        // (A page deleted, then put back before saving, keeps its file)
+        let trash: Vec<String> = std::mem::take(&mut self.trash).into_iter().filter(|url| crate::page_manage::find_url(&nav, url).is_none()).collect();
         self.saved = self.nav.clone();
         taskproxy::app::spawn(async move {
-            let result = taskproxy::shell_view::save_navigation(&app, &nav).await;
+            let mut result = taskproxy::shell_view::save_navigation(&app, &nav).await;
+            // The pages deleted: their files to the system's trash, once the navigation no longer names them
+            if result.is_ok() {
+                for url in trash {
+                    let file = crate::page_manage::page_file(&url);
+                    let args = |v: serde_json::Value| taskproxy::commands::Args::new(v);
+                    let Ok(read) = args(serde_json::json!({ "filePath": file })) else { continue };
+                    if taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_file", read).await.is_err() {
+                        continue;
+                    }
+                    let Ok(delete) = args(serde_json::json!({ "path": file })) else { continue };
+                    if let Err(err) = taskproxy::commands::from_window(&app, crate::host::WINDOW, "explorer_delete", delete).await {
+                        result = Err(err);
+                    }
+                }
+            }
             if let Ok(mut n) = note.lock() {
                 *n = Some(match result {
                     Ok(text) => (text, "success"),
@@ -167,6 +191,11 @@ impl NavManager {
             ui.wrapped_label("Open a project to manage its navigation.");
             return;
         }
+        // Ctrl+S (Cmd+S on macOS) saves, as Save does
+        if ui.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S) && self.changed() {
+            self.save();
+        }
+        self.delete_ui(ui);
         if let Some((text, variant)) = self.note.lock().ok().and_then(|n| n.clone())
             && crate::widgets::alert(ui, &text, variant, true)
             && let Ok(mut n) = self.note.lock()
@@ -317,6 +346,36 @@ impl NavManager {
         }
     }
 
+    /// Delete Page?, asked before a page leaves the navigation: only its link, or the page too (its file to the system's
+    /// trash when the navigation is saved).
+    fn delete_ui(&mut self, ui: &mut Ui) {
+        let Some(at) = self.ask_delete.clone() else { return };
+        let Some(item) = get(&self.nav, &at).cloned() else {
+            self.ask_delete = None;
+            return;
+        };
+        let name = if item.name.is_empty() { String::from("this page") } else { item.name.clone() };
+        let mut open = true;
+        let (mut cancel, mut link_only, mut page) = (false, false, false);
+        ui.dialog(&mut open, "Delete Page?", |ui| {
+            ui.wrapped_label(&format!("Remove {name} from the navigation only, or delete the page too? A page deleted has its file moved to the system's trash when you save the navigation."));
+            let (c, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Remove Link Only", "secondary"), crate::widgets::Action::new("Delete Page", "danger")]);
+            cancel = c;
+            link_only = pressed[0].clicked();
+            page = pressed[1].clicked();
+        });
+        if cancel || !open {
+            self.ask_delete = None;
+        } else if link_only || page {
+            self.ask_delete = None;
+            if page && let Some(url) = &item.url {
+                self.trash.push(url.clone());
+            }
+            remove(&mut self.nav, &at);
+            self.chosen = None;
+        }
+    }
+
     /// The item chosen: what it is, Delete, its name and icon, and the icon search.
     fn detail_ui(&mut self, ui: &mut Ui) {
         let Some(at) = self.chosen.clone() else {
@@ -337,8 +396,13 @@ impl NavManager {
             let r = crate::widgets::button(ui, "Delete", "danger");
             ui.tooltip(&r, "Delete current nav item");
             if r.clicked() {
-                remove(&mut self.nav, &at);
-                self.chosen = None;
+                // A page asks whether its file goes too; a folder goes with what's in it
+                if item.url.is_some() {
+                    self.ask_delete = Some(at.clone());
+                } else {
+                    remove(&mut self.nav, &at);
+                    self.chosen = None;
+                }
             }
         });
         if self.chosen.is_none() {
@@ -512,5 +576,55 @@ mod tests {
         })
         .await
         .expect("saved where it was dropped");
+    }
+
+    /// A page's Delete asks whether its file goes too: Remove Link Only keeps it, Delete Page sends it to the trash
+    /// when the navigation is saved (Cancel forgets that); Ctrl+S saves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_page_asks_whether_its_file_goes_too_and_ctrl_s_saves() {
+        use fabric_ui::Harness;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        taskproxy::shell_view::testing::use_throwaway_key();
+        let (app, _dir) = project().await;
+        let manager = Rc::new(RefCell::new(NavManager::new(app.clone(), Arc::new(|| {}))));
+        let drawn = manager.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(900.0, 800.0)).step();
+        manager.borrow_mut().nav = vec![link("A", Some("/a"), vec![]), link("B", Some("/b"), vec![]), link("C", Some("/c"), vec![])];
+        h.step();
+        let delete = |h: &mut Harness, name: &str| {
+            h.click(Role::ToggleButton, &format!("{name}, Alt+Up or Alt+Down to move")).step();
+            h.click(Role::Button, "Delete").step();
+            h.step();
+            h.step();
+        };
+        delete(&mut h, "A");
+        h.get(Role::Dialog, "Delete Page?");
+        h.click(Role::Button, "Remove Link Only").step();
+        h.step();
+        h.step();
+        assert_eq!(names(&manager.borrow().nav), "B,C");
+        assert!(manager.borrow().trash.is_empty(), "its file stays");
+        delete(&mut h, "B");
+        h.click(Role::Button, "Delete Page").step();
+        assert_eq!(manager.borrow().trash, vec![String::from("/b")]);
+        h.step();
+        h.step();
+        assert!(h.query(Role::Dialog, "Delete Page?").is_none());
+        // Cancel puts the navigation back, and forgets the file
+        h.click(Role::Button, "Cancel").step();
+        assert!(manager.borrow().trash.is_empty());
+        manager.borrow_mut().nav = vec![link("C", Some("/c"), vec![])];
+        h.step();
+        h.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S);
+        assert!(!manager.borrow().changed(), "saved");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while taskproxy::shell_view::open_project(&app).map(|o| o.navigation.len()) != Some(1) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saved");
     }
 }

@@ -68,6 +68,17 @@ jobs:
           Install-Module -Name TrustedSigning
       - name: build the app
         run: cargo build --release -p taskproxy-native
+      # The exe is "Task Proxy.exe", as the Tauri app's was, so an update replaces it in place and the shortcuts to it
+      # keep working (the installer removes the "taskproxy-native.exe" 0.4.0 installed beside it).
+      - name: name the exe
+        working-directory: native
+        shell: pwsh
+        run: |
+          Copy-Item ../target/release/taskproxy-native.exe '../target/release/Task Proxy.exe' -Force
+          $toml = (Get-Content Cargo.toml -Raw).Replace("`r`n", "`n")
+          $from = 'binaries = [{ path = "taskproxy-native", main = true }]'
+          if (-not $toml.Contains($from)) { throw "native/Cargo.toml has no $from" }
+          Set-Content -Path Cargo.toml -Value $toml.Replace($from, 'binaries = [{ path = "Task Proxy", main = true }]') -NoNewline
       - name: make the bundles
         if: true
         working-directory: native

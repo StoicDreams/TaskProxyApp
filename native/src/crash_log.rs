@@ -1,0 +1,128 @@
+//! What the app writes when it crashes, to `crash.log` in its data folder: a panic's message, place and backtrace, and
+//! on Windows a fault the system ends the app for (its exception code and address). A window app has no console, so
+//! without it a crash leaves nothing to say why. The newest entries are kept, at most `KEPT` bytes.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The log's file name in the data folder.
+pub const FILE: &str = "crash.log";
+/// How much of the log is kept: older entries are dropped first.
+const KEPT: usize = 256 * 1024;
+
+static LOG: OnceLock<PathBuf> = OnceLock::new();
+
+/// Writes crashes to `crash.log` in `dir` from now on, then does what the app did before with a panic.
+pub fn install(dir: &Path) {
+    if LOG.set(dir.join(FILE)).is_err() {
+        return;
+    }
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| String::from("(no message)"));
+        let place = info.location().map(|at| at.to_string()).unwrap_or_default();
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        write(&entry(thread.name().unwrap_or("unnamed"), &format!("panicked at {place}: {message}"), &trace));
+        before(info);
+    }));
+    #[cfg(windows)]
+    windows::install();
+}
+
+/// One entry: when, on which thread, what happened, and the backtrace.
+pub fn entry(thread: &str, what: &str, trace: &str) -> String {
+    format!(
+        "== {} Task Proxy {} on thread '{}'\n{}\n{}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        crate::VERSION,
+        thread,
+        what,
+        trace.trim_end()
+    )
+}
+
+/// Adds `entry` to the log at `path`, keeping its newest `kept` bytes, from an entry's start.
+pub fn append(path: &Path, entry: &str, kept: usize) -> std::io::Result<()> {
+    let mut text = std::fs::read_to_string(path).unwrap_or_default();
+    text.push_str(entry);
+    if text.len() > kept {
+        let from = text.len() - kept;
+        let start = text[from..]
+            .find("\n== ")
+            .map(|at| from + at + 1)
+            .unwrap_or_else(|| (from..text.len()).find(|&at| text.is_char_boundary(at)).unwrap_or(text.len()));
+        text = text[start..].to_string();
+    }
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(text.as_bytes())
+}
+
+fn write(entry: &str) {
+    if let Some(path) = LOG.get() {
+        let _ = append(path, entry, KEPT);
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+
+    /// Writes a fault the app is about to end for, then lets Windows end it as it would have.
+    unsafe extern "system" fn on_fault(pointers: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows passes the fault's records, valid for this call.
+        let (code, address) = unsafe {
+            match pointers.as_ref().and_then(|p| p.ExceptionRecord.as_ref()) {
+                Some(record) => (record.ExceptionCode as u32, record.ExceptionAddress as usize),
+                None => (0, 0),
+            }
+        };
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        super::write(&super::entry(
+            std::thread::current().name().unwrap_or("unnamed"),
+            &format!("Windows ended it for exception {code:#010x} at {address:#x}"),
+            &trace,
+        ));
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn install() {
+        // SAFETY: the filter is a plain function that lives as long as the process.
+        unsafe {
+            SetUnhandledExceptionFilter(Some(on_fault));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An entry says when, which version, which thread and what happened, with its backtrace.
+    #[test]
+    fn an_entry_says_what_crashed_and_where() {
+        let text = entry("main", "panicked at src/local_models.rs:12:5: oops", "   0: frame\n");
+        assert!(text.starts_with("== "), "{text}");
+        for expected in [crate::VERSION, "thread 'main'", "panicked at src/local_models.rs:12:5: oops", "0: frame"] {
+            assert!(text.contains(expected), "{expected} in {text}");
+        }
+    }
+
+    /// Entries are added after the ones before, and only the newest are kept, whole.
+    #[test]
+    fn the_log_keeps_the_newest_whole_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        append(&path, "== one\nfirst\n", 1000).unwrap();
+        append(&path, "== two\nsecond\n", 1000).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "== one\nfirst\n== two\nsecond\n");
+        append(&path, "== three\nthird\n", 30).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "== two\nsecond\n== three\nthird\n");
+    }
+}

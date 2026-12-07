@@ -725,23 +725,26 @@ pub(crate) async fn git_push(
     let git_path = get_project_repo_path(&state, &projects, project.as_deref(), &repo)?;
     let other_project = other_project_values(&app_handle, &state, project.as_deref()).await?;
     let token = credentials_for(app_handle, other_project);
-    let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
-        let mut remote = repository
-            .find_remote("origin")
-            .map_err(|e| e.to_string())?;
-        let head = repository.head().map_err(|e| e.to_string())?;
-        let branch_name = head.shorthand().ok_or("Invalid branch name")?;
-        let refspec = format!("refs/heads/{}:refs/heads/{}", branch_name, branch_name);
-        push_refspec(&mut remote, &refspec, token)?;
-        if let Ok(mut local_branch) = repository.find_branch(branch_name, git2::BranchType::Local) {
-            let upstream_name = format!("origin/{}", branch_name);
-            let _ = local_branch.set_upstream(Some(&upstream_name));
-        }
-        Ok(String::from("Push Successful"))
-    })
-    .await;
+    let result = task::spawn_blocking(move || push_repo(&git_path, token)).await;
     result.map_err(|err| format!("{}", err))?
+}
+
+/// Pushes the repo at `git_path`'s current branch to origin, tracking it there. Git Across Repos pushes each project
+/// with it too.
+pub(crate) fn push_repo(git_path: &Path, token: impl Fn() -> Option<Pat>) -> Result<String, String> {
+    let repository = Repository::open(git_path).map_err(|e| e.to_string())?;
+    let mut remote = repository
+        .find_remote("origin")
+        .map_err(|e| e.to_string())?;
+    let head = repository.head().map_err(|e| e.to_string())?;
+    let branch_name = head.shorthand().ok_or("Invalid branch name")?;
+    let refspec = format!("refs/heads/{}:refs/heads/{}", branch_name, branch_name);
+    push_refspec(&mut remote, &refspec, token)?;
+    if let Ok(mut local_branch) = repository.find_branch(branch_name, git2::BranchType::Local) {
+        let upstream_name = format!("origin/{}", branch_name);
+        let _ = local_branch.set_upstream(Some(&upstream_name));
+    }
+    Ok(String::from("Push Successful"))
 }
 
 pub(crate) async fn git_pull(
@@ -754,20 +757,24 @@ pub(crate) async fn git_pull(
     let git_path = get_project_repo_path(&state, &projects, project.as_deref(), &repo)?;
     let other_project = other_project_values(&app_handle, &state, project.as_deref()).await?;
     let token = credentials_for(app_handle, other_project);
-    let result = task::spawn_blocking(move || {
-        let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
-        let head = repository.head().map_err(|e| e.to_string())?;
-        let branch_name = head.shorthand().ok_or("Invalid branch name")?;
-        // The branch it tracks, wherever that is, as Git would pull: not always origin's branch of the same name.
-        let Some(tracking) = fetch_upstream(&repository, branch_name, token)? else {
-            return Ok(String::from(
-                "No remote tracking branch set. Skipping pull.",
-            ));
-        };
-        integrate_from(&repository, branch_name, &tracking)
-    })
-    .await;
+    let result = task::spawn_blocking(move || pull_repo(&git_path, token)).await;
     result.map_err(|err| format!("{}", err))?
+}
+
+/// The message a pull gives for a branch that tracks nothing.
+pub(crate) const NO_UPSTREAM: &str = "No remote tracking branch set. Skipping pull.";
+
+/// Pulls the branch the repo at `git_path` has checked out from the branch it tracks. Git Across Repos pulls each
+/// project with it too.
+pub(crate) fn pull_repo(git_path: &Path, token: impl Fn() -> Option<Pat>) -> Result<String, String> {
+    let repository = Repository::open(git_path).map_err(|e| e.to_string())?;
+    let head = repository.head().map_err(|e| e.to_string())?;
+    let branch_name = head.shorthand().ok_or("Invalid branch name")?;
+    // The branch it tracks, wherever that is, as Git would pull: not always origin's branch of the same name.
+    let Some(tracking) = fetch_upstream(&repository, branch_name, token)? else {
+        return Ok(String::from(NO_UPSTREAM));
+    };
+    integrate_from(&repository, branch_name, &tracking)
 }
 
 pub(crate) async fn git_pull_overwrite(
@@ -1063,14 +1070,32 @@ pub(crate) async fn run_together_each<T: Send + 'static>(
     jobs: Vec<(String, impl FnOnce() -> Option<T> + Send + 'static)>,
     each: impl Fn(&str, &T),
 ) -> HashMap<String, T> {
-    const AT_ONCE: usize = 4;
+    let jobs = jobs
+        .into_iter()
+        .map(|(key, job)| (key, async move { task::spawn_blocking(job).await.ok()? }))
+        .collect();
+    run_futures_each(jobs, each).await
+}
+
+/// How many projects `run_together` works on at once.
+pub(crate) const AT_ONCE: usize = 4;
+
+/// As `run_together_each`, for jobs that wait on other work, such as a commit's script (Git Across Repos): each one
+/// starts once fewer than `AT_ONCE` run, and one that fails or panics stops none of the others.
+pub(crate) async fn run_futures_each<T: Send + 'static, F>(
+    jobs: Vec<(String, F)>,
+    each: impl Fn(&str, &T),
+) -> HashMap<String, T>
+where
+    F: std::future::Future<Output = Option<T>> + Send + 'static,
+{
     let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     let mut running = tokio::task::JoinSet::new();
     for (key, job) in jobs {
         let limit = limit.clone();
         running.spawn(async move {
             let _turn = limit.acquire_owned().await.ok()?;
-            let value = task::spawn_blocking(job).await.ok()??;
+            let value = job.await?;
             Some((key, value))
         });
     }
@@ -1177,7 +1202,7 @@ pub(crate) fn selected_repo(data: &HashMap<String, Value>) -> Option<String> {
 }
 
 /// The files a project's Git Controller always leaves out, written as repo/file.
-fn ignored_files(data: &HashMap<String, Value>) -> std::collections::HashSet<String> {
+pub(crate) fn ignored_files(data: &HashMap<String, Value>) -> std::collections::HashSet<String> {
     data.get("_gitIgnoreFiles")
         .and_then(|value| value.as_array())
         .map(|files| {
@@ -1217,7 +1242,7 @@ fn project_git_status(
 }
 
 /// Changed files and commits ahead of and behind the last fetch for one repo in a project.
-fn repo_git_status(
+pub(crate) fn repo_git_status(
     root: &Path,
     repo: &str,
     ignored: &std::collections::HashSet<String>,
@@ -1305,11 +1330,15 @@ pub(crate) fn collect_changes(repository: &Repository) -> Result<Vec<String>, St
     Ok(files)
 }
 
+/// The line counts of each change in a repo of the open project, or of the saved project at `project` (a path), as
+/// Git Across Repos reviews each project's changes.
 pub(crate) async fn get_git_change_stats(
     repo: String,
+    project: Option<String>,
     state: &CurrentProject,
+    projects: &SharedProjects,
 ) -> Result<Vec<GitFileLineStats>, String> {
-    let git_path = get_repo_path(&state, &repo)?;
+    let git_path = get_project_repo_path(&state, &projects, project.as_deref(), &repo)?;
     task::spawn_blocking(move || {
         let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
         change_line_stats(&repository)
@@ -1386,12 +1415,15 @@ pub(crate) fn change_line_stats(repository: &Repository) -> Result<Vec<GitFileLi
     Ok(stats)
 }
 
+/// A changed file's diff, in a repo of the open project or of the saved project at `project` (a path).
 pub(crate) async fn get_git_file_diff(
     repo: String,
     file: String,
+    project: Option<String>,
     state: &CurrentProject,
+    projects: &SharedProjects,
 ) -> Result<String, String> {
-    let git_path = get_repo_path(&state, &repo)?;
+    let git_path = get_project_repo_path(&state, &projects, project.as_deref(), &repo)?;
     safe_relative_path(&file)?;
     task::spawn_blocking(move || {
         let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
@@ -1542,6 +1574,43 @@ pub(crate) fn create_branch(
         return Err(err);
     }
     Ok(format!("Branch '{}' created.", branch))
+}
+
+/// Checks out `branch` in a repo, as Git Across Repos does in each project: the local branch when there is one, else
+/// origin's of that name as a local branch tracking it, else a new branch from what's checked out. Refuses to
+/// overwrite uncommitted work, as switching branches always does.
+pub(crate) fn branch_in(repository: &Repository, branch: &str) -> Result<String, String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err(String::from("Name the branch first."));
+    }
+    let current = repository
+        .head()
+        .ok()
+        .and_then(|head| head.shorthand().map(String::from));
+    if current.as_deref() == Some(branch) {
+        return Ok(format!("Already on {}.", branch));
+    }
+    if repository
+        .find_branch(branch, git2::BranchType::Local)
+        .is_ok()
+    {
+        switch_branch(repository, branch)?;
+        return Ok(format!("Switched to {}.", branch));
+    }
+    let remote = format!("origin/{}", branch);
+    if repository
+        .find_branch(&remote, git2::BranchType::Remote)
+        .is_ok()
+    {
+        switch_branch(repository, &remote)?;
+        return Ok(format!("Switched to {}, tracking {}.", branch, remote));
+    }
+    create_branch(repository, branch, "")?;
+    Ok(match current {
+        Some(from) => format!("Made {} from {}.", branch, from),
+        None => format!("Made {}.", branch),
+    })
 }
 
 pub(crate) async fn git_delete_branch(

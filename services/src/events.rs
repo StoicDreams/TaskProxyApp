@@ -14,6 +14,9 @@ pub(crate) const BROWSER_EVENTS: &[&str] = &[
     "run-changed",
     "terminal-data",
     "commit-jobs-changed",
+    // Git Across Repos' rows: statuses and results, which carry no variable value
+    crate::services::across_repos::RESULT,
+    crate::services::across_repos::STATUS,
     "data-changed",
     // (Redacted: each provider's name and models only, `ai::for_browser`)
     "ai-settings-changed",

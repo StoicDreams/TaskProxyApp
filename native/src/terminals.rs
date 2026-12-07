@@ -129,12 +129,54 @@ fn peer_event(followed: &Followed, payload: &Value) -> Option<(String, Value)> {
     Some((event.to_string(), inner))
 }
 
-/// What the Terminal Manager's Show scripts offers: the live terminal, the project's saved scripts, its page
-/// scripts, what runs in it or in every project, and what has ended.
+/// What the Terminal Manager's Script list can include, each turned on and off by itself: the live terminal, the
+/// project's saved scripts, its page scripts, what runs in it or in every project, and what has ended.
 pub const FILTERS: [&str; 6] = ["Live", "Saved", "Page", "Running", "All Running", "Finished"];
-/// Where the Terminal Manager keeps which it shows, and whether it shows one pane at a time (shared with the web one).
+const RUNNING: usize = 3;
+const ALL_RUNNING: usize = 4;
+/// Which kinds the list includes, by `FILTERS`.
+pub type Shown = [bool; 6];
+/// What the list includes before any is chosen: the live terminal, the saved scripts and what runs in the project.
+const SHOWN_AT_FIRST: Shown = [true, true, false, true, false, false];
+/// Where the Terminal Manager keeps what its list includes, and whether it shows one pane at a time.
 const FILTER_KEY: &str = "app-terminals-filter";
 const SINGLE_KEY: &str = "app-terminal-single";
+
+/// What the list includes, as kept: the names of the kinds turned on, or one name as the views before kept it.
+fn read_shown(kept: &Value) -> Shown {
+    let named = |name: &str| FILTERS.iter().position(|f| *f == name);
+    let mut shown = [false; 6];
+    match kept {
+        Value::Array(names) => {
+            for at in names.iter().filter_map(Value::as_str).filter_map(named) {
+                shown[at] = true;
+            }
+        }
+        Value::String(name) => match named(name) {
+            Some(at) => shown[at] = true,
+            None => return SHOWN_AT_FIRST,
+        },
+        _ => return SHOWN_AT_FIRST,
+    }
+    if shown[RUNNING] && shown[ALL_RUNNING] {
+        shown[RUNNING] = false;
+    }
+    shown
+}
+
+fn shown_value(shown: &Shown) -> Value {
+    Value::Array(FILTERS.iter().zip(shown).filter(|(_, on)| **on).map(|(name, _)| json!(name)).collect())
+}
+
+/// Turns kind `at` on or off; Running and All Running are never on together, so turning one on turns the other off.
+fn set_shown(shown: &mut Shown, at: usize, on: bool) {
+    shown[at] = on;
+    if on && at == RUNNING {
+        shown[ALL_RUNNING] = false;
+    } else if on && at == ALL_RUNNING {
+        shown[RUNNING] = false;
+    }
+}
 
 /// Web UI's `--padding`.
 const PADDING: f32 = 8.0;
@@ -253,9 +295,9 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path)
 }
 
-/// What the Script list offers in `filter` (one of `FILTERS`), as the web one lists it: `open` is the open project's
+/// What the Script list offers with the kinds `shown` on, in `FILTERS`' order, each once: `open` is the open project's
 /// id, `scripts` its saved scripts, and `watching` the terminal shown, which stays listed while it's shown.
-pub fn choices(runs: &[Run], scripts: &[String], filter: &str, open: &str, watching: Option<&Key>) -> Vec<Choice> {
+pub fn choices(runs: &[Run], scripts: &[String], shown: &Shown, open: &str, watching: Option<&Key>) -> Vec<Choice> {
     let mut out: Vec<Choice> = Vec::new();
     let mut add = |key: Key, display: String, title: String| {
         if !out.iter().any(|c| c.key == key) {
@@ -289,7 +331,9 @@ pub fn choices(runs: &[Run], scripts: &[String], filter: &str, open: &str, watch
     };
     let watched = |run: &Run| watching == Some(&run.key());
     let listed = |run: &Run| run.running || watched(run);
+    for filter in FILTERS.iter().zip(shown).filter(|(_, on)| **on).map(|(name, _)| *name) {
     match filter {
+        "Live" => add((open.to_string(), String::from("live")), String::from("Live Command"), String::from("The live terminal, for commands typed in it")),
         "Saved" => {
             for path in scripts.iter().filter(|p| !p.contains("taskproxy_tmp_")) {
                 let key = (open.to_string(), path.clone());
@@ -320,6 +364,7 @@ pub fn choices(runs: &[Run], scripts: &[String], filter: &str, open: &str, watch
             }
         }
         _ => {}
+    }
     }
     out
 }
@@ -436,8 +481,8 @@ pub struct Terminals {
     view: TerminalViewState,
     pub live: String,
     pub scripts: Vec<String>,
-    /// Which scripts the Script list shows (an index into `FILTERS`), and whether one pane shows at a time.
-    pub filter: usize,
+    /// Which kinds the Script list includes (by `FILTERS`), and whether one pane shows at a time.
+    pub shown: Shown,
     pub single: bool,
     pub runner: Runner,
     /// A terminal waiting to be shown until the script's unsaved changes are kept or discarded.
@@ -532,7 +577,7 @@ impl Terminals {
             },
             live: String::new(),
             scripts: Vec::new(),
-            filter: 0,
+            shown: SHOWN_AT_FIRST,
             single: false,
             runner: Runner::default(),
             asking: None,
@@ -850,23 +895,23 @@ impl Terminals {
         }
     }
 
-    /// Shows `key`'s terminal and script, in the list that has it, as the web one does when a script starts: Running
-    /// (All Running for another project's), Page for a page script that ended, else Saved.
+    /// Shows `key`'s terminal and script, turning on the kind of script that lists it when none on does, as the web
+    /// one does when a script starts: Running (All Running for another project's), Page for a page script that ended,
+    /// else Saved.
     fn follow(&mut self, key: Key) {
         let open = self.open_id();
         let run = self.runs.iter().find(|r| r.key() == key).cloned();
-        let filter = match &run {
-            _ if key.1 == "live" && key.0 == open => "Live",
-            Some(run) if run.running && key.0 == open => "Running",
-            Some(run) if run.running => "All Running",
-            Some(run) if run.is_page_script => "Page",
-            _ if key.0 == open => "Saved",
-            _ => "Finished",
-        };
-        let at = FILTERS.iter().position(|f| *f == filter).unwrap_or(0);
-        if at != self.filter {
-            self.filter = at;
-            self.keep(FILTER_KEY, Value::String(filter.to_string()));
+        let listed = choices(&self.runs, &self.scripts, &self.shown, &open, None).iter().any(|c| c.key == key);
+        if !listed {
+            let filter = match &run {
+                _ if key.1 == "live" && key.0 == open => "Live",
+                Some(run) if run.running && key.0 == open => "Running",
+                Some(run) if run.running => "All Running",
+                Some(run) if run.is_page_script => "Page",
+                _ if key.0 == open => "Saved",
+                _ => "Finished",
+            };
+            self.include(filter);
         }
         self.load_runner(Some(key.clone()));
         if self.selected.as_ref() != Some(&key) {
@@ -1100,8 +1145,7 @@ impl Terminals {
     /// time with a strip at the side to show the other when there isn't room for both (or View asks for one).
     pub fn ui(&mut self, ui: &mut Ui, now_ms: u64) {
         if !self.started {
-            let saved = taskproxy::shell_view::app_value(&self.app, FILTER_KEY);
-            self.filter = FILTERS.iter().position(|f| saved == *f).unwrap_or(0);
+            self.shown = read_shown(&taskproxy::shell_view::app_value(&self.app, FILTER_KEY));
             self.single = taskproxy::shell_view::app_value(&self.app, SINGLE_KEY) == json!(true);
         }
         self.start();
@@ -1121,13 +1165,9 @@ impl Terminals {
         {
             self.problem = None;
         }
-        // What the list offers, and which shows: the live terminal for Live, else the one shown when it's listed,
-        // or the first
-        let filter = FILTERS[self.filter];
-        let list = choices(&self.runs, &self.scripts, filter, &open, self.runner.key.as_ref());
-        let target = if filter == "Live" {
-            Some((open.clone(), String::from("live")))
-        } else if let Some(key) = self.runner.key.clone().filter(|k| list.iter().any(|c| c.key == *k)) {
+        // What the list offers, and which shows: the one shown when it's listed, or the first
+        let list = choices(&self.runs, &self.scripts, &self.shown, &open, self.runner.key.as_ref());
+        let target = if let Some(key) = self.runner.key.clone().filter(|k| list.iter().any(|c| c.key == *k)) {
             Some(key)
         } else {
             list.first().map(|c| c.key.clone())
@@ -1137,7 +1177,7 @@ impl Terminals {
         }
         self.discard_ui(ui, &list);
         self.trust_ui(ui);
-        self.script_row_ui(ui, &list, filter, &open);
+        self.script_row_ui(ui, &list, &open);
         let screen = std::cell::RefCell::new(self);
         let options = fabric_ui::widgets::SplitOptions::horizontal("Script and terminal", 320.0).min(SPLIT_MIN, SPLIT_MIN);
         let single = screen.borrow().single;
@@ -1210,14 +1250,25 @@ impl Terminals {
         }
     }
 
-    /// The Show scripts switch, in small text as Web UI's `webui-switch`: one row, wrapping only where it can't fit.
+    /// What the Script list includes: a switch for each kind, in small text, one row, wrapping only where it can't
+    /// fit. Running and All Running are never on together.
     fn filter_ui(&mut self, ui: &mut Ui) {
-        let before = self.filter;
-        let filter = &mut self.filter;
-        let r = small(ui, |ui| ui.segmented(filter, &FILTERS));
-        ui.tooltip(&r, "Live: the live terminal. Saved: the scripts saved in this project. Page: the scripts run from this project's pages. Running: what is running in this project. All Running: what is running in every project. Finished: the runs that have ended, in every project.");
-        if self.filter != before {
-            self.keep(FILTER_KEY, Value::String(FILTERS[self.filter].to_string()));
+        let before = self.shown;
+        let mut flags = self.shown;
+        let r = small(ui, |ui| ui.segmented_flags(&mut flags, &FILTERS));
+        ui.tooltip(&r, "What the Script list includes. Live: the live terminal. Saved: the scripts saved in this project. Page: the scripts run from this project's pages. Running: what is running in this project. All Running: what is running in every project. Finished: the runs that have ended, in every project.");
+        if let Some(at) = (0..FILTERS.len()).find(|&at| flags[at] != before[at]) {
+            set_shown(&mut self.shown, at, flags[at]);
+            self.keep(FILTER_KEY, shown_value(&self.shown));
+        }
+    }
+
+    /// Turns kind `filter` (one of `FILTERS`) on in the Script list, and keeps it.
+    fn include(&mut self, filter: &str) {
+        let Some(at) = FILTERS.iter().position(|f| *f == filter) else { return };
+        if !self.shown[at] {
+            set_shown(&mut self.shown, at, true);
+            self.keep(FILTER_KEY, shown_value(&self.shown));
         }
     }
 
@@ -1259,16 +1310,14 @@ impl Terminals {
 
     /// The Script list (its runs' tiles), Kill All, Remove, and Remove Finished Page Scripts, the list taking the
     /// room the buttons leave, at least 15em, as the web row does.
-    fn script_row_ui(&mut self, ui: &mut Ui, list: &[Choice], filter: &str, open: &str) {
+    fn script_row_ui(&mut self, ui: &mut Ui, list: &[Choice], open: &str) {
         let current = self.selected_run().cloned();
         let mut names: Vec<&str> = list.iter().map(|c| c.display.as_str()).collect();
         let mut icons: Vec<&str> = Vec::new();
-        let none = filter == "Live" || list.is_empty();
+        let none = list.is_empty();
         if none {
-            names = vec![if filter == "Live" { "Live Command" } else { "None" }];
-            if filter != "Live" {
-                icons = vec!["xmark"];
-            }
+            names = vec!["None"];
+            icons = vec!["xmark"];
         }
         let titles: Vec<&str> = list.iter().map(|c| c.title.as_str()).collect();
         let mut at = list.iter().position(|c| Some(&c.key) == self.runner.key.as_ref()).unwrap_or(0);
@@ -1358,7 +1407,7 @@ impl Terminals {
             if let Some(key) = &self.runner.key
                 && !list.iter().any(|c| c.key == *key)
             {
-                self.filter = FILTERS.iter().position(|f| *f == "Saved").unwrap_or(0);
+                self.include("Saved");
             }
         }
     }
@@ -1787,7 +1836,7 @@ mod tests {
         }
         let listed = terminals.runs.iter().find(|r| r.key() == there).cloned().expect("listed");
         assert_eq!(listed.project_name, "Studio");
-        let all = choices(&terminals.runs, &[], "All Running", "here", None);
+        let all = choices(&terminals.runs, &[], &only("All Running"), "here", None);
         assert_eq!(all[0].display, "Studio: build (Running)");
         // Its events reach it as this computer's own; another computer's runs not followed don't
         taskproxy::shell_view::testing::play_peer_event(&terminals.app, "d1", "run-changed", json!({ "projectId": "p", "terminalId": "other", "run": run("other", true, 1, 1) }));
@@ -1946,18 +1995,61 @@ mod tests {
         ended.exit_code = Some(1);
         let runs = vec![page, mine, other, ended];
         let scripts = vec![String::from(".taskproxy/scripts/build.ps1"), String::from("tools/taskproxy_tmp_1.ps1"), String::from("lint.ps1")];
-        let shown = |filter: &str| choices(&runs, &scripts, filter, "p", None).into_iter().map(|c| c.display).collect::<Vec<_>>();
+        let shown = |filter: &str| choices(&runs, &scripts, &only(filter), "p", None).into_iter().map(|c| c.display).collect::<Vec<_>>();
         assert_eq!(shown("Saved"), vec!["build.ps1 (Ready)", "lint.ps1 (Ready)"]);
         assert_eq!(shown("Page"), vec!["Install (Finished)"]);
         assert_eq!(shown("Running"), vec!["build.ps1 (Running)"]);
         assert_eq!(shown("All Running"), vec!["build.ps1 (Running)", "Other: deploy.ps1 (Running)"]);
         // Ended, the latest first
         assert_eq!(shown("Finished"), vec!["Install (Finished)", "old.ps1 (Failed)"]);
-        assert!(shown("Live").is_empty());
+        assert_eq!(shown("Live"), vec!["Live Command"]);
         // The one shown stays listed in Running after it ends
         let watching = key("Install");
-        let listed = choices(&runs, &scripts, "Running", "p", Some(&watching));
+        let listed = choices(&runs, &scripts, &only("Running"), "p", Some(&watching));
         assert!(listed.iter().any(|c| c.key == watching));
+    }
+
+    /// The list with only kind `filter` on.
+    fn only(filter: &str) -> Shown {
+        let mut shown = [false; 6];
+        shown[FILTERS.iter().position(|f| *f == filter).unwrap()] = true;
+        shown
+    }
+
+    /// The kinds turned on add their scripts to one list, in order, each script once.
+    #[test]
+    fn the_kinds_turned_on_add_their_scripts_to_one_list() {
+        let mut page = Run::from_value(&run("Install", false, 1000, 1)).unwrap();
+        page.is_page_script = true;
+        let mine = Run::from_value(&run("build.ps1", true, 2000, 2)).unwrap();
+        let runs = vec![page, mine];
+        let scripts = vec![String::from("lint.ps1")];
+        let mut shown = [false; 6];
+        for kind in ["Live", "Saved", "Page", "Running", "Finished"] {
+            shown[FILTERS.iter().position(|f| *f == kind).unwrap()] = true;
+        }
+        let listed: Vec<String> = choices(&runs, &scripts, &shown, "p", None).into_iter().map(|c| c.display).collect();
+        assert_eq!(listed, vec!["Live Command", "lint.ps1 (Ready)", "Install (Finished)", "build.ps1 (Running)"]);
+        assert!(choices(&runs, &scripts, &[false; 6], "p", None).is_empty());
+    }
+
+    /// Running and All Running are never on together; either can be off, and the rest turn on and off by themselves.
+    #[test]
+    fn running_and_all_running_turn_each_other_off() {
+        let mut shown = SHOWN_AT_FIRST;
+        set_shown(&mut shown, ALL_RUNNING, true);
+        assert!(shown[ALL_RUNNING] && !shown[RUNNING]);
+        set_shown(&mut shown, RUNNING, true);
+        assert!(shown[RUNNING] && !shown[ALL_RUNNING]);
+        set_shown(&mut shown, RUNNING, false);
+        assert!(!shown[RUNNING] && !shown[ALL_RUNNING]);
+        set_shown(&mut shown, 5, true);
+        assert!(shown[0] && shown[1] && shown[5]);
+        // Kept as the names turned on; the one name the views kept before reads as only that one
+        assert_eq!(read_shown(&shown_value(&shown)), shown);
+        assert_eq!(read_shown(&json!("Finished")), only("Finished"));
+        assert_eq!(read_shown(&Value::Null), SHOWN_AT_FIRST);
+        assert_eq!(read_shown(&json!(["Running", "All Running"])), only("All Running"));
     }
 
     #[test]
@@ -1999,8 +2091,11 @@ mod tests {
         let drawn = terminals.clone();
         let mut panel = Harness::new(move |ui| drawn.borrow_mut().ui(ui, 1000));
         panel.set_size(fabric_ui::vec2(640.0, 700.0)).step();
-        // Another project's run is listed in All Running, and shown as the first there
-        panel.click(Role::RadioButton, "All Running").step();
+        // Another project's run is listed in All Running, and shown as the first there with the other kinds off
+        panel.click(Role::ToggleButton, "Live").step();
+        panel.click(Role::ToggleButton, "Saved").step();
+        panel.click(Role::ToggleButton, "All Running").step();
+        assert_eq!(terminals.borrow().shown, only("All Running"), "All Running turned Running off");
         panel.step();
         assert_eq!(panel.get(Role::ComboBox, "Script").value.as_deref(), Some("Repo: build (Running)"));
         assert_eq!(terminals.borrow().selected, Some(key("build")));
@@ -2102,7 +2197,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_switch_is_one_row_and_kill_all_is_beside_the_script_list() {
         let (_terminals, panel, _dir) = panel(vec![run("build", true, 0, 1)], 496.0);
-        let rows: Vec<f32> = FILTERS.iter().map(|f| panel.get(Role::RadioButton, f).rect.center().y).collect();
+        let rows: Vec<f32> = FILTERS.iter().map(|f| panel.get(Role::ToggleButton, f).rect.center().y).collect();
         assert!(rows.iter().all(|y| (*y - rows[0]).abs() < 1.0), "{rows:?}");
         let (list, kill) = (panel.get(Role::ComboBox, "Script").rect, panel.get(Role::Button, "Kill All").rect);
         assert!(kill.min.x >= list.max.x && kill.min.y < list.max.y && kill.max.y > list.min.y, "{list:?} {kill:?}");
@@ -2113,7 +2208,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_script_only_shown_has_no_buttons_to_run_or_change_it() {
         let (terminals, mut panel, _dir) = panel(vec![run("build", true, 0, 1)], 1200.0);
-        panel.click(Role::RadioButton, "All Running").steps(3);
+        terminals.borrow_mut().shown = only("All Running");
+        panel.steps(3);
         assert!(terminals.borrow().runner.read_only);
         assert!(panel.query(Role::Label, "Page scripts run from their page, which fills in their variables. Values are masked here.").is_some());
         assert!(panel.query(Role::Label, "Script Content:").is_some());
@@ -2131,7 +2227,7 @@ mod tests {
         let (terminals, mut panel, _dir) = panel(Vec::new(), 1200.0);
         {
             let mut t = terminals.borrow_mut();
-            t.filter = 1;
+            t.shown = only("Saved");
             t.scripts = vec![String::from("a.ps1"), String::from("b.ps1")];
             t.runner = Runner { key: Some((String::new(), String::from("a.ps1"))), text: String::from("changed"), saved: Some(String::from("saved")), ..Runner::default() };
             t.show_script(Some((String::new(), String::from("b.ps1"))));

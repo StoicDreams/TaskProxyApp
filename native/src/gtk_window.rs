@@ -303,6 +303,8 @@ pub fn run(
                     UiMessage::CloseRequested => window.close(),
                     UiMessage::ScreenSaver(true) => crate::gtk_saver::show(&saver, &app),
                     UiMessage::ScreenSaver(false) => crate::gtk_saver::hide(&saver),
+                    // (GTK's areas paste the clipboard themselves)
+                    UiMessage::Paste(_) => {}
                 }
             }
             if redraw {

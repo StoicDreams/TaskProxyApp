@@ -3,6 +3,7 @@
 //! Page, Project and Global variables with their values, shown hidden until edited. Project values belong to the
 //! project's environment chosen (`_environments`, `_activeEnvironment` in its data), which can be added, renamed
 //! and deleted. Page variables are the page's own, which the webview reports (`UiMessage::PageVariables`) and sets.
+//! Project and global variables each have a Sync switch, and their scope one for all of them (`sync.rs`).
 
 use fabric_ui::{Ui, Variant};
 use serde_json::{Map, Value, json};
@@ -85,10 +86,13 @@ pub struct Variables {
     /// Environments being renamed: their new names, by their names now.
     pub renames: Map<String, Value>,
     pub note: Option<(String, Variant)>,
+    /// Which variables sync with your other computers (`sync.rs`).
+    pub sync: crate::sync::SyncView,
 }
 
 impl Variables {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Variables {
+        let sync = crate::sync::SyncView::new(app.clone(), wake.clone());
         Variables {
             app,
             inbox: Arc::default(),
@@ -105,6 +109,7 @@ impl Variables {
             new_env: String::new(),
             renames: Map::new(),
             note: None,
+            sync,
         }
     }
 
@@ -570,6 +575,7 @@ impl Variables {
                     return;
                 }
                 self.environments_ui(ui);
+                self.sync.scope_ui(ui, true);
                 ui.horizontal(|ui| {
                     // (The field, then Add to its right, as the web one's)
                     key_field(ui, &mut self.new_project_key);
@@ -584,6 +590,7 @@ impl Variables {
                 self.rows_ui(ui, Scope::Project, &rows);
             }
             Scope::Global => {
+                self.sync.scope_ui(ui, false);
                 ui.horizontal(|ui| {
                     // (The field, then Add to its right, as the web one's)
                     key_field(ui, &mut self.new_global_key);
@@ -722,11 +729,14 @@ impl Variables {
                 // The key, its value, then what can be done with it, as the web one's row
                 let row_h = ui.theme().row_height + 6.0;
                 let row = ui.allocate(fabric_ui::vec2(ui.available_width(), row_h));
+                // (A synced scope's rows have the Sync switch too)
+                let syncs = scope != Scope::Page && self.sync.variable(scope == Scope::Project, key).is_some();
                 let icons = match scope {
                     Scope::Page => 3,
                     Scope::Project => 4,
                     Scope::Global => 3,
-                } as f32;
+                } as f32
+                    + if syncs { 1.0 } else { 0.0 };
                 let icon = 28.0;
                 let key_w = ((row.width() - icons * (icon + 4.0)) * 0.42).max(60.0);
                 let value_w = (row.width() - icons * (icon + 4.0) - key_w - 8.0).max(60.0);
@@ -773,6 +783,9 @@ impl Variables {
                 }
                 if scope != Scope::Global && button(&mut a, "globe", &format!("Copy {key} to Global"), "Copy Value to Global Scope", "info") {
                     self.copy_to(Scope::Global, key, value);
+                }
+                if syncs && self.sync.row_button(&mut a, scope == Scope::Project, key, icon) {
+                    a.add_space(4.0);
                 }
                 if scope != Scope::Page {
                     if button(&mut a, "eraser", &format!("Clear {key}"), "Clear Value", "warning") {
@@ -890,6 +903,45 @@ mod tests {
         })
         .await
         .expect("the services answered");
+    }
+
+    /// A global variable's row has its Sync switch, which switches it on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_variables_row_switches_its_sync_on() {
+        let (app, _dir) = project().await;
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        taskproxy::shell_view::testing::play_sync_computer(&app, "Studio").unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Variables::new(app.clone(), Arc::new(|| {}))));
+        shown.lock().unwrap().scope = Scope::Global;
+        shown.lock().unwrap().set(Scope::Global, "token", "abc");
+        let drawn = shown.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let mut v = drawn.lock().unwrap();
+            v.scope_for = taskproxy::shell_view::project_variables(&v.app).map(|(id, _)| id).unwrap_or_default();
+            v.ui(ui)
+        });
+        harness.set_size(fabric_ui::vec2(700.0, 600.0)).step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while {
+                harness.step();
+                harness.query(fabric_ui::Role::Button, "Sync token").is_none()
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the row's Sync switch");
+        harness.click(fabric_ui::Role::Button, "Sync token");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while {
+                harness.step();
+                harness.query(fabric_ui::Role::Button, "Stop Syncing token").is_none()
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("synced");
     }
 
     #[test]

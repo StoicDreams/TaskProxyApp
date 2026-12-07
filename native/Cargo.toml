@@ -41,6 +41,23 @@ allow-downgrades = false
 
 [package.metadata.packager.nsis]
 installer-mode = "currentUser"
+# The app's exe is "Task Proxy.exe" on Windows, as the Tauri app's was (deploy.yml names it so before packaging), so an
+# update replaces it and its pinned and Start menu shortcuts keep working. 0.4.0 installed "taskproxy-native.exe"
+# beside it, which an update removes, waiting while that copy is still closing.
+preinstall-section = """
+Section RemoveOtherExes
+  StrCpy $0 0
+  remove_other_exes:
+  ClearErrors
+  Delete "$INSTDIR\\taskproxy-native.exe"
+  IfErrors 0 other_exes_removed
+  IntOp $0 $0 + 1
+  IntCmp $0 40 other_exes_removed
+  Sleep 250
+  Goto remove_other_exes
+  other_exes_removed:
+SectionEnd
+"""
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
@@ -105,8 +122,8 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 x11rb = { version = "0.13", features = ["screensaver"] }
 
 [target.'cfg(windows)'.dependencies]
-# The tray icon (tray.rs) and the screen saver's idle time (idle.rs), the version the services already build.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The tray icon (tray.rs), the screen saver's idle time (idle.rs), the crash log's faults (crash_log.rs) and the app id (main.rs), the version the services already build.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # (The demo's test checks its remotes as the app reads them: libgit2, as the services crate builds it)

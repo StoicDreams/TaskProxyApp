@@ -101,6 +101,47 @@ pub(crate) fn may_download(url: &str, file_server_base: Option<&str>) -> bool {
     file_server_base.is_some_and(|base| url.starts_with(&format!("{base}/")))
 }
 
+/// The clipboard's text (empty when it holds none), for a window that pastes it itself (the winit window's Ctrl+V).
+pub async fn read_text() -> Result<String, String> {
+    crate::app::spawn_blocking(|| {
+        let mut clipboard = arboard::Clipboard::new().map_err(|err| format!("The clipboard could not be reached: {err}"))?;
+        Ok(clipboard.get_text().unwrap_or_default())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// What the clipboard holds for a page (`page_media`): a picture (as PNG) or files copied in a file manager, but only
+/// when it holds no text, which the text field pastes itself.
+pub(crate) async fn read_media() -> Result<crate::services::page_media::Pasted, String> {
+    use crate::services::page_media::Pasted;
+    crate::app::spawn_blocking(|| {
+        let mut clipboard = arboard::Clipboard::new().map_err(|err| format!("The clipboard could not be reached: {err}"))?;
+        if clipboard.get_text().is_ok_and(|text| !text.trim().is_empty()) {
+            return Ok(Pasted::Nothing);
+        }
+        if let Ok(files) = clipboard.get().file_list()
+            && !files.is_empty()
+        {
+            return Ok(Pasted::Files(files));
+        }
+        match clipboard.get_image() {
+            Ok(image) => png_of(image.width as u32, image.height as u32, image.bytes.into_owned()).map(Pasted::Image),
+            Err(_) => Ok(Pasted::Nothing),
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// RGBA pixels as a PNG file's bytes.
+pub(crate) fn png_of(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
+    let image = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(|| String::from("The pasted picture could not be read."))?;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).map_err(|err| format!("The pasted picture could not be kept: {err}"))?;
+    Ok(bytes.into_inner())
+}
+
 /// Copies text, such as the sign-in code.
 pub async fn copy_text(text: String) -> Result<(), String> {
     crate::app::spawn_blocking(move || put(Content::Text(text)))
@@ -181,6 +222,15 @@ mod tests {
         assert_eq!((image.width, image.height), (4, 3));
         assert_eq!(image.bytes.len(), 4 * 3 * 4);
         assert_eq!(&image.bytes[..4], &[200, 30, 30, 255]);
+    }
+
+    /// A picture pasted is kept as a PNG of the same pixels.
+    #[test]
+    fn a_pasted_picture_is_kept_as_a_png_of_its_pixels() {
+        let rgba = [1u8, 2, 3, 255, 4, 5, 6, 255].to_vec();
+        let image = decode(&png_of(2, 1, rgba.clone()).unwrap()).unwrap();
+        assert_eq!((image.width, image.height, image.bytes.into_owned()), (2, 1, rgba));
+        assert!(png_of(3, 3, vec![0; 4]).is_err(), "too few pixels");
     }
 
     #[test]

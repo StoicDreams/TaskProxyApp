@@ -61,7 +61,7 @@ fn writable(path: &str) -> Result<PathBuf, String> {
 /// Refuses `check` when it is, or would be, inside `.git` once links are followed: a link to `.git`, or into it,
 /// looks like any other folder. `check` is what the change writes through: the entry itself for a write or a new
 /// entry, or the folder holding it for an entry moved or trashed as itself, which leaves a link's target alone.
-fn not_in_git(root: &Path, check: &Path) -> Result<(), String> {
+pub(crate) fn not_in_git(root: &Path, check: &Path) -> Result<(), String> {
     let outside = || {
         format!(
             "{}: Path is outside of the project: {}",

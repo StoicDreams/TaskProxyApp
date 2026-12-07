@@ -77,11 +77,13 @@ pub fn from_web_segment(md: &str) -> String {
     trimmed.to_string()
 }
 
-/// A part of a segment: prose, or a fenced code block with its language.
+/// A part of a segment: prose, a fenced code block with its language, or a picture or video of the project on a line
+/// of its own (`page_media::media_line`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
     Prose(String),
     Code { language: String, code: String, before: String },
+    Media { alt: String, path: String },
 }
 
 /// The last line of `prose` as the web page handler names a block's run by it (`lastText`): tags taken out, then
@@ -121,11 +123,13 @@ fn estimate(segment: &str, text_size: f32) -> f32 {
 /// How many segments' parts, or prose parts filled, a page keeps before it lets them all go.
 const MOST_KEPT: usize = 1024;
 
-/// A segment's prose and fenced code blocks, in order; each block with the last line of prose before it, which the
-/// web one names its run by.
+/// A segment's prose, fenced code blocks and pictures or videos, in order; each block with the last line of prose
+/// before it, which the web one names its run by.
 pub fn parts(segment: &str) -> Vec<Part> {
     let mut out = Vec::new();
     let mut prose: Vec<&str> = Vec::new();
+    // (The prose since the last code block, pictures between them included, for the block's name)
+    let mut since_code: Vec<&str> = Vec::new();
     let mut lines = segment.lines().peekable();
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
@@ -139,15 +143,24 @@ pub fn parts(segment: &str) -> Vec<Part> {
                 }
                 code.push(inner);
             }
-            let before = last_text(&prose.join("\n"));
+            let before = last_text(&since_code.join("\n"));
             let text = prose.join("\n");
             if !text.trim().is_empty() {
                 out.push(Part::Prose(text.trim().to_string()));
             }
             prose.clear();
+            since_code.clear();
             out.push(Part::Code { language, code: code.join("\n"), before });
+        } else if let Some((alt, path)) = crate::page_media::media_line(line) {
+            let text = prose.join("\n");
+            if !text.trim().is_empty() {
+                out.push(Part::Prose(text.trim().to_string()));
+            }
+            prose.clear();
+            out.push(Part::Media { alt, path });
         } else {
             prose.push(line);
+            since_code.push(line);
         }
     }
     let text = prose.join("\n");
@@ -252,8 +265,47 @@ pub fn fill(text: &str, values: &[(String, Value)]) -> String {
 /// A segment dragged to another place: its place now.
 struct MovingSegment(usize);
 
+/// A change to the page's segments, by the segment's place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SegmentOp {
+    Delete(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    AddAbove(usize),
+    AddBelow(usize),
+    Duplicate(usize),
+    /// Split in two at this byte of its text.
+    Split(usize, usize),
+    /// Joined with the segment after it.
+    MergeDown(usize),
+}
+
+/// A segment split at byte `at` of its text: what stays, and what goes into a segment after it, each without the
+/// blank lines at the split. None when either would be empty, or `at` isn't in the text.
+pub fn split_text(text: &str, at: usize) -> Option<(String, String)> {
+    let (first, second) = (text.get(..at)?.trim_end(), text.get(at..)?.trim_start());
+    (!first.is_empty() && !second.is_empty()).then(|| (first.to_string(), second.to_string()))
+}
+
+/// Two segments joined into one, a blank line between them.
+pub fn merged(first: &str, second: &str) -> String {
+    match (first.trim().is_empty(), second.trim().is_empty()) {
+        (true, _) => second.to_string(),
+        (_, true) => first.to_string(),
+        _ => format!("{}\n\n{}", first.trim_end(), second.trim_start()),
+    }
+}
+
+/// `text` with `markdown` (a picture's or file's, on lines of their own) added at its end.
+pub fn with_appended(text: &str, markdown: &str) -> String {
+    if text.trim().is_empty() { markdown.to_string() } else { format!("{}\n\n{markdown}", text.trim_end()) }
+}
+
 /// The warning shown while the page has changes that aren't saved, as the web page's by its Save.
-pub const UNSAVED_NOTE: &str = "This page has changes that aren't saved. They are kept, even when you leave the page, until you save or revert them.";
+#[cfg(not(target_os = "macos"))]
+pub const UNSAVED_NOTE: &str = "This page has changes that aren't saved. They are kept, even when you leave the page, until you save (Ctrl+S) or revert them.";
+#[cfg(target_os = "macos")]
+pub const UNSAVED_NOTE: &str = "This page has changes that aren't saved. They are kept, even when you leave the page, until you save (Cmd+S) or revert them.";
 
 /// Where a segment dragged onto the segment at `over` lands, from where it was (`from`): before it (`before`, the
 /// pointer over its top half) or after it. None when it stays where it is.
@@ -265,6 +317,11 @@ pub fn drop_place(from: usize, over: usize, before: bool) -> Option<usize> {
         (false, false) => over + 1,
     };
     (to != from).then_some(to)
+}
+
+/// The markdown of each file the services put into the project (`page_media_import`, `page_media_paste`).
+fn markdown_of(placed: &Value) -> Vec<String> {
+    placed.as_array().into_iter().flatten().filter_map(|p| p["markdown"].as_str().map(String::from)).collect()
 }
 
 /// Leaving the page while it has unsaved changes: where to, and whether its changes are being saved first (Save and
@@ -302,6 +359,18 @@ enum Incoming {
     Imported { body: String, before: bool, name: String },
     ImportSaved { text: String, name: String },
     PageWritten { id: String, result: Result<String, String> },
+    /// Pictures or files put into the project for the segment at `at` (pasted or dropped): their markdown, typed at
+    /// the caret of its editor (`field`) when it's still edited, or added at its end.
+    Placed { at: usize, field: Option<fabric_ui::Id>, markdown: Vec<String> },
+}
+
+/// What the page bar's Page menu asks the shell for: the page's own place in the project.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PageAction {
+    New,
+    Rename,
+    Delete,
+    ManageNavigation,
 }
 
 pub struct Pages {
@@ -357,19 +426,35 @@ pub struct Pages {
     pub sites: crate::site_view::Sites,
     /// The project the page shown is in (its id), which keeps its unsaved changes.
     project: Option<String>,
-    /// A segment's Delete pressed, done once every segment is drawn (the list can't change while it's drawn).
-    delete: Option<usize>,
+    /// A change to the page's segments chosen (Delete, Move Up, Add Below, ...), made once every segment is drawn (the
+    /// list can't change while it's drawn).
+    op: Option<SegmentOp>,
+    /// Text to type at a segment editor's caret (pictures pasted or dropped), once it's drawn.
+    inserts: Vec<(fabric_ui::Id, String)>,
     /// The page bar's Revert pressed: whether to discard the changes is asked first.
     ask_revert: bool,
     /// Leaving the page while it has unsaved changes, asked about first (Unsaved Changes).
     pub leave: Option<Leave>,
     /// A page to go to that was chosen in Unsaved Changes, which goes without asking again.
     leave_approved: Option<String>,
+    /// The page's pictures and videos.
+    pub media: crate::page_media::PageMedia,
+    /// Each segment edited's text field, for typing at its caret.
+    field_ids: HashMap<usize, fabric_ui::Id>,
+    /// The segment last deleted (its place, its text and what it goes back to), which Undo Delete puts back.
+    pub deleted: Option<(usize, String, String)>,
+    /// A segment to put in edit with its text field focused, once it's drawn.
+    focus_editor: Option<usize>,
+    /// What the Page menu asked for, for the shell.
+    pub page_action: Option<PageAction>,
+    /// A page just made, opening next: it starts with a segment to type in.
+    pub start_writing: Option<String>,
 }
 
 impl Pages {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Pages {
         let run_on_app = app.clone();
+        let media_app = app.clone();
         Pages {
             ask_trust: None,
             app,
@@ -399,10 +484,17 @@ impl Pages {
             bar: bar::BarState::default(),
             sites: crate::site_view::Sites::default(),
             project: None,
-            delete: None,
+            op: None,
+            inserts: Vec::new(),
             ask_revert: false,
             leave: None,
             leave_approved: None,
+            media: crate::page_media::PageMedia::new(media_app, wake.clone()),
+            field_ids: HashMap::new(),
+            deleted: None,
+            focus_editor: None,
+            page_action: None,
+            start_writing: None,
         }
     }
 
@@ -460,6 +552,9 @@ impl Pages {
         self.values.clear();
         self.asked = Some(id.to_string());
         self.editing.clear();
+        self.field_ids.clear();
+        self.deleted = None;
+        self.media.clear();
         self.editing_title = false;
         self.note = None;
         let (id, file) = (id.to_string(), format!(".taskproxy/pages/{id}.md"));
@@ -613,8 +708,13 @@ impl Pages {
                         self.note = Some((String::from("This page has unsaved changes from before its file changed. Saving them replaces the file as it is now, and Revert shows the file as it is now."), "warning"));
                     }
                 }
+                let fresh = self.start_writing.take_if(|made| *made == id).is_some() && now.segments.is_empty();
                 self.loaded = Some(Loaded { id, file, base: text, saved, now, segment_saved });
                 self.project = self.open_project_id();
+                // A page just made: its first segment, ready to type in
+                if fresh {
+                    self.add(false);
+                }
             }
             Incoming::Saved { text } => {
                 if let Some(l) = self.loaded.as_mut() {
@@ -653,6 +753,7 @@ impl Pages {
                 self.note = Some((format!("Imported {name} into this page."), "success"));
             }
             Incoming::PageWritten { id, result } => self.page_written(id, result),
+            Incoming::Placed { at, field, markdown } => self.placed(at, field, markdown),
         }
     }
 
@@ -762,36 +863,158 @@ impl Pages {
         self.changed_now();
     }
 
-    /// Adds a segment being edited: at the start of the page (the top bar's Add), or at its end (the bottom bar's).
+    /// Adds a segment being edited, its text field focused: at the start of the page (the top bar's Add), or at its
+    /// end (the bottom bar's).
     pub fn add(&mut self, at_start: bool) {
-        if let Some(l) = self.loaded.as_mut() {
-            if at_start {
-                l.now.segments.insert(0, String::new());
-                l.segment_saved.insert(0, String::new());
-                self.editing = self.editing.iter().map(|e| e + 1).collect();
-                self.editing.insert(0);
-            } else {
-                l.now.segments.push(String::new());
-                l.segment_saved.push(String::new());
-                self.editing.insert(l.now.segments.len() - 1);
-            }
-            self.changed_now();
-        }
+        let end = self.loaded.as_ref().map_or(0, |l| l.now.segments.len());
+        self.insert_segment(if at_start { 0 } else { end }, String::new(), String::new(), true);
     }
 
-    /// Takes the segment at `at` out of the page.
+    /// Takes the segment at `at` out of the page, kept for Undo Delete.
     fn delete_segment(&mut self, at: usize) {
         let Some(l) = self.loaded.as_mut() else { return };
         if at >= l.now.segments.len() {
             return;
         }
-        l.now.segments.remove(at);
-        if at < l.segment_saved.len() {
-            l.segment_saved.remove(at);
-        }
+        let text = l.now.segments.remove(at);
+        let saved = if at < l.segment_saved.len() { l.segment_saved.remove(at) } else { String::new() };
+        self.deleted = Some((at, text, saved));
         self.editing = self.editing.iter().filter(|e| **e != at).map(|e| if *e > at { e - 1 } else { *e }).collect();
+        self.field_ids.clear();
         self.changed_now();
     }
+
+    /// Puts the segment last deleted back where it was.
+    pub fn undo_delete(&mut self) {
+        if let Some((at, text, saved)) = self.deleted.take() {
+            self.insert_segment(at, text, saved, false);
+        }
+    }
+
+    /// Puts `text` in the page as a segment at `at` (`saved`: what its Revert goes back to), edited (its text field
+    /// focused) when `edit`.
+    fn insert_segment(&mut self, at: usize, text: String, saved: String, edit: bool) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let at = at.min(l.now.segments.len());
+        l.now.segments.insert(at, text);
+        l.segment_saved.insert(at.min(l.segment_saved.len()), saved);
+        self.editing = self.editing.iter().map(|e| if *e >= at { e + 1 } else { *e }).collect();
+        self.field_ids.clear();
+        if edit {
+            self.editing.insert(at);
+            self.focus_editor = Some(at);
+        }
+        self.changed_now();
+    }
+
+    /// Makes a change to the segments (from a segment's editor or its menu).
+    pub fn apply(&mut self, op: SegmentOp) {
+        let count = self.loaded.as_ref().map_or(0, |l| l.now.segments.len());
+        let text = |p: &Pages, at: usize| p.loaded.as_ref().and_then(|l| l.now.segments.get(at).cloned()).unwrap_or_default();
+        match op {
+            SegmentOp::Delete(at) => self.delete_segment(at),
+            SegmentOp::MoveUp(at) if at > 0 && at < count => self.move_segment(at, at - 1),
+            SegmentOp::MoveDown(at) if at + 1 < count => self.move_segment(at, at + 1),
+            SegmentOp::AddAbove(at) => self.insert_segment(at, String::new(), String::new(), true),
+            SegmentOp::AddBelow(at) => self.insert_segment(at + 1, String::new(), String::new(), true),
+            SegmentOp::Duplicate(at) if at < count => {
+                let copy = text(self, at);
+                self.insert_segment(at + 1, copy, String::new(), false);
+            }
+            SegmentOp::Split(at, byte) if at < count => match split_text(&text(self, at), byte) {
+                Some((first, second)) => {
+                    if let Some(l) = self.loaded.as_mut() {
+                        l.now.segments[at] = first;
+                    }
+                    self.insert_segment(at + 1, second, String::new(), true);
+                }
+                None => self.note = Some((String::from("Put the caret where the segment should split, between its text."), "info")),
+            },
+            SegmentOp::MergeDown(at) if at + 1 < count => {
+                let joined = merged(&text(self, at), &text(self, at + 1));
+                let Some(l) = self.loaded.as_mut() else { return };
+                l.now.segments[at] = joined;
+                l.now.segments.remove(at + 1);
+                if at + 1 < l.segment_saved.len() {
+                    l.segment_saved.remove(at + 1);
+                }
+                self.editing = self.editing.iter().filter(|e| **e != at + 1).map(|e| if *e > at + 1 { e - 1 } else { *e }).collect();
+                self.field_ids.clear();
+                self.changed_now();
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts what the clipboard holds (a picture, or files copied) into the project, for the segment at `at` whose
+    /// editor's text field is `field`.
+    fn paste_media(&mut self, at: usize, field: Option<fabric_ui::Id>) {
+        self.call("page_media_paste", json!({}), move |result| match result {
+            Ok(placed) => {
+                let markdown = markdown_of(&placed);
+                (!markdown.is_empty()).then_some(Incoming::Placed { at, field, markdown })
+            }
+            Err(err) => Some(Incoming::Note(err, "warning")),
+        });
+    }
+
+    /// Copies files dropped on the page into the project, for the segment at `at` (past the end: a new one): at its
+    /// editor's caret when its text field has focus (`focused`), else at its end.
+    fn drop_media(&mut self, at: usize, files: Vec<std::path::PathBuf>, focused: Option<fabric_ui::Id>) {
+        let field = self.field_ids.get(&at).copied().filter(|id| self.editing.contains(&at) && focused == Some(*id));
+        let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        self.call("page_media_import", json!({ "files": files }), move |result| match result {
+            Ok(placed) => Some(Incoming::Placed { at, field, markdown: markdown_of(&placed) }),
+            Err(err) => Some(Incoming::Note(err, "warning")),
+        });
+    }
+
+    /// Pictures or files put into the project, into the segment at `at`: at its editor's caret while it's edited,
+    /// else at its end (a heading's or line's: a segment after it; past the page's end: a new one).
+    fn placed(&mut self, at: usize, field: Option<fabric_ui::Id>, markdown: Vec<String>) {
+        if markdown.is_empty() {
+            return;
+        }
+        let joined = markdown.join("\n\n");
+        let names = if markdown.len() == 1 { String::from("1 file") } else { format!("{} files", markdown.len()) };
+        self.note = Some((format!("Put {names} into the project's .taskproxy/media folder and this page."), "success"));
+        let Some(l) = self.loaded.as_mut() else { return };
+        if let Some(field) = field.filter(|id| self.editing.contains(&at) && self.field_ids.get(&at) == Some(id)) {
+            self.inserts.push((field, format!("\n\n{joined}\n\n")));
+            return;
+        }
+        match l.now.segments.get(at).map(|s| kind_of(s).0) {
+            Some(0) => {
+                l.now.segments[at] = with_appended(&l.now.segments[at], &joined);
+                self.changed_now();
+            }
+            Some(_) => self.insert_segment(at + 1, joined, String::new(), false),
+            None => {
+                let end = l.now.segments.len();
+                self.insert_segment(end, joined, String::new(), false);
+            }
+        }
+    }
+
+    /// The page's title changed in its file (Rename Page): taken, with any other unsaved change kept.
+    pub fn renamed(&mut self, id: &str, title: &str, text: &str) {
+        if let Some(l) = self.loaded.as_mut().filter(|l| l.id == id) {
+            l.saved = page_format::parse(text);
+            l.now.title = title.to_string();
+            l.base = text.to_string();
+        }
+    }
+
+    /// The page shown was deleted: it's let go without asking about changes, which went with it.
+    pub fn discard(&mut self, id: &str) {
+        if self.loaded.as_ref().is_some_and(|l| l.id == id) {
+            self.loaded = None;
+            self.editing.clear();
+            self.media.clear();
+            self.deleted = None;
+        }
+    }
+
 
     /// Follows a link in the page: one of the app's pages (`/...`) in the app, a website in the browser.
     fn link(&mut self, url: &str) {
@@ -908,10 +1131,30 @@ impl Pages {
         if self.draft_changed.is_some_and(|at| at.elapsed() >= DRAFT_DELAY) {
             self.keep_draft();
         }
+        self.media.tick(ui);
+        if let Some(note) = self.media.note.take() {
+            self.note = Some((note, "warning"));
+        }
+        if let Some(path) = self.media.open_in_files.take() {
+            crate::files::open_in_files(&self.app, &path);
+            self.follow = Some(String::from("/files"));
+        }
+        for (field, text) in std::mem::take(&mut self.inserts) {
+            ui.insert_in_text_field(field, &text);
+        }
         if self.loaded.is_none() {
             ui.weak(if self.asked.is_some() { "Reading the page…" } else { "Choose a page." });
             return;
         }
+        // Ctrl+S (Cmd+S on macOS) saves, as Save does
+        if ui.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S) {
+            if self.changed() {
+                self.save();
+            } else {
+                self.note = Some((String::from("This page has no changes to save."), "info"));
+            }
+        }
+        let page_rect = ui.max_rect();
         // The page's top bar: Add and the page's tools at the left, Revert and Save at the right, as the web page's
         self.page_bar_ui(ui, true);
         self.bar_dialogs_ui(ui);
@@ -929,6 +1172,17 @@ impl Pages {
         {
             self.note = None;
         }
+        // The segment last deleted, which Undo Delete puts back, by its button
+        if let Some((_, text, _)) = &self.deleted {
+            let first = kind_of(text).1.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("an empty segment").to_string();
+            let dismiss = crate::widgets::alert(ui, &format!("Deleted a segment: {first}"), "info", true);
+            let (_, undo) = crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::new("Undo Delete", "primary")]);
+            if undo[0].clicked() {
+                self.undo_delete();
+            } else if dismiss {
+                self.deleted = None;
+            }
+        }
         if self.editing_title {
             self.title_ui(ui);
         }
@@ -942,15 +1196,28 @@ impl Pages {
                 ui.add_space(6.0);
             }
             // The bottom bar: Add at the left, Revert and Save at the right
+            if count == 0 {
+                ui.weak("This page has no segments yet. Click Add to write its first one, or drop pictures and videos here.");
+            }
             ui.push_id("bottom-bar", |ui| screen.borrow_mut().page_bar_ui(ui, false));
         });
         // Segments not measured yet out of sight: drawn a few a frame, the next frame at once
         if self.measured_now >= MEASURED_A_FRAME {
             ui.request_repaint();
         }
+        // Files dropped on the page but on no segment: into the one segment edited, or a new one at the end
+        let files = ui.take_dropped_files(page_rect);
+        if !files.is_empty() {
+            let at = match (self.editing.len(), self.editing.first()) {
+                (1, Some(at)) => *at,
+                _ => usize::MAX,
+            };
+            let focused = ui.ctx().focused();
+            self.drop_media(at, files, focused);
+        }
         // (Taken out once every segment is drawn: the list can't change while it's drawn)
-        if let Some(at) = self.delete.take() {
-            self.delete_segment(at);
+        if let Some(op) = self.op.take() {
+            self.apply(op);
         }
     }
 
@@ -1132,8 +1399,30 @@ impl Pages {
         }
         let side = 20.0;
         crate::icons::paint(ui, "pencil", Rect::from_min_size(vec2(edit.center().x - side / 2.0, edit.min.y + 8.0), vec2(side, side)), Color::WHITE);
-        ui.access(&r, Role::Button, "Edit segment");
-        ui.tooltip(&r, "Edit segment. Drag, or press Alt+Up or Alt+Down, to move it");
+        ui.access(&r, Role::Button, "Edit segment").context_menu = true;
+        ui.tooltip(&r, "Edit segment. Drag, or press Alt+Up or Alt+Down, to move it. Right-click for more");
+        // Its menu: what its editor's bar does, for a segment not being edited too
+        let count = self.loaded.as_ref().map_or(0, |l| l.now.segments.len());
+        let menu = ui.context_menu(&r, |ui| {
+            let mut chosen = None;
+            for (label, op, on) in [
+                ("Add Above", SegmentOp::AddAbove(at), true),
+                ("Add Below", SegmentOp::AddBelow(at), true),
+                ("Duplicate", SegmentOp::Duplicate(at), true),
+                ("Move Up", SegmentOp::MoveUp(at), at > 0),
+                ("Move Down", SegmentOp::MoveDown(at), at + 1 < count),
+                ("Merge Down", SegmentOp::MergeDown(at), at + 1 < count),
+                ("Delete", SegmentOp::Delete(at), true),
+            ] {
+                if ui.add_enabled(on, |ui| ui.menu_item(label)).clicked() {
+                    chosen = Some(op);
+                }
+            }
+            chosen
+        });
+        if let Some(Some(op)) = menu {
+            self.op = Some(op);
+        }
         if self.focus_segment == Some(at) {
             self.focus_segment = None;
             ui.ctx().request_focus(id);
@@ -1198,35 +1487,73 @@ impl Pages {
             let dim = ui.theme().panel_bg.alpha(0.6);
             ui.paint_rect(whole, dim, 0.0);
         }
+        // Files dropped on it from a file manager: put into the project, and into it
+        let files = ui.take_dropped_files(whole);
+        if !files.is_empty() {
+            let focused = ui.ctx().focused();
+            self.drop_media(at, files, focused);
+        }
         ui.reserve(Rect::from_min_max(start, vec2(start.x + width, start.y + height)));
     }
 
-    /// The segment edited: its type, its text, and Delete.
+    /// The segment edited: its type and its bar (Move Up and Down, Add Below, Duplicate, Split at the caret, Merge
+    /// Down, Delete), then its text. Ctrl+V with a picture or files copied puts them into the project and their
+    /// markdown at the caret.
     fn editor_ui(&mut self, ui: &mut Ui, at: usize) {
-        let Some(l) = self.loaded.as_mut() else { return };
-        let (mut kind, mut text) = kind_of(&l.now.segments[at]);
+        let count = self.loaded.as_ref().map_or(0, |l| l.now.segments.len());
+        let Some((mut kind, mut text)) = self.loaded.as_ref().map(|l| kind_of(&l.now.segments[at])) else { return };
+        let field = self.field_ids.get(&at).copied();
         let mut edited = false;
-        let mut delete = false;
+        let mut op = None;
         ui.horizontal_wrapped(|ui| {
             let r = ui.segmented(&mut kind, &TYPES);
             ui.tooltip(&r, "Segment type");
             edited |= r.changed();
-            if crate::widgets::button(ui, "Delete", "danger").clicked() {
-                delete = true;
+        });
+        ui.horizontal_wrapped(|ui| {
+            let caret = field.and_then(|id| ui.text_field_caret(id)).map(|(caret, _)| caret);
+            for (label, theme, tip, chosen, on) in [
+                ("Move Up", "secondary", "Move this segment up (Alt+Up on its pencil)", SegmentOp::MoveUp(at), at > 0),
+                ("Move Down", "secondary", "Move this segment down (Alt+Down on its pencil)", SegmentOp::MoveDown(at), at + 1 < count),
+                ("Add Below", "secondary", "Add a segment after this one", SegmentOp::AddBelow(at), true),
+                ("Duplicate", "secondary", "Add a copy of this segment after it", SegmentOp::Duplicate(at), true),
+                ("Split", "secondary", "Split this segment in two at the caret", SegmentOp::Split(at, caret.unwrap_or(0)), kind == 0 && caret.is_some()),
+                ("Merge Down", "secondary", "Join the segment after this one into it", SegmentOp::MergeDown(at), at + 1 < count),
+                ("Delete", "danger", "Delete this segment (Undo Delete brings it back)", SegmentOp::Delete(at), true),
+            ] {
+                let r = ui.add_enabled(on, |ui| crate::widgets::button(ui, label, theme));
+                ui.tooltip(&r, tip);
+                if r.clicked() {
+                    op = Some(chosen);
+                }
             }
         });
+        // (The paste shortcut, before the field takes it: a picture or files copied go into the project)
+        let pasting = field.is_some_and(|id| ui.ctx().focused() == Some(id)) && ui.modifiers().command && !ui.modifiers().alt && ui.key_pressed(fabric_ui::Key::V);
         match kind {
             1..=6 => edited |= ui.text_edit(&mut text, "Heading text").changed(),
             7 => {}
             _ => {
                 let rows = text.lines().count().clamp(6, 30);
-                edited |= crate::widgets::message_field(ui, &mut text, None, "Segment content", rows, "").changed();
+                let r = crate::widgets::message_field(ui, &mut text, None, "Segment content", rows, "");
+                edited |= r.changed();
+                self.field_ids.insert(at, r.id);
+                ui.tooltip(&r, "Paste a picture, or drop pictures and videos here, to put them into the page");
+                if self.focus_editor == Some(at) {
+                    self.focus_editor = None;
+                    ui.ctx().request_focus(r.id);
+                }
             }
         }
-        if delete {
-            self.delete = Some(at);
+        if pasting {
+            self.paste_media(at, field);
         }
-        if edited {
+        if op.is_some() {
+            self.op = op;
+        }
+        if edited
+            && let Some(l) = self.loaded.as_mut()
+        {
             l.now.segments[at] = segment_of(kind, &text);
             self.changed_now();
         }
@@ -1273,6 +1600,7 @@ impl Pages {
                         index += 1;
                         ui.push_id(("code", index), |ui| self.code_ui(ui, language, code, before, index));
                     }
+                    Part::Media { alt, path } => ui.push_id(("media", path), |ui| self.media.ui(ui, alt, path)),
                 }
             }
         });
@@ -1926,5 +2254,227 @@ mod tests {
         let written = std::fs::read_to_string(root.join(".taskproxy/pages/p1.md")).unwrap();
         assert!(written.starts_with("---\ntitle: \"Dev\""), "{written}");
         assert!(written.trim_end().ends_with("New words."), "{written}");
+    }
+
+    /// The page drawn for a real project (`root`), its page `p1` with `saved` and `now`.
+    async fn page_in_project(saved: &[&str], now: &[&str]) -> (tempfile::TempDir, std::path::PathBuf, AppCtx, Rc<RefCell<Pages>>, Harness<'static>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let (pages, harness) = drawn_page(app.clone(), saved, now);
+        (dir, root, app, pages, harness)
+    }
+
+    async fn until(harness: &mut Harness<'_>, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("done in time");
+    }
+
+    /// Ctrl+S (Cmd+S on macOS) saves a page with changes, as Save does, and says so when there's nothing to save.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ctrl_s_saves_the_page() {
+        let (_dir, root, _app, pages, mut harness) = page_in_project(&["Saved."], &["Saved.", "Typed."]).await;
+        harness.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S);
+        until(&mut harness, || !pages.borrow().changed()).await;
+        let written = std::fs::read_to_string(root.join(".taskproxy/pages/p.md")).unwrap();
+        assert!(written.trim_end().ends_with("Typed."), "{written}");
+        harness.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S);
+        assert_eq!(pages.borrow().note, Some((String::from("This page has no changes to save."), "info")));
+    }
+
+    #[test]
+    fn segments_split_and_merge_at_their_text() {
+        assert_eq!(split_text("One.\n\nTwo.", 6), Some((String::from("One."), String::from("Two."))));
+        assert_eq!(split_text("One.", 4), None, "nothing after the caret");
+        assert_eq!(split_text("One.", 0), None);
+        assert_eq!(split_text("é", 1), None, "not in a character");
+        assert_eq!(merged("## Head", "Text."), "## Head\n\nText.");
+        assert_eq!(merged("", "Text."), "Text.");
+        assert_eq!(with_appended("Text.\n", "![a](a.png)"), "Text.\n\n![a](a.png)");
+        assert_eq!(with_appended("", "![a](a.png)"), "![a](a.png)");
+        // A picture on its own line is a part of its own, and a block after it still takes the line before it
+        let found = parts("Look:\n![Shot](../media/shot.png)\n```pwsh\nnpm test\n```");
+        assert_eq!(found, vec![
+            Part::Prose(String::from("Look:")),
+            Part::Media { alt: String::from("Shot"), path: String::from(".taskproxy/media/shot.png") },
+            Part::Code { language: String::from("pwsh"), code: String::from("npm test"), before: String::from("Look:") },
+        ]);
+    }
+
+    /// A segment's editor has Move Up and Down, Add Below (focused to type in), Duplicate, Split at the caret, Merge
+    /// Down and Delete, which Undo Delete takes back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_segments_bar_adds_moves_duplicates_splits_merges_and_deletes_with_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (pages, mut harness) = drawn_page(app, &["A", "B"], &["A", "B"]);
+        let edit = |h: &mut Harness, at: usize| {
+            let edits = h.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").collect::<Vec<_>>();
+            h.click_at(edits[at].rect.center()).step();
+            h.step();
+        };
+        edit(&mut harness, 1);
+        harness.click(Role::Button, "Move Up").step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["B", "A"]);
+        assert!(pages.borrow().editing.contains(&0), "still edited where it is now");
+        harness.click(Role::Button, "Duplicate").step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["B", "B", "A"]);
+        harness.click(Role::Button, "Add Below").step();
+        harness.step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["B", "", "B", "A"]);
+        // The new segment's text field has focus: typing goes into it
+        harness.type_text("One.\n\nTwo.");
+        assert_eq!(segments(&pages)[1], "One.\n\nTwo.");
+        // Split at the caret: at the start of its last line
+        harness.press(fabric_ui::Key::Home);
+        let splits = harness.all(Role::Button).into_iter().filter(|b| b.label == "Split" && !b.disabled).collect::<Vec<_>>();
+        harness.click_at(splits[splits.len() - 1].rect.center()).step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["B", "One.", "Two.", "B", "A"]);
+        // Merge Down puts them back together
+        pages.borrow_mut().apply(SegmentOp::MergeDown(1));
+        assert_eq!(segments(&pages), vec!["B", "One.\n\nTwo.", "B", "A"]);
+        // Delete, then Undo Delete by its button
+        pages.borrow_mut().editing.clear();
+        harness.step();
+        edit(&mut harness, 3);
+        harness.click(Role::Button, "Delete").step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["B", "One.\n\nTwo.", "B"]);
+        harness.click(Role::Button, "Undo Delete").step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["B", "One.\n\nTwo.", "B", "A"]);
+        assert!(harness.query(Role::Button, "Undo Delete").is_none(), "once undone, gone");
+    }
+
+    /// A segment's pencil has a menu with what its bar does, for a segment not being edited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_segments_menu_adds_and_deletes_without_opening_its_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (pages, mut harness) = drawn_page(app, &["A", "B"], &["A", "B"]);
+        let pencil = |h: &Harness, at: usize| h.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").nth(at).unwrap().rect.center();
+        let p = pencil(&harness, 0);
+        harness.right_click_at(p).step();
+        harness.click(Role::MenuItem, "Add Above").step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["", "A", "B"]);
+        let p = pencil(&harness, 2);
+        harness.right_click_at(p).step();
+        harness.click(Role::MenuItem, "Delete").step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["", "A"]);
+        assert!(pages.borrow().deleted.is_some());
+    }
+
+    /// Files dropped on a segment are copied into the project's media and their markdown added to it; the picture
+    /// shows in the page; one dropped below every segment makes a segment of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_dropped_on_a_segment_go_into_the_project_and_show_in_it() {
+        let (dir, root, _app, pages, mut harness) = page_in_project(&["Words."], &["Words."]).await;
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 255, 255, 63, 144, 0, 0, 15, 249, 3,
+            253, 29, 51, 51, 112, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let shot = dir.path().join("Screen Shot.png");
+        std::fs::write(&shot, png).unwrap();
+        let words = harness.get(Role::Paragraph, "Words.").rect.center();
+        harness.drop_files(std::slice::from_ref(&shot), Some(words));
+        until(&mut harness, || segments(&pages)[0].contains("![Screen-Shot]")).await;
+        assert_eq!(segments(&pages), vec!["Words.\n\n![Screen-Shot](../media/Screen-Shot.png)"]);
+        assert_eq!(std::fs::read(root.join(".taskproxy/media/Screen-Shot.png")).unwrap(), png);
+        until(&mut harness, || harness_has_image(&pages)).await;
+        harness.step();
+        assert!(harness.query(Role::Image, "Screen-Shot").is_some(), "shown in the page");
+        // Below every segment: a segment of its own
+        harness.drop_files(&[shot], Some(vec2(600.0, 1150.0)));
+        until(&mut harness, || segments(&pages).len() == 2).await;
+        assert_eq!(segments(&pages)[1], "![Screen-Shot-2](../media/Screen-Shot-2.png)");
+    }
+
+    fn harness_has_image(pages: &Rc<RefCell<Pages>>) -> bool {
+        pages.borrow().media.shown(".taskproxy/media/Screen-Shot.png")
+    }
+
+    /// A picture pasted while a segment is edited goes in at its editor's caret, as one edit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_placed_while_a_segment_is_edited_goes_in_at_the_caret() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (pages, mut harness) = drawn_page(app, &["One.\nTwo."], &["One.\nTwo."]);
+        harness.click(Role::Button, "Edit segment").step();
+        harness.step();
+        harness.focus(Role::MultilineTextInput, "Segment content");
+        harness.press(fabric_ui::Key::Home);
+        let field = pages.borrow().field_ids.get(&0).copied();
+        assert!(field.is_some());
+        pages.borrow_mut().receive(Incoming::Placed { at: 0, field, markdown: vec![String::from("![a](../media/a.png)")] });
+        harness.step();
+        harness.step();
+        assert_eq!(segments(&pages), vec!["One.\n\n\n![a](../media/a.png)\n\nTwo."]);
+        // Not edited any more: added at its end
+        pages.borrow_mut().editing.clear();
+        pages.borrow_mut().receive(Incoming::Placed { at: 0, field, markdown: vec![String::from("![b](b.png)")] });
+        assert!(segments(&pages)[0].ends_with("Two.\n\n![b](b.png)"));
+    }
+
+    /// The page bar's Page menu asks the shell for New Page, Rename, Delete and the Navigation Manager.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_page_menu_asks_for_new_rename_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (pages, mut harness) = drawn_page(app, &["A"], &["A"]);
+        harness.click(Role::ComboBox, "Page").step();
+        harness.step();
+        harness.click(Role::ListBoxOption, "Rename Page").step();
+        harness.step();
+        assert_eq!(pages.borrow_mut().page_action.take(), Some(PageAction::Rename));
+    }
+
+    /// Typing into a saved page's segment keeps going into it once the page shows its unsaved-changes warning above
+    /// it (2026-12-06: the warning moved the ids of everything in the page's scroll area, so the field lost focus,
+    /// and its caret, after the first key).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typing_into_a_saved_page_keeps_focus_when_the_unsaved_warning_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let (pages, mut harness) = drawn_page(app, &["Saved"], &["Saved"]);
+        harness.click(Role::Button, "Edit segment").step();
+        harness.step();
+        harness.focus(Role::MultilineTextInput, "Segment content");
+        harness.press(fabric_ui::Key::End);
+        harness.type_text(" words");
+        harness.get(Role::Label, UNSAVED_NOTE);
+        assert_eq!(segments(&pages), vec!["Saved words"]);
+    }
+
+    /// A page just made (New Page) opens with a segment ready to type in; another empty page says how to start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_just_made_opens_with_a_segment_to_type_in() {
+        let (_dir, root, _app, pages, mut harness) = page_in_project(&[], &[]).await;
+        std::fs::write(root.join(".taskproxy/pages/made.md"), "---\ntitle: Made\nsubtitle: \"\"\n---\n").unwrap();
+        harness.step();
+        assert!(harness.tree().dump().contains("This page has no segments yet"));
+        pages.borrow_mut().start_writing = Some(String::from("made"));
+        pages.borrow_mut().open("made");
+        until(&mut harness, || pages.borrow().loaded.as_ref().is_some_and(|l| l.id == "made")).await;
+        assert_eq!(segments(&pages), vec![""]);
+        assert!(pages.borrow().editing.contains(&0));
+        harness.step();
+        harness.step();
+        harness.type_text("First words");
+        assert_eq!(segments(&pages), vec!["First words"]);
     }
 }

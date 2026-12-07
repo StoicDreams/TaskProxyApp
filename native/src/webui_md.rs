@@ -744,7 +744,14 @@ Inner text
     #[test]
     fn the_app_s_help_files_are_read() {
         let blocks = parse(include_str!("../d/help/variable_management.md"));
-        assert!(blocks.iter().any(|b| matches!(b, Block::Tabs { tabs, .. } if tabs.len() == 3)), "{blocks:?}");
+        let names: Vec<&str> = blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Tabs { tabs, .. } => Some(tabs.iter().map(|(name, _)| name.as_str()).collect()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert_eq!(names, ["Variable Scopes", "Environments", "Sync", "Using Variables"], "{blocks:?}");
     }
 
     #[test]

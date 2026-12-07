@@ -1,10 +1,14 @@
 //! Task Proxy: the services (`taskproxy`) in a window drawn by Fabric UI, whose screens also show in remote browsers
 //! (remote_screens.rs).
+// A window app on Windows: without this, a release build opened a console window beside it, where a click starting a
+// selection stopped the app at its next line of output. Debug builds keep the console for their output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 /// The app's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod account;
+mod crash_log;
 mod ai;
 mod ai_instructions;
 mod ai_presets;
@@ -31,6 +35,8 @@ mod languages;
 mod local_models;
 mod look;
 mod nav_manager;
+mod page_manage;
+mod page_media;
 mod notifications;
 mod pages;
 mod run_on;
@@ -43,6 +49,7 @@ mod process_filters;
 mod project_picker;
 mod remote;
 mod remote_screens;
+mod repos;
 mod script;
 mod settings;
 mod shell;
@@ -58,8 +65,11 @@ mod task_manager;
 mod terminals;
 mod tray;
 mod ui;
+mod sync;
 mod variables;
 mod webui_md;
+#[cfg(any(test, windows))]
+mod win_resources;
 mod widgets;
 mod window_state;
 mod winit_window;
@@ -95,6 +105,21 @@ fn use_gtk(args: &[String]) -> bool {
             .any(|pair| pair[0] == "--backend" && pair[1] == "winit")
 }
 
+/// The app's id on Windows, which its installer gives its shortcuts (cargo-packager's `ApplicationID::Set` with the
+/// bundle identifier): with the same id, the window joins the pinned or Start menu shortcut's taskbar button and shows
+/// its icon, rather than a button of its own.
+#[cfg(windows)]
+fn windows_app_id() {
+    let id: Vec<u16> = "com.stoic-dreams.task-proxy".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a null-terminated UTF-16 string that outlives the call, which copies it.
+    unsafe {
+        windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_app_id() {}
+
 fn main() {
     #[cfg(feature = "snapshot")]
     {
@@ -107,7 +132,13 @@ fn main() {
             std::process::exit(record::run(&args));
         }
     }
+    windows_app_id();
     let dir = data_dir();
+    if let Ok(dir) = &dir
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        crash_log::install(dir);
+    }
     // One copy at a time: a copy started while one runs shows that one's window instead.
     let listener = match dir.as_deref().map(single::claim) {
         Ok(single::Claim::Other) => return,

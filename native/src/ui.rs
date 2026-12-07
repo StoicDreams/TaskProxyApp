@@ -15,6 +15,8 @@ pub enum UiMessage {
     CloseRequested,
     /// Show the screen saver over every monitor (`true`), or close it (`false`): someone came back.
     ScreenSaver(bool),
+    /// The clipboard's text, read after the paste shortcut, for the winit window to paste.
+    Paste(String),
 }
 
 /// Asks the window to close, saving first, when the app is asked to end: Ctrl+C, or SIGTERM where there is one

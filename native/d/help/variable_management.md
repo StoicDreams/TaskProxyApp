@@ -20,6 +20,17 @@
         </webui-page-segment>
     </webui-content>
 
+    <webui-button slot="tabs">Sync</webui-button>
+    <webui-content slot="content" nodetach>
+        <webui-page-segment>
+        - **Your computers**: Global and project variables can sync with your other computers running Task Proxy, approved for sync in Settings, under **Remote Connections**. Values go only directly between your computers while they're connected, never through Stoic Dreams' servers, and browsers never get them.
+        - **Choosing what syncs**: Each variable's sync button (the arrows in its row) switches it on or off; it's off until you switch it on. **Sync every global variable** (or project variable) switches a whole scope on, and a variable switched off then is left out. Hover over the button to see whether it syncs, and when it last changed on another computer.
+        - **Projects**: A project is matched on your computers by its git remote, not its folder. A project with no remote, or one whose remote differs, can be linked by hand to the same project on another computer. Each environment's values sync to the same environment there.
+        - **Changes**: A change reaches your computers that are connected at once. One that was off catches up the next time it's connected to any of your computers that has the change. Clearing or deleting a variable syncs too.
+        - **Both changed**: When a variable changed on two computers before they synced, both values are kept, and each computer uses its own until you choose one with its **Keep** button. The value you keep reaches the others.
+        </webui-page-segment>
+    </webui-content>
+
     <webui-button slot="tabs">Using Variables</webui-button>
     <webui-content slot="content" nodetach>
         <webui-page-segment>

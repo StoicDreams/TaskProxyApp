@@ -478,6 +478,18 @@ pub mod testing {
         crate::remote::peers::play_event(app, desktop_id, event, payload);
     }
 
+    /// Shows a computer named `name` approved for sync in Settings, which syncs nothing: for recordings. Its key.
+    pub fn play_sync_computer(app: &AppCtx, name: &str) -> Result<String, String> {
+        crate::remote::variable_sync::play_computer(app, name)
+    }
+
+    /// Plays a change to the global variable `name` made on the computer `by` (`value`, or None to clear it), taken
+    /// in as if sent from there. With `at_once` it was made without seeing this computer's value, so the two
+    /// conflict and Variables asks which to keep. For recordings and tests; nothing reaches another computer.
+    pub async fn play_sync_change(app: &AppCtx, by: &str, name: &str, value: Option<&str>, at_once: bool) -> Result<(), String> {
+        crate::remote::variable_sync::play_global_change(app, by, name, value, at_once).await
+    }
+
     /// Adds a project to the saved list, in memory only.
     pub fn remember_project(app: &AppCtx, name: &str, path: &str) {
         if let Ok(mut projects) = app.state::<SharedProjects>().lock() {

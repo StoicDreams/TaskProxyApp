@@ -6,7 +6,8 @@
 //! Your Computers (Computer to Computer): the account's other computers with Remote Connections on, each connected
 //! to from here as a browser connects (`peer_*` commands): this computer's code to compare while one approves it,
 //! what it lets this one do once connected, and Open Screen, which shows its screens here (`peer_screen.rs`).
-//! Another computer connected to this one is listed with the approved browsers, with a computer's icon.
+//! Another computer connected to this one is listed with the approved browsers, with a computer's icon. Sync
+//! Variables lists the computers approved for sync (`sync.rs`).
 
 use fabric_ui::Ui;
 use serde_json::{Value, json};
@@ -60,6 +61,8 @@ pub struct Remote {
     pub peer_note: Option<(String, &'static str)>,
     /// A computer whose screen to open (`/computer/{id}`), for the shell.
     pub open_screen: Option<String>,
+    /// Sync Variables: the computers approved for sync.
+    pub sync: crate::sync::SyncView,
 }
 
 /// A small icon saying what something is (a computer or a browser), told to a screen reader as `label`.
@@ -120,6 +123,7 @@ impl Remote {
                 wake();
             });
         }
+        let sync = crate::sync::SyncView::new(app.clone(), wake.clone());
         Remote {
             app,
             inbox,
@@ -136,6 +140,7 @@ impl Remote {
             peers_asked: false,
             peer_note: None,
             open_screen: None,
+            sync,
         }
     }
 
@@ -376,6 +381,7 @@ impl Remote {
             }
         }
         self.your_computers_ui(ui, enabled);
+        self.sync.settings_ui(ui);
         // Activity
         ui.heading("Activity");
         ui.wrapped_label("Every command a browser sends is logged here, without what it sent.");

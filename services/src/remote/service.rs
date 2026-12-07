@@ -323,6 +323,12 @@ fn host_name() -> String {
     myfi::computer_name(sysinfo::System::host_name().ok())
 }
 
+/// What this computer is called: the name chosen for Remote Connections, or its host name.
+pub(crate) fn this_computer_name(app: &AppCtx) -> String {
+    let name = app.state::<Remote>().store.lock().map(|store| store.name.clone()).unwrap_or_default();
+    if name.trim().is_empty() { host_name() } else { name }
+}
+
 /// What the panel shows now.
 pub(crate) fn status(app: &AppCtx) -> Result<RemoteStatus, String> {
     let remote = app.state::<Remote>();

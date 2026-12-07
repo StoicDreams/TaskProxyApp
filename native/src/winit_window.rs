@@ -26,6 +26,25 @@ impl UiSender for ProxySender {
     }
 }
 
+/// What a frame asks of the system's clipboard.
+#[derive(Debug, PartialEq)]
+enum ClipboardAsk {
+    /// Text copied or cut in the UI, to put on it.
+    Copy(String),
+    /// The paste shortcut was pressed: its text, to paste (`UiMessage::Paste`).
+    Paste,
+}
+
+/// What the frame `out` asks of the clipboard: its text copied, and its text read when the paste shortcut wants it
+/// (`WinitInput::wants_paste`).
+fn clipboard_asks(out: &FrameOutput, wants_paste: bool) -> Vec<ClipboardAsk> {
+    let mut asks: Vec<ClipboardAsk> = out.copied_text.iter().cloned().map(ClipboardAsk::Copy).collect();
+    if wants_paste {
+        asks.push(ClipboardAsk::Paste);
+    }
+    asks
+}
+
 struct Gpu {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -235,6 +254,27 @@ impl App {
             });
         let under = main.ctx.theme.panel_bg;
         main.present(gpu, &out, under);
+        // The pointer's look and the input method follow the frame, and text copied or pasted goes through the
+        // system's clipboard (2026-12-06: the winit window did neither, so nothing copied left the app and Ctrl+V
+        // pasted nothing on Windows and macOS)
+        let focused = main.ctx.focused();
+        main.input.apply_output(&main.window, &out, focused);
+        for ask in clipboard_asks(&out, main.input.wants_paste(&out)) {
+            let (app, ui) = (self.app.clone(), self.ui.clone());
+            taskproxy::app::spawn(async move {
+                let (name, args) = match &ask {
+                    ClipboardAsk::Copy(text) => ("copy_text", serde_json::json!({ "text": text })),
+                    ClipboardAsk::Paste => ("read_clipboard_text", serde_json::json!({})),
+                };
+                let Ok(args) = taskproxy::commands::Args::new(args) else { return };
+                let result = taskproxy::commands::from_window(&app, crate::host::WINDOW, name, args).await;
+                if let (ClipboardAsk::Paste, Ok(text)) = (ask, result)
+                    && let Some(text) = text.as_str().filter(|t| !t.is_empty())
+                {
+                    ui.send(UiMessage::Paste(text.to_string()));
+                }
+            });
+        }
         if out.needs_repaint {
             main.window.request_redraw();
         }
@@ -361,14 +401,32 @@ impl App {
 
 }
 
+/// The window and its taskbar button show the app's icon, from the exe's own (`win_resources::ICON_ID`): without it,
+/// Windows shows the generic one. Elsewhere the bundle or the desktop entry gives it.
+#[cfg(windows)]
+fn with_app_icon(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+    let icon = |size| winit::window::Icon::from_resource(crate::win_resources::ICON_ID, Some(size)).ok();
+    attributes
+        .with_window_icon(icon(winit::dpi::PhysicalSize::new(32, 32)))
+        .with_taskbar_icon(icon(winit::dpi::PhysicalSize::new(256, 256)))
+}
+
+#[cfg(not(windows))]
+fn with_app_icon(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    attributes
+}
+
 impl ApplicationHandler<UiMessage> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.main.is_some() {
             return;
         }
-        let attributes = Window::default_attributes()
-            .with_title("Task Proxy")
-            .with_inner_size(LogicalSize::new(1600.0, 900.0));
+        let attributes = with_app_icon(
+            Window::default_attributes()
+                .with_title("Task Proxy")
+                .with_inner_size(LogicalSize::new(1600.0, 900.0)),
+        );
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
@@ -420,6 +478,12 @@ impl ApplicationHandler<UiMessage> for App {
             UiMessage::CloseRequested => {
                 if let Some(id) = self.main.as_ref().map(|main| main.window.id()) {
                     self.window_event(event_loop, id, WindowEvent::CloseRequested);
+                }
+            }
+            UiMessage::Paste(text) => {
+                if let Some(main) = &mut self.main {
+                    main.input.paste(text);
+                    main.window.request_redraw();
                 }
             }
             UiMessage::ScreenSaver(true) => self.show_saver(event_loop),
@@ -621,6 +685,29 @@ mod tests {
         let released = WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: winit::event::ElementState::Released, button: winit::event::MouseButton::Left };
         assert_eq!(seen_of(&released, None), None, "the click that started it, let go");
         assert!(is_input(&wheel) && !is_input(&WindowEvent::Focused(true)));
+    }
+
+    /// Text copied in the window goes to the clipboard, and the paste shortcut reads it (2026-12-06: the winit
+    /// window, on Windows and macOS, did neither).
+    #[test]
+    fn a_frame_copies_its_text_and_the_paste_shortcut_reads_the_clipboard() {
+        let mut ctx = Context::new();
+        let mut text = String::from("copy me");
+        let mut frame = |ctx: &mut Context, events: Vec<fabric_ui::InputEvent>| {
+            let input = fabric_ui::UiInput { events, modifiers: fabric_ui::Modifiers::COMMAND, ..Default::default() };
+            ctx.run(input, Rect::from_min_size(vec2(0.0, 0.0), vec2(400.0, 200.0)), |ui| {
+                ui.text_edit(&mut text, "Field");
+            })
+        };
+        let id = frame(&mut ctx, Vec::new()).access.find(fabric_ui::Role::TextInput, "Field").expect("the field").id;
+        ctx.request_focus(id);
+        // (Focus arriving selects the whole text)
+        frame(&mut ctx, Vec::new());
+        let out = frame(&mut ctx, vec![fabric_ui::InputEvent::Key(fabric_ui::Key::C)]);
+        assert_eq!(clipboard_asks(&out, false), vec![ClipboardAsk::Copy(String::from("copy me"))]);
+        let out = frame(&mut ctx, Vec::new());
+        assert_eq!(clipboard_asks(&out, true), vec![ClipboardAsk::Paste]);
+        assert!(clipboard_asks(&out, false).is_empty());
     }
 
     #[test]

@@ -328,6 +328,25 @@ impl<'a> Recorder<'a> {
         self.wait(120)
     }
 
+    /// Clicks the secondary button where the pointer is: the context menu of what's there.
+    pub fn right_click_here(&mut self) -> Result<(), String> {
+        let mut down = UiInput::default();
+        down.secondary.change(true);
+        self.frame(down)?;
+        self.wait(80)?;
+        let mut up = UiInput::default();
+        up.secondary.down = true;
+        up.secondary.change(false);
+        self.frame(up)?;
+        self.wait(120)
+    }
+
+    /// Drops `files` where the pointer is, as a file manager's drag lets go of them.
+    pub fn drop_here(&mut self, files: &[std::path::PathBuf]) -> Result<(), String> {
+        let at = Some(self.pointer);
+        self.frame(UiInput { events: vec![fabric_ui::InputEvent::Dropped { files: files.to_vec(), at }], ..Default::default() })
+    }
+
     /// Moves to the widget and clicks it, then waits `after` milliseconds.
     pub fn click(&mut self, role: Role, label: &str, after: u64) -> Result<(), String> {
         self.move_to(role, label)?;
@@ -704,7 +723,35 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         let save = r.scroll_into_view_nth(Role::Button, "Save", 1)?;
         r.move_to_point(save.center())
     }),
-    ("files-script", |r| files_on(r, ".taskproxy/scripts/test.ps1"), |r| {
+    ("page-picture", |r| route(r, &format!("/{}", crate::demo::RELEASE)), |r| {
+        // A screenshot dropped onto a segment from the file manager: kept in .taskproxy/media and shown in the page
+        let shot = std::env::temp_dir().join(format!("task-proxy-record-{}", std::process::id())).join("Release Board.png");
+        std::fs::create_dir_all(shot.parent().ok_or("No folder for the picture")?).map_err(|err| err.to_string())?;
+        std::fs::write(&shot, crate::shell::LOGO).map_err(|err| err.to_string())?;
+        let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment to edit")?;
+        r.move_to_point(edit.rect.center())?;
+        r.click_here()?;
+        r.wait(700)?;
+        r.move_to(Role::MultilineTextInput, "Segment content")?;
+        r.wait(300)?;
+        r.drop_here(&[shot])?;
+        r.find(Role::Image, "Release-Board")?;
+        r.wait(900)?;
+        r.press(fabric_ui::Key::S, CTRL, 900)
+    }),
+    ("page-new", |r| route(r, &format!("/{}", crate::demo::RELEASE)), |r| {
+        // New Page from a page's menu in the navigation, named, then shown
+        r.move_to(Role::ToggleButton, "Release Checklist")?;
+        r.right_click_here()?;
+        r.wait(500)?;
+        r.click(Role::MenuItem, "New Page After", 500)?;
+        r.type_text("Database Reset", 60)?;
+        r.wait(400)?;
+        r.click(Role::Button, "Make Page", 300)?;
+        r.find(Role::Heading, "Database Reset")?;
+        r.wait(900)
+    }),
+    ("files-script",|r| files_on(r, ".taskproxy/scripts/test.ps1"), |r| {
         r.type_into(Role::TextInput, "Suite", "e2e", 90)?;
         r.type_into(Role::TextInput, "Filter", "checkout", 80)?;
         r.move_to(Role::Button, "Run")
@@ -753,6 +800,24 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::ToggleButton, "Variables", 1400)?;
         r.click(Role::Tab, "Global", 1500)
     }),
+    ("variables-sync", |r| {
+        // (Another computer approved for sync, played: nothing reaches it or the network)
+        taskproxy::shell_view::testing::play_sync_computer(&r.app, "Studio PC")?;
+        onboarding(r)?;
+        r.click(Role::Button, "Tools", 600)?;
+        r.click(Role::ToggleButton, "Variables", 900)?;
+        r.click(Role::Tab, "Global", 900)
+    }, |r| {
+        r.click(Role::Switch, "Sync every global variable with your computers", 1200)?;
+        // The same token changed on the Studio PC before the two synced: both kept, and one chosen
+        let app = r.app.clone();
+        taskproxy::app::block_on(taskproxy::shell_view::testing::play_sync_change(&app, "Studio PC", "deployToken", Some("demo-deploy-token-1111"), true))?;
+        r.find(Role::Button, "Keep dem***111 (Studio PC's)")?;
+        r.wait(1400)?;
+        r.click(Role::Button, "Keep dem***111 (Studio PC's)", 1200)?;
+        r.move_to(Role::Button, "Stop Syncing deployToken")?;
+        r.wait(1600)
+    }),
     ("terminal-output", |r| files_on(r, ".taskproxy/scripts/test.ps1"), |r| {
         r.type_into(Role::TextInput, "Suite", "e2e", 60)?;
         r.move_to(Role::Button, "Run")?;
@@ -771,7 +836,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.shell.borrow_mut().open_screen("terminals", None, None);
         r.settle(Duration::from_secs(8))
     }, |r| {
-        r.click(Role::RadioButton, "Finished", 1200)?;
+        r.click(Role::ToggleButton, "Finished", 1200)?;
         r.wait(800)
     }),
     ("git-file-preview", git_page, |r| {
@@ -1025,6 +1090,54 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
             r.wait(800)?;
         }
         Ok(())
+    }),
+    ("git-across-repos", |r| {
+        // The team's other projects saved beside the storefront, with their CI, and Git Across Repos on every project
+        let app = r.app.clone();
+        let root = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        let others = crate::demo::make_others(std::path::Path::new(&root))?;
+        for (name, path) in &others {
+            taskproxy::shell_view::testing::remember_project(&app, name, path);
+        }
+        taskproxy::shell_view::testing::show_ci(&app, crate::demo::ci_results(&root, &others))?;
+        // (A git hosting plugin played, opening each pull request without reaching a server)
+        let numbers = std::sync::Mutex::new(41);
+        taskproxy::shell_view::testing::show_plugins(
+            &app,
+            vec![serde_json::json!({ "id": "github", "name": "GitHub", "version": "2.3.0", "apiVersion": 1, "description": "", "category": "source-control", "icon": "github", "permissions": {}, "pages": [{ "id": "new-pull", "name": "New pull request", "icon": "code-merge" }], "contributes": ["pullRequests"] })],
+            |_, _, _| serde_json::Value::Null,
+            move |_, request| {
+                let mut number = numbers.lock().map(|mut n| { *n += 1; *n }).unwrap_or(42);
+                if request.get("openPull").is_none() {
+                    number = 0;
+                }
+                serde_json::json!({ "number": number.to_string(), "title": "Link the shared header", "url": format!("https://github.com/example/site/pull/{number}") })
+            },
+            |_| Vec::new(),
+            serde_json::json!([]),
+        )?;
+        route(r, "/repos")?;
+        r.find(Role::Heading, "Git Across Repos")?;
+        r.settle(Duration::from_secs(8))
+    }, |r| {
+        r.wait(900)?;
+        r.click(Role::Tab, "Branch", 700)?;
+        r.type_into(Role::TextInput, "Branch", "feature/shared-header", 60)?;
+        r.click(Role::Button, "Check Out in Each", 2200)?;
+        r.click(Role::Tab, "Commit", 700)?;
+        r.type_into(Role::MultilineTextInput, "Commit message", "Docs: Link the shared header", 50)?;
+        r.click(Role::Button, "Review Changes", 1400)?;
+        r.click(Role::Link, "Diff", 1800)?;
+        let commit = r.find_starting(Role::Button, "Commit in ")?;
+        r.move_to_point(commit.center())?;
+        r.click_here()?;
+        r.wait(2600)?;
+        r.click(Role::Tab, "Pull Requests", 700)?;
+        r.type_into(Role::TextInput, "Title", "Link the shared header", 50)?;
+        let open = r.find_starting(Role::Button, "Open ")?;
+        r.move_to_point(open.center())?;
+        r.click_here()?;
+        r.click(Role::Button, "Open Them", 2600)
     }),
     ("remote-connections", |r| {
         // (MyFi played, signed in; this computer named for the recording)

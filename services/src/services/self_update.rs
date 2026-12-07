@@ -159,6 +159,10 @@ pub fn replace_appimage(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// The Windows installer's arguments for an update: passive mode shows progress without asking anything, and `/R`
+/// starts the app again once it's installed, as the app says it will.
+pub(crate) const WINDOWS_INSTALLER_ARGS: [&str; 2] = ["/P", "/R"];
+
 /// Installs a verified download for this computer. Returns whether the app should restart into it; on Windows the
 /// installer is started instead, and it replaces the app once this copy ends.
 pub fn install(bytes: &[u8], version: &str) -> Result<bool, String> {
@@ -174,9 +178,8 @@ pub fn install(bytes: &[u8], version: &str) -> Result<bool, String> {
         let installer = std::env::temp_dir().join(format!("Task Proxy {version} setup.exe"));
         fs::write(&installer, bytes)
             .map_err(|err| format!("The installer couldn't be written: {err}"))?;
-        // NSIS's passive mode shows progress without asking anything.
         std::process::Command::new(&installer)
-            .arg("/P")
+            .args(WINDOWS_INSTALLER_ARGS)
             .spawn()
             .map_err(|err| format!("The installer couldn't start: {err}"))?;
         Ok(false)
@@ -213,6 +216,13 @@ pub fn install(bytes: &[u8], version: &str) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
+    /// An update on Windows restarts the app, as "Update installed and app restarting" says: NSIS starts it again
+    /// only when asked with `/R`.
+    #[test]
+    fn the_windows_installer_restarts_the_app_without_asking() {
+        assert_eq!(super::WINDOWS_INSTALLER_ARGS, ["/P", "/R"]);
+    }
+
     use super::*;
 
     const KEY: &str = include_str!("../../tests/fixtures/plugins/test-signing.key.pub");

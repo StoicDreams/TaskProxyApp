@@ -1,3 +1,4 @@
+pub(crate) mod across_repos;
 pub(crate) mod ai;
 pub(crate) mod browser;
 pub mod cdn_docs;
@@ -18,6 +19,7 @@ pub(crate) mod page_export;
 pub mod page_document;
 pub mod page_format;
 pub(crate) mod page_import;
+pub mod page_media;
 pub(crate) mod page_scripts;
 pub(crate) mod performance;
 pub(crate) mod project_icons;

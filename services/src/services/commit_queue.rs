@@ -228,6 +228,11 @@ impl CommitStore {
         }
     }
 
+    /// A job that ended, while it's among the last few kept.
+    pub fn ended(&self, id: &str) -> Option<CommitJob> {
+        self.finished.iter().find(|job| job.id == id).cloned()
+    }
+
     pub fn snapshot(&self) -> CommitJobs {
         let mut active: Vec<CommitJob> = self
             .jobs
@@ -317,6 +322,9 @@ impl CommitQueue {
     }
 }
 
+/// Wakes whatever waits for a job to end (`wait_for`), each time the jobs change.
+static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Tells every screen the jobs changed.
 fn emit_jobs(app: &AppCtx) {
     let jobs = match app.state::<CommitQueue>().lock() {
@@ -327,6 +335,24 @@ fn emit_jobs(app: &AppCtx) {
         Err(_) => return,
     };
     crate::events::send(app, "commit-jobs-changed", jobs);
+    CHANGED.notify_waiters();
+}
+
+/// Waits for the job `id` to end, and gives it as it ended: None when the queue doesn't know it. Git Across Repos
+/// commits in each project through the queue, the same as the Git Controller, and waits on each this way.
+pub(crate) async fn wait_for(app: &AppCtx, id: &str) -> Option<CommitJob> {
+    loop {
+        // (Made before looking, so a change between the look and the wait still wakes it)
+        let changed = CHANGED.notified();
+        {
+            let store = app.state::<CommitQueue>().lock().ok()?;
+            if let Some(job) = store.ended(id) {
+                return Some(job);
+            }
+            store.get(id)?;
+        }
+        changed.await;
+    }
 }
 
 /// Changes a job and tells every screen.

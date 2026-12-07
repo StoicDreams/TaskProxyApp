@@ -574,6 +574,10 @@ impl Home {
         let projects = taskproxy::shell_view::projects(&self.app);
         let current = taskproxy::shell_view::open_project(&self.app).map(|p| p.path.replace('\\', "/"));
         ui.heading("Your projects");
+        // Git across many of them at once
+        if !projects.is_empty() && crate::widgets::icon_button(ui, "layers", "Git Across Repos", "info").clicked() {
+            self.follow = Some(String::from("/repos"));
+        }
         self.note_ui(ui, "projects");
         if projects.is_empty() {
             ui.wrapped_label("No projects yet. Add one below.");

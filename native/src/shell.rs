@@ -8,7 +8,7 @@ use taskproxy::shell_view::{self, NavLink};
 
 /// The nav's width, the header's height and the favorites bar's, in points, as the web app has them. The webview
 /// fills the rest of the window.
-pub const NAV_W: f32 = 220.0;
+pub const NAV_W: f32 = 330.0;
 pub const HEADER_H: f32 = 50.0;
 pub const FAVORITES_H: f32 = 44.0;
 /// The Tools drawer's width, beside the page, when it is open.
@@ -36,6 +36,8 @@ const UPDATE_ICON: &str = "refresh|theme:info|fill|backing|bordered";
 const SAVE_ICON: &str = "save|theme:success|fill|backing|bordered";
 const FEEDBACK_ICON: &str = "feedback|fill";
 const TOOLS_ICON: &str = "circle_toolbox|theme:info|fill|backing|bordered";
+/// The nav's New Page button.
+const NEW_PAGE_ICON: &str = "circle_plus|fill|bordered|theme:success|backing";
 /// What a favorite without an icon of its own shows.
 pub const FAVORITE_ICON: &str = "play|theme:success|fill|backing";
 /// The project's own screens, as icons at the bottom of the nav.
@@ -87,6 +89,8 @@ pub enum NativePage {
     Nav,
     /// A plugin's page (`plugin_page`), its route `/plugin/{id}/{page}`.
     Plugin,
+    /// Git Across Repos: git actions and scripts in many projects at once (`repos`).
+    Repos,
     /// Another of the account's computers' screens (`peer_screen`), its route `/computer/{desktopId}`.
     Peer,
     /// A route the app has no page for.
@@ -113,6 +117,7 @@ impl NativePage {
             NativePage::Doc => "/doc",
             NativePage::Nav => "/nav-manager",
             NativePage::Plugin => "/plugin",
+            NativePage::Repos => "/repos",
             NativePage::Peer => "/computer",
             NativePage::NotFound => "/not-found",
         }
@@ -128,6 +133,7 @@ impl NativePage {
             NativePage::Doc => "Task Proxy",
             NativePage::Nav => "Project Navigation",
             NativePage::Plugin => "Plugin",
+            NativePage::Repos => "Git Across Repos",
             NativePage::Peer => "Another Computer",
             NativePage::NotFound => "Page Not Found",
         }
@@ -184,6 +190,9 @@ pub struct Shell {
     pub panel: Option<Panel>,
     pub files: crate::files::Files,
     pub git: crate::git::Git,
+    /// Git Across Repos, and the page to show once the project it asked to open opens (`after_open`).
+    pub repos: crate::repos::Repos,
+    after_open: Option<String>,
     pub variables: crate::variables::Variables,
     /// The theme category the Theme tool shows.
     pub theme_category: usize,
@@ -200,6 +209,8 @@ pub struct Shell {
     pub home: crate::home::Home,
     /// The Navigation Manager page.
     pub nav_manager: crate::nav_manager::NavManager,
+    /// New Page, Rename, Move and Delete Page, from the page bar and the nav's menus.
+    pub page_manage: crate::page_manage::PageManage,
     pub plugin_page: crate::plugin_page::PluginPage,
     pub peer_screen: crate::peer_screen::PeerScreen,
     pub plugin_nav: crate::plugin_page::PluginNav,
@@ -277,7 +288,7 @@ pub struct Shell {
 
 /// The Stoic Dreams logo with Task Proxy's name, as the web nav's `webui-stoic-dreams-logo` draws it (a picture of it,
 /// 256 pixels square).
-const LOGO: &[u8] = include_bytes!("../assets/nav-logo.png");
+pub(crate) const LOGO: &[u8] = include_bytes!("../assets/nav-logo.png");
 
 impl Shell {
     /// `wake` draws the window again, from any thread, when something arrives for it.
@@ -292,6 +303,8 @@ impl Shell {
             task_manager: crate::task_manager::TaskManager::new(app.clone(), wake.clone()),
             files: crate::files::Files::new(app.clone(), wake.clone()),
             git: crate::git::Git::new(app.clone(), wake.clone()),
+            repos: crate::repos::Repos::new(app.clone(), wake.clone()),
+            after_open: None,
             variables: crate::variables::Variables::new(app.clone(), wake.clone()),
             theme_category: 0,
             theme_kept: crate::kept_tab::KeptTab::new("_themeTab"),
@@ -302,6 +315,7 @@ impl Shell {
             home: crate::home::Home::new(app.clone(), wake.clone()),
             account: crate::account::Account::new(app.clone(), wake.clone()),
             nav_manager: crate::nav_manager::NavManager::new(app.clone(), wake.clone()),
+            page_manage: crate::page_manage::PageManage::new(app.clone(), wake.clone()),
             plugin_page: crate::plugin_page::PluginPage::new(app.clone(), wake.clone()),
             peer_screen: crate::peer_screen::PeerScreen::new(app.clone(), wake.clone()),
             plugin_nav: crate::plugin_page::PluginNav::new(app.clone(), wake.clone()),
@@ -398,7 +412,7 @@ impl Shell {
             self.peer_screen.open(desktop_id, &name);
             return;
         }
-        if let Some(page) = [NativePage::Files, NativePage::Git, NativePage::Nav, NativePage::Favorites]
+        if let Some(page) = [NativePage::Files, NativePage::Git, NativePage::Nav, NativePage::Favorites, NativePage::Repos]
             .into_iter()
             .find(|page| page.path() == path)
         {
@@ -426,6 +440,8 @@ impl Shell {
                 crate::core::Done::Started => self.home.refresh(),
                 crate::core::Done::Opened { page, .. } => {
                     self.home.refresh();
+                    // (Git Across Repos opened it for a page of its own, such as its Git Controller)
+                    let page = self.after_open.take().unwrap_or(page);
                     self.go(&page);
                     // Tools, when open, shows the tool last shown in this project
                     if self.panel.is_some()
@@ -591,6 +607,17 @@ impl Shell {
         });
     }
 
+    /// Shows `page` in the saved project at `path`, opening the project first when it isn't the open one.
+    pub fn open_in_project(&mut self, name: &str, path: &str, page: &str) {
+        let open = shell_view::open_project(&self.app).is_some_and(|p| p.path.replace('\\', "/") == path.replace('\\', "/"));
+        if open {
+            self.go(page);
+        } else {
+            self.after_open = Some(page.to_string());
+            self.core.open_project(name, path);
+        }
+    }
+
     /// Shows a run started on another computer in Terminals, which follows it from there.
     fn follow_remote(&mut self, run: &crate::run_on::RemoteRun) {
         self.terminals.follow_remote(run);
@@ -609,6 +636,7 @@ impl Shell {
         Some(match self.native_page? {
             NativePage::Files => ("Files Help", vec![("", "d/help/files.md")]),
             NativePage::Git => ("Git Controller Help", vec![("", "d/help/git_controller.md")]),
+            NativePage::Repos => ("Git Across Repos Help", vec![("", "d/help/git_across_repos.md")]),
             NativePage::Page => ("Page Help", vec![("", "d/help/page_guide.md")]),
             NativePage::Nav => ("Documentation & Navigation Help", vec![("", "d/help/docs_nav.md")]),
             NativePage::Home => ("Settings Help", vec![("Project Management", "d/help/project_management.md"), ("Utilities & Settings", "d/help/utilities_settings.md")]),
@@ -643,42 +671,48 @@ impl Shell {
             self.help_panel_ui(ui, area, heading, &parts, open, pill);
             return;
         }
-        let id = ui.make_id("page-help");
-        let r = ui.interact(pill, id, Sense::DRAG);
-        let pointer = ui.pointer();
-        // Dragged past a few points it moves (and the release isn't a click); less, it's a click that opens the panel
-        if r.pressed {
-            self.help_grab = pointer.map(|p| (p - pill.min, false));
-        }
-        let mut moved = false;
-        if r.is_pointer_down
-            && let (Some(p), Some((grab, was))) = (pointer, self.help_grab)
-        {
-            let to = p - grab;
-            if was || (to - pill.min).length() >= 4.0 {
-                self.help_grab = Some((grab, true));
-                let to = vec2(to.x.clamp(area.min.x, area.max.x - w), to.y.clamp(area.min.y, area.max.y - h));
-                self.help_at = Some(vec2(area.max.x - w - to.x, area.max.y - h - to.y));
-                moved = true;
+        // On a floating layer over the page, taking the pointer only where it is: drawn after the page, it's still the
+        // one pressed when something on the page under it takes presses too (2026-12-07: on the Git Controller it
+        // neither opened nor moved)
+        ui.floating_parts("page-help-bubble", area, |ui| {
+            let id = ui.make_id("page-help");
+            let r = ui.interact(pill, id, Sense::DRAG);
+            let pointer = ui.pointer();
+            // Dragged past a few points it moves (and the release isn't a click); less, it's a click that opens the panel
+            if r.pressed {
+                self.help_grab = pointer.map(|p| (p - pill.min, false));
             }
-        }
-        let dragged = self.help_grab.is_some_and(|(_, m)| m);
-        if r.drag_released || (!r.is_pointer_down && self.help_grab.is_some()) {
-            if dragged {
-                self.save_help();
+            let mut moved = false;
+            if r.is_pointer_down
+                && let (Some(p), Some((grab, was))) = (pointer, self.help_grab)
+            {
+                let to = p - grab;
+                if was || (to - pill.min).length() >= 4.0 {
+                    self.help_grab = Some((grab, true));
+                    let to = vec2(to.x.clamp(area.min.x, area.max.x - w), to.y.clamp(area.min.y, area.max.y - h));
+                    self.help_at = Some(vec2(area.max.x - w - to.x, area.max.y - h - to.y));
+                    moved = true;
+                }
             }
-            self.help_grab = None;
-        }
-        let pill = if moved { Rect::from_min_size(vec2(area.max.x - w - self.help_at.unwrap_or(off).x, area.max.y - h - self.help_at.unwrap_or(off).y), pill.size()) } else { pill };
-        ui.paint_rect(pill, if r.hovered { fabric_ui::widgets::mix(bg, Color::WHITE, 0.85) } else { bg }, h / 2.0);
-        Self::help_face(ui, pill);
-        if r.hovered {
-            ui.set_cursor_icon(if dragged { fabric_ui::CursorIcon::Grabbing } else { fabric_ui::CursorIcon::PointingHand });
-        }
-        ui.access(&r, Role::Button, "Help");
-        if r.clicked() && !dragged {
-            self.help_open = true;
-        }
+            let dragged = self.help_grab.is_some_and(|(_, m)| m);
+            if r.drag_released || (!r.is_pointer_down && self.help_grab.is_some()) {
+                if dragged {
+                    self.save_help();
+                }
+                self.help_grab = None;
+            }
+            let pill = if moved { Rect::from_min_size(vec2(area.max.x - w - self.help_at.unwrap_or(off).x, area.max.y - h - self.help_at.unwrap_or(off).y), pill.size()) } else { pill };
+            ui.paint_rect(pill, if r.hovered { fabric_ui::widgets::mix(bg, Color::WHITE, 0.85) } else { bg }, h / 2.0);
+            Self::help_face(ui, pill);
+            if r.hovered {
+                ui.set_cursor_icon(if dragged { fabric_ui::CursorIcon::Grabbing } else { fabric_ui::CursorIcon::PointingHand });
+            }
+            ui.access(&r, Role::Button, "Help");
+            if r.clicked() && !dragged {
+                self.help_open = true;
+            }
+            ((), vec![pill])
+        });
     }
 
     /// The Help button's colours: its background, and its text's.
@@ -991,6 +1025,15 @@ impl Shell {
                     self.go(&url);
                 }
             }
+            Some(NativePage::Repos) => {
+                self.repos.ui(ui);
+                if std::mem::take(&mut self.repos.started) {
+                    self.open_screen("terminals", None, None);
+                }
+                if let Some((name, path, page)) = self.repos.open.take() {
+                    self.open_in_project(&name, &path, &page);
+                }
+            }
             Some(NativePage::Favorites) => {
                 let page = self.variables.page.clone();
                 let path = self.page.path.clone();
@@ -1067,11 +1110,50 @@ impl Shell {
                 if let Some(path) = self.pages.follow.take() {
                     self.go(&path);
                 }
+                if let Some(action) = self.pages.page_action.take() {
+                    self.page_action(action);
+                }
             }
             None => {}
         }
+        self.page_manage_ui(ui);
         self.help_ui(ui);
         self.feedback_ui(ui);
+    }
+
+    /// What the page bar's Page menu chose, for the page shown.
+    fn page_action(&mut self, action: crate::pages::PageAction) {
+        use crate::page_manage::Target;
+        use crate::pages::PageAction;
+        let url = self.page.path.split('?').next().unwrap_or_default().to_string();
+        match action {
+            PageAction::New => self.page_manage.ask_new(Some(&url), None),
+            PageAction::Rename => self.page_manage.ask_rename(Target::Page(url)),
+            PageAction::Delete => self.page_manage.ask_delete(&url),
+            PageAction::ManageNavigation => self.go(NativePage::Nav.path()),
+        }
+    }
+
+    /// Page management's questions, over whatever page shows, and what it did: a page made is gone to, a page renamed
+    /// takes its title, and a page deleted while shown is left for home.
+    fn page_manage_ui(&mut self, ui: &mut Ui) {
+        self.page_manage.ui(ui);
+        for (text, variant) in std::mem::take(&mut self.page_manage.notes) {
+            self.alert(text, variant.to_string());
+        }
+        if let Some((id, title, text)) = self.page_manage.renamed.take() {
+            self.pages.renamed(&id, &title, &text);
+        }
+        if let Some(url) = self.page_manage.deleted.take() {
+            self.pages.discard(url.trim_start_matches('/'));
+            if self.native_page == Some(NativePage::Page) && self.page.path.split('?').next() == Some(url.as_str()) {
+                self.go("/");
+            }
+        }
+        if let Some(url) = self.page_manage.follow.take() {
+            self.pages.start_writing = Some(url.trim_start_matches('/').to_string());
+            self.go(&url);
+        }
     }
 
     /// Opens a website (a link in one of the app's pages) in the browser.
@@ -1682,17 +1764,18 @@ impl Shell {
             }
             self.nav_want = 0.0;
             t.scroll_area("nav", f32::INFINITY, |t| {
-                for link in &links {
-                    self.link_ui(t, link, 0.0, "");
+                for (index, link) in links.iter().enumerate() {
+                    self.link_ui(t, link, 0.0, "", Some(vec![index]));
                 }
                 if !plugin_links.is_empty() {
                     t.separator();
                     for link in &plugin_links {
-                        self.link_ui(t, link, 0.0, "");
+                        self.link_ui(t, link, 0.0, "", None);
                     }
                 }
             });
-            // As wide as its widest link (and room for the scroll bar), at least 24 characters, as Web UI's nav is;
+            // As wide as its widest link (and room for the scroll bar), at least 36 characters (half again Web UI's 24, so
+            // the project's name in the picker isn't cut short);
             // the window's layout keeps it to two thirds of the window
             let least = nav_least(t);
             let want = (self.nav_want + NAV_PAD + 12.0).max(least).ceil();
@@ -1706,7 +1789,12 @@ impl Shell {
         let mut b = ui.child_ui(bottom, Direction::Vertical);
         if open.is_some() {
             let mut row = b.child_ui(Rect::from_min_size(bottom.min + vec2(0.0, 6.0), vec2(bottom.width(), 48.0)), Direction::Horizontal { wrap: false });
-            row.add_space((bottom.width() - 3.0 * 48.0 - 2.0 * 8.0).max(0.0) / 2.0);
+            row.add_space((bottom.width() - 4.0 * 48.0 - 3.0 * 8.0).max(0.0) / 2.0);
+            // New Page, at the end of the project's navigation
+            if crate::icons::button(&mut row, NEW_PAGE_ICON, 44.0, "New Page").clicked() {
+                self.page_manage.ask_new(None, None);
+            }
+            row.add_space(4.0);
             for (name, path, icon) in PROJECT_LINKS {
                 // (The page shown has its icon marked, as the web nav's current link is)
                 let shown = match self.native_page {
@@ -1748,34 +1836,91 @@ impl Shell {
         }
     }
 
-    /// A nav link, or a folder of them at `parent` (the names of the folders it's in), opened in place.
-    fn link_ui(&mut self, ui: &mut Ui, link: &NavLink, indent: f32, parent: &str) {
+    /// A nav link, or a folder of them at `parent` (the names of the folders it's in), opened in place; one of the
+    /// project's own (at `at` in its navigation) has a menu to make, rename, move and delete pages.
+    fn link_ui(&mut self, ui: &mut Ui, link: &NavLink, indent: f32, parent: &str, at: Option<Vec<usize>>) {
         let shown = |url: &str| match self.native_page {
             Some(NativePage::Page) | Some(NativePage::Plugin) | None => self.page.path.split('?').next() == Some(url),
             Some(page) => page.path() == url,
         };
         let want = crate::widgets::nav_item_width(ui, &link.icon, &link.name, indent, !link.children.is_empty());
         self.nav_want = self.nav_want.max(want);
-        if link.children.is_empty() {
+        if link.children.is_empty() && link.url.is_some() {
             let selected = link.url.as_deref().is_some_and(shown);
-            if crate::widgets::nav_link(ui, &link.icon, &link.name, selected, indent).clicked()
+            let r = crate::widgets::nav_link(ui, &link.icon, &link.name, selected, indent);
+            if r.clicked()
                 && let Some(url) = &link.url
             {
                 self.go(url);
+            }
+            if let Some(at) = at {
+                self.nav_menu_ui(ui, &r, link, &at);
             }
             return;
         }
         // (Kept by its place, so folders of one name in two places open apart)
         let key = format!("{parent}/{}", link.name);
         let mut open = self.open_groups.contains(&key);
-        crate::widgets::nav_group(ui, &link.icon, &link.name, &mut open, indent);
+        let r = crate::widgets::nav_group(ui, &link.icon, &link.name, &mut open, indent);
+        if let Some(at) = &at {
+            self.nav_menu_ui(ui, &r, link, at);
+        }
         if open {
             self.open_groups.insert(key.clone());
-            for child in &link.children {
-                self.link_ui(ui, child, indent + 16.0, &key);
+            for (index, child) in link.children.iter().enumerate() {
+                let inner = at.as_ref().map(|at| [at.as_slice(), &[index]].concat());
+                self.link_ui(ui, child, indent + 16.0, &key, inner);
             }
         } else {
             self.open_groups.remove(&key);
+        }
+    }
+}
+
+impl Shell {
+    /// A nav link's or folder's menu (right-click): New Page after it (or in it), Rename, Move Up and Down, Delete
+    /// Page, and the Navigation Manager.
+    fn nav_menu_ui(&mut self, ui: &mut Ui, r: &fabric_ui::Response, link: &NavLink, at: &[usize]) {
+        use crate::page_manage::Target;
+        let siblings = shell_view::open_project(&self.app).and_then(|o| {
+            let parent = &at[..at.len() - 1];
+            if parent.is_empty() { Some(o.navigation.len()) } else { crate::nav_manager::get(&o.navigation, parent).map(|p| p.children.len()) }
+        });
+        let index = at.last().copied().unwrap_or(0);
+        let folder = link.url.is_none();
+        let chosen = ui.context_menu(r, |ui| {
+            let mut chosen = None;
+            let items: [(&str, u8, bool); 7] = [
+                ("Open", 0, !folder),
+                (if folder { "New Page in Folder" } else { "New Page After" }, 1, true),
+                (if folder { "Rename Folder" } else { "Rename Page" }, 2, true),
+                ("Move Up", 3, index > 0),
+                ("Move Down", 4, siblings.is_some_and(|n| index + 1 < n)),
+                ("Delete Page", 5, !folder),
+                ("Manage Navigation", 6, true),
+            ];
+            for (label, what, on) in items {
+                if label == "Open" && folder || label == "Delete Page" && folder {
+                    continue;
+                }
+                if ui.add_enabled(on, |ui| ui.menu_item(label)).clicked() {
+                    chosen = Some(what);
+                }
+            }
+            chosen
+        });
+        let url = link.url.clone().unwrap_or_default();
+        match chosen.flatten() {
+            Some(0) => self.go(&url),
+            Some(1) if folder => self.page_manage.ask_new(None, Some(at.to_vec())),
+            Some(1) => self.page_manage.ask_new(Some(&url), None),
+            Some(2) if folder => self.page_manage.ask_rename(Target::Folder(at.to_vec())),
+            Some(2) => self.page_manage.ask_rename(Target::Page(url)),
+            Some(3) => self.page_manage.shift(at, true),
+            Some(4) => self.page_manage.shift(at, false),
+            Some(5) => self.page_manage.ask_delete(&url),
+            Some(6) => self.go(NativePage::Nav.path()),
+            _ => {}
         }
     }
 }
@@ -1798,10 +1943,11 @@ fn groups_holding(links: &[NavLink], path: &str, parent: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// The nav's narrowest: 24 characters of its text, as Web UI's (`min-width: 24ch`).
+/// The nav's narrowest: 36 characters of its text, half again Web UI's (`min-width: 24ch`), which cut the project's
+/// name in the picker to a few letters.
 fn nav_least(ui: &mut Ui) -> f32 {
     let size = ui.theme().text_size;
-    (ui.layout_text("0", size, None).size.x * 24.0).max(NAV_W)
+    (ui.layout_text("0", size, None).size.x * 36.0).max(NAV_W)
 }
 
 /// Where each part of a window of `size` points goes.
@@ -1916,6 +2062,36 @@ mod tests {
             crate::host::NativeHost::default(),
         );
         (app, dir)
+    }
+
+    /// Git Across Repos is its own route, and a row's project opens on the page it asked for (its Git Controller, a
+    /// plugin's New pull request), not its last page.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn git_across_repos_opens_a_rows_project_on_the_page_it_asked_for() {
+        let (app, dir) = app();
+        let path = dir.path().join("lib");
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.to_string_lossy().replace('\\', "/");
+        let mut shell = Shell::new(app.clone(), std::sync::Arc::new(|| {}));
+        shell.go("/repos");
+        assert_eq!(shell.native_page, Some(NativePage::Repos));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Git Across Repos Help"));
+        shell.open_in_project("Lib", &path, "/git-controller");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                shell.tick();
+                if shell.native_page == Some(NativePage::Git) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("opened");
+        assert_eq!(shell_view::open_project(&app).map(|p| p.path), Some(path.clone()));
+        // Already open, it goes straight there
+        shell.open_in_project("Lib", &path, "/plugin/github/new-pull");
+        assert_eq!((shell.native_page, shell.page.path.as_str()), (Some(NativePage::Plugin), "/plugin/github/new-pull"));
     }
 
     #[test]
@@ -2083,6 +2259,31 @@ mod tests {
         }
     }
 
+    /// A nav link's menu asks to make a page after it, rename it, or delete it; a folder's to make a page in it or
+    /// rename it; and the nav's New Page button asks for one at the end.
+    #[tokio::test]
+    async fn the_navs_menus_and_new_page_button_ask_to_make_rename_and_delete_pages() {
+        use crate::page_manage::{Ask, Target};
+        let (app, dir) = app();
+        open(&app, dir.path()).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let mut nav = nav(shell.clone());
+        nav.step();
+        nav.step();
+        let choose = |nav: &mut Harness, role: Role, on: &str, item: &str| {
+            nav.right_click(role, on).step();
+            nav.click(Role::MenuItem, item).step();
+            shell.borrow_mut().page_manage.ask.take()
+        };
+        assert_eq!(choose(&mut nav, Role::ToggleButton, "Start", "New Page After"), Some(Ask::New { name: String::new(), after: Some(vec![0]), into: None }));
+        assert_eq!(choose(&mut nav, Role::ToggleButton, "Start", "Rename Page"), Some(Ask::Rename { target: Target::Page(String::from("/start")), name: String::from("Start") }));
+        assert_eq!(choose(&mut nav, Role::ToggleButton, "Start", "Delete Page"), Some(Ask::Delete { url: String::from("/start"), name: String::from("Start") }));
+        assert_eq!(choose(&mut nav, Role::Button, "Docs", "New Page in Folder"), Some(Ask::New { name: String::new(), after: None, into: Some(vec![1]) }));
+        assert_eq!(choose(&mut nav, Role::Button, "Docs", "Rename Folder"), Some(Ask::Rename { target: Target::Folder(vec![1]), name: String::from("Docs") }));
+        nav.click(Role::Button, "New Page").step();
+        assert_eq!(shell.borrow_mut().page_manage.ask.take(), Some(Ask::New { name: String::new(), after: None, into: None }));
+    }
+
     /// The nav is as wide as its content, as Web UI's: a long link's whole name shows (not cut off), short ones leave
     /// it at its narrowest, and the window keeps it to two thirds of its width.
     #[tokio::test]
@@ -2114,6 +2315,24 @@ mod tests {
         assert!(h.query(Role::Tooltip, long).is_none(), "its whole name shows, so no tooltip spells it out");
         let l = layout_docked(vec2(900.0, 700.0), Some(wide.max(800.0)), None, false, false, true, true);
         assert!(l.nav.unwrap().width() <= 600.0, "two thirds of the window at most");
+    }
+
+    /// With only short links, the nav is at its narrowest: half again Web UI's 24 characters, room for a project's
+    /// name such as "Task Proxy App" in the picker beside its marks.
+    #[tokio::test]
+    async fn the_nav_is_never_narrower_than_36_characters() {
+        let (app, dir) = app();
+        std::fs::create_dir_all(dir.path().join(".taskproxy")).unwrap();
+        std::fs::write(dir.path().join(".taskproxy/Navigation.json"), r#"[{"name":"Dev","icon":"page","url":"/dev"}]"#).unwrap();
+        let path = dir.path().to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Task Proxy App", "path": path } })).unwrap()).await.unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let mut h = nav(shell.clone());
+        for _ in 0..3 {
+            h.step();
+        }
+        let wide = shell.borrow().nav_w;
+        assert!(wide >= 330.0, "{wide}");
     }
 
     /// Two folders of one name in different places open and close apart (they were remembered by name, so opening
@@ -2323,6 +2542,38 @@ mod tests {
         harness.step();
         assert!(harness.query(Role::Button, "Close help").is_some(), "its panel shows");
         assert_eq!(shell.borrow().help_of().map(|h| h.0), Some("Files Help"));
+    }
+
+    /// On the Git Controller, the Help bubble opens when the pointer clicks it and moves when dragged, as on every page
+    /// (2026-12-07: there it did neither).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_git_controllers_help_opens_and_moves_with_the_pointer() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().open_screen("git", None, None);
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        harness.set_size(vec2(1400.0, 800.0)).steps(3);
+        for _ in 0..200 {
+            if shell.borrow().git.changes.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            harness.step();
+        }
+        harness.steps(3);
+        let bubble = harness.get(Role::Button, "Help").rect;
+        harness.drag_at(bubble.center(), bubble.center() - vec2(300.0, 200.0), 6).step();
+        let moved = harness.get(Role::Button, "Help").rect;
+        assert!((moved.min.x - (bubble.min.x - 300.0)).abs() < 2.0, "{bubble:?} {moved:?}");
+        harness.click_at(moved.center()).step();
+        assert!(shell.borrow().help_open);
     }
 
     /// The Help bubble is dragged anywhere in the page (and a drag doesn't open it), its panel moved by its header and

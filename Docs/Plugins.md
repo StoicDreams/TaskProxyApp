@@ -11,7 +11,7 @@ Plugins add integrations, such as Jira, as WebAssembly that users install. Their
   - Project files only under `.taskproxy/plugins/<id>/`.
   - `currentBranch`, `createBranch`, `remotes` (`gitRemotes`: the project's repos, the selected one, branches, and remotes without user names or passwords) and `commitMessage` only when declared.
   - `aiWrite` only with `"ai": ["write"]`, and only while Plugins is on in Settings' AI, Use AI For; it writes with the model and instructions set for Plugins there (`ai::plugin_write`).
-- **Exports:** `render` draws a page, `action` answers a click or form, `branch_info` returns a card for the Git Controller when the plugin contributes `gitBranchInfo`, `file_notes` returns notes beside a file's diff there when it contributes `gitFileNotes` (`plugin_file_notes`; actions from them come to `action` as from the page `gitFileNotes`), and `notifications` and `notification_read` feed the Alerts panel when it contributes `notifications`.
+- **Exports:** `render` draws a page, `action` answers a click or form, `branch_info` returns a card for the Git Controller when the plugin contributes `gitBranchInfo`, `file_notes` returns notes beside a file's diff there when it contributes `gitFileNotes` (`plugin_file_notes`; actions from them come to `action` as from the page `gitFileNotes`), `open_pull` opens a pull request from a repo's branch when it contributes `pullRequests` (spec 0.1.5; `open_pull_in`, called by Git Across Repos in each chosen project, which need not be the open one, with that project's sign-in, values and repo), and `notifications` and `notification_read` feed the Alerts panel when it contributes `notifications`.
 - **Pages from selected text:** pages with `fromText` are offered in the menu of text selected in Terminals, opened with the selection (at most 64 KB) as `text` (`TextPage` in `native/src/plugin_page.rs`).
 - **Notifications:** the app (`native/src/notifications.rs`) asks every two minutes and when the project or a plugin changes. New ones pop up, those found at startup only join the list, ones no longer listed are removed, and closing one calls `notification_read`. They show in the Alerts tool.
 - **Screens:** plugins return UI as data, which the app draws natively (`native/src/plugin_page.rs`). Text is drawn as text, never markup, and markdown is drawn by the app's own reader, with images only from the node's own `data:` URIs. An unknown node type shows a placeholder, so newer plugins still work.
@@ -52,7 +52,8 @@ The contract between Task Proxy and plugins is the plugin spec, versioned on its
 | 0.1.118 to 0.1.121 | 0.1.0, as `apiVersion: 1`, without reading `spec` |
 | The first release after 0.1.121 | 0.1.2 |
 | Later releases of the Tauri app | 0.1.3 |
-| The native app | 0.1.4 |
+| The native app's first release | 0.1.4 |
+| Later releases of the native app | 0.1.5 |
 
 To change what plugins can do:
 

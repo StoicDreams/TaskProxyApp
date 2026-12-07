@@ -1103,22 +1103,18 @@ impl Git {
             .as_ref()
             .and_then(|c| scripts.iter().position(|s| s == c))
             .map_or(0, |i| i + 1);
-        if crate::widgets::select_with(ui, "Run Before Commit", &mut at, &labels, &["xmark"], fabric_ui::TileSelect { titles: Some(&titles), ..Default::default() }).changed() {
-            let script = if at == 0 {
-                String::new()
-            } else {
-                scripts[at - 1].clone()
-            };
-            self.choose_script(Some(script.clone()));
-            self.set_before_commit(Some(&script), None);
-        }
-        let Some((_, Some(params))) = self.tabs.script.clone() else {
-            return;
+        // The script's choice just after its label, about 20 characters wide, and its parameters after it on the row
+        let params = match &self.tabs.script {
+            Some((_, Some(params))) => Some(params.clone()),
+            _ => None,
         };
         let mut values = self.before_commit_values();
         let mut changed = false;
+        let mut picked = false;
         ui.horizontal_wrapped(|ui| {
-            for param in &params {
+            let look = fabric_ui::TileSelect { titles: Some(&titles), width_chars: Some(20.0), ..Default::default() };
+            picked = crate::widgets::select_with(ui, "Run Before Commit", &mut at, &labels, &["xmark"], look).changed();
+            for param in params.iter().flatten() {
                 let label = if param.mandatory {
                     format!("{} (required)", param.name)
                 } else {
@@ -1159,6 +1155,16 @@ impl Git {
                 }
             }
         });
+        if picked {
+            let script = if at == 0 {
+                String::new()
+            } else {
+                scripts[at - 1].clone()
+            };
+            self.choose_script(Some(script.clone()));
+            self.set_before_commit(Some(&script), None);
+            return;
+        }
         if changed {
             self.set_before_commit(None, Some(values));
         }

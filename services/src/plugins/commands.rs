@@ -305,15 +305,19 @@ fn text_value(value: &Value) -> Option<String> {
 
 /// The declared variables' values: a project variable first, then a global one, then the plugin's own settings.
 /// Variables let a project override a setting, such as using another Jira site.
+/// The open project's values, which a plugin's declared variables are looked for in first.
+fn open_values(app: &AppCtx) -> HashMap<String, Value> {
+    get_state_data::<ProjectData>(app)
+        .map(|data| data.data)
+        .unwrap_or_default()
+}
+
 fn declared_variables(
-    app: &AppCtx,
+    project: &HashMap<String, Value>,
     manifest: &PluginManifest,
     settings: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     // Not global variables: those would reach every project, and a plugin only reaches the projects set up for it.
-    let project = get_state_data::<ProjectData>(app)
-        .map(|data| data.data)
-        .unwrap_or_default();
     manifest
         .permissions
         .variables
@@ -333,10 +337,10 @@ fn declared_variables(
         .collect()
 }
 
-/// Whether the open project is set up for a plugin: it has every declared setting, from its sign-in or its own
-/// variables, or, for a plugin with no settings, it was turned on for this project.
+/// Whether a project (`project` its id, `values` its values) is set up for a plugin: it has every declared setting,
+/// from its sign-in or its own variables, or, for a plugin with no settings, it was turned on for this project.
 fn set_up_for_project(
-    app: &AppCtx,
+    values: &HashMap<String, Value>,
     manifest: &PluginManifest,
     settings: &PluginSettings,
     project: Option<&str>,
@@ -348,7 +352,7 @@ fn set_up_for_project(
     if declared.is_empty() {
         return settings.used_in.contains(project);
     }
-    let values = declared_variables(app, manifest, &settings.values(Some(project)));
+    let values = declared_variables(values, manifest, &settings.values(Some(project)));
     declared
         .iter()
         .all(|variable| values.contains_key(&variable.key))
@@ -388,28 +392,63 @@ impl AiSend for AppAi {
     }
 }
 
-/// Calls a plugin export with a fresh context, then saves its storage if it changed.
+/// A saved project a plugin call runs in when it isn't the open one, as Git Across Repos calls it: its folder, the repo
+/// in it the call is about (`""` for the project's own), and its saved values.
+#[derive(Clone)]
+pub(crate) struct Scope {
+    pub root: PathBuf,
+    pub repo: String,
+    pub values: Arc<HashMap<String, Value>>,
+}
+
+impl Scope {
+    /// The project's id, which its plugin settings are kept by.
+    fn id(&self) -> String {
+        get_hash_code(&self.root.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+/// Calls a plugin export in the open project.
 async fn run(app: &AppCtx, id: &str, export: &'static str, input: Value) -> Result<Value, String> {
+    run_in(app, id, export, input, None).await
+}
+
+/// Calls a plugin export with a fresh context, in the open project or the one `scope` names, then saves its storage if
+/// it changed.
+async fn run_in(app: &AppCtx, id: &str, export: &'static str, input: Value, scope: Option<Scope>) -> Result<Value, String> {
     let registry = registry(app)?;
     let installed = registry.enabled(id)?;
     let manifest = registry.manifest(&installed)?;
     let store = plugin_store(app, id).await?;
     let settings = read_settings(app, id).await?;
-    let project = current_project(app);
-    if !set_up_for_project(app, &manifest, &settings, project.as_deref()) {
+    let (project, values) = match &scope {
+        Some(scope) => (Some(scope.id()), scope.values.as_ref().clone()),
+        None => (current_project(app), open_values(app)),
+    };
+    if !set_up_for_project(&values, &manifest, &settings, project.as_deref()) {
         return Err(format!(
             "{} is not set up for this project. Set it up in the Plugins drawer.",
             manifest.name
         ));
     }
-    let variables = declared_variables(app, &manifest, &settings.values(project.as_deref()));
+    let variables = declared_variables(&values, &manifest, &settings.values(project.as_deref()));
     let app_handle = app.clone();
     let context_store = store.clone();
     // Compiling a plugin the first time it is used takes a while, so it is done on a blocking thread too, not on
     // one of the async workers every other command shares.
     let result = task::spawn_blocking(move || {
         let compiled = compiled(&registry, &installed)?;
-        let (project_root, repo_path, selected_repo) = project_and_repo(&app_handle);
+        let (project_root, repo_path, selected_repo) = match scope {
+            Some(scope) => {
+                let repo = if scope.repo.is_empty() {
+                    scope.root.clone()
+                } else {
+                    scope.root.join(safe_relative_path(&scope.repo)?)
+                };
+                (Some(scope.root), Some(repo), Some(scope.repo))
+            }
+            None => project_and_repo(&app_handle),
+        };
         let context = Arc::new(CallContext {
             manifest,
             variables,
@@ -444,7 +483,7 @@ pub(crate) async fn plugin_list(app_handle: AppCtx) -> Result<Vec<PluginInfo>, S
             && let Ok(settings) = read_settings(&app_handle, &plugin.id).await
         {
             plugin.configured =
-                set_up_for_project(&app_handle, manifest, &settings, project.as_deref());
+                set_up_for_project(&open_values(&app_handle), manifest, &settings, project.as_deref());
             plugin.sign_ins = settings.sign_ins.len();
         }
         list.push(plugin);
@@ -645,7 +684,7 @@ async fn plugin_set_up(app: &AppCtx, manifest: &PluginManifest) -> bool {
     let Ok(settings) = read_settings(app, &manifest.id).await else {
         return false;
     };
-    set_up_for_project(app, manifest, &settings, current_project(app).as_deref())
+    set_up_for_project(&open_values(app), manifest, &settings, current_project(app).as_deref())
 }
 
 /// Turns a plugin with no settings on or off for the open project. A plugin with settings is set up by entering
@@ -810,6 +849,52 @@ pub(crate) async fn plugin_file_notes(app_handle: AppCtx, repo: String, path: St
         }
     }
     Ok(json!({ "input": input, "notes": notes }))
+}
+
+/// Opens a pull request through a plugin that contributes `pullRequests` (spec 0.1.5), from the repo `repo` of the
+/// saved project at `root` (its saved values `values`, or None for the open project's), which need not be the one
+/// open. `request` is the export's input without `repo`: `{branch, base, title, body, draft}`. Answers the plugin's
+/// `{number, title, url, existing}`. A recording's plugins answer `{ "openPull": input, "project": root }`, with an
+/// `error` field for a refusal.
+pub(crate) async fn open_pull_in(
+    app: &AppCtx,
+    plugin: &str,
+    root: &Path,
+    repo: &str,
+    values: Option<Arc<HashMap<String, Value>>>,
+    request: Value,
+) -> Result<Value, String> {
+    let repo = repo.replace('\\', "/");
+    if !repo.is_empty() {
+        safe_relative_path(&repo)?;
+    }
+    let mut input = request;
+    input["repo"] = json!(repo);
+    if let Some(shown) = shown(app) {
+        let contributes = shown
+            .list
+            .iter()
+            .any(|p| p.id == plugin && p.manifest.as_ref().is_some_and(|m| m.contributes("pullRequests")));
+        if !contributes {
+            return Err(format!("{} doesn't open pull requests.", plugin));
+        }
+        let answer = (shown.action)(plugin, &json!({ "openPull": input, "project": root.to_string_lossy() }));
+        return match answer.get("error").and_then(Value::as_str) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(answer),
+        };
+    }
+    let registry = registry(app)?;
+    let manifest = registry.manifest(&registry.enabled(plugin)?)?;
+    if !manifest.contributes("pullRequests") {
+        return Err(format!("{} doesn't open pull requests.", manifest.name));
+    }
+    let values = match values {
+        Some(values) => values,
+        None => Arc::new(open_values(app)),
+    };
+    let scope = Scope { root: root.to_path_buf(), repo, values };
+    run_in(app, plugin, "open_pull", input, Some(scope)).await
 }
 
 /// `message` with `line` added as its last line, or None when it already has that line.
@@ -1021,6 +1106,40 @@ mod tests {
         let answer = plugin_file_notes(app.clone(), String::new(), String::from("src\\main.rs")).await.unwrap();
         assert_eq!(answer, json!({ "input": { "repo": "", "branch": "feature", "path": "src/main.rs" }, "notes": [] }));
         assert!(plugin_file_notes(app.clone(), String::from("../other"), String::from("a")).await.is_err());
+    }
+
+    /// A call for Git Across Repos runs in the project it names, not the open one: its repo's branch, its own values,
+    /// and only when that project is set up for the plugin. A plugin that doesn't contribute `pullRequests` is never
+    /// asked to open one.
+    #[tokio::test]
+    async fn a_plugin_call_in_another_project_sees_that_projects_branch_and_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        open_project(&app, dir.path()).await;
+        let other = dir.path().join("other");
+        git2::Repository::init(&other).unwrap().set_head("refs/heads/feature-b").unwrap();
+        let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+        manifest["id"] = json!("scoped-test");
+        let registry = registry(&app).unwrap();
+        registry.install(&manifest.to_string(), runtime::tests::TEST_WASM, false).unwrap();
+        let values = Arc::new(HashMap::from([
+            (String::from("test_site"), json!("b-site")),
+            (String::from("test_token"), json!("b-token")),
+        ]));
+        let scope = Scope { root: other.clone(), repo: String::new(), values: values.clone() };
+        let call = |op: &str| json!({ "page": "home", "pageParams": {}, "action": "call", "params": { "op": op, "key": "test_site" } });
+        let shown = |answer: Value| answer["ui"]["text"].as_str().unwrap_or_default().to_string();
+        let branch = run_in(&app, "scoped-test", "action", call("branch"), Some(scope.clone())).await.unwrap();
+        assert_eq!(shown(branch), "ok: \"feature-b\"");
+        let site = run_in(&app, "scoped-test", "action", call("var"), Some(scope.clone())).await.unwrap();
+        assert_eq!(shown(site), "ok: \"b-site\"");
+        // The open project has no values for it, so it isn't set up there
+        assert!(run(&app, "scoped-test", "action", call("branch")).await.unwrap_err().contains("is not set up"));
+        let bare = Scope { values: Arc::default(), ..scope };
+        assert!(run_in(&app, "scoped-test", "action", call("branch"), Some(bare)).await.unwrap_err().contains("is not set up"));
+        let refused = open_pull_in(&app, "scoped-test", &other, "", Some(values), json!({ "branch": "feature-b" })).await;
+        assert_eq!(refused.unwrap_err(), "Test Plugin doesn't open pull requests.");
+        assert!(open_pull_in(&app, "scoped-test", &other, "../up", None, json!({})).await.is_err());
     }
 }
 

@@ -28,6 +28,8 @@ pub(crate) fn allowed(level: Level, cmd: &str) -> Result<Level, String> {
         Some(Access::Desktop) => return Err(String::from("Only the desktop can do that.")),
         Some(Access::Browser(needed)) => needed,
         Some(Access::BrowserOnly) => Level::View,
+        // (Asked for by another computer, which `dispatch` checks is approved for sync, never at a level)
+        Some(Access::Sync) => return Err(String::from("Only your other computers approved for sync can do that.")),
     };
     if level < needed {
         return Err(format!(
@@ -96,7 +98,12 @@ pub(crate) async fn dispatch(
     if !via.is_empty() {
         check_via(via, own_key(app).as_deref())?;
     }
-    allowed(caller.level, cmd)?;
+    // Sync is the one thing a computer may ask for at any level, when it is approved for sync here.
+    if crate::commands::access(cmd) == Some(Access::Sync) {
+        super::variable_sync::require_sync_computer(app, &caller.key)?;
+    } else {
+        allowed(caller.level, cmd)?;
+    }
     let args = Args::new(args)?;
     with_origin(via.to_vec(), crate::commands::from_browser(app, caller, cmd, args)).await
 }
@@ -273,7 +280,7 @@ mod tests {
             .filter_map(|(name, access)| match access {
                 Access::Browser(level) => Some((*name, *level)),
                 Access::BrowserOnly => Some((*name, Level::View)),
-                Access::Desktop => None,
+                Access::Desktop | Access::Sync => None,
             })
             .collect()
     }
@@ -367,9 +374,19 @@ mod tests {
             "peer_list",
             "peer_connect",
             "peer_request",
+            // Which variables sync, with which computers, and their values in a conflict.
+            "sync_status",
+            "sync_set",
+            "sync_computer",
+            "sync_resolve",
+            "sync_link",
+            "sync_now",
         ] {
             assert!(desktop_only().contains(&name), "{}", name);
         }
+        // Synced values go only to computers approved for sync, never to a browser at any level.
+        assert_eq!(crate::commands::access("sync_exchange"), Some(Access::Sync));
+        assert!(!browser_commands().iter().any(|(name, _)| *name == "sync_exchange"));
     }
 
     /// Commands that return app or project data, which carries variable values, and redact it.
@@ -422,6 +439,17 @@ mod tests {
         "commit_jobs",
         "page_script_preview",
         "get_git_changes",
+        // Git Across Repos: statuses, branches, the files a project always leaves out, its Run Before Commit script and
+        // the values chosen for its parameters (never a variable's), and each project's result.
+        "repos_status",
+        "repos_details",
+        "repos_pull",
+        "repos_push",
+        "repos_pull_requests",
+        "repos_branch",
+        "repos_commit",
+        "repos_script",
+        "repos_cancel",
         "get_project_git_status",
         "get_git_repo_status",
         "get_project_ci_status",

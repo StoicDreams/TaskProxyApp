@@ -20,9 +20,9 @@ mod assist;
 #[path = "files_preview.rs"]
 pub mod preview;
 #[path = "files_sound.rs"]
-mod sound;
+pub mod sound;
 #[path = "files_video.rs"]
-mod video;
+pub mod video;
 use ai_write::AiModel;
 
 /// How long typing pauses before drafts are kept in the project's data, as the web Files waits.
@@ -1701,6 +1701,39 @@ impl Files {
     }
 }
 
+/// Files' open tabs (`_explorer`) with `path` opened and shown, the folders holding it open in the tree, as the web
+/// app's Open in Files leaves them.
+pub fn explorer_opening(explorer: Value, path: &str) -> Value {
+    let mut explorer = if explorer.is_object() { explorer } else { json!({}) };
+    let mut open: Vec<Value> = explorer["open"].as_array().cloned().unwrap_or_default();
+    if !open.iter().any(|p| p.as_str() == Some(path)) {
+        open.push(Value::String(path.to_string()));
+    }
+    let mut expanded: BTreeSet<String> = explorer["expanded"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
+    let mut dir = path;
+    while let Some((parent, _)) = dir.rsplit_once('/') {
+        expanded.insert(parent.to_string());
+        dir = parent;
+    }
+    explorer["open"] = Value::Array(open);
+    explorer["active"] = Value::String(path.to_string());
+    explorer["expanded"] = json!(expanded);
+    explorer
+}
+
+/// Opens `path` (a file of the open project) in Files: kept in the project's `_explorer`, which Files follows.
+pub fn open_in_files(app: &AppCtx, path: &str) {
+    let Some(project) = taskproxy::shell_view::open_project(app) else { return };
+    let explorer = taskproxy::shell_view::project_value(app, "_explorer").map(|(_, v)| v).unwrap_or(Value::Null);
+    let patch = json!({ "id": project.id, "patch": { "set": { "_explorer": explorer_opening(explorer, path) } }, "screen": "native-open-in-files" });
+    let app = app.clone();
+    taskproxy::app::spawn(async move {
+        if let Ok(args) = Args::new(patch) {
+            let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
+        }
+    });
+}
+
 /// `path` as it is once `from` is renamed to `to`: itself, or what's inside it.
 fn renamed(path: &str, from: &str, to: &str) -> Option<String> {
     if path == from {
@@ -1844,6 +1877,13 @@ impl Files {
             fabric_ui::Key::Z,
         ) {
             self.toggle_wrap();
+        }
+        // Ctrl+S (Cmd+S on macOS) saves the file shown wherever focus is in Files, as its editor's own does (2026-12-06:
+        // only the editor took it, so with focus in the tree or a bar it did nothing)
+        if ui.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S)
+            && let Some(at) = self.active.filter(|at| self.tabs.get(*at).is_some_and(|tab| tab.dirty))
+        {
+            self.save(at, false);
         }
         // Ctrl+Shift+F searches every file, for the editor's selection when there is one.
         if ui.shortcut(
@@ -2841,6 +2881,36 @@ mod tests {
         until(&files, &mut harness, |files| !files.tabs[0].dirty).await;
         let written = std::fs::read_to_string(dir.path().join("repo/README.md")).unwrap();
         assert_eq!(written, "# Repo\r\n\r\nMore words.\r\n");
+    }
+
+    /// Ctrl+S saves the file shown with focus anywhere in Files, not only in its editor (2026-12-06: with focus in the
+    /// tree or a bar it did nothing).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ctrl_s_saves_the_file_shown_with_focus_outside_its_editor() {
+        let (app, dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/main.rs");
+        until(&files, &mut harness, |files| files.tabs.first().is_some_and(|tab| tab.editor.is_some())).await;
+        {
+            let mut files = files.borrow_mut();
+            files.tabs[0].editor.as_mut().unwrap().set_text("// saved by keys\n");
+            files.tabs[0].dirty = true;
+        }
+        harness.step();
+        assert!(harness.focused().is_none(), "focus isn't in the editor");
+        harness.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S);
+        until(&files, &mut harness, |files| !files.tabs[0].dirty).await;
+        assert_eq!(std::fs::read_to_string(dir.path().join("repo/src/main.rs")).unwrap(), "// saved by keys\n");
+    }
+
+    /// Open in Files (from a page's picture, or the Git Controller) opens the file in a tab, shown, its folders open.
+    #[test]
+    fn opening_a_file_in_files_adds_its_tab_and_opens_its_folders() {
+        let explorer = explorer_opening(json!({ "open": ["a.txt"], "expanded": ["src"] }), ".taskproxy/media/a.webm");
+        assert_eq!(explorer["open"], json!(["a.txt", ".taskproxy/media/a.webm"]));
+        assert_eq!(explorer["active"], json!(".taskproxy/media/a.webm"));
+        assert_eq!(explorer["expanded"], json!([".taskproxy", ".taskproxy/media", "src"]));
+        assert_eq!(explorer_opening(Value::Null, "b.md")["open"], json!(["b.md"]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

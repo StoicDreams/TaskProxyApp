@@ -346,6 +346,8 @@ async fn connect(
                     peer.state = State::Connected { level };
                 }
                 changed(app, None);
+                // Synced variables catch up with it, when it is approved for sync.
+                super::variable_sync::peer_ready(app, desktop_id);
                 return;
             }
         }
@@ -358,6 +360,10 @@ fn start_link(app: &AppCtx, desktop_id: &str, generation: u64, offerer: client::
     Link::start(
         offerer,
         move |event, payload| {
+            if event == super::variable_sync::AVAILABLE {
+                super::variable_sync::peer_ready(&events_app, &events_peer);
+                return;
+            }
             crate::events::send(
                 &events_app,
                 EVENT,
