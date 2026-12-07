@@ -6639,7 +6639,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taskproxy"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -6685,7 +6685,7 @@ dependencies = [
 
 [[package]]
 name = "taskproxy-native"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",

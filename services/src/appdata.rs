@@ -14,32 +14,33 @@ const UNREADABLE_SUFFIX: &str = ".unreadable";
 
 static MEMORY_PASSPHRASE: Mutex<Option<String>> = Mutex::new(None);
 
-/// Set once a process keeps its key in memory only (`use_memory_passphrase`): from then on the keychain is never read,
-/// so a key forgotten (`forget_memory_passphrase`) reads as there being none.
+/// Set once a test or recording forgot the key (`forget_memory_passphrase`), so the process has none, as on a first
+/// run; until then it has the throwaway key (see `memory_only`).
 #[cfg(feature = "test-support")]
-static MEMORY_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FORGOTTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The one key a test process uses. Every test shares it, since the key is the whole process's: tests that each set
 /// a key of their own would change it under one another while they run at the same time.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) const THROWAWAY_KEY: &str = "task-proxy-throwaway-key-not-a-secret";
 
-/// Whether this process keeps its key in memory only and never reaches the OS keychain: always in this crate's own
-/// tests (so they act the same on a computer with a keychain as on CI, which has none), and once a test or a recording
-/// of another crate asked for it.
+/// Whether this process keeps its key in memory only and never reaches the OS keychain: in this crate's own tests, and
+/// whenever `test-support` is on (other crates' tests, snapshots and recordings), so tests act the same on a computer
+/// with a keychain as on CI, which has none. Those start with the throwaway key (`kept_key`).
 fn memory_only() -> bool {
-    #[cfg(test)]
-    return true;
-    #[cfg(all(not(test), feature = "test-support"))]
-    return MEMORY_ONLY.load(std::sync::atomic::Ordering::SeqCst);
-    #[cfg(all(not(test), not(feature = "test-support")))]
-    false
+    cfg!(any(test, feature = "test-support"))
+}
+
+/// The key a memory-only process has: the one kept, else the throwaway key unless it was forgotten.
+#[cfg(any(test, feature = "test-support"))]
+fn kept_key(cache: &Option<String>, forgotten: bool) -> Option<String> {
+    cache.clone().or_else(|| (!forgotten).then(|| String::from(THROWAWAY_KEY)))
 }
 
 /// Uses `key` as this process's security key, as if read from the keychain: see `shell_view::testing`.
 #[cfg(feature = "test-support")]
 pub(crate) fn use_memory_passphrase(key: &str) {
-    MEMORY_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    FORGOTTEN.store(false, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut cache) = MEMORY_PASSPHRASE.lock() {
         *cache = Some(key.to_string());
     }
@@ -48,7 +49,7 @@ pub(crate) fn use_memory_passphrase(key: &str) {
 /// Forgets a key kept in memory only, so the process has no security key (a first run), the keychain still unread.
 #[cfg(feature = "test-support")]
 pub(crate) fn forget_memory_passphrase() {
-    MEMORY_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    FORGOTTEN.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut cache) = MEMORY_PASSPHRASE.lock() {
         *cache = None;
     }
@@ -195,6 +196,10 @@ fn get_passphrase() -> Result<SecretString, String> {
         let mut cache = MEMORY_PASSPHRASE
             .lock()
             .map_err(|_| "Failed to lock passphrase cache")?;
+        #[cfg(feature = "test-support")]
+        if let Some(key) = kept_key(&cache, FORGOTTEN.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Ok(SecretString::from(key));
+        }
         passphrase_from(&mut cache, memory_only(), keychain_password)
     }
 }
@@ -558,6 +563,16 @@ mod tests {
 
     /// This crate's tests never reach the keychain, so a test that saves acts the same here as on CI, which has none,
     /// and every test shares one key, so one test's key never changes under another's.
+    /// With `test-support` (another crate's tests, snapshots, recordings), the process starts with the throwaway key
+    /// rather than reading the keychain, keeps a key it was given, and has none once one was forgotten (a first run).
+    /// (2026-12-07: native Settings tests read this computer's keychain, so they passed here and failed on CI.)
+    #[test]
+    fn a_test_support_process_starts_with_the_throwaway_key() {
+        assert_eq!(kept_key(&None, false).as_deref(), Some(THROWAWAY_KEY));
+        assert_eq!(kept_key(&Some(String::from("given")), false).as_deref(), Some("given"));
+        assert_eq!(kept_key(&None, true), None);
+    }
+
     #[test]
     fn tests_share_one_key_and_never_reach_the_keychain() {
         assert!(memory_only());
