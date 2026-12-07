@@ -2,7 +2,7 @@
 
 <webui-quote theme="primary">
 
-Last updated December 4, 2026. This notice covers the Task Proxy app, made by Stoic Dreams LLC. Task Proxy works on your own computer: your projects, pages, scripts, and secrets stay there, and nothing is sent anywhere unless a feature you use needs it, as described below. The website www.taskproxy.com and Stoic Dreams' other sites are covered by their own privacy notice.
+Last updated December 6, 2026. This notice covers the Task Proxy app, made by Stoic Dreams LLC. Task Proxy works on your own computer: your projects, pages, scripts, and secrets stay there, and nothing is sent anywhere unless a feature you use needs it, as described below. The website www.taskproxy.com and Stoic Dreams' other sites are covered by their own privacy notice.
 
 </webui-quote>
 
@@ -28,7 +28,7 @@ Task Proxy has no analytics, advertising, or tracking, and it doesn't report how
 - **Plugins:** a plugin you install can reach only the services it lists, such as Jira for the Jira plugin, with the settings you give it for a project.
 - **Your Stoic Dreams account:** signing in is optional. When you sign in, Task Proxy keeps the session in your operating system's credential manager and learns only your account's id and name, never your email address.
 - **Feedback:** a message you send with Feedback goes to Stoic Dreams, with your account when you're signed in.
-- **Remote Connections:** when you turn it on, your computer is listed under your Stoic Dreams account, and our service (api.myfi.ws) passes the first signed messages between it and a browser you approve. Everything after that goes directly between your computer and that browser, encrypted. The list of browsers you approved and the log of what they did are kept only on your computer.
+- **Remote Connections:** when you turn it on, your computer is listed under your Stoic Dreams account, and our service (api.myfi.ws) passes the first signed messages between it and a browser, or another of your computers, that you approve. Everything after that goes directly between the two, encrypted. The list of browsers and computers you approved, the keys of the computers you connected to, and the log of what they did are kept only on your computer.
 - **Updates and downloads:** Task Proxy loads icons and parts of its screens from cdn.myfi.ws, and checks there for new versions of itself, its plugins, and its language packs when you ask, or every six hours with automatic checks on. These requests say what is asked for, and, as with any request, the server sees your computer's network address. They carry nothing about you or your projects.
 - **Websites you open:** a website a page shows, or a link you follow, is visited as a browser would visit it.
 

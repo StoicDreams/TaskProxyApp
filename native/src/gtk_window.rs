@@ -60,6 +60,10 @@ pub fn run(
     shell.borrow_mut().core.start();
     // (The tray icon shows the window and closes it through these)
     shell.borrow_mut().window = Some(ui.clone());
+    // The screen saver: shown when asked, and asked by its watcher when this computer is idle
+    crate::screen_saver::attach(ui.clone());
+    crate::screen_saver::watch(app.clone());
+    let saver: Rc<RefCell<crate::gtk_saver::GtkSaver>> = Rc::default();
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("Task Proxy");
@@ -279,11 +283,13 @@ pub fn run(
     // What the services, the page and the shell ask the window for.
     let drain = {
         let sync_views = sync_views.clone();
-        let (window, header, nav, favorites) = (
+        let (window, header, nav, favorites, saver, app) = (
             window.clone(),
             header.clone(),
             nav.clone(),
             favorites.clone(),
+            saver.clone(),
+            app.clone(),
         );
         move || {
             let mut redraw = false;
@@ -295,6 +301,8 @@ pub fn run(
                     UiMessage::Show => window.present(),
                     // (As the close button does: saving first)
                     UiMessage::CloseRequested => window.close(),
+                    UiMessage::ScreenSaver(true) => crate::gtk_saver::show(&saver, &app),
+                    UiMessage::ScreenSaver(false) => crate::gtk_saver::hide(&saver),
                 }
             }
             if redraw {
@@ -322,6 +330,17 @@ pub fn run(
         });
     }
     DRAIN.with(|slot| *slot.borrow_mut() = Some(Box::new(drain)));
+    // This computer is in use while its window has input, for the screen saver where the system can't say
+    for area in [&header, &nav, &favorites, &terminals, &native_page] {
+        area.widget().connect_event(|_, event| {
+            use gtk::gdk::EventType as E;
+            if matches!(event.event_type(), E::KeyPress | E::ButtonPress | E::Scroll | E::MotionNotify | E::TouchBegin) {
+                crate::screen_saver::local_input();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    window.connect_is_active_notify(|window| crate::screen_saver::focus_changed(window.is_active()));
 
     window.connect_delete_event({
         let (app, ui, shell) = (app.clone(), ui.clone(), shell.clone());

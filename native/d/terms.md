@@ -2,7 +2,7 @@
 
 <webui-quote theme="primary">
 
-Last updated December 4, 2026. These terms are for the Task Proxy app, made by Stoic Dreams LLC. The website www.taskproxy.com, your Stoic Dreams account, and Stoic Dreams' other sites and services are covered by their own terms.
+Last updated December 6, 2026. These terms are for the Task Proxy app, made by Stoic Dreams LLC. The website www.taskproxy.com, your Stoic Dreams account, and Stoic Dreams' other sites and services are covered by their own terms.
 
 </webui-quote>
 
@@ -33,7 +33,7 @@ Your projects, pages, scripts, and settings are yours. Task Proxy works on your 
 - **Scripts** run with your permissions, and can change or delete files, use your credentials, and reach other computers. Task Proxy asks before it first runs scripts from a project; run only scripts from projects you trust.
 - **AI drafts** are suggestions that can be wrong. Check each one before you save, commit, or run it. The AI providers you set up have their own terms, which apply to what you send them.
 - **Plugins and language packs** you install may come from others, and reach only what they say they need. Their makers' terms apply to them and to the services they connect to.
-- **Remote Connections** lets the browsers you approve use Task Proxy on your computer at the level you give each one. Approve only browsers you know, and remove any you no longer use.
+- **Remote Connections** lets the browsers and computers you approve use Task Proxy on your computer at the level you give each one. Approve only browsers and computers you know, and remove any you no longer use.
 - **Secrets** are encrypted on your computer with a security key you control. Keep a copy of your key somewhere safe: without it, your encrypted data can't be read, and we can't recover it.
 
 </webui-page-segment>

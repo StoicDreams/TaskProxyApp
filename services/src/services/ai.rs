@@ -191,6 +191,27 @@ impl std::fmt::Debug for Reach {
     }
 }
 
+/// A draft another computer writes, cancelled there when it's dropped here before that computer answered: cancelled
+/// here, or given up waiting for.
+struct CancelThere {
+    app: AppCtx,
+    peer: String,
+    request_id: String,
+    answered: bool,
+}
+
+impl Drop for CancelThere {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        let (app, peer, request_id) = (self.app.clone(), self.peer.clone(), std::mem::take(&mut self.request_id));
+        crate::app::spawn(async move {
+            let _ = crate::remote::peers::peer_request(&app, &peer, "ai_cancel", serde_json::json!({ "requestId": request_id })).await;
+        });
+    }
+}
+
 /// What another computer's `ai_write` is sent to write with as it is: the system and user messages this computer made.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1751,16 +1772,19 @@ async fn complete(
         // Another computer writes it with its own provider, as its ai_write: what it's sent is written here.
         ProviderKind::Computer => {
             let app = provider.reach.0.clone().ok_or_else(|| format!("{} can't be reached from here.", provider.name))?;
+            // An id of its own there, so a cancel here, or giving up waiting, cancels it there too
+            let there = Uuid::new_v4().to_string();
             let request = serde_json::json!({ "request": {
-                "requestId": "",
+                "requestId": there,
                 "integration": "files",
                 "model": { "provider": provider.computer_provider, "model": model },
                 "prepared": { "system": system, "user": user },
             } });
+            let mut cancel = CancelThere { app: app.clone(), peer: provider.computer.clone(), request_id: there, answered: false };
             let asked = crate::remote::peers::peer_request(&app, &provider.computer, "ai_write", request);
-            let reply = tokio::time::timeout(timeout, asked)
-                .await
-                .map_err(|_| format!("{} took too long to answer.", provider.name))??;
+            let reply = tokio::time::timeout(timeout, asked).await;
+            cancel.answered = reply.is_ok();
+            let reply = reply.map_err(|_| format!("{} took too long to answer.", provider.name))??;
             reply.as_str().map(str::to_string).ok_or_else(|| format!("{} answered without any text.", provider.name))?
         }
         ProviderKind::Command => {
@@ -3143,7 +3167,6 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn another_computers_provider_lists_its_models_and_writes_through_it() {
-        crate::appdata::use_memory_passphrase("ai-peer-test-key-not-a-secret");
         let dir = tempfile::tempdir().unwrap();
         let (app, _host) = crate::app::tests::test_app(dir.path());
         app.state::<crate::remote::Remote>().store.lock().unwrap().enabled = true;
@@ -3183,11 +3206,89 @@ mod tests {
         assert!(!args["request"]["prepared"]["system"].as_str().unwrap().is_empty());
     }
 
+    /// Cancelling a draft written by another computer's provider cancels it there too, by the id it was sent with
+    /// (2026-12-06: only this computer's side stopped, and the other computer went on writing it).
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_another_computers_draft_cancels_it_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        // The other computer writes until its draft is cancelled (or the test ends, `Release`)
+        let (stop, writing) = std::sync::mpsc::channel::<()>();
+        let stop = Arc::new(std::sync::Mutex::new(Some(stop)));
+        struct Release(Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().take();
+            }
+        }
+        let _release = Release(stop.clone());
+        let writing = std::sync::Mutex::new(writing);
+        let kept = sent.clone();
+        crate::remote::peers::play(&app, "d1", "Studio", crate::remote::browsers::Level::Work, Arc::new(move |cmd, args| {
+            kept.lock().unwrap().push((cmd.to_string(), args.clone()));
+            match cmd {
+                "ai_write" => {
+                    let _ = writing.lock().unwrap().recv();
+                    Err(String::from(CANCELLED))
+                }
+                "ai_cancel" => {
+                    stop.lock().unwrap().take();
+                    Ok(serde_json::json!(true))
+                }
+                _ => Ok(Value::Null),
+            }
+        }))
+        .unwrap();
+        crate::remote::peers::peer_connect(app.clone(), String::from("d1")).await.unwrap();
+        let saved = ai_save_settings(app.clone(), SettingsUpdate { providers: vec![ProviderUpdate {
+            name: "Studio's Ollama".into(), kind: ProviderKind::Computer, computer: "d1".into(), computer_provider: "p-b".into(),
+            models: Some(vec![AiModel { id: "qwen".into(), name: String::new() }]), ..Default::default()
+        }] })
+        .await
+        .unwrap();
+        let request = WriteRequest {
+            request_id: String::from("draft-1"),
+            integration: "files".into(),
+            model: ModelChoice { provider: saved.providers[0].id.clone(), model: "qwen".into() },
+            request: "Write a README".into(),
+            ..Default::default()
+        };
+        let drafting = app.clone();
+        let draft = tokio::spawn(async move { ai_write(drafting.clone(), drafting.state(), request).await });
+        let asked = |sent: &std::sync::Mutex<Vec<(String, Value)>>, cmd: &str| sent.lock().unwrap().iter().find(|(c, _)| c == cmd).map(|(_, args)| args.clone());
+        let written = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(args) = asked(&sent, "ai_write") {
+                    break args;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the draft was sent there");
+        let there = written["request"]["requestId"].as_str().unwrap_or_default().to_string();
+        assert!(!there.is_empty() && there != "draft-1", "sent with an id of its own there");
+        assert!(ai_cancel(String::from("draft-1")).await.unwrap());
+        assert_eq!(draft.await.unwrap().unwrap_err(), CANCELLED);
+        let cancel = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(args) = asked(&sent, "ai_cancel") {
+                    break args;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled there too");
+        assert_eq!(cancel, serde_json::json!({ "requestId": there }));
+    }
+
     /// What another computer made is written with as it is, by this computer's own provider.
     #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn a_prepared_request_is_sent_to_the_provider_as_it_came() {
-        crate::appdata::use_memory_passphrase("ai-prepared-test-key-not-a-secret");
         let dir = tempfile::tempdir().unwrap();
         let (app, _host) = crate::app::tests::test_app(dir.path());
         let (base, sent) = serve_once(200, r#"{"choices":[{"message":{"content":"Done."},"finish_reason":"stop"}]}"#).await;
@@ -3214,7 +3315,6 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn models_shown_for_a_recording_are_listed_without_asking_the_server() {
-        crate::appdata::use_memory_passphrase("ai-models-test-key-not-a-secret");
         let dir = tempfile::tempdir().unwrap();
         let (app, _host) = crate::app::tests::test_app(dir.path());
         let saved = ai_save_settings(app.clone(), SettingsUpdate { providers: vec![ProviderUpdate { id: String::new(), name: String::from("Ollama"), kind: ProviderKind::OpenAi, base_url: String::from("http://127.0.0.1:9/v1"), command: String::new(), api_key: None, models: None, hidden: Vec::new(), limits: None, ..Default::default() }] }).await.unwrap();

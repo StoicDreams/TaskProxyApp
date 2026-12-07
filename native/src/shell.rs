@@ -2591,7 +2591,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tools_drawer_is_read_back_docked_where_only_the_header_and_drawers_are_drawn() {
         // (The app's data read with a key of its own: never the OS keychain)
-        taskproxy::shell_view::testing::use_throwaway_key("ai-settings-test-key-not-a-secret");
+        taskproxy::shell_view::testing::use_throwaway_key();
         let (app, _dir) = app();
         let args = |value: serde_json::Value| taskproxy::commands::Args::new(value).unwrap();
         taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", args(serde_json::json!({}))).await.unwrap();
@@ -2635,7 +2635,7 @@ mod tests {
     /// UI's `dock-on-open`; read back closed, it opens docked.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_docked_drawer_closed_docks_again_when_it_opens_and_after_a_restart() {
-        taskproxy::shell_view::testing::use_throwaway_key("ai-settings-test-key-not-a-secret");
+        taskproxy::shell_view::testing::use_throwaway_key();
         let (app, _dir) = app();
         let args = |value: serde_json::Value| taskproxy::commands::Args::new(value).unwrap();
         taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", args(serde_json::json!({}))).await.unwrap();

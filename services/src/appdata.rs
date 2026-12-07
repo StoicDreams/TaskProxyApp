@@ -19,6 +19,23 @@ static MEMORY_PASSPHRASE: Mutex<Option<String>> = Mutex::new(None);
 #[cfg(feature = "test-support")]
 static MEMORY_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The one key a test process uses. Every test shares it, since the key is the whole process's: tests that each set
+/// a key of their own would change it under one another while they run at the same time.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const THROWAWAY_KEY: &str = "task-proxy-throwaway-key-not-a-secret";
+
+/// Whether this process keeps its key in memory only and never reaches the OS keychain: always in this crate's own
+/// tests (so they act the same on a computer with a keychain as on CI, which has none), and once a test or a recording
+/// of another crate asked for it.
+fn memory_only() -> bool {
+    #[cfg(test)]
+    return true;
+    #[cfg(all(not(test), feature = "test-support"))]
+    return MEMORY_ONLY.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(all(not(test), not(feature = "test-support")))]
+    false
+}
+
 /// Uses `key` as this process's security key, as if read from the keychain: see `shell_view::testing`.
 #[cfg(feature = "test-support")]
 pub(crate) fn use_memory_passphrase(key: &str) {
@@ -138,11 +155,13 @@ pub(crate) async fn set_securitykey(
 
 pub(crate) async fn delete_securitykey() -> Result<String, String> {
     let result = task::spawn_blocking(move || {
-        let entry = Entry::new(KEYCHAIN_SERVICE_NAME, KEYCHAIN_USERNAME)
-            .map_err(|e| format!("Failed to create keychain entry: {:?}", e))?;
-        entry
-            .delete_credential()
-            .map_err(|e| format!("Failed to delete security key from keychain: {:?}", e))?;
+        if !memory_only() {
+            let entry = Entry::new(KEYCHAIN_SERVICE_NAME, KEYCHAIN_USERNAME)
+                .map_err(|e| format!("Failed to create keychain entry: {:?}", e))?;
+            entry
+                .delete_credential()
+                .map_err(|e| format!("Failed to delete security key from keychain: {:?}", e))?;
+        }
         if let Ok(mut cache) = MEMORY_PASSPHRASE.lock() {
             *cache = None;
         }
@@ -168,28 +187,42 @@ pub(crate) fn get_state_data<T: Clone + Send + Sync + 'static>(
 
 /// Get encryption passphrase from the keychain
 fn get_passphrase() -> Result<SecretString, String> {
-    let mut cache = MEMORY_PASSPHRASE
-        .lock()
-        .map_err(|_| "Failed to lock passphrase cache")?;
+    // This crate's tests share one key and never read the keychain (see `memory_only`).
+    #[cfg(test)]
+    return Ok(SecretString::from(THROWAWAY_KEY));
+    #[cfg(not(test))]
+    {
+        let mut cache = MEMORY_PASSPHRASE
+            .lock()
+            .map_err(|_| "Failed to lock passphrase cache")?;
+        passphrase_from(&mut cache, memory_only(), keychain_password)
+    }
+}
+
+/// The key: the one kept in memory, else, unless this process keeps its key in memory only, the keychain's, which is
+/// then kept in memory.
+fn passphrase_from(
+    cache: &mut Option<String>,
+    memory_only: bool,
+    keychain: impl FnOnce() -> Result<String, String>,
+) -> Result<SecretString, String> {
     if let Some(cached_pass) = cache.as_ref() {
         return Ok(SecretString::from(cached_pass.clone()));
     }
-    #[cfg(feature = "test-support")]
-    if MEMORY_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
+    if memory_only {
         return Err(String::from("No security key: this process keeps its key in memory only."));
     }
-    let entry = Entry::new(KEYCHAIN_SERVICE_NAME, KEYCHAIN_USERNAME)
-        .map_err(|e| format!("Failed to create keychain entry: {:?}", e))?;
-    match entry.get_password() {
-        Ok(password) => {
-            *cache = Some(password.clone());
-            Ok(SecretString::from(password))
-        }
-        Err(e) => Err(format!(
-            "Failed to retrieve security key from keychain: {:?}",
-            e
-        )),
-    }
+    let password = keychain()?;
+    *cache = Some(password.clone());
+    Ok(SecretString::from(password))
+}
+
+#[cfg(not(test))]
+fn keychain_password() -> Result<String, String> {
+    Entry::new(KEYCHAIN_SERVICE_NAME, KEYCHAIN_USERNAME)
+        .map_err(|e| format!("Failed to create keychain entry: {:?}", e))?
+        .get_password()
+        .map_err(|e| format!("Failed to retrieve security key from keychain: {:?}", e))
 }
 
 async fn save_projects_if_any(
@@ -486,11 +519,14 @@ fn apply_new_passphrase(dir: &Path, new_key: String) -> Result<bool, String> {
         _ => Vec::new(),
     };
     let secret = SecretString::from(new_key.clone());
-    let entry = Entry::new(KEYCHAIN_SERVICE_NAME, KEYCHAIN_USERNAME)
-        .map_err(|e| format!("Failed to create keychain entry: {:?}", e))?;
-    entry
-        .set_password(secret.expose_secret())
-        .map_err(|e| format!("Failed to store new security key in keychain: {:?}", e))?;
+    // A process that keeps its key in memory only (a test, or a recording's first run) keeps a new key there too
+    if !memory_only() {
+        let entry = Entry::new(KEYCHAIN_SERVICE_NAME, KEYCHAIN_USERNAME)
+            .map_err(|e| format!("Failed to create keychain entry: {:?}", e))?;
+        entry
+            .set_password(secret.expose_secret())
+            .map_err(|e| format!("Failed to store new security key in keychain: {:?}", e))?;
+    }
     if let Ok(mut cache) = MEMORY_PASSPHRASE.lock() {
         *cache = Some(new_key.clone());
     }
@@ -506,15 +542,26 @@ fn apply_new_passphrase(dir: &Path, new_key: String) -> Result<bool, String> {
 mod tests {
     use super::*;
 
-    /// A key kept in memory only, then forgotten, reads as no key at all, and the keychain is never asked.
-    #[cfg(feature = "test-support")]
+    /// A key kept in memory is used as it is; with none, a process that keeps its key in memory only has no key and
+    /// never asks the keychain, and any other asks the keychain once and keeps what it gave.
     #[test]
-    fn a_forgotten_memory_key_is_no_key_and_the_keychain_is_never_read() {
-        use_memory_passphrase("memory-only-test-key");
-        assert_eq!(get_passphrase().map(|k| k.expose_secret().to_string()), Ok(String::from("memory-only-test-key")));
-        forget_memory_passphrase();
-        assert!(get_passphrase().unwrap_err().contains("memory only"));
-        assert!(!crate::app::block_on(has_securitykey()));
+    fn a_memory_only_process_without_a_key_has_none_and_never_asks_the_keychain() {
+        let key = |k: Result<SecretString, String>| k.map(|k| k.expose_secret().to_string());
+        let never = || -> Result<String, String> { panic!("the keychain was asked") };
+        assert_eq!(key(passphrase_from(&mut Some(String::from("kept")), true, never)), Ok(String::from("kept")));
+        assert!(key(passphrase_from(&mut None, true, never)).unwrap_err().contains("memory only"));
+        let mut cache = None;
+        assert_eq!(key(passphrase_from(&mut cache, false, || Ok(String::from("from keychain")))), Ok(String::from("from keychain")));
+        assert_eq!(cache.as_deref(), Some("from keychain"));
+        assert!(key(passphrase_from(&mut None, false, || Err(String::from("no keychain")))).is_err());
+    }
+
+    /// This crate's tests never reach the keychain, so a test that saves acts the same here as on CI, which has none,
+    /// and every test shares one key, so one test's key never changes under another's.
+    #[test]
+    fn tests_share_one_key_and_never_reach_the_keychain() {
+        assert!(memory_only());
+        assert_eq!(get_passphrase().unwrap().expose_secret(), THROWAWAY_KEY);
     }
 
     #[test]

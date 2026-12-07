@@ -849,7 +849,7 @@ mod tests {
     /// A manager showing two installed plugins, read as `plugin_list` gives them, the first chosen and its settings
     /// for the open project read: nothing is asked of the services until something is clicked.
     fn manager() -> (tempfile::TempDir, Rc<RefCell<Plugins>>) {
-        taskproxy::shell_view::testing::use_throwaway_key("plugins-test-key-not-a-secret");
+        taskproxy::shell_view::testing::use_throwaway_key();
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
         let mut plugins = Plugins::new(app, Arc::new(|| {}));

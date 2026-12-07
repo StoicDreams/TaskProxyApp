@@ -10,11 +10,23 @@
         </webui-page-segment>
     </webui-content>
     
+    <webui-button slot="tabs">Screen Saver</webui-button>
+    <webui-content slot="content" nodetach>
+        <webui-page-segment>
+        - **What it is**: Settings' **Screen Saver** card blanks every monitor while you're away. It's made for OLED and HDR screens: dim, nearly all true black, with no bright flashes, and nothing kept in one place, so nothing burns in. It doesn't lock this computer.
+        - **Choosing one**: **Rainbow Shimmer** is black, with a soft rainbow band gliding across now and then. **Drifting Stars** has a few dim stars drifting, fading in and out. **Drifting Clock** shows the time in dim grey, drifting slowly across the screen. **Pure Black** shows only black, with an OLED screen's pixels all off. The preview shows each, quickened.
+        - **Starting by itself**: Turn on **Start when this computer is idle**, and choose how long in **Idle for**. Idle means no key, click or mouse move anywhere on this computer. Where the desktop doesn't say how long it has been idle, Task Proxy goes by its own window and says so in the card.
+        - **Working on it from elsewhere**: Turn on **Start while another computer or browser has screens open here**, and once nobody has used this computer for 30 seconds while one has, its screens go dark. What's done on its screens from elsewhere keeps working while the saver shows, and doesn't bring this computer's screens back.
+        - **Start Now**: Starts it at once. From another computer or a browser, it starts on this computer's screens.
+        - **Coming back**: Any key, click, wheel turn or move of the mouse closes it.
+        </webui-page-segment>
+    </webui-content>
+
     <webui-button slot="tabs">Remote Connections</webui-button>
     <webui-content slot="content" nodetach>
         <webui-page-segment>
         - **Browsers**: Settings' **Remote Connections** tab turns on using this computer's Task Proxy from a browser at www.taskproxy.com, signed in to the same Stoic Dreams account. A new browser waits under **Waiting for Approval** until you approve it here, once its code matches the one on its screen, and each approved browser has its own level: **View**, **Work** or **Commit**.
-        - **Your Computers**: Your other computers running Task Proxy, with Remote Connections on, are listed under **Your Computers**. **Connect** asks one to let this computer in: someone at that computer approves it, as a browser, once the code it shows matches the one shown here, and chooses its level. Until then this computer keeps asking, for up to 10 minutes; **Cancel** stops it. Once connected, the card says what that computer lets this one do, and **Open Screen** shows that computer's own Task Proxy here, its Files, Git Controller, Terminals and the rest, working on that computer at that level.
+        - **Your Computers**: Your other computers running Task Proxy, with Remote Connections on, are listed under **Your Computers**. **Connect** asks one to let this computer in: someone at that computer approves it, as a browser, once the code it shows matches the one shown here, and chooses its level. Until then this computer keeps asking, for up to 10 minutes; **Cancel** stops it. Once connected, the card says what that computer lets this one do, and **Open Screen** shows that computer's own Task Proxy here, its Files, Git Controller, Terminals and the rest, working on that computer at that level. While its screen has focus, every key goes to that computer, Tab and Shift+Tab included; press **Shift+Escape** to give the keys back here, then Tab moves on from it as anywhere else.
         - **One way or both ways**: Approving a computer lets it use this one, and gives this one nothing on it. For both to use each other, each approves the other. A computer connected to this one is listed with the approved browsers, with a computer's icon, and can be disconnected or removed as a browser can.
         - **Its key**: Task Proxy remembers each computer's key the first time it connects. If it changes, as after Task Proxy is installed again there, it says so and connects only once you choose **Trust New Key**. **Forget** forgets it.
         - **Run on**: Once a connected computer has the open project too, found by the project's git remote, page scripts, favorites and saved scripts in Terminals show a **Run on** choice. Chosen, the script runs there from that computer's own copy of the project (a page's script needs the project open there), and its output shows in Terminals here as that computer's name and the terminal's, with Stop sent there.

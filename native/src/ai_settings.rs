@@ -1300,7 +1300,7 @@ mod tests {
     /// for).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_new_server_lists_its_models_once_saved_whichever_answer_comes_first() {
-        taskproxy::shell_view::testing::use_throwaway_key("ai-settings-test-key-not-a-secret");
+        taskproxy::shell_view::testing::use_throwaway_key();
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::NativeHost::default());
         let mut settings = AiSettings::new(app, Arc::new(|| {}));
@@ -1347,7 +1347,7 @@ mod tests {
     /// as that model's limit (the other model's left to its suggestion).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_limit_typed_or_stepped_in_a_models_row_is_a_change_saved_for_that_model() {
-        taskproxy::shell_view::testing::use_throwaway_key("ai-settings-test-key-not-a-secret");
+        taskproxy::shell_view::testing::use_throwaway_key();
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::NativeHost::default());
         let mut settings = AiSettings::new(app, Arc::new(|| {}));

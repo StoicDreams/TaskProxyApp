@@ -24,6 +24,30 @@ thread_local! {
     static REMOTE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// How many remote screens are open here now (browsers' and other computers'), for the screen saver.
+static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many screens other computers and browsers have open here now.
+pub fn open_count() -> usize {
+    OPEN.load(Ordering::SeqCst)
+}
+
+/// Counts a screen open while it's held.
+struct Counted;
+
+impl Counted {
+    fn new() -> Counted {
+        OPEN.fetch_add(1, Ordering::SeqCst);
+        Counted
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Whether this thread draws a remote browser's screen.
 pub fn is_remote() -> bool {
     REMOTE.with(Cell::get)
@@ -100,6 +124,7 @@ impl Screens for NativeScreens {
             .name(format!("remote screen {id}"))
             .spawn(move || {
                 let _entered = runtime.as_ref().map(|r| r.enter());
+                let _open = Counted::new();
                 REMOTE.with(|r| r.set(true));
                 run(app, size, pixels_per_point, receiver, wake);
                 taskproxy::remote::screens::closed(&desktop, id);
@@ -369,6 +394,8 @@ mod tests {
         // The first frame: everything, the atlas whole
         let first = screens.frame(id, 0).await.unwrap();
         assert_eq!(first.seq, 1);
+        // (Counted while open, for the screen saver: other tests' screens may be open too)
+        assert!(open_count() >= 1);
         let mut decoder = FrameDecoder::new();
         {
             let d = decoder.decode(first.frame.as_deref().unwrap()).unwrap();

@@ -13,7 +13,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 use wry::{WebContext, WebView};
 
 struct ProxySender(Mutex<EventLoopProxy<UiMessage>>);
@@ -42,6 +42,41 @@ struct Surface {
 }
 
 impl Surface {
+    /// A surface for `window` on `gpu`, drawn in a format that blends as the GTK window's do.
+    fn new(gpu: &Gpu, window: Arc<Window>, surface: wgpu::Surface<'static>) -> Surface {
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            // (Not an sRGB one, so colours blend in sRGB values as a browser blends them, as the GTK
+            // window's do; fabric_ui's offscreen `texture_format`)
+            .find(|format| !format.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&gpu.device, &config);
+        let mut ctx = Context::new();
+        ctx.set_pixels_per_point(window.scale_factor() as f32);
+        Surface {
+            renderer: fabric_ui::UiRenderer::new(&gpu.device, format),
+            input: WinitInput::new(window.scale_factor() as f32),
+            window,
+            surface,
+            config,
+            ctx,
+        }
+    }
+
     /// The window's inner size in points.
     fn size(&self) -> Vec2 {
         let ppp = self.window.scale_factor() as f32;
@@ -55,7 +90,7 @@ impl Surface {
         self.surface.configure(&gpu.device, &self.config);
     }
 
-    fn present(&mut self, gpu: &Gpu, out: &FrameOutput) {
+    fn present(&mut self, gpu: &Gpu, out: &FrameOutput, under: fabric_ui::Color) {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -75,7 +110,7 @@ impl Surface {
             target,
             ppp,
         );
-        let clear = clear_color(self.ctx.theme.panel_bg, self.config.format.is_srgb());
+        let clear = clear_color(under, self.config.format.is_srgb());
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -127,12 +162,54 @@ fn bounds(page: fabric_ui::Rect) -> wry::Rect {
     }
 }
 
+/// The screen saver's window on one monitor.
+struct SaverSurface {
+    surface: Surface,
+    /// When its next frame is due, when it moves.
+    next: Option<Instant>,
+}
+
+/// The screen saver while it shows: a window on each monitor, which saver, since when, and what decides someone's
+/// back.
+struct Saver {
+    surfaces: Vec<SaverSurface>,
+    kind: crate::screen_saver::Saver,
+    started: Instant,
+    wake: crate::screen_saver::Wake,
+}
+
+/// A key, button, wheel, touch or pointer move in a saver's window, for `Wake` (the pointer's place on the screen,
+/// where the system says where the window is).
+fn seen_of(event: &WindowEvent, window_at: Option<(f64, f64)>) -> Option<crate::screen_saver::Seen> {
+    use crate::screen_saver::Seen;
+    use winit::event::{ElementState, TouchPhase};
+    match event {
+        WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => Some(Seen::Press),
+        WindowEvent::MouseInput { state: ElementState::Pressed, .. } | WindowEvent::MouseWheel { .. } => Some(Seen::Press),
+        WindowEvent::Touch(touch) if touch.phase == TouchPhase::Started => Some(Seen::Press),
+        WindowEvent::CursorMoved { position, .. } => {
+            let (x, y) = window_at.unwrap_or_default();
+            Some(Seen::Pointer((position.x + x) as f32, (position.y + y) as f32))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `event` in Task Proxy's own window is someone using this computer.
+fn is_input(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::Touch(_))
+}
+
 struct App {
     app: AppCtx,
     ui: Arc<dyn UiSender>,
     shell: Shell,
     gpu: Option<Gpu>,
+    instance: Option<wgpu::Instance>,
     main: Option<Surface>,
+    /// When the main window asked for its next frame, with nothing happening (`FrameOutput::repaint_after`).
+    main_next: Option<Instant>,
+    saver: Option<Saver>,
     start: Instant,
     closing: bool,
     /// The isolated web views native pages show (websites in pages, HTML previews), and what asks for a frame.
@@ -156,11 +233,89 @@ impl App {
             .run(input, Rect::from_min_size(vec2(0.0, 0.0), size), |ui| {
                 shell.window_ui(ui, size)
             });
-        main.present(gpu, &out);
+        let under = main.ctx.theme.panel_bg;
+        main.present(gpu, &out, under);
         if out.needs_repaint {
             main.window.request_redraw();
         }
+        self.main_next = out.repaint_delay().map(|wait| Instant::now() + wait);
         self.sync_sites();
+    }
+
+    /// Shows the screen saver over every monitor, unless it shows already.
+    fn show_saver(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(gpu), Some(instance)) = (&self.gpu, &self.instance) else { return };
+        if self.saver.is_some() {
+            return;
+        }
+        let mut surfaces = Vec::new();
+        for monitor in event_loop.available_monitors() {
+            let attributes = Window::default_attributes()
+                .with_title("Task Proxy Screen Saver")
+                .with_decorations(false)
+                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_position(monitor.position())
+                .with_inner_size(monitor.size())
+                .with_fullscreen(Some(Fullscreen::Borderless(Some(monitor))));
+            let Ok(window) = event_loop.create_window(attributes).map(Arc::new) else { continue };
+            let Ok(surface) = instance.create_surface(window.clone()) else { continue };
+            window.set_cursor_visible(false);
+            window.focus_window();
+            window.request_redraw();
+            surfaces.push(SaverSurface { surface: Surface::new(gpu, window, surface), next: None });
+        }
+        if surfaces.is_empty() {
+            return;
+        }
+        self.saver = Some(Saver { surfaces, kind: crate::screen_saver::config(&self.app).saver, started: Instant::now(), wake: crate::screen_saver::Wake::default() });
+        crate::screen_saver::shown(true);
+    }
+
+    fn hide_saver(&mut self) {
+        if self.saver.take().is_some() {
+            crate::screen_saver::shown(false);
+        }
+    }
+
+    fn draw_saver(&mut self, at: usize) {
+        let (Some(gpu), Some(saver)) = (&self.gpu, &mut self.saver) else { return };
+        let (kind, t) = (saver.kind, saver.started.elapsed().as_secs_f64());
+        let Some(s) = saver.surfaces.get_mut(at) else { return };
+        let main = &mut s.surface;
+        let ppp = main.window.scale_factor() as f32;
+        main.ctx.set_pixels_per_point(ppp);
+        main.input.pixels_per_point = ppp;
+        let size = main.size();
+        let input = main.input.take(self.start.elapsed().as_secs_f64());
+        let out = main.ctx.run(input, Rect::from_min_size(vec2(0.0, 0.0), size), |ui| {
+            let rect = ui.max_rect();
+            crate::saver_art::paint(ui, kind, rect, t, crate::saver_art::Pace::Full, false);
+        });
+        main.present(gpu, &out, fabric_ui::Color::BLACK);
+        s.next = out.repaint_delay().map(|wait| Instant::now() + wait);
+    }
+
+    /// An event in a saver's window: drawn, sized, or someone back.
+    fn saver_event(&mut self, at: usize, event: WindowEvent) {
+        match &event {
+            WindowEvent::RedrawRequested => return self.draw_saver(at),
+            WindowEvent::Resized(size) => {
+                if let (Some(gpu), Some(s)) = (&self.gpu, self.saver.as_mut().and_then(|s| s.surfaces.get_mut(at))) {
+                    s.surface.resize(gpu, size.width, size.height);
+                    s.surface.window.request_redraw();
+                }
+                return;
+            }
+            WindowEvent::CloseRequested => return self.hide_saver(),
+            _ => {}
+        }
+        let Some(saver) = &mut self.saver else { return };
+        let window_at = saver.surfaces.get(at).and_then(|s| s.surface.window.inner_position().ok()).map(|p| (p.x as f64, p.y as f64));
+        if let Some(seen) = seen_of(&event, window_at)
+            && saver.wake.seen(seen, saver.started.elapsed())
+        {
+            self.hide_saver();
+        }
     }
 
     /// Makes, places, shows and hides the isolated web views as the native page asked this frame (in the window's
@@ -240,39 +395,10 @@ impl ApplicationHandler<UiMessage> for App {
             device,
             queue,
         };
-        let caps = surface.get_capabilities(&gpu.adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            // (Not an sRGB one, so colours blend in sRGB values as a browser blends them, as the GTK
-            // window's do; fabric_ui's offscreen `texture_format`)
-            .find(|format| !format.is_srgb())
-            .unwrap_or(caps.formats[0]);
-        let size = window.inner_size();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&gpu.device, &config);
-        let mut ctx = Context::new();
-        ctx.set_pixels_per_point(window.scale_factor() as f32);
-        let main = Surface {
-            renderer: fabric_ui::UiRenderer::new(&gpu.device, format),
-            input: WinitInput::new(window.scale_factor() as f32),
-            window,
-            surface,
-            config,
-            ctx,
-        };
+        let main = Surface::new(&gpu, window, surface);
         main.window.set_ime_allowed(true);
         self.gpu = Some(gpu);
+        self.instance = Some(instance);
         main.window.request_redraw();
         self.main = Some(main);
     }
@@ -296,6 +422,8 @@ impl ApplicationHandler<UiMessage> for App {
                     self.window_event(event_loop, id, WindowEvent::CloseRequested);
                 }
             }
+            UiMessage::ScreenSaver(true) => self.show_saver(event_loop),
+            UiMessage::ScreenSaver(false) => self.hide_saver(),
             UiMessage::Show => {
                 if let Some(main) = &self.main {
                     main.window.set_minimized(false);
@@ -305,7 +433,16 @@ impl ApplicationHandler<UiMessage> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(at) = self.saver.as_ref().and_then(|s| s.surfaces.iter().position(|s| s.surface.window.id() == id)) {
+            return self.saver_event(at, event);
+        }
+        // This computer is in use while its window has input, for the screen saver where the system can't say
+        match &event {
+            WindowEvent::Focused(focused) => crate::screen_saver::focus_changed(*focused),
+            event if is_input(event) => crate::screen_saver::local_input(),
+            _ => {}
+        }
         let Some(main) = &mut self.main else { return };
         match &event {
             WindowEvent::CloseRequested => {
@@ -353,15 +490,39 @@ impl ApplicationHandler<UiMessage> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Frames asked for later (the screen saver's, a preview's, glyphs tried again) drawn when due
+        let now = Instant::now();
+        let mut soonest: Option<Instant> = None;
+        if let (Some(due), Some(main)) = (self.main_next, &self.main) {
+            if due <= now {
+                self.main_next = None;
+                main.window.request_redraw();
+            } else {
+                soonest = Some(due);
+            }
+        }
+        for s in self.saver.iter_mut().flat_map(|s| s.surfaces.iter_mut()) {
+            match s.next {
+                Some(due) if due <= now => {
+                    s.next = None;
+                    s.surface.window.request_redraw();
+                }
+                Some(due) => soonest = Some(soonest.map_or(due, |at| at.min(due))),
+                None => {}
+            }
+        }
+        event_loop.set_control_flow(match soonest {
+            Some(at) => winit::event_loop::ControlFlow::WaitUntil(at),
+            None => winit::event_loop::ControlFlow::Wait,
+        });
         // WebKitGTK runs on GTK's loop, so on Linux it's turned alongside winit's.
         #[cfg(target_os = "linux")]
         {
             while fabric_gtk::gtk::events_pending() {
                 fabric_gtk::gtk::main_iteration_do(false);
             }
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                Instant::now() + std::time::Duration::from_millis(10),
-            ));
+            let pump = Instant::now() + std::time::Duration::from_millis(10);
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(soonest.map_or(pump, |at| at.min(pump))));
         }
         let _ = event_loop;
     }
@@ -416,6 +577,9 @@ pub fn run(
     shell.core.start();
     // (The tray icon shows the window and closes it through these)
     shell.window = Some(ui.clone());
+    // The screen saver: shown when asked, and asked by its watcher when this computer is idle
+    crate::screen_saver::attach(ui.clone());
+    crate::screen_saver::watch(app.clone());
     let mut window = App {
         shell,
         sites: crate::site_view::Hosted::default(),
@@ -423,7 +587,10 @@ pub fn run(
         app: app.clone(),
         ui,
         gpu: None,
+        instance: None,
         main: None,
+        main_next: None,
+        saver: None,
         start: Instant::now(),
         closing: false,
     };
@@ -442,6 +609,19 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::shell::layout;
+
+    #[test]
+    fn a_saver_window_sees_presses_and_where_the_pointer_is_on_the_screen() {
+        use crate::screen_saver::Seen;
+        let moved = WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: winit::dpi::PhysicalPosition::new(10.0, 20.0) };
+        assert_eq!(seen_of(&moved, Some((1920.0, 0.0))), Some(Seen::Pointer(1930.0, 20.0)), "on the second monitor");
+        assert_eq!(seen_of(&moved, None), Some(Seen::Pointer(10.0, 20.0)));
+        let wheel = WindowEvent::MouseWheel { device_id: winit::event::DeviceId::dummy(), delta: winit::event::MouseScrollDelta::LineDelta(0.0, 1.0), phase: winit::event::TouchPhase::Moved };
+        assert_eq!(seen_of(&wheel, None), Some(Seen::Press));
+        let released = WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: winit::event::ElementState::Released, button: winit::event::MouseButton::Left };
+        assert_eq!(seen_of(&released, None), None, "the click that started it, let go");
+        assert!(is_input(&wheel) && !is_input(&WindowEvent::Focused(true)));
+    }
 
     #[test]
     fn the_clear_colour_is_the_themes_panel_in_the_surfaces_space() {

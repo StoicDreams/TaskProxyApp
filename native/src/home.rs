@@ -499,6 +499,8 @@ impl Home {
             s.add_space(8.0);
             self.card(&mut s, "Tray Icon", "inbox|fill", |home, ui| home.settings.tray_ui(ui));
             s.add_space(8.0);
+            self.card(&mut s, "Screen Saver", "moon|fill", |home, ui| home.settings.screen_saver_ui(ui));
+            s.add_space(8.0);
             self.card(&mut s, "Plugins", "puzzle-piece|fill", |_, ui| {
                 ui.wrapped_label("Plugins add integrations such as Jira. Manage them from Tools, the toolbox at the top right, on its Plugins tab.");
             });

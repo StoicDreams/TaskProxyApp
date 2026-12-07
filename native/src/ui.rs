@@ -13,6 +13,8 @@ pub enum UiMessage {
     Show,
     /// Close the window as its close button does, saving first: the app was asked to end (SIGTERM, Ctrl+C).
     CloseRequested,
+    /// Show the screen saver over every monitor (`true`), or close it (`false`): someone came back.
+    ScreenSaver(bool),
 }
 
 /// Asks the window to close, saving first, when the app is asked to end: Ctrl+C, or SIGTERM where there is one

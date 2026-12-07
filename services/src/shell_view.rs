@@ -362,8 +362,11 @@ pub mod testing {
     /// Uses `key` as the security key for the whole process, so nothing it does reads or writes the OS keychain, and
     /// what it saves is encrypted with that key: for a process working only in a data folder of its own (the native
     /// app's recordings and snapshots), never the app.
-    pub fn use_throwaway_key(key: &str) {
-        crate::appdata::use_memory_passphrase(key);
+    ///
+    /// Every caller gets the same key, since it is the whole process's: tests that each set their own would change it
+    /// under one another while they run at the same time.
+    pub fn use_throwaway_key() {
+        crate::appdata::use_memory_passphrase(crate::appdata::THROWAWAY_KEY);
     }
 
     /// Leaves the process with no security key, as on a first run, without the OS keychain being read (and never

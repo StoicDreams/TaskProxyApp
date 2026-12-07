@@ -19,11 +19,14 @@ mod files;
 mod git;
 mod git_model;
 #[cfg(target_os = "linux")]
+mod gtk_saver;
+#[cfg(target_os = "linux")]
 mod gtk_window;
 mod home;
 mod host;
 mod icon_search;
 mod icons;
+mod idle;
 mod languages;
 mod local_models;
 mod look;
@@ -31,6 +34,8 @@ mod nav_manager;
 mod notifications;
 mod pages;
 mod run_on;
+mod saver_art;
+mod screen_saver;
 mod peer_screen;
 mod plugin_page;
 mod plugins;

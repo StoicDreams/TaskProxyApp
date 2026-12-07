@@ -50,6 +50,22 @@ pub struct Settings {
     /// The update found, when one was.
     pub update: Option<Value>,
     pub note: Option<(String, Variant)>,
+    /// What Start Now said.
+    saver_note: Option<(String, Variant)>,
+    /// The screen saver's choices sent, until the app's data has them.
+    saver_sent: Option<crate::screen_saver::Config>,
+}
+
+/// An idle time offered, as Settings says it.
+pub fn minutes_label(minutes: u32) -> String {
+    match minutes {
+        1 => String::from("1 minute"),
+        m if m >= 60 && m % 60 == 0 => match m / 60 {
+            1 => String::from("1 hour"),
+            h => format!("{h} hours"),
+        },
+        m => format!("{m} minutes"),
+    }
 }
 
 
@@ -63,6 +79,8 @@ impl Settings {
             asked: false,
             update: None,
             note: None,
+            saver_note: None,
+            saver_sent: None,
         }
     }
 
@@ -258,6 +276,74 @@ impl Settings {
         }
     }
 
+    /// The Screen Saver card: which saver (with a preview), when it starts by itself, and Start Now. Kept in
+    /// `app-screen-saver`. From a remote screen it's this computer's saver that's set, and started.
+    pub(crate) fn screen_saver_ui(&mut self, ui: &mut Ui) {
+        use crate::screen_saver::{Config, MINUTES, Saver};
+        let saved = Config::read(&taskproxy::shell_view::app_value(&self.app, crate::screen_saver::KEY));
+        // (What was just chosen, until the app's data has it)
+        if self.saver_sent.as_ref() == Some(&saved) {
+            self.saver_sent = None;
+        }
+        let mut config = self.saver_sent.clone().unwrap_or(saved);
+        let mut changed = false;
+        ui.wrapped_label("Black screens over every monitor while you're away, made for OLED and HDR screens: dim, nearly all true black, and nothing kept in one place, so nothing burns in. Any key, click or move of the mouse brings your screens back. It doesn't lock this computer.");
+        let mut at = Saver::ALL.iter().position(|s| *s == config.saver).unwrap_or(0);
+        let labels: Vec<&str> = Saver::ALL.iter().map(|s| s.label()).collect();
+        if ui.combo("Screen saver", &mut at, &labels).changed() {
+            config.saver = Saver::ALL[at];
+            changed = true;
+        }
+        ui.wrapped_label(config.saver.about());
+        // The preview, as it shows on the screens (quickened), still on a remote screen so it doesn't stream frames
+        let w = ui.available_width().clamp(120.0, 360.0);
+        let rect = ui.allocate(fabric_ui::vec2(w, w * 9.0 / 16.0));
+        let t = ui.ctx().input().time;
+        crate::saver_art::paint(ui, config.saver, rect, t, crate::saver_art::Pace::Preview, crate::remote_screens::is_remote());
+        let theme = ui.theme().clone();
+        ui.paint_stroke(rect, theme.separator, 0.0, 1.0);
+        let id = ui.make_id(("screen-saver-preview", config.saver.id()));
+        let r = ui.interact(rect, id, fabric_ui::Sense::HOVER);
+        ui.access(&r, fabric_ui::Role::Image, &format!("Preview of {}", config.saver.label()));
+        ui.add_space(6.0);
+        changed |= ui.checkbox(&mut config.idle, "Start when this computer is idle").changed();
+        let mut minute = MINUTES.iter().position(|m| *m == config.minutes).unwrap_or_else(|| MINUTES.iter().position(|m| *m == crate::screen_saver::DEFAULT_MINUTES).unwrap_or(0));
+        let minute_labels: Vec<String> = MINUTES.iter().map(|m| minutes_label(*m)).collect();
+        let minute_refs: Vec<&str> = minute_labels.iter().map(String::as_str).collect();
+        if ui.add_enabled(config.idle, |ui| ui.combo("Idle for", &mut minute, &minute_refs)).changed() {
+            config.minutes = MINUTES[minute];
+            changed = true;
+        }
+        changed |= ui.checkbox(&mut config.remote, "Start while another computer or browser has screens open here").changed();
+        ui.wrapped_label("Once nobody has used this computer for 30 seconds. What's done on its screens from elsewhere doesn't bring this computer's screens back, and keeps working while it shows.");
+        if (config.idle || config.remote) && crate::idle::found() == Some(crate::idle::Kind::Window) {
+            crate::widgets::alert(ui, "This desktop doesn't say how long it has been idle, so Task Proxy goes by its own window: the screen saver starts by itself only while Task Proxy's window is in front, or while a remote screen is open here.", "warning", false);
+        }
+        if changed {
+            self.save(crate::screen_saver::KEY, config.to_value());
+            self.saver_sent = Some(config.clone());
+        }
+        ui.horizontal(|ui| {
+            let w = crate::widgets::buttons_width(ui, &["Start Now"]);
+            ui.add_space((ui.available_width() - w).max(0.0));
+            if crate::widgets::button(ui, "Start Now", "primary").clicked() {
+                self.saver_note = Some(if !crate::screen_saver::start_now() {
+                    (String::from("The screen saver can't show from here."), Variant::Error)
+                } else if crate::remote_screens::is_remote() {
+                    (String::from("Started on this computer's screens. Its screens come back once someone there moves the mouse or presses a key."), Variant::Success)
+                } else {
+                    (String::from("Started."), Variant::Success)
+                });
+            }
+        });
+        if let Some((note, variant)) = self.saver_note.clone() {
+            let variant = if variant == Variant::Error { "danger" } else { "success" };
+            if crate::widgets::alert(ui, &note, variant, true) {
+                self.saver_note = None;
+            }
+        }
+    }
+
     /// The tray icon's switch (`app-tray`, off until turned on), and why it isn't shown when it couldn't be. Only the
     /// computer's own window turns it on.
     pub(crate) fn tray_ui(&mut self, ui: &mut Ui) {
@@ -314,6 +400,56 @@ mod tests {
         })
         .await
         .expect("app-tray saved as on");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_screen_saver_card_saves_its_choices_and_start_now_asks_the_window() {
+        use crate::screen_saver::{Config, Saver};
+        struct Heard(std::sync::Mutex<Vec<crate::ui::UiMessage>>);
+        impl crate::ui::UiSender for Heard {
+            fn send(&self, message: crate::ui::UiMessage) {
+                self.0.lock().unwrap().push(message);
+            }
+        }
+        let heard = Arc::new(Heard(std::sync::Mutex::new(Vec::new())));
+        crate::screen_saver::attach_here(heard.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let settings = Rc::new(RefCell::new(Settings::new(app.clone(), Arc::new(|| {}))));
+        let drawn = settings.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().screen_saver_ui(ui));
+        harness.set_size(fabric_ui::vec2(500.0, 900.0)).step();
+        assert!(harness.query(Role::Image, "Preview of Rainbow Shimmer").is_some());
+        assert!(harness.get(Role::CheckBox, "Start when this computer is idle").toggled == Some(fabric_ui::Toggled::False), "off until turned on");
+        harness.click(Role::ComboBox, "Screen saver").step();
+        harness.click(Role::ListBoxOption, "Drifting Stars").step();
+        harness.click(Role::CheckBox, "Start when this computer is idle").step();
+        let until = |harness: &mut Harness<'_>, done: &dyn Fn() -> bool| {
+            for _ in 0..2000 {
+                if done() {
+                    return;
+                }
+                harness.step();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the choices were saved");
+        };
+        until(&mut harness, &|| {
+            let kept = Config::read(&taskproxy::shell_view::app_value(&app, crate::screen_saver::KEY));
+            kept.saver == Saver::Stars && kept.idle
+        });
+        assert!(harness.query(Role::Image, "Preview of Drifting Stars").is_some());
+        harness.click(Role::Button, "Start Now").step();
+        assert_eq!(*heard.0.lock().unwrap(), vec![crate::ui::UiMessage::ScreenSaver(true)]);
+        assert!(harness.query(Role::Label, "Started.").is_some(), "said by the button");
+    }
+
+    #[test]
+    fn idle_times_read_as_settings_says_them() {
+        assert_eq!(minutes_label(1), "1 minute");
+        assert_eq!(minutes_label(45), "45 minutes");
+        assert_eq!(minutes_label(60), "1 hour");
+        assert_eq!(minutes_label(120), "2 hours");
     }
 
     #[test]

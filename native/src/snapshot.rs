@@ -50,7 +50,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     taskproxy::app::set_runtime(runtime.handle().clone());
     // (A key of its own, so nothing here reads or writes the OS keychain)
-    taskproxy::shell_view::testing::use_throwaway_key("task-proxy-recording-key-not-a-secret");
+    taskproxy::shell_view::testing::use_throwaway_key();
     let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(data.path().to_path_buf()), crate::host::NativeHost::default());
     // Icons are read from the app's own kept copies when it has them, so a snapshot needn't wait for the CDN
     if let Ok(kept) = crate::data_dir().map(|dir| dir.join("icons"))

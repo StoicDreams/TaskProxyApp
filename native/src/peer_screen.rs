@@ -125,8 +125,8 @@ pub struct PeerScreen {
     last_pointer: Option<Vec2>,
     /// The size and pixels per point the screen was opened at, or last sent.
     sent: Option<([f32; 2], f32)>,
-    /// Whether keys go to the other computer: once its screen was clicked, until Escape or a click elsewhere.
-    keys: bool,
+    /// Shift+Escape gave the keys back here while its screen still has focus.
+    released: bool,
     /// Makes what draws frames, on the drawing thread (the GPU, or a test's).
     pub painter: fn() -> Box<dyn Painter>,
 }
@@ -150,7 +150,7 @@ impl PeerScreen {
             texture: None,
             last_pointer: None,
             sent: None,
-            keys: false,
+            released: false,
             painter: || Box::new(Offscreen::default()),
         }
     }
@@ -183,7 +183,7 @@ impl PeerScreen {
         self.input = None;
         self.sent = None;
         self.last_pointer = None;
-        self.keys = false;
+        self.released = false;
     }
 
     /// Opens the screen on the other computer `size` points big, and starts asking for its frames.
@@ -293,7 +293,7 @@ impl PeerScreen {
             self.desktop_id.clear();
             return;
         }
-        ui.small("What you do here is done on that computer, at the level it gave this one. Click its screen to type into it; Escape stops typing into it.");
+        ui.small("What you do here is done on that computer, at the level it gave this one. While its screen has focus, keys go to it, Tab included; Shift+Escape gives them back, so Tab moves on from it.");
         let note = self.shared.lock().ok().and_then(|s| s.note.clone());
         if let Some(note) = &note {
             crate::widgets::alert(ui, note, "warning", false);
@@ -329,24 +329,33 @@ impl PeerScreen {
         ui.access(&r, fabric_ui::Role::Image, &format!("{}'s screen", self.name));
         let shown = match self.texture {
             Some((texture, points)) => {
-                let scale = (room.x / points[0]).min(room.y / points[1]).min(1.0).max(0.01);
+                let scale = (room.x / points[0]).min(room.y / points[1]).clamp(0.01, 1.0);
                 let at = fabric_ui::Rect::from_min_size(rect.min, vec2(points[0] * scale, points[1] * scale));
                 ui.paint_image(texture, at, fabric_ui::Color::WHITE);
                 Some(scale)
             }
             None => None,
         };
-        if r.clicked() {
-            self.keys = true;
+        // Keys go to the other computer while its screen has focus, Tab and Shift+Tab included, until Shift+Escape
+        // gives them back here (then Tab moves focus on, as anywhere else). Focus coming back starts it again.
+        if !r.has_focus || r.clicked() {
+            self.released = false;
         }
-        let input = ui.ctx().input().clone();
-        if self.keys && (input.events.contains(&InputEvent::Key(fabric_ui::Key::Escape)) || (input.primary.pressed && !r.hovered)) {
-            self.keys = false;
+        let mut input = ui.ctx().input().clone();
+        let shift_escape = input.modifiers.shift && input.events.contains(&InputEvent::Key(fabric_ui::Key::Escape));
+        if r.has_focus && !self.released && shift_escape {
+            self.released = true;
+            ui.ctx().consume_key(fabric_ui::Key::Escape);
+            input.events.retain(|e| *e != InputEvent::Key(fabric_ui::Key::Escape));
+        }
+        let keys = r.has_focus && !self.released;
+        if keys {
+            // (Taken from here, so focus stays on the screen)
+            while ui.ctx().consume_key(fabric_ui::Key::Tab) {}
         }
         let Some(scale) = shown else { return };
         let over = input.pointer.is_some_and(|p| rect.contains(p));
         let input = if over { input } else { UiInput { pointer: None, ..input } };
-        let keys = self.keys && !input.events.contains(&InputEvent::Key(fabric_ui::Key::Escape));
         let events = events(&input, rect.min, scale, keys, &mut self.last_pointer);
         if !events.is_empty()
             && let (Some(sender), Some((size, ppp))) = (&self.input, self.sent)
@@ -412,11 +421,20 @@ mod tests {
         STANDARD.encode(fabric_ui::remote::FrameEncoder::new().encode(&out, &mut ctx.fonts, [400.0, 300.0], 1.0).unwrap())
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn another_computers_screen_draws_its_frames_and_sends_what_is_done_on_it() {
+    /// Another computer's screen shown, its first frame drawn: what was sent to it, and what holds its next frame
+    /// request open until dropped.
+    struct Opened {
+        _dir: tempfile::TempDir,
+        screen: Rc<RefCell<PeerScreen>>,
+        harness: Harness<'static>,
+        sent: Arc<Mutex<Vec<(String, Value)>>>,
+        hold: std::sync::mpsc::Sender<()>,
+    }
+
+    async fn opened() -> Opened {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
-        taskproxy::shell_view::testing::use_throwaway_key("peer-screen-test-key-not-a-secret");
+        taskproxy::shell_view::testing::use_throwaway_key();
         let (frame, sent) = (frame_bytes(), Arc::new(Mutex::new(Vec::<(String, Value)>::new())));
         // Its first frame, then nothing new until the test ends (the far side holds a frame request open)
         let (hold, held) = std::sync::mpsc::channel::<()>();
@@ -454,6 +472,28 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        Opened { _dir: dir, screen, harness, sent, hold }
+    }
+
+    /// The events sent in `remote_screen_input`, in order.
+    fn sent_events(sent: &Mutex<Vec<(String, Value)>>) -> Vec<Value> {
+        sent.lock().unwrap().iter().filter(|(cmd, _)| cmd == "remote_screen_input").flat_map(|(_, args)| args["input"]["events"].as_array().cloned().unwrap_or_default()).collect()
+    }
+
+    async fn until(harness: &mut Harness<'_>, mut done: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            harness.step();
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never happened");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_computers_screen_draws_its_frames_and_sends_what_is_done_on_it() {
+        let Opened { _dir, screen, mut harness, sent, hold } = opened().await;
         assert_eq!(screen.borrow().frames(), 1, "the frame was drawn");
         assert!(QUADS.lock().unwrap().iter().any(|quads| *quads > 0), "decoded with what it draws");
         let open = sent.lock().unwrap().iter().find(|(cmd, _)| cmd == "remote_screen_open").cloned().unwrap();
@@ -472,6 +512,32 @@ mod tests {
         let input = sent.lock().unwrap().iter().find(|(cmd, args)| cmd == "remote_screen_input" && args["input"]["events"].as_array().is_some_and(|e| e.iter().any(|e| e["t"] == "button"))).cloned();
         let input = input.expect("the click was sent");
         assert_eq!(input.1["id"], 4);
+        screen.borrow_mut().close();
+        drop(hold);
+    }
+
+    /// Tab and Shift+Tab go to the other computer's screen while it has focus, rather than moving focus here, and
+    /// Shift+Escape gives the keys back, so Tab leaves it again without a mouse (2026-12-06: Tab moved focus off it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tab_goes_to_the_other_computers_screen_and_shift_escape_gives_the_keys_back() {
+        let Opened { _dir, screen, mut harness, sent, hold } = opened().await;
+        let at = harness.get(fabric_ui::Role::Image, "Studio's screen").rect.center();
+        harness.click_at(at).step();
+        assert_eq!(harness.focused().map(|n| n.label), Some(String::from("Studio's screen")));
+        harness.press(fabric_ui::Key::Tab).step();
+        assert_eq!(harness.focused().map(|n| n.label), Some(String::from("Studio's screen")), "Tab stayed on its screen");
+        harness.shortcut(Modifiers { shift: true, ..Default::default() }, fabric_ui::Key::Tab).step();
+        assert_eq!(harness.focused().map(|n| n.label), Some(String::from("Studio's screen")), "Shift+Tab stayed on its screen");
+        let tabs = |sent: &Mutex<Vec<(String, Value)>>| sent_events(sent).iter().filter(|e| e["t"] == "key" && e["key"] == "Tab").map(|e| e["m"].as_u64().unwrap_or(0)).collect::<Vec<_>>();
+        until(&mut harness, || tabs(&sent).len() == 2).await;
+        assert_eq!(tabs(&sent), vec![0, 1], "Tab, then Shift+Tab");
+        // Shift+Escape gives the keys back: it isn't sent, and Tab moves focus here again
+        harness.shortcut(Modifiers { shift: true, ..Default::default() }, fabric_ui::Key::Escape).step();
+        harness.press(fabric_ui::Key::Tab).step();
+        assert_ne!(harness.focused().map(|n| n.label), Some(String::from("Studio's screen")), "Tab left its screen");
+        harness.step();
+        assert_eq!(tabs(&sent).len(), 2, "that Tab stayed here");
+        assert!(!sent_events(&sent).iter().any(|e| e["key"] == "Escape"));
         screen.borrow_mut().close();
         drop(hold);
     }

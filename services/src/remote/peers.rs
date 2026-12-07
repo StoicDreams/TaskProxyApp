@@ -425,7 +425,12 @@ pub(crate) async fn peer_request(app: &AppCtx, peer: &str, cmd: &str, args: Valu
         (found.map(|found| found.name.clone()).unwrap_or_else(|| String::from("That computer")), connection)
     };
     match connection {
-        Some(Connection::Played(played)) => played(cmd, &args),
+        // (On a thread of its own, as a reply comes over the network, so a played computer that takes its time
+        // holds up nothing here)
+        Some(Connection::Played(played)) => {
+            let cmd = cmd.to_string();
+            crate::app::spawn_blocking(move || played(&cmd, &args)).await.map_err(|err| err.to_string())?
+        }
         Some(Connection::Real(link)) => link.request(cmd, args, via_for(app)).await,
         None => Err(format!("{name} isn't connected. Connect to it in Settings, under Remote Connections.")),
     }
@@ -663,7 +668,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_computer_whose_listed_key_changed_is_not_connected_to_until_trusted() {
         use crate::remote::client::tests::{TwoComputers, desk};
-        crate::appdata::use_memory_passphrase("peers-test-key-not-a-secret");
         let dir = tempfile::tempdir().unwrap();
         let desk = desk(&dir.path().join("desk"));
         let (laptop, _) = crate::app::tests::test_app(&dir.path().join("laptop"));

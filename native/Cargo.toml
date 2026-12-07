@@ -5,7 +5,7 @@
 # Fabric checkouts (see the Native App page); without one, their crates come from crates.io.
 [package]
 name = "taskproxy-native"
-version = "0.6.0"
+version = "0.7.0"
 description = "Stoic Dreams Task Proxy"
 license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"
@@ -98,10 +98,15 @@ record = ["snapshot", "dep:fabric_recorder"]
 fabric_gtk = "0.1"
 # The tray icon's StatusNotifierItem over D-Bus (tray.rs), as the app's other crates already build it.
 zbus = "5"
+# The screen saver's idle time (idle.rs): Wayland's ext-idle-notify, and X11's XScreenSaver extension, as winit and
+# rfd already build them.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x11rb = { version = "0.13", features = ["screensaver"] }
 
 [target.'cfg(windows)'.dependencies]
-# The tray icon (tray.rs), the version the services already build.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The tray icon (tray.rs) and the screen saver's idle time (idle.rs), the version the services already build.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # (The demo's test checks its remotes as the app reads them: libgit2, as the services crate builds it)

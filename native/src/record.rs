@@ -479,7 +479,7 @@ pub fn demo(runtime: &tokio::runtime::Runtime) -> Result<Demo, String> {
     let root = dir.path().join("acme-storefront");
     crate::demo::make(&root)?;
     // (A key of its own, so nothing here reads or writes the OS keychain)
-    taskproxy::shell_view::testing::use_throwaway_key("task-proxy-recording-key-not-a-secret");
+    taskproxy::shell_view::testing::use_throwaway_key();
     let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(data.clone()), crate::host::NativeHost::default());
     // Icons from the app's own kept copies, so a loop needn't wait for the CDN
     if let Ok(kept) = crate::data_dir().map(|dir| dir.join("icons"))
@@ -819,6 +819,16 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }),
     ("settings", |r| route(r, "/"), |r| {
         r.click(Role::Button, "Check for Updates", 1500)
+    }),
+    ("screen-saver", |r| route(r, "/"), |r| {
+        r.move_to(Role::Image, "Preview of Rainbow Shimmer")?;
+        r.wait(2400)?;
+        for saver in ["Drifting Stars", "Drifting Clock"] {
+            r.click(Role::ComboBox, "Screen saver", 700)?;
+            r.click(Role::ListBoxOption, saver, 2200)?;
+        }
+        r.click(Role::CheckBox, "Start when this computer is idle", 900)?;
+        r.move_to(Role::Button, "Start Now")
     }),
     ("script-performance", |r| route(r, "/"), |r| {
         r.click(Role::Tab, "Performance", 900)?;

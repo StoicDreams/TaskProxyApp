@@ -1079,7 +1079,6 @@ mod tests {
     #[tokio::test]
     async fn a_played_myfi_turns_remote_connections_on_and_a_played_browser_asks_to_connect() {
         let _turn = myfi::PLAY_TESTS.lock().await;
-        crate::appdata::use_memory_passphrase("remote-played-test-key-not-a-secret");
         let dir = tempfile::tempdir().unwrap();
         let (app, _host) = crate::app::tests::test_app(dir.path());
         myfi::play(None);
