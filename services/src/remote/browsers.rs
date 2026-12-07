@@ -29,6 +29,24 @@ pub(crate) enum Level {
     Commit,
 }
 
+/// What asks to connect: a browser on www.taskproxy.com, or another of the account's computers running Task Proxy
+/// (an offer with `"kind": "computer"`). It only changes how the request is shown: the checks and levels are the
+/// same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Kind {
+    #[default]
+    Browser,
+    Computer,
+}
+
+impl Kind {
+    /// An offer's `kind`: a computer's only when it says so.
+    pub(crate) fn of_offer(kind: Option<&str>) -> Kind {
+        if kind == Some("computer") { Kind::Computer } else { Kind::Browser }
+    }
+}
+
 /// A browser that may connect.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +58,18 @@ pub(crate) struct Approved {
     pub added: u64,
     #[serde(default)]
     pub level: Level,
+    #[serde(default)]
+    pub kind: Kind,
+}
+
+/// Another of the account's computers this one has connected to: its id on api.myfi.ws, its name, and the key its
+/// answers were first signed with, which every later answer must be signed with (`peers.rs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KnownPeer {
+    pub desktop_id: String,
+    pub name: String,
+    pub key: String,
 }
 
 /// What is kept on this computer for Remote Connections.
@@ -67,6 +97,9 @@ pub(crate) struct Store {
     /// Whether the computer may sleep while Remote Connections is on. It is kept awake unless this is set.
     #[serde(default)]
     pub allow_sleep: bool,
+    /// The other computers this one connected to, with the keys it remembers for them.
+    #[serde(default)]
+    pub peers: Vec<KnownPeer>,
 }
 
 impl Store {
@@ -87,16 +120,44 @@ impl Store {
     }
 
     /// Adds a browser to the approved list, at the View level. Approving it again keeps its level and date.
+    #[cfg(test)]
     pub(crate) fn approve(&mut self, key: &str, name: &str, now: u64) {
+        self.approve_kind(key, name, Kind::Browser, now);
+    }
+
+    /// Adds a browser or a computer to the approved list, at the View level, as `approve` does.
+    pub(crate) fn approve_kind(&mut self, key: &str, name: &str, kind: Kind, now: u64) {
         match self.approved.iter_mut().find(|browser| browser.key == key) {
-            Some(browser) => browser.name = name.to_string(),
+            Some(browser) => {
+                browser.name = name.to_string();
+                browser.kind = kind;
+            }
             None => self.approved.push(Approved {
                 key: key.to_string(),
                 name: name.to_string(),
                 added: now,
                 level: Level::View,
+                kind,
             }),
         }
+    }
+
+    /// The computer with id `desktop_id` this one connected to before.
+    pub(crate) fn peer(&self, desktop_id: &str) -> Option<&KnownPeer> {
+        self.peers.iter().find(|peer| peer.desktop_id == desktop_id)
+    }
+
+    /// Remembers `key` for the computer `desktop_id`, replacing the key remembered before.
+    pub(crate) fn remember_peer(&mut self, desktop_id: &str, name: &str, key: &str) {
+        self.peers.retain(|peer| peer.desktop_id != desktop_id);
+        self.peers.push(KnownPeer { desktop_id: desktop_id.into(), name: name.into(), key: key.into() });
+    }
+
+    /// Forgets the computer `desktop_id` and its key. Returns whether it was known.
+    pub(crate) fn forget_peer(&mut self, desktop_id: &str) -> bool {
+        let before = self.peers.len();
+        self.peers.retain(|peer| peer.desktop_id != desktop_id);
+        self.peers.len() != before
     }
 
     /// Removes an approved browser. Returns whether it was there.
@@ -126,6 +187,7 @@ pub(crate) fn no_such_browser() -> String {
 pub(crate) struct Request {
     pub key: String,
     pub name: String,
+    pub kind: Kind,
     /// When it first asked, in milliseconds since 1970.
     pub asked: u64,
     /// When it last asked. The request is kept for 10 minutes after that.
@@ -189,6 +251,7 @@ impl Waiting {
             .find(|request| request.key == offer.key)
         {
             request.name = offer.name.clone();
+            request.kind = offer.kind;
             request.last_asked = now;
             return Decision::Approval { new: false };
         }
@@ -198,6 +261,7 @@ impl Waiting {
         self.requests.push(Request {
             key: offer.key.clone(),
             name: offer.name.clone(),
+            kind: offer.kind,
             asked: now,
             last_asked: now,
         });
@@ -250,8 +314,8 @@ impl Waiting {
 }
 
 /// The lists as a connected browser is sent them by `remote_browsers`: `{"approved": [{key, name, code, added,
-/// current}], "waiting": [{key, name, code, asked}]}`. `current` marks the browser asking. Each code is worked out
-/// here from the key.
+/// level, kind, current}], "waiting": [{key, name, code, asked, kind}]}`. `current` marks the browser asking, whose
+/// level is how another computer reads what this one lets it do. Each code is worked out here from the key.
 pub(crate) fn lists(store: &Store, waiting: &[Request], current: Option<&str>) -> Value {
     let code = |key: &str| keys::browser_code(key).unwrap_or_default();
     serde_json::json!({
@@ -260,6 +324,8 @@ pub(crate) fn lists(store: &Store, waiting: &[Request], current: Option<&str>) -
             "name": browser.name,
             "code": code(&browser.key),
             "added": browser.added,
+            "level": browser.level,
+            "kind": browser.kind,
             "current": current == Some(browser.key.as_str()),
         })).collect::<Vec<_>>(),
         "waiting": waiting.iter().map(|request| serde_json::json!({
@@ -267,6 +333,7 @@ pub(crate) fn lists(store: &Store, waiting: &[Request], current: Option<&str>) -
             "name": request.name,
             "code": code(&request.key),
             "asked": request.asked,
+            "kind": request.kind,
         })).collect::<Vec<_>>(),
     })
 }
@@ -304,6 +371,7 @@ pub(crate) mod tests {
             key: key.into(),
             name: name.into(),
             time: 0,
+            kind: Kind::Browser,
         }
     }
 
@@ -347,6 +415,7 @@ pub(crate) mod tests {
                 name: "Firefox on Android".into(),
                 added: 5000,
                 level: Level::View,
+                kind: Kind::Browser,
             }]
         );
     }
@@ -442,7 +511,8 @@ pub(crate) mod tests {
                 key: other.clone(),
                 name: "Safari on iPad".into(),
                 added: 2,
-                level: Level::Commit
+                level: Level::Commit,
+                kind: Kind::Browser,
             })
         );
         assert!(store.remove(fixed::PUBLIC_KEY));
@@ -465,14 +535,47 @@ pub(crate) mod tests {
         assert_eq!(
             lists,
             serde_json::json!({
-                "approved": [{ "key": fixed::PUBLIC_KEY, "name": "Firefox", "code": fixed::CODE, "added": 5, "current": true }],
-                "waiting": [{ "key": other, "name": "Safari", "code": keys::browser_code(&other).unwrap(), "asked": 7 }],
+                "approved": [{ "key": fixed::PUBLIC_KEY, "name": "Firefox", "code": fixed::CODE, "added": 5, "level": "view", "kind": "browser", "current": true }],
+                "waiting": [{ "key": other, "name": "Safari", "code": keys::browser_code(&other).unwrap(), "asked": 7, "kind": "browser" }],
             })
         );
         assert_eq!(
             super::lists(&store, &[], None)["approved"][0]["current"],
             false
         );
+    }
+
+    #[test]
+    fn a_computers_offer_waits_and_is_approved_as_a_computer() {
+        let mut store = Store::default();
+        let mut waiting = Waiting::default();
+        let offer = Offer { kind: Kind::Computer, ..offer_from(fixed::PUBLIC_KEY, "Studio PC") };
+        assert_eq!(waiting.decide(&store, &offer, 1), Decision::Approval { new: true });
+        let request = waiting.take(fixed::PUBLIC_KEY, 2).unwrap();
+        assert_eq!(request.kind, Kind::Computer);
+        store.approve_kind(&request.key, &request.name, request.kind, 2);
+        assert_eq!(store.find(fixed::PUBLIC_KEY).unwrap().kind, Kind::Computer);
+        assert_eq!(lists(&store, &[], None)["approved"][0]["kind"], "computer");
+        // Saved and read again it is still a computer, and an entry saved before kinds is a browser's.
+        let read: Store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(read.approved[0].kind, Kind::Computer);
+        let old: Approved = serde_json::from_value(serde_json::json!({ "key": "k", "name": "n", "added": 1 })).unwrap();
+        assert_eq!(old.kind, Kind::Browser);
+        assert_eq!((Kind::of_offer(Some("computer")), Kind::of_offer(None), Kind::of_offer(Some("x"))), (Kind::Computer, Kind::Browser, Kind::Browser));
+    }
+
+    #[test]
+    fn a_peers_key_is_remembered_replaced_and_forgotten() {
+        let mut store = Store::default();
+        store.remember_peer("d1", "Studio", "key-1");
+        store.remember_peer("d1", "Studio", "key-2");
+        assert_eq!(store.peers.len(), 1);
+        assert_eq!(store.peer("d1").unwrap().key, "key-2");
+        let read: Store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(read.peers, store.peers);
+        assert!(store.forget_peer("d1"));
+        assert!(!store.forget_peer("d1"));
+        assert!(store.peer("d1").is_none());
     }
 
     #[test]

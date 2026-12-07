@@ -246,6 +246,9 @@ commands! {
     View get_version => Ok::<_, String>(updates::get_version(app, from.window()));
     View has_securitykey => Ok::<_, String>(crate::appdata::has_securitykey().await);
     // Approving browsers, which every approved browser may do: this is how a new phone is added away from home.
+    // Each saved project's name, folder and git remotes (without user names or passwords), for another computer to
+    // find the project it has too.
+    View remote_projects => crate::remote::peers::remote_projects(app);
     View remote_browsers => crate::remote::service::browser_lists(app, from.browser().map(|by| by.key.as_str()));
     View remote_browser_approve => crate::remote::service::approve_browser(app, &a.get::<String>("key")?, from.browser()).await;
     View remote_browser_remove => crate::remote::service::remove_browser(app, &a.get::<String>("key")?, from.browser()).await;
@@ -286,6 +289,9 @@ commands! {
     Work ai_write => ai::ai_write(app.clone(), app.state(), a.get("request")?).await;
     Work ai_review => ai::ai_review(app.clone(), app.state(), a.get("request")?).await;
     Work ai_cancel => ai::ai_cancel(a.get("requestId")?).await;
+    // Each provider's name and models, never its key, address or command: what another computer's "Another computer"
+    // provider chooses from, and writes with through ai_write.
+    Work ai_models_for_peers => ai::ai_models_for_peers(app.clone()).await;
     Work import_page_folder => page_import::import_page_folder(
         app.state(), a.get("folder")?, a.get("parent")?, a.get("navigation")?, a.get("overrides")?,
     ).await;
@@ -452,6 +458,17 @@ commands! {
     Desktop remote_browser_disconnect => crate::remote::service::remote_browser_disconnect(app.clone(), a.get("key")?).await;
     Desktop remote_log => crate::remote::service::remote_log(app.clone()).await;
     Desktop remote_settings => crate::remote::service::remote_settings(app.clone(), a.get("settings")?).await;
+    // The account's other computers this one connects to, and commands sent on to them (at the level each gave this
+    // one there): the desktop's alone, so a browser can't reach past this computer.
+    Desktop peer_list => crate::remote::peers::peer_list(app.clone()).await;
+    Desktop peer_connect => crate::remote::peers::peer_connect(app.clone(), a.get("desktopId")?).await;
+    Desktop peer_disconnect => crate::remote::peers::peer_disconnect(app.clone(), a.get("desktopId")?).await;
+    Desktop peer_forget => crate::remote::peers::peer_forget(app.clone(), a.get("desktopId")?).await;
+    Desktop peer_trust_key => crate::remote::peers::peer_trust_key(app.clone(), a.get("desktopId")?).await;
+    Desktop peer_matches => crate::remote::peers::peer_matches(app.clone()).await;
+    Desktop peer_request => crate::remote::peers::peer_request(
+        app, &a.get::<String>("peer")?, &a.get::<String>("cmd")?, a.get::<Option<Value>>("args")?.unwrap_or(Value::Null),
+    ).await;
     Desktop plugin_install_catalog => crate::plugins::commands::plugin_install_catalog(app.clone(), a.get("id")?).await;
     Desktop plugin_install_folder => crate::plugins::commands::plugin_install_folder(app.clone(), a.get("folder")?).await;
     Desktop plugin_inspect_folder => crate::plugins::commands::plugin_inspect_folder(a.get("folder")?).await;

@@ -456,6 +456,25 @@ pub mod testing {
         crate::plugins::commands::show_plugins(app, manifests, Box::new(render), Box::new(action), Box::new(branch_cards), catalog)
     }
 
+    /// Plays another of the account's computers, `name` (id `desktop_id`), in Remote Connections' Your Computers: it
+    /// connects at once at `level` (`view`, `work` or `commit`), and `answer(cmd, args)` answers each command sent
+    /// to it. Nothing reaches api.myfi.ws, the network, or the OS keychain: for tests and recordings.
+    pub fn play_peer(
+        app: &AppCtx,
+        desktop_id: &str,
+        name: &str,
+        level: &str,
+        answer: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let level = serde_json::from_value(serde_json::json!(level)).map_err(|err| err.to_string())?;
+        crate::remote::peers::play(app, desktop_id, name, level, Arc::new(answer))
+    }
+
+    /// One of a played computer's events (such as `run-changed` or `terminal-data`), as its connection passes it on.
+    pub fn play_peer_event(app: &AppCtx, desktop_id: &str, event: &str, payload: serde_json::Value) {
+        crate::remote::peers::play_event(app, desktop_id, event, payload);
+    }
+
     /// Adds a project to the saved list, in memory only.
     pub fn remember_project(app: &AppCtx, name: &str, path: &str) {
         if let Ok(mut projects) = app.state::<SharedProjects>().lock() {

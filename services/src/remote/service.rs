@@ -39,6 +39,8 @@ pub(crate) struct ApprovedStatus {
     pub code: String,
     pub added: u64,
     pub level: Level,
+    /// A browser, or another of the account's computers.
+    pub kind: browsers::Kind,
     pub connected: bool,
     /// How it reached this computer while connected, such as Direct (same network).
     pub route: Option<String>,
@@ -51,6 +53,7 @@ pub(crate) struct WaitingStatus {
     pub name: String,
     pub code: String,
     pub asked: u64,
+    pub kind: browsers::Kind,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -235,6 +238,69 @@ pub(crate) async fn stun_servers(api: &MyFiApi) -> Result<Vec<String>, ApiError>
     }
 }
 
+/// `GET remote/desktop/peers`: the account's other computers with Remote Connections on, never this one.
+pub(crate) async fn peers(api: &MyFiApi) -> Result<Vec<super::client::PeerInfo>, ApiError> {
+    let (status, text) = api
+        .send(Method::GET, "remote/desktop/peers", None)
+        .await
+        .map_err(ApiError::Failed)?;
+    match status {
+        200 => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|json| serde_json::from_value(json.get("desktops")?.clone()).ok())
+            .ok_or_else(unexpected),
+        401 => Err(ApiError::Failed(String::from(SIGN_IN_FIRST))),
+        _ => Err(failed(status, &text, "Your other computers could not be listed.")),
+    }
+}
+
+/// `POST remote/desktop/connect`: sends this computer's offer to the computer `desktop_id`, and returns the
+/// connection request's id.
+pub(crate) async fn connect_peer(api: &MyFiApi, desktop_id: &str, offer: &str) -> Result<String, ApiError> {
+    let body = serde_json::json!({ "desktopId": desktop_id, "offer": offer });
+    let (status, text) = api
+        .send(Method::POST, "remote/desktop/connect", Some(body))
+        .await
+        .map_err(ApiError::Failed)?;
+    match status {
+        200 => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|json| json.get("connectionId")?.as_str().map(String::from))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(unexpected),
+        401 => Err(ApiError::Failed(String::from(SIGN_IN_FIRST))),
+        404 => Err(ApiError::Failed(String::from(
+            "That computer isn't on: its Remote Connections is off, or it isn't on your account.",
+        ))),
+        429 => Err(ApiError::Failed(String::from(
+            "Too many requests are waiting for that computer. Try again in a few minutes.",
+        ))),
+        _ => Err(failed(status, &text, "The connection request could not be sent.")),
+    }
+}
+
+/// `GET remote/desktop/connect`: the other computer's answer, given once, or None while it hasn't answered.
+pub(crate) async fn peer_answer(api: &MyFiApi, connection_id: &str) -> Result<Option<String>, ApiError> {
+    // (An id as the API gives them: letters, digits and hyphens, so nothing else reaches the address)
+    if connection_id.is_empty() || !connection_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(unexpected());
+    }
+    let (status, text) = api
+        .send(Method::GET, &format!("remote/desktop/connect?connectionId={connection_id}"), None)
+        .await
+        .map_err(ApiError::Failed)?;
+    match status {
+        200 => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|json| json.get("answer")?.as_str().map(String::from))
+            .map(Some)
+            .ok_or_else(unexpected),
+        202 => Ok(None),
+        404 => Err(ApiError::Failed(String::from("The connection request ended before the other computer answered."))),
+        _ => Err(failed(status, &text, "The other computer's answer could not be read.")),
+    }
+}
+
 /// A computer's name as www.taskproxy.com lists it: one line of 1 to 100 characters, without the characters MyFi
 /// refuses in names.
 pub(crate) fn computer_name(name: &str) -> Result<String, String> {
@@ -285,6 +351,7 @@ pub(crate) fn status(app: &AppCtx) -> Result<RemoteStatus, String> {
                 code: code(&browser.key),
                 added: browser.added,
                 level: browser.level,
+                kind: browser.kind,
                 connected: routes.contains_key(&browser.key),
                 route: routes
                     .get(&browser.key)
@@ -299,6 +366,7 @@ pub(crate) fn status(app: &AppCtx) -> Result<RemoteStatus, String> {
                 name: request.name.clone(),
                 code: code(&request.key),
                 asked: request.asked,
+                kind: request.kind,
             })
             .collect(),
         refused: refused
@@ -357,7 +425,7 @@ pub(crate) fn play_browser_asking(app: &AppCtx, name: &str) -> Result<(), String
     let key = keys::SigningKey::generate()?.public_key();
     let remote = app.state::<Remote>();
     let store = lock(&remote.store)?.clone();
-    let offer = Offer { sdp: String::new(), key, name: name.to_string(), time: now_ms() };
+    let offer = Offer { sdp: String::new(), key, name: name.to_string(), time: now_ms(), kind: browsers::Kind::Browser };
     lock(&remote.waiting)?.decide(&store, &offer, now_ms());
     changed(app, None);
     Ok(())
@@ -380,6 +448,11 @@ fn changed(app: &AppCtx, notice: Option<Notice>) {
 async fn save(app: &AppCtx) -> Result<(), String> {
     let store = lock(&app.state::<Remote>().store)?.clone();
     browsers::save(app, &store).await
+}
+
+/// Saves Remote Connections' settings, as after remembering another computer's key (`peers.rs`).
+pub(crate) async fn save_store(app: &AppCtx) -> Result<(), String> {
+    save(app).await
 }
 
 /// Turns Remote Connections on under `name`, or renames this computer when it is already on. The signing key is
@@ -618,8 +691,41 @@ pub(crate) fn check_request(
     }
 }
 
+/// Where this computer's answers go and what it offers in them: api.myfi.ws, or a test's stand-in.
+pub(crate) trait Answering: Send + Sync {
+    fn send_answer(&self, connection_id: String, answer: String) -> crate::app::BoxFuture<'_, Result<(), String>>;
+    /// The STUN server, read for each connection. Without it, the connection still works on the same network.
+    fn stun(&self) -> crate::app::BoxFuture<'_, Option<std::net::SocketAddr>>;
+    fn addresses(&self) -> Vec<std::net::IpAddr>;
+}
+
+struct ApiAnswering<'a>(&'a MyFiApi);
+
+impl Answering for ApiAnswering<'_> {
+    fn send_answer(&self, connection_id: String, answer: String) -> crate::app::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { send_answer(self.0, &connection_id, &answer).await.map_err(|err| err.to_string()) })
+    }
+    fn stun(&self) -> crate::app::BoxFuture<'_, Option<std::net::SocketAddr>> {
+        Box::pin(async move {
+            match stun_servers(self.0).await {
+                Ok(servers) => stun::resolve(&servers).await,
+                Err(_) => None,
+            }
+        })
+    }
+    fn addresses(&self) -> Vec<std::net::IpAddr> {
+        webrtc::local_addresses()
+    }
+}
+
 /// Answers one connection request, and serves the connection when its browser is approved.
 async fn answer_request(app: &AppCtx, api: &MyFiApi, desktop_id: &str, request: ConnectionRequest) {
+    answer_with(app, desktop_id, request, &ApiAnswering(api)).await;
+}
+
+/// Answers one connection request through `answering`, and serves the connection when its browser (or computer) is
+/// approved.
+pub(crate) async fn answer_with(app: &AppCtx, desktop_id: &str, request: ConnectionRequest, answering: &dyn Answering) {
     let remote = app.state::<Remote>();
     let checked = {
         let (Ok(store), Ok(mut waiting)) = (remote.store.lock(), remote.waiting.lock()) else {
@@ -646,26 +752,30 @@ async fn answer_request(app: &AppCtx, api: &MyFiApi, desktop_id: &str, request: 
             &checked.offer_sdp_hash,
             sdp.as_deref(),
         );
+        let connection_id = request.connection_id.clone();
         async move {
             match answer {
-                Ok(answer) => send_answer(api, &request.connection_id, &answer)
-                    .await
-                    .map_err(|err| err.to_string()),
+                Ok(answer) => answering.send_answer(connection_id, answer).await,
                 Err(err) => Err(err),
             }
         }
     };
     let (level, offer) = match (checked.decision, checked.offer) {
         (Decision::Connect(level), Some(offer)) => (level, offer),
-        (Decision::Approval { new }, _) => {
+        (Decision::Approval { new }, offer) => {
             let _ = reply(Status::Approval, None).await;
             if new {
+                let what = if offer.is_some_and(|offer| offer.kind == browsers::Kind::Computer) {
+                    "Your computer "
+                } else {
+                    ""
+                };
                 changed(
                     app,
                     Some(Notice {
                         text: format!(
-                            "{} is asking to connect to this computer. Check its code in Settings, under Remote Connections.",
-                            browser_name
+                            "{}{} is asking to connect to this computer. Check its code in Settings, under Remote Connections.",
+                            what, browser_name
                         ),
                         severity: "info",
                     }),
@@ -684,12 +794,8 @@ async fn answer_request(app: &AppCtx, api: &MyFiApi, desktop_id: &str, request: 
             return;
         }
     };
-    // The STUN server is read for each connection. Without it, the connection still works on the same network.
-    let stun = match stun_servers(api).await {
-        Ok(servers) => stun::resolve(&servers).await,
-        Err(_) => None,
-    };
-    let answered = match webrtc::answer_offer(&offer.sdp, &webrtc::local_addresses(), stun).await {
+    let stun = answering.stun().await;
+    let answered = match webrtc::answer_offer(&offer.sdp, &answering.addresses(), stun).await {
         Ok(answered) => answered,
         Err(reason) => {
             remote.record(&browser_key, &browser_name, "connect", Err(reason));
@@ -789,7 +895,7 @@ pub(crate) async fn approve_browser(
     let request = lock(&remote.waiting)?.take(key, now).ok_or_else(|| {
         String::from("That browser is no longer waiting. Ask it to connect again.")
     })?;
-    lock(&remote.store)?.approve(&request.key, &request.name, now);
+    lock(&remote.store)?.approve_kind(&request.key, &request.name, request.kind, now);
     remote.record(&request.key, &request.name, "approved", Ok(()));
     save(app).await?;
     changed(
@@ -944,6 +1050,7 @@ mod tests {
             name: key.into(),
             added: 0,
             level,
+            kind: super::super::browsers::Kind::Browser,
         };
         let caller = |key: &str, level| Caller {
             key: key.into(),

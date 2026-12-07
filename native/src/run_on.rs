@@ -1,0 +1,229 @@
+//! "Run on" (Computer to Computer): where a page's script, a favorite or a saved script runs, this computer or another
+//! of the account's computers connected in Remote Connections that has the open project too, matched by a shared git
+//! remote (`peer_matches`). On another computer it runs as a browser's would there: only a block saved on a page of
+//! the project open there, a favorite read from its own copy of the project, or one of the project's own `.ps1`
+//! files, at the level that computer gave this one. Its output shows in Terminals as "<computer>: <terminal>"
+//! (`terminals::Terminals::follow_remote`).
+
+use fabric_ui::Ui;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+
+/// Another computer with the open project too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Match {
+    pub peer: String,
+    pub name: String,
+    pub project_name: String,
+    pub project_path: String,
+    /// Whether that project is the one open there, as page scripts need.
+    pub open: bool,
+}
+
+impl Match {
+    pub fn from_value(value: &Value) -> Option<Match> {
+        Some(Match {
+            peer: value["peer"].as_str()?.to_string(),
+            name: value["name"].as_str().unwrap_or_default().to_string(),
+            project_name: value["project"]["name"].as_str().unwrap_or_default().to_string(),
+            project_path: value["project"]["path"].as_str()?.to_string(),
+            open: value["project"]["open"].as_bool().unwrap_or(false),
+        })
+    }
+}
+
+/// A run started on another computer, for Terminals to follow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteRun {
+    pub peer: String,
+    pub name: String,
+    pub project_id: String,
+    pub terminal_id: String,
+}
+
+/// Sends `cmd` on to the computer `peer`.
+pub async fn ask(app: &AppCtx, peer: &str, cmd: &str, args: Value) -> Result<Value, String> {
+    let args = Args::new(json!({ "peer": peer, "cmd": cmd, "args": args }))?;
+    taskproxy::commands::from_window(app, crate::host::WINDOW, "peer_request", args).await
+}
+
+/// The run another computer started, from its `RunInfo`.
+fn started(target: &Match, run: &Value) -> RemoteRun {
+    RemoteRun {
+        peer: target.peer.clone(),
+        name: target.name.clone(),
+        project_id: run["projectId"].as_str().unwrap_or_default().to_string(),
+        terminal_id: run["id"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
+/// Runs a page's script block on `target`, which must have the project open there.
+pub async fn run_page_script(app: &AppCtx, target: &Match, terminal_id: &str, script: &str, page_values: Value) -> Result<RemoteRun, String> {
+    if !target.open {
+        return Err(format!("Open {} on {} first: a page's scripts run in the project open there.", target.project_name, target.name));
+    }
+    let run = ask(app, &target.peer, "run_page_script", json!({ "terminalId": terminal_id, "script": script, "pageValues": page_values })).await?;
+    Ok(started(target, &run))
+}
+
+/// Runs one of the project's script files (`path`, from the project's folder) on `target`.
+pub async fn run_script(app: &AppCtx, target: &Match, path: &str, args: Vec<String>) -> Result<RemoteRun, String> {
+    let run = ask(app, &target.peer, "run_script", json!({ "terminalId": path, "project": target.project_path, "args": args, "queue": false })).await?;
+    Ok(started(target, &run))
+}
+
+/// Runs a favorite (`run_favorite`'s `favorite`) on `target`, from its own copy of the project.
+pub async fn run_favorite(app: &AppCtx, target: &Match, favorite: &Value) -> Result<RemoteRun, String> {
+    let mut favorite = favorite.clone();
+    favorite["project"] = json!(target.project_path);
+    let run = ask(app, &target.peer, "run_favorite", json!({ "favorite": favorite })).await?;
+    Ok(started(target, &run))
+}
+
+/// The choice of where to run, kept up to date as computers connect and projects open.
+pub struct RunOn {
+    app: AppCtx,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    matches: Arc<Mutex<Option<Vec<Match>>>>,
+    /// Asked again on the next frame.
+    stale: Arc<std::sync::atomic::AtomicBool>,
+    /// The project the matches are for.
+    asked_for: Option<String>,
+    /// The computer chosen: 0 for this one, else one of the matches.
+    pub chosen: usize,
+}
+
+impl RunOn {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> RunOn {
+        let stale = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let (stale, wake) = (stale.clone(), wake.clone());
+            taskproxy::events::listen(&app, move |event, _| {
+                if event == "peer-changed" {
+                    stale.store(true, std::sync::atomic::Ordering::SeqCst);
+                    wake();
+                }
+            });
+        }
+        RunOn { app, wake, matches: Arc::default(), stale, asked_for: None, chosen: 0 }
+    }
+
+    /// Asks for the matches again when computers connected or the open project changed.
+    fn refresh(&mut self) {
+        let open = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        let stale = self.stale.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if !stale && open == self.asked_for {
+            return;
+        }
+        self.asked_for = open;
+        let (app, matches, wake) = (self.app.clone(), self.matches.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let found = taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_matches", Args::default()).await;
+            let list: Vec<Match> = found.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(Match::from_value).collect();
+            if let Ok(mut m) = matches.lock() {
+                *m = Some(list);
+            }
+            wake();
+        });
+    }
+
+    /// The computers with the open project too.
+    pub fn matches(&self) -> Vec<Match> {
+        self.matches.lock().ok().and_then(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Where to run: None for this computer.
+    pub fn target(&self) -> Option<Match> {
+        self.chosen.checked_sub(1).and_then(|at| self.matches().get(at).cloned())
+    }
+
+    /// The choice, labelled `label`, shown only while another computer has the open project too.
+    pub fn ui(&mut self, ui: &mut Ui, label: &str) {
+        self.refresh();
+        let matches = self.matches();
+        if matches.is_empty() {
+            self.chosen = 0;
+            return;
+        }
+        let options: Vec<String> = std::iter::once(String::from("This computer")).chain(matches.iter().map(|m| m.name.clone())).collect();
+        let labels: Vec<&str> = options.iter().map(String::as_str).collect();
+        self.chosen = self.chosen.min(matches.len());
+        ui.horizontal(|ui| crate::widgets::select(ui, label, &mut self.chosen, &labels));
+    }
+
+    /// Sets the matches, as `peer_matches` gives them, for tests.
+    #[cfg(test)]
+    pub fn set_matches(&mut self, list: Vec<Match>) {
+        self.asked_for = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        self.stale.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut m) = self.matches.lock() {
+            *m = Some(list);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> (AppCtx, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        (app, dir)
+    }
+
+    fn studio(open: bool) -> Match {
+        Match { peer: "d1".into(), name: "Studio".into(), project_name: "App".into(), project_path: "/work/app".into(), open }
+    }
+
+    #[test]
+    fn a_match_is_read_from_peer_matches() {
+        let read = Match::from_value(&json!({ "peer": "d1", "name": "Studio", "project": { "name": "App", "path": "/work/app", "open": true } }));
+        assert_eq!(read, Some(studio(true)));
+        assert_eq!(Match::from_value(&json!({ "name": "x" })), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_go_to_the_other_computer_in_its_own_project() {
+        let (app, _dir) = app();
+        let sent = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let kept = sent.clone();
+        taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", move |cmd, args| {
+            kept.lock().unwrap().push((cmd.to_string(), args.clone()));
+            Ok(json!({ "id": args["terminalId"].as_str().unwrap_or("fav"), "projectId": "p-there" }))
+        })
+        .unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_connect", Args::new(json!({ "desktopId": "d1" })).unwrap()).await.unwrap();
+        // A page's script needs its project open there
+        assert!(run_page_script(&app, &studio(false), "App: Page: Build", "Write-Host hi", json!({})).await.unwrap_err().contains("Open App on Studio first"));
+        let run = run_page_script(&app, &studio(true), "App: Page: Build", "Write-Host hi", json!({ "x": "1" })).await.unwrap();
+        assert_eq!(run, RemoteRun { peer: "d1".into(), name: "Studio".into(), project_id: "p-there".into(), terminal_id: "App: Page: Build".into() });
+        run_script(&app, &studio(false), "scripts/build.ps1", vec![]).await.unwrap();
+        run_favorite(&app, &studio(false), &json!({ "id": "f1", "project": "/here/app", "source": { "kind": "file", "path": "build.ps1" } })).await.unwrap();
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent[0], (String::from("run_page_script"), json!({ "terminalId": "App: Page: Build", "script": "Write-Host hi", "pageValues": { "x": "1" } })));
+        assert_eq!(sent[1].0, "run_script");
+        assert_eq!((sent[1].1["terminalId"].clone(), sent[1].1["project"].clone()), (json!("scripts/build.ps1"), json!("/work/app")));
+        assert_eq!(sent[2].0, "run_favorite");
+        assert_eq!(sent[2].1["favorite"]["project"], "/work/app", "its own copy of the project");
+    }
+
+    #[test]
+    fn the_choice_shows_only_with_another_computer_and_picks_it() {
+        let (app, _dir) = app();
+        let run_on = std::rc::Rc::new(std::cell::RefCell::new(RunOn::new(app, Arc::new(|| {}))));
+        run_on.borrow_mut().set_matches(Vec::new());
+        let drawn = run_on.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui, "Run on"));
+        harness.set_size(fabric_ui::vec2(600.0, 200.0)).step();
+        assert!(harness.query(fabric_ui::Role::ComboBox, "Run on").is_none());
+        run_on.borrow_mut().set_matches(vec![studio(true)]);
+        harness.step();
+        assert!(harness.query(fabric_ui::Role::ComboBox, "Run on").is_some());
+        assert_eq!(run_on.borrow().target(), None, "this computer, until another is chosen");
+        run_on.borrow_mut().chosen = 1;
+        assert_eq!(run_on.borrow().target(), Some(studio(true)));
+    }
+}

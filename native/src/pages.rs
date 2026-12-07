@@ -294,6 +294,7 @@ enum Incoming {
     SaveFailed(String),
     Preview { script: String, masked: String },
     Started { id: String, project: String },
+    StartedThere(crate::run_on::RemoteRun),
     Note(String, &'static str),
     AiModels(Result<Vec<crate::ai::AiModel>, String>),
     Written { id: String, result: Result<String, String> },
@@ -335,6 +336,10 @@ pub struct Pages {
     filled: HashMap<String, std::rc::Rc<str>>,
     /// A script just started: its run's terminal and project, for Terminals to show.
     pub started: Option<(String, String)>,
+    /// A script started on another computer, for Terminals to follow.
+    pub started_remote: Option<crate::run_on::RemoteRun>,
+    /// Where the page's scripts run: this computer, or another with the project too.
+    pub run_on: crate::run_on::RunOn,
     /// The title and subtitle are being edited.
     pub editing_title: bool,
     /// A page of the app a link in the page went to, for the shell to show.
@@ -364,6 +369,7 @@ pub struct Pages {
 
 impl Pages {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Pages {
+        let run_on_app = app.clone();
         Pages {
             ask_trust: None,
             app,
@@ -383,6 +389,8 @@ impl Pages {
             measured_now: 0,
             filled: HashMap::new(),
             started: None,
+            started_remote: None,
+            run_on: crate::run_on::RunOn::new(run_on_app, wake.clone()),
             editing_title: false,
             follow: None,
             focus_segment: None,
@@ -634,6 +642,7 @@ impl Pages {
                 self.previews.insert(script, masked);
             }
             Incoming::Started { id, project } => self.started = Some((id, project)),
+            Incoming::StartedThere(run) => self.started_remote = Some(run),
             Incoming::Note(note, variant) => self.note = Some((note, variant)),
             Incoming::AiModels(result) => self.ai_models_read(result),
             Incoming::Written { id, result } => self.written(id, result),
@@ -795,8 +804,9 @@ impl Pages {
 
     /// Runs a page's script, with its values filled in by the services.
     fn run(&mut self, script: &str, before: &str, index: usize) {
-        // Page scripts come from the repository, so a project not trusted yet is asked about first
-        let open = taskproxy::shell_view::open_project(&self.app);
+        // Page scripts come from the repository, so a project not trusted yet is asked about first (on another
+        // computer, it trusts its own copy)
+        let open = taskproxy::shell_view::open_project(&self.app).filter(|_| self.run_on.target().is_none());
         let trusted = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects");
         if let Some(open) = &open
             && !trusted.as_array().is_some_and(|t| t.iter().any(|p| p.as_str() == Some(open.path.as_str())))
@@ -815,6 +825,21 @@ impl Pages {
         let name = run_name(&project, &page, &last);
         let args = json!({ "terminalId": name, "script": script, "pageValues": self.page_values(script) });
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        // On another computer that has the project open too, the block saved on its page runs there
+        if let Some(target) = self.run_on.target() {
+            let script = script.to_string();
+            taskproxy::app::spawn(async move {
+                let item = match crate::run_on::run_page_script(&app, &target, &name, &script, args["pageValues"].clone()).await {
+                    Ok(run) => Incoming::StartedThere(run),
+                    Err(err) => Incoming::Note(err, "warning"),
+                };
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(item);
+                }
+                wake();
+            });
+            return;
+        }
         taskproxy::app::spawn(async move {
             let call = |name: &'static str, args: Value| {
                 let app = app.clone();
@@ -945,6 +970,7 @@ impl Pages {
                 }
                 if top {
                     self.bar_tools_ui(ui);
+                    self.run_on.ui(ui, "Run scripts on");
                 }
             },
             &actions,
@@ -1438,6 +1464,46 @@ mod tests {
         })
         .await
         .expect("the project trusted");
+    }
+
+    /// Run on another computer sends the page's block to that computer, which runs its own saved copy, and the run
+    /// is followed in Terminals.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_run_on_another_computer_is_sent_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let kept = sent.clone();
+        taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", move |cmd, args| {
+            kept.lock().unwrap().push((cmd.to_string(), args.clone()));
+            Ok(json!({ "id": args["terminalId"], "projectId": "p-there" }))
+        })
+        .unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_connect", Args::new(json!({ "desktopId": "d1" })).unwrap()).await.unwrap();
+        let pages = Rc::new(RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
+        let page = Page { title: String::from("Dev"), segments: vec![String::from("Run it:\n\n```pwsh\nWrite-Host hi\n```")], ..Page::default() };
+        pages.borrow_mut().loaded = Some(Loaded { id: String::from("p"), file: String::from("f"), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::new()] });
+        let studio = crate::run_on::Match { peer: "d1".into(), name: "Studio".into(), project_name: "App".into(), project_path: "/work/app".into(), open: true };
+        pages.borrow_mut().run_on.set_matches(vec![studio]);
+        pages.borrow_mut().run_on.chosen = 1;
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 700.0)).step();
+        assert!(harness.query(Role::ComboBox, "Run scripts on").is_some());
+        harness.click(Role::Button, "Run script: Run it:").step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pages.borrow().started_remote.is_none() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("started there");
+        let (cmd, args) = sent.lock().unwrap().iter().find(|(cmd, _)| cmd == "run_page_script").cloned().expect("sent");
+        assert_eq!(cmd, "run_page_script");
+        assert_eq!(args["script"], "Write-Host hi");
+        let started = pages.borrow_mut().started_remote.take().unwrap();
+        assert_eq!((started.peer.as_str(), started.project_id.as_str()), ("d1", "p-there"));
     }
 
     /// The page bar's Write with AI and a segment's each have Instructions for AI, opening the pages' own, as the web

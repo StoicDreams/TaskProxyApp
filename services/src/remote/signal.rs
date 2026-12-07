@@ -24,6 +24,8 @@ pub(crate) struct Offer {
     /// What the browser calls itself. A label for the person approving it, which proves nothing.
     pub name: String,
     pub time: u64,
+    /// A browser's, or another computer's when it says `"kind": "computer"`.
+    pub kind: super::browsers::Kind,
 }
 
 /// Why an offer was refused, with the hash of its SDP for the answer's signature, when it had one.
@@ -93,7 +95,56 @@ pub(crate) fn read_offer(text: &str, desktop_id: &str, now: u64) -> Result<Offer
         key: key.to_string(),
         name: name.to_string(),
         time,
+        kind: super::browsers::Kind::of_offer(text_of("kind")),
     })
+}
+
+/// The `offer` text this computer sends to connect to the computer `desktop_id`, as a browser makes its own: signed
+/// with this computer's key, named `name` (cut to 60 characters on one line), and marked `"kind": "computer"`.
+pub(crate) fn make_offer(key: &SigningKey, desktop_id: &str, name: &str, time: u64, sdp: &str) -> Result<String, String> {
+    let lines = offer_lines(desktop_id, time, sdp);
+    let signature = key.sign(&lines.each_ref().map(String::as_str))?;
+    let name: String = name.chars().filter(|c| !c.is_control()).take(NAME_CHARS).collect();
+    let name = if name.trim().is_empty() { String::from("Task Proxy") } else { name };
+    Ok(serde_json::json!({
+        "v": 1, "sdp": sdp, "browserKey": key.public_key(), "browserName": name, "time": time, "sig": signature,
+        "kind": "computer",
+    })
+    .to_string())
+}
+
+/// Reads another computer's `answer` to this computer's offer, accepted only when it is signed with `peer_key` (the
+/// key remembered for that computer) for this connection and offer, and `ok` only with an SDP. Anything else is
+/// treated as no answer.
+pub(crate) fn read_answer(
+    text: &str,
+    connection_id: &str,
+    offer_sdp_hash: &str,
+    peer_key: &str,
+) -> Result<(Status, Option<String>), String> {
+    let json: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let not_one = || String::from("The other computer's answer isn't one Task Proxy can read.");
+    if json.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err(not_one());
+    }
+    let status = match json.get("status").and_then(Value::as_str) {
+        Some("ok") => Status::Ok,
+        Some("approval") => Status::Approval,
+        Some("refused") => Status::Refused,
+        _ => return Err(not_one()),
+    };
+    let sdp = json.get("sdp").and_then(Value::as_str).filter(|sdp| !sdp.is_empty());
+    let signature = json.get("sig").and_then(Value::as_str).ok_or_else(not_one)?;
+    let lines = answer_lines(connection_id, status, offer_sdp_hash, sdp);
+    if !keys::verify(peer_key, &lines.each_ref().map(String::as_str), signature) {
+        return Err(String::from(
+            "The other computer's answer isn't signed with the key this computer remembers for it.",
+        ));
+    }
+    if status == Status::Ok && sdp.is_none() {
+        return Err(not_one());
+    }
+    Ok((status, sdp.map(String::from)))
 }
 
 /// What an answer says.
@@ -216,6 +267,7 @@ pub(crate) mod tests {
                 key: fixed::PUBLIC_KEY.into(),
                 name: "Firefox on Android".into(),
                 time: TIME,
+                kind: crate::remote::browsers::Kind::Browser,
             }
         );
         assert_eq!(
@@ -365,6 +417,35 @@ pub(crate) mod tests {
                 json["sig"].as_str().unwrap()
             ));
         }
+    }
+
+    #[test]
+    fn a_computers_offer_is_signed_as_a_browsers_and_read_as_a_computers() {
+        let key = fixed::key();
+        let text = make_offer(&key, DESK, &format!("Studio\n{}", "x".repeat(80)), TIME, SDP).unwrap();
+        let offer = read_offer(&text, DESK, TIME).unwrap();
+        assert_eq!(offer.kind, crate::remote::browsers::Kind::Computer);
+        assert_eq!(offer.key, fixed::PUBLIC_KEY);
+        assert_eq!(offer.name.chars().count(), NAME_CHARS, "cut to a browser name's length, on one line");
+        // Without `kind`, an offer is a browser's.
+        assert_eq!(read_offer(&super::tests::offer().to_string(), DESK, TIME).unwrap().kind, crate::remote::browsers::Kind::Browser);
+    }
+
+    #[test]
+    fn an_answer_is_read_only_when_the_remembered_key_signed_it() {
+        let key = fixed::key();
+        let hash = keys::sha256_hex(SDP);
+        let ok = answer(&key, CONNECTION, Status::Ok, &hash, Some(ANSWER_SDP)).unwrap();
+        assert_eq!(read_answer(&ok, CONNECTION, &hash, fixed::PUBLIC_KEY).unwrap(), (Status::Ok, Some(ANSWER_SDP.into())));
+        let approval = answer(&key, CONNECTION, Status::Approval, &hash, None).unwrap();
+        assert_eq!(read_answer(&approval, CONNECTION, &hash, fixed::PUBLIC_KEY).unwrap(), (Status::Approval, None));
+        // Signed by another key, for another connection or offer, or not an answer: no answer.
+        let other = SigningKey::generate().unwrap();
+        let elsewhere = answer(&other, CONNECTION, Status::Ok, &hash, Some(ANSWER_SDP)).unwrap();
+        assert!(read_answer(&elsewhere, CONNECTION, &hash, fixed::PUBLIC_KEY).unwrap_err().contains("remembers"));
+        assert!(read_answer(&ok, "another", &hash, fixed::PUBLIC_KEY).is_err());
+        assert!(read_answer(&ok, CONNECTION, "other-hash", fixed::PUBLIC_KEY).is_err());
+        assert!(read_answer("{}", CONNECTION, &hash, fixed::PUBLIC_KEY).is_err());
     }
 
     #[test]

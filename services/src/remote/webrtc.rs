@@ -27,7 +27,7 @@ pub(crate) const CHANNEL: &str = "taskproxy";
 const OPEN_WITHIN: Duration = Duration::from_secs(30);
 /// A browser pings every 15 seconds, so one not heard from for this long is gone.
 const SILENT_FOR: Duration = Duration::from_secs(45);
-const MAX_DATAGRAM: usize = 2000;
+pub(crate) const MAX_DATAGRAM: usize = 2000;
 /// Frames waiting for room in the data channel. While this many wait, no more messages are taken to send.
 const MAX_WAITING_FRAMES: usize = 256;
 /// How soon to try again when the data channel had no room for a frame.
@@ -67,23 +67,19 @@ pub(crate) struct Answered {
     pub answer: String,
 }
 
-/// Answers a browser's offer, offering a socket on each of `addresses`, and beside each the public address `stun`
-/// (the STUN server) sees it at. Each socket asks the server once.
-pub(crate) async fn answer_offer(
-    offer: &str,
+/// Binds a socket on each of `addresses` and offers it on `rtc`, and beside each the public address `stun` (the
+/// STUN server) sees it at. Each socket asks the server once, all at the same time. The side offering
+/// (`client.rs`) and the side answering use it alike.
+pub(crate) async fn bind(
+    rtc: &mut Rtc,
     addresses: &[IpAddr],
     stun: Option<SocketAddr>,
-) -> Result<Answered, String> {
+) -> Result<Vec<Arc<UdpSocket>>, String> {
     if addresses.is_empty() {
         return Err(String::from(
-            "This computer has no network address a browser can reach.",
+            "This computer has no network address another can reach.",
         ));
     }
-    let offer = SdpOffer::from_sdp_string(offer)
-        .map_err(|err| format!("The browser's offer could not be read: {}", err))?;
-    let mut rtc = Rtc::builder()
-        .set_stats_interval(None)
-        .build(Instant::now());
     let mut sockets = Vec::new();
     for address in addresses {
         let Ok(socket) = UdpSocket::bind(SocketAddr::new(*address, 0)).await else {
@@ -125,6 +121,68 @@ pub(crate) async fn answer_offer(
             }
         }
     }
+    Ok(sockets)
+}
+
+/// Reads every socket's packets into one channel, with the local address each arrived on. The readers end when
+/// aborted, or when the channel's receiver is dropped.
+pub(crate) fn read_packets(
+    sockets: &[Arc<UdpSocket>],
+) -> (mpsc::Receiver<Packet>, Vec<tokio::task::JoinHandle<()>>) {
+    let (packets, incoming) = mpsc::channel::<Packet>(256);
+    let mut readers = Vec::new();
+    for socket in sockets {
+        let socket = socket.clone();
+        let packets = packets.clone();
+        readers.push(tokio::spawn(async move {
+            let Ok(local) = socket.local_addr() else {
+                return;
+            };
+            let mut buffer = vec![0u8; MAX_DATAGRAM];
+            while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
+                if packets
+                    .send((buffer[..len].to_vec(), from, local))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+    }
+    (incoming, readers)
+}
+
+/// Sends what str0m transmits from the socket it names.
+pub(crate) async fn transmit(sockets: &[Arc<UdpSocket>], transmit: &str0m::net::Transmit) {
+    if let Some(socket) = sockets
+        .iter()
+        .find(|socket| socket.local_addr().is_ok_and(|local| local == transmit.source))
+    {
+        let _ = socket
+            .send_to(&transmit.contents, transmit.destination)
+            .await;
+    }
+}
+
+/// Answers a browser's offer, offering a socket on each of `addresses`, and beside each the public address `stun`
+/// (the STUN server) sees it at (`bind`).
+pub(crate) async fn answer_offer(
+    offer: &str,
+    addresses: &[IpAddr],
+    stun: Option<SocketAddr>,
+) -> Result<Answered, String> {
+    if addresses.is_empty() {
+        return Err(String::from(
+            "This computer has no network address a browser can reach.",
+        ));
+    }
+    let offer = SdpOffer::from_sdp_string(offer)
+        .map_err(|err| format!("The browser's offer could not be read: {}", err))?;
+    let mut rtc = Rtc::builder()
+        .set_stats_interval(None)
+        .build(Instant::now());
+    let sockets = bind(&mut rtc, addresses, stun).await?;
     let answer = rtc
         .sdp_api()
         .accept_offer(offer)
@@ -164,11 +222,11 @@ pub(crate) fn is_local(ip: IpAddr) -> bool {
 }
 
 /// A packet that arrived: its bytes, who sent it, and the local address it arrived on.
-type Packet = (Vec<u8>, SocketAddr, SocketAddr);
+pub(crate) type Packet = (Vec<u8>, SocketAddr, SocketAddr);
 
 /// Writes the frames waiting to the data channel, for as long as it has room. A frame it has no room for stays
 /// first in line, since frames must arrive in order.
-fn write_waiting(
+pub(crate) fn write_waiting(
     rtc: &mut Rtc,
     id: ChannelId,
     waiting: &mut VecDeque<Vec<u8>>,
@@ -193,28 +251,7 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
     let Answered {
         mut rtc, sockets, ..
     } = answered;
-    let (packets, mut incoming) = mpsc::channel::<Packet>(256);
-    let mut readers = Vec::new();
-    for socket in &sockets {
-        let socket = socket.clone();
-        let packets = packets.clone();
-        readers.push(tokio::spawn(async move {
-            let Ok(local) = socket.local_addr() else {
-                return;
-            };
-            let mut buffer = vec![0u8; MAX_DATAGRAM];
-            while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
-                if packets
-                    .send((buffer[..len].to_vec(), from, local))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        }));
-    }
-    drop(packets);
+    let (mut incoming, readers) = read_packets(&sockets);
 
     let started = Instant::now();
     let mut heard = Instant::now();
@@ -236,15 +273,7 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
                     if open.is_none() {
                         remote_addr = Some((transmit.source, transmit.destination));
                     }
-                    if let Some(socket) = sockets.iter().find(|socket| {
-                        socket
-                            .local_addr()
-                            .is_ok_and(|local| local == transmit.source)
-                    }) {
-                        let _ = socket
-                            .send_to(&transmit.contents, transmit.destination)
-                            .await;
-                    }
+                    self::transmit(&sockets, &transmit).await;
                 }
                 Ok(Output::Event(Event::ChannelOpen(id, label)))
                     if open.is_none() && label == CHANNEL =>
@@ -355,6 +384,7 @@ mod tests {
     use super::*;
     use crate::remote::Remote;
     use crate::remote::browsers::Level;
+    use crate::remote::client::Offerer;
     use crate::remote::dispatch::Caller;
     use crate::remote::protocol::VERSION;
     use serde_json::json;
@@ -406,118 +436,19 @@ mod tests {
         }
     }
 
-    /// A browser's side: a WebRTC peer, as a page on www.taskproxy.com is, over real UDP on this computer.
-    struct Browser {
-        rtc: Rtc,
-        socket: UdpSocket,
-        assembler: Assembler,
-        data: Option<ChannelId>,
-        pending: Option<str0m::change::SdpPendingOffer>,
-        /// Frames waiting for room in the data channel.
-        waiting: VecDeque<Vec<u8>>,
-    }
-
-    impl Browser {
-        async fn new(label: &str) -> (Self, String) {
-            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            let mut rtc = Rtc::builder()
-                .set_stats_interval(None)
-                .build(Instant::now());
-            rtc.add_local_candidate(Candidate::host(socket.local_addr().unwrap(), "udp").unwrap());
-            let mut change = rtc.sdp_api();
-            change.add_channel(label.into());
-            let (offer, pending) = change.apply().unwrap();
-            let browser = Self {
-                rtc,
-                socket,
-                assembler: Assembler::new(usize::MAX),
-                data: None,
-                pending: Some(pending),
-                waiting: VecDeque::new(),
-            };
-            (browser, offer.to_sdp_string())
-        }
-
-        fn accept(&mut self, answer: &str) {
-            let answer = str0m::change::SdpAnswer::from_sdp_string(answer).unwrap();
-            self.rtc
-                .sdp_api()
-                .accept_answer(self.pending.take().unwrap(), answer)
-                .unwrap();
-        }
-
-        /// Runs the browser until `until` is true of a message from the computer (None when the channel opens), or
-        /// `within` passes, or the connection fails.
-        async fn run(
-            &mut self,
-            within: Duration,
-            mut until: impl FnMut(&mut Self, Option<Value>) -> bool,
-        ) -> bool {
-            let started = Instant::now();
-            let mut buffer = vec![0u8; MAX_DATAGRAM];
-            while started.elapsed() < within {
-                if let Some(id) = self.data {
-                    write_waiting(&mut self.rtc, id, &mut self.waiting).unwrap();
-                }
-                let wait = loop {
-                    let Ok(output) = self.rtc.poll_output() else {
-                        return false;
-                    };
-                    match output {
-                        Output::Timeout(at) => break at,
-                        Output::Transmit(t) => {
-                            let _ = self.socket.send_to(&t.contents, t.destination).await;
-                        }
-                        Output::Event(Event::ChannelOpen(id, _)) => {
-                            self.data = Some(id);
-                            if until(self, None) {
-                                return true;
-                            }
-                        }
-                        Output::Event(Event::ChannelData(data)) => {
-                            assert!(data.binary, "every frame is binary");
-                            assert!(data.data.len() <= 16 * 1024, "a frame is at most 16 KB");
-                            if let Some(bytes) = self.assembler.push(&data.data).unwrap()
-                                && until(self, Some(serde_json::from_slice(&bytes).unwrap()))
-                            {
-                                return true;
-                            }
-                        }
-                        Output::Event(_) => {}
-                    }
-                };
-                let wait = wait.min(Instant::now() + Duration::from_millis(5));
-                let local = self.socket.local_addr().unwrap();
-                tokio::select! {
-                    received = self.socket.recv_from(&mut buffer) => {
-                        let (len, from) = received.unwrap();
-                        let receive = Receive::new(Protocol::Udp, from, local, &buffer[..len]).unwrap();
-                        if self.rtc.handle_input(Input::Receive(Instant::now(), receive)).is_err() {
-                            return false;
-                        }
-                    }
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wait)) => {
-                        if self.rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
-                            return false;
-                        }
-                    }
-                }
-            }
-            false
-        }
-
-        fn send(&mut self, message: Value) {
-            self.waiting.extend(split(message.to_string().as_bytes()));
-        }
+    /// A browser's side: a WebRTC peer, as a page on www.taskproxy.com is, over real UDP on this computer. It offers
+    /// as another computer connecting to this one does (`client.rs`).
+    async fn browser(label: &str) -> (Offerer, String) {
+        Offerer::new(label, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None).await.unwrap()
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_browser_connects_over_webrtc_and_runs_commands_in_frames() {
-        let (mut browser, offer) = Browser::new(CHANNEL).await;
+        let (mut browser, offer) = browser(CHANNEL).await;
         let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None)
             .await
             .unwrap();
-        browser.accept(&answered.answer);
+        browser.accept(&answered.answer).unwrap();
 
         let remote = Arc::new(Remote::default());
         let (events, mut seen) = mpsc::unbounded_channel();
@@ -527,20 +458,21 @@ mod tests {
         let sent = "é".repeat(40_000);
         let mut replies = Vec::new();
         let done = browser
-            .run(Duration::from_secs(60), |browser, message| {
+            .run(Some(Duration::from_secs(60)), None, |browser, message| {
                 match message {
                     None => {
-                        browser.send(json!({ "hello": { "version": VERSION } }));
-                        browser.send(json!({ "id": 1, "cmd": "get_runs", "args": {} }));
-                        browser.send(json!({ "id": 2, "cmd": "echo", "args": { "text": sent } }));
-                        browser.send(json!({ "id": 3, "cmd": "big" }));
-                        browser.send(json!({ "ping": 5 }));
+                        browser.send(&json!({ "hello": { "version": VERSION } }));
+                        browser.send(&json!({ "id": 1, "cmd": "get_runs", "args": {} }));
+                        browser.send(&json!({ "id": 2, "cmd": "echo", "args": { "text": sent } }));
+                        browser.send(&json!({ "id": 3, "cmd": "big" }));
+                        browser.send(&json!({ "ping": 5 }));
                     }
                     Some(message) => replies.push(message),
                 }
                 replies.len() == 5
             })
-            .await;
+            .await
+            .unwrap_or(false);
         assert!(done, "the browser heard back {} times", replies.len());
         assert_eq!(replies[0], json!({ "hello": { "version": 3 } }));
         assert_eq!(
@@ -576,27 +508,29 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_channel_by_another_name_is_not_served() {
-        let (mut browser, offer) = Browser::new("something-else").await;
+        let (mut browser, offer) = browser("something-else").await;
         let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None)
             .await
             .unwrap();
-        browser.accept(&answered.answer);
+        browser.accept(&answered.answer).unwrap();
         let remote = Arc::new(Remote::default());
         let (events, mut seen) = mpsc::unbounded_channel();
         let desk = tokio::spawn(serve(answered, hooks(&remote, events)));
         // The browser's channel opens on its side, and nothing it sends there is answered.
         let opened = browser
-            .run(Duration::from_secs(20), |browser, message| {
+            .run(Some(Duration::from_secs(20)), None, |browser, message| {
                 if message.is_none() {
-                    browser.send(json!({ "hello": { "version": VERSION } }));
+                    browser.send(&json!({ "hello": { "version": VERSION } }));
                 }
                 true
             })
-            .await;
+            .await
+            .unwrap_or(false);
         assert!(opened);
         let heard = browser
-            .run(Duration::from_millis(500), |_, message| message.is_some())
-            .await;
+            .run(Some(Duration::from_millis(500)), None, |_, message| message.is_some())
+            .await
+            .unwrap_or(false);
         assert!(!heard);
         assert!(seen.try_recv().is_err(), "the app was never told of it");
         assert!(!remote.has_connections());
@@ -608,7 +542,7 @@ mod tests {
         // Someone between the two swaps this computer's fingerprint for their own. The answer's signature covers
         // its SDP, so a browser refuses this before connecting, and even without that its DTLS refuses this
         // computer's real certificate.
-        let (mut browser, offer) = Browser::new(CHANNEL).await;
+        let (mut browser, offer) = browser(CHANNEL).await;
         let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None)
             .await
             .unwrap();
@@ -629,10 +563,10 @@ mod tests {
             swapped, answered.answer,
             "the answer has a fingerprint to swap"
         );
-        browser.accept(&swapped);
+        browser.accept(&swapped).unwrap();
         let (events, _seen) = mpsc::unbounded_channel();
         let desk = tokio::spawn(serve(answered, hooks(&Arc::new(Remote::default()), events)));
-        let opened = browser.run(Duration::from_secs(8), |_, _| true).await;
+        let opened = browser.run(Some(Duration::from_secs(8)), None, |_, _| true).await.unwrap_or(false);
         assert!(!opened, "the data channel never opened");
         desk.abort();
     }
@@ -757,24 +691,25 @@ mod tests {
     async fn a_connection_still_opens_after_its_socket_asked_stun() {
         // The socket that asked the STUN server is the one the connection then runs on.
         let (server, _asked) = stun_server("203.0.113.7:40000".parse().unwrap()).await;
-        let (mut browser, offer) = Browser::new(CHANNEL).await;
+        let (mut browser, offer) = browser(CHANNEL).await;
         let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], Some(server))
             .await
             .unwrap();
-        browser.accept(&answered.answer);
+        browser.accept(&answered.answer).unwrap();
         let remote = Arc::new(Remote::default());
         let (events, _seen) = mpsc::unbounded_channel();
         let desk = tokio::spawn(serve(answered, hooks(&remote, events)));
         let mut reply = None;
         let done = browser
-            .run(Duration::from_secs(30), |browser, message| {
+            .run(Some(Duration::from_secs(30)), None, |browser, message| {
                 match message {
-                    None => browser.send(json!({ "hello": { "version": VERSION } })),
+                    None => browser.send(&json!({ "hello": { "version": VERSION } })),
                     Some(message) => reply = Some(message),
                 }
                 reply.is_some()
             })
-            .await;
+            .await
+            .unwrap_or(false);
         assert!(done);
         assert_eq!(reply, Some(json!({ "hello": { "version": 3 } })));
         desk.abort();

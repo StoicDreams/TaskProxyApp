@@ -115,7 +115,7 @@ pub struct Preset {
     pub title: &'static str,
     pub name: &'static str,
     pub about: &'static str,
-    /// The kind services/ai.rs knows: openAi, anthropic, bedrock, vertex or command.
+    /// The kind services/ai.rs knows: openAi, anthropic, bedrock, vertex, command or computer.
     pub kind: &'static str,
     pub command: Option<&'static str>,
     pub url: Option<&'static str>,
@@ -244,6 +244,10 @@ pub const PRESETS: &[Preset] = &[
     base("server", "advanced", "Another OpenAI-compatible server (advanced)", "", "Any server that answers like OpenAI's chat completions, such as vLLM, llama.cpp's server, Groq, or one at your work.", "openAi", &[
         say("Type the server's address, ending where /chat/completions would go on, such as https://example.com/v1, and its API key if it needs one."),
         say("Save, and its models are listed below. Then Test."),
+    ]),
+    base("computer", "advanced", "A provider on another of your computers", "", "Writes with an AI provider set up on another of your computers running Task Proxy, such as its Ollama, through Remote Connections. What's sent goes to that computer, which asks its own provider; its keys never leave it.", "computer", &[
+        say("Connect to the computer in Settings, under Remote Connections, Your Computers. It must let this computer Work there."),
+        say("Choose the computer and its provider below, then Save. Its models are listed, and you can Test."),
     ]),
     base("command", "advanced", "Another command (advanced)", "", "Any program that reads a request and prints its answer, such as another AI tool's command line or your own script.", "command", &[
         say("Type the command. It runs in PowerShell in the project's folder, with the request on its input, and what it prints is the draft. {model} is replaced by the model chosen."),
@@ -382,6 +386,7 @@ pub fn preset_of(provider: &Value) -> &'static str {
         "anthropic" => return "anthropic",
         "bedrock" => return "bedrock",
         "vertex" => return "vertex",
+        "computer" => return "computer",
         "command" => {
             let command = text("command");
             if claude_reads(&command).is_some() {

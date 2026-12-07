@@ -99,12 +99,23 @@ pub(crate) async fn command(app: &AppCtx, name: &str, args: crate::commands::Arg
             Ok(Value::Null)
         }
         None => match super::dispatch::allowed(caller.level, name) {
-            Ok(_) => crate::commands::from_browser(app, &caller, name, args).await,
+            // A computer's screen: what it sends on to another computer names the computer it came from (`via`).
+            Ok(_) => {
+                let via = if is_computer(app, key) { vec![key.to_string()] } else { Vec::new() };
+                super::dispatch::with_origin(via, crate::commands::from_browser(app, &caller, name, args)).await
+            }
             Err(err) => Err(err),
         },
     };
     app.state::<super::Remote>().record(&caller.key, &caller.name, name, result.as_ref().map(|_| ()).map_err(String::clone));
     result
+}
+
+/// Whether the approved entry with public key `key` is another of the account's computers.
+fn is_computer(app: &AppCtx, key: &str) -> bool {
+    app.try_state::<super::Remote>()
+        .and_then(|remote| remote.store.lock().ok().map(|store| store.find(key).is_some_and(|found| found.kind == super::browsers::Kind::Computer)))
+        .unwrap_or(false)
 }
 
 /// Ends every screen of the browser with public key `key`, as when it is removed.

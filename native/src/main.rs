@@ -30,6 +30,8 @@ mod look;
 mod nav_manager;
 mod notifications;
 mod pages;
+mod run_on;
+mod peer_screen;
 mod plugin_page;
 mod plugins;
 mod process_filters;

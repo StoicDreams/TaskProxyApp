@@ -134,6 +134,7 @@ pub(crate) async fn plugin_write(app: &AppCtx, plugin: &str, instructions: &str,
         context: text.to_string(),
         repo: None,
         files: Vec::new(),
+        prepared: None,
     };
     ai_write(app.clone(), app.state(), request).await
 }
@@ -175,6 +176,27 @@ pub(crate) enum ProviderKind {
     /// Google Vertex AI in one project and location, signed in with `gcloud`: `base_url` is
     /// `https://{host}/v1/projects/{project}/locations/{location}`, and its models are typed in.
     Vertex,
+    /// Another of the account's computers, connected in Remote Connections: one of its providers (`computer` and
+    /// `computer_provider`), written with through its `ai_write` (Computer to Computer).
+    Computer,
+}
+
+/// The app, for a provider that reaches another computer through it (`ProviderKind::Computer`). Never saved.
+#[derive(Clone, Default)]
+struct Reach(Option<AppCtx>);
+
+impl std::fmt::Debug for Reach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reach")
+    }
+}
+
+/// What another computer's `ai_write` is sent to write with as it is: the system and user messages this computer made.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Prepared {
+    pub system: String,
+    pub user: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -214,6 +236,13 @@ struct StoredProvider {
     /// How long Ollama keeps a model loaded after a request, from app data as a request starts (never saved here).
     #[serde(skip)]
     keep_alive: Option<String>,
+    /// For another computer's provider: that computer's id, and its provider's id there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    computer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    computer_provider: String,
+    #[serde(skip)]
+    reach: Reach,
     #[serde(default)]
     last_error: Option<String>,
 }
@@ -519,6 +548,11 @@ pub(crate) struct ProviderView {
     #[serde(default)]
     pub contexts: BTreeMap<String, u64>,
     pub last_error: Option<String>,
+    /// For another computer's provider: that computer's id, and its provider's id there.
+    #[serde(default)]
+    pub computer: String,
+    #[serde(default)]
+    pub computer_provider: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -553,6 +587,8 @@ fn view(store: &AiStore) -> AiSettingsView {
                 limits: p.limits.clone(),
                 contexts: p.contexts.clone(),
                 last_error: p.last_error.clone(),
+                computer: p.computer.clone(),
+                computer_provider: p.computer_provider.clone(),
             })
             .collect(),
         suggestions: suggestions(),
@@ -588,6 +624,11 @@ pub(crate) struct ProviderUpdate {
     /// The limits set on its models, by model id. Kept when missing.
     #[serde(default)]
     pub limits: Option<BTreeMap<String, ModelLimits>>,
+    /// For another computer's provider: that computer's id, and its provider's id there.
+    #[serde(default)]
+    pub computer: String,
+    #[serde(default)]
+    pub computer_provider: String,
 }
 
 /// Settings sent to be saved. Limits for every provider, sent by earlier releases, are left unread.
@@ -650,6 +691,9 @@ fn apply_update(store: &AiStore, update: SettingsUpdate) -> Result<AiStore, Stri
             }
             ProviderKind::Command if command.is_empty() => {
                 return Err(format!("{} needs the command to run.", name));
+            }
+            ProviderKind::Computer if item.computer.trim().is_empty() || item.computer_provider.trim().is_empty() => {
+                return Err(format!("{} needs the computer, and which of its providers to use.", name));
             }
             // In single quotes PowerShell would pass the words `${env:TASKPROXY_AI_MODEL}` rather than the model.
             ProviderKind::Command if model_in_single_quotes(&command) => {
@@ -715,6 +759,9 @@ fn apply_update(store: &AiStore, update: SettingsUpdate) -> Result<AiStore, Stri
             // (Read from the server it was saved for, so left behind when the provider moves)
             contexts: saved.filter(|_| same_server).map(|p| p.contexts.clone()).unwrap_or_default(),
             keep_alive: None,
+            computer: if item.kind == ProviderKind::Computer { item.computer.trim().to_string() } else { String::new() },
+            computer_provider: if item.kind == ProviderKind::Computer { item.computer_provider.trim().to_string() } else { String::new() },
+            reach: Reach::default(),
             last_error: if same_setup {
                 saved.and_then(|p| p.last_error.clone())
             } else {
@@ -814,9 +861,39 @@ pub(crate) fn for_browser(mut shown: AiSettingsView) -> AiSettingsView {
     for provider in &mut shown.providers {
         provider.base_url.clear();
         provider.command.clear();
+        provider.computer.clear();
+        provider.computer_provider.clear();
         provider.last_error = None;
     }
     shown
+}
+
+/// Each provider's id, name and models (those not hidden), for another computer's "Another computer" provider to
+/// choose from: never a key, address or command.
+pub(crate) async fn ai_models_for_peers(app: AppCtx) -> Result<Value, String> {
+    let store = load_store(&app).await?;
+    let providers: Vec<Value> = store
+        .providers
+        .iter()
+        .map(|provider| {
+            let models: Vec<&AiModel> = provider.models.iter().filter(|model| !provider.hidden.contains(&model.id)).collect();
+            serde_json::json!({ "id": provider.id, "name": provider.name, "models": models })
+        })
+        .collect();
+    Ok(serde_json::json!({ "providers": providers }))
+}
+
+/// The models of another computer's provider, as that computer lists them (`ai_models_for_peers`).
+async fn peer_models(app: &AppCtx, provider: &StoredProvider) -> Result<Vec<AiModel>, String> {
+    let listed = crate::remote::peers::peer_request(app, &provider.computer, "ai_models_for_peers", serde_json::json!({})).await?;
+    peer_provider_models(&listed, &provider.computer_provider)
+        .ok_or_else(|| format!("{}'s provider isn't set up on that computer any more.", provider.name))
+}
+
+/// The models of the provider `id` in another computer's `ai_models_for_peers` answer.
+fn peer_provider_models(listed: &Value, id: &str) -> Option<Vec<AiModel>> {
+    let found = listed["providers"].as_array()?.iter().find(|provider| provider["id"] == id)?;
+    serde_json::from_value(found["models"].clone()).ok()
 }
 
 /// Tells the window, and remote browsers without what they don't get, that the settings changed.
@@ -849,6 +926,7 @@ pub(crate) async fn ai_models(
     let played = shown.is_some();
     let listed = match shown {
         Some(models) => Ok(models),
+        None if provider.kind == ProviderKind::Computer => peer_models(&app_handle, &provider).await,
         None => list_models(&provider).await,
     };
     // An Ollama's models with their context lengths, which their limits and requests follow
@@ -1020,7 +1098,7 @@ pub(crate) fn show_models(state: &ModelsShown, models: &[&str]) -> Result<(), St
 
 async fn list_models(provider: &StoredProvider) -> Result<Vec<AiModel>, String> {
     match provider.kind {
-        ProviderKind::Command | ProviderKind::Vertex => Ok(provider.models.clone()),
+        ProviderKind::Command | ProviderKind::Vertex | ProviderKind::Computer => Ok(provider.models.clone()),
         ProviderKind::Bedrock => bedrock_models(provider).await,
         // Azure's models are its deployments, which only its management API lists, so they are typed in.
         ProviderKind::OpenAi if host_of(&provider.base_url).is_some_and(is_azure_host) => {
@@ -1669,6 +1747,21 @@ async fn complete(
             } else {
                 openai_reply(&json, &provider.name)?
             }
+        }
+        // Another computer writes it with its own provider, as its ai_write: what it's sent is written here.
+        ProviderKind::Computer => {
+            let app = provider.reach.0.clone().ok_or_else(|| format!("{} can't be reached from here.", provider.name))?;
+            let request = serde_json::json!({ "request": {
+                "requestId": "",
+                "integration": "files",
+                "model": { "provider": provider.computer_provider, "model": model },
+                "prepared": { "system": system, "user": user },
+            } });
+            let asked = crate::remote::peers::peer_request(&app, &provider.computer, "ai_write", request);
+            let reply = tokio::time::timeout(timeout, asked)
+                .await
+                .map_err(|_| format!("{} took too long to answer.", provider.name))??;
+            reply.as_str().map(str::to_string).ok_or_else(|| format!("{} answered without any text.", provider.name))?
         }
         ProviderKind::Command => {
             let prompt = format!("{}\n\n{}", system, user);
@@ -2364,6 +2457,9 @@ pub(crate) struct WriteRequest {
     pub repo: Option<String>,
     #[serde(default)]
     pub files: Vec<String>,
+    /// Sent by another computer's "Another computer" provider: the messages it made, written with as they are.
+    #[serde(default)]
+    pub prepared: Option<Prepared>,
 }
 
 fn project_folder(state: &&CurrentProject) -> Option<PathBuf> {
@@ -2435,10 +2531,17 @@ pub(crate) async fn ai_write(
             String::from("That AI provider isn't set up any more. Choose another model.")
         })?;
     let (timeout, max_chars) = limits_for(&provider, &request.model.model);
-    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), ..provider };
+    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), reach: Reach(Some(app_handle.clone())), ..provider };
     let work = async {
         check_trusted(&app_handle, &provider, folder.as_deref()).map_err(Failure::Local)?;
         check_model(&provider, &request.model.model).map_err(Failure::Local)?;
+        // What another computer made is written with as it is, cut to this model's limit.
+        if let Some(prepared) = &request.prepared {
+            let user: String = prepared.user.chars().take(max_chars).collect();
+            return complete(&provider, &request.model.model, &prepared.system, &user, folder.as_deref(), timeout)
+                .await
+                .map_err(Failure::Provider);
+        }
         let system =
             system_prompt(&request.integration, &request.instructions).map_err(Failure::Local)?;
         let user = if let Some(repo_path) = repo_path {
@@ -2522,7 +2625,7 @@ pub(crate) async fn ai_test(app_handle: AppCtx, model: ModelChoice) -> Result<St
     let provider = provider(&app_handle, &model.provider).await?;
     // Choosing no model says nothing about the provider, so it isn't noted as its last error.
     check_model(&provider, &model.model)?;
-    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), ..provider };
+    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), reach: Reach(Some(app_handle.clone())), ..provider };
     let result = complete(
         &provider,
         &model.model,
@@ -2903,7 +3006,7 @@ pub(crate) async fn ai_review(
             String::from("That AI provider isn't set up any more. Choose another model.")
         })?;
     let (timeout, max_chars) = limits_for(&provider, &request.model.model);
-    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), ..provider };
+    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), reach: Reach(Some(app_handle.clone())), ..provider };
     let request_id = request.request_id.clone();
     let model = request.model.model.clone();
     let work = async {
@@ -3035,6 +3138,78 @@ mod tests {
 
     use super::*;
 
+    /// An "Another computer" provider lists that computer's provider's models, and writes through its ai_write with
+    /// the messages made here, never its key.
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn another_computers_provider_lists_its_models_and_writes_through_it() {
+        crate::appdata::use_memory_passphrase("ai-peer-test-key-not-a-secret");
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        app.state::<crate::remote::Remote>().store.lock().unwrap().enabled = true;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = sent.clone();
+        crate::remote::peers::play(&app, "d1", "Studio", crate::remote::browsers::Level::Work, Arc::new(move |cmd, args| {
+            kept.lock().unwrap().push((cmd.to_string(), args.clone()));
+            match cmd {
+                "ai_models_for_peers" => Ok(serde_json::json!({ "providers": [{ "id": "p-b", "name": "Ollama", "models": [{ "id": "qwen2.5-coder:7b", "name": "" }] }] })),
+                "ai_write" => Ok(serde_json::json!("Drafted on Studio")),
+                _ => Err(String::from("No.")),
+            }
+        }))
+        .unwrap();
+        crate::remote::peers::peer_connect(app.clone(), String::from("d1")).await.unwrap();
+        let missing = ai_save_settings(app.clone(), SettingsUpdate { providers: vec![ProviderUpdate { name: "Studio's Ollama".into(), kind: ProviderKind::Computer, ..Default::default() }] }).await;
+        assert!(missing.unwrap_err().contains("needs the computer"));
+        let saved = ai_save_settings(app.clone(), SettingsUpdate { providers: vec![ProviderUpdate {
+            name: "Studio's Ollama".into(), kind: ProviderKind::Computer, computer: "d1".into(), computer_provider: "p-b".into(), ..Default::default()
+        }] })
+        .await
+        .unwrap();
+        let id = saved.providers[0].id.clone();
+        let listed = ai_models(app.clone(), id.clone()).await.unwrap();
+        assert_eq!(listed.providers[0].models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["qwen2.5-coder:7b"]);
+        let request = WriteRequest {
+            integration: "files".into(),
+            model: ModelChoice { provider: id, model: "qwen2.5-coder:7b".into() },
+            request: "Write a README".into(),
+            ..Default::default()
+        };
+        assert_eq!(ai_write(app.clone(), app.state(), request).await.unwrap(), "Drafted on Studio");
+        let (cmd, args) = sent.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(cmd, "ai_write");
+        assert_eq!(args["request"]["model"], serde_json::json!({ "provider": "p-b", "model": "qwen2.5-coder:7b" }));
+        assert!(args["request"]["prepared"]["user"].as_str().unwrap().contains("Write a README"));
+        assert!(!args["request"]["prepared"]["system"].as_str().unwrap().is_empty());
+    }
+
+    /// What another computer made is written with as it is, by this computer's own provider.
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn a_prepared_request_is_sent_to_the_provider_as_it_came() {
+        crate::appdata::use_memory_passphrase("ai-prepared-test-key-not-a-secret");
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        let (base, sent) = serve_once(200, r#"{"choices":[{"message":{"content":"Done."},"finish_reason":"stop"}]}"#).await;
+        let saved = ai_save_settings(app.clone(), SettingsUpdate { providers: vec![ProviderUpdate { name: "Server".into(), kind: ProviderKind::OpenAi, base_url: base, ..Default::default() }] }).await.unwrap();
+        let request = WriteRequest {
+            integration: "files".into(),
+            model: ModelChoice { provider: saved.providers[0].id.clone(), model: "m".into() },
+            prepared: Some(Prepared { system: "SYSTEM FROM LAPTOP".into(), user: "USER FROM LAPTOP".into() }),
+            ..Default::default()
+        };
+        assert_eq!(ai_write(app.clone(), app.state(), request).await.unwrap(), "Done.");
+        let body = sent.await.unwrap();
+        assert!(body.contains("SYSTEM FROM LAPTOP") && body.contains("USER FROM LAPTOP"), "{body}");
+    }
+
+    #[test]
+    fn another_computers_provider_models_are_read_from_its_answer() {
+        let listed = serde_json::json!({ "providers": [{ "id": "a", "models": [{ "id": "m1", "name": "M1" }] }] });
+        assert_eq!(peer_provider_models(&listed, "a").unwrap(), vec![AiModel { id: "m1".into(), name: "M1".into() }]);
+        assert!(peer_provider_models(&listed, "b").is_none());
+    }
+
     /// A recording's made-up models are what a provider lists, and its server is never asked (none answers here).
     #[cfg(feature = "test-support")]
     #[tokio::test]
@@ -3042,7 +3217,7 @@ mod tests {
         crate::appdata::use_memory_passphrase("ai-models-test-key-not-a-secret");
         let dir = tempfile::tempdir().unwrap();
         let (app, _host) = crate::app::tests::test_app(dir.path());
-        let saved = ai_save_settings(app.clone(), SettingsUpdate { providers: vec![ProviderUpdate { id: String::new(), name: String::from("Ollama"), kind: ProviderKind::OpenAi, base_url: String::from("http://127.0.0.1:9/v1"), command: String::new(), api_key: None, models: None, hidden: Vec::new(), limits: None }] }).await.unwrap();
+        let saved = ai_save_settings(app.clone(), SettingsUpdate { providers: vec![ProviderUpdate { id: String::new(), name: String::from("Ollama"), kind: ProviderKind::OpenAi, base_url: String::from("http://127.0.0.1:9/v1"), command: String::new(), api_key: None, models: None, hidden: Vec::new(), limits: None, ..Default::default() }] }).await.unwrap();
         let id = saved.providers[0].id.clone();
         show_models(app.state(), &["qwen2.5-coder:7b", "llama3.2:3b"]).unwrap();
         let listed = ai_models(app.clone(), id).await.unwrap();
@@ -4626,6 +4801,8 @@ mod tests {
             kind: ProviderKind::OpenAi,
             base_url: "https://ai.example/v1?key=TOKEN1".into(),
             command: "tool --token TOKEN2".into(),
+            computer: String::new(),
+            computer_provider: String::new(),
             key_set: true,
             models: Vec::new(),
             hidden: Vec::new(),

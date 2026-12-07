@@ -62,13 +62,19 @@ if (Test-Path -LiteralPath $publishLogs) { Get-ChildItem -LiteralPath $publishLo
 $null = New-Item -ItemType Directory -Force -Path $publishLogs
 $publishLog = Join-Path $publishLogs ('publish-{0:yyyy-MM-dd-HHmmss}.log' -f (Get-Date))
 $null = Start-Transcript -LiteralPath $publishLog -UseMinimalHeader
+# While the log is kept, PowerShell takes what programs print to stderr (cargo's progress, git's notes) for errors
+# and shows it red. Show it plain; a real failure stops at the trap, which shows red again.
+$publishErrorStyle = $PSStyle.Formatting.Error
+$PSStyle.Formatting.Error = ''
 trap {
+    $PSStyle.Formatting.Error = $publishErrorStyle
     $null = Stop-Transcript
     Add-Content -LiteralPath $publishLog -Value ($_ | Out-String)
     Write-Host "Publish failed. What it printed is in $publishLog" -ForegroundColor Red
     break
 }
 function Complete-PublishLog {
+    $PSStyle.Formatting.Error = $publishErrorStyle
     $null = Stop-Transcript
     Remove-Item -LiteralPath $publishLog -Force -ErrorAction SilentlyContinue
 }

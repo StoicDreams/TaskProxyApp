@@ -38,12 +38,16 @@ pub(crate) enum BrowserMessage {
     Ping {
         ping: Value,
     },
-    /// The id is the browser's to choose, and is sent back as it came.
+    /// The id is the browser's to choose, and is sent back as it came. A command one computer sends another while
+    /// handling one it was sent itself carries `via`: the keys of the computers it passed through, in order (the
+    /// Remote Connections Protocol page's Computer to Computer), which `dispatch::check_via` reads.
     Request {
         id: Value,
         cmd: String,
         #[serde(default)]
         args: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<String>,
     },
 }
 
@@ -194,7 +198,8 @@ mod tests {
             BrowserMessage::Request {
                 id: json!(3),
                 cmd: "get_runs".into(),
-                args: json!({ "a": 1 })
+                args: json!({ "a": 1 }),
+                via: Vec::new(),
             }
         );
         assert_eq!(
@@ -202,11 +207,32 @@ mod tests {
             BrowserMessage::Request {
                 id: json!(4),
                 cmd: "get_runs".into(),
-                args: Value::Null
+                args: Value::Null,
+                via: Vec::new(),
             },
             "a command may have no arguments"
         );
         assert!(serde_json::from_value::<BrowserMessage>(json!({ "other": 1 })).is_err());
+    }
+
+    #[test]
+    fn a_command_from_another_computer_carries_the_keys_it_passed_through() {
+        let read = serde_json::from_value::<BrowserMessage>(
+            json!({ "id": 5, "cmd": "ai_write", "args": {}, "via": ["key-a", "key-b"] }),
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            BrowserMessage::Request {
+                id: json!(5),
+                cmd: "ai_write".into(),
+                args: json!({}),
+                via: vec!["key-a".into(), "key-b".into()],
+            }
+        );
+        // Written back, a command without any leaves `via` out, as a browser sends it.
+        let plain = BrowserMessage::Request { id: json!(1), cmd: "get_runs".into(), args: json!({}), via: Vec::new() };
+        assert_eq!(serde_json::to_value(plain).unwrap(), json!({ "id": 1, "cmd": "get_runs", "args": {} }));
     }
 
     #[test]

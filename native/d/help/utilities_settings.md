@@ -10,6 +10,19 @@
         </webui-page-segment>
     </webui-content>
     
+    <webui-button slot="tabs">Remote Connections</webui-button>
+    <webui-content slot="content" nodetach>
+        <webui-page-segment>
+        - **Browsers**: Settings' **Remote Connections** tab turns on using this computer's Task Proxy from a browser at www.taskproxy.com, signed in to the same Stoic Dreams account. A new browser waits under **Waiting for Approval** until you approve it here, once its code matches the one on its screen, and each approved browser has its own level: **View**, **Work** or **Commit**.
+        - **Your Computers**: Your other computers running Task Proxy, with Remote Connections on, are listed under **Your Computers**. **Connect** asks one to let this computer in: someone at that computer approves it, as a browser, once the code it shows matches the one shown here, and chooses its level. Until then this computer keeps asking, for up to 10 minutes; **Cancel** stops it. Once connected, the card says what that computer lets this one do, and **Open Screen** shows that computer's own Task Proxy here, its Files, Git Controller, Terminals and the rest, working on that computer at that level.
+        - **One way or both ways**: Approving a computer lets it use this one, and gives this one nothing on it. For both to use each other, each approves the other. A computer connected to this one is listed with the approved browsers, with a computer's icon, and can be disconnected or removed as a browser can.
+        - **Its key**: Task Proxy remembers each computer's key the first time it connects. If it changes, as after Task Proxy is installed again there, it says so and connects only once you choose **Trust New Key**. **Forget** forgets it.
+        - **Run on**: Once a connected computer has the open project too, found by the project's git remote, page scripts, favorites and saved scripts in Terminals show a **Run on** choice. Chosen, the script runs there from that computer's own copy of the project (a page's script needs the project open there), and its output shows in Terminals here as that computer's name and the terminal's, with Stop sent there.
+        - **Its AI**: On the **AI** tab, **A provider on another of your computers** writes with one of that computer's providers, such as its Ollama, sending what's being written to that computer. Its keys never leave it.
+        - **No loops**: A command passed on from computer to computer is refused once it comes back to a computer it passed through, or has passed through more than 3, so computers that use each other can never send it round and round.
+        </webui-page-segment>
+    </webui-content>
+
     <webui-button slot="tabs">Performance</webui-button>
     <webui-content slot="content" nodetach>
         <webui-page-segment>

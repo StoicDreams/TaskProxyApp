@@ -94,6 +94,41 @@ pub fn elapsed(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000)
 }
 
+/// How a run on another computer names its project here: `peer:{desktopId}|{projectId}` (Computer to Computer).
+const PEER: &str = "peer:";
+
+/// The project id a run on the computer `peer` has here.
+pub fn peer_project(peer: &str, project: &str) -> String {
+    format!("{PEER}{peer}|{project}")
+}
+
+/// The computer and its project id, for a run on another computer.
+pub fn split_peer(project: &str) -> Option<(&str, &str)> {
+    project.strip_prefix(PEER)?.split_once('|')
+}
+
+/// Runs on other computers this one follows: by computer, project and terminal, the computer's name.
+type Followed = Arc<Mutex<HashMap<(String, String, String), String>>>;
+
+/// Another computer's event as this one's Terminals takes it, when it's of a run followed here: its project named as
+/// `peer_project`, and the run's project named by the computer.
+fn peer_event(followed: &Followed, payload: &Value) -> Option<(String, Value)> {
+    let peer = payload["peer"].as_str()?;
+    let event = payload["event"].as_str()?;
+    if event != "run-changed" && event != "terminal-data" {
+        return None;
+    }
+    let mut inner = payload["payload"].clone();
+    let (project, terminal) = (inner["projectId"].as_str()?.to_string(), inner["terminalId"].as_str()?.to_string());
+    let name = followed.lock().ok()?.get(&(peer.to_string(), project.clone(), terminal))?.clone();
+    inner["projectId"] = json!(peer_project(peer, &project));
+    if inner["run"].is_object() {
+        inner["run"]["projectId"] = json!(peer_project(peer, &project));
+        inner["run"]["projectName"] = json!(name);
+    }
+    Some((event.to_string(), inner))
+}
+
 /// What the Terminal Manager's Show scripts offers: the live terminal, the project's saved scripts, its page
 /// scripts, what runs in it or in every project, and what has ended.
 pub const FILTERS: [&str; 6] = ["Live", "Saved", "Page", "Running", "All Running", "Finished"];
@@ -342,6 +377,8 @@ enum Incoming {
         output: Option<Value>,
     },
     Scripts(Vec<String>),
+    /// A run started on another computer, to follow here.
+    RemoteStarted(crate::run_on::RemoteRun),
     /// A saved script's text, read for the runner.
     ScriptText {
         key: Key,
@@ -428,14 +465,27 @@ pub struct Terminals {
     pub open_page: Option<String>,
     /// The command shown over the script, highlighted: its text and each line's runs.
     highlights: crate::code_block::Highlights,
+    /// Runs on other computers shown here.
+    followed: Followed,
+    /// Where the runner's saved script runs.
+    pub run_on: crate::run_on::RunOn,
 }
 
 impl Terminals {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Terminals {
+        let app_for_run_on = app.clone();
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
+        let followed: Followed = Arc::default();
         {
-            let (inbox, wake) = (inbox.clone(), wake.clone());
+            let (inbox, wake, followed) = (inbox.clone(), wake.clone(), followed.clone());
             taskproxy::events::listen(&app, move |event, payload| {
+                // Another computer's run followed here, as this computer's own
+                let from_peer = if event == "peer-event" { peer_event(&followed, payload) } else { None };
+                let (event, payload) = match &from_peer {
+                    Some((event, payload)) => (event.as_str(), payload),
+                    None if event == "peer-event" => return,
+                    None => (event, payload),
+                };
                 let key = || {
                     (
                         payload["projectId"]
@@ -498,7 +548,27 @@ impl Terminals {
             highlights: crate::code_block::Highlights::new(wake.clone()),
             text_pages: Vec::new(),
             open_page: None,
+            followed,
+            run_on: crate::run_on::RunOn::new(app_for_run_on, wake.clone()),
         }
+    }
+
+    /// Follows a run started on another computer: listed here as "<computer>: <terminal>", its output and stopping
+    /// sent on to that computer, at the level it gave this one.
+    pub fn follow_remote(&mut self, run: &crate::run_on::RemoteRun) {
+        if let Ok(mut followed) = self.followed.lock() {
+            followed.insert((run.peer.clone(), run.project_id.clone(), run.terminal_id.clone()), run.name.clone());
+        }
+        let key: Key = (peer_project(&run.peer, &run.project_id), run.terminal_id.clone());
+        let (followed, peer, wanted) = (self.followed.clone(), run.peer.clone(), (run.project_id.clone(), run.terminal_id.clone()));
+        self.call("get_runs", json!({ "projectId": key.0 }), move |result| {
+            let runs = result.ok()?;
+            let found = runs.as_array()?.iter().find(|r| r["projectId"] == wanted.0.as_str() && r["id"] == wanted.1.as_str())?.clone();
+            let payload = json!({ "peer": peer, "event": "run-changed", "payload": { "projectId": wanted.0, "terminalId": wanted.1, "run": found } });
+            let (_, inner) = peer_event(&followed, &payload)?;
+            Some(Incoming::Changed { key: (inner["projectId"].as_str()?.to_string(), wanted.1), run: Some(inner["run"].clone()) })
+        });
+        self.pending_select = Some(run.terminal_id.clone());
     }
 
     /// Runs a command in the background, and puts what `then` makes of its answer in the inbox.
@@ -516,6 +586,15 @@ impl Terminals {
         );
         let in_flight = self.in_flight.clone();
         in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // A run on another computer: the command goes on to it, naming the run's project as it has it there
+        let (name, args) = match args["projectId"].as_str().and_then(split_peer) {
+            Some((peer, project)) => {
+                let mut inner = args.clone();
+                inner["projectId"] = json!(project);
+                (String::from("peer_request"), json!({ "peer": peer, "cmd": name, "args": inner }))
+            }
+            None => (name, args),
+        };
         taskproxy::app::spawn(async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, WINDOW, &name, args).await,
@@ -705,6 +784,10 @@ impl Terminals {
                 }
             }
             Incoming::Scripts(scripts) => self.scripts = scripts,
+            Incoming::RemoteStarted(run) => {
+                self.runner.note = Some((format!("Script started on {}.", run.name), fabric_ui::Variant::Success));
+                self.follow_remote(&run);
+            }
             Incoming::ScriptText { key, text } => {
                 if self.runner.key.as_ref() == Some(&key) {
                     self.runner.text = text.clone();
@@ -879,6 +962,28 @@ impl Terminals {
             self.live = text.clone();
         }
         let request = self.run_request();
+        // On another computer, its own copy of the file runs: what's typed here isn't sent
+        if let Some(target) = self.runner.is_file().then(|| self.run_on.target()).flatten() {
+            if self.runner.changed() {
+                self.runner.note = Some((format!("Save the script first: {} runs its own copy of {}.", target.name, target.project_name), fabric_ui::Variant::Warning));
+                return;
+            }
+            self.runner.note = None;
+            let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+            let path = self.runner.key.as_ref().map(|k| k.1.clone()).unwrap_or_default();
+            let args = self.runner_args();
+            taskproxy::app::spawn(async move {
+                let item = match crate::run_on::run_script(&app, &target, &path, args).await {
+                    Ok(run) => Incoming::RemoteStarted(run),
+                    Err(err) => Incoming::Note(err, fabric_ui::Variant::Warning),
+                };
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(item);
+                }
+                wake();
+            });
+            return;
+        }
         if request.save.is_some() {
             self.runner.saved = Some(text);
         }
@@ -1330,6 +1435,10 @@ impl Terminals {
         let changed = self.runner.changed();
         let editable = !self.runner.read_only;
         let is_file = self.runner.is_file();
+        // A saved script can run on another computer that has the project too
+        if is_file {
+            self.run_on.ui(ui, "Run on");
+        }
         ui.horizontal_wrapped(|ui| {
             bold_label(ui, "Script Content:");
             if !editable {
@@ -1647,6 +1756,61 @@ mod tests {
 
     fn key(id: &str) -> Key {
         (String::from("p"), String::from(id))
+    }
+
+    /// A run started on another computer is listed by that computer's name, its output read and its stop sent there,
+    /// and its events followed as this computer's own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_on_another_computer_is_followed_here_and_stopped_there() {
+        let (mut terminals, _dir) = terminals();
+        let sent = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let kept = sent.clone();
+        taskproxy::shell_view::testing::play_peer(&terminals.app, "d1", "Studio", "work", move |cmd, args| {
+            kept.lock().unwrap().push((cmd.to_string(), args.clone()));
+            Ok(match cmd {
+                "get_runs" => json!([run("build", true, 5, 2)]),
+                "get_run_output" => json!({ "run": 2, "seq": 1, "data": "from the studio" }),
+                _ => Value::Null,
+            })
+        })
+        .unwrap();
+        taskproxy::commands::from_window(&terminals.app, WINDOW, "peer_connect", Args::new(json!({ "desktopId": "d1" })).unwrap()).await.unwrap();
+        let remote = crate::run_on::RemoteRun { peer: "d1".into(), name: "Studio".into(), project_id: "p".into(), terminal_id: "build".into() };
+        terminals.follow_remote(&remote);
+        let there: Key = (peer_project("d1", "p"), String::from("build"));
+        for _ in 0..400 {
+            terminals.take_incoming();
+            if terminals.runs.iter().any(|r| r.key() == there) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let listed = terminals.runs.iter().find(|r| r.key() == there).cloned().expect("listed");
+        assert_eq!(listed.project_name, "Studio");
+        let all = choices(&terminals.runs, &[], "All Running", "here", None);
+        assert_eq!(all[0].display, "Studio: build (Running)");
+        // Its events reach it as this computer's own; another computer's runs not followed don't
+        taskproxy::shell_view::testing::play_peer_event(&terminals.app, "d1", "run-changed", json!({ "projectId": "p", "terminalId": "other", "run": run("other", true, 1, 1) }));
+        taskproxy::shell_view::testing::play_peer_event(&terminals.app, "d1", "run-changed", json!({ "projectId": "p", "terminalId": "build", "run": run("build", false, 5, 2) }));
+        terminals.take_incoming();
+        assert!(!terminals.runs.iter().any(|r| r.id == "other"));
+        assert!(!terminals.runs.iter().find(|r| r.key() == there).unwrap().running, "ended there");
+        // Its stop goes to the computer it runs on, naming the project as it has it there
+        terminals.act("stop_run", json!({ "terminalId": "build", "projectId": there.0 }));
+        for _ in 0..400 {
+            if sent.lock().unwrap().iter().any(|(cmd, _)| cmd == "stop_run") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let stop = sent.lock().unwrap().iter().find(|(cmd, _)| cmd == "stop_run").cloned().expect("sent there");
+        assert_eq!(stop.1, json!({ "terminalId": "build", "projectId": "p" }));
+    }
+
+    #[test]
+    fn a_runs_project_on_another_computer_is_named_with_that_computer() {
+        assert_eq!(split_peer(&peer_project("d1", "p|q")), Some(("d1", "p|q")));
+        assert_eq!(split_peer("p"), None);
     }
 
     fn shown(terminals: &mut Terminals, id: &str) -> String {

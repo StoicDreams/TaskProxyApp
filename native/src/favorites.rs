@@ -91,6 +91,8 @@ enum Incoming {
         run: bool,
     },
     Ran(Result<Value, String>),
+    /// A favorite started on another computer.
+    RanThere(Result<crate::run_on::RemoteRun, String>),
     Candidates(Result<Value, String>),
     Saved(Result<Value, String>),
     /// A project's images that could be a favorite's icon.
@@ -124,6 +126,10 @@ pub struct Favorites {
     pub note: Option<(String, Variant)>,
     /// A run that started, for the window to show in Terminals: its id and project.
     pub started: Option<(String, String)>,
+    /// A run that started on another computer, for Terminals to follow.
+    pub started_remote: Option<crate::run_on::RemoteRun>,
+    /// Where the open project's favorites run: this computer, or another with the project too.
+    pub run_on: crate::run_on::RunOn,
     /// Choosing a favorite's icon or emoji with the icon search: the favorite's id.
     pub icon_pick: Option<(String, crate::icon_search::IconSearch)>,
     /// Choosing one of its project's images: the favorite's id, the images, and the one chosen.
@@ -135,6 +141,8 @@ pub struct Favorites {
 impl Favorites {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Favorites {
         Favorites {
+            run_on: crate::run_on::RunOn::new(app.clone(), wake.clone()),
+            started_remote: None,
             app,
             inbox: Arc::default(),
             wake,
@@ -282,6 +290,18 @@ impl Favorites {
             "id": favorite["id"], "name": favorite["name"], "project": favorite["project"], "source": favorite["source"],
             "params": favorite["params"], "scopes": favorite["scopes"], "pageValues": page_values,
         });
+        // The open project's favorite can run on another computer that has the project, from its own copy
+        if let Some(target) = self.run_on.target().filter(|_| normalize(&project) == normalize(&open)) {
+            let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+            taskproxy::app::spawn(async move {
+                let ran = crate::run_on::run_favorite(&app, &target, &run).await;
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(Incoming::RanThere(ran));
+                }
+                wake();
+            });
+            return;
+        }
         self.call("run_favorite", json!({ "favorite": run }), Incoming::Ran);
     }
 
@@ -369,7 +389,8 @@ impl Favorites {
                         run["projectId"].as_str().unwrap_or_default().to_string(),
                     ));
                 }
-                Incoming::Ran(Err(err)) | Incoming::Saved(Err(err)) => {
+                Incoming::RanThere(Ok(run)) => self.started_remote = Some(run),
+                Incoming::Ran(Err(err)) | Incoming::Saved(Err(err)) | Incoming::RanThere(Err(err)) => {
                     self.note = Some((err, Variant::Warning))
                 }
                 Incoming::Candidates(result) => self.candidates = Some(result),
@@ -439,6 +460,7 @@ impl Favorites {
     pub fn bar_ui(&mut self, ui: &mut Ui) -> bool {
         let manage = crate::icons::button(ui, "pencil", 34.0, "Manage favorite scripts").clicked();
         ui.add_space(6.0);
+        self.run_on.ui(ui, "Run favorites on");
         let shown = self.shown();
         if shown.is_empty() {
             let room = ui.available_width();
@@ -1073,15 +1095,16 @@ mod tests {
         f.trust_and_run(&id, &[]);
         f.trust = None;
         wait(&mut f, &|f| f.started.is_some());
+        // The script makes the file before it writes to it, so wait for what it wrote, not for the file
+        let wrote = || {
+            std::fs::read_to_string(root.join("ran.txt"))
+                .map(|text| text.trim().to_string())
+                .unwrap_or_default()
+        };
         let started = tokio::time::Instant::now();
-        while !root.join("ran.txt").exists() && started.elapsed() < Duration::from_secs(20) {
+        while wrote() != "Hi Erik" && started.elapsed() < Duration::from_secs(20) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(
-            std::fs::read_to_string(root.join("ran.txt"))
-                .unwrap()
-                .trim(),
-            "Hi Erik"
-        );
+        assert_eq!(wrote(), "Hi Erik");
     }
 }

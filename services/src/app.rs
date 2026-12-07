@@ -264,6 +264,7 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::services::ollama::OllamaState::default())
         .manage(crate::plugins::commands::PluginsShown::default())
         .manage(crate::remote::Remote::default())
+        .manage(crate::remote::peers::Peers::default())
         .manage(crate::remote::screens::RemoteScreens::default())
         .manage(crate::events::Listeners::default())
 }

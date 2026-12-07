@@ -64,7 +64,7 @@ fn page_key(page: Option<NativePage>, path: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{page:?}").hash(&mut h);
     // (Files, Git and Nav are their own routes, whatever path was shown before them)
-    if matches!(page, Some(NativePage::Home | NativePage::Doc | NativePage::Page | NativePage::Plugin | NativePage::NotFound)) {
+    if matches!(page, Some(NativePage::Home | NativePage::Doc | NativePage::Page | NativePage::Plugin | NativePage::Peer | NativePage::NotFound)) {
         path.hash(&mut h);
     }
     h.finish()
@@ -87,6 +87,8 @@ pub enum NativePage {
     Nav,
     /// A plugin's page (`plugin_page`), its route `/plugin/{id}/{page}`.
     Plugin,
+    /// Another of the account's computers' screens (`peer_screen`), its route `/computer/{desktopId}`.
+    Peer,
     /// A route the app has no page for.
     NotFound,
 }
@@ -111,6 +113,7 @@ impl NativePage {
             NativePage::Doc => "/doc",
             NativePage::Nav => "/nav-manager",
             NativePage::Plugin => "/plugin",
+            NativePage::Peer => "/computer",
             NativePage::NotFound => "/not-found",
         }
     }
@@ -125,6 +128,7 @@ impl NativePage {
             NativePage::Doc => "Task Proxy",
             NativePage::Nav => "Project Navigation",
             NativePage::Plugin => "Plugin",
+            NativePage::Peer => "Another Computer",
             NativePage::NotFound => "Page Not Found",
         }
     }
@@ -197,6 +201,7 @@ pub struct Shell {
     /// The Navigation Manager page.
     pub nav_manager: crate::nav_manager::NavManager,
     pub plugin_page: crate::plugin_page::PluginPage,
+    pub peer_screen: crate::peer_screen::PeerScreen,
     pub plugin_nav: crate::plugin_page::PluginNav,
     /// What app.js did for the whole app: startup, opening and closing projects, saving.
     pub core: crate::core::Core,
@@ -298,6 +303,7 @@ impl Shell {
             account: crate::account::Account::new(app.clone(), wake.clone()),
             nav_manager: crate::nav_manager::NavManager::new(app.clone(), wake.clone()),
             plugin_page: crate::plugin_page::PluginPage::new(app.clone(), wake.clone()),
+            peer_screen: crate::peer_screen::PeerScreen::new(app.clone(), wake.clone()),
             plugin_nav: crate::plugin_page::PluginNav::new(app.clone(), wake.clone()),
             core: crate::core::Core::new(app.clone(), wake.clone()),
             notifications: crate::notifications::Notifications::new(app.clone(), wake.clone()),
@@ -384,6 +390,14 @@ impl Shell {
             self.plugin_page.open(&plugin, &page, params);
             return;
         }
+        // Another computer's screen, which a remote screen can't show (no command goes on from it)
+        if let Some(desktop_id) = crate::peer_screen::PeerScreen::parse(path) {
+            self.native_page = Some(NativePage::Peer);
+            self.page.path = path.to_string();
+            let name = self.home.remote.peer_name(desktop_id);
+            self.peer_screen.open(desktop_id, &name);
+            return;
+        }
         if let Some(page) = [NativePage::Files, NativePage::Git, NativePage::Nav, NativePage::Favorites]
             .into_iter()
             .find(|page| page.path() == path)
@@ -441,7 +455,7 @@ impl Shell {
         let route = match self.native_page {
             Some(NativePage::Page | NativePage::Plugin | NativePage::Doc) => Some(self.page.path.clone()),
             Some(NativePage::Home) => Some(String::from("/")),
-            Some(NativePage::Favorites | NativePage::NotFound) | None => None,
+            Some(NativePage::Favorites | NativePage::NotFound | NativePage::Peer) | None => None,
             Some(page) => Some(page.path().to_string()),
         };
         if let Some(route) = route {
@@ -575,6 +589,13 @@ impl Shell {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }
         });
+    }
+
+    /// Shows a run started on another computer in Terminals, which follows it from there.
+    fn follow_remote(&mut self, run: &crate::run_on::RemoteRun) {
+        self.terminals.follow_remote(run);
+        let project = crate::terminals::peer_project(&run.peer, &run.project_id);
+        self.open_screen("terminals", Some(&run.terminal_id), Some(&project));
     }
 
     /// The tool last shown in the open project, when one was.
@@ -990,6 +1011,16 @@ impl Shell {
                     self.open_screen("terminals", Some(&run), None);
                 }
                 self.alerts.append(&mut self.home.remote.notices);
+                if let Some(desktop_id) = self.home.remote.open_screen.take() {
+                    self.go(&crate::peer_screen::PeerScreen::path(&desktop_id));
+                }
+            }
+            Some(NativePage::Peer) => {
+                self.peer_screen.ui(ui);
+                // Closed, back to Settings, where it was opened
+                if self.peer_screen.desktop_id.is_empty() {
+                    self.go("/");
+                }
             }
             Some(NativePage::Nav) => self.nav_manager.ui(ui),
             Some(NativePage::Plugin) => {
@@ -1029,6 +1060,9 @@ impl Shell {
                 self.pages.ui(ui);
                 if let Some((run, project)) = self.pages.started.take() {
                     self.open_screen("terminals", Some(&run), Some(&project));
+                }
+                if let Some(run) = self.pages.started_remote.take() {
+                    self.follow_remote(&run);
                 }
                 if let Some(path) = self.pages.follow.take() {
                     self.go(&path);
@@ -1491,6 +1525,7 @@ impl Shell {
             Some(NativePage::Nav) => (String::from("Project Navigation"), String::from("Manage pages for this project")),
             Some(NativePage::Home) => self.home.title(),
             Some(NativePage::Plugin) => self.plugin_page.title(),
+            Some(NativePage::Peer) => (String::from("Another Computer"), self.peer_screen.name.clone()),
             Some(page) => (page.title().to_string(), String::new()),
             None => (self.page.title.clone(), self.page.subtitle.clone()),
         };
@@ -1573,6 +1608,9 @@ impl Shell {
         self.favorites.receive(&page);
         if let Some((run, project)) = self.favorites.started.take() {
             self.open_screen("terminals", Some(&run), Some(&project));
+        }
+        if let Some(run) = self.favorites.started_remote.take() {
+            self.follow_remote(&run);
         }
         self.route_favorite_trust();
         let mut row = ui.child_ui(full.expand(-4.0), Direction::Horizontal { wrap: false });

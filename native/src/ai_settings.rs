@@ -40,6 +40,9 @@ pub struct Card {
     pub project: String,
     pub location: String,
     pub command: String,
+    /// Another computer's provider: the computer's id, and the provider's id there.
+    pub computer: String,
+    pub computer_provider: String,
     /// Models typed in: the name shown and the id.
     pub rows: Vec<(String, String)>,
     pub key: String,
@@ -82,6 +85,8 @@ impl Card {
             project: vertex.as_ref().map(|v| v.0.clone()).unwrap_or_default(),
             location: vertex.map(|v| v.1).unwrap_or_else(|| String::from("global")),
             command: text("command"),
+            computer: text("computer"),
+            computer_provider: text("computerProvider"),
             rows: models,
             key: text("draftKey"),
             clear_key: provider["clearKey"].as_bool().unwrap_or(false),
@@ -212,6 +217,8 @@ impl Card {
             "azure" => presets::azure_url(&self.url).err(),
             "bedrock" => presets::bedrock_url(&self.region).err(),
             "vertex" => presets::vertex_url(&self.project, &self.location).err(),
+            "computer" if self.computer.is_empty() => Some(String::from("Choose one of your computers.")),
+            "computer" if self.computer_provider.is_empty() => Some(String::from("Choose which of its providers to use.")),
             _ => None,
         };
         problem.or_else(|| {
@@ -250,6 +257,10 @@ impl Card {
             "hidden": hidden,
             "limits": limits,
         });
+        if p.is_some_and(|p| p.kind == "computer") {
+            update["computer"] = json!(self.computer);
+            update["computerProvider"] = json!(self.computer_provider);
+        }
         if let Some(models) = self.typed_models() {
             update["models"] = json!(models);
         }
@@ -274,6 +285,10 @@ enum Incoming {
     Started(String),
     StepFailed(usize, usize, String),
     Changed(Value),
+    /// The computers connected, for an Another computer provider.
+    Computers(Vec<(String, String)>),
+    /// A computer's providers (id and name), or why they couldn't be read.
+    PeerProviders(String, Result<Vec<(String, String)>, String>),
 }
 
 pub struct AiSettings {
@@ -302,6 +317,10 @@ pub struct AiSettings {
     pub open_local_models: bool,
     /// Instructions: every block, global and the open project's, as a row's Instructions for AI edits its own.
     pub instructions: crate::ai_instructions::Editor,
+    /// The computers connected now (id and name), once asked, for an Another computer provider.
+    computers: Option<Vec<(String, String)>>,
+    /// Each computer's providers, once asked.
+    peer_providers: HashMap<String, Result<Vec<(String, String)>, String>>,
 }
 
 impl AiSettings {
@@ -339,7 +358,28 @@ impl AiSettings {
             step_problems: HashMap::new(),
             started: None,
             open_local_models: false,
+            computers: None,
+            peer_providers: HashMap::new(),
         }
+    }
+
+    /// Asks which computers are connected, and what providers the chosen one has.
+    fn ask_computers(&mut self) {
+        self.computers = Some(Vec::new());
+        self.call("peer_list", json!({}), |r| {
+            let list = r.ok()?;
+            let connected = list["computers"].as_array()?.iter().filter(|c| c["state"] == "connected").filter_map(|c| Some((c["desktopId"].as_str()?.to_string(), c["name"].as_str().unwrap_or_default().to_string()))).collect();
+            Some(Incoming::Computers(connected))
+        });
+    }
+
+    fn ask_peer_providers(&mut self, computer: &str) {
+        self.peer_providers.insert(computer.to_string(), Ok(Vec::new()));
+        let peer = computer.to_string();
+        self.call("peer_request", json!({ "peer": computer, "cmd": "ai_models_for_peers", "args": {} }), move |r| {
+            let read = r.map(|v| v["providers"].as_array().into_iter().flatten().filter_map(|p| Some((p["id"].as_str()?.to_string(), p["name"].as_str().unwrap_or_default().to_string()))).collect());
+            Some(Incoming::PeerProviders(peer, read))
+        });
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
@@ -392,6 +432,10 @@ impl AiSettings {
                     if !self.dirty {
                         self.draw_cards();
                     }
+                }
+                Incoming::Computers(list) => self.computers = Some(list),
+                Incoming::PeerProviders(peer, read) => {
+                    self.peer_providers.insert(peer, read);
                 }
                 Incoming::Changed(view) => {
                     self.view = Some(view);
@@ -593,6 +637,7 @@ impl AiSettings {
         let mut test = None;
         let mut run = None;
         let mut open = None;
+        let (mut ask_computers, mut ask_providers) = (false, None::<String>);
         {
             let card = &mut self.cards[at];
             let Some(preset) = card.preset() else {
@@ -702,6 +747,55 @@ impl AiSettings {
                     dirty |= text_row(ui, "Location", &mut card.location, "global", "global, unless your company keeps its data in one region, such as us-central1 or europe-west4.");
                 }
                 "command" => dirty |= text_row(ui, "Command", &mut card.command, "my-ai --model {model}", "Runs in PowerShell in the project's folder. The request is sent to its input, and what it prints is the draft."),
+                "computer" => {
+                    if self.computers.is_none() {
+                        ask_computers = true;
+                    }
+                    let mut computers = self.computers.clone().unwrap_or_default();
+                    // (One chosen before, not connected now, still shows as chosen)
+                    if !card.computer.is_empty() && !computers.iter().any(|c| c.0 == card.computer) {
+                        computers.push((card.computer.clone(), String::from("A computer not connected now")));
+                    }
+                    form_row(ui, "Computer", |ui| {
+                        if computers.is_empty() {
+                            ui.wrapped_label("No other computer is connected. Connect to one in Settings, under Remote Connections, Your Computers.");
+                        } else {
+                            let mut at = computers.iter().position(|c| c.0 == card.computer).map_or(0, |i| i + 1);
+                            let labels: Vec<&str> = std::iter::once("Choose a computer").chain(computers.iter().map(|c| c.1.as_str())).collect();
+                            if crate::widgets::select(ui, "Computer", &mut at, &labels).changed() {
+                                card.computer = at.checked_sub(1).map(|i| computers[i].0.clone()).unwrap_or_default();
+                                card.computer_provider.clear();
+                                dirty = true;
+                            }
+                        }
+                        if crate::widgets::icon_button(ui, "refresh", "Refresh Computers", "info").clicked() {
+                            ask_computers = true;
+                        }
+                    });
+                    if !card.computer.is_empty() {
+                        match self.peer_providers.get(&card.computer) {
+                            None => ask_providers = Some(card.computer.clone()),
+                            Some(Err(err)) => {
+                                crate::widgets::alert(ui, &format!("Its providers couldn't be read: {err}"), "warning", false);
+                            }
+                            Some(Ok(providers)) => {
+                                let mut providers = providers.clone();
+                                if !card.computer_provider.is_empty() && !providers.iter().any(|p| p.0 == card.computer_provider) {
+                                    providers.push((card.computer_provider.clone(), String::from("A provider it doesn't list now")));
+                                }
+                                form_row(ui, "Its provider", |ui| {
+                                    let mut at = providers.iter().position(|p| p.0 == card.computer_provider).map_or(0, |i| i + 1);
+                                    let labels: Vec<&str> = std::iter::once("Choose a provider").chain(providers.iter().map(|p| p.1.as_str())).collect();
+                                    if crate::widgets::select(ui, "Its provider", &mut at, &labels).changed() {
+                                        card.computer_provider = at.checked_sub(1).map(|i| providers[i].0.clone()).unwrap_or_default();
+                                        dirty = true;
+                                    }
+                                    ui.wrapped_label("One of the AI providers set up in Task Proxy on that computer.");
+                                });
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             // Models typed in
@@ -820,6 +914,12 @@ impl AiSettings {
         }
         if let Some(url) = open {
             self.call("open_url", json!({ "url": url }), |_| None);
+        }
+        if ask_computers {
+            self.ask_computers();
+        }
+        if let Some(computer) = ask_providers {
+            self.ask_peer_providers(&computer);
         }
         self.finish(at, dirty, remove);
     }
@@ -1132,6 +1232,26 @@ mod tests {
         assert!(!claude.reads);
         assert_eq!(claude.claude, [false, true, false]);
         assert!(!claude.changed());
+    }
+
+    /// An Another computer provider is saved with the computer and its provider there, and read back as one.
+    #[test]
+    fn another_computers_provider_saves_the_computer_and_its_provider() {
+        let mut card = Card::new(json!({ "id": "", "kind": "openAi", "baseUrl": "" }), false);
+        card.preset = Some("computer");
+        card.chose_preset(false);
+        assert_eq!(card.problem().as_deref(), Some("Choose one of your computers."));
+        card.computer = String::from("d1");
+        assert_eq!(card.problem().as_deref(), Some("Choose which of its providers to use."));
+        card.computer_provider = String::from("p-b");
+        card.name = String::from("Studio's Ollama");
+        assert_eq!(card.problem(), None);
+        let read = card.read();
+        assert_eq!((read["kind"].clone(), read["computer"].clone(), read["computerProvider"].clone()), (json!("computer"), json!("d1"), json!("p-b")));
+        assert!(read.get("models").is_none(), "its models are listed by that computer");
+        let saved = Card::new(json!({ "id": "x", "name": "Studio's Ollama", "kind": "computer", "computer": "d1", "computerProvider": "p-b", "models": [{ "id": "qwen", "name": "" }], "hidden": [] }), false);
+        assert_eq!((saved.preset, saved.computer.as_str(), saved.computer_provider.as_str()), (Some("computer"), "d1", "p-b"));
+        assert!(!saved.changed());
     }
 
     #[test]

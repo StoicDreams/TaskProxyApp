@@ -2,6 +2,11 @@
 //! name (and off), keeping the computer awake while it's on, the browsers waiting to be approved (approved only when
 //! their code matches the one on their screen), those refused, those approved (what each may do, Disconnect,
 //! Remove), and what browsers did. A notice the services send goes to the alerts.
+//!
+//! Your Computers (Computer to Computer): the account's other computers with Remote Connections on, each connected
+//! to from here as a browser connects (`peer_*` commands): this computer's code to compare while one approves it,
+//! what it lets this one do once connected, and Open Screen, which shows its screens here (`peer_screen.rs`).
+//! Another computer connected to this one is listed with the approved browsers, with a computer's icon.
 
 use fabric_ui::Ui;
 use serde_json::{Value, json};
@@ -27,6 +32,9 @@ pub fn when(ms: Option<i64>) -> String {
 
 enum Incoming {
     Status(Value),
+    Peers(Value),
+    PeersChanged,
+    PeerNote(String, &'static str),
     Log(Vec<Value>),
     Note(String, &'static str),
     Changed(Option<(String, String)>),
@@ -45,6 +53,45 @@ pub struct Remote {
     pub confirm_remove: Option<String>,
     /// Notices the services sent, for the shell's alerts.
     pub notices: Vec<(String, String)>,
+    /// The account's other computers (`peer_list`), and whether they were asked for.
+    peers: Option<Value>,
+    peers_asked: bool,
+    /// What a Your Computers action said, shown by its buttons.
+    pub peer_note: Option<(String, &'static str)>,
+    /// A computer whose screen to open (`/computer/{id}`), for the shell.
+    pub open_screen: Option<String>,
+}
+
+/// A small icon saying what something is (a computer or a browser), told to a screen reader as `label`.
+fn kind_icon(ui: &mut Ui, name: &str, label: &str) {
+    let (side, row, ink) = (ui.theme().text_size, ui.theme().row_height, ui.theme().text);
+    let rect = ui.allocate(fabric_ui::vec2(side, row));
+    let at = fabric_ui::Rect::from_min_size(fabric_ui::vec2(rect.min.x, rect.center().y - side / 2.0), fabric_ui::vec2(side, side));
+    crate::icons::paint(ui, name, at, ink);
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, fabric_ui::Sense::HOVER);
+    ui.access(&r, fabric_ui::Role::Image, label);
+    ui.tooltip(&r, label);
+}
+
+/// What a computer's state says, for Your Computers.
+pub fn peer_state_text(computer: &Value) -> String {
+    let name = computer["name"].as_str().unwrap_or("That computer");
+    match computer["state"].as_str().unwrap_or("off") {
+        "connecting" => String::from("Connecting…"),
+        "approval" => format!("Waiting for someone at {name} to approve this computer."),
+        "connected" => match computer["level"].as_str() {
+            Some("view") => format!("Connected. {name} lets this computer look at its projects, changes, and runs."),
+            Some("work") => format!("Connected. {name} lets this computer look, edit, set variables, and run trusted scripts there."),
+            Some("commit") => format!("Connected. {name} lets this computer look, edit, run trusted scripts, commit, pull, push, and change branches there."),
+            _ => String::from("Connected."),
+        },
+        "refused" => format!("{name} refused this computer. Someone there can allow it to ask again."),
+        "keyChanged" => format!("{name}'s key changed since this computer first connected to it."),
+        "failed" => computer["reason"].as_str().unwrap_or("It couldn't connect.").to_string(),
+        _ if computer["active"].as_bool() == Some(false) => format!("{name} isn't on right now. Last seen {}.", when(computer["lastSeen"].as_i64())),
+        _ => String::from("Not connected."),
+    }
 }
 
 impl Remote {
@@ -53,6 +100,16 @@ impl Remote {
         {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
+                if event == "peer-changed" {
+                    if let Ok(mut i) = inbox.lock() {
+                        i.push(Incoming::PeersChanged);
+                        if let Some(text) = payload["notice"]["text"].as_str() {
+                            i.push(Incoming::PeerNote(text.to_string(), if payload["notice"]["severity"] == "warning" { "warning" } else { "info" }));
+                        }
+                    }
+                    wake();
+                    return;
+                }
                 if event != "remote-changed" {
                     return;
                 }
@@ -63,7 +120,23 @@ impl Remote {
                 wake();
             });
         }
-        Remote { app, inbox, wake, status: None, asked: false, name: String::new(), named_from: None, log: None, note: None, confirm_remove: None, notices: Vec::new() }
+        Remote {
+            app,
+            inbox,
+            wake,
+            status: None,
+            asked: false,
+            name: String::new(),
+            named_from: None,
+            log: None,
+            note: None,
+            confirm_remove: None,
+            notices: Vec::new(),
+            peers: None,
+            peers_asked: false,
+            peer_note: None,
+            open_screen: None,
+        }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
@@ -90,6 +163,27 @@ impl Remote {
         }));
     }
 
+    /// The name of the computer `desktop_id`, as Your Computers lists it.
+    pub fn peer_name(&self, desktop_id: &str) -> String {
+        self.peers
+            .as_ref()
+            .and_then(|peers| peers["computers"].as_array()?.iter().find(|c| c["desktopId"] == desktop_id)?["name"].as_str().map(String::from))
+            .unwrap_or_default()
+    }
+
+    fn load_peers(&mut self) {
+        self.peers_asked = true;
+        self.call("peer_list", json!({}), |r| Some(match r {
+            Ok(v) => Incoming::Peers(v),
+            Err(err) => Incoming::PeerNote(err, "warning"),
+        }));
+    }
+
+    /// A Your Computers action; what it says goes by its buttons, and the list follows `peer-changed`.
+    fn peer_act(&self, name: &str, desktop_id: &str) {
+        self.call(name, json!({ "desktopId": desktop_id }), |r| r.err().map(|err| Incoming::PeerNote(err, "danger")));
+    }
+
     /// A change whose answer is the new status.
     fn apply(&self, name: &str, args: Value) {
         self.call(name, args, |r| Some(match r {
@@ -105,6 +199,13 @@ impl Remote {
         for item in items {
             match item {
                 Incoming::Status(status) => self.status = Some(status),
+                Incoming::Peers(peers) => self.peers = Some(peers),
+                Incoming::PeersChanged => {
+                    if self.peers_asked {
+                        self.load_peers();
+                    }
+                }
+                Incoming::PeerNote(text, variant) => self.peer_note = Some((text, variant)),
                 Incoming::Log(entries) => self.log = Some(entries),
                 Incoming::Note(text, variant) => self.note = Some((text, variant)),
                 Incoming::Changed(notice) => {
@@ -112,6 +213,9 @@ impl Remote {
                         self.notices.push(notice);
                     }
                     self.load();
+                    if self.peers_asked {
+                        self.load_peers();
+                    }
                 }
             }
         }
@@ -235,13 +339,14 @@ impl Remote {
         for browser in &approved {
             let key = browser["key"].as_str().unwrap_or_default().to_string();
             let connected = browser["connected"].as_bool().unwrap_or(false);
-            let extra = if connected {
-                match browser["route"].as_str() {
-                    Some(route) => format!("(connected now: {route})"),
-                    None => String::from("(connected now)"),
-                }
-            } else {
-                String::new()
+            let computer = browser["kind"] == "computer";
+            let extra = match (connected, computer, browser["route"].as_str()) {
+                (true, true, Some(route)) => format!("(a computer, connected to this one now: {route})"),
+                (true, true, None) => String::from("(a computer, connected to this one now)"),
+                (true, false, Some(route)) => format!("(connected now: {route})"),
+                (true, false, None) => String::from("(connected now)"),
+                (false, true, _) => String::from("(a computer)"),
+                (false, false, _) => String::new(),
             };
             self.title_ui(ui, browser, &extra);
             ui.small(&format!("Added {}.", when(browser["added"].as_i64())));
@@ -270,6 +375,7 @@ impl Remote {
                 }
             }
         }
+        self.your_computers_ui(ui, enabled);
         // Activity
         ui.heading("Activity");
         ui.wrapped_label("Every command a browser sends is logged here, without what it sent.");
@@ -299,9 +405,87 @@ impl Remote {
         }
     }
 
+    /// Your Computers: the account's other computers, connected to from here.
+    fn your_computers_ui(&mut self, ui: &mut Ui, enabled: bool) {
+        ui.heading("Your Computers");
+        if !enabled {
+            ui.wrapped_label("Turn on Remote Connections to connect to your other computers running Task Proxy, signed in to the same Stoic Dreams account.");
+            return;
+        }
+        if !self.peers_asked {
+            self.load_peers();
+        }
+        ui.wrapped_label("Your other computers with Remote Connections on. Connect to one to use it from here: someone there approves this computer once its code matches, and chooses what it may do. That computer can't use this one unless you approve it here too.");
+        let peers = self.peers.clone();
+        let code = peers.as_ref().and_then(|p| p["code"].as_str()).unwrap_or_default().to_string();
+        let computers = peers.as_ref().and_then(|p| p["computers"].as_array().cloned()).unwrap_or_default();
+        if peers.is_some() && computers.is_empty() {
+            ui.wrapped_label("No other computer on your account has Remote Connections on.");
+        }
+        for computer in &computers {
+            let id = computer["desktopId"].as_str().unwrap_or_default().to_string();
+            let name = computer["name"].as_str().unwrap_or_default();
+            let state = computer["state"].as_str().unwrap_or("off");
+            ui.push_id(&id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    kind_icon(ui, "desktop", "A computer");
+                    crate::widgets::term(ui, name, "");
+                    let (badge, theme) = match state {
+                        "connected" => ("Connected", "success"),
+                        "approval" => ("Waiting for approval", "info"),
+                        "connecting" => ("Connecting", "info"),
+                        "refused" => ("Refused", "danger"),
+                        "keyChanged" => ("Key changed", "warning"),
+                        "failed" => ("Not connected", "warning"),
+                        _ if computer["active"].as_bool() == Some(false) => ("Off", "secondary"),
+                        _ => ("Not connected", "secondary"),
+                    };
+                    crate::widgets::badge(ui, badge, theme);
+                });
+                ui.wrapped_label(&peer_state_text(computer));
+                if state == "approval" {
+                    crate::widgets::alert(ui, &format!("Approve it on {name} only when the code it shows is this computer's: {code}"), "info", false);
+                }
+                if state == "keyChanged" || computer["keyChanged"] == true {
+                    crate::widgets::alert(ui, &format!("{name}'s key isn't the one this computer remembers for it. That happens when Task Proxy is installed again there; otherwise someone may be pretending to be it. Trust the new key only if you know why it changed."), "warning", false);
+                }
+                let (left, right) = match state {
+                    "connected" => ("Disconnect", vec![crate::widgets::Action::new("Open Screen", "primary")]),
+                    "connecting" | "approval" => ("Cancel", Vec::new()),
+                    "keyChanged" => ("Forget", vec![crate::widgets::Action::new("Trust New Key", "warning")]),
+                    _ => ("Forget", vec![crate::widgets::Action::new("Connect", "primary")]),
+                };
+                let (left_clicked, right) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, left, "secondary"), &right);
+                if left_clicked.clicked() {
+                    self.peer_note = None;
+                    self.peer_act(if left == "Forget" { "peer_forget" } else { "peer_disconnect" }, &id);
+                }
+                if right.first().is_some_and(|r| r.clicked()) {
+                    self.peer_note = None;
+                    match state {
+                        "connected" => self.open_screen = Some(id.clone()),
+                        "keyChanged" => self.peer_act("peer_trust_key", &id),
+                        _ => self.peer_act("peer_connect", &id),
+                    }
+                }
+            });
+        }
+        if crate::widgets::icon_button(ui, "refresh", "Refresh", "info").clicked() {
+            self.peer_note = None;
+            self.load_peers();
+        }
+        if let Some((text, variant)) = self.peer_note.clone()
+            && crate::widgets::alert(ui, &text, variant, true)
+        {
+            self.peer_note = None;
+        }
+    }
+
     /// A browser's name with its code, which is what's compared across the two screens.
     fn title_ui(&self, ui: &mut Ui, browser: &Value, extra: &str) {
         ui.horizontal_wrapped(|ui| {
+            let computer = browser["kind"] == "computer";
+            kind_icon(ui, if computer { "desktop" } else { "window" }, if computer { "A computer" } else { "A browser" });
             crate::widgets::term(ui, browser["name"].as_str().unwrap_or_default(), "");
             crate::widgets::badge(ui, browser["code"].as_str().unwrap_or_default(), "secondary");
             if !extra.is_empty() {
@@ -339,6 +523,52 @@ mod tests {
         // (Sized to its label and the option shown, not across the row with the label at its far end)
         let choice = harness.get(fabric_ui::Role::ComboBox, "While it's on").rect;
         assert!(choice.width() < 500.0, "the choice beside its label: {choice:?}");
+    }
+
+    /// Steps the harness until `done`, as commands answer through the app's runtime.
+    async fn until(harness: &mut fabric_ui::Harness<'_>, mut done: impl FnMut(&fabric_ui::Harness<'_>) -> bool) {
+        for _ in 0..400 {
+            harness.step();
+            if done(harness) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("never happened");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn your_computers_connects_to_another_computer_and_shows_what_it_may_do_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", |_, _| Ok(Value::Null)).unwrap();
+        let remote = std::rc::Rc::new(std::cell::RefCell::new(Remote::new(app, Arc::new(|| {}))));
+        {
+            let mut r = remote.borrow_mut();
+            r.asked = true;
+            r.status = Some(json!({ "enabled": true, "name": "Laptop", "keepAwake": false, "waiting": [], "approved": [] }));
+        }
+        let drawn = remote.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(fabric_ui::vec2(900.0, 2400.0)).step();
+        until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Connect").is_some()).await;
+        harness.click(fabric_ui::Role::Button, "Connect");
+        until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Open Screen").is_some()).await;
+        assert!(harness.get_label("Connected. Studio lets this computer look, edit, set variables, and run trusted scripts there.").rect.width() > 0.0);
+        harness.click(fabric_ui::Role::Button, "Open Screen");
+        assert_eq!(remote.borrow_mut().open_screen.take().as_deref(), Some("d1"));
+        // While it waits for approval there, this computer's code shows to compare
+        remote.borrow_mut().peers = Some(json!({ "code": "ABC-DEF", "computers": [{ "desktopId": "d1", "name": "Studio", "active": true, "state": "approval" }] }));
+        harness.step();
+        assert!(harness.query(fabric_ui::Role::Button, "Cancel").is_some());
+        assert!(harness.get_label("Approve it on Studio only when the code it shows is this computer's: ABC-DEF").rect.width() > 0.0);
+    }
+
+    #[test]
+    fn a_computers_state_says_what_it_may_do_or_why_not() {
+        assert_eq!(peer_state_text(&json!({ "name": "Studio", "state": "connected", "level": "view" })), "Connected. Studio lets this computer look at its projects, changes, and runs.");
+        assert!(peer_state_text(&json!({ "name": "Studio", "state": "failed", "reason": "Gone." })) == "Gone.");
+        assert!(peer_state_text(&json!({ "name": "Studio", "state": "off", "active": false })).starts_with("Studio isn't on right now."));
     }
 
     #[test]

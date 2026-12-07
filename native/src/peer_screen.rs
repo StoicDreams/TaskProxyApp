@@ -1,0 +1,478 @@
+//! Another computer's screen (Computer to Computer), at `/computer/{desktopId}`: that computer's own window, shown
+//! here as TaskProxy.com's remote viewer shows it in a browser. Its frames come from `remote_screen_frame` (sent on
+//! through `peer_request`), each read with FabricUI's `remote::FrameDecoder` and drawn into an image by an
+//! `OffscreenRenderer` on a thread of its own, then shown on the page. What's done on the image goes back as
+//! `remote_screen_input`, one batch at a time, in the viewer's form (keys named by `remote::to_web_key`). Links and
+//! copied text it asks for are opened and copied here, only web and mail links.
+//!
+//! It shows only what that computer lets this one do there: its screen runs at the level it gave this computer.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use fabric_ui::remote::{FrameDecoder, to_web_key};
+use fabric_ui::{FrameOutput, InputEvent, Modifiers, Ui, UiInput, Vec2, vec2};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+/// Draws a decoded frame into RGBA pixels `size_px` big.
+pub trait Painter: Send {
+    fn paint(&mut self, updates: &[fabric_ui::AtlasUpdate], output: &FrameOutput, size_px: [u32; 2], ppp: f32) -> Result<Vec<u8>, String>;
+}
+
+/// The GPU, through an offscreen renderer made on the drawing thread when the first frame comes.
+#[derive(Default)]
+struct Offscreen(Option<fabric_ui::OffscreenRenderer>);
+
+impl Painter for Offscreen {
+    fn paint(&mut self, updates: &[fabric_ui::AtlasUpdate], output: &FrameOutput, size_px: [u32; 2], ppp: f32) -> Result<Vec<u8>, String> {
+        if self.0.is_none() {
+            let made = fabric_ui::OffscreenRenderer::headless(size_px, fabric_ui::ImageFormat::Rgba8).map_err(|err| format!("The other computer's screen can't be drawn here: {err}"))?;
+            self.0 = Some(made);
+        }
+        let renderer = self.0.as_mut().ok_or_else(|| String::from("No renderer."))?;
+        renderer.set_size(size_px);
+        renderer.render_with_updates(updates, output, ppp, fabric_ui::Color::BLACK).map(<[u8]>::to_vec).map_err(|err| err.to_string())
+    }
+}
+
+/// A frame drawn: its pixels, and its size in points.
+struct Picture {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    points: [f32; 2],
+}
+
+/// What the drawing thread hands the page.
+#[derive(Default)]
+struct Shared {
+    picture: Option<Picture>,
+    note: Option<String>,
+    frames: u64,
+}
+
+/// The viewer's modifiers: 1 Shift, 2 Ctrl, 4 Alt, 8 Meta.
+pub fn modifiers(m: Modifiers) -> u8 {
+    u8::from(m.shift) | (u8::from(m.ctrl) << 1) | (u8::from(m.alt) << 2) | (u8::from(m.command && !m.ctrl) << 3)
+}
+
+/// The viewer's input events for this frame's input over the screen shown at `origin`, scaled by `scale` (shown
+/// points to the other screen's points): the pointer when it moved, buttons, the wheel, and while `keys`, keys and
+/// typed text. `last` is the pointer as last sent.
+pub fn events(input: &UiInput, origin: Vec2, scale: f32, keys: bool, last: &mut Option<Vec2>) -> Vec<Value> {
+    let m = modifiers(input.modifiers);
+    let mut out = Vec::new();
+    let at = input.pointer.map(|p| (p - origin) * (1.0 / scale));
+    if at != *last {
+        match at {
+            Some(p) => out.push(json!({ "t": "move", "x": p.x, "y": p.y, "m": m })),
+            None => out.push(json!({ "t": "leave", "m": m })),
+        }
+        *last = at;
+    }
+    if let Some(p) = at {
+        for (button, state) in [(0, &input.primary), (2, &input.secondary)] {
+            if state.pressed {
+                out.push(json!({ "t": "button", "b": button, "down": true, "x": p.x, "y": p.y, "m": m }));
+            }
+            if state.released {
+                out.push(json!({ "t": "button", "b": button, "down": false, "x": p.x, "y": p.y, "m": m }));
+            }
+        }
+        if input.wheel != Vec2::ZERO {
+            out.push(json!({ "t": "wheel", "dx": -input.wheel.x / scale, "dy": -input.wheel.y / scale, "x": p.x, "y": p.y, "m": m }));
+        }
+    }
+    if keys {
+        for (index, event) in input.events.iter().enumerate() {
+            match event {
+                InputEvent::Key(key) => out.push(json!({ "t": "key", "key": to_web_key(*key), "repeat": input.key_repeats.contains(&index), "m": m })),
+                InputEvent::Text(text) => out.push(json!({ "t": "text", "text": text, "m": m })),
+                InputEvent::Paste(text) => out.push(json!({ "t": "paste", "text": text, "m": m })),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Only web and mail links are opened from another computer's screen.
+pub fn opens(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+/// Sends a command on to the computer `peer`.
+async fn ask(app: &AppCtx, peer: &str, cmd: &str, args: Value) -> Result<Value, String> {
+    let args = Args::new(json!({ "peer": peer, "cmd": cmd, "args": args }))?;
+    taskproxy::commands::from_window(app, crate::host::WINDOW, "peer_request", args).await
+}
+
+/// The page showing another computer's screen.
+pub struct PeerScreen {
+    app: AppCtx,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    pub desktop_id: String,
+    pub name: String,
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+    input: Option<UnboundedSender<Value>>,
+    texture: Option<(fabric_ui::TextureId, [f32; 2])>,
+    last_pointer: Option<Vec2>,
+    /// The size and pixels per point the screen was opened at, or last sent.
+    sent: Option<([f32; 2], f32)>,
+    /// Whether keys go to the other computer: once its screen was clicked, until Escape or a click elsewhere.
+    keys: bool,
+    /// Makes what draws frames, on the drawing thread (the GPU, or a test's).
+    pub painter: fn() -> Box<dyn Painter>,
+}
+
+impl Drop for PeerScreen {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl PeerScreen {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PeerScreen {
+        PeerScreen {
+            app,
+            wake,
+            desktop_id: String::new(),
+            name: String::new(),
+            shared: Arc::default(),
+            stop: Arc::new(AtomicBool::new(false)),
+            input: None,
+            texture: None,
+            last_pointer: None,
+            sent: None,
+            keys: false,
+            painter: || Box::new(Offscreen::default()),
+        }
+    }
+
+    /// The route of a computer's screen.
+    pub fn path(desktop_id: &str) -> String {
+        format!("/computer/{desktop_id}")
+    }
+
+    /// The computer a route shows, when it's a computer's screen.
+    pub fn parse(path: &str) -> Option<&str> {
+        path.strip_prefix("/computer/").filter(|id| !id.is_empty() && !id.contains('/'))
+    }
+
+    /// Shows the computer `desktop_id`'s screen, ending the one shown before.
+    pub fn open(&mut self, desktop_id: &str, name: &str) {
+        if self.desktop_id == desktop_id && !self.stop.load(Ordering::SeqCst) && self.sent.is_some() {
+            return;
+        }
+        self.close();
+        self.desktop_id = desktop_id.to_string();
+        self.name = name.to_string();
+    }
+
+    /// Ends the screen shown: the drawing thread closes it on the other computer.
+    pub fn close(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.shared = Arc::default();
+        self.input = None;
+        self.sent = None;
+        self.last_pointer = None;
+        self.keys = false;
+    }
+
+    /// Opens the screen on the other computer `size` points big, and starts asking for its frames.
+    fn start(&mut self, size: [f32; 2], ppp: f32) {
+        self.sent = Some((size, ppp));
+        let (app, peer, shared, stop, wake, painter) = (self.app.clone(), self.desktop_id.clone(), self.shared.clone(), self.stop.clone(), self.wake.clone(), self.painter);
+        let (sender, mut receiver) = unbounded_channel::<Value>();
+        self.input = Some(sender);
+        let note = {
+            let (shared, wake) = (shared.clone(), wake.clone());
+            move |text: String| {
+                if let Ok(mut s) = shared.lock() {
+                    s.note = Some(text);
+                }
+                wake();
+            }
+        };
+        let spawned = std::thread::Builder::new().name(String::from("another computer's screen")).spawn(move || {
+            let opened = taskproxy::app::block_on(ask(&app, &peer, "remote_screen_open", json!({ "width": size[0], "height": size[1], "pixelsPerPoint": ppp })));
+            let id = match opened {
+                Ok(opened) if opened["frames"].as_u64() == Some(u64::from(fabric_ui::remote::VERSION)) => opened["id"].clone(),
+                Ok(_) => return note(String::from("The other computer's Task Proxy draws its screens in another version. Update both to the same version.")),
+                Err(err) => return note(err),
+            };
+            // What's done here goes in order, one batch at a time, as a browser sends it
+            {
+                let (app, peer, id, stop) = (app.clone(), peer.clone(), id.clone(), stop.clone());
+                taskproxy::app::spawn(async move {
+                    while let Some(input) = receiver.recv().await {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = ask(&app, &peer, "remote_screen_input", json!({ "id": id, "input": input })).await;
+                    }
+                });
+            }
+            let mut decoder = FrameDecoder::new();
+            let mut painter = painter();
+            let mut since = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                let answer = match taskproxy::app::block_on(ask(&app, &peer, "remote_screen_frame", json!({ "id": id, "since": since }))) {
+                    Ok(answer) => answer,
+                    Err(err) => {
+                        if !stop.load(Ordering::SeqCst) {
+                            note(err);
+                        }
+                        break;
+                    }
+                };
+                since = answer["seq"].as_u64().unwrap_or(since);
+                for ask_of in answer["asks"].as_array().into_iter().flatten() {
+                    if let Some(url) = ask_of["openUrl"].as_str().filter(|url| opens(url)) {
+                        let _ = taskproxy::app::block_on(taskproxy::commands::from_window(&app, crate::host::WINDOW, "open_url", Args::new(json!({ "url": url })).unwrap_or_default()));
+                    }
+                    if let Some(text) = ask_of["copyText"].as_str() {
+                        let _ = taskproxy::app::block_on(taskproxy::commands::from_window(&app, crate::host::WINDOW, "copy_text", Args::new(json!({ "text": text })).unwrap_or_default()));
+                    }
+                }
+                let Some(bytes) = answer["frame"].as_str().and_then(|text| STANDARD.decode(text).ok()) else { continue };
+                let drawn = match decoder.decode(&bytes) {
+                    Ok(decoded) => {
+                        let (points, ppp) = (decoded.state.size, decoded.state.pixels_per_point.max(0.1));
+                        let px = [(points[0] * ppp).round().max(1.0) as u32, (points[1] * ppp).round().max(1.0) as u32];
+                        painter.paint(&decoded.atlas_updates, decoded.output, px, ppp).map(|rgba| Picture { width: px[0], height: px[1], rgba, points })
+                    }
+                    Err(err) => Err(format!("A frame from the other computer couldn't be read: {err}.")),
+                };
+                match drawn {
+                    Ok(picture) => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.picture = Some(picture);
+                            s.frames += 1;
+                            s.note = None;
+                        }
+                        wake();
+                    }
+                    Err(err) => {
+                        note(err);
+                        // (Everything again, from a frame read whole)
+                        decoder = FrameDecoder::new();
+                        since = 0;
+                    }
+                }
+            }
+            let _ = taskproxy::app::block_on(ask(&app, &peer, "remote_screen_close", json!({ "id": id })));
+        });
+        if let Err(err) = spawned {
+            self.shared.lock().map(|mut s| s.note = Some(format!("The screen couldn't start: {err}"))).ok();
+        }
+    }
+
+    /// How many frames were drawn since the screen opened.
+    #[cfg(test)]
+    pub fn frames(&self) -> u64 {
+        self.shared.lock().map(|s| s.frames).unwrap_or(0)
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        // Its name and Close on one line
+        let mut closed = false;
+        ui.horizontal_wrapped(|ui| {
+            crate::widgets::strong(ui, &format!("{}'s screen", if self.name.is_empty() { "Another computer" } else { &self.name }));
+            closed = crate::widgets::icon_button(ui, "close", "Close Screen", "secondary").clicked();
+        });
+        if closed {
+            self.close();
+            self.desktop_id.clear();
+            return;
+        }
+        ui.small("What you do here is done on that computer, at the level it gave this one. Click its screen to type into it; Escape stops typing into it.");
+        let note = self.shared.lock().ok().and_then(|s| s.note.clone());
+        if let Some(note) = &note {
+            crate::widgets::alert(ui, note, "warning", false);
+        }
+        let room = vec2(ui.available_width().max(200.0), ui.available_height().max(200.0));
+        let ppp = ui.ctx().pixels_per_point();
+        let size = [room.x.floor(), room.y.floor()];
+        match self.sent {
+            None if !self.desktop_id.is_empty() => self.start(size, ppp),
+            Some((sent, sent_ppp)) if (sent != size || sent_ppp != ppp) && self.input.is_some() => {
+                self.sent = Some((size, ppp));
+                if let Some(input) = &self.input {
+                    let _ = input.send(json!({ "size": size, "ppp": ppp, "events": [] }));
+                }
+            }
+            _ => {}
+        }
+        // The newest frame, given to the context once it changes
+        let picture = self.shared.lock().ok().and_then(|mut s| s.picture.take());
+        if let Some(picture) = picture
+            && let Some(texture) = ui.ctx().load_image(picture.width, picture.height, picture.rgba)
+            && let Some((old, _)) = self.texture.replace((texture, picture.points))
+        {
+            ui.ctx().free_image(old);
+        }
+        if self.texture.is_none() && note.is_none() {
+            ui.weak("Opening its screen…");
+        }
+        let room = vec2(room.x, ui.available_height().max(200.0));
+        let rect = ui.allocate(room);
+        let id = ui.next_id();
+        let r = ui.interact(rect, id, fabric_ui::Sense::FOCUS);
+        ui.access(&r, fabric_ui::Role::Image, &format!("{}'s screen", self.name));
+        let shown = match self.texture {
+            Some((texture, points)) => {
+                let scale = (room.x / points[0]).min(room.y / points[1]).min(1.0).max(0.01);
+                let at = fabric_ui::Rect::from_min_size(rect.min, vec2(points[0] * scale, points[1] * scale));
+                ui.paint_image(texture, at, fabric_ui::Color::WHITE);
+                Some(scale)
+            }
+            None => None,
+        };
+        if r.clicked() {
+            self.keys = true;
+        }
+        let input = ui.ctx().input().clone();
+        if self.keys && (input.events.contains(&InputEvent::Key(fabric_ui::Key::Escape)) || (input.primary.pressed && !r.hovered)) {
+            self.keys = false;
+        }
+        let Some(scale) = shown else { return };
+        let over = input.pointer.is_some_and(|p| rect.contains(p));
+        let input = if over { input } else { UiInput { pointer: None, ..input } };
+        let keys = self.keys && !input.events.contains(&InputEvent::Key(fabric_ui::Key::Escape));
+        let events = events(&input, rect.min, scale, keys, &mut self.last_pointer);
+        if !events.is_empty()
+            && let (Some(sender), Some((size, ppp))) = (&self.input, self.sent)
+        {
+            let _ = sender.send(json!({ "size": size, "ppp": ppp, "events": events }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_ui::{Context, Harness, Rect};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// Draws nothing, and says how many quads each frame had.
+    struct Counted;
+
+    static QUADS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    impl Painter for Counted {
+        fn paint(&mut self, _updates: &[fabric_ui::AtlasUpdate], output: &FrameOutput, size_px: [u32; 2], _ppp: f32) -> Result<Vec<u8>, String> {
+            QUADS.lock().unwrap().push(output.quads.len());
+            Ok(vec![255; size_px[0] as usize * size_px[1] as usize * 4])
+        }
+    }
+
+    #[test]
+    fn keys_go_as_a_browser_names_them_and_points_in_the_other_screens_points() {
+        let mut last = None;
+        let mut input = UiInput { pointer: Some(vec2(110.0, 60.0)), events: vec![InputEvent::Key(fabric_ui::Key::A), InputEvent::Text(String::from("a"))], ..Default::default() };
+        input.primary.pressed = true;
+        input.modifiers = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let sent = events(&input, vec2(10.0, 10.0), 0.5, true, &mut last);
+        assert_eq!(sent[0], json!({ "t": "move", "x": 200.0, "y": 100.0, "m": 2 }));
+        assert_eq!(sent[1]["t"], "button");
+        assert_eq!((sent[1]["b"].clone(), sent[1]["down"].clone()), (json!(0), json!(true)));
+        assert_eq!(sent[2], json!({ "t": "key", "key": "a", "repeat": false, "m": 2 }));
+        assert_eq!(sent[3]["text"], "a");
+        // Not typing into it, its keys stay here; the pointer not moved isn't sent again
+        let quiet = events(&input, vec2(10.0, 10.0), 0.5, false, &mut last);
+        assert!(quiet.iter().all(|e| e["t"] != "key" && e["t"] != "move"));
+        assert_eq!(modifiers(Modifiers { shift: true, alt: true, command: true, ctrl: false }), 1 | 4 | 8);
+    }
+
+    #[test]
+    fn only_web_and_mail_links_open_and_routes_name_the_computer() {
+        assert!(opens("https://example.com") && opens("mailto:a@b.c") && opens("HTTP://x"));
+        assert!(!opens("file:///etc/passwd") && !opens("javascript:alert(1)"));
+        assert_eq!(PeerScreen::parse(&PeerScreen::path("d1")), Some("d1"));
+        assert_eq!(PeerScreen::parse("/computer/"), None);
+        assert_eq!(PeerScreen::parse("/files"), None);
+    }
+
+    /// A frame of a window with a button, as the other computer sends it.
+    fn frame_bytes() -> String {
+        let mut ctx = Context::new();
+        let out = ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(400.0, 300.0)), |ui| {
+            ui.button("On the other computer");
+        });
+        STANDARD.encode(fabric_ui::remote::FrameEncoder::new().encode(&out, &mut ctx.fonts, [400.0, 300.0], 1.0).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_computers_screen_draws_its_frames_and_sends_what_is_done_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        taskproxy::shell_view::testing::use_throwaway_key("peer-screen-test-key-not-a-secret");
+        let (frame, sent) = (frame_bytes(), Arc::new(Mutex::new(Vec::<(String, Value)>::new())));
+        // Its first frame, then nothing new until the test ends (the far side holds a frame request open)
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let kept = sent.clone();
+        let opened = Mutex::new(false);
+        taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", move |cmd, args| {
+            kept.lock().unwrap().push((cmd.to_string(), args.clone()));
+            match cmd {
+                "remote_screen_open" => Ok(json!({ "id": 4, "frames": fabric_ui::remote::VERSION })),
+                "remote_screen_frame" if !std::mem::replace(&mut *opened.lock().unwrap(), true) => Ok(json!({ "seq": 1, "frame": frame, "asks": [] })),
+                "remote_screen_frame" => {
+                    let _ = held.lock().unwrap().recv();
+                    Err(String::from("Closed."))
+                }
+                _ => Ok(Value::Null),
+            }
+        })
+        .unwrap();
+        let args = Args::new(json!({ "desktopId": "d1" })).unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_connect", args).await.unwrap();
+        let screen = Rc::new(RefCell::new(PeerScreen::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut s = screen.borrow_mut();
+            s.painter = || Box::new(Counted);
+            s.open("d1", "Studio");
+        }
+        let drawn = screen.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 700.0)).step();
+        for _ in 0..400 {
+            harness.step();
+            if screen.borrow().frames() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(screen.borrow().frames(), 1, "the frame was drawn");
+        assert!(QUADS.lock().unwrap().iter().any(|quads| *quads > 0), "decoded with what it draws");
+        let open = sent.lock().unwrap().iter().find(|(cmd, _)| cmd == "remote_screen_open").cloned().unwrap();
+        assert!(open.1["width"].as_f64().unwrap() > 100.0);
+        // A click on its screen goes to the other computer
+        harness.step();
+        let at = harness.get(fabric_ui::Role::Image, "Studio's screen").rect.center();
+        harness.click_at(at);
+        for _ in 0..400 {
+            harness.step();
+            if sent.lock().unwrap().iter().any(|(cmd, args)| cmd == "remote_screen_input" && args["input"]["events"].as_array().is_some_and(|e| e.iter().any(|e| e["t"] == "button"))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let input = sent.lock().unwrap().iter().find(|(cmd, args)| cmd == "remote_screen_input" && args["input"]["events"].as_array().is_some_and(|e| e.iter().any(|e| e["t"] == "button"))).cloned();
+        let input = input.expect("the click was sent");
+        assert_eq!(input.1["id"], 4);
+        screen.borrow_mut().close();
+        drop(hold);
+    }
+}

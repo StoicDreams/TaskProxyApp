@@ -7,6 +7,8 @@
 //! - `browsers.rs` keeps the approved browsers and the ones waiting, only on this computer.
 //! - `stun.rs` asks the STUN server for this computer's public address, and `webrtc.rs` answers an offer and runs
 //!   the connection with `str0m`.
+//! - `client.rs` is the other side: this computer connecting to another of the account's computers, as a browser
+//!   does, and `peers.rs` keeps those computers and the connections to them (Computer to Computer).
 //! - `protocol.rs` says what crosses the data channel, and how messages are split into frames.
 //! - `dispatch.rs` runs a browser's commands at its level, with secrets redacted.
 //! - `hub.rs` sends events to the window and to browsers, and `audit.rs` logs every command a browser sends.
@@ -20,8 +22,10 @@
 pub(crate) mod audit;
 pub(crate) mod awake;
 pub(crate) mod browsers;
+pub(crate) mod client;
 pub(crate) mod dispatch;
 pub(crate) mod keys;
+pub(crate) mod peers;
 pub(crate) mod protocol;
 pub mod screens;
 pub(crate) mod service;
@@ -205,6 +209,8 @@ pub(crate) struct Command {
     pub request: Value,
     pub cmd: String,
     pub args: Value,
+    /// The computers the command passed through, when another computer sent it (`dispatch::check_via`).
+    pub via: Vec<String>,
 }
 
 impl Remote {
@@ -230,6 +236,7 @@ impl Remote {
                 id: request,
                 cmd,
                 args,
+                via,
             } => {
                 if !ready {
                     let refused = Err(String::from(
@@ -243,6 +250,7 @@ impl Remote {
                     request,
                     cmd,
                     args,
+                    via,
                 })
             }
         }
@@ -271,8 +279,14 @@ pub(crate) fn receive(app: &AppCtx, id: u64, message: BrowserMessage) {
     };
     let app = app.clone();
     crate::app::spawn(async move {
-        let result =
-            dispatch::dispatch(&app, &command.caller, &command.cmd, command.args.clone()).await;
+        let result = dispatch::dispatch(
+            &app,
+            &command.caller,
+            &command.cmd,
+            command.args.clone(),
+            &command.via,
+        )
+        .await;
         app.state::<Remote>().finish(id, &command, result);
     });
 }

@@ -38,15 +38,67 @@ pub(crate) fn allowed(level: Level, cmd: &str) -> Result<Level, String> {
     Ok(needed)
 }
 
-/// Runs a browser's command, if its level allows it.
+/// The most computers a command may have passed through (the protocol's `via`).
+pub(crate) const MAX_VIA: usize = 3;
+
+tokio::task_local! {
+    /// The computers the command being handled passed through, so a command this computer sends another meanwhile
+    /// (`client.rs`) carries them, with this computer's own key after them.
+    static ORIGIN: Vec<String>;
+}
+
+/// The computers the command being handled on this task passed through, or none for the desktop's own.
+pub(crate) fn origin() -> Vec<String> {
+    ORIGIN.try_with(Vec::clone).unwrap_or_default()
+}
+
+/// Runs `work` as part of handling a command that passed through `via`.
+pub(crate) async fn with_origin<F: Future>(via: Vec<String>, work: F) -> F::Output {
+    ORIGIN.scope(via, work).await
+}
+
+/// Refuses a command that came back to this computer (its `via` holds `own`, this computer's key), or that passed
+/// through more than 3 computers, so a command can never go round and round.
+pub(crate) fn check_via(via: &[String], own: Option<&str>) -> Result<(), String> {
+    if own.is_some_and(|own| via.iter().any(|key| key == own)) {
+        return Err(String::from(
+            "This command already passed through this computer, so it was refused: the computers' connections make a loop.",
+        ));
+    }
+    if via.len() > MAX_VIA {
+        return Err(format!(
+            "This command passed through {} computers, more than the {} allowed, so it was refused.",
+            via.len(),
+            MAX_VIA
+        ));
+    }
+    Ok(())
+}
+
+/// This computer's public key, when it has one.
+pub(crate) fn own_key(app: &AppCtx) -> Option<String> {
+    let remote = app.try_state::<super::Remote>()?;
+    let mut store = remote.store.lock().ok()?;
+    if store.unread {
+        return None;
+    }
+    store.signing_key().ok().map(|key| key.public_key())
+}
+
+/// Runs a browser's command, if its level allows it and it didn't pass through this computer already (`via`).
 pub(crate) async fn dispatch(
     app: &AppCtx,
     caller: &Caller,
     cmd: &str,
     args: Value,
+    via: &[String],
 ) -> Result<Value, String> {
+    if !via.is_empty() {
+        check_via(via, own_key(app).as_deref())?;
+    }
     allowed(caller.level, cmd)?;
-    crate::commands::from_browser(app, caller, cmd, Args::new(args)?).await
+    let args = Args::new(args)?;
+    with_origin(via.to_vec(), crate::commands::from_browser(app, caller, cmd, args)).await
 }
 
 /// The screen a change comes from. A browser's is kept apart from the window's, which ignores only its own changes.
@@ -275,6 +327,7 @@ mod tests {
             "get_git_file_diff",
             "plugin_render",
             "get_run_output",
+            "remote_projects",
             "list_processes",
             // Every approved browser may approve and remove browsers.
             "remote_browsers",
@@ -290,6 +343,7 @@ mod tests {
             "write_terminal_input",
             "stop_process",
             "plugin_action",
+            "ai_models_for_peers",
         ] {
             assert_eq!(level(name), Level::Work, "{}", name);
         }
@@ -310,6 +364,9 @@ mod tests {
             "myfi_sign_out",
             "remote_set_enabled",
             "remote_browser_level",
+            "peer_list",
+            "peer_connect",
+            "peer_request",
         ] {
             assert!(desktop_only().contains(&name), "{}", name);
         }
@@ -341,6 +398,10 @@ mod tests {
         "remote_browsers",
         "remote_browser_approve",
         "remote_browser_remove",
+        // Projects' names, folders and remotes with any user name or password taken out.
+        "remote_projects",
+        // Providers' names and models only.
+        "ai_models_for_peers",
         "import_page_file",
         "import_page_folder",
         "plan_page_folder",
@@ -468,6 +529,35 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn a_command_that_comes_back_or_passed_through_more_than_3_computers_is_refused() {
+        let via = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert!(check_via(&via(&[]), Some("me")).is_ok());
+        assert!(check_via(&via(&["a", "b", "c"]), Some("me")).is_ok());
+        assert!(check_via(&via(&["a", "me"]), Some("me")).unwrap_err().contains("loop"));
+        assert!(check_via(&via(&["a", "b", "c", "d"]), Some("me")).unwrap_err().contains("more than the 3"));
+        assert!(check_via(&via(&["me"]), None).is_ok(), "a computer without a key can't be in a loop");
+    }
+
+    #[tokio::test]
+    async fn a_command_from_another_computer_is_refused_when_it_names_this_one_and_runs_with_its_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let own = own_key(&app).unwrap();
+        let caller = Caller { key: "computer-a".into(), name: "Desk".into(), level: Level::View };
+        let looped = dispatch(&app, &caller, "get_version", Value::Null, &["computer-a".into(), own.clone()]).await;
+        assert!(looped.unwrap_err().contains("loop"));
+        let far = dispatch(&app, &caller, "get_version", Value::Null, &["a".into(), "b".into(), "c".into(), "d".into()]).await;
+        assert!(far.unwrap_err().contains("more than"));
+        // At View, a Work command is refused whoever sent it.
+        let work = dispatch(&app, &caller, "stop_run", serde_json::json!({ "terminalId": "t" }), &["computer-a".into()]).await;
+        assert!(work.unwrap_err().contains("Raise it to Work"));
+        assert!(dispatch(&app, &caller, "get_version", Value::Null, &["computer-a".into()]).await.is_ok());
+        // What runs while handling it knows where it came from.
+        assert_eq!(with_origin(vec!["computer-a".into()], async { origin() }).await, vec![String::from("computer-a")]);
+        assert!(origin().is_empty());
     }
 
     #[test]

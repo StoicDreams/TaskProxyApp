@@ -564,6 +564,34 @@ fn with_ai(r: &mut Recorder, then: impl FnOnce(&mut Recorder) -> Result<(), Stri
 }
 
 /// A command sent as the window sends it.
+/// Another computer's screen as it sends it, for the Your Computers loop: a made-up window, never this computer's.
+fn studio_screen() -> String {
+    use base64::Engine;
+    let mut ctx = fabric_ui::Context::new();
+    ctx.fonts.set_system_fonts(true);
+    let size = fabric_ui::vec2(1100.0, 640.0);
+    let out = ctx.run(fabric_ui::UiInput::default(), Rect::from_min_size(Vec2::ZERO, size), |ui| {
+        let bg = ui.theme().panel_bg;
+        ui.paint_rect(Rect::from_min_size(Vec2::ZERO, size), bg, 0.0);
+        ui.add_space(16.0);
+        ui.heading("Studio PC");
+        ui.wrapped_label("Task Proxy on another of your computers, shown here at the level it gave this one.");
+        ui.add_space(8.0);
+        ui.heading("Projects");
+        for (name, what) in [("storefront", "main, 2 files changed"), ("ui-kit", "main, up to date"), ("render-farm", "release, build running")] {
+            ui.horizontal(|ui| {
+                crate::widgets::strong(ui, name);
+                ui.label(what);
+            });
+        }
+        ui.add_space(8.0);
+        ui.heading("Local Models");
+        ui.wrapped_label("Ollama is running: qwen2.5-coder:7b loaded.");
+    });
+    let bytes = fabric_ui::remote::FrameEncoder::new().encode(&out, &mut ctx.fonts, [size.x, size.y], 1.0).unwrap_or_default();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 fn call(app: &AppCtx, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
     taskproxy::app::block_on(async { taskproxy::commands::from_window(app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args)?).await })
 }
@@ -1003,6 +1031,31 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.wait(1000)?;
         r.click(Role::Button, "Approve", 1200)?;
         r.move_to(Role::Button, "Disconnect").or_else(|_| r.move_to(Role::Button, "Remove"))
+    }),
+    ("your-computers", |r| {
+        // (MyFi played, signed in; this computer and another of the account's played, nothing reaching the network)
+        taskproxy::shell_view::testing::play_myfi(Some("Sam Rivera"));
+        taskproxy::shell_view::testing::play_computer_name(&r.app, "Sam's Laptop")?;
+        let screen = studio_screen();
+        taskproxy::shell_view::testing::play_peer(&r.app, "studio", "Studio PC", "work", move |cmd, args| match cmd {
+            "remote_screen_open" => Ok(serde_json::json!({ "id": 1, "frames": fabric_ui::remote::VERSION })),
+            "remote_screen_frame" if args["since"] == 0 => Ok(serde_json::json!({ "seq": 1, "frame": screen, "asks": [] })),
+            // (Nothing new: the far side holds a frame request open a while, as it would)
+            "remote_screen_frame" => {
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(serde_json::json!({ "seq": args["since"], "frame": null, "asks": [] }))
+            }
+            _ => Ok(serde_json::Value::Null),
+        })?;
+        route(r, "/")?;
+        r.click(Role::Tab, "Remote Connections", 900)?;
+        r.click(Role::Button, "Turn On", 900)
+    }, |r| {
+        r.scroll_into_view(Role::Button, "Connect")?;
+        r.click(Role::Button, "Connect", 1500)?;
+        r.click(Role::Button, "Open Screen", 2500)?;
+        r.move_to(Role::Image, "Studio PC's screen")?;
+        r.wait(1500)
     }),
     ("account", |r| {
         taskproxy::shell_view::testing::play_myfi(None);
