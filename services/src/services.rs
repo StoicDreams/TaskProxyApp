@@ -13,6 +13,7 @@ pub mod highlight;
 pub(crate) mod languages;
 pub(crate) mod lsp;
 pub(crate) mod myfi;
+pub mod ollama;
 pub(crate) mod page_export;
 pub mod page_document;
 pub mod page_format;

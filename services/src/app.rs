@@ -261,6 +261,7 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::services::task_manager::TaskManagerState::default())
         .manage(crate::services::ci_status::CiShown::default())
         .manage(crate::services::ai::ModelsShown::default())
+        .manage(crate::services::ollama::OllamaState::default())
         .manage(crate::plugins::commands::PluginsShown::default())
         .manage(crate::remote::Remote::default())
         .manage(crate::remote::screens::RemoteScreens::default())

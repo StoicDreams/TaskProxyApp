@@ -1038,13 +1038,30 @@ pub(crate) async fn get_project_git_status(
             project_git_status(&root, &ignored, selected.as_deref())
         }));
     }
-    Ok(run_together(jobs).await)
+    // Each project's status is sent as it's read, so a list of many shows the first at once rather than waiting for
+    // the slowest.
+    let each = app_handle.clone();
+    Ok(run_together_each(jobs, move |path, status| {
+        crate::events::send(&each, PROJECT_GIT_STATUS, serde_json::json!({ "path": path, "status": status }));
+    })
+    .await)
 }
+
+/// The event sent with each project's git status as `get_project_git_status` reads it: `{path, status}`.
+pub const PROJECT_GIT_STATUS: &str = "project-git-status";
 
 /// Runs blocking jobs a few at a time, each on its own thread, and gives back what each returned, by key. The
 /// projects' statuses were read one after another, so the list waited for the slowest sum of them.
 pub(crate) async fn run_together<T: Send + 'static>(
     jobs: Vec<(String, impl FnOnce() -> Option<T> + Send + 'static)>,
+) -> HashMap<String, T> {
+    run_together_each(jobs, |_, _| {}).await
+}
+
+/// As `run_together`, calling `each` with each result as it's done.
+pub(crate) async fn run_together_each<T: Send + 'static>(
+    jobs: Vec<(String, impl FnOnce() -> Option<T> + Send + 'static)>,
+    each: impl Fn(&str, &T),
 ) -> HashMap<String, T> {
     const AT_ONCE: usize = 4;
     let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
@@ -1060,6 +1077,7 @@ pub(crate) async fn run_together<T: Send + 'static>(
     let mut results = HashMap::new();
     while let Some(done) = running.join_next().await {
         if let Ok(Some((key, value))) = done {
+            each(&key, &value);
             results.insert(key, value);
         }
     }
@@ -2399,6 +2417,56 @@ mod tests {
         commit_all(&repo, "start");
         assert_eq!(fetch_project_repos(&dir.path().join("plain"), || None), 0);
         assert_eq!(fetch_project_repos(&dir.path().join("missing"), || None), 0);
+    }
+
+    /// Each result is handed on as soon as its job is done, not once the slowest is: here the second job only finishes
+    /// once the first's result has been handed on.
+    #[tokio::test]
+    async fn each_result_is_handed_on_as_its_job_finishes() {
+        let (tell, heard) = std::sync::mpsc::channel::<()>();
+        let heard = Arc::new(Mutex::new(heard));
+        type Job = Box<dyn FnOnce() -> Option<u32> + Send>;
+        let jobs: Vec<(String, Job)> = vec![
+            ("quick".into(), Box::new(|| Some(1))),
+            (
+                "slow".into(),
+                Box::new(move || heard.lock().ok()?.recv_timeout(Duration::from_secs(10)).ok().map(|_| 2)),
+            ),
+        ];
+        let tell = Mutex::new(tell);
+        let results = run_together_each(jobs, |key, _| {
+            if key == "quick" {
+                let _ = tell.lock().unwrap().send(());
+            }
+        })
+        .await;
+        assert_eq!(results.get("slow"), Some(&2), "the slow job heard the quick one's result first");
+    }
+
+    /// Every project's status is sent as an event as it's read, for screens to show each without waiting for all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_projects_status_is_sent_as_its_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+        for name in ["one", "two"] {
+            let repo = Repository::init(dir.path().join(name)).unwrap();
+            write(&repo, "a.txt", "one\n");
+            commit_all(&repo, "start");
+            let path = dir.path().join(name).to_string_lossy().replace('\\', "/");
+            app.state::<SharedProjects>().lock().unwrap().push(crate::datatypes::Project::new(name, &path));
+        }
+        let all = get_project_git_status(None, app.clone(), app.state(), app.state()).await.unwrap();
+        assert_eq!(all.len(), 2);
+        let sent: Vec<String> = host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(event, _, _)| event == PROJECT_GIT_STATUS)
+            .filter_map(|(_, payload, _)| payload["path"].as_str().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()))
+            .collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.contains(&"one".to_string()) && sent.contains(&"two".to_string()), "{sent:?}");
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@ use crate::services::secrets::{self, redact_app_data, redact_project_data};
 use crate::services::shared_data::DataPatch;
 use crate::services::{
     ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
-    git_controller, highlight, languages, lsp, myfi, page_export, page_format, page_import,
+    git_controller, highlight, languages, lsp, myfi, ollama, page_export, page_format, page_import,
     page_scripts, performance, project_icons, projects, runs, script_controller, shared_data,
     task_manager, terminal_controller, updates,
 };
@@ -230,8 +230,15 @@ commands! {
     View plugin_catalog => crate::plugins::commands::plugin_catalog(app.clone()).await;
     View language_installed => languages::language_installed(app.clone()).await;
     View language_catalog => languages::language_catalog().await;
+    // Ollama on this computer: whether it runs, its models, and what fits, with no variable values.
+    View ollama_status => ollama::ollama_status(app.clone()).await;
+    View ollama_models => ollama::ollama_models(app.clone()).await;
+    View ollama_loaded => ollama::ollama_loaded(app.clone()).await;
+    View ollama_catalog => ollama::ollama_catalog(app.clone()).await;
+    View ollama_pulls => ollama::ollama_pulls(app.clone());
     View plugin_render => crate::plugins::commands::plugin_render(app.clone(), a.get("id")?, a.get("page")?, a.get("params")?).await;
     View plugin_branch_info => crate::plugins::commands::plugin_branch_info(app.clone()).await;
+    View plugin_file_notes => crate::plugins::commands::plugin_file_notes(app.clone(), a.get("repo")?, a.get("path")?).await;
     View plugin_notifications => crate::plugins::commands::plugin_notifications(app.clone()).await;
     View plugin_settings => crate::plugins::commands::plugin_settings(app.clone(), a.get("id")?).await;
     View myfi_account => myfi::myfi_account().await;
@@ -405,6 +412,7 @@ commands! {
     // Opening and closing projects stay on the desktop until its window can follow a project changed elsewhere.
     Desktop add_project => projects::add_project(app.clone(), app.state(), &a.get::<String>("name")?).await;
     Desktop add_projects_multi => projects::add_projects_multi(app.clone(), app.state()).await;
+    Desktop convert_all_pages => crate::services::page_format::convert_all_pages(app.state()).await;
     Desktop remove_project => projects::remove_project(app.clone(), app.state(), &a.get::<String>("path")?).await;
     Desktop clear_current_project => projects::clear_current_project(app.clone(), app.state()).await;
     Desktop greet => Ok::<_, String>(projects::greet(&a.get::<String>("name")?));
@@ -452,6 +460,13 @@ commands! {
     // Language packs name programs to run, so only the desktop installs or removes them.
     Desktop language_install => languages::language_install(app.clone(), a.get("id")?).await;
     Desktop language_remove => languages::language_remove(app.clone(), a.get("id")?).await;
+    // Ollama's programs and models are this computer's: started, pulled, deleted and unloaded from the desktop only.
+    Desktop ollama_start => ollama::ollama_start(app.clone()).await;
+    Desktop ollama_pull => ollama::ollama_pull(app.clone(), a.get("model")?);
+    Desktop ollama_pull_cancel => ollama::ollama_pull_cancel(app.clone(), a.get("model")?);
+    Desktop ollama_delete => ollama::ollama_delete(app.clone(), a.get("model")?).await;
+    Desktop ollama_unload => ollama::ollama_unload(app.clone(), a.get("model")?).await;
+    Desktop ollama_keep_alive => ollama::ollama_keep_alive(app.clone(), a.get("value")?).await;
     // Where AI drafts send a project's text, and the keys to do it, are set on the computer only. Testing a provider
     // and refreshing its models are part of setting it up.
     Desktop ai_save_settings => ai::ai_save_settings(app.clone(), a.get("settings")?).await;

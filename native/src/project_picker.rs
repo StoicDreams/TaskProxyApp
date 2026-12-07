@@ -18,7 +18,10 @@ const FETCH_EVERY: Duration = Duration::from_secs(300);
 enum Incoming {
     Status(Value),
     Ci(Value),
-    Icons(Vec<(String, Vec<u8>)>),
+    /// One project's status (false) or CI result (true), sent as each is read.
+    One(bool, String, Value),
+    /// Each project's icon, decoded off the window's thread (None: it can't be drawn).
+    Icons(Vec<(String, Option<fabric_ui::images::DecodedImage>)>),
     Fetched,
 }
 
@@ -29,8 +32,9 @@ pub struct ProjectPicker {
     /// Each project's status and CI result, by its path.
     pub status: Value,
     pub ci: Value,
-    /// Each project's icon as read (its bytes), and as given to the context (None: none, or it can't be drawn).
-    icon_bytes: HashMap<String, Vec<u8>>,
+    /// Each project's icon as decoded, until it's given to the context, and as given to it (None: none, or it can't
+    /// be drawn).
+    icon_images: HashMap<String, Option<fabric_ui::images::DecodedImage>>,
     icons: HashMap<String, Option<TextureId>>,
     /// Pictures no longer shown, let go with the next frame.
     stale: Vec<TextureId>,
@@ -47,13 +51,26 @@ fn key(path: &str) -> String {
 
 impl ProjectPicker {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> ProjectPicker {
+        let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
+        {
+            // Each project's markers as they're read, rather than all of them once the slowest is
+            let (inbox, wake) = (inbox.clone(), wake.clone());
+            taskproxy::events::listen(&app, move |event, payload| {
+                if let Some((ci, path, value)) = crate::git::project_status_event(event, payload)
+                    && let Ok(mut inbox) = inbox.lock()
+                {
+                    inbox.push(Incoming::One(ci, path, value));
+                    wake();
+                }
+            });
+        }
         ProjectPicker {
             app,
             wake,
-            inbox: Arc::default(),
+            inbox,
             status: Value::Null,
             ci: Value::Null,
-            icon_bytes: HashMap::new(),
+            icon_images: HashMap::new(),
             icons: HashMap::new(),
             stale: Vec::new(),
             icons_for: Vec::new(),
@@ -95,9 +112,10 @@ impl ProjectPicker {
             match item {
                 Incoming::Status(v) => self.status = v,
                 Incoming::Ci(v) => self.ci = v,
+                Incoming::One(ci, path, value) => crate::git::set_project_value(if ci { &mut self.ci } else { &mut self.status }, path, value),
                 Incoming::Icons(list) => {
                     self.stale.extend(self.icons.drain().filter_map(|(_, t)| t));
-                    self.icon_bytes = list.into_iter().collect();
+                    self.icon_images = list.into_iter().collect();
                 }
                 // (New ahead and behind counts once the remotes are fetched)
                 Incoming::Fetched => self.asked = None,
@@ -140,7 +158,8 @@ impl ProjectPicker {
                     let (_, encoded) = item["icon"].as_str()?.split_once(";base64,")?;
                     use base64::Engine;
                     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-                    Some((path, bytes))
+                    // (Decoded here, never on the window's thread: forty projects' logos took it seconds)
+                    Some((path, crate::widgets::decode_picture(&bytes)))
                 })
                 .collect();
             Some(Incoming::Icons(icons))
@@ -154,7 +173,7 @@ impl ProjectPicker {
         let texture = match self.icons.get(&path) {
             Some(t) => *t,
             None => {
-                let t = self.icon_bytes.get(&path).and_then(|bytes| crate::widgets::decode_picture(bytes)).and_then(|image| ui.ctx().load_image(image.width, image.height, image.rgba));
+                let t = self.icon_images.remove(&path).flatten().and_then(|image| ui.ctx().load_image(image.width, image.height, image.rgba));
                 self.icons.insert(path.clone(), t);
                 t
             }
@@ -231,6 +250,40 @@ mod tests {
         harness.step();
         harness.click(Role::ListBoxOption, "Docs").step();
         assert_eq!(*picked.borrow(), Some(1));
+    }
+
+    /// Projects' icons are decoded off the window's thread (2026-12-06: forty logos decoded as the picker drew held
+    /// the window), and show once they are.
+    #[test]
+    fn icons_are_decoded_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".taskproxy")).unwrap();
+        std::fs::write(repo.join("logo.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#0f766e"/></svg>"##).unwrap();
+        std::fs::write(repo.join(".taskproxy/Project.json"), r#"{"icon":"logo.svg"}"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let path = repo.to_string_lossy().replace('\\', "/");
+        taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
+        let picker = Rc::new(RefCell::new(ProjectPicker::new(app, Arc::new(|| {}))));
+        {
+            let mut p = picker.borrow_mut();
+            (p.asked, p.fetched) = (Some(Instant::now()), Some(Instant::now()));
+        }
+        let projects = vec![ProjectEntry { name: "Repo".into(), path: path.clone() }];
+        let drawn = picker.clone();
+        let mut harness = Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, &projects, Some(&path));
+        });
+        let before = crate::widgets::DECODED_HERE.with(|n| n.get());
+        for _ in 0..2000 {
+            harness.step();
+            if picker.borrow().icons.values().any(Option::is_some) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(picker.borrow().icons.values().any(Option::is_some), "the icon shows");
+        assert_eq!(crate::widgets::DECODED_HERE.with(|n| n.get()), before, "nothing decoded on the window's thread");
     }
 
     #[test]

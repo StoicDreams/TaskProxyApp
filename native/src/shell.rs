@@ -986,6 +986,9 @@ impl Shell {
                 if let Some(run) = self.home.ai.started.take() {
                     self.open_screen("terminals", Some(&run), None);
                 }
+                if let Some(run) = self.home.local_models.started.take() {
+                    self.open_screen("terminals", Some(&run), None);
+                }
                 self.alerts.append(&mut self.home.remote.notices);
             }
             Some(NativePage::Nav) => self.nav_manager.ui(ui),
@@ -1409,7 +1412,12 @@ impl Shell {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|time| time.as_millis() as u64)
             .unwrap_or_default();
+        self.terminals.text_pages = self.plugin_nav.text_pages.clone();
         self.terminals.ui(ui, now);
+        // A plugin's page chosen for the selected text
+        if let Some(url) = self.terminals.open_page.take() {
+            self.go(&url);
+        }
     }
 
     /// The header, as the web one is: the menu button when the nav is closed, the page's title and subtitle on the

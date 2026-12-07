@@ -66,13 +66,15 @@ fn list_end(answer: &[char], from: usize) -> Option<usize> {
 /// The list of pages in an AI answer: JSON, maybe with text round it, or in a fenced block.
 pub fn parse_suggestions(answer: &str) -> Option<Vec<Value>> {
     let list = |part: &str| serde_json::from_str::<Value>(part).ok().and_then(|v| v.as_array().cloned());
-    if let Some(fenced) = regex::Regex::new(r"(?i)```(?:json)?\s*\n([\s\S]*?)```").ok()?.captures(answer)
+    static FENCED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)```(?:json)?\s*\n([\s\S]*?)```").expect("pattern"));
+    static STARTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\[\s*\{").expect("pattern"));
+    if let Some(fenced) = FENCED.captures(answer)
         && let Some(found) = list(fenced[1].trim())
     {
         return Some(found);
     }
     let chars: Vec<char> = answer.chars().collect();
-    let starts = regex::Regex::new(r"\[\s*\{").ok()?;
+    let starts = &*STARTS;
     for found in starts.find_iter(answer).take(MAX_ATTEMPTS) {
         let from = answer[..found.start()].chars().count();
         if let Some(end) = list_end(&chars, from)

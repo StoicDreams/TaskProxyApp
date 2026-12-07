@@ -41,9 +41,13 @@ pub(crate) struct Permissions {
     /// Variables the plugin may read.
     #[serde(default)]
     pub variables: Vec<PluginVariable>,
-    /// What the plugin may do with git: `currentBranch` and `createBranch`.
+    /// What the plugin may do with git: `currentBranch`, `createBranch`, and since spec 0.1.4 `remotes` and
+    /// `commitMessage`.
     #[serde(default)]
     pub git: Vec<String>,
+    /// What the plugin may do with the user's AI provider: `write` (`aiWrite`), since spec 0.1.4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -69,9 +73,13 @@ pub(crate) struct PluginPage {
     /// Left out of the nav, for pages that are only opened from another page, such as one issue.
     #[serde(default)]
     pub hidden: bool,
+    /// Offered where the user selects text, opened with the selection as its `text` param. Since spec 0.1.4.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_text: bool,
 }
 
-pub(crate) const GIT_PERMISSIONS: [&str; 2] = ["currentBranch", "createBranch"];
+pub(crate) const GIT_PERMISSIONS: [&str; 4] = ["currentBranch", "createBranch", "remotes", "commitMessage"];
+pub(crate) const AI_PERMISSIONS: [&str; 1] = ["write"];
 
 /// Lowercase letters, digits, and dashes, starting with a letter, as used in folder names and routes.
 pub(crate) fn is_slug(text: &str) -> bool {
@@ -167,6 +175,14 @@ impl PluginManifest {
         {
             return Err(format!("The git permission '{}' is not known.", git));
         }
+        if let Some(ai) = self
+            .permissions
+            .ai
+            .iter()
+            .find(|ai| !AI_PERMISSIONS.contains(&ai.as_str()))
+        {
+            return Err(format!("The AI permission '{}' is not known.", ai));
+        }
         if let Some(page) = self.pages.iter().find(|page| !is_slug(&page.id)) {
             return Err(format!("The page id '{}' is not valid.", page.id));
         }
@@ -200,6 +216,10 @@ impl PluginManifest {
 
     pub fn allows_git(&self, permission: &str) -> bool {
         self.permissions.git.iter().any(|git| git == permission)
+    }
+
+    pub fn allows_ai(&self, permission: &str) -> bool {
+        self.permissions.ai.iter().any(|ai| ai == permission)
     }
 
     pub fn contributes(&self, point: &str) -> bool {
@@ -302,6 +322,26 @@ mod tests {
                 permissions
             );
         }
+    }
+
+    #[test]
+    fn spec_0_1_4_permissions_and_text_pages_are_read() {
+        let read = manifest(json!({
+            "spec": ["0.1.4"],
+            "permissions": { "git": ["remotes", "commitMessage"], "ai": ["write"] },
+            "pages": [{ "id": "new-issue", "name": "New issue", "hidden": true, "fromText": true }, { "id": "list", "name": "List" }]
+        }))
+        .unwrap();
+        assert!(read.allows_git("remotes") && read.allows_git("commitMessage"));
+        assert!(read.allows_ai("write"));
+        assert!(read.pages[0].from_text && !read.pages[1].from_text);
+        // Anything else asked of AI is refused, and the dropped `processes` permission reaches nothing
+        let err = manifest(json!({ "permissions": { "ai": ["read"] } })).unwrap_err();
+        assert!(err.contains("AI permission 'read'"), "{err}");
+        assert!(manifest(json!({ "permissions": { "git": ["processes"] } })).is_err());
+        let ignored = manifest(json!({ "permissions": { "processes": ["list", "stop"] } })).unwrap();
+        assert!(!serde_json::to_string(&ignored).unwrap().contains("processes"));
+        assert!(!ignored.allows_ai("write"));
     }
 
     #[test]

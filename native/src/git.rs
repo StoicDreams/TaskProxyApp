@@ -125,6 +125,10 @@ pub(super) enum Incoming {
     Tab(tabs::Incoming),
     /// Plugins' cards about the current branch (`plugin_branch_info`), for the load that asked.
     Cards(u64, Result<Value, String>),
+    /// Plugins' notes about a file shown (`plugin_file_notes`), for the load that asked.
+    Notes(u64, Result<Value, String>),
+    /// The commit messages as another screen or a plugin changed them (`_gitCommitMessages`).
+    Messages(Value),
     /// A changed image, read to preview.
     Image { path: String, result: Result<fabric_ui::images::DecodedImage, String> },
     /// The project is trusted: the commit that waited for it goes on.
@@ -140,6 +144,9 @@ pub enum Reload {
     Changes,
     Branches,
 }
+
+/// Two sides lined up, and the rows of them shown (None where rows are left out between).
+type LinedUp = (Vec<git_model::Pair>, Vec<Option<usize>>);
 
 pub struct Git {
     /// The diff shows the whole file, not only the changes and the lines round them.
@@ -161,6 +168,8 @@ pub struct Git {
     pub filter: String,
     pub selected: Option<String>,
     pub sides: Option<Result<Sides, String>>,
+    /// `sides` lined up, and the rows shown of them, for Show Full File as it was when they were (None: not yet).
+    diff: Option<(bool, std::rc::Rc<LinedUp>)>,
     pub remote: Option<Result<Value, String>>,
     pub message: String,
     message_changed: Option<Instant>,
@@ -183,6 +192,13 @@ pub struct Git {
     /// load asked for last.
     pub cards: Vec<crate::plugin_page::PluginPage>,
     cards_load: u64,
+    /// The card load last answered (`cards_load` once the cards shown are the newest asked for).
+    cards_answered: u64,
+    /// Plugins' notes about the file shown (`gitFileNotes`), drawn over its diff; the load asked for last.
+    pub notes: Vec<crate::plugin_page::PluginPage>,
+    notes_load: u64,
+    /// The message as last kept or read from the project's data, so a change made elsewhere is told from typing here.
+    kept_message: String,
     /// What a card asked the window for: a page to open, and alerts.
     pub navigate: Option<String>,
     pub alerts: Vec<(String, String)>,
@@ -300,6 +316,14 @@ pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
     notes
 }
 
+/// Whether a `data-changed` payload changed the commit messages, from a screen other than this one.
+fn messages_changed(payload: &Value) -> bool {
+    payload["scope"] == "project"
+        && payload["screen"] != "native-git"
+        && (payload["set"].get("_gitCommitMessages").is_some()
+            || payload["remove"].as_array().is_some_and(|r| r.iter().any(|k| k == "_gitCommitMessages")))
+}
+
 /// The repo picker's name for a repo: Root for the project's own.
 pub fn repo_name(repo: &str) -> String {
     if repo.is_empty() {
@@ -310,6 +334,27 @@ pub fn repo_name(repo: &str) -> String {
 }
 
 /// A repo's markers in the picker, as the web one's badges say them: CI, changes, behind, ahead.
+/// One project's git status (`project-git-status`) or CI result (`project-ci-status`), as the services send each
+/// while reading them all: which of the two, the project's path, and the value.
+pub fn project_status_event(event: &str, payload: &Value) -> Option<(bool, String, Value)> {
+    let ci = match event {
+        "project-git-status" => false,
+        "project-ci-status" => true,
+        _ => return None,
+    };
+    Some((ci, payload["path"].as_str()?.to_string(), payload["status"].clone()))
+}
+
+/// Keeps one project's value in a map by path (`status` or `ci`), which starts as `null`.
+pub fn set_project_value(map: &mut Value, path: String, value: Value) {
+    if !map.is_object() {
+        *map = Value::Object(Default::default());
+    }
+    if let Some(map) = map.as_object_mut() {
+        map.insert(path, value);
+    }
+}
+
 pub fn repo_markers(status: &Value, ci: &Value) -> String {
     let mut marks = Vec::new();
     match ci["state"].as_str() {
@@ -378,12 +423,17 @@ impl Git {
         let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
-                if event == "commit-jobs-changed" {
-                    if let Ok(mut inbox) = inbox.lock() {
-                        inbox.push(Incoming::Jobs(payload.clone()));
-                    }
-                    wake();
+                let item = match event {
+                    "commit-jobs-changed" => Incoming::Jobs(payload.clone()),
+                    // The messages changed by another screen or a plugin (`git.commitMessage`); this screen's own are
+                    // what it has
+                    "data-changed" if messages_changed(payload) => Incoming::Messages(payload["set"]["_gitCommitMessages"].clone()),
+                    _ => return,
+                };
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(item);
                 }
+                wake();
             })
         };
         Git {
@@ -402,6 +452,7 @@ impl Git {
             filter: String::new(),
             selected: None,
             sides: None,
+            diff: None,
             remote: None,
             message: String::new(),
             message_changed: None,
@@ -417,6 +468,10 @@ impl Git {
             ci_again: None,
             cards: Vec::new(),
             cards_load: 0,
+            cards_answered: 0,
+            notes: Vec::new(),
+            notes_load: 0,
+            kept_message: String::new(),
             navigate: None,
             alerts: Vec::new(),
             render_preview: false,
@@ -534,7 +589,10 @@ impl Git {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        self.kept_message = self.message.clone();
+        self.message_changed = None;
         self.selected = None;
+        self.diff = None;
         self.sides = None;
         self.load_changes(BTreeSet::new());
         self.tabs_repo_chosen();
@@ -676,6 +734,7 @@ impl Git {
                             Some(path) => self.select(&path),
                             None => {
                                 self.selected = None;
+                                self.diff = None;
                                 self.sides = None;
                             }
                         }
@@ -713,6 +772,7 @@ impl Git {
             }
             Incoming::Diff { repo, path, sides } => {
                 if Some(&repo) == self.repo.as_ref() && Some(&path) == self.selected.as_ref() {
+                    self.diff = None;
                     self.sides = Some(sides);
                 }
             }
@@ -757,12 +817,46 @@ impl Git {
             }
             Incoming::Cards(load, result) => {
                 if load == self.cards_load {
+                    self.cards_answered = load;
                     let list = result.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
                     self.cards = list
                         .into_iter()
                         .filter(|item| item["card"].is_object())
                         .map(|item| crate::plugin_page::PluginPage::card(self.app.clone(), self.wake.clone(), item["id"].as_str().unwrap_or_default(), item["card"].clone()))
                         .collect();
+                }
+            }
+            Incoming::Notes(load, result) => {
+                if load == self.notes_load {
+                    let answer = result.unwrap_or_default();
+                    let input = answer["input"].as_object().cloned().unwrap_or_default();
+                    self.notes = answer["notes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| item["card"].is_object())
+                        .map(|item| {
+                            let mut notes = crate::plugin_page::PluginPage::card(self.app.clone(), self.wake.clone(), item["id"].as_str().unwrap_or_default(), item["card"].clone());
+                            // (Its actions go to the plugin as from `gitFileNotes`, with what it was asked about)
+                            notes.page = String::from("gitFileNotes");
+                            notes.params = input.clone();
+                            notes
+                        })
+                        .collect();
+                }
+            }
+            Incoming::Messages(messages) => {
+                let Some(repo) = self.repo.clone() else { return };
+                let theirs = messages[repo.as_str()].as_str().unwrap_or_default().to_string();
+                let merged = git_model::merge_message(&self.message, &self.kept_message, &theirs);
+                self.kept_message = theirs.clone();
+                if merged != self.message {
+                    self.message = merged;
+                }
+                // What's typed here, with what came in added, is kept once typing pauses
+                if self.message != theirs && self.message_changed.is_none() {
+                    self.message_changed = Some(Instant::now());
+                    self.wake_after(MESSAGE_DELAY);
                 }
             }
             Incoming::Enqueued(Err(err)) => self.note = Some((err, Variant::Error)),
@@ -880,13 +974,21 @@ impl Git {
         } else {
             messages.insert(repo, Value::String(self.message.clone()));
         }
+        self.kept_message = self.message.clone();
         self.set_data(json!({ "_gitCommitMessages": messages }));
     }
 
     /// Chooses a changed file and reads its two sides.
     pub fn select(&mut self, path: &str) {
+        let same = self.selected.as_deref() == Some(path);
         self.selected = Some(path.to_string());
+        self.diff = None;
         self.sides = None;
+        // (A file shown again, as after a refresh, keeps its notes while they're read again)
+        if !same {
+            self.notes.clear();
+        }
+        self.load_notes();
         let (Some(repo), Some(change)) = (
             self.repo.clone(),
             self.changes.iter().find(|c| c.path == path).cloned(),
@@ -895,6 +997,7 @@ impl Git {
         };
         // (A folder has no diff)
         if path.ends_with('/') {
+            self.diff = None;
             self.sides = Some(Err(String::from(
                 "A folder: choose a file in it to see its changes.",
             )));
@@ -1267,6 +1370,34 @@ impl Git {
         self.cards_load += 1;
         let load = self.cards_load;
         self.call("plugin_branch_info", json!({}), move |result| Incoming::Cards(load, result));
+    }
+
+    /// Reads the plugins' notes about the file shown again; an answer for another file, or an older one, is dropped.
+    pub(super) fn load_notes(&mut self) {
+        self.notes_load += 1;
+        let (Some(repo), Some(path)) = (self.repo.clone(), self.selected.clone().filter(|p| !p.ends_with('/'))) else {
+            self.notes.clear();
+            return;
+        };
+        let load = self.notes_load;
+        self.call("plugin_file_notes", json!({ "repo": repo, "path": path }), move |result| Incoming::Notes(load, result));
+    }
+
+    /// The plugins' notes about the file shown, each a card as the branch cards are.
+    fn notes_ui(&mut self, ui: &mut Ui) {
+        let mut again = false;
+        for (i, notes) in self.notes.iter_mut().enumerate() {
+            let (asks, refresh) = ui.push_id(("plugin-file-notes", i), |ui| notes.card_ui(ui));
+            again |= refresh;
+            self.alerts.extend(asks.alerts);
+            if asks.navigate.is_some() {
+                self.navigate = asks.navigate;
+            }
+            gap(ui);
+        }
+        if again {
+            self.load_notes();
+        }
     }
 
     fn cards_ui(&mut self, ui: &mut Ui) {
@@ -1743,12 +1874,13 @@ impl Git {
                 self.open_in_files(&path);
             }
         });
+        self.notes_ui(ui);
         let deleted = self.changes.iter().any(|c| c.path == path && c.kind == ChangeKind::Delete);
         let full = match self.repo.as_deref() {
             Some(repo) if !repo.is_empty() => format!("{repo}/{path}"),
             _ => path.clone(),
         };
-        let sides = match &self.sides {
+        match &self.sides {
             None => {
                 ui.weak("Reading…");
                 return;
@@ -1762,8 +1894,8 @@ impl Git {
                 ui.wrapped_label(&err);
                 return;
             }
-            Some(Ok(sides)) => sides.clone(),
-        };
+            Some(Ok(_)) => {}
+        }
         // Raw | Preview, for a file that can be drawn: the new file (a deleted one as it was)
         if let Some(kind) = crate::files::preview::drawn_kind(&path) {
             let mut shown = usize::from(self.render_preview);
@@ -1771,6 +1903,7 @@ impl Git {
                 self.render_preview = shown == 1;
             }
             if self.render_preview {
+                let Some(Ok(sides)) = &self.sides else { return };
                 let lines = if deleted { &sides.old } else { &sides.new };
                 let text = lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
                 let clicked = crate::files::preview::draw_text(ui, &mut self.sites, &format!("git:{full}"), &full, kind, &text, &mut self.drawing);
@@ -1783,9 +1916,17 @@ impl Git {
             }
         }
         ui.checkbox(&mut self.full_file, "Show Full File");
-        let pairs = git_model::aligned(&sides);
-        let rows = git_model::shown_rows(&pairs, self.full_file, 3);
-        diff_ui(ui, &pairs, &rows);
+        // (Lined up once for the file read and the Show Full File chosen, not every frame: a long file's thousands of
+        // lines were copied and lined up each frame)
+        let full_file = self.full_file;
+        if self.diff.as_ref().is_none_or(|(full, _)| *full != full_file) {
+            let Some(Ok(sides)) = &self.sides else { return };
+            let pairs = git_model::aligned(sides);
+            let rows = git_model::shown_rows(&pairs, full_file, 3);
+            self.diff = Some((full_file, std::rc::Rc::new((pairs, rows))));
+        }
+        let Some((_, diff)) = self.diff.clone() else { return };
+        diff_ui(ui, &diff.0, &diff.1);
     }
 
     /// Previews a changed file that isn't text, at `full` in the project: an image read and drawn, a video or audio
@@ -2042,6 +2183,25 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    /// A project's status or CI result sent on its own is kept by its path beside the others, so its markers show
+    /// before every project has been read.
+    #[test]
+    fn one_projects_status_sent_alone_is_kept_beside_the_others() {
+        let mut status = Value::Null;
+        let mut ci = Value::Null;
+        for (event, path, value) in [
+            ("project-git-status", "/a", json!({ "changes": 2 })),
+            ("project-ci-status", "/a", json!({ "state": "failure" })),
+            ("project-git-status", "/b", json!({ "behind": 1 })),
+        ] {
+            let (is_ci, path, value) = project_status_event(event, &json!({ "path": path, "status": value })).unwrap();
+            set_project_value(if is_ci { &mut ci } else { &mut status }, path, value);
+        }
+        assert!(project_status_event("data-changed", &json!({ "path": "/a" })).is_none());
+        assert_eq!(repo_markers(&status["/a"], &ci["/a"]), "CI failed, 2 changed");
+        assert_eq!(repo_markers(&status["/b"], &ci["/b"]), "1 behind");
+    }
+
     fn git(dir: &std::path::Path, args: &[&str]) {
         let ok = std::process::Command::new("git")
             .args([
@@ -2154,12 +2314,32 @@ mod tests {
         .expect("the image shown");
     }
 
+    /// A file's diff is lined up once when it's read, and again only when Show Full File changes, not every frame
+    /// (2026-12-06: a long file's lines were copied and lined up every frame).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_diff_is_lined_up_once_not_every_frame() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.selected.is_some() && matches!(g.sides, Some(Ok(_)))).await;
+        harness.step();
+        let lined = crate::git_model::ALIGNED.with(|n| n.get());
+        for _ in 0..5 {
+            harness.step();
+        }
+        assert_eq!(crate::git_model::ALIGNED.with(|n| n.get()), lined, "not lined up again while nothing changed");
+        harness.click(fabric_ui::Role::CheckBox, "Show Full File").step();
+        harness.step();
+        assert!(git.borrow().full_file);
+        assert_eq!(crate::git_model::ALIGNED.with(|n| n.get()), lined + 1, "lined up again for the whole file");
+    }
+
     /// Plugins' cards about the branch show under the status, as the web one's; an answer to an older load is left.
     #[tokio::test(flavor = "multi_thread")]
     async fn plugins_branch_cards_show_under_the_status() {
         let (app, _dir) = project().await;
         let (git, mut harness) = screen(&app);
-        until(&git, &mut harness, |g| g.repo.is_some()).await;
+        // (Once its own cards have been answered: a later answer to its own load would replace the ones given here)
+        until(&git, &mut harness, |g| g.repo.is_some() && g.cards_load > 0 && g.cards_answered == g.cards_load).await;
         let load = git.borrow().cards_load;
         let card = |text: &str| json!([{ "id": "jira", "card": { "type": "stack", "children": [{ "type": "text", "text": text }] } }, { "id": "other", "card": null }]);
         if let Ok(mut inbox) = git.borrow().inbox.lock() {
@@ -2171,6 +2351,51 @@ mod tests {
         assert_eq!(git.borrow().cards.len(), 1);
         harness.get_label("PROJ-7 Fix the login");
         assert!(!harness.all(fabric_ui::Role::Label).iter().any(|n| n.label == "Old card"));
+    }
+
+    /// Plugins' notes about the file shown draw over its diff, their actions sent as from `gitFileNotes` with what
+    /// they were asked about; an answer to an older ask, as for a file no longer shown, is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plugins_notes_about_the_file_shown_draw_over_its_diff() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.selected.is_some() && g.sides.is_some()).await;
+        // (Asked again, so the services' own answers, with no plugins installed, are older)
+        git.borrow_mut().notes_load = 1000;
+        let input = json!({ "repo": "", "branch": "main", "path": "a.txt" });
+        let notes = |text: &str| json!({ "input": input, "notes": [{ "id": "github", "card": { "type": "text", "text": text } }, { "id": "other", "error": "Offline" }] });
+        if let Ok(mut inbox) = git.borrow().inbox.lock() {
+            inbox.push(Incoming::Notes(999, Ok(notes("For another file"))));
+            inbox.push(Incoming::Notes(1000, Ok(notes("2 review comments"))));
+        }
+        harness.step();
+        harness.step();
+        assert_eq!(git.borrow().notes.len(), 1);
+        assert_eq!((git.borrow().notes[0].page.as_str(), Value::Object(git.borrow().notes[0].params.clone())), ("gitFileNotes", input.clone()));
+        harness.get_label("2 review comments");
+        assert!(!harness.all(fabric_ui::Role::Label).iter().any(|n| n.label == "For another file"));
+    }
+
+    /// A line a plugin adds to the commit message (or another screen's change) shows here, without losing what's
+    /// being typed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_changed_elsewhere_shows_and_keeps_what_is_typed() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.repo.is_some()).await;
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        let set = |message: &str| {
+            let args = Args::new(json!({ "id": id, "patch": { "set": { "_gitCommitMessages": { "": message } } }, "screen": "plugin" })).unwrap();
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.unwrap() }
+        };
+        set("Fixes #12").await;
+        until(&git, &mut harness, |g| g.message == "Fixes #12").await;
+        // Typed here meanwhile: kept, with the line added
+        git.borrow_mut().message = String::from("Fix the login");
+        git.borrow_mut().message_changed = Some(Instant::now());
+        set("Fixes #12\nCloses #3").await;
+        until(&git, &mut harness, |g| g.message == "Fix the login\nCloses #3").await;
     }
 
     async fn until(git: &Rc<RefCell<Git>>, harness: &mut Harness<'_>, done: impl Fn(&Git) -> bool) {

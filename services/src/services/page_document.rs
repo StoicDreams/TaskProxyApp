@@ -34,8 +34,8 @@ pub enum Block {
 
 /// Web UI and app components' tags, which Markdown any editor reads leaves out (keeping what's inside them).
 fn strip_components(line: &str) -> String {
-    let re = regex::Regex::new(r"(?i)</?(?:webui|app)-[a-z0-9-]*\b[^>]*>").expect("pattern");
-    re.replace_all(line, "").into_owned()
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</?(?:webui|app)-[a-z0-9-]*\b[^>]*>").expect("pattern"));
+    RE.replace_all(line, "").into_owned()
 }
 
 /// The page's segments as Markdown any editor reads: a line break as a rule, components' tags left out, fenced code

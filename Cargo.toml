@@ -7,6 +7,16 @@ members = ["services", "native"]
 
 [profile.dev]
 incremental = true
+# Debug info stays in the object files rather than being copied into the binary, so linking is quick: with all of it
+# linked in, the test binary was 1.6 GB and rust-lld sat on it for half an hour or more.
+split-debuginfo = "unpacked"
+
+# Every dependency (Fabric UI's text, images and drawing, libgit2, the crypto) built optimized even in dev builds and
+# tests: unoptimized, Settings and other screens took seconds to draw. The workspace's own crates stay quick to build.
+[profile.dev.package."*"]
+opt-level = 2
+# (File and line in a backtrace through them, without their full debug info)
+debug = "line-tables-only"
 
 [profile.release]
 codegen-units = 1

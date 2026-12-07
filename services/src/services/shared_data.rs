@@ -44,6 +44,9 @@ struct DataChanged {
 pub(crate) struct DataRevs {
     app: AtomicU64,
     project: AtomicU64,
+    /// Changes made to app data before it was read from disk, applied again once it is (`replay_before_load`): the
+    /// read replaced what was in memory, so a change made meanwhile, such as docking Tools, was lost.
+    before_load: Mutex<Vec<DataPatch>>,
 }
 
 impl DataRevs {
@@ -54,7 +57,21 @@ impl DataRevs {
         patch: &DataPatch,
     ) -> Result<u64, String> {
         apply_patch(data, patch, &[])?;
+        if !data.is_saved
+            && let Ok(mut before) = self.before_load.lock()
+        {
+            before.push(patch.clone());
+        }
         Ok(self.app.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    /// Applies the changes made before app data was read (`data`, just read) to it, once. Called with app data's
+    /// lock held, as `patch_app` is, so none is missed or applied twice.
+    pub(crate) fn replay_before_load(&self, data: &mut TaskProxyData) {
+        let patches = self.before_load.lock().map(|mut before| std::mem::take(&mut *before)).unwrap_or_default();
+        for patch in patches {
+            let _ = apply_patch(data, &patch, &[]);
+        }
     }
 
     /// Applies a change to the open project's data, when `id` is that project. A change for a project that is no
@@ -228,6 +245,48 @@ pub(crate) async fn apply_project_patch(
     Ok(rev)
 }
 
+/// Changes one value of the open project's data from Task Proxy itself, such as a plugin's host action, as a patch every
+/// screen hears (`screen` names who changed it). `change` is given the value as it is, under the project's lock, so
+/// nothing changes it meanwhile, and answers its new value, or None to leave it. No project open is an error.
+pub(crate) fn change_project_value(
+    app: &AppCtx,
+    key: &str,
+    screen: &str,
+    change: impl FnOnce(Option<&Value>) -> Option<Value>,
+) -> Result<(), String> {
+    let (id, rev, patch) = {
+        let state = app.state::<CurrentProject>();
+        let mut project = state
+            .lock()
+            .map_err(|err| format!("State failure: {}", err))?;
+        if project.id.is_empty() {
+            return Err(String::from("No project is open."));
+        }
+        let Some(value) = change(project.data.get(key)) else {
+            return Ok(());
+        };
+        let patch = DataPatch {
+            set: HashMap::from([(key.to_string(), value)]),
+            ..Default::default()
+        };
+        let id = project.id.clone();
+        let rev = app.state::<DataRevs>().patch_project(&mut project, &id, &patch)?;
+        (id, rev, patch)
+    };
+    send_changed(
+        app,
+        DataChanged {
+            scope: "project",
+            id,
+            rev,
+            screen: screen.to_string(),
+            patch,
+        },
+        None,
+    );
+    Ok(())
+}
+
 /// Set by the window once it has sent everything it changed, so closing saves it all (`close_ready`).
 pub(crate) static CLOSE_READY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
@@ -243,6 +302,29 @@ pub(crate) fn close_ready() {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A change made to app data before it was read from disk is applied again to what was read, once, so the read
+    /// doesn't lose it; a change made after the read isn't kept for that.
+    #[test]
+    fn a_change_made_before_app_data_is_read_is_kept_once_it_is() {
+        let revs = DataRevs::default();
+        let mut unread = TaskProxyData::new();
+        let docked = DataPatch { set: HashMap::from([(String::from("app-drawer-shared"), json!({ "docked": "true" }))]), ..Default::default() };
+        revs.patch_app(&mut unread, &docked).unwrap();
+        // What was on disk, read meanwhile
+        let mut read = TaskProxyData::new();
+        read.is_saved = true;
+        read.data.insert(String::from("session-theme"), json!("dark"));
+        revs.replay_before_load(&mut read);
+        assert_eq!(read.data["app-drawer-shared"], json!({ "docked": "true" }));
+        assert_eq!(read.data["session-theme"], json!("dark"));
+        // Once read, changes are made to it directly and nothing is kept to apply again
+        let theme = DataPatch { set: HashMap::from([(String::from("session-theme"), json!("light"))]), ..Default::default() };
+        revs.patch_app(&mut read, &theme).unwrap();
+        let mut again = TaskProxyData::new();
+        revs.replay_before_load(&mut again);
+        assert!(again.data.is_empty(), "{:?}", again.data);
+    }
 
     fn project() -> ProjectData {
         serde_json::from_value(json!({

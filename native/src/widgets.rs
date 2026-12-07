@@ -743,6 +743,8 @@ const SVG_PICTURE_PX: u32 = 256;
 /// A picture file's pixels: PNG, JPEG, GIF or WebP decoded, or an SVG drawn in its own colours (a project's logo is
 /// often one), as the web app's `<img>` shows any of them.
 pub fn decode_picture(bytes: &[u8]) -> Option<fabric_ui::images::DecodedImage> {
+    #[cfg(test)]
+    DECODED_HERE.with(|n| n.set(n.get() + 1));
     if let Ok(image) = fabric_ui::images::decode(bytes) {
         return Some(image);
     }
@@ -753,6 +755,12 @@ pub fn decode_picture(bytes: &[u8]) -> Option<fabric_ui::images::DecodedImage> {
     // (In full colour, gradients, transforms and blurs as a browser draws them, 2026-12-05: an icon's flat colours
     // left most logos black)
     fabric_ui::svg::rasterize(text, SVG_PICTURE_PX, SVG_PICTURE_PX).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many pictures `decode_picture` decoded on this thread, for tests that check a screen leaves it to another.
+    pub static DECODED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Web UI's paper (`--color-paper`) and the text on it, which no theme changes.
@@ -1098,10 +1106,41 @@ pub fn file_options(paths: &[String]) -> (Vec<String>, Vec<String>) {
     (shown, paths.to_vec())
 }
 
+/// A progress bar across the width (Web UI's `<progress>`): `done` of it filled (0 to 1) in Web UI's colour
+/// `theme`, read by a screen reader as `label` at its percent.
+pub fn progress_bar(ui: &mut Ui, done: f32, label: &str, theme: &str) -> Response {
+    let t = ui.theme().clone();
+    let done = if done.is_finite() { done.clamp(0.0, 1.0) } else { 0.0 };
+    let w = ui.available_width();
+    let rect = ui.allocate(vec2(w, (t.text_size * 0.6).round().max(6.0)));
+    ui.paint_rect(rect, t.text.alpha(0.15), rect.height() * 0.5);
+    if done > 0.0 {
+        let fill = color(ui, theme).unwrap_or(t.accent);
+        ui.paint_rect(Rect::from_min_size(rect.min, vec2((rect.width() * done).max(rect.height()), rect.height())), fill, rect.height() * 0.5);
+    }
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::HOVER);
+    ui.access(&r, Role::ProgressIndicator, label).value = Some(format!("{}%", (done * 100.0).round() as u32));
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fabric_ui::Harness;
+
+    #[test]
+    fn a_progress_bar_says_its_percent_and_keeps_within_its_ends() {
+        let mut harness = Harness::new(|ui| {
+            progress_bar(ui, 0.456, "Pulling llama3.2:3b", "success");
+            ui.push_id(1, |ui| progress_bar(ui, 7.0, "Too far", "success"));
+            ui.push_id(2, |ui| progress_bar(ui, f32::NAN, "Unknown", "success"));
+        });
+        harness.step();
+        assert_eq!(harness.get(Role::ProgressIndicator, "Pulling llama3.2:3b").value.as_deref(), Some("46%"));
+        assert_eq!(harness.get(Role::ProgressIndicator, "Too far").value.as_deref(), Some("100%"));
+        assert_eq!(harness.get(Role::ProgressIndicator, "Unknown").value.as_deref(), Some("0%"));
+    }
     use std::cell::Cell;
     use std::rc::Rc;
 

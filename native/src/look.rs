@@ -71,6 +71,8 @@ fn palette_color<'a>(p: &'a mut Palette, name: &str) -> Option<&'a mut Color> {
 /// The theme saved as `saved` (its name; the default for none, or one no longer offered), with the colours adjusted
 /// in it (`colors`, the theme's part of `session-theme-colors`).
 pub fn theme_of(saved: &str, colors: &Value) -> Theme {
+    #[cfg(test)]
+    THEMES_MADE.with(|n| n.set(n.get() + 1));
     let entry = Some(saved).filter(|n| !n.is_empty()).and_then(fabric_ui::themes::entry).or_else(|| fabric_ui::themes::entry("task-proxy"));
     let Some(entry) = entry else { return Theme::default() };
     let mut palette = Palette::from_hex(entry.dark, entry.colors);
@@ -89,6 +91,12 @@ pub fn theme_of(saved: &str, colors: &Value) -> Theme {
     // drawn at the web app's size, which the accessibility text size then scales
     let base = WEB_TEXT_SIZE / theme.text_size;
     theme.scaled(base)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many themes `theme_of` made on this thread, for tests that check it's not every frame.
+    pub static THEMES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The heading mark of the theme saved as `saved` (the default's for none, or one no longer offered).
@@ -113,9 +121,31 @@ pub const WEB_TEXT_SIZE: f32 = 16.0;
 /// The theme the app's data chooses, with its adjusted colours and the accessibility settings applied.
 pub fn theme(app: &AppCtx) -> Theme {
     let name = taskproxy::shell_view::app_value(app, "session-theme");
-    let name = name.as_str().unwrap_or_default();
-    let colors = taskproxy::shell_view::app_value(app, COLORS_KEY)[name].clone();
-    theme_of(name, &colors).with_accessibility(&accessibility(&taskproxy::shell_view::app_value(app, "app-accessibility")))
+    let name = name.as_str().unwrap_or_default().to_string();
+    let colors = taskproxy::shell_view::app_value(app, COLORS_KEY)[&name].clone();
+    let saved = taskproxy::shell_view::app_value(app, "app-accessibility");
+    // (Made again only when what it's made from changes: every area made it every frame, several times a frame)
+    let from = (name, colors, saved);
+    BUILT.with(|built| {
+        let mut built = built.borrow_mut();
+        if let Some((made_from, theme)) = built.as_ref()
+            && *made_from == from
+        {
+            return theme.clone();
+        }
+        let theme = theme_of(&from.0, &from.1).with_accessibility(&accessibility(&from.2));
+        *built = Some((from, theme.clone()));
+        theme
+    })
+}
+
+/// What a theme is made from: its name, its adjusted colours and the accessibility settings.
+type MadeFrom = (String, Value, Value);
+
+thread_local! {
+    /// The theme last made on this thread, with the theme's name, its adjusted colours and the accessibility settings
+    /// it was made from.
+    static BUILT: std::cell::RefCell<Option<(MadeFrom, Theme)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Draws `ui`'s context with the app's theme from now on, when it changed.
@@ -511,6 +541,32 @@ mod tests {
             (1.6, true, false, false)
         );
         assert_eq!(accessibility(&Value::Null), Accessibility::default());
+    }
+
+    /// The theme is made once for what it's made from, not by every area every frame (2026-12-06: six areas a frame
+    /// each made it again), and made again once what it's made from changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_theme_is_made_again_only_when_its_settings_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let made = THEMES_MADE.with(|n| n.get());
+        for _ in 0..10 {
+            assert_eq!(theme(&app), web_sized("task-proxy").with_accessibility(&Accessibility::default()));
+        }
+        assert!(THEMES_MADE.with(|n| n.get()) - made <= 1, "made once");
+        save(&app, "session-theme", json!("nocturne"));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while taskproxy::shell_view::app_value(&app, "session-theme") != json!("nocturne") {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saved");
+        let made = THEMES_MADE.with(|n| n.get());
+        for _ in 0..10 {
+            assert_eq!(theme(&app), web_sized("nocturne").with_accessibility(&Accessibility::default()));
+        }
+        assert_eq!(THEMES_MADE.with(|n| n.get()) - made, 1, "made again once");
     }
 
     #[tokio::test(flavor = "multi_thread")]

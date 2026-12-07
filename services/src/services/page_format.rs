@@ -436,9 +436,104 @@ pub(crate) async fn save_page_file(
     save_project_file(state, file_path, write(&parse(&contents))).await
 }
 
+/// Writes every page in the format before under `root`'s `.taskproxy/pages` (its folders included) in this one, as
+/// saving it would, leaving pages already in this format untouched. Gives back the pages written, and the ones that
+/// couldn't be, with why.
+pub(crate) fn convert_pages_in(root: &Path) -> (Vec<String>, Vec<String>) {
+    let (mut written, mut failed) = (Vec::new(), Vec::new());
+    let pages = root.join(".taskproxy").join("pages");
+    let mut folders = vec![pages.clone()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // (A link is left alone, so nothing outside the project is written)
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if !kind.is_file() || path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("md")) {
+                continue;
+            }
+            let shown = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                failed.push(format!("{shown}: it isn't text that can be read"));
+                continue;
+            };
+            if !is_legacy(&text) {
+                continue;
+            }
+            match crate::common::write_atomic(&path, write(&parse(&text)).as_bytes()) {
+                Ok(()) => written.push(shown),
+                Err(err) => failed.push(format!("{shown}: {err}")),
+            }
+        }
+    }
+    written.sort();
+    (written, failed)
+}
+
+/// Writes every saved project's pages in this format (`convert_pages_in`), each project on a thread of its own a few at
+/// a time. Answers `{projects: [{name, written: [path], failed: [reason]}]}` for the projects with pages written or
+/// failed, and `pages`, how many were written in all.
+pub(crate) async fn convert_all_pages(projects: &SharedProjects) -> Result<Value, String> {
+    let known = projects.lock().map_err(|err| format!("State failure: {}", err))?.clone();
+    let names: HashMap<String, String> = known.iter().map(|p| (p.path.clone(), p.name.clone())).collect();
+    let jobs: Vec<_> = known
+        .into_iter()
+        .map(|project| {
+            let root = PathBuf::from(&project.path);
+            (project.path, move || Some(convert_pages_in(&root)))
+        })
+        .collect();
+    let done = crate::services::git_controller::run_together(jobs).await;
+    let mut list: Vec<Value> = done
+        .into_iter()
+        .filter(|(_, (written, failed))| !written.is_empty() || !failed.is_empty())
+        .map(|(path, (written, failed))| {
+            serde_json::json!({ "name": names.get(&path).cloned().unwrap_or_else(|| path.clone()), "path": path, "written": written, "failed": failed })
+        })
+        .collect();
+    list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let pages: usize = list.iter().map(|p| p["written"].as_array().map_or(0, Vec::len)).sum();
+    Ok(serde_json::json!({ "pages": pages, "projects": list }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every page in the format before, in every saved project and the pages' folders, is written in this one, as
+    /// saving it would be; a page already in it, and other files, are left as they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_projects_legacy_pages_are_written_in_this_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let current = "---\ntitle: \"New\"\n---\n\nAlready\n";
+        for name in ["one", "two"] {
+            let pages = dir.path().join(name).join(".taskproxy/pages/more");
+            std::fs::create_dir_all(&pages).unwrap();
+            std::fs::write(pages.join("../a.md"), LEGACY).unwrap();
+            std::fs::write(pages.join("b.md"), LEGACY).unwrap();
+            std::fs::write(pages.join("../c.md"), current).unwrap();
+            std::fs::write(pages.join("../notes.txt"), LEGACY).unwrap();
+            let path = dir.path().join(name).to_string_lossy().to_string();
+            app.state::<SharedProjects>().lock().unwrap().push(crate::datatypes::Project::new(name, &path));
+        }
+        let report = convert_all_pages(app.state()).await.unwrap();
+        assert_eq!(report["pages"], 4, "{report}");
+        assert_eq!(report["projects"][0]["name"], "one");
+        assert_eq!(report["projects"][0]["written"], serde_json::json!([".taskproxy/pages/a.md", ".taskproxy/pages/more/b.md"]));
+        let pages = dir.path().join("two/.taskproxy/pages");
+        let a = std::fs::read_to_string(pages.join("a.md")).unwrap();
+        assert!(!is_legacy(&a), "{a}");
+        assert_eq!(a, write(&parse(LEGACY)));
+        assert_eq!(std::fs::read_to_string(pages.join("c.md")).unwrap(), current);
+        assert_eq!(std::fs::read_to_string(pages.join("notes.txt")).unwrap(), LEGACY);
+        // Run again, there's nothing left to write
+        assert_eq!(convert_all_pages(app.state()).await.unwrap()["pages"], 0);
+    }
 
     const LEGACY: &str = "<webui-data data-page-title=\"Setup &amp; Run\" data-page-subtitle=\"How &quot;we&quot; start\"></webui-data>\n\n## Install\n\n<webui-page-segment>\n\nRun this once:\n\n```powershell\n# not a heading\n<webui-page-segment>\nnpm install\n```\n\n</webui-page-segment>\n\n<webui-line></webui-line>\n\nLoose text\n\n<webui-page-segment>Inline</webui-page-segment>\n";
 

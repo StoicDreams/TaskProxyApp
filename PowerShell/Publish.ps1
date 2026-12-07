@@ -55,6 +55,24 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# A Publish that fails leaves everything it printed in .logs (which git ignores), so the failure can be read after the
+# terminal is gone. Each Publish starts by clearing the logs before it, and one that passes leaves none.
+$publishLogs = Join-Path (Split-Path $PSScriptRoot -Parent) '.logs'
+if (Test-Path -LiteralPath $publishLogs) { Get-ChildItem -LiteralPath $publishLogs -Force | Remove-Item -Recurse -Force }
+$null = New-Item -ItemType Directory -Force -Path $publishLogs
+$publishLog = Join-Path $publishLogs ('publish-{0:yyyy-MM-dd-HHmmss}.log' -f (Get-Date))
+$null = Start-Transcript -LiteralPath $publishLog -UseMinimalHeader
+trap {
+    $null = Stop-Transcript
+    Add-Content -LiteralPath $publishLog -Value ($_ | Out-String)
+    Write-Host "Publish failed. What it printed is in $publishLog" -ForegroundColor Red
+    break
+}
+function Complete-PublishLog {
+    $null = Stop-Transcript
+    Remove-Item -LiteralPath $publishLog -Force -ErrorAction SilentlyContinue
+}
+
 # IncrementVersion.ps1 clears the screen when it starts, which would hide what ran before it.
 function Clear-Host { }
 
@@ -147,6 +165,7 @@ try {
         if ($WaitForScreenshots) { Invoke-Step 'Update the website images and videos' 'screenshots.ps1' }
         else { Start-Screenshots }
     }
+    Complete-PublishLog
     Write-Host 'Ready to commit.' -ForegroundColor Green
 }
 finally {

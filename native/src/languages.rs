@@ -325,7 +325,7 @@ fn card_head(ui: &mut Ui, pack: &Value, state: &str, state_color: Option<fabric_
 
 /// A pack's steps, numbered, each its title and its command (in code, wrapped) with a Run button beside it: the
 /// command whose Run was clicked.
-fn steps_ui(ui: &mut Ui, steps: &[Value]) -> Option<String> {
+pub fn steps_ui(ui: &mut Ui, steps: &[Value]) -> Option<String> {
     let t = ui.theme().clone();
     let mut run = None;
     for (n, step) in steps.iter().enumerate() {

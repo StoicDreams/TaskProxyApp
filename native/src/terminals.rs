@@ -101,9 +101,6 @@ pub const FILTERS: [&str; 6] = ["Live", "Saved", "Page", "Running", "All Running
 const FILTER_KEY: &str = "app-terminals-filter";
 const SINGLE_KEY: &str = "app-terminal-single";
 
-/// Each line's highlighted runs: their length (UTF-16) and class.
-type Tokens = Vec<Vec<(u32, u16)>>;
-
 /// Web UI's `--padding`.
 const PADDING: f32 = 8.0;
 /// The least each of the script and the terminal is given side by side (the web split's `min`): narrower than both,
@@ -425,8 +422,12 @@ pub struct Terminals {
     pub ask_trust: Option<RunRequest>,
     /// The runner's Write with AI.
     pub ai: terminals_ai::AiState,
+    /// Plugins' pages offered for the terminal's selected text (`fromText`), as the shell's plugin nav lists them,
+    /// and the address of one chosen, for the shell to open.
+    pub text_pages: Vec<crate::plugin_page::TextPage>,
+    pub open_page: Option<String>,
     /// The command shown over the script, highlighted: its text and each line's runs.
-    preview: Option<(String, Tokens)>,
+    highlights: crate::code_block::Highlights,
 }
 
 impl Terminals {
@@ -469,7 +470,7 @@ impl Terminals {
         Terminals {
             app,
             inbox,
-            wake,
+            wake: wake.clone(),
             runs: Vec::new(),
             selected: None,
             screens: HashMap::new(),
@@ -494,7 +495,9 @@ impl Terminals {
             install_note: None,
             ask_trust: None,
             ai: terminals_ai::AiState::default(),
-            preview: None,
+            highlights: crate::code_block::Highlights::new(wake.clone()),
+            text_pages: Vec::new(),
+            open_page: None,
         }
     }
 
@@ -1432,14 +1435,7 @@ impl Terminals {
         let room = (bar.width() - theme.row_height - 28.0).max(0.0);
         let (tag, _) = ui.layout_text_fitted("POWERSHELL", theme.small_text_size, room);
         ui.paint_galley(fabric_ui::vec2(bar.max.x - tag.size.x - 10.0, bar.center().y - tag.size.y / 2.0), &tag, crate::widgets::offset(ui, "info").unwrap_or(fabric_ui::Color::WHITE));
-        if self.preview.as_ref().is_none_or(|(text, _)| text != code) {
-            let tokens = taskproxy::services::highlight::highlight_text("command.ps1", code)
-                .into_iter()
-                .map(|line| line.into_iter().map(|(len, class)| (len as u32, fabric_ui::widgets::code_class(class))).collect())
-                .collect();
-            self.preview = Some((code.to_string(), tokens));
-        }
-        let tokens = self.preview.as_ref().map(|(_, tokens)| tokens.clone()).unwrap_or_default();
+        let tokens = self.highlights.tokens("command.ps1", code).clone();
         let code_theme = theme.code.clone();
         let font = theme.code_font;
         ui.frame(code_theme.bg, 10.0, |ui| {
@@ -1547,6 +1543,20 @@ impl Terminals {
         };
         screen.emulator.to_grid(&mut self.grid);
         let response = ui.terminal(&self.grid, &mut self.view);
+        // The selected text's menu offers the plugins' pages that start from it, such as a new issue from a failed
+        // run's lines
+        if !self.text_pages.is_empty()
+            && let Some(selected) = self.view.selected_text(&self.grid).map(|text| copied(&text)).filter(|text| !text.is_empty())
+        {
+            let (pages, open) = (&self.text_pages, &mut self.open_page);
+            ui.context_menu(&response.response, |ui| {
+                for page in pages {
+                    if ui.menu_item(&page.label).clicked() {
+                        *open = Some(page.url(&selected));
+                    }
+                }
+            });
+        }
         let (cols, rows) = response.size;
         let resized =
             cols > 1 && rows > 0 && (cols, rows) != (screen.emulator.cols, screen.emulator.rows);
@@ -1876,6 +1886,26 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui, 1000));
         harness.set_size(fabric_ui::vec2(width, 800.0)).steps(3);
         (terminals, harness, dir)
+    }
+
+    /// Text selected in a terminal offers the plugins' pages that start from it, and choosing one asks the shell to
+    /// open it with the selection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn selected_output_offers_the_plugins_pages_for_text() {
+        let (terminals, mut harness, _dir) = panel(vec![run("build", false, 0, 1)], 1000.0);
+        terminals.borrow_mut().select(key("build"));
+        terminals.borrow_mut().receive(Incoming::Output { key: key("build"), output: Some(json!({ "run": 1, "seq": 1, "data": "error: it failed" })) });
+        harness.steps(2);
+        let page = crate::plugin_page::TextPage { label: String::from("GitHub: New issue"), plugin: String::from("github"), page: String::from("new-issue") };
+        terminals.borrow_mut().text_pages = vec![page.clone()];
+        // Nothing selected: no menu
+        harness.right_click(Role::Terminal, "Terminal output").step();
+        assert!(harness.query(Role::MenuItem, "GitHub: New issue").is_none());
+        harness.press(fabric_ui::Key::Escape).step();
+        terminals.borrow_mut().view.selection = Some((fabric_ui::widgets::GridPoint { col: 0, row: 0 }, fabric_ui::widgets::GridPoint { col: 15, row: 0 }));
+        harness.right_click(Role::Terminal, "Terminal output").step();
+        harness.click(Role::MenuItem, "GitHub: New issue").step();
+        assert_eq!(terminals.borrow_mut().open_page.take(), Some(page.url("error: it failed")));
     }
 
     /// The script and the terminal one at a time, too narrow for both (the Tools drawer) or with View: the strip at

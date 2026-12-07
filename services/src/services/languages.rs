@@ -300,7 +300,7 @@ pub(crate) fn find_server(pack: &LanguagePack) -> Option<PathBuf> {
 
 /// A program by its name or path: at one of `paths` (`~` for the home folder), else on the PATH a program started now
 /// gets.
-fn find_program(command: &str, paths: &[String]) -> Option<PathBuf> {
+pub(crate) fn find_program(command: &str, paths: &[String]) -> Option<PathBuf> {
     let home = home();
     let expand = |path: &str| match (path.strip_prefix("~/"), &home) {
         (Some(rest), Some(home)) => home.join(rest),
@@ -353,7 +353,7 @@ pub(crate) fn check_server(pack: &LanguagePack) -> Result<PathBuf, ServerProblem
 
 /// Runs `program` with `args` to check it, as long as `CHECK_TIMEOUT` at most: what it printed when it ended well,
 /// else why it didn't (its last line, or how it ended), `name` saying which program.
-fn run_check(program: &Path, args: &[String], name: &str) -> Result<String, String> {
+pub(crate) fn run_check(program: &Path, args: &[String], name: &str) -> Result<String, String> {
     let mut child = create_command(&program.to_string_lossy())
         .args(args)
         .stdin(std::process::Stdio::null())

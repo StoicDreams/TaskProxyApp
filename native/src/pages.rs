@@ -93,6 +93,34 @@ pub fn last_text(prose: &str) -> String {
     clean.trim().lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_string()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many segments were drawn on this thread, for tests that check those out of sight aren't.
+    pub static SEGMENTS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How far out of sight (points above and below) a page's segments are still drawn.
+const SIGHT_MARGIN: f32 = 400.0;
+
+/// How many segments not drawn yet are drawn out of sight each frame, to learn their heights.
+const MEASURED_A_FRAME: usize = 2;
+
+/// A segment's text, hashed, which its height is kept by.
+fn hash_of(segment: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    segment.hash(&mut h);
+    h.finish()
+}
+
+/// A segment's height before it's drawn: a line of text for each of its lines, and its padding.
+fn estimate(segment: &str, text_size: f32) -> f32 {
+    segment.lines().count().max(1) as f32 * text_size * 1.6 + 32.0
+}
+
+/// How many segments' parts, or prose parts filled, a page keeps before it lets them all go.
+const MOST_KEPT: usize = 1024;
+
 /// A segment's prose and fenced code blocks, in order; each block with the last line of prose before it, which the
 /// web one names its run by.
 pub fn parts(segment: &str) -> Vec<Part> {
@@ -151,7 +179,8 @@ pub fn run_name(project: &str, page: &str, before: &str) -> String {
 /// The PowerShell variables a script uses (`$name`), in order, as the web page handler finds them: each a page
 /// variable its block's values are sent for. `$null`, `$true`, `$false` and `$_` aren't.
 pub fn script_vars(script: &str) -> Vec<String> {
-    let re = regex::Regex::new(r"\$([a-zA-Z_][a-zA-Z0-9_]*)").expect("pattern");
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\$([a-zA-Z_][a-zA-Z0-9_]*)").expect("pattern"));
+    let re = &*RE;
     let mut out: Vec<String> = Vec::new();
     for found in re.captures_iter(script) {
         let name = found[1].to_string();
@@ -174,7 +203,8 @@ pub fn token_of(key: &str) -> String {
             snake.push(c);
         }
     }
-    let collapsed = regex::Regex::new(r"[-_ ]+").expect("pattern").replace_all(&snake, "_");
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[-_ ]+").expect("pattern"));
+    let collapsed = RE.replace_all(&snake, "_");
     collapsed.to_uppercase()
 }
 
@@ -189,8 +219,9 @@ pub fn fill(text: &str, values: &[(String, Value)]) -> String {
     for (key, value) in values {
         tokens.entry(token_of(key)).or_insert(value);
     }
-    let app = regex::Regex::new(r"^(?:(?:APP|SESSION)_[A-Z0-9_]*|PAGE_PATH)$").expect("pattern");
-    let re = regex::Regex::new(r"\{([^{}\s]+)\}").expect("pattern");
+    static APP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:(?:APP|SESSION)_[A-Z0-9_]*|PAGE_PATH)$").expect("pattern"));
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{([^{}\s]+)\}").expect("pattern"));
+    let (app, re) = (&*APP, &*RE);
     let mut text = text.to_string();
     for _ in 0..5 {
         let mut replaced = false;
@@ -272,9 +303,6 @@ enum Incoming {
     PageWritten { id: String, result: Result<String, String> },
 }
 
-/// A code block's tokens, line by line: each a length and a class.
-type LineTokens = Vec<Vec<(u32, u16)>>;
-
 pub struct Pages {
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -294,7 +322,17 @@ pub struct Pages {
     previews: HashMap<String, String>,
     asked_previews: BTreeSet<String>,
     /// Code blocks' tokens, by their language and text.
-    tokens: HashMap<(String, String), LineTokens>,
+    highlights: crate::code_block::Highlights,
+    /// What this frame fills `{PLACEHOLDERS}` with (read once a frame, not once a segment), and each segment's parts
+    /// and each prose part filled as they were for it: worked out again only when the text or the values change.
+    values_now: Vec<(String, Value)>,
+    parts_of: HashMap<String, std::rc::Rc<Vec<Part>>>,
+    /// Each segment's height as last drawn, by its text's hash: (the width it was drawn at, its height). A segment out
+    /// of sight is skipped with it (or an estimate before it's first drawn), and up to `MEASURED_A_FRAME` not drawn yet
+    /// are drawn each frame out of sight, so the page's height settles without one long frame.
+    heights: HashMap<u64, (f32, f32)>,
+    measured_now: usize,
+    filled: HashMap<String, std::rc::Rc<str>>,
     /// A script just started: its run's terminal and project, for Terminals to show.
     pub started: Option<(String, String)>,
     /// The title and subtitle are being edited.
@@ -330,7 +368,7 @@ impl Pages {
             ask_trust: None,
             app,
             inbox: Arc::default(),
-            wake,
+            wake: wake.clone(),
             loaded: None,
             asked: None,
             editing: BTreeSet::new(),
@@ -338,7 +376,12 @@ impl Pages {
             draft_changed: None,
             previews: HashMap::new(),
             asked_previews: BTreeSet::new(),
-            tokens: HashMap::new(),
+            highlights: crate::code_block::Highlights::new(wake.clone()),
+            values_now: Vec::new(),
+            parts_of: HashMap::new(),
+            heights: HashMap::new(),
+            measured_now: 0,
+            filled: HashMap::new(),
             started: None,
             editing_title: false,
             follow: None,
@@ -419,19 +462,22 @@ impl Pages {
 
     /// The page's variables and their values, as the web page lists them for Variables: its front matter's own
     /// fields, its scripts' `$variables`, and the project's and global variables its text names as `{PLACEHOLDERS}`.
-    pub fn variables(&self) -> Vec<(String, String)> {
-        let Some(loaded) = &self.loaded else { return Vec::new() };
-        let mut names: Vec<String> = loaded.now.fields.iter().map(|(k, _)| k.clone()).collect();
-        let text = loaded.now.segments.join("\n\n");
-        for segment in &loaded.now.segments {
-            for part in parts(segment) {
+    pub fn variables(&mut self) -> Vec<(String, String)> {
+        let Some(segments) = self.loaded.as_ref().map(|l| l.now.segments.clone()) else { return Vec::new() };
+        let mut scripts = Vec::new();
+        for segment in &segments {
+            for part in self.parts(segment).iter() {
                 if let Part::Code { language, code, .. } = part
-                    && runs(&language)
+                    && runs(language)
                 {
-                    names.extend(script_vars(&code));
+                    scripts.extend(script_vars(code));
                 }
             }
         }
+        let Some(loaded) = &self.loaded else { return Vec::new() };
+        let mut names: Vec<String> = loaded.now.fields.iter().map(|(k, _)| k.clone()).collect();
+        names.extend(scripts);
+        let text = segments.join("\n\n");
         let (project, global) = taskproxy::shell_view::variable_values(&self.app);
         let mut scoped: Vec<&String> = project.keys().chain(global.keys()).collect();
         scoped.sort();
@@ -489,6 +535,32 @@ impl Pages {
         out.extend(project);
         out.extend(global);
         out
+    }
+
+    /// Reads what `{PLACEHOLDERS}` are filled with, once a frame; prose filled with other values is filled again.
+    fn read_values(&mut self) {
+        let values = self.fill_values();
+        if values != self.values_now {
+            self.values_now = values;
+            self.filled.clear();
+        }
+    }
+
+    /// A segment's parts, split once for its text.
+    fn parts(&mut self, text: &str) -> std::rc::Rc<Vec<Part>> {
+        if self.parts_of.len() > MOST_KEPT {
+            self.parts_of.clear();
+        }
+        self.parts_of.entry(text.to_string()).or_insert_with(|| std::rc::Rc::new(parts(text))).clone()
+    }
+
+    /// Prose with its `{PLACEHOLDERS}` filled from this frame's values, filled once for them.
+    fn filled(&mut self, prose: &str) -> std::rc::Rc<str> {
+        if self.filled.len() > MOST_KEPT {
+            self.filled.clear();
+        }
+        let values = &self.values_now;
+        self.filled.entry(prose.to_string()).or_insert_with(|| fill(prose, values).into()).clone()
     }
 
     /// The page shown: its title and subtitle.
@@ -835,6 +907,8 @@ impl Pages {
         if self.editing_title {
             self.title_ui(ui);
         }
+        self.read_values();
+        self.measured_now = 0;
         let screen = std::cell::RefCell::new(&mut *self);
         ui.scroll_area("page", f32::INFINITY, |ui| {
             let count = screen.borrow().loaded.as_ref().map_or(0, |l| l.now.segments.len());
@@ -845,6 +919,10 @@ impl Pages {
             // The bottom bar: Add at the left, Revert and Save at the right
             ui.push_id("bottom-bar", |ui| screen.borrow_mut().page_bar_ui(ui, false));
         });
+        // Segments not measured yet out of sight: drawn a few a frame, the next frame at once
+        if self.measured_now >= MEASURED_A_FRAME {
+            ui.request_repaint();
+        }
         // (Taken out once every segment is drawn: the list can't change while it's drawn)
         if let Some(at) = self.delete.take() {
             self.delete_segment(at);
@@ -969,8 +1047,29 @@ impl Pages {
         let start = ui.cursor();
         let width = ui.available_width();
         let body = Rect::from_min_max(vec2(start.x + tools_w + 8.0, start.y), vec2(start.x + width, ui.max_rect().max.y));
+        let dragged = ui.drag_payload::<MovingSegment>().map(|m| m.0);
+        // Out of sight (with a margin), and not being edited, moved or focused: skipped at its height as last drawn,
+        // or estimated before it's drawn (one not drawn yet is, a few a frame, so the page's height settles)
+        let key = hash_of(&segment);
+        let known = self.heights.get(&key).copied();
+        let height_now = known.map(|(_, h)| h).unwrap_or_else(|| estimate(&segment, ui.theme().text_size));
+        let near = Rect::from_min_size(start, vec2(width, height_now)).intersect(&ui.clip_rect().expand(SIGHT_MARGIN)).is_positive();
+        let measure = known.is_none_or(|(w, _)| w != width) && self.measured_now < MEASURED_A_FRAME;
+        let keep = editing || dragged == Some(at) || self.focus_segment == Some(at);
+        let skip = !near && !keep && !measure;
+        if !near && !keep && measure {
+            self.measured_now += 1;
+        }
         let mut b = ui.child_ui(body, Direction::Vertical);
-        if editing {
+        if skip {
+            // (Its text still there for a screen reader, which can ask to see it)
+            let rect = Rect::from_min_size(body.min, vec2(body.width(), height_now));
+            let id = b.make_id(("segment-text", at));
+            let r = b.interact(rect, id, Sense::HOVER);
+            let (_, text) = kind_of(&segment);
+            b.access(&r, Role::Group, &text);
+            b.reserve(rect);
+        } else if editing {
             let half = (body.width() - 8.0) / 2.0;
             let edit_rect = Rect::from_min_max(body.min, vec2(body.min.x + half, body.max.y));
             let mut e = b.child_ui(edit_rect, Direction::Vertical);
@@ -989,6 +1088,12 @@ impl Pages {
         let used = b.used_rect();
         drop(b);
         let height = (used.max.y - start.y).max(tools_w);
+        if !skip {
+            self.heights.insert(key, (width, height));
+            if self.heights.len() > MOST_KEPT {
+                self.heights.clear();
+            }
+        }
         // The tools: Edit, and Revert while it's edited
         let info = crate::widgets::color(ui, "info").unwrap_or(theme.accent);
         let edit = Rect::from_min_size(start, vec2(tools_w, if editing { (height - 4.0) / 2.0 } else { height }));
@@ -1025,7 +1130,6 @@ impl Pages {
         // Over another segment: a dashed line across the page where the one dragged would land, before it (its top
         // half) or after it
         let whole = Rect::from_min_size(start, vec2(width, height));
-        let dragged = ui.drag_payload::<MovingSegment>().map(|m| m.0);
         if dragged.is_some_and(|from| from != at)
             && ui.drag_hovering::<MovingSegment>(whole)
             && let (Some(from), Some(p)) = (dragged, ui.pointer())
@@ -1105,6 +1209,8 @@ impl Pages {
 
     /// The segment shown: its markdown, a heading or a line, and its code blocks with Copy (and Run, for PowerShell).
     fn shown_ui(&mut self, ui: &mut Ui, at: usize) {
+        #[cfg(test)]
+        SEGMENTS_DRAWN.with(|n| n.set(n.get() + 1));
         let Some(l) = self.loaded.as_ref() else { return };
         let segment = l.now.segments[at].clone();
         let (kind, text) = kind_of(&segment);
@@ -1126,19 +1232,20 @@ impl Pages {
             return;
         }
         let mut index = 0;
-        let values = self.fill_values();
+        let found = self.parts(&text);
         // (In the theme's segment look, see-through, Web UI's 1.5 × padding inside, as the web page's segments)
         ui.segment(12.0, |ui| {
-            for part in parts(&text) {
+            for part in found.iter() {
                 match part {
                     Part::Prose(prose) => {
-                        if let Some(url) = crate::webui_md::markdown_ui(ui, &fill(&prose, &values)) {
+                        let filled = self.filled(prose);
+                        if let Some(url) = crate::webui_md::markdown_ui(ui, &filled) {
                             self.link(&url);
                         }
                     }
                     Part::Code { language, code, before } => {
                         index += 1;
-                        ui.push_id(("code", index), |ui| self.code_ui(ui, &language, &code, &before, index));
+                        ui.push_id(("code", index), |ui| self.code_ui(ui, language, code, before, index));
                     }
                 }
             }
@@ -1195,8 +1302,7 @@ impl Pages {
             self.run(code, before, index);
         }
         // The code, highlighted as Files highlights it
-        let key = (language.to_string(), shown.clone());
-        let tokens = self.tokens.entry(key).or_insert_with(|| crate::code_block::highlight(&format!("block.{}", if runs_here { "ps1" } else { language }), &shown));
+        let tokens = self.highlights.tokens(&format!("block.{}", if runs_here { "ps1" } else { language }), &shown);
         crate::code_block::lines(ui, &shown, tokens, false);
     }
 }
@@ -1223,6 +1329,82 @@ mod tests {
     use fabric_ui::Harness;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    /// A long page draws only the segments in sight (and a margin), the rest skipped at their heights, a few measured
+    /// each frame out of sight until all are; scrolling still reaches the last segment, drawn once it's in sight
+    /// (2026-12-06: a 47-segment page drew every segment every frame, and its first frame took 50 ms).
+    #[test]
+    fn a_long_page_draws_only_what_is_in_sight_and_still_scrolls_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let pages = Rc::new(RefCell::new(Pages::new(app, Arc::new(|| {}))));
+        let segments: Vec<String> = (0..80).map(|n| format!("Segment {n} of the long page.\n\nWith a second line of words.")).collect();
+        pages.borrow_mut().show_for_test(segments.clone(), segments.clone());
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 800.0));
+        let count = || SEGMENTS_DRAWN.with(|n| n.get());
+        let before = count();
+        harness.step();
+        assert!(count() - before < 30, "the first frame drew {} of 80 segments", count() - before);
+        assert!(harness.query(Role::Paragraph, "Segment 0 of the long page.").is_some());
+        // (Every segment measured, a few a frame)
+        let unmeasured = |p: &Pages| segments.iter().any(|s| !p.heights.contains_key(&hash_of(s)));
+        for _ in 0..100 {
+            if !unmeasured(&pages.borrow()) {
+                break;
+            }
+            harness.step();
+        }
+        assert!(!unmeasured(&pages.borrow()), "every segment measured");
+        let before = count();
+        harness.step();
+        assert!(count() - before < 30, "a frame drew {} of 80 segments", count() - before);
+        assert!(harness.query(Role::Paragraph, "Segment 79 of the long page.").is_none(), "the last isn't drawn out of sight");
+        assert!(harness.query(Role::Group, "Segment 79 of the long page.\n\nWith a second line of words.").is_some(), "its text is there for a screen reader");
+        for _ in 0..300 {
+            if harness.query(Role::Paragraph, "Segment 79 of the long page.").is_some_and(|n| n.rect.max.y <= 800.0) {
+                break;
+            }
+            harness.scroll_at(vec2(450.0, 400.0), vec2(0.0, -200.0));
+        }
+        let last = harness.get(Role::Paragraph, "Segment 79 of the long page.");
+        assert!(last.rect.min.y >= 0.0 && last.rect.max.y <= 800.0, "scrolled to the last segment: {:?}", last.rect);
+    }
+
+    /// A page draws its text and code at once, reading each segment's markdown once however often it's drawn, and
+    /// highlighting its code off the window's thread, the code plain until then (2026-12-06: every frame read each
+    /// segment's markdown again, and the first highlighted every block on the window's thread).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_reads_its_markdown_once_and_highlights_its_code_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let pages = Rc::new(RefCell::new(Pages::new(app, Arc::new(|| {}))));
+        let segments = vec![String::from("Read **once** here.\n\n```rust\nfn drawn_plain_first() {}\n```"), String::from("More words, read once.")];
+        pages.borrow_mut().show_for_test(segments.clone(), segments);
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 800.0));
+        let (read, highlighted) = (crate::webui_md::MARKDOWN_READ.with(|n| n.get()), crate::code_block::HIGHLIGHTED_HERE.with(|n| n.get()));
+        harness.step();
+        assert!(harness.query(Role::Paragraph, "More words, read once.").is_some());
+        assert!(harness.tree().dump().contains("fn drawn_plain_first"), "the code shows before it's highlighted");
+        let first = crate::webui_md::MARKDOWN_READ.with(|n| n.get()) - read;
+        for _ in 0..5 {
+            harness.step();
+        }
+        assert_eq!(crate::webui_md::MARKDOWN_READ.with(|n| n.get()) - read, first, "read once, not every frame");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !pages.borrow_mut().highlights.ready() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("highlighted");
+        harness.step();
+        assert_eq!(crate::code_block::HIGHLIGHTED_HERE.with(|n| n.get()), highlighted, "nothing highlighted on the window's thread");
+    }
 
     /// Page scripts come from the repository: one from a project not trusted yet is asked about first, as the web
     /// page does, and runs only once the project is trusted (2026-12-04: the native page only said it wasn't).

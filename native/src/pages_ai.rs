@@ -65,7 +65,8 @@ pub fn draft_segment(segment: &str, draft: &str) -> Result<String, &'static str>
 
 /// An answer wrapped whole in `<webui-page-segment>` tags, without them.
 fn unwrap(text: &str) -> String {
-    let re = regex::Regex::new(r"(?is)^\s*<webui-page-segment\b[^>]*>(.*)</webui-page-segment>\s*$").expect("pattern");
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*<webui-page-segment\b[^>]*>(.*)</webui-page-segment>\s*$").expect("pattern"));
+    let re = &*RE;
     match re.captures(text) {
         Some(inner) if !inner[1].to_lowercase().contains("webui-page-segment") => inner[1].trim().to_string(),
         _ => text.to_string(),

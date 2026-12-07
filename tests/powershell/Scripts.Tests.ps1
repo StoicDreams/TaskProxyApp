@@ -106,6 +106,7 @@ Describe 'Publish.ps1' {
             @'
 param([switch]$major, [switch]$minor)
 "{name} major=$major minor=$minor in=$((Get-Location).Path)" | Add-Content -Path $env:PUBLISH_LOG
+if ($env:PUBLISH_SAY -eq '{name}') { & (Get-Process -Id $PID).Path -NoProfile -Command "'{name} printed this'" }
 if ($env:PUBLISH_FAIL -eq '{name}') { exit 3 }
 if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
 '@.Replace('{name}', $Name)
@@ -174,6 +175,29 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
         $result.Code | Should -Not -Be 0
         $result.Ran -join ', ' | Should -Be ($steps -join ', ')
         $result.Output | Should -MatchExactly (Text 'IncrementVersion broke')
+    }
+
+    It 'a failed Publish leaves what it printed, and why it failed, in .logs' {
+        $result = Invoke-Publish -Environment @{ PUBLISH_SAY = 'Minify'; PUBLISH_FAIL = 'Minify' }
+        $result.Code | Should -Not -Be 0
+        $logs = @(Get-ChildItem -LiteralPath (Join-Path $result.Dir '.logs') -Filter 'publish-*.log')
+        $logs.Count | Should -Be 1
+        $text = Get-Content -LiteralPath $logs[0].FullName -Raw
+        # What a program it ran printed, and the error that stopped it
+        $text | Should -MatchExactly (Text 'Minify printed this')
+        $text | Should -MatchExactly (Text 'exit code 3')
+        $result.Output | Should -MatchExactly (Text "What it printed is in $($logs[0].FullName)")
+    }
+
+    It 'a Publish that passes leaves no log, and each Publish first clears the logs before it' {
+        $result = Invoke-Publish -Files @{ '.logs/publish-before.log' = 'an earlier failure'; '.logs/other.log' = 'another' }
+        $result.Code | Should -Be 0 -Because $result.Output
+        @(Get-ChildItem -LiteralPath (Join-Path $result.Dir '.logs') -Force).Count | Should -Be 0
+    }
+
+    It 'the project keeps .logs out of git' {
+        $ignored = Get-Content -LiteralPath (Join-Path $Root '.gitignore')
+        $ignored | Should -Contain '/.logs/'
     }
 
     It "runs the scripts' tests first of the tests, once the files they test are ready, and before the version changes" {

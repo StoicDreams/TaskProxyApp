@@ -1,7 +1,7 @@
 //! The native Settings page, the app's home once it has a key and a project (`d/home_settings.md`), as the web one
 //! is: the current project in the heading (renamed by clicking its name), the settings' tabs down the left (Projects,
-//! Import, Security Key, Remote Connections, Performance, AI and Danger), the Application Updates and Plugins cards on
-//! the right, and the app's links below.
+//! Import, Security Key, Remote Connections, Performance, AI, Local Models and Danger), the Application Updates and
+//! Plugins cards on the right, and the app's links below.
 
 use crate::settings::Settings;
 use fabric_ui::{Color, Direction, Rect, Role, Sense, TextureId, Ui, vec2};
@@ -17,13 +17,14 @@ mod import_ai;
 mod icon;
 
 /// The settings' tabs: their names and icons, as the web Settings has them.
-pub const TABS: [(&str, &str); 7] = [
+pub const TABS: [(&str, &str); 8] = [
     ("Projects", "folder-open"),
     ("Import", "download"),
     ("Security Key", "key"),
     ("Remote Connections", "mobile"),
     ("Performance", "gauge"),
     ("AI", "robot"),
+    ("Local Models", "microchip"),
     ("Danger", "exclamation"),
 ];
 /// The tab chosen, kept as the web one keeps it.
@@ -92,6 +93,8 @@ pub fn matches(find: &str, name: &str, path: &str) -> bool {
 enum Incoming {
     Status(Value),
     Ci(Value),
+    /// One project's status (false) or CI result (true), sent as each is read.
+    One(bool, String, Value),
     /// The projects' icons, decoded off the window's thread (an SVG logo takes a while to draw).
     Icons(Vec<(String, fabric_ui::images::DecodedImage)>),
     /// A note for a part of the page: which, the text and its variant.
@@ -105,6 +108,8 @@ enum Incoming {
     IconPicture(String, String, Option<fabric_ui::images::DecodedImage>),
     /// An icon saved, or why it wasn't.
     IconSaved(Option<String>),
+    /// Every project's pages written in the native format: the report, or why not.
+    Converted(Result<Value, String>),
 }
 
 pub struct Home {
@@ -133,6 +138,9 @@ pub struct Home {
     pub key: String,
     has_key: Option<bool>,
     pub confirm_remove: bool,
+    /// Asking before every project's pages are written in the native format, and whether that's running.
+    confirm_convert: bool,
+    converting: bool,
     pub confirm_delete_key: bool,
     /// Notes by the part of the page they're about.
     pub notes: HashMap<&'static str, (String, &'static str)>,
@@ -140,6 +148,8 @@ pub struct Home {
     pub follow: Option<String>,
     /// The AI tab.
     pub ai: crate::ai_settings::AiSettings,
+    /// The Local Models tab: Ollama and its models.
+    pub local_models: crate::local_models::LocalModels,
     /// Import's suggestions with AI.
     pub import_ai: import_ai::ImportAi,
     /// Import: the folder chosen, where the pages go (0 in a new folder, 1 at the top), the new folder's name (and the
@@ -155,13 +165,27 @@ pub struct Home {
 
 impl Home {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Home {
+        let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
+        {
+            // Each project's markers as they're read: with many projects, waiting for all of them took seconds
+            let (inbox, wake) = (inbox.clone(), wake.clone());
+            taskproxy::events::listen(&app, move |event, payload| {
+                if let Some((ci, path, value)) = crate::git::project_status_event(event, payload)
+                    && let Ok(mut inbox) = inbox.lock()
+                {
+                    inbox.push(Incoming::One(ci, path, value));
+                    wake();
+                }
+            });
+        }
         Home {
             settings: Settings::new(app.clone(), wake.clone()),
             remote: crate::remote::Remote::new(app.clone(), wake.clone()),
             ai: crate::ai_settings::AiSettings::new(app.clone(), wake.clone()),
+            local_models: crate::local_models::LocalModels::new(app.clone(), wake.clone()),
             import_ai: import_ai::ImportAi::default(),
             app,
-            inbox: Arc::default(),
+            inbox,
             wake,
             read: false,
             status: Value::Null,
@@ -177,6 +201,8 @@ impl Home {
             key: String::new(),
             has_key: None,
             confirm_remove: false,
+            confirm_convert: false,
+            converting: false,
             confirm_delete_key: false,
             notes: HashMap::new(),
             follow: None,
@@ -237,6 +263,7 @@ impl Home {
             Incoming::ImportModels(models) => self.import_ai.models = Some(models),
             Incoming::Suggested { id, key, result } => self.suggested(id, key, result),
             Incoming::Ci(v) => self.ci = v,
+            Incoming::One(ci, path, value) => crate::git::set_project_value(if ci { &mut self.ci } else { &mut self.status }, path, value),
             Incoming::Icons(list) => {
                 self.stale_textures.extend(self.icons.drain().filter_map(|(_, t)| t));
                 self.icon_images = list.into_iter().collect();
@@ -246,6 +273,11 @@ impl Home {
             Incoming::IconSaved(error) => self.icon_saved(error),
             Incoming::Note(part, text, variant) => self.note(part, text, variant),
             Incoming::HasKey(has) => self.has_key = Some(has),
+            Incoming::Converted(result) => {
+                self.converting = false;
+                let (text, variant) = converted_note(result);
+                self.note("convert", text, variant);
+            }
         }
     }
 
@@ -446,10 +478,22 @@ impl Home {
                 "Performance" => self.settings.performance_ui(&mut c),
                 "Remote Connections" => self.remote.ui(&mut c),
                 "AI" => self.ai.ui(&mut c),
+                "Local Models" => self.local_models.ui(&mut c),
                 _ => self.danger_ui(&mut c, open.as_ref().map(|o| (o.name.clone(), o.path.clone()))),
             }
             let content_used = c.used_rect();
             drop(c);
+            // The AI tab and the Local Models tab lead to each other
+            let jump = if std::mem::take(&mut self.ai.open_local_models) {
+                Some("Local Models")
+            } else if std::mem::take(&mut self.local_models.open_ai) {
+                Some("AI")
+            } else {
+                None
+            };
+            if let Some(at) = jump.and_then(|name| TABS.iter().position(|(n, _)| *n == name)) {
+                self.save_app(TAB_KEY, json!(at));
+            }
             let mut s = ui.child_ui(side, Direction::Vertical);
             self.card(&mut s, "Application Updates", "download|fill", |home, ui| home.settings.updates_ui(ui));
             s.add_space(8.0);
@@ -795,12 +839,95 @@ impl Home {
             }
         }
         self.note_ui(ui, "danger");
+        ui.add_space(16.0);
+        ui.heading("Update Pages");
+        ui.wrapped_label("Write every page in every project in the native app's format: a title and subtitle as front matter, and segments separated by <!-- segment --> lines, so pages read well in any markdown viewer. Pages in the web app's format are read as they are, and each is written in the new one when it's next saved; this writes them all now. Pages already in the new format aren't changed. The changed pages show in each project's Git Controller, to commit.");
+        let r = ui.add_enabled(!self.converting, |ui| crate::widgets::button(ui, if self.converting { "Updating Pages…" } else { "Update All Pages" }, "warning"));
+        ui.tooltip(&r, "Write every project's pages in the native format");
+        if r.clicked() {
+            self.confirm_convert = true;
+        }
+        if self.confirm_convert {
+            let count = taskproxy::shell_view::projects(&self.app).len();
+            ui.wrapped_label(&format!("Update the pages of all {count} {} to the native format?", if count == 1 { "project" } else { "projects" }));
+            crate::widgets::alert(ui, "This rewrites page files in each project's .taskproxy/pages folder. Their content stays the same, but the files change, and git shows them as changed until you commit them.", "warning", false);
+            let (cancel, update) = crate::widgets::action_row(ui, |ui| ui.button("Cancel"), &[crate::widgets::Action::new("Update Pages", "warning")]);
+            if cancel.clicked() {
+                self.confirm_convert = false;
+            }
+            if update[0].clicked() {
+                self.confirm_convert = false;
+                self.converting = true;
+                self.notes.remove("convert");
+                self.call("convert_all_pages", json!({}), |r| Some(Incoming::Converted(r)));
+            }
+        }
+        self.note_ui(ui, "convert");
     }
+}
+
+/// What Update All Pages says it did: the pages written in each project, and any it couldn't write.
+fn converted_note(result: Result<Value, String>) -> (String, &'static str) {
+    let report = match result {
+        Ok(report) => report,
+        Err(err) => return (format!("The pages weren't updated: {err}"), "danger"),
+    };
+    let pages = report["pages"].as_u64().unwrap_or(0);
+    let mut lines = vec![match pages {
+        0 => String::from("Every page was already in the native format."),
+        1 => String::from("Updated 1 page to the native format."),
+        n => format!("Updated {n} pages to the native format."),
+    }];
+    let mut failed = false;
+    for project in report["projects"].as_array().into_iter().flatten() {
+        let name = project["name"].as_str().unwrap_or_default();
+        let written = project["written"].as_array().map_or(0, Vec::len);
+        if written > 0 {
+            lines.push(format!("{name}: {written} {}", if written == 1 { "page" } else { "pages" }));
+        }
+        for reason in project["failed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            failed = true;
+            lines.push(format!("{name}: couldn't update {reason}"));
+        }
+    }
+    (lines.join("\n"), if failed { "warning" } else { "success" })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Update All Pages asks first, then writes the legacy pages of every project and says how many, by project.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_all_pages_asks_then_writes_every_projects_pages_and_says_how_many() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let page = dir.path().join("site/.taskproxy/pages/a.md");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, "<webui-data data-page-title=\"Setup\"></webui-data>\n\n<webui-page-segment>\n\nRun it.\n\n</webui-page-segment>\n").unwrap();
+        taskproxy::shell_view::testing::remember_project(&app, "Site", &dir.path().join("site").to_string_lossy());
+        let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));
+        let drawn = home.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1400.0, 900.0)).steps(2);
+        harness.click(Role::Tab, "Danger").steps(2);
+        harness.click(Role::Button, "Update All Pages").steps(2);
+        assert!(std::fs::read_to_string(&page).unwrap().starts_with("<webui-data"), "nothing is written before it's confirmed");
+        harness.click(Role::Button, "Update Pages").step();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !home.borrow().notes.contains_key("convert") {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                harness.step();
+            }
+        })
+        .await
+        .expect("the report shows");
+        let text = std::fs::read_to_string(&page).unwrap();
+        assert!(text.starts_with("---\ntitle: \"Setup\""), "{text}");
+        assert_eq!(home.borrow().notes["convert"], (String::from("Updated 1 page to the native format.\nSite: 1 page"), "success"));
+        harness.step();
+        assert!(harness.query(Role::Button, "Update All Pages").is_some(), "it can be run again");
+    }
 
     #[test]
     fn a_tile_shows_initials_and_find_looks_in_the_name_and_folder() {
@@ -853,6 +980,37 @@ mod tests {
             let b = harness.get(Role::Button, button).rect;
             assert!(b.min.y < field.max.y && b.max.y > field.min.y && b.min.x > field.max.x, "{button} beside the name: {field:?} {b:?}");
         }
+    }
+
+    /// The AI tab's Manage Ollama and Its Models shows the Local Models tab, and its Open AI Settings the AI tab.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ai_and_local_models_tabs_lead_to_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        taskproxy::shell_view::testing::remember_project(&app, "Repo", &dir.path().join("repo").to_string_lossy());
+        let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));
+        let drawn = home.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        let kept = |want: usize| {
+            let app = app.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while taskproxy::shell_view::app_value(&app, TAB_KEY) != json!(want) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("kept");
+            }
+        };
+        let at = |name: &str| TABS.iter().position(|(n, _)| *n == name).unwrap();
+        home.borrow_mut().ai.open_local_models = true;
+        harness.set_size(vec2(1200.0, 800.0)).step();
+        kept(at("Local Models")).await;
+        assert!(!home.borrow().ai.open_local_models);
+        home.borrow_mut().local_models.open_ai = true;
+        harness.step();
+        kept(at("AI")).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

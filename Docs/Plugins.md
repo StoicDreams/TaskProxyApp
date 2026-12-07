@@ -4,16 +4,18 @@ Plugins add integrations, such as Jira, as WebAssembly that users install. Their
 
 ## How they run
 
-- **Runtime:** `services/src/plugins/runtime.rs` runs each plugin with Extism, without WASI and without Extism's own HTTP or file access. A call gets 30 seconds of WebAssembly time and 64 MB of memory, and a fresh instance from a module compiled once.
-- **Host calls:** a plugin's only way out is the `taskproxy_host` import, which takes one JSON request (`var`, `storeGet`, `storeSet`, `projectFileRead`, `projectFileWrite`, `currentBranch`, `now`, `http`). `CallContext::handle` checks each against the plugin's `plugin.json`:
-  - HTTPS only, to the declared hosts (`*.example.com` means subdomains), with no redirects and at most 10 MB back.
+- **Runtime:** `services/src/plugins/runtime.rs` runs each plugin with Extism, without WASI and without Extism's own HTTP or file access. A call gets 30 seconds of WebAssembly time and 64 MB of memory, and a fresh instance from a compiled copy no other call is using (a copy is compiled again only when every one is in use, since stopping a call interrupts its copy's engine). The time is kept by the call's `Budget`, not Extism's timeout, so waiting on HTTP or the AI model doesn't count.
+- **Host calls:** a plugin's only way out is the `taskproxy_host` import, which takes one JSON request (`var`, `storeGet`, `storeSet`, `projectFileRead`, `projectFileWrite`, `currentBranch`, `now`, `http`, `hostInfo`, `gitRemotes`, `aiWrite`). `CallContext::handle` checks each against the plugin's `plugin.json`:
+  - HTTPS only, to the declared hosts (`*.example.com` means subdomains), at most 10 MB back, and no redirects unless a `GET` asks to follow them (`redirect: "follow"`): at most 5, HTTPS only, its headers sent only to the host it named (`send_following`).
   - Only declared variables, looked up as a project variable, then a global one, then the plugin's own settings.
   - Project files only under `.taskproxy/plugins/<id>/`.
-  - `currentBranch` and `createBranch` only when declared.
-- **Exports:** `render` draws a page, `action` answers a click or form, `branch_info` returns a card for the Git Controller when the plugin contributes `gitBranchInfo`, and `notifications` and `notification_read` feed the Alerts panel when it contributes `notifications`.
+  - `currentBranch`, `createBranch`, `remotes` (`gitRemotes`: the project's repos, the selected one, branches, and remotes without user names or passwords) and `commitMessage` only when declared.
+  - `aiWrite` only with `"ai": ["write"]`, and only while Plugins is on in Settings' AI, Use AI For; it writes with the model and instructions set for Plugins there (`ai::plugin_write`).
+- **Exports:** `render` draws a page, `action` answers a click or form, `branch_info` returns a card for the Git Controller when the plugin contributes `gitBranchInfo`, `file_notes` returns notes beside a file's diff there when it contributes `gitFileNotes` (`plugin_file_notes`; actions from them come to `action` as from the page `gitFileNotes`), and `notifications` and `notification_read` feed the Alerts panel when it contributes `notifications`.
+- **Pages from selected text:** pages with `fromText` are offered in the menu of text selected in Terminals, opened with the selection (at most 64 KB) as `text` (`TextPage` in `native/src/plugin_page.rs`).
 - **Notifications:** the app (`native/src/notifications.rs`) asks every two minutes and when the project or a plugin changes. New ones pop up, those found at startup only join the list, ones no longer listed are removed, and closing one calls `notification_read`. They show in the Alerts tool.
 - **Screens:** plugins return UI as data, which the app draws natively (`native/src/plugin_page.rs`). Text is drawn as text, never markup, and markdown is drawn by the app's own reader, with images only from the node's own `data:` URIs. An unknown node type shows a placeholder, so newer plugins still work.
-- **Host actions:** opening a URL, creating a branch, copying, and opening the plugin's settings run in Task Proxy, only after the user clicks the button that names them.
+- **Host actions:** opening a URL, creating a branch, adding a line to the selected repo's commit message (`git.commitMessage`, which the Git Controller follows through `data-changed`), copying, and opening the plugin's settings run in Task Proxy, only after the user clicks the button that names them.
 
 ## Installing
 
@@ -49,14 +51,15 @@ The contract between Task Proxy and plugins is the plugin spec, versioned on its
 | 0.1.115 to 0.1.117 | An early form of 0.1.0, as `apiVersion: 1` |
 | 0.1.118 to 0.1.121 | 0.1.0, as `apiVersion: 1`, without reading `spec` |
 | The first release after 0.1.121 | 0.1.2 |
-| Later releases | 0.1.3 |
+| Later releases of the Tauri app | 0.1.3 |
+| The native app | 0.1.4 |
 
 To change what plugins can do:
 
 1. **Change the spec first,** following its README's "Changing the spec".
 2. **Implement it here:**
    - `runtime.rs` for host calls
-   - `plugin-page.js` for nodes and results
+   - `native/src/plugin_page.rs` for nodes and results
    - `plugin_host_action` in `commands.rs` for host actions
    - `manifest.rs` for permissions
 3. **Raise the patch** in `SPEC_VERSIONS` only once this app does everything that patch describes.

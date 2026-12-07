@@ -82,6 +82,10 @@ pub(crate) async fn get_app_data(
         let mut app_data = state
             .lock()
             .map_err(|err| format!("get_app_data State failure: {}", err))?;
+        // (What was changed while it was being read is kept, not replaced by what was on disk)
+        if let Some(revs) = app_handle.try_state::<crate::services::shared_data::DataRevs>() {
+            revs.replay_before_load(&mut data);
+        }
         *app_data = data.clone();
     }
     Ok(data)

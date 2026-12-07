@@ -6,7 +6,7 @@ on:
       - main
 
 env:
-  VERSION: 0.4.0
+  VERSION: 0.5.0
 
 jobs:
   test:
@@ -23,7 +23,7 @@ jobs:
           cache-directories: ~/.cache/ort.pyke.io
           workspaces: |
             . -> target
-            native -> target
+            . -> target
       - name: install dependencies
         run: |
           sudo apt update
@@ -58,7 +58,7 @@ jobs:
           prefix-key: v2-rust
           cache-directories: ~/AppData/Local/ort.pyke.io
           workspaces: |
-            native -> target
+            . -> target
       - name: install packaging and signing tools
         run: |
           cargo install cargo-packager --locked
@@ -108,11 +108,25 @@ jobs:
           prefix-key: v2-rust
           cache-directories: ~/Library/Caches/ort.pyke.io
           workspaces: |
-            native -> target
+            . -> target
       - name: install packaging tools
         run: cargo install cargo-packager --locked
       - name: build the app
         run: cargo build --release -p taskproxy-native
+      # cargo-packager reads the signing identity only from its config, never from the environment: without it, the app
+      # would be bundled unsigned and not notarized.
+      - name: name the signing identity
+        working-directory: native
+        shell: pwsh
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if (-not $env:APPLE_SIGNING_IDENTITY) { throw 'The APPLE_SIGNING_IDENTITY secret is not set.' }
+          $section = "[package.metadata.packager.macos]`n"
+          $toml = (Get-Content Cargo.toml -Raw).Replace("`r`n", "`n")
+          if (-not $toml.Contains($section)) { throw "native/Cargo.toml has no $section" }
+          $line = 'signing-identity = ' + ($env:APPLE_SIGNING_IDENTITY | ConvertTo-Json)
+          Set-Content -Path Cargo.toml -Value $toml.Replace($section, "$section$line`n") -NoNewline
       # Signs and notarizes the app with the APPLE_ secrets.
       - name: make the bundles
         working-directory: native
@@ -150,7 +164,7 @@ jobs:
           prefix-key: v2-rust
           cache-directories: ~/.cache/ort.pyke.io
           workspaces: |
-            native -> target
+            . -> target
       - name: install dependencies
         run: |
           sudo apt update
@@ -158,8 +172,18 @@ jobs:
           cargo install cargo-packager --locked
       - name: build the app
         run: cargo build --release -p taskproxy-native
+      # cargo-packager downloads the AppImage's AppRun with mode 764, which appimagetool refuses ("some users cannot
+      # execute it"); it keeps a copy already in its tools folder, so one that everyone can run is put there first.
+      - name: get an AppRun everyone can run
+        run: |
+          mkdir -p ~/.cache/.cargo-packager/AppImage
+          curl -fsSL -o ~/.cache/.cargo-packager/AppImage/AppRun-x86_64 https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 ~/.cache/.cargo-packager/AppImage/AppRun-x86_64
       - name: make the bundles
         working-directory: native
+        # (linuxdeploy's strip can't read newer libraries' .relr.dyn sections, so the libraries are bundled unstripped)
+        env:
+          NO_STRIP: "true"
         run: cargo packager --release
       - name: collect and sign the updates
         env:

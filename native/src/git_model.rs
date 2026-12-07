@@ -100,6 +100,8 @@ pub struct Pair {
 /// The two sides lined up as the web one's compare lines them up: lines the same side by side, and each run of
 /// removed lines beside the run of added lines at the same place, the shorter filled out with nothing.
 pub fn aligned(sides: &Sides) -> Vec<Pair> {
+    #[cfg(test)]
+    ALIGNED.with(|n| n.set(n.get() + 1));
     let removed: BTreeSet<usize> = sides.removed.iter().copied().collect();
     let added: BTreeSet<usize> = sides.added.iter().copied().collect();
     let (old, new) = (&sides.old, &sides.new);
@@ -125,6 +127,12 @@ pub fn aligned(sides: &Sides) -> Vec<Pair> {
         j += ins;
     }
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times `aligned` lined two sides up on this thread, for tests that check it's done once.
+    pub static ALIGNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The rows shown: every one with `full`, else the changed ones and `context` either side, None where rows are
@@ -669,6 +677,24 @@ pub fn toggle_all(changes: &mut [Change], shown: &[usize]) {
     }
 }
 
+/// A repo's commit message after another screen or a plugin changed it from `kept` (what this screen last kept or
+/// read) to `theirs`: theirs, when nothing was typed here since; else what's typed here, with the lines theirs added
+/// put at its end, so typing isn't lost and a plugin's line (`git.commitMessage`) still lands.
+pub fn merge_message(mine: &str, kept: &str, theirs: &str) -> String {
+    if mine == kept {
+        return theirs.to_string();
+    }
+    let mut merged = mine.to_string();
+    for line in theirs.lines().filter(|line| !line.trim().is_empty() && !kept.lines().any(|k| k == *line)) {
+        if merged.lines().any(|m| m.trim() == line.trim()) {
+            continue;
+        }
+        let start = merged.trim_end().to_string();
+        merged = if start.is_empty() { line.to_string() } else { format!("{start}\n{line}") };
+    }
+    merged
+}
+
 /// Puts an AI draft in a repo's commit message when it's still what it was when AI was asked (`before`): true then.
 pub fn place_draft(messages: &mut serde_json::Map<String, serde_json::Value>, repo: &str, before: &str, draft: &str) -> bool {
     if messages.get(repo).and_then(serde_json::Value::as_str).unwrap_or_default() != before {
@@ -720,6 +746,18 @@ pub fn with_review(nav: &[taskproxy::shell_view::NavLink], title: &str, id: &str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_message_changed_elsewhere_keeps_what_is_typed_here() {
+        // Nothing typed since: theirs
+        assert_eq!(super::merge_message("Fix", "Fix", "Fix\nFixes #12"), "Fix\nFixes #12");
+        assert_eq!(super::merge_message("Fix", "Fix", ""), "");
+        // Typed since: kept, with the line they added
+        assert_eq!(super::merge_message("Fix the login", "Fix", "Fix\nFixes #12"), "Fix the login\nFixes #12");
+        assert_eq!(super::merge_message("", "Fix", "Fix\nFixes #12"), "Fixes #12");
+        // A line already typed isn't added twice
+        assert_eq!(super::merge_message("Fix\nFixes #12 ", "Fix", "Fix\nFixes #12"), "Fix\nFixes #12 ");
+    }
+
     use super::*;
 
     #[test]

@@ -6,9 +6,13 @@
 use super::manifest::PluginManifest;
 use crate::prelude::*;
 use extism::{CompiledPlugin, Function, PTR, Plugin, PluginBuilder, UserData, Wasm};
+use std::time::Instant;
 
-/// The longest a single call into a plugin may run, not counting time spent waiting on its HTTP requests.
+/// The longest a single call into a plugin may run, not counting time spent waiting on its HTTP requests or on the
+/// AI model (`Budget`).
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most redirects a plugin's `GET` with `redirect: "follow"` is sent on (spec 0.1.4).
+const MAX_REDIRECTS: usize = 5;
 /// 64 KiB pages, so 64 MiB.
 const MEMORY_PAGES: u32 = 1024;
 /// The largest response body a plugin's HTTP request may receive.
@@ -29,6 +33,9 @@ pub(crate) struct HttpRequest {
     /// 0.1.3.
     #[serde(default)]
     pub encoding: Option<String>,
+    /// `follow` follows a `GET`'s redirects (`follow_redirects`). Since spec 0.1.4.
+    #[serde(default)]
+    pub redirect: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -36,11 +43,98 @@ pub(crate) struct HttpRequest {
 pub(crate) struct HttpResponse {
     pub status: u16,
     pub body: String,
+    /// A redirect's `Location`, which only Task Proxy reads, to follow it when asked.
+    #[serde(skip)]
+    pub location: Option<String>,
 }
 
 /// Sends a plugin's HTTP requests, so tests can answer them without a network.
 pub(crate) trait HttpSend: Send + Sync {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String>;
+}
+
+/// Writes with the AI model the user chose for plugins (`aiWrite`), so tests can answer without a provider.
+pub(crate) trait AiSend: Send + Sync {
+    /// What the model wrote following `instructions` with `text`, or why it can't, such as AI being off for plugins.
+    fn write(&self, plugin: &str, instructions: &str, text: &str) -> Result<String, String>;
+}
+
+/// A call's 30 seconds of WebAssembly time: the time since it started, less the time spent waiting on what it asked
+/// of Task Proxy (HTTP, the AI model), which doesn't count (spec 5.1).
+#[derive(Default)]
+pub(crate) struct Budget {
+    state: Mutex<BudgetState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct BudgetState {
+    waited: Duration,
+    waiting_since: Option<Instant>,
+    done: bool,
+}
+
+impl BudgetState {
+    /// The WebAssembly time used by `now` of a call started at `started`.
+    fn used(&self, started: Instant, now: Instant) -> Duration {
+        let waiting = self.waiting_since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        now.saturating_duration_since(started).saturating_sub(self.waited + waiting)
+    }
+}
+
+impl Budget {
+    /// Runs `wait`, something the plugin waits on, without counting its time.
+    fn waiting<T>(&self, wait: impl FnOnce() -> T) -> T {
+        if let Ok(mut state) = self.state.lock() {
+            state.waiting_since = Some(Instant::now());
+        }
+        let answer = wait();
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(since) = state.waiting_since.take() {
+                state.waited += since.elapsed();
+            }
+            self.changed.notify_all();
+        }
+        answer
+    }
+
+    /// Stops the call with `cancel` once it has used `limit`, until `finish` is called.
+    fn watch(self: &Arc<Self>, limit: Duration, cancel: extism::CancelHandle) -> std::thread::JoinHandle<()> {
+        let budget = self.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let Ok(mut state) = budget.state.lock() else { return };
+            loop {
+                if state.done {
+                    return;
+                }
+                if state.waiting_since.is_some() {
+                    // (Nothing counts until the wait ends)
+                    state = match budget.changed.wait(state) {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    };
+                    continue;
+                }
+                let used = state.used(started, Instant::now());
+                if used >= limit {
+                    let _ = cancel.cancel();
+                    return;
+                }
+                state = match budget.changed.wait_timeout(state, limit - used) {
+                    Ok((state, _)) => state,
+                    Err(_) => return,
+                };
+            }
+        })
+    }
+
+    fn finish(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.done = true;
+        }
+        self.changed.notify_all();
+    }
 }
 
 /// What a plugin asks of Task Proxy, by `op`. The SDK's `HostRequest` is the other side of this.
@@ -71,6 +165,13 @@ enum HostRequest {
     },
     /// Since spec 0.1.1.
     HostInfo,
+    /// Since spec 0.1.4.
+    GitRemotes,
+    /// Since spec 0.1.4.
+    AiWrite {
+        instructions: String,
+        text: String,
+    },
 }
 
 /// A plugin's own storage, kept in memory and saved encrypted after a call changes it.
@@ -90,7 +191,12 @@ pub(crate) struct CallContext {
     pub project_root: Option<PathBuf>,
     /// The repo whose branch `currentBranch` reports.
     pub repo_path: Option<PathBuf>,
+    /// That repo's folder relative to the project, `""` for the project's own: the Git Controller's selected repo.
+    pub selected_repo: Option<String>,
     pub http: Arc<dyn HttpSend>,
+    pub ai: Arc<dyn AiSend>,
+    /// The call's WebAssembly time, which waiting on HTTP and AI doesn't count toward.
+    pub budget: Arc<Budget>,
 }
 
 /// The folder in the project a plugin may read and write: `.taskproxy/plugins/<id>`.
@@ -187,8 +293,36 @@ impl CallContext {
             })),
             HostRequest::Http { request } => {
                 self.check_url(&request.url)?;
-                let response = self.http.send(&request)?;
+                let response = self
+                    .budget
+                    .waiting(|| send_following(&*self.http, request))?;
                 serde_json::to_value(response).map_err(|err| err.to_string())
+            }
+            HostRequest::GitRemotes => {
+                if !self.manifest.allows_git("remotes") {
+                    return Err(format!(
+                        "{} did not ask to read the project's repos.",
+                        self.manifest.name
+                    ));
+                }
+                let root = self
+                    .project_root
+                    .as_deref()
+                    .ok_or_else(|| String::from("No project is open."))?;
+                serde_json::to_value(git_repos(root, self.selected_repo.as_deref()))
+                    .map_err(|err| err.to_string())
+            }
+            HostRequest::AiWrite { instructions, text } => {
+                if !self.manifest.allows_ai("write") {
+                    return Err(format!(
+                        "{} did not ask to write with AI.",
+                        self.manifest.name
+                    ));
+                }
+                let written = self
+                    .budget
+                    .waiting(|| self.ai.write(&self.manifest.name, &instructions, &text))?;
+                Ok(Value::String(written))
             }
         }
     }
@@ -250,6 +384,123 @@ impl CallContext {
     }
 }
 
+/// Sends a request, following a `GET`'s redirects when it asks to (spec 0.1.4): at most `MAX_REDIRECTS`, each to an
+/// https address with no user name or password, its headers sent only to the host the plugin named, and the last
+/// response answered. The hosts it's sent on to need not be the plugin's, since it chose none of them and sends
+/// them nothing of its own.
+pub(crate) fn send_following(http: &dyn HttpSend, request: HttpRequest) -> Result<HttpResponse, String> {
+    let follow = request.redirect.as_deref() == Some("follow") && request.method.eq_ignore_ascii_case("GET");
+    let mut response = http.send(&request)?;
+    if !follow {
+        return Ok(response);
+    }
+    let first = reqwest::Url::parse(&request.url).map_err(|_| format!("Invalid address: {}", request.url))?;
+    let mut at = first.clone();
+    for _ in 0..MAX_REDIRECTS {
+        let Some(location) = response.location.take().filter(|_| (300..400).contains(&response.status)) else {
+            return Ok(response);
+        };
+        let next = at
+            .join(&location)
+            .map_err(|_| format!("The server sent the request on to an invalid address: {}", location))?;
+        if next.scheme() != "https" {
+            return Err(format!("The server sent the request on to {}, which isn't https.", next));
+        }
+        if !next.username().is_empty() || next.password().is_some() {
+            return Err(String::from("The server sent the request on to an address with a user name or password."));
+        }
+        let same_host = next.host_str() == first.host_str() && next.port_or_known_default() == first.port_or_known_default();
+        let hop = HttpRequest {
+            method: String::from("GET"),
+            url: next.to_string(),
+            headers: if same_host { request.headers.clone() } else { HashMap::new() },
+            body: None,
+            encoding: request.encoding.clone(),
+            redirect: None,
+        };
+        response = http.send(&hop)?;
+        at = next;
+    }
+    if response.location.is_some() && (300..400).contains(&response.status) {
+        return Err(format!("The server sent the request on more than {} times.", MAX_REDIRECTS));
+    }
+    Ok(response)
+}
+
+/// One of the open project's repos, as `gitRemotes` answers (spec 0.1.4).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitRepoInfo {
+    pub repo: String,
+    pub selected: bool,
+    pub branch: Option<String>,
+    pub remotes: Vec<GitRemoteInfo>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub(crate) struct GitRemoteInfo {
+    pub name: String,
+    pub url: String,
+}
+
+/// Every repo of the project the Git Controller lists, the project's own first, with which is selected (or the first,
+/// when none is, as the Git Controller chooses), its branch and its remotes without user names or passwords.
+pub(crate) fn git_repos(root: &Path, selected: Option<&str>) -> Vec<GitRepoInfo> {
+    let repos: Vec<String> = crate::services::git_controller::find_git_repos(root)
+        .into_iter()
+        .map(|repo| repo.replace('\\', "/"))
+        .collect();
+    let chosen = selected
+        .map(|s| s.replace('\\', "/"))
+        .filter(|s| repos.contains(s))
+        .or_else(|| repos.first().cloned());
+    repos
+        .iter()
+        .map(|repo| {
+            let path = if repo.is_empty() { root.to_path_buf() } else { root.join(repo) };
+            let remotes = git2::Repository::open(&path)
+                .ok()
+                .map(|repository| {
+                    let names = repository.remotes().ok();
+                    names
+                        .iter()
+                        .flat_map(|names| names.iter().flatten())
+                        .filter_map(|name| {
+                            let remote = repository.find_remote(name).ok()?;
+                            Some(GitRemoteInfo { name: name.to_string(), url: without_userinfo(remote.url()?) })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            GitRepoInfo {
+                repo: repo.clone(),
+                selected: chosen.as_deref() == Some(repo.as_str()),
+                branch: current_branch(&path),
+                remotes,
+            }
+        })
+        .collect()
+}
+
+/// A remote's address without the user name and password some carry: `https://user:token@host/x` is
+/// `https://host/x`, and `git@host:owner/name.git` is `host:owner/name.git`.
+pub(crate) fn without_userinfo(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.find('/').map_or((rest, ""), |at| rest.split_at(at));
+            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            format!("{scheme}://{host}{path}")
+        }
+        // (The scp form, user@host:path, when the part before the first ':' names a user)
+        None => match url.split_once(':') {
+            Some((authority, path)) if authority.contains('@') && !authority.contains('/') => {
+                format!("{}:{}", authority.rsplit_once('@').map_or(authority, |(_, host)| host), path)
+            }
+            _ => url.to_string(),
+        },
+    }
+}
+
 /// The branch HEAD points at, even before its first commit. `None` when HEAD is detached.
 pub(crate) fn current_branch(repo: &Path) -> Option<String> {
     let repository = git2::Repository::open(repo).ok()?;
@@ -260,14 +511,9 @@ pub(crate) fn current_branch(repo: &Path) -> Option<String> {
 }
 
 /// Compiles a plugin once, so each call only creates a fresh instance.
+/// Each call's time is kept by its `Budget`, not Extism's timeout, which would count the time spent waiting on HTTP.
 pub(crate) fn compile(wasm: &[u8]) -> Result<CompiledPlugin, String> {
-    compile_with_timeout(wasm, CALL_TIMEOUT)
-}
-
-fn compile_with_timeout(wasm: &[u8], timeout: Duration) -> Result<CompiledPlugin, String> {
-    let manifest = extism::Manifest::new([Wasm::data(wasm.to_vec())])
-        .with_timeout(timeout)
-        .with_memory_max(MEMORY_PAGES);
+    let manifest = extism::Manifest::new([Wasm::data(wasm.to_vec())]).with_memory_max(MEMORY_PAGES);
     let host = Function::new(
         "taskproxy_host",
         [PTR],
@@ -296,6 +542,16 @@ pub(crate) fn call(
     input: &Value,
     context: Arc<CallContext>,
 ) -> Result<Value, String> {
+    call_within(compiled, export, input, context, CALL_TIMEOUT)
+}
+
+fn call_within(
+    compiled: &CompiledPlugin,
+    export: &str,
+    input: &Value,
+    context: Arc<CallContext>,
+    limit: Duration,
+) -> Result<Value, String> {
     let name = context.manifest.name.clone();
     let mut plugin = Plugin::new_from_compiled(compiled)
         .map_err(|err| format!("{} could not start: {}", name, err))?;
@@ -303,9 +559,12 @@ pub(crate) fn call(
         return Err(format!("{} has no {} function.", name, export));
     }
     let input = serde_json::to_vec(input).map_err(|err| err.to_string())?;
-    let output: Vec<u8> = plugin
-        .call_with_host_context(export, input, context)
-        .map_err(|err| format!("{} stopped with an error: {}", name, describe(&err)))?;
+    let budget = context.budget.clone();
+    let watch = budget.watch(limit, plugin.cancel_handle());
+    let output = plugin.call_with_host_context::<_, Vec<u8>, _>(export, input, context);
+    budget.finish();
+    let _ = watch.join();
+    let output = output.map_err(|err| format!("{} stopped with an error: {}", name, describe(&err)))?;
     let mut answer: Value = serde_json::from_slice(&output)
         .map_err(|err| format!("{} answered with something that is not JSON: {}", name, err))?;
     if let Some(error) = answer.get("error") {
@@ -361,6 +620,11 @@ impl HttpSend for NetworkHttp {
                 }
             })?;
             let status = response.status().as_u16();
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(String::from);
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
                 if body.len() + chunk.len() > HTTP_MAX_BYTES {
@@ -371,6 +635,7 @@ impl HttpSend for NetworkHttp {
             Ok(HttpResponse {
                 status,
                 body: encode_body(&body, request.encoding.as_deref()),
+                location,
             })
         })
     }
@@ -403,8 +668,37 @@ pub(crate) mod tests {
             Ok(HttpResponse {
                 status: 200,
                 body: format!("answer from {}", request.url),
+                location: None,
             })
         }
+    }
+
+    /// Answers what the test plugin's AI writes, with what it was asked.
+    pub(crate) struct FakeAi;
+
+    impl AiSend for FakeAi {
+        fn write(&self, plugin: &str, instructions: &str, text: &str) -> Result<String, String> {
+            Ok(format!("{plugin} asked: {instructions} | {text}"))
+        }
+    }
+
+    /// A context for `manifest`, in a temp project with no repo, to answer host requests directly.
+    fn context_for(manifest: &str, project: Option<PathBuf>, http: Arc<dyn HttpSend>) -> CallContext {
+        CallContext {
+            manifest: PluginManifest::parse(manifest).unwrap(),
+            variables: HashMap::new(),
+            store: Arc::new(Mutex::new(PluginStore::default())),
+            project_root: project.clone(),
+            repo_path: project,
+            selected_repo: None,
+            http,
+            ai: Arc::new(FakeAi),
+            budget: Arc::default(),
+        }
+    }
+
+    fn answer(context: &CallContext, request: Value) -> Value {
+        serde_json::from_slice(&context.handle(request.to_string().as_bytes())).unwrap()
     }
 
     struct Setup {
@@ -430,7 +724,10 @@ pub(crate) mod tests {
             store: Arc::new(Mutex::new(PluginStore::default())),
             project_root: Some(project.clone()),
             repo_path: Some(project),
+            selected_repo: Some(String::new()),
             http: http.clone(),
+            ai: Arc::new(FakeAi),
+            budget: Arc::default(),
         });
         Setup {
             compiled: compile(TEST_WASM).unwrap(),
@@ -696,16 +993,167 @@ pub(crate) mod tests {
     #[test]
     fn a_plugin_that_never_finishes_is_stopped() {
         let setup = setup();
-        let compiled = compile_with_timeout(TEST_WASM, Duration::from_secs(1)).unwrap();
-        let started = std::time::Instant::now();
-        let err = call(
-            &compiled,
+        let err = call_within(
+            &setup.compiled,
             "render",
             &json!({ "page": "spin" }),
             setup.context.clone(),
+            Duration::from_secs(1),
         )
         .unwrap_err();
         assert!(err.contains("took too long"), "{}", err);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // (A call after it runs as usual)
+        assert!(call(&setup.compiled, "render", &json!({ "page": "home" }), setup.context.clone()).is_ok());
+    }
+
+    /// Time spent waiting on HTTP or the AI model doesn't count toward a call's time (spec 5.1).
+    #[test]
+    fn waiting_on_task_proxy_does_not_count_toward_a_calls_time() {
+        let started = Instant::now();
+        let at = |secs: u64| started + Duration::from_secs(secs);
+        let mut state = BudgetState::default();
+        assert_eq!(state.used(started, at(10)), Duration::from_secs(10));
+        // Waiting since 10 s: nothing more counts while it waits
+        state.waiting_since = Some(at(10));
+        assert_eq!(state.used(started, at(70)), Duration::from_secs(10));
+        // A 60 s wait that ended counts for nothing
+        state.waiting_since = None;
+        state.waited = Duration::from_secs(60);
+        assert_eq!(state.used(started, at(75)), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn git_remotes_lists_the_projects_repos_without_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let own = git2::Repository::init(&root).unwrap();
+        own.set_head("refs/heads/main").unwrap();
+        own.remote("origin", "https://user:token@github.com/acme/app.git").unwrap();
+        own.remote("mirror", "git@gitlab.com:acme/app.git").unwrap();
+        let manifest = TEST_MANIFEST.replace(r#""git": ["currentBranch", "createBranch"]"#, r#""git": ["remotes"]"#);
+        assert!(manifest.contains(r#"["remotes"]"#), "the test manifest names its git permissions");
+        let mut context = context_for(&manifest, Some(root.clone()), Arc::new(FakeHttp(Mutex::new(Vec::new()))));
+        context.selected_repo = Some(String::new());
+        let listed = answer(&context, json!({ "op": "gitRemotes" }));
+        assert_eq!(
+            listed["ok"],
+            json!([{ "repo": "", "selected": true, "branch": "main", "remotes": [
+                { "name": "mirror", "url": "gitlab.com:acme/app.git" },
+                { "name": "origin", "url": "https://github.com/acme/app.git" },
+            ] }])
+        );
+        // Without the permission, or a project, it's refused
+        let refused = context_for(TEST_MANIFEST, Some(root), Arc::new(FakeHttp(Mutex::new(Vec::new()))));
+        assert!(answer(&refused, json!({ "op": "gitRemotes" }))["error"].as_str().unwrap().contains("did not ask to read the project's repos"));
+        let no_project = context_for(&manifest, None, Arc::new(FakeHttp(Mutex::new(Vec::new()))));
+        assert_eq!(answer(&no_project, json!({ "op": "gitRemotes" }))["error"], "No project is open.");
+    }
+
+    #[test]
+    fn nested_repos_are_listed_with_the_one_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for repo in ["api", "web"] {
+            git2::Repository::init(root.join(repo)).unwrap();
+        }
+        let listed = git_repos(&root, Some("web"));
+        let shown: Vec<(&str, bool)> = listed.iter().map(|r| (r.repo.as_str(), r.selected)).collect();
+        assert_eq!(shown, vec![("api", false), ("web", true)]);
+        // None chosen, or one gone: the first, as the Git Controller shows
+        assert!(git_repos(&root, Some("gone"))[0].selected);
+    }
+
+    #[test]
+    fn user_names_and_passwords_are_left_out_of_remote_addresses() {
+        assert_eq!(without_userinfo("https://x-access-token:abc@github.com/a/b.git"), "https://github.com/a/b.git");
+        assert_eq!(without_userinfo("ssh://git@github.com:22/a/b"), "ssh://github.com:22/a/b");
+        assert_eq!(without_userinfo("git@github.com:a/b.git"), "github.com:a/b.git");
+        assert_eq!(without_userinfo("https://github.com/a/b"), "https://github.com/a/b");
+        assert_eq!(without_userinfo("/srv/git/app.git"), "/srv/git/app.git");
+    }
+
+    #[test]
+    fn ai_write_needs_its_permission_and_answers_what_was_written() {
+        let manifest = TEST_MANIFEST.replace(r#""git": ["currentBranch", "createBranch"]"#, r#""git": [], "ai": ["write"]"#);
+        let context = context_for(&manifest, None, Arc::new(FakeHttp(Mutex::new(Vec::new()))));
+        assert_eq!(
+            answer(&context, json!({ "op": "aiWrite", "instructions": "Describe it", "text": "diff" }))["ok"],
+            "Test Plugin asked: Describe it | diff"
+        );
+        let refused = context_for(TEST_MANIFEST, None, Arc::new(FakeHttp(Mutex::new(Vec::new()))));
+        assert!(answer(&refused, json!({ "op": "aiWrite", "instructions": "x", "text": "y" }))["error"].as_str().unwrap().contains("did not ask to write with AI"));
+        // A refusal from the AI side, such as AI being off for plugins, is the plugin's error as it is
+        struct Off;
+        impl AiSend for Off {
+            fn write(&self, _: &str, _: &str, _: &str) -> Result<String, String> {
+                Err(String::from("Turn it on."))
+            }
+        }
+        let mut off = context_for(&manifest, None, Arc::new(FakeHttp(Mutex::new(Vec::new()))));
+        off.ai = Arc::new(Off);
+        assert_eq!(answer(&off, json!({ "op": "aiWrite", "instructions": "x", "text": "y" }))["error"], "Turn it on.");
+    }
+
+    /// Answers by address: a redirect to `location`, or 200, keeping each request sent.
+    struct Redirects(HashMap<&'static str, &'static str>, Mutex<Vec<HttpRequest>>);
+
+    impl HttpSend for Redirects {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+            self.1.lock().unwrap().push(request.clone());
+            Ok(match self.0.get(request.url.as_str()) {
+                Some(location) => HttpResponse { status: 302, body: String::new(), location: Some(location.to_string()) },
+                None => HttpResponse { status: 200, body: format!("at {}", request.url), location: None },
+            })
+        }
+    }
+
+    fn get(url: &str, follow: bool) -> HttpRequest {
+        HttpRequest {
+            method: String::from("GET"),
+            url: url.to_string(),
+            headers: HashMap::from([(String::from("Authorization"), String::from("Bearer t"))]),
+            redirect: follow.then(|| String::from("follow")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn redirects_are_followed_only_when_asked_with_headers_kept_to_the_first_host() {
+        let http = Redirects(
+            HashMap::from([
+                ("https://api.example.com/logs", "https://blobs.other.net/file?sig=1"),
+                ("https://api.example.com/moved", "/logs"),
+            ]),
+            Mutex::new(Vec::new()),
+        );
+        // Not asked: the redirect is the answer
+        let answered = send_following(&http, get("https://api.example.com/logs", false)).unwrap();
+        assert_eq!(answered.status, 302);
+        // Asked: followed to another host, which gets no headers
+        let answered = send_following(&http, get("https://api.example.com/logs", true)).unwrap();
+        assert_eq!((answered.status, answered.body.as_str()), (200, "at https://blobs.other.net/file?sig=1"));
+        let sent = std::mem::take(&mut *http.1.lock().unwrap());
+        assert!(sent[2].headers.is_empty(), "{:?}", sent[2]);
+        // A relative address on the same host keeps them, through two hops
+        send_following(&http, get("https://api.example.com/moved", true)).unwrap();
+        let sent = std::mem::take(&mut *http.1.lock().unwrap());
+        assert_eq!(sent.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), vec!["https://api.example.com/moved", "https://api.example.com/logs", "https://blobs.other.net/file?sig=1"]);
+        assert!(!sent[1].headers.is_empty() && sent[2].headers.is_empty());
+        // A POST isn't followed
+        let mut post = get("https://api.example.com/logs", true);
+        post.method = String::from("POST");
+        assert_eq!(send_following(&http, post).unwrap().status, 302);
+    }
+
+    #[test]
+    fn redirects_stop_at_five_and_never_leave_https() {
+        let loop_http = Redirects(HashMap::from([("https://a.example.com/x", "https://a.example.com/x")]), Mutex::new(Vec::new()));
+        let err = send_following(&loop_http, get("https://a.example.com/x", true)).unwrap_err();
+        assert!(err.contains("more than 5"), "{err}");
+        assert_eq!(loop_http.1.lock().unwrap().len(), 6);
+        let plain = Redirects(HashMap::from([("https://a.example.com/x", "http://a.example.com/y")]), Mutex::new(Vec::new()));
+        assert!(send_following(&plain, get("https://a.example.com/x", true)).unwrap_err().contains("isn't https"));
+        let creds = Redirects(HashMap::from([("https://a.example.com/x", "https://u:p@b.example.com/")]), Mutex::new(Vec::new()));
+        assert!(send_following(&creds, get("https://a.example.com/x", true)).unwrap_err().contains("user name or password"));
     }
 }

@@ -155,7 +155,7 @@ pub struct IconSearch {
     pub current: Option<String>,
     pub look: Look,
     /// The code blocks' highlighting, by their code.
-    tokens: std::collections::HashMap<String, crate::code_block::LineTokens>,
+    highlights: crate::code_block::Highlights,
     /// How tall the preview and look's grid was last drawn, to draw its back before what's on it.
     top_h: f32,
     /// The text last copied (what `copy_text` was sent).
@@ -178,14 +178,14 @@ impl IconSearch {
             pages: fabric_ui::Pagination { per_page: PER_PAGE, max_pages: 3, looped: true, ..fabric_ui::Pagination::default() },
             current: None,
             look: Look::new(),
-            tokens: std::collections::HashMap::new(),
+            highlights: crate::code_block::Highlights::new(Arc::new(|| {})),
             top_h: 0.0,
             copied: None,
         }
     }
 
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> IconSearch {
-        IconSearch { app: Some(app), wake, ..IconSearch::empty() }
+        IconSearch { app: Some(app), highlights: crate::code_block::Highlights::new(wake.clone()), wake, ..IconSearch::empty() }
     }
 
     /// The icon chosen with its look, piped, as the search's `icon-update` gives it.
@@ -455,10 +455,7 @@ impl IconSearch {
             if crate::code_block::bar(ui, title, "html", copy_label, |_| {}) {
                 self.copy(code.clone());
             }
-            if self.tokens.len() > 32 {
-                self.tokens.clear();
-            }
-            let tokens = self.tokens.entry(code.clone()).or_insert_with(|| crate::code_block::highlight("code.html", &code));
+            let tokens = self.highlights.tokens("code.html", &code);
             crate::code_block::lines(ui, &code, tokens, true);
         }
     }

@@ -25,6 +25,7 @@ mod host;
 mod icon_search;
 mod icons;
 mod languages;
+mod local_models;
 mod look;
 mod nav_manager;
 mod notifications;

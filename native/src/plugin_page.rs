@@ -50,14 +50,79 @@ pub fn plugin_nav(plugins: &Value) -> Vec<taskproxy::shell_view::NavLink> {
         .collect()
 }
 
-/// The plugins' part of the nav, listed again when the project changes, a plugin changes, or its settings do.
+/// What the page beside another asks of it while it's drawn, done once it's back in its place.
+enum SideChange {
+    /// Another of the plugin's pages, beside.
+    Open(String, Map<String, Value>),
+    /// Its state saved again (it covers the page now, or no longer does).
+    Save,
+    Close,
+}
+
+/// The most of a selection a page opened from it is sent, as its `text` param (spec 0.1.4).
+pub const FROM_TEXT_MAX: usize = 64 * 1024;
+
+/// A page a plugin offers where text is selected (`fromText`, spec 0.1.4): what it's called ("GitHub: New issue") and
+/// its address without params.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextPage {
+    pub label: String,
+    pub plugin: String,
+    pub page: String,
+}
+
+impl TextPage {
+    /// The page's address with `selection` as its `text` param, cut to `FROM_TEXT_MAX` bytes on a character's edge.
+    pub fn url(&self, selection: &str) -> String {
+        let mut end = selection.len().min(FROM_TEXT_MAX);
+        while !selection.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut params = Map::new();
+        params.insert(String::from("text"), Value::String(selection[..end].to_string()));
+        page_url(&self.plugin, &self.page, &params)
+    }
+}
+
+/// The pages offered where text is selected: each with `fromText` of an enabled plugin the open project is set up
+/// for, hidden ones too, since they're opened from elsewhere.
+pub fn text_pages(plugins: &Value) -> Vec<TextPage> {
+    plugins
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["enabled"].as_bool().unwrap_or(false) && p["manifest"].is_object() && p["configured"] == true)
+        .flat_map(|p| {
+            let m = &p["manifest"];
+            let name = m["name"].as_str().unwrap_or_default().to_string();
+            let id = m["id"].as_str().unwrap_or_default().to_string();
+            m["pages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|page| page["fromText"].as_bool().unwrap_or(false))
+                .map(move |page| TextPage {
+                    label: format!("{}: {}", name, page["name"].as_str().unwrap_or_default()),
+                    plugin: id.clone(),
+                    page: page["id"].as_str().unwrap_or_default().to_string(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+type Listed = (Vec<taskproxy::shell_view::NavLink>, Vec<TextPage>);
+
+/// The plugins' part of the nav, listed again when the project changes, a plugin changes, or its settings do; and
+/// the pages they offer where text is selected.
 pub struct PluginNav {
     app: AppCtx,
-    listed: Arc<Mutex<Option<Vec<taskproxy::shell_view::NavLink>>>>,
+    listed: Arc<Mutex<Option<Listed>>>,
     stale: Arc<Mutex<bool>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     for_project: Option<String>,
     pub links: Vec<taskproxy::shell_view::NavLink>,
+    pub text_pages: Vec<TextPage>,
 }
 
 impl PluginNav {
@@ -74,7 +139,7 @@ impl PluginNav {
                 }
             });
         }
-        PluginNav { app, listed: Arc::default(), stale, wake, for_project: None, links: Vec::new() }
+        PluginNav { app, listed: Arc::default(), stale, wake, for_project: None, links: Vec::new(), text_pages: Vec::new() }
     }
 
     /// Lists them again now.
@@ -86,8 +151,9 @@ impl PluginNav {
 
     /// The links as they are now, asking again when they may have changed.
     pub fn links(&mut self) -> &[taskproxy::shell_view::NavLink] {
-        if let Some(links) = self.listed.lock().ok().and_then(|mut l| l.take()) {
+        if let Some((links, text_pages)) = self.listed.lock().ok().and_then(|mut l| l.take()) {
             self.links = links;
+            self.text_pages = text_pages;
         }
         let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
         let stale = self.stale.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or(false);
@@ -95,13 +161,14 @@ impl PluginNav {
             self.for_project = project.clone();
             if project.is_none() {
                 self.links.clear();
+                self.text_pages.clear();
             } else {
                 let (app, listed, wake) = (self.app.clone(), self.listed.clone(), self.wake.clone());
                 taskproxy::app::spawn(async move {
                     if let Ok(list) = taskproxy::commands::from_window(&app, crate::host::WINDOW, "plugin_list", Args::new(json!({})).expect("args")).await
                         && let Ok(mut l) = listed.lock()
                     {
-                        *l = Some(plugin_nav(&list));
+                        *l = Some((plugin_nav(&list), text_pages(&list)));
                     }
                     wake();
                 });
@@ -166,7 +233,8 @@ pub fn clip(text: &str, max: usize, tip: usize) -> (String, Option<String>) {
 
 /// The `@` and letters being typed at the end of a mention field: where the `@` is (in bytes) and the letters.
 pub fn mention_query(text: &str) -> Option<(usize, String)> {
-    let re = regex::Regex::new(r"(?:^|[\s(])@([^\s@]{0,30}(?: [^\s@]{0,30})?)$").ok()?;
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|[\s(])@([^\s@]{0,30}(?: [^\s@]{0,30})?)$").expect("pattern"));
+    let re = &*RE;
     let m = re.captures(text)?;
     let q = m.get(1)?;
     Some((q.start() - 1, q.as_str().to_string()))
@@ -378,6 +446,10 @@ pub struct PluginPage {
     raw: HashSet<String>,
     running: bool,
     busy: Option<String>,
+    /// Every control whose click started a call, in order, for tests: `busy` is cleared as soon as the call answers,
+    /// which can be within the frames a Harness click draws.
+    #[cfg(test)]
+    started: Vec<String>,
     /// What an action said, by the control that ran it.
     pub notes: HashMap<String, (String, &'static str)>,
     pub dialog: Option<(String, Value)>,
@@ -430,6 +502,8 @@ impl PluginPage {
             raw: HashSet::new(),
             running: false,
             busy: None,
+            #[cfg(test)]
+            started: Vec::new(),
             notes: HashMap::new(),
             dialog: None,
             confirm: None,
@@ -623,6 +697,17 @@ impl PluginPage {
         };
         if self.sections()[&self.plugin][self.side_key()] != value {
             self.save_section(&self.side_key(), value);
+        }
+    }
+
+    /// Does what the page beside asked while it was drawn (`side_ui`), now that it's back in `self.side`.
+    fn change_side(&mut self, changes: Vec<SideChange>) {
+        for change in changes {
+            match change {
+                SideChange::Open(page, params) => self.show_side(&page, params, None),
+                SideChange::Save => self.save_side(),
+                SideChange::Close => self.close_side(),
+            }
         }
     }
 
@@ -842,11 +927,18 @@ impl PluginPage {
             self.run_host(host, run.ctx, run.trigger);
             return;
         }
-        self.running = true;
-        self.busy = Some(run.trigger.clone());
+        self.begin(&run.trigger);
         let request = json!({ "page": self.page, "pageParams": self.params, "action": run.action["id"], "params": run.action["params"].as_object().cloned().unwrap_or_default(), "form": run.form.unwrap_or_default() });
         let (ctx, trigger) = (run.ctx, run.trigger);
         self.call("plugin_action", json!({ "id": self.plugin, "request": request }), move |result| Some(Incoming::Answered { result, ctx, trigger }));
+    }
+
+    /// A call started by the control `trigger`: the page waits for it, and the control shows it's loading.
+    fn begin(&mut self, trigger: &str) {
+        self.running = true;
+        self.busy = Some(trigger.to_string());
+        #[cfg(test)]
+        self.started.push(trigger.to_string());
     }
 
     fn run_host(&mut self, host: Value, ctx: Ctx, trigger: String) {
@@ -863,8 +955,7 @@ impl PluginPage {
                 self.call("copy_text", json!({ "text": text }), move |r| Some(Incoming::Copied(trigger, r)));
             }
             _ => {
-                self.running = true;
-                self.busy = Some(trigger.clone());
+                self.begin(&trigger);
                 self.call("plugin_host_action", json!({ "id": self.plugin, "action": host }), move |result| Some(Incoming::Host { result, trigger }));
             }
         }
@@ -927,8 +1018,9 @@ impl PluginPage {
                     }
                 });
                 if let Some(mut side) = self.side.take() {
-                    self.side_ui(ui, &mut side, plugins);
+                    let changes = self.side_ui(ui, &mut side, plugins);
                     self.side = Some(side);
+                    self.change_side(changes);
                 }
             } else {
                 let options = fabric_ui::widgets::SplitOptions::horizontal("Page and the page beside it", width * ratio);
@@ -938,9 +1030,10 @@ impl PluginPage {
                 // (Each pane drawn in turn, so the page and the plugins are each borrowed once at a time)
                 let this = std::cell::RefCell::new(&mut *self);
                 let tools = std::cell::RefCell::new(&mut *plugins);
+                let mut changes = Vec::new();
                 let out = ui.split(("plugin-split", &id), options, |ui| ui.scroll_area("plugin-main", f32::INFINITY, |ui| this.borrow_mut().page_ui(ui, &mut tools.borrow_mut(), &mut main_runs)), |ui| {
                     if let Some(side) = side.as_mut() {
-                        this.borrow_mut().side_ui(ui, side, &mut tools.borrow_mut());
+                        changes = this.borrow_mut().side_ui(ui, side, &mut tools.borrow_mut());
                     }
                 });
                 if out.changed && width > 0.0 {
@@ -948,6 +1041,7 @@ impl PluginPage {
                     this.borrow().save_section("split:ratio", json!(first));
                 }
                 self.side = side;
+                self.change_side(changes);
                 runs.extend(main_runs);
             }
         } else {
@@ -960,7 +1054,10 @@ impl PluginPage {
         std::mem::take(&mut self.asks)
     }
 
-    fn side_ui(&mut self, ui: &mut Ui, side: &mut PluginPage, plugins: &mut crate::plugins::Plugins) {
+    /// Draws the page beside this one, taken out of `self.side` while it's drawn: what it changes about the page
+    /// beside (another page, closed, saved) is returned, to be done once it's back.
+    fn side_ui(&mut self, ui: &mut Ui, side: &mut PluginPage, plugins: &mut crate::plugins::Plugins) -> Vec<SideChange> {
+        let mut changes = Vec::new();
         let mut close = false;
         let mut own = false;
         // Its tools at the top right, above the page, as the web page's `.plugin-split-tools`
@@ -989,7 +1086,7 @@ impl PluginPage {
                 self.params = params;
                 self.load_page(true);
             } else {
-                self.show_side(&page, params, None);
+                changes.push(SideChange::Open(page, params));
             }
         }
         if std::mem::take(&mut side.parent_refresh) {
@@ -997,14 +1094,15 @@ impl PluginPage {
         }
         if side.cover != self.cover {
             self.cover = side.cover;
-            self.save_side();
+            changes.push(SideChange::Save);
         }
         if own {
             self.asks.navigate = Some(page_url(&self.plugin, &side.page, &side.params));
-            self.close_side();
+            changes.push(SideChange::Close);
         } else if close {
-            self.close_side();
+            changes.push(SideChange::Close);
         }
+        changes
     }
 
     fn page_ui(&mut self, ui: &mut Ui, plugins: &mut crate::plugins::Plugins, runs: &mut Vec<Run>) {
@@ -1257,8 +1355,7 @@ impl PluginPage {
                 let r = ui.add_enabled(!self.running, |ui| crate::widgets::select_pill(ui, text, theme(&node["theme"])));
                 if r.clicked() {
                     self.notes.remove(path);
-                    self.running = true;
-                    self.busy = Some(path.to_string());
+                    self.begin(path);
                     let options = node["options"].clone();
                     let request = json!({ "page": self.page, "pageParams": self.params, "action": options["id"], "params": options["params"].as_object().cloned().unwrap_or_default(), "form": {} });
                     let (owner, anchor, current, pick) = (path.to_string(), r.rect, text.to_string(), Pick::Select(node["action"].clone(), ctx));
@@ -1477,9 +1574,11 @@ impl PluginPage {
             }
         }
         // Images come only from the node's own data URIs, each drawn where its line is
-        let image_line = regex::Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").expect("pattern");
+        static IMAGE_LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").expect("pattern"));
+        static ALLOWED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^data:image/(png|jpe?g|gif|webp|bmp|avif);base64,[a-z0-9+/=]+$").expect("pattern"));
+        let image_line = &*IMAGE_LINE;
         let images = node["images"].as_object().cloned().unwrap_or_default();
-        let allowed = regex::Regex::new(r"(?i)^data:image/(png|jpe?g|gif|webp|bmp|avif);base64,[a-z0-9+/=]+$").expect("pattern");
+        let allowed = &*ALLOWED;
         let mut chunk = String::new();
         for line in text.lines() {
             if image_line.is_match(line) {
@@ -1676,7 +1775,9 @@ impl PluginPage {
             let rect = Rect::from_min_size(vec2(start.x, top), vec2(width, h));
             let clickable = row["action"].is_object();
             let id = ui.make_id(("plugin-row", &at));
-            let hit = if clickable { Some(ui.interact(rect, id, Sense::CLICK)) } else { None };
+            // (The row takes a click after its cells, so a cell's own control, such as a select's pill or a link,
+            // takes a press on it first; its shading reads the pointer, as it's painted under the cells)
+            let over = clickable && ui.pointer().is_some_and(|p| rect.contains(p));
             let opens = if row["action"].is_object() { row["action"]["params"].clone() } else { row["cells"].as_array().into_iter().flatten().find(|c| c["type"] == "link").map(|c| c["action"]["params"].clone()).unwrap_or(Value::Null) };
             let current = !shown_params.is_empty() && shown_params.iter().all(|(k, v)| value_text(&opens[k]) == value_text(v));
             // As the web table's rows: every second one striped, a themed one tinted over its stripe, the one shown
@@ -1690,11 +1791,8 @@ impl PluginPage {
             if current {
                 ui.paint_rect(rect, active.alpha(0.22), 0.0);
                 ui.paint_rect(Rect::from_min_size(rect.min, vec2(4.0, rect.height())), active, 0.0);
-            } else if hit.as_ref().is_some_and(|h| h.hovered) {
+            } else if over {
                 ui.paint_rect(rect, theme_now.text.alpha(0.08), 0.0);
-            }
-            if hit.as_ref().is_some_and(|h| h.hovered) {
-                ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
             }
             let before = runs.len();
             let mut x = start.x;
@@ -1716,6 +1814,10 @@ impl PluginPage {
             }
             ui.paint_rect(Rect::from_min_size(vec2(start.x, top + measured - 1.0), vec2(width, 1.0)), rule, 0.0);
             ui.allocate(vec2(width, measured));
+            let hit = if clickable { Some(ui.interact(Rect::from_min_size(rect.min, vec2(width, measured)), id, Sense::CLICK)) } else { None };
+            if hit.as_ref().is_some_and(|h| h.hovered) {
+                ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+            }
             if let Some(hit) = hit
                 && hit.clicked()
                 && runs.len() == before
@@ -2124,6 +2226,25 @@ mod tests {
         assert_eq!(pages, vec![("Issues", "jira", Some("/plugin/jira/issues")), ("Boards", "table", Some("/plugin/jira/boards"))]);
     }
 
+    /// Pages with `fromText` of plugins set up for the project are offered for selected text, hidden ones too, named
+    /// by plugin and page, and opened with the selection, cut to 64 KB, as their `text`.
+    #[test]
+    fn pages_from_selected_text_are_offered_named_and_given_the_selection() {
+        let list = json!([
+            { "id": "github", "enabled": true, "configured": true, "manifest": { "id": "github", "name": "GitHub", "pages": [{ "id": "issues", "name": "Issues" }, { "id": "new-issue", "name": "New issue", "hidden": true, "fromText": true }] } },
+            { "id": "unset", "enabled": true, "configured": false, "manifest": { "id": "unset", "name": "Unset", "pages": [{ "id": "a", "name": "A", "fromText": true }] } },
+        ]);
+        let pages = text_pages(&list);
+        assert_eq!(pages.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(), vec!["GitHub: New issue"]);
+        let url = pages[0].url("error: it failed\nat line 2");
+        assert_eq!(parse_url(&url), Some((String::from("github"), String::from("new-issue"), Map::from_iter([(String::from("text"), json!("error: it failed\nat line 2"))]))));
+        // (Cut on a character's edge)
+        let long = "é".repeat(FROM_TEXT_MAX);
+        let (_, _, params) = parse_url(&pages[0].url(&long)).unwrap();
+        let sent = params["text"].as_str().unwrap();
+        assert!(sent.len() <= FROM_TEXT_MAX && sent.len() > FROM_TEXT_MAX - 2 && sent.chars().all(|c| c == 'é'));
+    }
+
     #[test]
     fn clips_mentions_and_fields_read_as_the_web_page_reads_them() {
         assert_eq!(clip("short", 30, 100), (String::from("short"), None));
@@ -2158,6 +2279,84 @@ mod tests {
         assert!(page.dialog.is_none());
         page.apply(json!({ "ui": { "type": "empty", "text": "Nothing" } }), Ctx::Page, "p/3");
         assert_eq!(page.shown, Some(Ok(json!({ "type": "empty", "text": "Nothing" }))));
+    }
+
+    /// A page beside another that goes to a third page shows that page beside, and Close closes it: both were lost,
+    /// since the page beside is out of its place while it's drawn, and was put back over what they did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_beside_another_goes_to_a_third_beside_it_and_closes() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("github");
+            page.page = String::from("actions");
+            page.shown = Some(Ok(json!({ "type": "text", "text": "Runs" })));
+            page.show_side("run", Map::from_iter([(String::from("run"), json!("8801"))]), None);
+            let side = page.side.as_mut().unwrap();
+            side.shown = Some(Ok(json!({ "type": "text", "text": "CI #412" })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, &mut plugins);
+        });
+        harness.set_size(vec2(1200.0, 700.0)).step();
+        // The run's Show log answered: the job's log, beside the list in the run's place
+        let answer = json!({ "navigate": { "page": "log", "params": { "job": "66001" } } });
+        page.borrow().side.as_ref().unwrap().inbox.lock().unwrap().push(Incoming::Answered { result: Ok(answer), ctx: Ctx::Page, trigger: String::from("p/0") });
+        harness.step();
+        harness.step();
+        {
+            let page = page.borrow();
+            let side = page.side.as_ref().expect("a page beside");
+            assert_eq!((side.page.as_str(), side.params.get("job")), ("log", Some(&json!("66001"))));
+            assert_eq!(page.page, "actions");
+        }
+        harness.click(Role::Button, "Close");
+        harness.step();
+        assert!(page.borrow().side.is_none(), "closed");
+    }
+
+    /// A row that opens something opens it from a click on its text, and a cell's own control in it (a select's
+    /// pill) takes a click on it: the row took every press first, so the pill could never be clicked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_select_in_a_clickable_row_takes_its_own_click_and_the_row_takes_the_rest() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("github");
+            page.page = String::from("issues");
+            page.shown = Some(Ok(json!({ "type": "table", "columns": ["#", "Title", "Labels"], "rows": [
+                { "cells": [{ "type": "text", "text": "#12" }, { "type": "text", "text": "Login times out" }, { "type": "select", "text": "bug", "options": { "id": "issue.labels.options" }, "action": { "id": "issue.labels.set" } }],
+                  "action": { "id": "side", "label": "Open #12", "params": { "to": "issue", "number": "12" } } },
+            ] })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, &mut plugins);
+        });
+        harness.set_size(vec2(900.0, 400.0)).step();
+        harness.click(Role::Label, "#12");
+        let row = page.borrow().started.first().cloned().expect("the row's action started");
+        assert!(!row.contains("/r0/"), "the row's own action: {row}");
+        {
+            // (Its call may still be waiting: the pill is only clickable once the page isn't)
+            let mut page = page.borrow_mut();
+            page.running = false;
+            page.busy = None;
+        }
+        harness.step();
+        harness.click(Role::Button, "bug ▾");
+        let started = page.borrow().started.clone();
+        assert_eq!(started.len(), 2, "the row's action, then the pill's options: {started:?}");
+        assert!(started[1].ends_with("/r0/2"), "the pill's, not the row's: {started:?}");
     }
 
     /// A table wider than its pane keeps its columns' widths, so no cell is drawn over the next column's, and the

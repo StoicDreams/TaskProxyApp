@@ -1,7 +1,7 @@
 //! The plugin commands the UI calls through `webui.proxy.plugins`.
 use super::manifest::PluginManifest;
 use super::registry::{InstalledPlugin, Registry};
-use super::runtime::{self, CallContext, NetworkHttp, PluginStore};
+use super::runtime::{self, AiSend, CallContext, NetworkHttp, PluginStore};
 use super::settings::PluginSettings;
 use crate::prelude::*;
 use crate::services::git_controller::{find_git_repos, selected_repo};
@@ -40,7 +40,8 @@ pub(crate) struct ShownPlugins {
     pub list: Vec<PluginInfo>,
     /// A plugin's screen: its id, the page and its params.
     pub render: ShownRender,
-    /// A plugin's answer to an action: its id and the request.
+    /// A plugin's answer to an action: its id and the request. A plugin contributing `gitFileNotes` is also asked
+    /// `{ "fileNotes": input }` for its notes about a file (null for none).
     pub action: ShownAction,
     /// The Git Controller's cards, for the branch checked out now.
     pub branch_cards: ShownCards,
@@ -70,9 +71,14 @@ pub(crate) fn show_plugins(app: &AppCtx, manifests: Vec<Value>, render: ShownRen
     Ok(())
 }
 
-/// Each installed plugin compiled once, by id and version.
-static COMPILED: LazyLock<Mutex<HashMap<String, Arc<CompiledPlugin>>>> =
+/// Each installed plugin compiled, by id and version: the copies not in use, and the generation they belong to,
+/// raised when the plugin changes. A call takes a copy of its own (`Lease`), compiling another only when every copy is
+/// in use, since a copy's engine is what stopping a call that ran too long interrupts: calls sharing one would all
+/// be stopped.
+type Compiled = HashMap<String, (u64, Vec<Arc<CompiledPlugin>>)>;
+static COMPILED: LazyLock<Mutex<Compiled>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Each plugin's storage, read from its encrypted file the first time it is needed.
 static STORES: LazyLock<Mutex<HashMap<String, Arc<Mutex<PluginStore>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -210,20 +216,44 @@ fn forget_compiled(id: &str) {
     }
 }
 
-fn compiled(
-    registry: &Registry,
-    installed: &InstalledPlugin,
-) -> Result<Arc<CompiledPlugin>, String> {
-    let key = format!("{}@{}", installed.id, installed.version);
-    if let Some(found) = COMPILED.lock().map_err(|err| err.to_string())?.get(&key) {
-        return Ok(found.clone());
+/// A compiled copy of a plugin used by one call, put back for the next when the call ends, unless the plugin changed
+/// meanwhile.
+struct Lease {
+    key: String,
+    generation: u64,
+    compiled: Arc<CompiledPlugin>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Ok(mut all) = COMPILED.lock()
+            && let Some((generation, idle)) = all.get_mut(&self.key)
+            && *generation == self.generation
+        {
+            idle.push(self.compiled.clone());
+        }
     }
-    let compiled = Arc::new(runtime::compile(&registry.wasm(installed)?)?);
-    COMPILED
-        .lock()
-        .map_err(|err| err.to_string())?
-        .insert(key, compiled.clone());
-    Ok(compiled)
+}
+
+/// A copy of `key` (`id@version`) no other call is using, compiled by `compile` when there's none.
+fn lease(key: &str, compile: impl FnOnce() -> Result<CompiledPlugin, String>) -> Result<Lease, String> {
+    let (generation, idle) = {
+        let mut all = COMPILED.lock().map_err(|err| err.to_string())?;
+        let entry = all
+            .entry(key.to_string())
+            .or_insert_with(|| (GENERATION.fetch_add(1, Ordering::SeqCst), Vec::new()));
+        (entry.0, entry.1.pop())
+    };
+    let compiled = match idle {
+        Some(compiled) => compiled,
+        None => Arc::new(compile()?),
+    };
+    Ok(Lease { key: key.to_string(), generation, compiled })
+}
+
+fn compiled(registry: &Registry, installed: &InstalledPlugin) -> Result<Lease, String> {
+    let key = format!("{}@{}", installed.id, installed.version);
+    lease(&key, || runtime::compile(&registry.wasm(installed)?))
 }
 
 async fn plugin_store(app: &AppCtx, id: &str) -> Result<Arc<Mutex<PluginStore>>, String> {
@@ -324,22 +354,38 @@ fn set_up_for_project(
         .all(|variable| values.contains_key(&variable.key))
 }
 
-/// The open project's root, and its selected repo, or its first when none is chosen, as the Git Controller does.
-fn project_and_repo(app: &AppCtx) -> (Option<PathBuf>, Option<PathBuf>) {
+/// The open project's root, its selected repo, or its first when none is chosen, as the Git Controller does, and
+/// that repo's folder relative to the project (`""` for the project's own).
+fn project_and_repo(app: &AppCtx) -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
     let Ok(project) = get_state_data::<ProjectData>(app) else {
-        return (None, None);
+        return (None, None, None);
     };
     if project.path.is_empty() {
-        return (None, None);
+        return (None, None, None);
     }
     let root = PathBuf::from(project.path.replace('\\', "/"));
     let repos = find_git_repos(&root);
-    let repo = selected_repo(&project.data)
+    let chosen = selected_repo(&project.data)
         .filter(|selected| repos.contains(selected))
-        .or_else(|| repos.first().cloned())
-        .and_then(|repo| safe_relative_path(&repo).ok())
+        .or_else(|| repos.first().cloned());
+    let repo = chosen
+        .as_deref()
+        .and_then(|repo| safe_relative_path(repo).ok())
         .map(|repo| root.join(repo));
-    (Some(root), repo)
+    (Some(root), repo, chosen.map(|c| c.replace('\\', "/")))
+}
+
+/// Writes for a plugin's `aiWrite` with the model and instructions the user chose for plugins.
+struct AppAi(AppCtx);
+
+impl AiSend for AppAi {
+    fn write(&self, plugin: &str, instructions: &str, text: &str) -> Result<String, String> {
+        let app = self.0.clone();
+        let (plugin, instructions, text) = (plugin.to_string(), instructions.to_string(), text.to_string());
+        crate::app::block_on(async move {
+            crate::services::ai::plugin_write(&app, &plugin, &instructions, &text).await
+        })
+    }
 }
 
 /// Calls a plugin export with a fresh context, then saves its storage if it changed.
@@ -363,16 +409,19 @@ async fn run(app: &AppCtx, id: &str, export: &'static str, input: Value) -> Resu
     // one of the async workers every other command shares.
     let result = task::spawn_blocking(move || {
         let compiled = compiled(&registry, &installed)?;
-        let (project_root, repo_path) = project_and_repo(&app_handle);
+        let (project_root, repo_path, selected_repo) = project_and_repo(&app_handle);
         let context = Arc::new(CallContext {
             manifest,
             variables,
             store: context_store,
             project_root,
             repo_path,
+            selected_repo,
             http: Arc::new(NetworkHttp),
+            ai: Arc::new(AppAi(app_handle.clone())),
+            budget: Arc::default(),
         });
-        runtime::call(&compiled, export, &input, context)
+        runtime::call(&compiled.compiled, export, &input, context)
     })
     .await
     .map_err(|err| format!("The plugin call failed: {}", err))?;
@@ -667,7 +716,7 @@ pub(crate) async fn plugin_branch_info(app_handle: AppCtx) -> Result<Vec<Value>,
     let registry = registry(&app_handle)?;
     let handle = app_handle.clone();
     let branch = task::spawn_blocking(move || {
-        let (_, repo) = project_and_repo(&handle);
+        let (_, repo, _) = project_and_repo(&handle);
         runtime::current_branch(&repo?)
     })
     .await
@@ -708,6 +757,96 @@ pub(crate) async fn plugin_branch_info(app_handle: AppCtx) -> Result<Vec<Value>,
         }
     }
     Ok(cards)
+}
+
+/// Each set-up plugin's notes about a file shown in the Git Controller (`gitFileNotes`, spec 0.1.4): `repo` as the Git
+/// Controller names it (`""` for the project's own) and `path` the file's path in it. Answers the input the plugins
+/// were sent, which actions from the notes are sent with as `pageParams`, and `[{ id, name, card }]`, or
+/// `{ id, name, error }` for a plugin that failed. A plugin with nothing to say is left out.
+pub(crate) async fn plugin_file_notes(app_handle: AppCtx, repo: String, path: String) -> Result<Value, String> {
+    let repo = repo.replace('\\', "/");
+    let path = path.replace('\\', "/");
+    let handle = app_handle.clone();
+    let checked = repo.clone();
+    let branch = task::spawn_blocking(move || {
+        let (root, _, _) = project_and_repo(&handle);
+        let root = root.ok_or_else(|| String::from("No project is open."))?;
+        let repos: Vec<String> = find_git_repos(&root).into_iter().map(|r| r.replace('\\', "/")).collect();
+        if !repos.contains(&checked) {
+            return Err(format!("The project has no repo {}.", checked));
+        }
+        let folder = if checked.is_empty() { root } else { root.join(safe_relative_path(&checked)?) };
+        Ok::<_, String>(runtime::current_branch(&folder))
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    let input = json!({ "repo": repo, "branch": branch, "path": path });
+    let mut notes = Vec::new();
+    if let Some(shown) = shown(&app_handle) {
+        // (A recording's plugins answer with what they were given)
+        for plugin in &shown.list {
+            let Some(manifest) = plugin.manifest.as_ref().filter(|m| m.contributes("gitFileNotes")) else {
+                continue;
+            };
+            let card = (shown.action)(&plugin.id, &json!({ "fileNotes": input }));
+            if !card.is_null() {
+                notes.push(json!({ "id": manifest.id, "name": manifest.name, "card": card }));
+            }
+        }
+    } else {
+        let registry = registry(&app_handle)?;
+        for installed in registry.list().into_iter().filter(|installed| installed.enabled) {
+            let Ok(manifest) = registry.manifest(&installed) else {
+                continue;
+            };
+            if !manifest.contributes("gitFileNotes") || !plugin_set_up(&app_handle, &manifest).await {
+                continue;
+            }
+            match run(&app_handle, &installed.id, "file_notes", input.clone()).await {
+                Ok(Value::Null) => {}
+                Ok(card) => notes.push(json!({ "id": manifest.id, "name": manifest.name, "card": card })),
+                Err(err) => notes.push(json!({ "id": manifest.id, "name": manifest.name, "error": err })),
+            }
+        }
+    }
+    Ok(json!({ "input": input, "notes": notes }))
+}
+
+/// `message` with `line` added as its last line, or None when it already has that line.
+pub(crate) fn with_line(message: &str, line: &str) -> Option<String> {
+    if message.lines().any(|existing| existing.trim() == line) {
+        return None;
+    }
+    let kept = message.trim_end();
+    Some(if kept.is_empty() { line.to_string() } else { format!("{kept}\n{line}") })
+}
+
+/// Adds `text` as a line of the commit message being written for the open project's selected repo, as the Git
+/// Controller keeps it (`_gitCommitMessages`), unless it's already there. Every screen hears it as `data-changed`.
+pub(crate) async fn add_commit_line(app: &AppCtx, text: &str) -> Result<String, String> {
+    let line = text.trim();
+    if line.is_empty() || line.contains(['\n', '\r']) {
+        return Err(String::from("A line for the commit message must be one line of text."));
+    }
+    let handle = app.clone();
+    let repo = task::spawn_blocking(move || project_and_repo(&handle).2)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| String::from("The open project has no git repo."))?;
+    let mut added = false;
+    crate::services::shared_data::change_project_value(app, "_gitCommitMessages", "plugin", |messages| {
+        let mut messages = messages.and_then(Value::as_object).cloned().unwrap_or_default();
+        let current = messages.get(&repo).and_then(Value::as_str).unwrap_or_default();
+        let next = with_line(current, line)?;
+        added = true;
+        messages.insert(repo.clone(), Value::String(next));
+        Some(Value::Object(messages))
+    })?;
+    Ok(if added {
+        String::from("Added to the commit message.")
+    } else {
+        String::from("The commit message already has that line.")
+    })
 }
 
 /// The notifications of each enabled plugin that contributes them, for the Alerts panel, as
@@ -786,13 +925,19 @@ pub(crate) async fn plugin_host_action(
             }
             let handle = app_handle.clone();
             task::spawn_blocking(move || {
-                let (_, repo) = project_and_repo(&handle);
+                let (_, repo, _) = project_and_repo(&handle);
                 let repo = repo.ok_or_else(|| String::from("The open project has no git repo."))?;
                 let repository = git2::Repository::open(&repo).map_err(|err| err.to_string())?;
                 crate::services::git_controller::create_branch(&repository, &name, "")
             })
             .await
             .map_err(|err| err.to_string())?
+        }
+        "git.commitMessage" => {
+            if !manifest.allows_git("commitMessage") {
+                return Err(format!("{} did not ask to add to commit messages.", manifest.name));
+            }
+            add_commit_line(&app_handle, action.get("text").and_then(Value::as_str).unwrap_or("")).await
         }
         "openUrl" => {
             let url = action.get("url").and_then(Value::as_str).unwrap_or("");
@@ -810,9 +955,78 @@ pub(crate) async fn plugin_host_action(
     }
 }
 
-// (Its one test is of what recordings use, built with test-support)
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Calls at the same time each get a compiled copy of their own, so stopping one that ran too long can't stop the
+    /// other; a copy is used again once its call ends, and never after the plugin changed.
+    #[test]
+    fn calls_at_the_same_time_run_on_their_own_compiled_copies() {
+        let key = "lease-test@2.0.0";
+        let compile = || runtime::compile(runtime::tests::TEST_WASM);
+        let first = lease(key, compile).unwrap();
+        let second = lease(key, compile).unwrap();
+        assert!(!Arc::ptr_eq(&first.compiled, &second.compiled));
+        let kept = first.compiled.clone();
+        drop(first);
+        let again = lease(key, || Err(String::from("not compiled again"))).unwrap();
+        assert!(Arc::ptr_eq(&again.compiled, &kept));
+        // The plugin changed while `second` and `again` ran: neither is used after
+        forget_compiled("lease-test");
+        drop((second, again));
+        assert_eq!(lease(key, || Err(String::from("compiled again"))).err().as_deref(), Some("compiled again"));
+    }
+
+    #[test]
+    fn a_commit_line_is_added_once_at_the_end() {
+        assert_eq!(with_line("", "Fixes #12").as_deref(), Some("Fixes #12"));
+        assert_eq!(with_line("Fix the login\n\n", "Fixes #12").as_deref(), Some("Fix the login\nFixes #12"));
+        assert_eq!(with_line("Fix the login\n  Fixes #12  \n", "Fixes #12"), None);
+    }
+
+    pub(super) async fn open_project(app: &AppCtx, dir: &Path) -> String {
+        let path = dir.join("repo");
+        git2::Repository::init(&path).unwrap();
+        let args = crate::commands::Args::new(json!({ "project": { "name": "Repo", "path": path.to_string_lossy() } })).unwrap();
+        crate::commands::from_window(app, "taskproxy", "get_project_data", args).await.unwrap();
+        get_state_data::<ProjectData>(app).unwrap().id
+    }
+
+    /// `git.commitMessage` adds its line to the selected repo's message, for every screen, and only once.
+    #[tokio::test]
+    async fn a_plugins_commit_line_reaches_the_message_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let id = open_project(&app, dir.path()).await;
+        let args = crate::commands::Args::new(json!({ "id": id, "patch": { "set": { "_gitCommitMessages": { "": "Fix the login" } } }, "screen": "test" })).unwrap();
+        crate::commands::from_window(&app, "taskproxy", "patch_project_data", args).await.unwrap();
+        assert_eq!(add_commit_line(&app, " Fixes #12 ").await.unwrap(), "Added to the commit message.");
+        assert_eq!(add_commit_line(&app, "Fixes #12").await.unwrap(), "The commit message already has that line.");
+        assert!(add_commit_line(&app, "two\nlines").await.is_err());
+        let data = get_state_data::<ProjectData>(&app).unwrap().data;
+        assert_eq!(data["_gitCommitMessages"], json!({ "": "Fix the login\nFixes #12" }));
+        let changed: Vec<Value> = host.events.lock().unwrap().iter().filter(|(name, _, _)| name == "data-changed").map(|(_, payload, _)| payload.clone()).collect();
+        let last = changed.last().unwrap();
+        assert_eq!((last["screen"].as_str(), last["set"]["_gitCommitMessages"][""].as_str()), (Some("plugin"), Some("Fix the login\nFixes #12")));
+    }
+
+    /// Notes are asked for a repo of the project, with its branch, and a repo it doesn't have is refused.
+    #[tokio::test]
+    async fn file_notes_are_asked_with_the_repo_branch_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        open_project(&app, dir.path()).await;
+        git2::Repository::open(dir.path().join("repo")).unwrap().set_head("refs/heads/feature").unwrap();
+        let answer = plugin_file_notes(app.clone(), String::new(), String::from("src\\main.rs")).await.unwrap();
+        assert_eq!(answer, json!({ "input": { "repo": "", "branch": "feature", "path": "src/main.rs" }, "notes": [] }));
+        assert!(plugin_file_notes(app.clone(), String::from("../other"), String::from("a")).await.is_err());
+    }
+}
+
+// (Of what recordings use, built with test-support)
+#[cfg(all(test, feature = "test-support"))]
+mod shown_tests {
     use super::*;
 
     /// A recording's plugins are listed as set up, and their screens, answers, cards and catalog are what they were
@@ -840,5 +1054,34 @@ mod tests {
         assert_eq!(plugin_catalog(app.clone()).await.unwrap()[0].version, "2.0.0");
         // Its settings are read with its manifest, though it isn't installed
         assert!(plugin_settings(app.clone(), "test".into()).await.is_ok());
+    }
+
+    /// A recording's plugin that contributes `gitFileNotes` gives its notes about a file as its answer to
+    /// `{ "fileNotes": input }`, and one that doesn't is never asked: the notes were left out of recordings.
+    #[tokio::test]
+    async fn plugins_shown_for_a_recording_give_their_notes_about_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        super::tests::open_project(&app, dir.path()).await;
+        git2::Repository::open(dir.path().join("repo")).unwrap().set_head("refs/heads/feature").unwrap();
+        let fixture: Value = serde_json::from_str(include_str!("../../tests/fixtures/plugins/test/plugin.json")).unwrap();
+        let mut notes = fixture.clone();
+        notes["id"] = json!("notes");
+        notes["contributes"] = json!(["gitFileNotes"]);
+        show_plugins(
+            &app,
+            vec![notes, fixture.clone()],
+            Box::new(|_, _, _| Value::Null),
+            Box::new(|id, request| match request["fileNotes"]["path"].as_str() {
+                Some(path) => json!({ "type": "text", "text": format!("{id} on {path}") }),
+                None => Value::Null,
+            }),
+            Box::new(|_| Vec::new()),
+            json!([]),
+        )
+        .unwrap();
+        let answer = plugin_file_notes(app.clone(), String::new(), String::from("src/main.rs")).await.unwrap();
+        assert_eq!(answer["input"], json!({ "repo": "", "branch": "feature", "path": "src/main.rs" }));
+        assert_eq!(answer["notes"], json!([{ "id": "notes", "name": fixture["name"], "card": { "type": "text", "text": "notes on src/main.rs" } }]));
     }
 }

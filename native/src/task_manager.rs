@@ -143,6 +143,19 @@ pub struct TaskManager {
     open: bool,
     settings_read: bool,
     last_read: Option<Instant>,
+    /// How many lists have been read, and the rows last worked out from one (with the settings, search and second
+    /// they were for): worked out again only when one of those changes, not every frame.
+    listed: u64,
+    shown: Option<(RowsFor, std::rc::Rc<Vec<Row>>)>,
+}
+
+/// What the rows shown were worked out from.
+#[derive(PartialEq)]
+struct RowsFor {
+    listed: u64,
+    settings: Settings,
+    search: String,
+    now: u64,
 }
 
 /// Seconds since 1970, as processes' start times are.
@@ -177,8 +190,16 @@ pub fn bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times the rows were worked out on this thread, for tests that check it's not every frame.
+    pub static ROWS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `processes` the filter and search keep, sorted, and each under the nearest one above it also kept when `tree`.
 pub fn rows(processes: &[Process], settings: &Settings, search: &str, now: u64) -> Vec<Row> {
+    #[cfg(test)]
+    ROWS_MADE.with(|n| n.set(n.get() + 1));
     let filter = settings.current();
     let mut kept: Vec<&Process> = processes
         .iter()
@@ -304,6 +325,8 @@ impl TaskManager {
             settings_read: false,
             confirm_stop: None,
             last_read: None,
+            listed: 0,
+            shown: None,
         }
     }
 
@@ -379,11 +402,25 @@ impl TaskManager {
         );
     }
 
+    /// The rows shown, worked out again only when the list, the settings, the search or the second changed.
+    fn rows(&mut self, now: u64) -> std::rc::Rc<Vec<Row>> {
+        let wanted = RowsFor { listed: self.listed, settings: self.settings.clone(), search: self.search.clone(), now };
+        match &self.shown {
+            Some((made_for, rows)) if *made_for == wanted => rows.clone(),
+            _ => {
+                let made = std::rc::Rc::new(rows(&self.processes, &self.settings, &self.search, now));
+                self.shown = Some((wanted, made.clone()));
+                made
+            }
+        }
+    }
+
     fn receive(&mut self, item: Incoming) {
         match item {
             Incoming::List(list) => {
                 self.reading = false;
                 self.last_read = Some(Instant::now());
+                self.listed += 1;
                 self.processes = list["processes"]
                     .as_array()
                     .map(|list| list.iter().filter_map(Process::from_value).collect())
@@ -511,7 +548,7 @@ impl TaskManager {
             }
         });
         ui.collapsing("Filter rules", false, |ui| self.rules_ui(ui, &mut changed));
-        let rows = rows(&self.processes, &self.settings, &self.search, now);
+        let rows = self.rows(now);
         if let Some(note) = self.note.clone()
             && crate::widgets::alert(ui, &note, "info", true)
         {
@@ -999,6 +1036,30 @@ mod tests {
         assert_eq!(names(&manager, 5000), vec!["vite"]);
         assert_eq!(descendants(&manager.processes, 10), vec![14]);
         assert_eq!(descendants(&manager.processes, 1).len(), 5);
+    }
+
+    /// The rows are worked out from the list once, not every frame (at most again as the clock passes a second, which
+    /// ages count), and again when the search changes (2026-12-06: every frame filtered, sorted and copied the list).
+    #[test]
+    fn the_rows_are_worked_out_when_something_changes_not_every_frame() {
+        let (mut manager, _dir) = manager();
+        manager.settings_read = true;
+        manager.receive(Incoming::List(list()));
+        manager.reading = true;
+        let manager = std::rc::Rc::new(std::cell::RefCell::new(manager));
+        let drawn = manager.clone();
+        let mut panel = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        panel.set_size(fabric_ui::vec2(900.0, 1200.0)).step();
+        let made = ROWS_MADE.with(|n| n.get());
+        for _ in 0..5 {
+            panel.step();
+        }
+        assert!(ROWS_MADE.with(|n| n.get()) - made <= 1, "worked out every frame");
+        manager.borrow_mut().search = String::from("esbuild");
+        panel.step();
+        let shown = |name: &str| panel.all(Role::Label).iter().any(|n| n.label.ends_with(name));
+        assert!(shown("esbuild"));
+        assert!(!shown("cargo"), "the search narrows what's shown");
     }
 
     /// Every rule's choices show, each where it can be used, and Save Filter shows beside the name: a combo left to

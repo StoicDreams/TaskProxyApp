@@ -54,7 +54,7 @@ Task Proxy's parts:
 
 Never put a secret, token, or password in a draft. Use a variable for it, so the value stays in Task Proxy."#;
 
-pub(crate) const INTEGRATIONS: [(&str, &str); 6] = [
+pub(crate) const INTEGRATIONS: [(&str, &str); 7] = [
     (
         "git",
         "You write git commit messages. From the changes below, write a commit message: a short first line that \
@@ -94,7 +94,66 @@ pub(crate) const INTEGRATIONS: [(&str, &str); 6] = [
          the top (an empty list for the top level). Reply with only JSON: an array of objects with \"file\", \
          \"title\", \"subtitle\", and \"navPath\".",
     ),
+    (
+        "plugins",
+        "You write for a Task Proxy plugin the developer set up, such as a pull request's description from its \
+         commits and changes. Follow the plugin's request with the text that comes with it. Reply with only what it \
+         asks for.",
+    ),
 ];
+
+/// Where Settings turns AI on for plugins, said when a plugin asks while it's off.
+pub(crate) fn plugins_off(plugin: &str) -> String {
+    format!(
+        "{plugin} can't write with AI until you turn it on: in Task Proxy's Settings, open AI, then Use AI For, and \
+         turn on Plugins."
+    )
+}
+
+/// Writes for a plugin's `aiWrite` (spec 0.1.4): only while AI is on for plugins, with the instructions and model the
+/// user chose for them, as the window resolves them for its own drafts. The plugin's instructions are the request,
+/// and its text what it's about, cut to the model's limits.
+pub(crate) async fn plugin_write(app: &AppCtx, plugin: &str, instructions: &str, text: &str) -> Result<String, String> {
+    if !crate::shell_view::ai_is_on(app, "plugins") {
+        return Err(plugins_off(plugin));
+    }
+    let chosen = crate::shell_view::ai_default_model(app, "plugins").map(|model| ModelChoice {
+        provider: model["provider"].as_str().unwrap_or_default().to_string(),
+        model: model["model"].as_str().unwrap_or_default().to_string(),
+    });
+    let store = load_store(app).await?;
+    let model = plugin_model(&store, chosen).ok_or_else(|| {
+        String::from("No AI model is set up. Add a provider in Task Proxy's Settings, AI, Providers.")
+    })?;
+    let request = WriteRequest {
+        request_id: String::new(),
+        integration: String::from("plugins"),
+        model,
+        instructions: crate::shell_view::ai_instructions_for(app, "plugins"),
+        request: instructions.to_string(),
+        context: text.to_string(),
+        repo: None,
+        files: Vec::new(),
+    };
+    ai_write(app.clone(), app.state(), request).await
+}
+
+/// The model a plugin's draft goes to: the one chosen for plugins while a provider still has it, or else the first
+/// model the providers list that isn't hidden, as the window's pickers start on.
+fn plugin_model(store: &AiStore, chosen: Option<ModelChoice>) -> Option<ModelChoice> {
+    let listed = || {
+        store.providers.iter().flat_map(|provider| {
+            provider
+                .models
+                .iter()
+                .filter(|model| !provider.hidden.contains(&model.id))
+                .map(|model| ModelChoice { provider: provider.id.clone(), model: model.id.clone() })
+        })
+    };
+    chosen
+        .filter(|chosen| listed().any(|model| model == *chosen))
+        .or_else(|| listed().next())
+}
 
 fn built_in(integration: &str) -> Result<&'static str, String> {
     INTEGRATIONS
@@ -148,6 +207,13 @@ struct StoredProvider {
     /// The limits set on its models, by model id. A model left out uses its suggested limits.
     #[serde(default)]
     limits: BTreeMap<String, ModelLimits>,
+    /// Each model's context length, in tokens, when the provider is Ollama, which says it (`ollama::context_lengths`).
+    /// Its requests then go to Ollama's own API, with a context to fit (`complete`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    contexts: BTreeMap<String, u64>,
+    /// How long Ollama keeps a model loaded after a request, from app data as a request starts (never saved here).
+    #[serde(skip)]
+    keep_alive: Option<String>,
     #[serde(default)]
     last_error: Option<String>,
 }
@@ -421,7 +487,14 @@ pub(crate) fn suggested_limits(model: &str) -> (u64, usize) {
 
 /// How long to wait for a model and the most characters sent to it: what the user set on it, or its suggestion.
 fn limits_for(provider: &StoredProvider, model: &str) -> (Duration, usize) {
-    let (timeout_secs, max_chars) = suggested_limits(model);
+    let (timeout_secs, max_chars) = match provider.contexts.get(model) {
+        // A model on Ollama, whose own context length is known
+        Some(tokens) => {
+            let (_, timeout_secs, max_chars) = super::ollama::suggestion_for_context(*tokens);
+            (timeout_secs, max_chars as usize)
+        }
+        None => suggested_limits(model),
+    };
     let set = provider.limits.get(model).copied().unwrap_or_default();
     (
         Duration::from_secs(set.timeout_secs.unwrap_or(timeout_secs)),
@@ -442,6 +515,9 @@ pub(crate) struct ProviderView {
     pub models: Vec<AiModel>,
     pub hidden: Vec<String>,
     pub limits: BTreeMap<String, ModelLimits>,
+    /// Each model's context length, when the provider says it (Ollama), which its suggested limits come from.
+    #[serde(default)]
+    pub contexts: BTreeMap<String, u64>,
     pub last_error: Option<String>,
 }
 
@@ -475,6 +551,7 @@ fn view(store: &AiStore) -> AiSettingsView {
                 models: p.models.clone(),
                 hidden: p.hidden.clone(),
                 limits: p.limits.clone(),
+                contexts: p.contexts.clone(),
                 last_error: p.last_error.clone(),
             })
             .collect(),
@@ -635,6 +712,9 @@ fn apply_update(store: &AiStore, update: SettingsUpdate) -> Result<AiStore, Stri
             models,
             hidden: item.hidden,
             limits,
+            // (Read from the server it was saved for, so left behind when the provider moves)
+            contexts: saved.filter(|_| same_server).map(|p| p.contexts.clone()).unwrap_or_default(),
+            keep_alive: None,
             last_error: if same_setup {
                 saved.and_then(|p| p.last_error.clone())
             } else {
@@ -766,17 +846,40 @@ pub(crate) async fn ai_models(
     let provider = provider(&app_handle, &provider_id).await?;
     // (A recording's made-up models, when it has them: it never asks a server, this computer's included)
     let shown = app_handle.try_state::<ModelsShown>().and_then(|s| s.0.lock().ok().and_then(|s| s.clone()));
+    let played = shown.is_some();
     let listed = match shown {
         Some(models) => Ok(models),
         None => list_models(&provider).await,
     };
+    // An Ollama's models with their context lengths, which their limits and requests follow
+    let contexts = match (&listed, provider.kind) {
+        (Ok(models), ProviderKind::OpenAi) if !played => {
+            let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+            super::ollama::context_lengths(&provider.base_url, &ids).await
+        }
+        _ => HashMap::new(),
+    };
     let _guard = STORE_LOCK.lock().await;
     let mut store = load_store(&app_handle).await?;
     keep_listed(&mut store, &provider, &listed)?;
+    if listed.is_ok()
+        && let Some(saved) = store.providers.iter_mut().find(|p| p.id == provider.id)
+    {
+        saved.contexts = contexts.into_iter().collect();
+    }
     save_store(&app_handle, &store).await?;
     let shown = view(&store);
     settings_changed(&app_handle, &shown);
     listed.map(|_| shown)
+}
+
+/// Lists the models of every provider that is the Ollama at `base` again, so a model just pulled or deleted is offered,
+/// or not, in every model picker at once.
+pub(crate) async fn refresh_ollama_providers(app: &AppCtx, base: &str) {
+    let Ok(store) = load_store(app).await else { return };
+    for provider in store.providers.iter().filter(|p| p.kind == ProviderKind::OpenAi && super::ollama::is_this_ollama(&p.base_url, base)) {
+        let _ = ai_models(app.clone(), provider.id.clone()).await;
+    }
 }
 
 /// Keeps the models read from `read_from`'s server, or why they couldn't be, on the provider saved now. Saved again
@@ -1439,7 +1542,38 @@ async fn complete(
     timeout: Duration,
 ) -> Result<String, String> {
     check_model(provider, model)?;
+    let ollama = provider.contexts.get(model).copied().zip(super::ollama::api_of(&provider.base_url));
     let reply = match provider.kind {
+        // Ollama, through its own API: with a context long enough for what is sent (its OpenAI-compatible API runs
+        // every model with Ollama's default, which cuts what is sent short), and how long to keep the model loaded.
+        ProviderKind::OpenAi if let Some((tokens, api)) = ollama => {
+            let (_, max_chars) = limits_for(provider, model);
+            let body = serde_json::json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user },
+                ],
+                "stream": false,
+                "keep_alive": super::ollama::keep_alive_json(provider.keep_alive.as_deref().unwrap_or(super::ollama::DEFAULT_KEEP_ALIVE)),
+                "options": { "num_ctx": super::ollama::context_for(max_chars, tokens) },
+            });
+            let response = client()?
+                .post(format!("{api}/api/chat"))
+                .json(&body)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|err| unreachable(&provider.name, err))?;
+            if !response.status().is_success() {
+                return Err(refused(response, &provider.name).await);
+            }
+            let json = read_json(response, &provider.name).await?;
+            json.pointer("/message/content")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("{} answered without a message.", provider.name))?
+        }
         ProviderKind::OpenAi => {
             let body = serde_json::json!({
                 "model": model,
@@ -2129,7 +2263,7 @@ pub(crate) async fn ai_cancel(request_id: String) -> Result<bool, String> {
     })
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelChoice {
     pub provider: String,
@@ -2301,6 +2435,7 @@ pub(crate) async fn ai_write(
             String::from("That AI provider isn't set up any more. Choose another model.")
         })?;
     let (timeout, max_chars) = limits_for(&provider, &request.model.model);
+    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), ..provider };
     let work = async {
         check_trusted(&app_handle, &provider, folder.as_deref()).map_err(Failure::Local)?;
         check_model(&provider, &request.model.model).map_err(Failure::Local)?;
@@ -2387,6 +2522,7 @@ pub(crate) async fn ai_test(app_handle: AppCtx, model: ModelChoice) -> Result<St
     let provider = provider(&app_handle, &model.provider).await?;
     // Choosing no model says nothing about the provider, so it isn't noted as its last error.
     check_model(&provider, &model.model)?;
+    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), ..provider };
     let result = complete(
         &provider,
         &model.model,
@@ -2767,6 +2903,7 @@ pub(crate) async fn ai_review(
             String::from("That AI provider isn't set up any more. Choose another model.")
         })?;
     let (timeout, max_chars) = limits_for(&provider, &request.model.model);
+    let provider = StoredProvider { keep_alive: Some(super::ollama::keep_alive_of(&app_handle)), ..provider };
     let request_id = request.request_id.clone();
     let model = request.model.model.clone();
     let work = async {
@@ -2919,6 +3056,70 @@ mod tests {
 
     fn map(value: Value) -> HashMap<String, Value> {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// A model on Ollama whose context length is known is suggested limits from it, not the cap for local models, and
+    /// is asked through Ollama's own API with a context to fit what is sent and how long to keep it loaded.
+    #[tokio::test]
+    async fn an_ollama_model_is_asked_with_its_own_context_and_keep_alive() {
+        let answer = r#"{"model":"qwen2.5-coder:7b","message":{"role":"assistant","content":"Fix the cart total"},"done":true}"#;
+        let (base, sent) = crate::services::ollama::tests::fake_ollama(vec![("POST /api/chat", answer)], 1).await;
+        let mut ollama = provider(ProviderKind::OpenAi, &format!("{base}/v1"));
+        ollama.api_key = None;
+        ollama.models = vec![AiModel { id: "qwen2.5-coder:7b".into(), ..Default::default() }];
+        ollama.contexts = BTreeMap::from([(String::from("qwen2.5-coder:7b"), 32768)]);
+        ollama.keep_alive = Some(String::from("-1"));
+        let (_, max_chars) = limits_for(&ollama, "qwen2.5-coder:7b");
+        assert_eq!(max_chars, (32768 - 4096) * 3, "its own context, not the 32,000 characters for local models");
+        let reply = complete(&ollama, "qwen2.5-coder:7b", "s", "u", None, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(reply, "Fix the cart total");
+        let sent = sent.await.unwrap().remove(0);
+        assert!(sent.starts_with("POST /api/chat "), "{sent}");
+        let body: Value = serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!((body["options"]["num_ctx"].clone(), body["keep_alive"].clone(), body["stream"].clone()), (json!(32768), json!(-1), json!(false)));
+        // Without a known context, the cap for local models, and its OpenAI-compatible API as before
+        ollama.contexts.clear();
+        assert_eq!(limits_for(&ollama, "qwen2.5-coder:7b").1, 32_000);
+    }
+
+    /// The context lengths read from a server stay with the provider while it's saved for that server, and are left
+    /// behind when it moves.
+    #[test]
+    fn context_lengths_stay_only_while_the_provider_is_saved_for_the_same_server() {
+        let mut saved = provider(ProviderKind::OpenAi, "http://localhost:11434/v1");
+        saved.contexts = BTreeMap::from([(String::from("m"), 8192)]);
+        let store = AiStore { providers: vec![saved] };
+        let update = |base_url: &str| SettingsUpdate { providers: vec![ProviderUpdate { id: "p1".into(), name: "Ollama".into(), kind: ProviderKind::OpenAi, base_url: base_url.into(), ..Default::default() }] };
+        assert_eq!(apply_update(&store, update("http://localhost:11434/v1")).unwrap().providers[0].contexts.get("m"), Some(&8192));
+        assert!(apply_update(&store, update("http://my-pc.local:11434/v1")).unwrap().providers[0].contexts.is_empty());
+    }
+
+    /// A plugin's draft goes to the model chosen for plugins while a provider has it, else the first one listed.
+    #[test]
+    fn a_plugins_draft_goes_to_the_model_chosen_for_plugins() {
+        let model = |id: &str| AiModel { id: id.into(), name: String::new() };
+        let mut first = provider(ProviderKind::OpenAi, "https://a.example.com");
+        first.models = vec![model("hidden"), model("small")];
+        first.hidden = vec![String::from("hidden")];
+        let mut second = provider(ProviderKind::Anthropic, "https://b.example.com");
+        second.id = "p2".into();
+        second.models = vec![model("large")];
+        let store = AiStore { providers: vec![first, second] };
+        let choice = |p: &str, m: &str| ModelChoice { provider: p.into(), model: m.into() };
+        assert_eq!(super::plugin_model(&store, Some(choice("p2", "large"))), Some(choice("p2", "large")));
+        assert_eq!(super::plugin_model(&store, Some(choice("p2", "gone"))), Some(choice("p1", "small")));
+        assert_eq!(super::plugin_model(&store, None), Some(choice("p1", "small")));
+        assert_eq!(super::plugin_model(&AiStore::default(), None), None);
+    }
+
+    /// While AI is off for plugins, a plugin is told where to turn it on, and nothing is read or sent.
+    #[tokio::test]
+    async fn a_plugin_cant_write_with_ai_until_it_is_turned_on_for_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        let err = super::plugin_write(&app, "GitHub", "Describe it", "diff").await.unwrap_err();
+        assert!(err.contains("GitHub can't write with AI") && err.contains("Use AI For") && err.contains("Plugins"), "{err}");
+        assert!(super::built_in("plugins").is_ok());
     }
 
     fn provider(kind: ProviderKind, base_url: &str) -> StoredProvider {
@@ -4429,6 +4630,7 @@ mod tests {
             models: Vec::new(),
             hidden: Vec::new(),
             limits: BTreeMap::new(),
+            contexts: BTreeMap::new(),
             last_error: Some("refused TOKEN3".into()),
         });
         settings_changed(&app, &shown);

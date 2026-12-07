@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
-pub const INTEGRATIONS: [(&str, &str, &str); 6] = [
+pub const INTEGRATIONS: [(&str, &str, &str); 7] = [
     ("git", "Git commit messages", "Writes the commit message from the files you include."),
     ("review", "Code reviews", "A Review tab in the Git Controller reviews the changes or the whole project."),
     ("pages", "Pages", "Writes or rewrites a part of a page as you edit it."),
     ("scripts", "Scripts", "Writes or changes a PowerShell script open in Files, or in the Terminal Manager."),
     ("files", "Files", "Writes or changes any other text file open in Files."),
     ("markdown", "Importing markdown files", "Suggests titles, descriptions, and navigation for imported pages."),
+    ("plugins", "Plugins", "Lets plugins set up for a project write drafts with AI, such as a pull request's description, sending what they ask about to your provider."),
 ];
 const PRIVACY: &str = "AI drafts send what you are working on to the provider you choose: the files you include in a commit or review, the page or script you are editing, or the files you import. Ollama and LM Studio keep it on this computer. The tools you use with a subscription, such as Claude Code, Codex, and GitHub Copilot, and the API and cloud providers send it to their servers. Task Proxy's variables and their values, secrets included, are never sent, but with Look at the project on, Claude Code can read any file in the project, such as a .env file or a key kept there, and send it too, as Codex, GitHub Copilot, Cursor, and Qwen Code always can. Every draft lands where you can change it before anything is saved or committed.";
 const UNSAVED: &str = "You have changes that aren't saved. Choose Save Providers to keep them. Until then they are lost when Task Proxy closes.";
@@ -66,7 +67,9 @@ impl Card {
         let models: Vec<(String, String)> = provider["models"].as_array().into_iter().flatten().map(|m| (m["name"].as_str().unwrap_or_default().to_string(), m["id"].as_str().unwrap_or_default().to_string())).collect();
         let base_url = url::Url::parse(&text("baseUrl")).ok();
         let host = base_url.as_ref().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| String::from("localhost"));
-        let vertex = regex::Regex::new(r"/projects/([^/]+)/locations/([^/]+)$").ok().and_then(|re| re.captures(&text("baseUrl")).map(|c| (c[1].to_string(), c[2].to_string())));
+        static VERTEX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"/projects/([^/]+)/locations/([^/]+)$").expect("pattern"));
+        static BEDROCK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^https://bedrock-runtime\.([^.]+)\.").expect("pattern"));
+        let vertex = VERTEX.captures(&text("baseUrl")).map(|c| (c[1].to_string(), c[2].to_string()));
         let mut card = Card {
             name: text("name"),
             reads: presets::claude_reads(&text("command")).unwrap_or(true),
@@ -75,7 +78,7 @@ impl Card {
             host: if presets::is_local_host(&host) { String::new() } else { host },
             port: String::new(),
             url: text("baseUrl"),
-            region: regex::Regex::new(r"^https://bedrock-runtime\.([^.]+)\.").ok().and_then(|re| re.captures(&text("baseUrl")).map(|c| c[1].to_string())).unwrap_or_default(),
+            region: BEDROCK.captures(&text("baseUrl")).map(|c| c[1].to_string()).unwrap_or_default(),
             project: vertex.as_ref().map(|v| v.0.clone()).unwrap_or_default(),
             location: vertex.map(|v| v.1).unwrap_or_else(|| String::from("global")),
             command: text("command"),
@@ -295,6 +298,8 @@ pub struct AiSettings {
     step_problems: HashMap<(usize, usize), String>,
     /// A step just started: its terminal, for Terminals to show.
     pub started: Option<String>,
+    /// Manage Ollama and Its Models was chosen, for Settings to show its Local Models tab.
+    pub open_local_models: bool,
     /// Instructions: every block, global and the open project's, as a row's Instructions for AI edits its own.
     pub instructions: crate::ai_instructions::Editor,
 }
@@ -333,6 +338,7 @@ impl AiSettings {
             note: None,
             step_problems: HashMap::new(),
             started: None,
+            open_local_models: false,
         }
     }
 
@@ -642,6 +648,13 @@ impl AiSettings {
                     open = Some(url);
                 }
             }
+            // Ollama on this computer: installed, started and its models pulled in Settings' Local Models tab
+            if preset.key == "ollama" && card.here {
+                ui.wrapped_label("Or install Ollama, start it, and choose models that fit this computer in Settings' Local Models tab, with nothing typed in a terminal. Models pulled there are listed here at once.");
+                if crate::widgets::icon_button(ui, "microchip", "Manage Ollama and Its Models", "info").clicked() {
+                    self.open_local_models = true;
+                }
+            }
             ui.add_space(6.0);
             // The form: each field's label in a column on the left, its control and help on the right
             dirty |= form_row(ui, "Name", |ui| {
@@ -763,11 +776,17 @@ impl AiSettings {
                 if models.is_empty() {
                     ui.wrapped_label("Each model's limits can be set once it is listed.");
                 } else {
-                    dirty |= limits_table(ui, &view, &models, &mut card.limits);
+                    dirty |= limits_table(ui, &view, &models, &card.provider["contexts"], &mut card.limits);
                 }
                 ui.wrapped_label(&format!(
                     "How long to wait for each model, and the most characters of changes, files, or a page sent to it at once: larger changes are cut down to fit, and larger reviews are done in parts. Leave one empty to use the limit suggested for that model, shown in it.{}",
-                    if local { format!(" {0} often runs a model with only 4K tokens of context. Set the model's context length to 16K or more in {0}, or send fewer characters.", preset.name) } else { String::new() }
+                    if preset.key == "ollama" {
+                        String::from(" A model's suggestion comes from its own context length once its models are listed: Task Proxy asks Ollama to run it with a context long enough for what it sends. Without it, Ollama often runs a model with only 4K tokens of context.")
+                    } else if local {
+                        format!(" {0} often runs a model with only 4K tokens of context. Set the model's context length to 16K or more in {0}, or send fewer characters.", preset.name)
+                    } else {
+                        String::new()
+                    }
                 ));
             });
             // Buttons
@@ -1057,7 +1076,7 @@ fn cells(ui: &mut Ui, widths: &[f32], mut f: impl FnMut(usize, &mut Ui)) {
 /// Limits per model as the web tab's table: Model, Seconds to wait and Most characters sent, a row a model with its
 /// suggestion under it (its values shown in the fields left empty). Narrow, each model's name goes above its fields.
 /// Whether any was changed.
-fn limits_table(ui: &mut Ui, view: &Value, models: &[(String, String)], limits: &mut BTreeMap<String, (String, String)>) -> bool {
+fn limits_table(ui: &mut Ui, view: &Value, models: &[(String, String)], contexts: &Value, limits: &mut BTreeMap<String, (String, String)>) -> bool {
     let gap = ui.theme().item_spacing.x;
     let w = ui.available_width();
     let wide = w.is_finite() && w >= SECS_W + CHARS_W + 120.0 + gap * 2.0;
@@ -1071,7 +1090,7 @@ fn limits_table(ui: &mut Ui, view: &Value, models: &[(String, String)], limits: 
     }
     let mut dirty = false;
     for (id, name) in models {
-        let (suggested, secs, chars) = presets::suggested_limits(view, id);
+        let (suggested, secs, chars) = presets::suggested_for(view, id, contexts[id.as_str()].as_u64());
         let set = limits.entry(id.clone()).or_default();
         ui.push_id(("limit", id.as_str()), |ui| {
             if !wide {
@@ -1136,6 +1155,26 @@ mod tests {
         assert_eq!(bedrock.read()["apiKey"], json!("secret"));
     }
 
+    /// An Ollama on this computer leads to the Local Models tab, and its models' suggested limits come from their own
+    /// context length when it's known.
+    #[test]
+    fn an_ollama_here_leads_to_local_models_and_its_limits_follow_each_models_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::NativeHost::default());
+        let mut settings = AiSettings::new(app, Arc::new(|| {}));
+        settings.asked = true;
+        settings.view = Some(json!({ "providers": [], "suggestions": [{ "name": "Qwen2.5", "matches": ["qwen2.5"], "timeoutSecs": 300, "maxChars": 32000 }], "fallback": { "name": "Other models", "timeoutSecs": 120, "maxChars": 40000 } }));
+        settings.cards = vec![Card::new(json!({ "id": "p1", "name": "Ollama", "kind": "openAi", "baseUrl": "http://localhost:11434/v1", "command": "", "keySet": false, "models": [{ "id": "qwen2.5-coder:7b", "name": "" }, { "id": "qwen2.5:3b", "name": "" }], "hidden": [], "limits": {}, "contexts": { "qwen2.5-coder:7b": 32768 } }), false)];
+        let settings = std::rc::Rc::new(std::cell::RefCell::new(settings));
+        let drawn = settings.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().card_ui(ui, 0));
+        harness.set_size(fabric_ui::vec2(900.0, 1600.0)).step();
+        harness.get_label("Suggested for Its own context (32K tokens, on your computer): 300 seconds, 86,016 characters.");
+        harness.get_label("Suggested for Qwen2.5: 300 seconds, 32,000 characters.");
+        harness.click(fabric_ui::Role::Button, "Manage Ollama and Its Models").step();
+        assert!(settings.borrow().open_local_models);
+    }
+
     /// A server provider added and saved lists its models, even when the settings-changed event brings the saved
     /// providers before the save's own answer (it made the new one look saved before, so its models were never asked
     /// for).
@@ -1162,6 +1201,17 @@ mod tests {
         // Asked for: still asking, or answered (here with an error, as nothing is really saved)
         let asked = settings.borrow().cards.iter().find(|c| c.provider["id"] == "p1").map(|c| c.busy || c.status.as_ref().is_some_and(|(s, _)| s.starts_with("Last call failed")));
         assert_eq!(asked, Some(true), "its models were asked for");
+    }
+
+    /// Each place AI can be turned on for, Plugins among them, has its built-in instructions and its own tab of
+    /// instructions, so its default model, instructions and switch all resolve as the others do.
+    #[test]
+    fn every_integration_offered_has_its_built_in_instructions_and_an_instructions_tab() {
+        for (key, _, _) in INTEGRATIONS {
+            assert!(taskproxy::shell_view::ai_built_in(key).is_some(), "{key}");
+            assert!(crate::ai_instructions::BLOCKS.iter().any(|block| block.0 == key), "{key}");
+        }
+        assert!(INTEGRATIONS.iter().any(|(key, label, _)| *key == "plugins" && *label == "Plugins"));
     }
 
     #[test]

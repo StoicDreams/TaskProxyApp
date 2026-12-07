@@ -24,3 +24,5 @@ taskproxy_live_*
 CLAUDE.local.md
 # Written by PowerShell/AppImageNotices.ps1 when the AppImage is built
 native/LINUX-LIBRARY-NOTICES.txt
+# What a failed Publish printed (PowerShell/Publish.ps1)
+/.logs/

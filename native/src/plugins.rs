@@ -44,6 +44,14 @@ pub fn permissions(manifest: &Value) -> Vec<String> {
         out.push(match git {
             "currentBranch" => String::from("Read the current branch"),
             "createBranch" => String::from("Create a branch when you click its button"),
+            "remotes" => String::from("Read the project's repos and their remote addresses"),
+            "commitMessage" => String::from("Add a line to your commit message when you click its button"),
+            other => other.to_string(),
+        });
+    }
+    for ai in p["ai"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out.push(match ai {
+            "write" => String::from("Send text to your AI provider, when you turn AI on for plugins"),
             other => other.to_string(),
         });
     }
@@ -943,6 +951,13 @@ mod tests {
             "Read its settings: Token",
             "Read the current branch",
             "Save its own data, and files in the open project's .taskproxy/plugins/jira folder",
+        ]);
+        let manifest = json!({ "id": "github", "permissions": { "git": ["remotes", "commitMessage"], "ai": ["write"] } });
+        assert_eq!(permissions(&manifest), vec![
+            "Read the project's repos and their remote addresses",
+            "Add a line to your commit message when you click its button",
+            "Send text to your AI provider, when you turn AI on for plugins",
+            "Save its own data, and files in the open project's .taskproxy/plugins/github folder",
         ]);
     }
 }

@@ -583,6 +583,22 @@ fn jira(r: &mut Recorder, path: &str) -> Result<(), String> {
     route(r, path)
 }
 
+/// A GitHub page, its screens the plugin's demo's (`demo::show_github`).
+fn github(r: &mut Recorder, path: &str) -> Result<(), String> {
+    crate::demo::show_github(&r.app)?;
+    route(r, path)
+}
+
+/// The reply box of the review thread on line 81 (the first after its title), scrolled into view.
+fn thread_reply(r: &mut Recorder) -> Result<Rect, String> {
+    let title = r.scroll_into_view(Role::Link, "▾ Line 81 · priya-shah")?;
+    let reply = r.harness.all(Role::MultilineTextInput).into_iter().filter(|n| n.rect.min.y > title.max.y).min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y)).ok_or("No reply box under the thread")?;
+    if reply.rect.max.y <= H as f32 - 70.0 {
+        return Ok(reply.rect);
+    }
+    r.scroll_into_view_nth(Role::MultilineTextInput, &reply.label, r.harness.all(Role::MultilineTextInput).iter().filter(|n| n.label == reply.label && n.rect.min.y < reply.rect.min.y).count())
+}
+
 /// The Task Manager open in Tools, on the dashboard.
 fn task_manager(r: &mut Recorder) -> Result<(), String> {
     route(r, "/")?;
@@ -930,6 +946,29 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to(Role::CheckBox, "qwen2.5-coder:7b")?;
         r.wait(400)
     }),
+    ("local-models", |r| {
+        // (Ollama, its models and this computer made up: a recording never asks Ollama, or shows this computer)
+        taskproxy::shell_view::testing::show_ollama(&r.app, serde_json::json!({
+            "installed": true, "running": true, "version": "0.13.1",
+            "models": [
+                { "name": "llama3.2:3b", "size": 2019393189u64, "family": "llama", "parameters": "3.2B", "quantization": "Q4_K_M", "contextLength": 131072 },
+                { "name": "qwen2.5-coder:7b", "size": 4683087332u64, "family": "qwen2", "parameters": "7.6B", "quantization": "Q4_K_M", "contextLength": 32768 }
+            ],
+            "loaded": [{ "name": "qwen2.5-coder:7b", "size": 5600000000u64, "sizeVram": 5600000000u64, "expiresAt": "2999-01-01T00:00:00Z" }],
+            "computer": { "memory": 34359738368u64, "gpus": [{ "name": "NVIDIA GeForce RTX 4070", "memory": 12884901888u64, "kind": "nvidia" }] }
+        }))?;
+        route(r, "/")?;
+        r.click(Role::Tab, "Local Models", 900)
+    }, |r| {
+        r.click(Role::Tab, "Choose a Model", 1400)?;
+        // Gemma 3 12B, the seventh model not pulled yet
+        let pull = r.scroll_into_view_nth(Role::Button, "Pull", 6)?;
+        r.wait(900)?;
+        r.move_to_point(pull.center())?;
+        r.click_here()?;
+        r.wait(3600)?;
+        r.click(Role::Tab, "Installed Models", 1800)
+    }),
     ("git-repos", |r| {
         // A workspace of three repositories, opened as the project
         let app = r.app.clone();
@@ -1107,6 +1146,81 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         let added = r.harness.all(Role::Label).into_iter().rfind(|l| l.label == "Status").ok_or("No Status row")?;
         r.move_to_point(added.rect.center())
     }),
+    ("github/issues", |r| github(r, "/plugin/github/issues"), |r| {
+        // (Over the issues, then a label added to one in place)
+        for issue in ["#12", "#18", "#21"] {
+            r.move_to(Role::Label, issue)?;
+            r.wait(400)?;
+        }
+        r.click(Role::Button, "bug ▾", 700)?;
+        r.move_to(Role::ListBoxOption, "docs")?;
+        r.wait(300)?;
+        r.click(Role::ListBoxOption, "enhancement", 900)?;
+        r.move_to(Role::Button, "bug, enhancement ▾")
+    }),
+    ("github/issue", |r| github(r, "/plugin/github/issues"), |r| {
+        // (A row opens its issue beside the list)
+        let row = r.find(Role::Label, "#12")?;
+        r.move_to_point(row.center())?;
+        r.click_here()?;
+        r.wait(1200)?;
+        r.move_to(Role::TextInput, "Branch name")?;
+        r.wait(500)?;
+        r.move_to(Role::Button, "Create branch")?;
+        r.wait(700)?;
+        r.move_to(Role::Button, "Fixes #12")
+    }),
+    ("github/pull", |r| github(r, "/plugin/github/pull?repo=lumen-labs/beacon&number=31"), |r| {
+        r.move_to(Role::Paragraph, "Files changed (2)")?;
+        r.wait(500)?;
+        r.move_to(Role::Link, "▾ Line 81 · priya-shah")?;
+        r.wait(700)?;
+        let reply = thread_reply(r)?;
+        r.move_to_point(reply.center())?;
+        r.click_here()?;
+        r.type_text("Done: 0 now means the default, 30 seconds.", 40)?;
+        r.move_to(Role::Button, "Reply")
+    }),
+    ("github/new-pull", |r| github(r, "/plugin/github/new-pull"), |r| {
+        r.type_into(Role::TextInput, "Write with AI", "Mention that bug reports name the build", 35)?;
+        r.click(Role::Button, "Write with AI", 1400)?;
+        r.find(Role::Button, "Clear the draft")?;
+        let description = r.find_starting(Role::MultilineTextInput, "Markdown.")?;
+        r.move_to_point(description.center())?;
+        r.wait(900)?;
+        r.move_to(Role::Button, "Open pull request")
+    }),
+    ("github/git-controller", |r| {
+        // On the branch of the demo's pull request, its file with review comments changed and nothing else
+        let root = taskproxy::shell_view::open_project(&r.app).map(|p| p.path).unwrap_or_default();
+        crate::demo::github_branch(std::path::Path::new(&root))?;
+        crate::demo::show_github(&r.app)?;
+        git_page(r)
+    }, |r| {
+        // (The file is shown already, the only one changed)
+        r.move_to(Role::Link, "#31 Wait up to 30 seconds for a login")?;
+        r.wait(700)?;
+        r.move_to(Role::ToggleButton, "Modify login.rs crates/auth/src")?;
+        r.wait(500)?;
+        r.move_to(Role::Link, "▾ Line 81 · priya-shah")?;
+        r.wait(600)?;
+        let reply = thread_reply(r)?;
+        r.move_to_point(reply.center())
+    }),
+    ("github/actions", |r| github(r, "/plugin/github/actions"), |r| {
+        // (A row opens its run beside the list, and Show log its failed job's log in the run's place)
+        let row = r.find_starting(Role::Label, "Wait up to 30 seconds for a login #412")?;
+        r.move_to_point(row.center())?;
+        r.click_here()?;
+        r.wait(1000)?;
+        r.click(Role::Button, "Show log", 1200)?;
+        r.find(Role::Link, "▾ Run cargo test --workspace")?;
+        r.wait(600)?;
+        r.type_into(Role::TextInput, "Search the log", "login", 80)?;
+        r.click(Role::Button, "Search", 1000)?;
+        let found = r.find_starting(Role::Paragraph, "4 lines contain 'login'")?;
+        r.move_to_point(found.center())
+    }),
     ("tools-drawer", onboarding, |r| {
         r.click(Role::Button, "Tools", 1000)?;
         for tool in ["Terminals", "Task Manager", "Variables", "Theme"] {
@@ -1206,7 +1320,7 @@ pub const VIDEOS: &[(&str, Loop, Loop)] = &[
         r.wait(400)?;
         r.type_into(Role::TextInput, "Search / Filter Icons", "database", 70)?;
         r.wait(1500)?;
-        r.click_starting(Role::ToggleButton, "database", 800)?;
+        r.click_starting(Role::Button, "database", 800)?;
         // (The Navigation Manager's Save, the second: the first is the header's)
         let save = r.scroll_into_view_nth(Role::Button, "Save", 1)?;
         r.move_to_point(save.center())?;

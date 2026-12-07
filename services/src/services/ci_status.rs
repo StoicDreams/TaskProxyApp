@@ -391,11 +391,16 @@ pub(crate) async fn get_project_ci_status(
     let mut statuses = HashMap::new();
     while let Some(done) = checks.join_next().await {
         if let Ok(Some((path, status))) = done {
+            // (Sent as each is found, so the first show without waiting for the slowest server)
+            crate::events::send(&app_handle, PROJECT_CI_STATUS, serde_json::json!({ "path": path, "status": status }));
             statuses.insert(path, status);
         }
     }
     Ok(statuses)
 }
+
+/// The event sent with each project's CI result as `get_project_ci_status` finds it: `{path, status}`.
+pub const PROJECT_CI_STATUS: &str = "project-ci-status";
 
 /// How many projects or repos are asked about at once.
 const AT_ONCE: usize = 4;

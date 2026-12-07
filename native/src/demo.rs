@@ -502,37 +502,58 @@ pub fn branch(root: &Path, name: &str) -> Result<(), String> {
     git(root, &["branch", name])
 }
 
-/// Where the Jira plugin's demo screens are: its publish script writes them into the TaskProxyPlugins checkout beside
-/// this repository (or `TASKPROXY_PLUGINS_ROOT`).
-pub fn jira_root() -> std::path::PathBuf {
+/// Where a plugin of TaskProxyPlugins is, its demo's screens in its `demo/` folder: its publish script writes them
+/// into the TaskProxyPlugins checkout beside this repository (or `TASKPROXY_PLUGINS_ROOT`).
+pub fn plugin_root(id: &str) -> std::path::PathBuf {
     match std::env::var_os("TASKPROXY_PLUGINS_ROOT") {
-        Some(root) => std::path::PathBuf::from(root).join("plugins/jira"),
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../TaskProxyPlugins/plugins/jira"),
+        Some(root) => std::path::PathBuf::from(root).join("plugins").join(id),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../TaskProxyPlugins/plugins").join(id),
     }
+}
+
+/// A file of plugin `id`'s, as JSON (`plugin.json`, or `demo/<screen>.json`).
+fn plugin_file(id: &str, name: &str) -> Result<serde_json::Value, String> {
+    let path = plugin_root(id).join(name);
+    let text = std::fs::read_to_string(&path).map_err(|err| format!("The {id} plugin's demo screens weren't found ({}: {err}). Run scripts/publish.ps1 in TaskProxyPlugins, or set TASKPROXY_PLUGINS_ROOT.", path.display()))?;
+    serde_json::from_str(&text).map_err(|err| err.to_string())
+}
+
+/// Plugin `id`'s demo screens, by the names given (each `demo/<name>.json`).
+fn plugin_screens(id: &str, names: &[&'static str]) -> Result<std::collections::HashMap<&'static str, serde_json::Value>, String> {
+    names.iter().map(|name| Ok((*name, plugin_file(id, &format!("demo/{name}.json"))?))).collect()
+}
+
+/// The branch checked out in the open project.
+fn open_branch(app: &taskproxy::app::AppCtx) -> String {
+    let path = taskproxy::shell_view::open_project(app).map(|p| p.path).unwrap_or_default();
+    Command::new("git").args(["-C", &path, "rev-parse", "--abbrev-ref", "HEAD"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+/// Shows plugin `manifest` in `app` with `render` and `action` in place of running it, listed in the catalog too.
+fn show_plugin(
+    app: &taskproxy::app::AppCtx,
+    manifest: serde_json::Value,
+    render: impl Fn(&str, &str, &serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    action: impl Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    cards: impl Fn(&taskproxy::app::AppCtx) -> Vec<serde_json::Value> + Send + Sync + 'static,
+) -> Result<(), String> {
+    let mut entry = manifest.clone();
+    for field in ["manifest", "manifestSignature", "wasm", "wasmSignature"] {
+        entry[field] = serde_json::json!("");
+    }
+    entry["apiVersion"] = serde_json::json!(1);
+    taskproxy::shell_view::testing::show_plugins(app, vec![manifest], render, action, cards, serde_json::json!([entry]))
 }
 
 /// The Jira plugin shown in `app` with its demo's screens in place of running it: its
 /// pages, its answers to the actions the loops take, and its card for a branch named for an issue.
 pub fn show_jira(app: &taskproxy::app::AppCtx) -> Result<(), String> {
-    let root = jira_root();
-    let read = |name: &str| -> Result<serde_json::Value, String> {
-        let path = root.join(name);
-        let text = std::fs::read_to_string(&path).map_err(|err| format!("The Jira demo screens weren't found ({}: {err}). Run scripts/publish.ps1 in TaskProxyPlugins, or set TASKPROXY_PLUGINS_ROOT.", path.display()))?;
-        serde_json::from_str(&text).map_err(|err| err.to_string())
-    };
-    let manifest = read("plugin.json")?;
-    let screen = |name: &str| read(&format!("demo/{name}.json"));
-    let screens: std::collections::HashMap<&str, serde_json::Value> = [
-        ("issues", screen("issues")?), ("all", screen("all")?), ("issue", screen("issue")?), ("views", screen("views")?),
-        ("editor", screen("view-editor")?), ("added", screen("view-editor-added")?), ("create", screen("create")?),
-        ("statusOptions", screen("status-options")?), ("comments", screen("comments")?), ("mentions", screen("mentions")?),
-    ]
-    .into_iter()
-    .collect();
-    let card = screen("branch-card")?;
+    let manifest = plugin_file("jira", "plugin.json")?;
+    let screens = plugin_screens("jira", &["issues", "all", "issue", "views", "view-editor", "view-editor-added", "create", "status-options", "comments", "mentions"])?;
+    let card = plugin_file("jira", "demo/branch-card.json")?;
     let render_screens = screens.clone();
     let render = move |_: &str, page: &str, params: &serde_json::Value| {
-        let name = if page == "views" && !params["edit"].is_null() { "editor" } else { page };
+        let name = if page == "views" && !params["edit"].is_null() { "view-editor" } else { page };
         render_screens.get(name).cloned().unwrap_or(serde_json::Value::Null)
     };
     let action = move |_: &str, request: &serde_json::Value| {
@@ -542,31 +563,135 @@ pub fn show_jira(app: &taskproxy::app::AppCtx) -> Result<(), String> {
             // From a list, an issue opens beside it, as split view is on until the user turns it off
             "open" => serde_json::json!({ "navigate": { "page": "issue", "params": { "key": request["params"]["key"] }, "side": page == "issues" || page == "all" } }),
             "list.search" | "list.sort" => go(page, serde_json::json!({})),
-            "cell.options" => screens["statusOptions"].clone(),
+            "cell.options" => screens["status-options"].clone(),
             "cell.comments" => screens["comments"].clone(),
             "users.suggest" => screens["mentions"].clone(),
             "views.edit" => go("views", serde_json::json!({ "edit": "1" })),
-            "draft.add" => serde_json::json!({ "ui": screens["added"] }),
+            "draft.add" => serde_json::json!({ "ui": screens["view-editor-added"] }),
             _ => serde_json::json!({}),
         }
     };
     // The branch's issue, once a branch named for it is checked out
     let cards = move |app: &taskproxy::app::AppCtx| {
-        let path = taskproxy::shell_view::open_project(app).map(|p| p.path).unwrap_or_default();
-        let branch = Command::new("git").args(["-C", &path, "rev-parse", "--abbrev-ref", "HEAD"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        if branch.starts_with("ATL-142") { vec![serde_json::json!({ "id": "jira", "name": "Jira", "card": card })] } else { Vec::new() }
+        if open_branch(app).starts_with("ATL-142") { vec![serde_json::json!({ "id": "jira", "name": "Jira", "card": card })] } else { Vec::new() }
     };
-    let mut entry = manifest.clone();
-    for field in ["manifest", "manifestSignature", "wasm", "wasmSignature"] {
-        entry[field] = serde_json::json!("");
+    show_plugin(app, manifest, render, action, cards)
+}
+
+/// The branch the GitHub plugin's demo is on, for its issue #12 and pull request #31.
+pub const GITHUB_BRANCH: &str = "12-fix-login-timeout";
+/// The file the GitHub plugin's demo has review comments on.
+pub const GITHUB_FILE: &str = "crates/auth/src/login.rs";
+
+const LOGIN_RS: &str = "use std::time::{Duration, Instant};\n\npub struct Login {\n    client: Client,\n}\n\nimpl Login {\n    pub fn start(&self, account: &Account) -> Result<Session> {\n        let timeout = Duration::from_secs(10);\n        let started = Instant::now();\n        loop {\n            match self.client.poll(account) {\n                Ok(session) => return Ok(session),\n                Err(Error::Pending) if started.elapsed() < timeout => {\n                    std::thread::sleep(POLL_INTERVAL);\n                }\n                Err(error) => return Err(error),\n            }\n        }\n    }\n}\n";
+
+/// The demo project on the GitHub plugin's demo branch (`GITHUB_BRANCH`), with `GITHUB_FILE` changed as its pull
+/// request changes it and not yet committed, and nothing else uncommitted.
+pub fn github_branch(root: &Path) -> Result<(), String> {
+    write(root, GITHUB_FILE, LOGIN_RS)?;
+    commit_all(root, "Feature: Discounts")?;
+    git(root, &["checkout", "-q", "-b", GITHUB_BRANCH])?;
+    let changed = LOGIN_RS
+        .replace("let timeout = Duration::from_secs(10);", "let timeout = self.settings.request_timeout().unwrap_or(DEFAULT_TIMEOUT);")
+        .replace("                    std::thread::sleep", "                    self.progress.tick();\n                    std::thread::sleep");
+    write(root, GITHUB_FILE, &changed)
+}
+
+/// Adds `label` to issue `number`'s labels in a list of the GitHub plugin's, or takes it off, as GitHub does when it's
+/// chosen in the list: the pill's text, and what its options and action are sent with.
+fn toggle_label(node: &mut serde_json::Value, number: &str, label: &str) {
+    match node {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(|t| t.as_str()) == Some("select") && map["action"]["id"] == "issue.labels.set" && map["action"]["params"]["number"] == number {
+                let mut current: Vec<String> = map["action"]["params"]["current"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(String::from)).collect();
+                if let Some(at) = current.iter().position(|l| l == label) {
+                    current.remove(at);
+                } else {
+                    current.push(label.to_string());
+                }
+                map.insert(String::from("text"), serde_json::json!(if current.is_empty() { String::from("No labels") } else { current.join(", ") }));
+                for key in ["action", "options"] {
+                    if let Some(params) = map.get_mut(key).and_then(|a| a.get_mut("params")) {
+                        params["current"] = serde_json::json!(current);
+                    }
+                }
+                return;
+            }
+            for value in map.values_mut() {
+                toggle_label(value, number, label);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| toggle_label(item, number, label)),
+        _ => {}
     }
-    entry["apiVersion"] = serde_json::json!(1);
-    taskproxy::shell_view::testing::show_plugins(app, vec![manifest], render, action, cards, serde_json::json!([entry]))
+}
+
+/// The GitHub plugin shown in `app` with its demo's screens in place of running it: its pages, its answers to the
+/// actions the loops take, its card for `GITHUB_BRANCH`, and its review comments on `GITHUB_FILE` (`fileNotes`).
+pub fn show_github(app: &taskproxy::app::AppCtx) -> Result<(), String> {
+    let manifest = plugin_file("github", "plugin.json")?;
+    let screens = plugin_screens("github", &[
+        "issues", "all-issues", "issue", "labels-options", "mentions", "new-issue", "pulls", "pull", "new-pull", "new-pull-drafted",
+        "actions", "run", "log", "log-search", "dispatch", "releases", "release", "new-release", "file-notes",
+    ])?;
+    let card = plugin_file("github", "demo/branch-card.json")?;
+    // (My issues as labels chosen in place change it)
+    let issues = std::sync::Arc::new(std::sync::Mutex::new(screens["issues"].clone()));
+    let (render_screens, render_issues) = (screens.clone(), issues.clone());
+    let render = move |_: &str, page: &str, params: &serde_json::Value| {
+        if page == "issues" {
+            return render_issues.lock().map(|i| i.clone()).unwrap_or_default();
+        }
+        let name = if page == "log" && params["q"].as_str().is_some_and(|q| !q.is_empty()) { "log-search" } else { page };
+        render_screens.get(name).cloned().unwrap_or(serde_json::Value::Null)
+    };
+    let action = move |_: &str, request: &serde_json::Value| {
+        // (Asked for its notes about a file shown in the Git Controller)
+        if let Some(path) = request["fileNotes"]["path"].as_str() {
+            return if path == GITHUB_FILE { screens["file-notes"].clone() } else { serde_json::Value::Null };
+        }
+        let mut params = request["params"].as_object().cloned().unwrap_or_default();
+        let to = params.remove("to").and_then(|to| to.as_str().map(String::from)).unwrap_or_default();
+        match request["action"].as_str().unwrap_or_default() {
+            "go" => serde_json::json!({ "navigate": { "page": to, "params": params } }),
+            "side" => serde_json::json!({ "navigate": { "page": to, "params": params, "side": true } }),
+            "issue.labels.options" => screens["labels-options"].clone(),
+            "issue.labels.set" => {
+                if let (Some(number), Some(label), Ok(mut issues)) = (params.get("number").and_then(|n| n.as_str()), request["form"]["value"].as_str(), issues.lock()) {
+                    toggle_label(&mut issues, number, label);
+                }
+                serde_json::json!({ "refresh": true })
+            }
+            "people.suggest" => screens["mentions"].clone(),
+            "pr.ai" => serde_json::json!({ "ui": screens["new-pull-drafted"] }),
+            "log.search" => {
+                params.insert(String::from("q"), request["form"]["q"].clone());
+                serde_json::json!({ "navigate": { "page": "log", "params": params } })
+            }
+            _ => serde_json::json!({}),
+        }
+    };
+    let cards = move |app: &taskproxy::app::AppCtx| {
+        if open_branch(app) == GITHUB_BRANCH { vec![serde_json::json!({ "id": "github", "name": "GitHub", "card": card })] } else { Vec::new() }
+    };
+    show_plugin(app, manifest, render, action, cards)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A label chosen in the GitHub demo's list is added to that issue's pill, or taken off when it has it.
+    #[test]
+    fn a_label_chosen_in_the_github_list_is_added_or_taken_off() {
+        let pill = |n: &str, current: &[&str]| serde_json::json!({ "type": "select", "text": current.join(", "), "action": { "id": "issue.labels.set", "params": { "number": n, "current": current } }, "options": { "id": "issue.labels.options", "params": { "number": n, "current": current } } });
+        let mut list = serde_json::json!({ "type": "table", "rows": [{ "cells": [pill("12", &["bug"])] }, { "cells": [pill("18", &["docs"])] }] });
+        toggle_label(&mut list, "12", "enhancement");
+        assert_eq!(list["rows"][0]["cells"][0], pill("12", &["bug", "enhancement"]));
+        assert_eq!(list["rows"][1]["cells"][0], pill("18", &["docs"]));
+        toggle_label(&mut list, "12", "bug");
+        assert_eq!(list["rows"][0]["cells"][0], pill("12", &["enhancement"]));
+    }
 
     #[test]
     fn the_demo_project_has_its_pages_and_changes_on_its_branch() {

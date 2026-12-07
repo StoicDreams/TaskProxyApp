@@ -9,10 +9,74 @@ pub type LineTokens = Vec<Vec<(u32, u16)>>;
 
 /// `code` highlighted as a file at `path` (its extension saying the language) is.
 pub fn highlight(path: &str, code: &str) -> LineTokens {
+    #[cfg(test)]
+    HIGHLIGHTED_HERE.with(|n| n.set(n.get() + 1));
     taskproxy::services::highlight::highlight_text(path, code)
         .into_iter()
         .map(|line| line.into_iter().map(|(len, class)| (len as u32, fabric_ui::widgets::code_class(class))).collect())
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many blocks `highlight` highlighted on this thread, for tests that check a screen leaves it to another.
+    pub static HIGHLIGHTED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Code blocks' tokens, highlighted off the window's thread: the first time a block is asked for its highlighting
+/// is started on the runtime's blocking threads, and the block draws plain until it's done (2026-12-06: a page's
+/// blocks highlighted as it first drew held the window for the syntaxes' loading and each block's parse).
+pub struct Highlights {
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    done: std::sync::Arc<std::sync::Mutex<Vec<Highlighted>>>,
+    kept: std::collections::HashMap<(String, String), LineTokens>,
+    asked: std::collections::HashSet<(String, String)>,
+}
+
+/// A block highlighted: its path and code, and its tokens.
+type Highlighted = ((String, String), LineTokens);
+
+/// What a block not highlighted yet draws with: plain text.
+static PLAIN: LineTokens = Vec::new();
+
+/// How many blocks' tokens are kept before they're all let go (a page's blocks, an icon's examples).
+const MOST_KEPT: usize = 256;
+
+impl Highlights {
+    pub fn new(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Highlights {
+        Highlights { wake, done: Default::default(), kept: Default::default(), asked: Default::default() }
+    }
+
+    /// `code`'s tokens as a file at `path` highlights, once they're ready (plain until then, its highlighting asked
+    /// for off the window's thread).
+    pub fn tokens(&mut self, path: &str, code: &str) -> &LineTokens {
+        let finished = self.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        self.kept.extend(finished);
+        if self.kept.len() > MOST_KEPT {
+            self.kept.clear();
+            self.asked.clear();
+        }
+        let key = (path.to_string(), code.to_string());
+        if !self.kept.contains_key(&key) && self.asked.insert(key.clone()) {
+            let (done, wake) = (self.done.clone(), self.wake.clone());
+            taskproxy::app::spawn_blocking(move || {
+                let tokens = highlight(&key.0, &key.1);
+                if let Ok(mut done) = done.lock() {
+                    done.push((key, tokens));
+                }
+                wake();
+            });
+        }
+        self.kept.get(&(path.to_string(), code.to_string())).unwrap_or(&PLAIN)
+    }
+
+    /// Whether every block asked for is highlighted.
+    #[cfg(test)]
+    pub fn ready(&mut self) -> bool {
+        let finished = self.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        self.kept.extend(finished);
+        self.asked.iter().all(|k| self.kept.contains_key(k))
+    }
 }
 
 /// The bar over a code block: `title` (none for "") and Copy at its left, named `copy_label` for a screen reader,
@@ -63,33 +127,71 @@ pub fn bar(ui: &mut Ui, title: &str, language: &str, copy_label: &str, more: imp
 /// `code` in the theme's code box under a `bar`, in the code font, coloured by `tokens` (from `highlight`), each line
 /// wrapped where it's wider than the box when `wrap` (Web UI's `pre-wrap`), or left to run on.
 pub fn lines(ui: &mut Ui, code: &str, tokens: &LineTokens, wrap: bool) {
-    let theme = ui.theme().clone();
-    let code_theme = theme.code.clone();
-    let font = theme.code_font;
+    let code_theme = ui.theme().code.clone();
+    let font = ui.theme().code_font;
+    // (Its lines are made once for the code, its tokens and the theme's colours, not every frame)
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (code, tokens, wrap, font).hash(&mut h);
+        for c in std::iter::once(&code_theme.text).chain(&code_theme.palette) {
+            c.0.map(f32::to_bits).hash(&mut h);
+        }
+        h.finish()
+    };
+    let made = MADE.with(|made| {
+        let mut made = made.borrow_mut();
+        if made.len() > MOST_KEPT {
+            made.clear();
+        }
+        made.entry(key).or_insert_with(|| std::rc::Rc::new(rich_lines(code, tokens, wrap, &code_theme, font))).clone()
+    });
     ui.frame(code_theme.bg, 10.0, |ui| {
-        let all: Vec<&str> = if code.is_empty() { vec![""] } else { code.lines().collect() };
-        for (n, line) in all.into_iter().enumerate() {
-            let mut rich = fabric_ui::widgets::RichText::new();
-            if !wrap {
-                rich = rich.no_wrap();
-            }
-            let utf16: Vec<u16> = line.encode_utf16().collect();
-            let mut at = 0usize;
-            for (len, class) in tokens.get(n).into_iter().flatten() {
-                let end = (at + *len as usize).min(utf16.len());
-                let color = if *class == 0 { code_theme.text } else { code_theme.palette.get(*class as usize - 1).copied().unwrap_or(code_theme.text) };
-                rich = rich.text(String::from_utf16_lossy(&utf16[at..end])).color(color).font(font);
-                at = end;
-            }
-            if at < utf16.len() {
-                rich = rich.text(String::from_utf16_lossy(&utf16[at..])).color(code_theme.text).font(font);
-            }
-            if line.is_empty() {
-                rich = rich.text(" ").font(font);
-            }
-            ui.rich_label(&rich);
+        for rich in made.iter() {
+            ui.rich_label(rich);
         }
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many code blocks' lines were made on this thread, for tests that check it's not every frame.
+    pub static LINES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Code blocks' lines as drawn, by what they're made from.
+    static MADE: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Vec<fabric_ui::widgets::RichText>>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// `code`'s lines, each coloured by its `tokens` in `font`.
+fn rich_lines(code: &str, tokens: &LineTokens, wrap: bool, code_theme: &fabric_ui::widgets::CodeTheme, font: fabric_ui::FontId) -> Vec<fabric_ui::widgets::RichText> {
+    #[cfg(test)]
+    LINES_MADE.with(|n| n.set(n.get() + 1));
+    let all: Vec<&str> = if code.is_empty() { vec![""] } else { code.lines().collect() };
+    let mut out = Vec::with_capacity(all.len());
+    for (n, line) in all.into_iter().enumerate() {
+        let mut rich = fabric_ui::widgets::RichText::new();
+        if !wrap {
+            rich = rich.no_wrap();
+        }
+        let utf16: Vec<u16> = line.encode_utf16().collect();
+        let mut at = 0usize;
+        for (len, class) in tokens.get(n).into_iter().flatten() {
+            let end = (at + *len as usize).min(utf16.len());
+            let color = if *class == 0 { code_theme.text } else { code_theme.palette.get(*class as usize - 1).copied().unwrap_or(code_theme.text) };
+            rich = rich.text(String::from_utf16_lossy(&utf16[at..end])).color(color).font(font);
+            at = end;
+        }
+        if at < utf16.len() {
+            rich = rich.text(String::from_utf16_lossy(&utf16[at..])).color(code_theme.text).font(font);
+        }
+        if line.is_empty() {
+            rich = rich.text(" ").font(font);
+        }
+        out.push(rich);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -109,6 +211,10 @@ mod tests {
             0,
         );
         h.step();
+        let made = LINES_MADE.with(|n| n.get());
+        h.step();
+        h.step();
+        assert_eq!(LINES_MADE.with(|n| n.get()), made, "its lines are made once, not every frame");
         assert!(h.query(Role::Label, "Icon Code").is_some());
         h.click(Role::Button, "Copy Icon Code").step();
         assert_eq!(*h.state(), 1);

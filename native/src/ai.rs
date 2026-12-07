@@ -5,56 +5,21 @@
 
 use serde_json::Value;
 use taskproxy::app::AppCtx;
-use taskproxy::shell_view::{app_value, project_value};
-
-fn has(text: &Value) -> bool {
-    text.as_str().is_some_and(|text| !text.trim().is_empty())
-}
 
 /// Whether the integration is turned on in Settings.
 pub fn is_on(app: &AppCtx, integration: &str) -> bool {
-    app_value(app, "app-ai-integrations")[integration]
-        .as_bool()
-        .unwrap_or(false)
-}
-
-fn project_ai(app: &AppCtx) -> Value {
-    project_value(app, "_ai")
-        .map(|(_, ai)| ai)
-        .unwrap_or(Value::Null)
+    taskproxy::shell_view::ai_is_on(app, integration)
 }
 
 /// The instructions sent after the built-in ones: the shared ones, then the integration's. For each, the project's
 /// own are used when it has any, in place of the global ones.
 pub fn instructions_for(app: &AppCtx, integration: &str) -> Vec<String> {
-    let global = app_value(app, "app-ai-instructions");
-    let project = project_ai(app)["instructions"].clone();
-    ["shared", integration]
-        .iter()
-        .filter_map(|block| {
-            let text = if has(&project[block]) {
-                &project[block]
-            } else {
-                &global[block]
-            };
-            has(text).then(|| text.as_str().unwrap_or_default().to_string())
-        })
-        .collect()
+    taskproxy::shell_view::ai_instructions_for(app, integration)
 }
 
 /// The model an integration starts on: the project's for it, the project's default, then the same globally.
 pub fn default_model(app: &AppCtx, integration: &str) -> Option<Value> {
-    let global = app_value(app, "app-ai-models");
-    let project = project_ai(app)["models"].clone();
-    [
-        &project[integration],
-        &project["default"],
-        &global[integration],
-        &global["default"],
-    ]
-    .into_iter()
-    .find(|model| has(&model["provider"]) && has(&model["model"]))
-    .cloned()
+    taskproxy::shell_view::ai_default_model(app, integration)
 }
 
 /// A model to write with: its provider and the model's id, and what the picker shows.
@@ -150,7 +115,7 @@ mod tests {
                 json!({ "patch": { "set": { key: value } }, "screen": "test" }),
             )
         } else {
-            let id = project_value(app, key).unwrap().0;
+            let id = taskproxy::shell_view::project_value(app, key).unwrap().0;
             (
                 "patch_project_data",
                 json!({ "id": id, "patch": { "set": { key: value } }, "screen": "test" }),

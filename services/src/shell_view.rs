@@ -230,6 +230,45 @@ pub fn ai_built_in(block: &str) -> Option<&'static str> {
     crate::services::ai::INTEGRATIONS.iter().find(|(name, _)| *name == block).map(|(_, text)| *text)
 }
 
+fn has_text(text: &Value) -> bool {
+    text.as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
+fn project_ai(app: &AppCtx) -> Value {
+    project_value(app, "_ai").map(|(_, ai)| ai).unwrap_or(Value::Null)
+}
+
+/// Whether an AI integration (`git`, `pages`, `plugins`, ...) is turned on in Settings' Use AI For
+/// (`app-ai-integrations`).
+pub fn ai_is_on(app: &AppCtx, integration: &str) -> bool {
+    app_value(app, "app-ai-integrations")[integration].as_bool().unwrap_or(false)
+}
+
+/// The instructions sent after the built-in ones: the shared ones, then the integration's. For each, the project's own
+/// (`_ai.instructions`) are used when it has any, in place of the global ones (`app-ai-instructions`).
+pub fn ai_instructions_for(app: &AppCtx, integration: &str) -> Vec<String> {
+    let global = app_value(app, "app-ai-instructions");
+    let project = project_ai(app)["instructions"].clone();
+    ["shared", integration]
+        .iter()
+        .filter_map(|block| {
+            let text = if has_text(&project[block]) { &project[block] } else { &global[block] };
+            has_text(text).then(|| text.as_str().unwrap_or_default().to_string())
+        })
+        .collect()
+}
+
+/// The model an integration starts on, as `{provider, model}`: the project's for it, the project's default, then the
+/// same globally (`_ai.models`, `app-ai-models`).
+pub fn ai_default_model(app: &AppCtx, integration: &str) -> Option<Value> {
+    let global = app_value(app, "app-ai-models");
+    let project = project_ai(app)["models"].clone();
+    [&project[integration], &project["default"], &global[integration], &global["default"]]
+        .into_iter()
+        .find(|model| has_text(&model["provider"]) && has_text(&model["model"]))
+        .cloned()
+}
+
 /// The values of the open project's variables and of the global ones, for a page's `{PLACEHOLDERS}`: each scope's
 /// only while it's switched on (`app-env-project-enabled`, `app-env-global-enabled`, on unless set off).
 pub fn variable_values(app: &AppCtx) -> (HashMap<String, Value>, HashMap<String, Value>) {
@@ -369,6 +408,15 @@ pub mod testing {
     /// computer included): for the native app's recordings.
     pub fn show_models(app: &AppCtx, models: &[&str]) -> Result<(), String> {
         crate::services::ai::show_models(app.state(), models)
+    }
+
+    /// Shows `shown` as Ollama and this computer in `app` from now on, in place of asking either: whether it's
+    /// `installed` and `running`, its `version`, `models` (`ollama_models`' form), `loaded` (`ollama_loaded`'s) and
+    /// `computer` (`{ memory, gpus: [{ name, memory, kind }] }`). Pulls then play their progress, and deletes and
+    /// unloads change only what's shown: for the native app's recordings, which must never reach Ollama or show this
+    /// computer.
+    pub fn show_ollama(app: &AppCtx, shown: serde_json::Value) -> Result<(), String> {
+        crate::services::ollama::show_as(app.state(), shown)
     }
 
     /// Plays MyFi (api.myfi.ws) for the whole process from now on, signed in as `name` or signed out: the account

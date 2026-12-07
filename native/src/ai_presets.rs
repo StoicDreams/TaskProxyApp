@@ -257,7 +257,8 @@ pub fn preset(key: &str) -> Option<&'static Preset> {
 
 /// Whether Claude Code's command, as this tab writes it, may look at the project; None when typed some other way.
 pub fn claude_reads(command: &str) -> Option<bool> {
-    let re = regex::Regex::new(r#"^claude\s+-p\s+--setting-sources\s+user\s+--strict-mcp-config\s+--permission-mode\s+default\s+--model\s+\{model\}\s+--tools\s+"(Read,Grep,Glob|)"$"#).ok()?;
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^claude\s+-p\s+--setting-sources\s+user\s+--strict-mcp-config\s+--permission-mode\s+default\s+--model\s+\{model\}\s+--tools\s+"(Read,Grep,Glob|)"$"#).expect("pattern"));
+    let re = &*RE;
     re.captures(command.trim()).map(|c| !c[1].is_empty())
 }
 
@@ -290,7 +291,9 @@ pub fn port_of(typed: &str, usual: u16) -> Result<u16, String> {
 /// a scheme, a port or a path, as when an address is pasted. A bare IPv6 address is bracketed.
 pub fn other_server(typed: &str, port: u16) -> Result<String, String> {
     let text = typed.trim();
-    let scheme = regex::Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://").expect("pattern");
+    static SCHEME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://").expect("pattern"));
+    static PORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:\[[^\]]*\]|[^:]*):(\d+)$").expect("pattern"));
+    let scheme = &*SCHEME;
     let rest = scheme.replace(text, "");
     let mut host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_string();
     if host.is_empty() {
@@ -305,7 +308,7 @@ pub fn other_server(typed: &str, port: u16) -> Result<String, String> {
     if !url.username().is_empty() || url.password().is_some() || name.is_empty() {
         return Err(not_one());
     }
-    let typed_port = regex::Regex::new(r"^(?:\[[^\]]*\]|[^:]*):(\d+)$").expect("pattern").captures(&host).map(|c| c[1].to_string());
+    let typed_port = PORT.captures(&host).map(|c| c[1].to_string());
     if let Some(typed_port) = typed_port
         && typed_port.parse::<u32>().ok() != Some(u32::from(port))
     {
@@ -325,10 +328,12 @@ pub fn azure_url(typed: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err(String::from("Type the endpoint from the resource's Keys and Endpoint page."));
     }
-    if regex::Regex::new(r"(?i)^[a-z0-9][a-z0-9-]*$").expect("pattern").is_match(text) {
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^[a-z0-9][a-z0-9-]*$").expect("pattern"));
+    static SCHEME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^[a-z]+://").expect("pattern"));
+    if NAME.is_match(text) {
         return Ok(format!("https://{}.openai.azure.com/openai/v1", text.to_lowercase()));
     }
-    let full = if regex::Regex::new(r"(?i)^[a-z]+://").expect("pattern").is_match(text) { text.to_string() } else { format!("https://{text}") };
+    let full = if SCHEME.is_match(text) { text.to_string() } else { format!("https://{text}") };
     match url::Url::parse(&full) {
         Ok(url) if url.scheme() == "https" && url.host_str().is_some_and(is_azure_host) => Ok(format!("https://{}/openai/v1", url.host_str().unwrap_or_default())),
         _ => Err(format!("\"{text}\" isn't an Azure endpoint. It looks like https://my-resource.openai.azure.com/.")),
@@ -338,7 +343,8 @@ pub fn azure_url(typed: &str) -> Result<String, String> {
 /// An AWS region as Bedrock's runtime address.
 pub fn bedrock_url(typed: &str) -> Result<String, String> {
     let region = typed.trim().to_lowercase();
-    if !regex::Regex::new(r"^[a-z]{2}(-[a-z]+)+-\d$").expect("pattern").is_match(&region) {
+    static REGION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-z]{2}(-[a-z]+)+-\d$").expect("pattern"));
+    if !REGION.is_match(&region) {
         return Err(if region.is_empty() {
             String::from("Type the AWS region your key is for, such as us-east-1.")
         } else {
@@ -353,14 +359,16 @@ pub fn vertex_url(project: &str, location: &str) -> Result<String, String> {
     let id = project.trim().to_lowercase();
     let typed = location.trim().to_lowercase();
     let place = if typed.is_empty() { "global" } else { typed.as_str() };
-    if !regex::Regex::new(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$").expect("pattern").is_match(&id) {
+    static ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$").expect("pattern"));
+    static PLACE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-z0-9-]+$").expect("pattern"));
+    if !ID.is_match(&id) {
         return Err(if id.is_empty() {
             String::from("Type your Google Cloud project ID.")
         } else {
             format!("\"{id}\" isn't a Google Cloud project ID. A project ID is 6 to 30 lowercase letters, digits, and hyphens.")
         });
     }
-    if !regex::Regex::new(r"^[a-z0-9-]+$").expect("pattern").is_match(place) {
+    if !PLACE.is_match(place) {
         return Err(format!("\"{place}\" isn't a location. Use global, or a region such as us-central1."));
     }
     let host = if place == "global" { String::from("aiplatform.googleapis.com") } else { format!("{place}-aiplatform.googleapis.com") };
@@ -413,6 +421,15 @@ pub fn suggested_limits(view: &Value, model: &str) -> (String, u64, u64) {
         chosen["timeoutSecs"].as_u64().unwrap_or(120),
         chosen["maxChars"].as_u64().unwrap_or(40000),
     )
+}
+
+/// The limits suggested for a model with what its provider says of its context: a model on Ollama whose context
+/// length is known is suggested limits from it (`taskproxy::services::ollama`), others as `suggested_limits`.
+pub fn suggested_for(view: &Value, model: &str, context: Option<u64>) -> (String, u64, u64) {
+    match context {
+        Some(tokens) => taskproxy::services::ollama::suggestion_for_context(tokens),
+        None => suggested_limits(view, model),
+    }
 }
 
 /// A limit typed in, as a whole number, or None when empty or not a positive number (its suggestion).
@@ -489,6 +506,9 @@ mod tests {
         let view = json!({ "suggestions": [{ "matches": ["claude"], "name": "Claude", "timeoutSecs": 300, "maxChars": 400000 }], "fallback": { "name": "Other models", "timeoutSecs": 120, "maxChars": 40000 } });
         assert_eq!(suggested_limits(&view, "Claude-Opus").1, 300);
         assert_eq!(suggested_limits(&view, "llama").0, "Other models");
+        let own = suggested_for(&view, "qwen2.5-coder:7b", Some(32768));
+        assert_eq!((own.0.as_str(), own.2), ("Its own context (32K tokens, on your computer)", (32768 - 4096) * 3));
+        assert_eq!(suggested_for(&view, "llama", None).0, "Other models");
         assert_eq!(limit_of(" 90.4 "), Some(90));
         assert_eq!(limit_of("-1"), None);
         assert_eq!(limit_of(""), None);

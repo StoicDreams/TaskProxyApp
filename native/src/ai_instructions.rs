@@ -22,7 +22,7 @@ use taskproxy::shell_view::{app_value, open_project, project_value, project_vari
 /// The book button's name and tooltip, and its dialog's title.
 pub const LABEL: &str = "Instructions for AI";
 /// The instruction blocks: the tab's name, what it's for, and what's shown in an empty box.
-pub const BLOCKS: [(&str, &str, &str, &str); 7] = [
+pub const BLOCKS: [(&str, &str, &str, &str); 8] = [
     ("shared", "Shared", "Sent with every AI request, before the instructions for what is being written. Such as how you like things written, or what to avoid. A project's own replaces the global one there.", "For example: Write in plain English, and keep it short."),
     ("git", "Commit Messages", "Sent when writing a commit message, such as the form your messages take.", "For example: Start each change on its own line with Feature: or Bug:."),
     ("review", "Code Reviews", "Sent with every code review, such as your rules for code and what matters most to you.", "For example: Check that every public function has a doc comment."),
@@ -30,6 +30,7 @@ pub const BLOCKS: [(&str, &str, &str, &str); 7] = [
     ("scripts", "Scripts", "Sent when writing a script, such as tools to use or rules your scripts follow.", "For example: Use Write-Host for progress messages, and stop on the first error."),
     ("files", "Files", "Sent when writing a file open in Files, such as the style your code and docs follow.", "For example: Keep the file's existing style, and leave lines you weren't asked to change alone."),
     ("markdown", "Markdown Import", "Sent when suggesting titles, descriptions, and navigation for imported markdown files.", "For example: Keep titles under five words."),
+    ("plugins", "Plugins", "Sent when a plugin writes with AI, such as a pull request's description.", "For example: Describe pull requests for reviewers, with the reason first."),
 ];
 pub const SAVE_DELAY: Duration = Duration::from_millis(400);
 

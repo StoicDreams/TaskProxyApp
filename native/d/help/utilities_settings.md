@@ -31,4 +31,15 @@
         - **What is sent**: What you are working on, with the instructions: the included files' changes, or the whole project for a project review; the page or script being edited; or the files being imported. Ollama and LM Studio keep it on this computer. The subscription tools, the API providers, and the cloud providers send it to their servers. Codex, GitHub Copilot, Cursor, and Qwen Code can also read files in the project, as Claude Code can with Look at the project on, and send what they read.
         </webui-page-segment>
     </webui-content>
+
+    <webui-button slot="tabs">Local Models</webui-button>
+    <webui-content slot="content" nodetach>
+        <webui-page-segment>
+        - **Ollama**: Settings' **Local Models** tab runs AI drafts on this computer with Ollama, free, with nothing you send leaving it. Its **Ollama** tab says whether Ollama is installed and running, and its version. Install or update it with the step shown, whose **Run** button runs it in the Terminal Manager, then **Check Again**. **Start Ollama** starts it when it's installed but not running.
+        - **Keep a model loaded**: How long a model stays in memory after its last request. Longer answers sooner the next time; shorter frees the memory for other programs. **Loaded now** lists the models in memory, how much they take and how much of it is graphics memory, with **Unload**.
+        - **Choose a Model**: Models chosen for commit messages, reviews and page drafts, each saying whether it fits your graphics memory (quick), will run on the CPU (slowly), or is too large for this computer, from its memory and graphics cards. **Pull** downloads one, with its progress and **Cancel**; pulling it again carries on from where it stopped.
+        - **Installed Models**: Each model pulled, with its family, parameters, quantization, context length and size, and the disk they use together. **Pull Again** gets a model's newest version when there is one, downloading only what changed. **Delete** asks first. Any model in Ollama's library, or on Hugging Face, can be pulled by its name.
+        - **Using them**: Add Ollama as a provider on the **AI** tab (**Open AI Settings**). Models pulled or deleted here are offered, or not, at once wherever you choose a model, and each one's suggested limits come from its own context length.
+        </webui-page-segment>
+    </webui-content>
 </webui-tabs>

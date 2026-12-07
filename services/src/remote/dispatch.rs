@@ -197,6 +197,10 @@ pub(crate) fn check_host_action(caller: &Caller, action: &Value) -> Result<(), S
     if kind == "openUrl" {
         return Err(String::from("Open the link in this browser."));
     }
+    // (Adding a line to a commit message is writing it, as Work may, not committing)
+    if kind == "git.commitMessage" {
+        return Ok(());
+    }
     if kind.starts_with("git.") && caller.level < Level::Commit {
         return Err(String::from(
             "This browser can't change git. Raise it to Commit in Task Proxy's settings on the computer.",
@@ -374,6 +378,7 @@ mod tests {
         "plugin_catalog",
         "plugin_render",
         "plugin_branch_info",
+        "plugin_file_notes",
         "plugin_notifications",
         "plugin_settings",
         "myfi_account",
@@ -430,6 +435,11 @@ mod tests {
         "git_restore_all",
         "language_installed",
         "language_catalog",
+        "ollama_status",
+        "ollama_models",
+        "ollama_loaded",
+        "ollama_catalog",
+        "ollama_pulls",
         "lsp_open",
         "lsp_change",
         "lsp_close",
@@ -472,6 +482,9 @@ mod tests {
         assert!(check_host_action(&caller(Level::Commit), &branch).is_ok());
         let link = serde_json::json!({ "type": "openUrl", "url": "https://example.com" });
         assert!(check_host_action(&caller(Level::Commit), &link).is_err());
+        // A line added to the commit message only writes the message, as Work may
+        let line = serde_json::json!({ "type": "git.commitMessage", "text": "Fixes #12" });
+        assert!(check_host_action(&caller(Level::Work), &line).is_ok());
     }
 
     #[test]
