@@ -731,10 +731,4 @@ mod tests {
             "Direct (internet)"
         );
     }
-
-    #[test]
-    fn this_computer_has_an_address_to_offer() {
-        // CI machines and desktops have at least one network interface; none of them is loopback.
-        assert!(local_addresses().iter().all(|addr| !addr.is_loopback()));
-    }
 }

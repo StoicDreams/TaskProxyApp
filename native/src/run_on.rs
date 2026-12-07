@@ -170,7 +170,7 @@ mod tests {
 
     fn app() -> (AppCtx, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         (app, dir)
     }
 

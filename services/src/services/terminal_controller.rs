@@ -1,10 +1,8 @@
 use crate::prelude::*;
 use crate::services::runs::{self, RunRequest, RunTarget};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use crate::os::{Os, PtyStarted, Spec, StartEnv, TerminalSize};
 use std::io::{Read, Write};
-use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command as AsyncCommand;
 use tokio::sync::{mpsc, oneshot};
 
 /// Output is sent to the UI in batches, so chatty scripts do not flood it with events.
@@ -22,8 +20,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SEPARATE_WINDOW_CLEANUP_DELAY: Duration = Duration::from_secs(30);
 const TEMP_SCRIPT_DIR: &str = "script-tmp";
 
-static PWSH_EXECUTABLE: Mutex<Option<String>> = Mutex::new(None);
-
 pub(crate) struct RunningScript {
     kill: Option<oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<()>,
@@ -34,7 +30,7 @@ pub(crate) struct RunningScript {
 /// The pseudo-terminal's side of a running script. Both are dropped when the script ends, which on
 /// Windows is what lets the last of its output be read.
 struct PtyControl {
-    master: std::sync::Mutex<Option<Box<dyn MasterPty + Send>>>,
+    master: std::sync::Mutex<Option<Box<dyn crate::os::Terminal>>>,
     writer: std::sync::Mutex<Option<Box<dyn Write + Send>>>,
 }
 
@@ -97,66 +93,26 @@ pub(crate) struct PowerShellStatus {
     pub instructions: String,
 }
 
-/// Find PowerShell, remembering a positive result because each check starts a new process.
-pub(crate) fn resolve_pwsh() -> (bool, String) {
-    if let Ok(cached) = PWSH_EXECUTABLE.lock()
-        && let Some(executable) = cached.as_ref()
-    {
-        return (true, executable.clone());
+/// Finds PowerShell: whether it's installed, and its program. This computer remembers it once found, since each look
+/// starts programs.
+pub(crate) fn resolve_pwsh(os: &dyn Os) -> (bool, String) {
+    match os.find_pwsh() {
+        Some(program) => (true, program),
+        None => (false, String::new()),
     }
-    let result = is_pwsh_installed();
-    if result.0
-        && let Ok(mut cached) = PWSH_EXECUTABLE.lock()
-    {
-        *cached = Some(result.1.clone());
-    }
-    result
 }
 
-pub(crate) fn is_pwsh_installed() -> (bool, String) {
-    let mut candidates = vec!["pwsh"];
-    #[cfg(not(target_os = "windows"))]
-    {
-        candidates.extend(vec![
-            "/opt/homebrew/bin/pwsh",
-            "/usr/local/bin/pwsh",
-            "/usr/bin/pwsh",
-            "/snap/bin/pwsh",
-        ]);
-    }
-    candidates.extend(vec!["powershell"]);
-    for cmd in candidates {
-        if create_command(cmd)
-            .arg("-v")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return (true, cmd.to_string());
-        }
-    }
-    (false, "".to_string())
+/// How long `which` may take.
+const WHICH_LIMIT: Duration = Duration::from_secs(10);
+
+fn is_command_available(os: &dyn Os, cmd: &str) -> bool {
+    let program = if cfg!(windows) { "where" } else { "which" };
+    os.run(&Spec::new(program).arg(cmd), Some(WHICH_LIMIT))
+        .is_ok_and(|ran| ran.success())
 }
 
-fn is_command_available(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    let program = "where";
-    #[cfg(not(target_os = "windows"))]
-    let program = "which";
-    create_command(program)
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-fn get_install_info() -> (bool, String, String) {
-    install_info(is_command_available)
+fn get_install_info(os: &dyn Os) -> (bool, String, String) {
+    install_info(|cmd| is_command_available(os, cmd))
 }
 
 /// Whether PowerShell can be installed automatically, the command that does it, and instructions,
@@ -196,9 +152,10 @@ fn install_info(is_command_available: impl Fn(&str) -> bool) -> (bool, String, S
     }
 }
 
-pub(crate) async fn get_powershell_status() -> Result<PowerShellStatus, String> {
+pub(crate) async fn get_powershell_status(app: &AppCtx) -> Result<PowerShellStatus, String> {
+    let os = crate::os::of(app);
     let ((installed, executable), (can_auto_install, install_command, instructions)) =
-        task::spawn_blocking(|| (resolve_pwsh(), get_install_info()))
+        task::spawn_blocking(move || (resolve_pwsh(os.as_ref()), get_install_info(os.as_ref())))
             .await
             .map_err(|e| e.to_string())?;
     Ok(PowerShellStatus {
@@ -210,10 +167,13 @@ pub(crate) async fn get_powershell_status() -> Result<PowerShellStatus, String> 
     })
 }
 
-pub(crate) async fn auto_install_powershell() -> Result<String, String> {
-    let (can_auto_install, command, _) = task::spawn_blocking(get_install_info)
-        .await
-        .map_err(|e| e.to_string())?;
+pub(crate) async fn auto_install_powershell(app: &AppCtx) -> Result<String, String> {
+    let os = crate::os::of(app);
+    let looking = os.clone();
+    let (can_auto_install, command, _) =
+        task::spawn_blocking(move || get_install_info(looking.as_ref()))
+            .await
+            .map_err(|e| e.to_string())?;
     if !can_auto_install || command.is_empty() {
         return Err("Auto-installation is not supported on this system.".into());
     }
@@ -222,15 +182,12 @@ pub(crate) async fn auto_install_powershell() -> Result<String, String> {
         let (prog, args) = ("cmd", vec!["/c", &command]);
         #[cfg(not(target_os = "windows"))]
         let (prog, args) = ("sh", vec!["-c", &command]);
-        create_command(prog)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
+        os.run(&Spec::new(prog).args(args), None)
             .map_err(|e| format!("Failed to run install command: {}", e))
     })
     .await
     .map_err(|e| e.to_string())??;
-    if result.status.success() {
+    if result.success() {
         Ok("PowerShell installed successfully. Please refresh the Terminal Manager.".to_string())
     } else {
         Err(format!(
@@ -484,82 +441,35 @@ async fn emit_output(
     .await;
 }
 
-fn pty_size(cols: Option<u16>, rows: Option<u16>) -> PtySize {
-    PtySize {
+fn pty_size(cols: Option<u16>, rows: Option<u16>) -> TerminalSize {
+    TerminalSize {
         cols: cols.filter(|c| *c > 0).unwrap_or(DEFAULT_COLUMNS),
         rows: rows.filter(|r| *r > 0).unwrap_or(DEFAULT_ROWS),
-        pixel_width: 0,
-        pixel_height: 0,
     }
 }
 
-/// The pseudo-terminal pieces of a newly started script.
-struct PtyProcess {
-    child: Box<dyn portable_pty::Child + Send + Sync>,
-    reader: Box<dyn Read + Send>,
-    control: Arc<PtyControl>,
-}
-
-/// Starts a program in a pseudo-terminal, so it behaves as it would in a terminal window.
-fn spawn_in_pty(
+/// A script's program in a pseudo-terminal, so it behaves as it would in a terminal window: with the computer's own
+/// environment rather than an AppImage's, so the script's tools load their own libraries, then a terminal's, then
+/// `env` (the user's, with the script's own), which wins.
+fn pty_spec(
+    os: &dyn Os,
     program: &str,
     args: &[String],
     working_dir: &Path,
-    size: PtySize,
     env: &[(String, String)],
-) -> Result<PtyProcess, String> {
-    let pair = native_pty_system()
-        .openpty(size)
-        .map_err(|e| format!("Failed to open a terminal: {}", e))?;
-    // The script leads the terminal's session, so when it ends every program it started there is sent a
-    // hangup, which closes terminal windows it opened. In a terminal window the shell leads the session
-    // instead, so ignore the hangup, as programs the script starts inherit that.
-    #[cfg(unix)]
-    let mut cmd = {
-        let mut cmd = CommandBuilder::new("/bin/sh");
-        cmd.args(["-c", "trap '' HUP; exec \"$0\" \"$@\"", program]);
-        cmd
-    };
-    #[cfg(not(unix))]
-    let mut cmd = CommandBuilder::new(program);
-    cmd.args(args);
-    cmd.cwd(working_dir);
-    // The computer's own environment, not an AppImage's, so the script's tools load their own libraries. First, so
-    // the script's own, with the user's PATH, wins.
-    for (name, value) in host_env() {
-        match value {
-            Some(value) => cmd.env(name, value),
-            None => cmd.env_remove(name),
-        }
-    }
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
-    for (name, value) in env {
-        cmd.env(name, value);
-    }
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| format!("Failed to start in a terminal: {}", e))?;
-    // The script holds its own end now. Keeping this one would stop the output from ever ending.
-    drop(pair.slave);
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| format!("Failed to read the terminal: {}", e))?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| format!("Failed to write to the terminal: {}", e))?;
-    Ok(PtyProcess {
-        child,
-        reader,
-        control: Arc::new(PtyControl {
-            master: std::sync::Mutex::new(Some(pair.master)),
-            writer: std::sync::Mutex::new(Some(writer)),
-        }),
-    })
+) -> Spec {
+    Spec::new(program)
+        .args(args.iter().cloned())
+        .cwd(working_dir)
+        .start_env(StartEnv::Own)
+        .envs(os.host_env())
+        .envs(env.iter().map(|(name, value)| (name.clone(), Some(value.clone()))))
+        // Last: the script writes to Task Proxy's terminal, whatever terminal the user's session names (with
+        // `TERM=xterm`, PowerShell writes DarkGray as black)
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
 }
+
 
 fn temp_script_dir(app_handle: &AppCtx) -> Result<PathBuf, String> {
     let dir = app_handle
@@ -599,23 +509,13 @@ pub(crate) fn remove_stale_temp_scripts(app_handle: &AppCtx) {
 }
 
 /// Text as a POSIX shell single-quoted word, in which the shell expands nothing.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// Text as an AppleScript string literal.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn applescript_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// The name and value pairs of an environment, for a command that takes them as borrowed strings. macOS opens
-/// scripts in Terminal, which starts its own shell, so only the other systems use this.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn env_pairs(env: &[(String, String)]) -> impl Iterator<Item = (&str, &str)> {
-    env.iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
 }
 
 // Each comes from the command or from app state, so they cannot be grouped.
@@ -633,14 +533,16 @@ pub(crate) async fn spawn_script(
     // The user's environment as a new session would have it, read now: PowerShell runs with -NoProfile, and Task
     // Proxy's own was fixed when the desktop session began, so tools installed since (by another script, too) weren't
     // found.
-    let env = &user_script_env(env).await;
+    let os = crate::os::of(app_handle);
+    let env = &user_script_env(&os, env).await;
     let terminal_id = request.terminal_id.clone();
     let script_content = &request.script_content;
     let args = request.args.clone();
     let in_separate_window = request.in_separate_window;
     let (cols, rows) = (request.cols, request.rows);
     // Dynamic PowerShell Resolution
-    let (installed, executable) = task::spawn_blocking(resolve_pwsh)
+    let looking = os.clone();
+    let (installed, executable) = task::spawn_blocking(move || resolve_pwsh(looking.as_ref()))
         .await
         .map_err(|e| e.to_string())?;
     if !installed {
@@ -699,93 +601,31 @@ pub(crate) async fn spawn_script(
         temp_path
     };
     if in_separate_window {
-        // Only Linux reads it before setting it, when no terminal program was found; the others always set it.
-        #[cfg_attr(not(target_os = "linux"), allow(unused_assignments))]
-        let mut child_opt = None;
-        #[cfg(target_os = "windows")]
-        {
+        let pwsh_args = || {
+            let mut list: Vec<String> = ["-NoExit", "-ExecutionPolicy", "Bypass", "-File"]
+                .map(String::from)
+                .to_vec();
+            list.push(script_path.to_string_lossy().into_owned());
+            list.extend(args.iter().cloned());
+            list
+        };
+        // The computer's own environment rather than an AppImage's, then the script's, with the user's PATH
+        let own_env = || {
+            os.host_env()
+                .into_iter()
+                .chain(env.iter().map(|(name, value)| (name.clone(), Some(value.clone()))))
+                .collect::<Vec<_>>()
+        };
+        let window = |spec: Spec| spec.start_env(StartEnv::Own).cwd(&working_dir);
+        let mut tries: Vec<(Spec, &str)> = Vec::new();
+        if cfg!(windows) {
             // PowerShell starts in a console of its own, rather than through `cmd /c start`, where cmd would read
             // `&` or `|` in a parameter's value as its own commands.
-            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-            let mut cmd = AsyncCommand::new(&executable);
-            cmd.creation_flags(CREATE_NEW_CONSOLE)
-                .arg("-NoExit")
-                .arg("-ExecutionPolicy")
-                .arg("Bypass")
-                .arg("-File")
-                .arg(&script_path)
-                .args(&args)
-                .envs(env_pairs(env))
-                .current_dir(&working_dir);
-            child_opt = Some(
-                cmd.spawn()
-                    .map_err(|e| format!("Failed to launch terminal window: {}", e))?,
-            );
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let terminal_emulators = [
-                "konsole",
-                "x-terminal-emulator",
-                "gnome-terminal",
-                "alacritty",
-                "kitty",
-                "xterm",
-            ];
-            for term in terminal_emulators {
-                let mut cmd = AsyncCommand::new(term);
-                // The computer's own environment rather than an AppImage's, then the script's, with the user's PATH
-                for (name, value) in host_env() {
-                    match value {
-                        Some(value) => cmd.env(name, value),
-                        None => cmd.env_remove(name),
-                    };
-                }
-                cmd.envs(env_pairs(env));
-                match term {
-                    "konsole" => {
-                        cmd.arg("-e")
-                            .arg(&executable)
-                            .arg("-NoExit")
-                            .arg("-ExecutionPolicy")
-                            .arg("Bypass")
-                            .arg("-File")
-                            .arg(&script_path)
-                            .args(&args);
-                    }
-                    "gnome-terminal" => {
-                        cmd.arg("--")
-                            .arg(&executable)
-                            .arg("-NoExit")
-                            .arg("-ExecutionPolicy")
-                            .arg("Bypass")
-                            .arg("-File")
-                            .arg(&script_path)
-                            .args(&args);
-                    }
-                    _ => {
-                        cmd.arg("-e")
-                            .arg(&executable)
-                            .arg("-NoExit")
-                            .arg("-ExecutionPolicy")
-                            .arg("Bypass")
-                            .arg("-File")
-                            .arg(&script_path)
-                            .args(&args);
-                    }
-                }
-                cmd.current_dir(&working_dir);
-                if let Ok(child) = cmd.spawn() {
-                    child_opt = Some(child);
-                    break;
-                }
-            }
-            if child_opt.is_none() {
-                return Err("Failed to find a supported terminal emulator on Linux (tried konsole, gnome-terminal, etc.).".into());
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
+            tries.push((
+                window(Spec::new(&executable).args(pwsh_args()).envs(own_env()).new_console()),
+                "Failed to launch terminal window",
+            ));
+        } else if cfg!(target_os = "macos") {
             // Every part of the shell command is single-quoted, where the shell expands nothing, and the command is
             // then written as an AppleScript string.
             let mut command = format!(
@@ -802,19 +642,54 @@ pub(crate) async fn spawn_script(
                 "tell application \"Terminal\"\n\tactivate\n\tdo script {}\nend tell",
                 applescript_string(&command)
             );
-            let mut cmd = AsyncCommand::new("osascript");
-            cmd.arg("-e").arg(&apple_script);
-            cmd.current_dir(&working_dir);
-            child_opt = Some(
-                cmd.spawn()
-                    .map_err(|e| format!("Failed to launch macOS terminal: {}", e))?,
-            );
+            tries.push((
+                window(Spec::new("osascript").args(["-e".to_string(), apple_script])),
+                "Failed to launch macOS terminal",
+            ));
+        } else {
+            for term in [
+                "konsole",
+                "x-terminal-emulator",
+                "gnome-terminal",
+                "alacritty",
+                "kitty",
+                "xterm",
+            ] {
+                let run_flag = if term == "gnome-terminal" { "--" } else { "-e" };
+                tries.push((
+                    window(
+                        Spec::new(term)
+                            .arg(run_flag)
+                            .arg(&executable)
+                            .args(pwsh_args())
+                            .envs(own_env()),
+                    ),
+                    "",
+                ));
+            }
         }
-        if let Some(mut child) = child_opt
-            && let Some(cleanup) = temp_cleanup.take()
-        {
+        let mut started = None;
+        let mut failure = String::new();
+        for (spec, why) in &tries {
+            match os.start(spec) {
+                Ok(window) => {
+                    started = Some(window);
+                    break;
+                }
+                Err(err) if !why.is_empty() => failure = format!("{}: {}", why, err),
+                Err(_) => {}
+            }
+        }
+        let Some(mut window) = started else {
+            return Err(if failure.is_empty() {
+                "Failed to find a supported terminal emulator on Linux (tried konsole, gnome-terminal, etc.).".into()
+            } else {
+                failure
+            });
+        };
+        if let Some(cleanup) = temp_cleanup.take() {
             tokio::spawn(async move {
-                let _ = child.wait().await;
+                let _ = window.process.wait().await;
                 sleep(SEPARATE_WINDOW_CLEANUP_DELAY).await;
                 drop(cleanup);
             });
@@ -835,12 +710,9 @@ pub(crate) async fn spawn_script(
     pwsh_args.extend(args.iter().cloned());
     // A pseudo-terminal lets scripts redraw progress, show colors, and take input. Scripts still run
     // with piped output if one cannot be opened.
-    let pty = match spawn_in_pty(
-        &executable,
-        &pwsh_args,
-        &working_dir,
+    let pty = match os.start_pty(
+        &pty_spec(os.as_ref(), &executable, &pwsh_args, &working_dir, env),
         pty_size(cols, rows),
-        env,
     ) {
         Ok(process) => Some(process),
         Err(err) => {
@@ -859,25 +731,29 @@ pub(crate) async fn spawn_script(
         run,
         chunk_rx,
     ));
-    let (handle, control) = if let Some(PtyProcess {
-        mut child,
+    let (handle, control) = if let Some(PtyStarted {
+        id: child_id,
         reader,
-        control,
+        writer,
+        terminal,
+        process,
     }) = pty
     {
+        let control = Arc::new(PtyControl {
+            master: std::sync::Mutex::new(Some(terminal)),
+            writer: std::sync::Mutex::new(Some(writer)),
+        });
         pump_pty(reader, chunk_tx, control.clone());
-        let child_id = child.process_id();
         performance::apply_saved(app_handle, child_id);
-        let mut killer = child.clone_killer();
+        let mut killer = process.killer();
         let control_wait = control.clone();
         let handle = tokio::spawn(async move {
             let _cleanup = temp_cleanup;
-            let mut wait = task::spawn_blocking(move || child.wait().ok());
+            let mut wait = task::spawn_blocking(move || process.wait());
             let status = tokio::select! {
                 status = &mut wait => status.ok().flatten(),
                 _ = kill_rx => {
-                    kill_process_tree(child_id);
-                    let _ = killer.kill();
+                    killer();
                     wait.await.ok().flatten()
                 }
             };
@@ -890,41 +766,37 @@ pub(crate) async fn spawn_script(
                 flusher.abort();
             }
             state_arc.lock().await.remove(&key_wait);
-            let code = status.and_then(|s| s.signal().is_none().then(|| s.exit_code() as i32));
+            let code = status.and_then(|exit| exit.code);
             runs::finished(&app_wait, &project_id, &terminal_id, run, code);
         });
         (handle, Some(control))
     } else {
-        let std_cmd = create_command(&executable);
-        let mut cmd = AsyncCommand::from(std_cmd);
-        cmd.args(&pwsh_args)
+        let spec = Spec::new(&executable)
+            .args(pwsh_args.iter().cloned())
             // Nothing can answer a prompt without a terminal, so fail instead of waiting forever.
             .arg("-NonInteractive")
-            .envs(env.iter().map(|(name, value)| (name, value)))
-            .current_dir(&working_dir)
-            .kill_on_drop(true)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::null());
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd
-            .spawn()
+            .envs(env.iter().map(|(name, value)| (name.clone(), Some(value.clone()))))
+            .cwd(&working_dir)
+            .piped_out()
+            .piped_err()
+            .own_group()
+            .end_on_drop();
+        let started = os
+            .start(&spec)
             .map_err(|e| format!("Failed to spawn script: {}", e))?;
-        let child_id = child.id();
-        performance::apply_saved(app_handle, child_id);
-        let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
-        let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
+        let mut process = started.process;
+        performance::apply_saved(app_handle, process.id());
+        let stdout = started.stdout.ok_or("Failed to capture stdout")?;
+        let stderr = started.stderr.ok_or("Failed to capture stderr")?;
         let stdout_reader = tokio::spawn(pump_piped(stdout, false, chunk_tx.clone()));
         let stderr_reader = tokio::spawn(pump_piped(stderr, true, chunk_tx));
         let handle = tokio::spawn(async move {
             let _cleanup = temp_cleanup;
             let status = tokio::select! {
-                status = child.wait() => status.ok(),
+                status = process.wait() => status.ok(),
                 _ = kill_rx => {
-                    kill_process_tree(child_id);
-                    let _ = child.kill().await;
-                    child.wait().await.ok()
+                    process.end_tree();
+                    process.wait().await.ok()
                 }
             };
             // Let remaining output arrive first. A leftover child process can hold the pipes open.
@@ -942,7 +814,7 @@ pub(crate) async fn spawn_script(
                 &project_id,
                 &terminal_id,
                 run,
-                status.and_then(|s| s.code()),
+                status.and_then(|exit| exit.code),
             );
         });
         (handle, None)
@@ -1031,31 +903,9 @@ pub(crate) async fn resize_terminal(
     let master = control.master.lock().map_err(|e| e.to_string())?;
     if let Some(master) = master.as_ref() {
         master
-            .resize(pty_size(Some(cols), Some(rows)))
-            .map_err(|e| format!("Failed to resize the terminal: {}", e))?;
+            .resize(pty_size(Some(cols), Some(rows)))?;
     }
     Ok(())
-}
-
-/// A script's own children, such as a dev server, would otherwise keep running after it stops.
-fn kill_process_tree(process_id: Option<u32>) {
-    let Some(process_id) = process_id else {
-        return;
-    };
-    #[cfg(unix)]
-    // Scripts start as the leader of their own process group, so this cannot reach anything else.
-    unsafe {
-        libc::kill(-(process_id as i32), libc::SIGKILL);
-    }
-    #[cfg(windows)]
-    {
-        let _ = create_command("taskkill")
-            .args(["/PID", &process_id.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
 }
 
 fn request_kill(script: &mut RunningScript) {
@@ -1251,95 +1101,141 @@ mod tests {
         assert_eq!((size.cols, size.rows), (200, 50));
     }
 
-    /// Runs a shell command in a pseudo-terminal and collects everything it writes.
-    #[cfg(unix)]
-    async fn run_in_pty(command: &str, input: Option<&str>) -> (String, Option<u32>) {
+    use crate::os::{Call, Played};
+    use crate::services::runs::{RunInfo, Runs};
+
+    /// An app on a played computer whose PowerShell plays `pwsh`, and a project folder to run in.
+    fn played_app(
+        pwsh: impl Fn(Call) -> i32 + Send + Sync + 'static,
+    ) -> (AppCtx, Played, RunTarget, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let process = spawn_in_pty(
-            "sh",
-            &["-c".to_string(), command.to_string()],
-            dir.path(),
-            pty_size(Some(100), Some(20)),
-            &[],
-        )
-        .unwrap();
-        let PtyProcess {
-            mut child,
-            reader,
-            control,
-        } = process;
-        let (tx, rx) = mpsc::unbounded_channel();
-        pump_pty(reader, tx, control.clone());
-        if let Some(input) = input {
-            let mut writer = control.writer.lock().unwrap();
-            writer
-                .as_mut()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
-        }
-        let status = task::spawn_blocking(move || child.wait().ok())
-            .await
-            .unwrap();
-        control.close();
-        let collected = std::sync::Mutex::new(String::new());
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            batch_output(rx, |text| collected.lock().unwrap().push_str(&text)),
-        )
-        .await;
-        (
-            collected.into_inner().unwrap(),
-            status.map(|s| s.exit_code()),
-        )
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let played = crate::os::play(&app);
+        played.pwsh(pwsh);
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let target = RunTarget {
+            project_id: String::from("p"),
+            project_path: project.to_string_lossy().into_owned(),
+            project_name: String::from("Project"),
+        };
+        (app, played, target, dir)
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_pty_script_sees_a_terminal_and_its_colors_arrive_unchanged() {
-        let (output, code) = run_in_pty(
-            "if [ -t 1 ]; then echo tty; fi; echo \"$TERM\"; printf '\\033[32mgreen\\033[0m\\r\\033[1A'",
+    fn request(script: &str) -> RunRequest {
+        RunRequest {
+            terminal_id: String::from("build"),
+            script_content: script.into(),
+            args: vec![String::from("-Fast")],
+            in_separate_window: false,
+            is_page_script: false,
+            display_script: None,
+            cols: Some(100),
+            rows: Some(20),
+            content_only: true,
+        }
+    }
+
+    /// Starts `script` and waits for it to end: its run, as it ended, and everything it wrote.
+    async fn run_to_end(app: &AppCtx, target: &RunTarget, script: &str) -> (RunInfo, String) {
+        let started = runs::start_now(app, target, &request(script)).await.unwrap();
+        ended(app, target, &started).await
+    }
+
+    async fn ended(app: &AppCtx, target: &RunTarget, started: &RunInfo) -> (RunInfo, String) {
+        let waiting = app
+            .state::<Runs>()
+            .lock()
+            .unwrap()
+            .wait(&target.project_id, &started.id, started.run);
+        let info = waiting.await.unwrap();
+        let output = runs::get_run_output(
+            app.state(),
+            app.state(),
+            started.id.clone(),
+            Some(target.project_id.clone()),
+            None,
             None,
         )
-        .await;
-        assert!(output.contains("tty"), "{output:?}");
-        assert!(output.contains("xterm-256color"), "{output:?}");
+        .unwrap()
+        .map(|output| output.data)
+        .unwrap_or_default();
+        (info, output)
+    }
+
+    /// A script in a terminal is told it's Task Proxy's terminal (xterm-256color, truecolor) even when the user's
+    /// session says another terminal: PowerShell given `TERM=xterm` writes DarkGray as black (2026-12-07: Publish's
+    /// grey lines drew black on the terminal's dark background).
+    #[tokio::test]
+    async fn a_script_in_a_terminal_is_told_its_task_proxys_terminal_whatever_the_session_says() {
+        let (app, played, target, _dir) = played_app(|mut call| {
+            let told = format!("{} {}\r\n", call.var("TERM").unwrap_or_default(), call.var("COLORTERM").unwrap_or_default());
+            call.print(&told);
+            0
+        });
+        played.set_session_var("TERM", "xterm");
+        played.set_session_var("COLORTERM", "");
+        let (info, output) = run_to_end(&app, &target, "Write-Host x -ForegroundColor DarkGray").await;
+        assert!(info.interactive);
+        assert!(output.contains("xterm-256color truecolor"), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn a_script_runs_in_powershell_in_a_terminal_and_its_colors_arrive_unchanged() {
+        let (app, played, target, _dir) = played_app(|mut call| {
+            let script = fs::read_to_string(call.arg_after("-File").unwrap()).unwrap();
+            let tty = if call.size().is_some() { "tty" } else { "piped" };
+            let text = format!(
+                "{} {} {} {}\r\n",
+                script.trim(),
+                tty,
+                call.var("TERM").unwrap_or_default(),
+                call.var("COLORTERM").unwrap_or_default()
+            );
+            call.print(&text);
+            call.print("\x1b[32mgreen\x1b[0m\r\x1b[1A");
+            0
+        });
+        played.set_session_var("TOOL_HOME", "/opt/tool");
+        let (info, output) = run_to_end(&app, &target, "Write-Output 'hi'").await;
+        assert_eq!(info.exit_code, Some(0));
+        assert!(info.interactive);
         assert!(
-            output.contains("\x1b[32mgreen\x1b[0m\r\x1b[1A"),
+            output.contains("Write-Output 'hi' tty xterm-256color truecolor"),
             "{output:?}"
         );
-        assert_eq!(code, Some(0));
+        assert!(output.contains("\x1b[32mgreen\x1b[0m\r\x1b[1A"), "{output:?}");
+        let call = played
+            .calls_of("pwsh")
+            .into_iter()
+            .find(|call| call.terminal)
+            .unwrap();
+        let file = call.args[call.args.iter().position(|a| a == "-File").unwrap() + 1].clone();
+        assert_eq!(
+            call.args,
+            ["-ExecutionPolicy", "Bypass", "-NoProfile", "-File", file.as_str(), "-Fast"]
+        );
+        assert_eq!(call.cwd.as_deref(), Some(Path::new(&target.project_path)));
+        assert_eq!(
+            call.var("TOOL_HOME"),
+            Some("/opt/tool"),
+            "the user's environment as a new session has it"
+        );
+        assert!(!Path::new(&file).exists(), "the script's temp file is removed");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn a_pty_script_reads_typed_input_and_reports_its_exit_code() {
-        let (output, code) =
-            run_in_pty("read answer; echo \"got $answer\"; exit 3", Some("yes\r")).await;
-        assert!(output.contains("got yes"), "{output:?}");
-        assert_eq!(code, Some(3));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_pty_script_is_told_its_size_and_when_it_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let process = spawn_in_pty(
-            "sh",
-            &["-c".to_string(), "stty size; read _; stty size".to_string()],
-            dir.path(),
-            pty_size(Some(90), Some(25)),
-            &[],
-        )
-        .unwrap();
-        let PtyProcess {
-            mut child,
-            reader,
-            control,
-        } = process;
-        let (tx, rx) = mpsc::unbounded_channel();
-        pump_pty(reader, tx, control.clone());
-        sleep(Duration::from_millis(200)).await;
+    async fn a_terminal_script_reads_typed_input_is_told_its_size_and_reports_its_exit_code() {
+        let (app, played, target, _dir) = played_app(|mut call| {
+            let answer = call.read_line().unwrap_or_default();
+            call.print(&format!("got {answer}\r\n"));
+            3
+        });
+        let started = runs::start_now(&app, &target, &request("Read-Host")).await.unwrap();
+        let manager = app.state::<TerminalManager>();
+        let key = script_key(&target.project_id, &started.id);
+        // (Resized while it waits for its input, so it's still running)
+        let control = running_pty(&manager.processes, &key).await.unwrap();
         control
             .master
             .lock()
@@ -1348,106 +1244,90 @@ mod tests {
             .unwrap()
             .resize(pty_size(Some(150), Some(40)))
             .unwrap();
-        control
-            .writer
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .write_all(b"\r")
-            .unwrap();
-        task::spawn_blocking(move || child.wait())
+        send_input(&manager.processes, &key, String::from("yes\r"))
             .await
-            .unwrap()
             .unwrap();
-        control.close();
-        let collected = std::sync::Mutex::new(String::new());
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            batch_output(rx, |text| collected.lock().unwrap().push_str(&text)),
-        )
-        .await;
-        let output = collected.into_inner().unwrap();
-        assert!(output.contains("25 90"), "{output:?}");
-        assert!(output.contains("40 150"), "{output:?}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn programs_a_pty_script_starts_keep_running_after_it_finishes() {
-        let is_alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
-        // As a terminal window the script opened would, the child outlives the script.
-        let (output, code) = run_in_pty("sleep 60 & echo \"child=$!\"", None).await;
-        assert_eq!(code, Some(0));
-        let child: i32 = output
-            .split("child=")
-            .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|pid| pid.parse().ok())
-            .unwrap_or_else(|| panic!("no child pid in {output:?}"));
-        // The hangup arrives as the script ends and the terminal closes, so give it time to land.
-        sleep(Duration::from_millis(300)).await;
-        let alive = is_alive(child);
-        unsafe {
-            libc::kill(child, libc::SIGKILL);
-        }
-        assert!(
-            alive,
-            "The script's child process was stopped when the script finished"
+        let (info, output) = ended(&app, &target, &started).await;
+        assert_eq!(info.exit_code, Some(3));
+        assert!(output.contains("got yes"), "{output:?}");
+        assert_eq!(
+            played.sizes_of(played.calls_of("pwsh").last().unwrap().pid),
+            [TerminalSize { cols: 100, rows: 20 }, TerminalSize { cols: 150, rows: 40 }]
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn stopping_a_pty_script_also_stops_its_children() {
-        let is_alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
-        let dir = tempfile::tempdir().unwrap();
-        let process = spawn_in_pty(
-            "sh",
-            &[
-                "-c".to_string(),
-                "sleep 60 & echo \"child=$!\"; wait".to_string(),
-            ],
-            dir.path(),
-            pty_size(None, None),
-            &[],
-        )
-        .unwrap();
-        let PtyProcess {
-            mut child,
-            reader,
-            control,
-        } = process;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        pump_pty(reader, tx, control.clone());
-        let mut seen = String::new();
-        let grandchild: i32 = loop {
-            let chunk = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    async fn programs_a_terminal_script_starts_keep_running_after_it_finishes() {
+        let (child_tx, child_rx) = std::sync::mpsc::channel();
+        let child_tx = Mutex::new(child_tx);
+        let (app, played, target, _dir) = played_app(move |call| {
+            let _ = child_tx.lock().unwrap().send(call.start_child());
+            0
+        });
+        let (info, _) = run_to_end(&app, &target, "Start-Process server").await;
+        assert_eq!(info.exit_code, Some(0));
+        assert!(played.is_running(child_rx.recv().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn stopping_a_terminal_script_also_stops_its_children() {
+        let (child_tx, child_rx) = std::sync::mpsc::channel();
+        let child_tx = Mutex::new(child_tx);
+        let (app, played, target, _dir) = played_app(move |call| {
+            let _ = child_tx.lock().unwrap().send(call.start_child());
+            call.wait_until_ended();
+            0
+        });
+        let started = runs::start_now(&app, &target, &request("npm run dev")).await.unwrap();
+        let child = child_rx.recv().unwrap();
+        assert!(played.is_running(child));
+        let key = script_key(&target.project_id, &started.id);
+        assert!(force_stop(&app.state::<TerminalManager>().processes, &key).await);
+        let (info, _) = ended(&app, &target, &started).await;
+        assert_eq!(info.exit_code, None);
+        assert!(!played.is_running(child));
+    }
+
+    #[tokio::test]
+    async fn without_a_terminal_a_script_runs_piped_with_errors_in_red_and_stopping_it_stops_its_children() {
+        let (child_tx, child_rx) = std::sync::mpsc::channel();
+        let child_tx = Mutex::new(child_tx);
+        let (app, played, target, _dir) = played_app(move |mut call| {
+            call.print("out\n");
+            call.eprint("oops\n");
+            if call.args.contains(&String::from("-NonInteractive")) {
+                let _ = child_tx.lock().unwrap().send(call.start_child());
+                call.wait_until_ended();
+            }
+            0
+        });
+        played.without_terminals();
+        let started = runs::start_now(&app, &target, &request("dev")).await.unwrap();
+        assert!(!started.interactive);
+        let child = child_rx.recv().unwrap();
+        let key = script_key(&target.project_id, &started.id);
+        assert!(
+            send_input(&app.state::<TerminalManager>().processes, &key, String::from("x"))
                 .await
-                .unwrap()
-                .unwrap();
-            seen.push_str(&String::from_utf8_lossy(&chunk));
-            if let Some(rest) = seen.split("child=").nth(1)
-                && let Some(pid) = rest.split_whitespace().next()
-                && rest.contains('\n')
-            {
-                break pid.parse().unwrap();
-            }
-        };
-        assert!(is_alive(grandchild));
-        kill_process_tree(child.process_id());
-        task::spawn_blocking(move || child.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        control.close();
-        for _ in 0..100 {
-            if !is_alive(grandchild) {
-                return;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-        panic!("The script's child process is still running");
+                .unwrap_err()
+                .contains("cannot take input")
+        );
+        assert!(force_stop(&app.state::<TerminalManager>().processes, &key).await);
+        let (info, output) = ended(&app, &target, &started).await;
+        assert_eq!(info.exit_code, None);
+        assert!(!played.is_running(child), "its process group was ended");
+        assert!(output.contains("out\r\n"), "{output:?}");
+        assert!(output.contains("\x1b[31moops\x1b[0m\r\n"), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn without_powershell_a_script_says_so() {
+        let (app, _, target, _dir) = played_app(|_| 0);
+        // A computer without PowerShell
+        let bare = crate::os::play(&app);
+        let refused = runs::start_now(&app, &target, &request("x")).await.unwrap_err();
+        assert_eq!(refused, "PowerShell is not installed on this system.");
+        assert!(bare.calls().is_empty());
     }
 
     #[test]
@@ -1480,31 +1360,6 @@ mod tests {
         write_private_file(&path, "first").unwrap();
         assert!(write_private_file(&path, "second").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "first");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn killing_a_script_also_stops_its_children() {
-        let is_alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
-        let mut cmd = AsyncCommand::new("sh");
-        cmd.args(["-c", "sleep 60 & echo $!; wait"])
-            .stdout(Stdio::piped())
-            .process_group(0);
-        let mut child = cmd.spawn().unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        let grandchild: i32 = line.trim().parse().unwrap();
-        assert!(is_alive(grandchild));
-        kill_process_tree(child.id());
-        child.wait().await.unwrap();
-        for _ in 0..100 {
-            if !is_alive(grandchild) {
-                return;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-        panic!("The script's child process is still running");
     }
 
     #[tokio::test]

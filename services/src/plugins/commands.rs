@@ -496,7 +496,7 @@ pub(crate) async fn plugin_catalog(app_handle: AppCtx) -> Result<Vec<super::cata
     if let Some(shown) = shown(&app_handle) {
         return Ok(shown.catalog.clone());
     }
-    super::catalog::fetch_catalog().await
+    super::catalog::fetch_catalog(crate::os::of(&app_handle).as_ref()).await
 }
 
 /// Installs or updates a plugin from the catalog, after checking its signatures.
@@ -505,7 +505,8 @@ pub(crate) async fn plugin_install_catalog(
     id: String,
 ) -> Result<PluginInfo, String> {
     let public_key = super::catalog::app_public_key(&app_handle)?;
-    let entry = super::catalog::fetch_catalog()
+    let os = crate::os::of(&app_handle);
+    let entry = super::catalog::fetch_catalog(os.as_ref())
         .await?
         .into_iter()
         .find(|entry| entry.id == id)
@@ -513,7 +514,7 @@ pub(crate) async fn plugin_install_catalog(
     if let Some(reason) = &entry.incompatible {
         return Err(reason.clone());
     }
-    let (manifest, wasm) = super::catalog::download_package(&entry, &public_key).await?;
+    let (manifest, wasm) = super::catalog::download_package(os.as_ref(), &entry, &public_key).await?;
     let registry = registry(&app_handle)?;
     let installed = task::spawn_blocking({
         let dir = registry.dir.clone();
@@ -1031,7 +1032,7 @@ pub(crate) async fn plugin_host_action(
             if parsed.scheme() != "https" {
                 return Err(String::from("Plugins can only open https addresses."));
             }
-            crate::services::browser::open_in_browser(parsed.as_str())
+            crate::services::browser::open_in_browser(crate::os::of(&app_handle), parsed.as_str())
                 .await
                 .map_err(|err| format!("Could not open {}: {}", url, err))?;
             Ok(String::new())

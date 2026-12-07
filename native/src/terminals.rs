@@ -1778,7 +1778,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().to_path_buf()),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
         (Terminals::new(app, Arc::new(|| {})), dir)
     }

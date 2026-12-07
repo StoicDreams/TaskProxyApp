@@ -1,5 +1,7 @@
 pub(crate) use crate::app::AppUpdate;
+use crate::os::{Os, Spec, StartEnv};
 use crate::prelude::*;
+use std::future::Future;
 
 /// The app's version, which the window `window` shows in its title.
 pub(crate) fn get_version(app: &AppCtx, window: Option<&str>) -> String {
@@ -54,8 +56,9 @@ fn current_binary() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|err| err.to_string())
 }
 
-/// How long a new copy of the app must keep running before this copy exits.
-const RESTART_CHECK: Duration = Duration::from_secs(2);
+/// How long a new copy of the app must keep running before this copy exits, in checks a tenth of a second apart.
+const RESTART_CHECKS: usize = 20;
+const RESTART_STEP: Duration = Duration::from_millis(100);
 const RESTART_ATTEMPTS: usize = 3;
 
 /// Starts a new copy of the app and exits this one once the new copy is running.
@@ -63,26 +66,22 @@ const RESTART_ATTEMPTS: usize = 3;
 /// When the new copy fails every attempt, this copy keeps running and returns the error.
 pub(crate) async fn restart_app(app: &AppCtx) -> Result<(), String> {
     let path = current_binary()?;
+    let os = crate::os::of(app);
+    // The new copy starts with the computer's own environment. An AppImage sets up its own as it starts, and handing
+    // it this copy's made each restart nest another AppImage's folders in front of the last.
+    let mut spec = Spec::new(path.to_string_lossy())
+        .args(std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()))
+        .start_env(StartEnv::Own)
+        .envs(os.host_env());
+    // AppImageLauncher 3.0.0-beta-3 starts AppImages through an interpreter that hands AppImageLauncher an argument
+    // list with no end marker, so a start fails whenever the memory after that list is not empty. This variable makes
+    // the interpreter start the AppImage directly.
+    if cfg!(target_os = "linux") && os.var("APPIMAGE").is_some() {
+        spec = spec.env("APPIMAGELAUNCHER_DISABLE", "1");
+    }
     let mut error = String::new();
     for _ in 0..RESTART_ATTEMPTS {
-        let mut command = std::process::Command::new(&path);
-        command.args(std::env::args_os().skip(1));
-        // The new copy starts with the computer's own environment. An AppImage sets up its own as it starts, and
-        // handing it this copy's made each restart nest another AppImage's folders in front of the last.
-        for (name, value) in crate::common::host_env() {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        }
-        // AppImageLauncher 3.0.0-beta-3 starts AppImages through an interpreter that hands
-        // AppImageLauncher an argument list with no end marker, so a start fails whenever the memory
-        // after that list is not empty. This variable makes the interpreter start the AppImage directly.
-        #[cfg(target_os = "linux")]
-        if std::env::var_os("APPIMAGE").is_some() {
-            command.env("APPIMAGELAUNCHER_DISABLE", "1");
-        }
-        match start_and_confirm(command, RESTART_CHECK).await {
+        match start_and_confirm(os.as_ref(), &spec, RESTART_CHECKS, || sleep(RESTART_STEP)).await {
             Ok(()) => {
                 app.exit(0);
                 return Ok(());
@@ -96,19 +95,18 @@ pub(crate) async fn restart_app(app: &AppCtx) -> Result<(), String> {
     Err(error)
 }
 
-/// Starts a process and waits to see that it is still running after `wait`.
-async fn start_and_confirm(
-    mut command: std::process::Command,
-    wait: Duration,
+/// Starts a program and checks `checks` times, `pause` apart, that it is still running.
+async fn start_and_confirm<F: Future<Output = ()>>(
+    os: &dyn Os,
+    spec: &Spec,
+    checks: usize,
+    mut pause: impl FnMut() -> F,
 ) -> Result<(), String> {
-    let mut child = command.spawn().map_err(|err| err.to_string())?;
-    let step = Duration::from_millis(100);
-    let mut waited = Duration::ZERO;
-    while waited < wait {
-        sleep(step).await;
-        waited += step;
-        if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
-            return Err(format!("the new copy stopped at once with {}", status));
+    let mut started = os.start(spec).map_err(|err| err.to_string())?;
+    for _ in 0..checks {
+        pause().await;
+        if let Some(exit) = started.process.try_wait().map_err(|err| err.to_string())? {
+            return Err(format!("the new copy stopped at once with {}", exit));
         }
     }
     Ok(())
@@ -117,33 +115,43 @@ async fn start_and_confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os::Played;
 
     #[tokio::test]
     async fn a_process_that_keeps_running_counts_as_started() {
-        let mut command = std::process::Command::new("sleep");
-        command.arg("5");
-        assert!(
-            start_and_confirm(command, Duration::from_millis(300))
-                .await
-                .is_ok()
-        );
+        let played = Played::new();
+        played.program("taskproxy", |call| {
+            call.wait_until_ended();
+            0
+        });
+        let spec = Spec::new("taskproxy").arg("--minimized");
+        assert!(start_and_confirm(&played, &spec, 3, || async {}).await.is_ok());
+        assert_eq!(played.calls()[0].args, ["--minimized"]);
     }
 
     #[tokio::test]
     async fn a_process_that_stops_at_once_is_an_error() {
-        let mut command = std::process::Command::new("sh");
-        command.args(["-c", "exit 3"]);
-        let err = start_and_confirm(command, Duration::from_millis(300))
-            .await
-            .unwrap_err();
-        assert!(err.contains('3'), "{}", err);
+        let played = Played::new();
+        played.program("taskproxy", |_| 3);
+        let waiting = played.clone();
+        let err = start_and_confirm(&played, &Spec::new("taskproxy"), 3, || {
+            let played = waiting.clone();
+            async move {
+                // (Checked once it has stopped)
+                let pid = played.calls()[0].pid;
+                played.ended(pid).await;
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, "the new copy stopped at once with exit code 3");
     }
 
     #[tokio::test]
     async fn a_process_that_cannot_start_is_an_error() {
-        let command = std::process::Command::new("/nonexistent/taskproxy");
+        let played = Played::new();
         assert!(
-            start_and_confirm(command, Duration::from_millis(300))
+            start_and_confirm(&played, &Spec::new("/nonexistent/taskproxy"), 3, || async {})
                 .await
                 .is_err()
         );

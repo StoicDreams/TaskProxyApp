@@ -6,7 +6,7 @@ on:
       - main
 
 env:
-  VERSION: 0.4.2
+  VERSION: 0.4.3
 
 jobs:
   test:
@@ -25,16 +25,21 @@ jobs:
             . -> target
             . -> target
       - name: install dependencies
-        # (ffmpeg for its libavcodec, which the native app's tests play H.264, HEVC and AAC with, loaded at run time)
+        # (GTK's headers to build the native app's GTK window, which its tests build but never open. The tests need
+        # nothing installed to run: no display, WebKit, decoders or programs.)
         run: |
           sudo apt update
-          sudo apt install build-essential libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev xvfb ffmpeg
+          sudo apt install build-essential libgtk-3-dev libssl-dev
       - name: run the services' tests
-        # The tests are all in the library.
+        # The tests are all in the library, and need nothing of the computer (it's played: services/src/os/played.rs).
+        # The end-to-end tests (e2e/, taskproxy-e2e) check the real computer and run only on a developer's, from
+        # PowerShell/Publish.ps1: every cargo command here names its package, so they never run here.
         run: cargo test -p taskproxy --lib
       - name: run the native app's tests
-        # (A display for the screens that open GTK's own parts)
-        run: xvfb-run -a cargo test -p taskproxy-native
+        # Unit tests only, without the isolated web views (`web-view`, off by default), so the test binary loads no
+        # WebKit; the computer, PowerShell, git, decoders, the GPU and fonts are stand-ins. What they stand in for is
+        # checked on a developer's computer by the end-to-end tests (e2e/).
+        run: cargo test -p taskproxy-native
       # Every bundle ships native/THIRD-PARTY-NOTICES.txt; Publish.ps1 writes it from the crates the app uses.
       - name: check the third-party notices
         run: pwsh ./PowerShell/Notices.ps1 -Check
@@ -68,7 +73,7 @@ jobs:
           Install-Module -Name Az.CodeSigning
           Install-Module -Name TrustedSigning
       - name: build the app
-        run: cargo build --release -p taskproxy-native
+        run: cargo build --release -p taskproxy-native --features web-view
       # The exe is "Task Proxy.exe", as the Tauri app's was, so an update replaces it in place and the shortcuts to it
       # keep working (the installer removes the "taskproxy-native.exe" the first native release installed beside it).
       - name: name the exe
@@ -124,7 +129,7 @@ jobs:
       - name: install packaging tools
         run: cargo install cargo-packager --locked
       - name: build the app
-        run: cargo build --release -p taskproxy-native
+        run: cargo build --release -p taskproxy-native --features web-view
       # cargo-packager reads the signing identity only from its config, never from the environment: without it, the app
       # would be bundled unsigned and not notarized.
       - name: name the signing identity
@@ -183,7 +188,7 @@ jobs:
           sudo apt install build-essential curl wget file libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
           cargo install cargo-packager --locked
       - name: build the app
-        run: cargo build --release -p taskproxy-native
+        run: cargo build --release -p taskproxy-native --features web-view
       # cargo-packager downloads the AppImage's AppRun with mode 764, which appimagetool refuses ("some users cannot
       # execute it"); it keeps a copy already in its tools folder, so one that everyone can run is put there first.
       - name: get an AppRun everyone can run

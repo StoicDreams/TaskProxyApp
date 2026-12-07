@@ -170,6 +170,74 @@ fn reveal(path: &Path) -> Result<(), String> {
     result.map_err(|err| err.to_string())
 }
 
+/// The host the native app's tests build their apps with: it asks nothing of the desktop (no dialogs, notifications,
+/// file manager, update check or exit), answering as a desktop where the person cancels each dialog and no update is
+/// offered would, and records what it was asked so a test can check it.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub struct TestHost {
+    pub asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(test)]
+impl TestHost {
+    fn ask(&self, what: String) {
+        if let Ok(mut asked) = self.asked.lock() {
+            asked.push(what);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Host for TestHost {
+    fn emit(&self, _event: &str, _payload: &Value, _except: Option<&str>) {}
+
+    fn version(&self) -> String {
+        crate::VERSION.to_string()
+    }
+
+    fn set_title(&self, _window: &str, title: &str) {
+        self.ask(format!("title {title}"));
+    }
+
+    fn update_key(&self) -> Option<String> {
+        None
+    }
+
+    fn pick_folders(&self, many: bool) -> BoxFuture<'_, Option<Vec<PathBuf>>> {
+        self.ask(format!("pick folders {many}"));
+        Box::pin(async { None })
+    }
+
+    fn save_file(&self, name: String, _filter: (String, Vec<String>)) -> BoxFuture<'_, Option<PathBuf>> {
+        self.ask(format!("save {name}"));
+        Box::pin(async { None })
+    }
+
+    fn reveal(&self, path: &Path) -> Result<(), String> {
+        self.ask(format!("reveal {}", path.display()));
+        Ok(())
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        self.ask(format!("notify {title}: {body}"));
+    }
+
+    fn check_update(&self) -> BoxFuture<'_, Result<Option<AppUpdate>, String>> {
+        self.ask(String::from("check update"));
+        Box::pin(async { Ok(None) })
+    }
+
+    fn install_update(&self) -> BoxFuture<'_, Result<Installed, String>> {
+        self.ask(String::from("install update"));
+        Box::pin(async { Ok(Installed::Nothing) })
+    }
+
+    fn exit(&self, code: i32) {
+        self.ask(format!("exit {code}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

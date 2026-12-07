@@ -15,7 +15,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::OnceLock;
 
 /// The module scripts use, written to the app's data folder at startup.
-const MODULE: &str = include_str!("../../resources/powershell/TaskProxy/TaskProxy.psm1");
+pub(crate) const MODULE: &str = include_str!("../../resources/powershell/TaskProxy/TaskProxy.psm1");
 const MODULE_DIR: &str = "ps-modules";
 const KEY_HEADER: &str = "x-taskproxy-run";
 const MAX_BODY: usize = 64 * 1024;
@@ -36,7 +36,7 @@ pub(crate) fn new_key() -> String {
 }
 
 /// The environment a script gets, so it can reach Task Proxy with `key`. Empty when the listener did not start.
-pub(crate) fn script_env(key: &str) -> Vec<(String, String)> {
+pub(crate) fn script_env(os: &dyn crate::os::Os, key: &str) -> Vec<(String, String)> {
     let (Some(address), Some(modules)) = (ADDRESS.get(), MODULES.get()) else {
         return Vec::new();
     };
@@ -45,13 +45,13 @@ pub(crate) fn script_env(key: &str) -> Vec<(String, String)> {
         ("TASKPROXY_RUN".into(), key.into()),
         (
             "PSModulePath".into(),
-            module_path(modules, std::env::var("PSModulePath").ok().as_deref()),
+            module_path(modules, os.var("PSModulePath").as_deref()),
         ),
     ]
 }
 
 /// `PSModulePath` with Task Proxy's modules first.
-fn module_path(modules: &Path, existing: Option<&str>) -> String {
+pub(crate) fn module_path(modules: &Path, existing: Option<&str>) -> String {
     let separator = if cfg!(windows) { ";" } else { ":" };
     let ours = modules.to_string_lossy().into_owned();
     match existing.filter(|existing| !existing.is_empty()) {
@@ -313,7 +313,14 @@ fn serve_connection(
         response.body
     );
     stream.write_all(text.as_bytes())?;
-    stream.flush()
+    stream.flush()?;
+    // Closed gracefully: nothing more is sent, and what the client still sends (a refused request's body, never read)
+    // is read and dropped before the socket goes. Closed with it unread, the socket resets the connection, and the
+    // client could lose the answer before reading it (2026-12-07: a test asking without a key now and then failed
+    // with "Connection reset by peer").
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = std::io::copy(&mut reader.take(MAX_BODY as u64), &mut std::io::sink());
+    Ok(())
 }
 
 /// Writes the module where `PSModulePath` will find it.
@@ -354,6 +361,77 @@ pub(crate) fn start(app: AppCtx) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+/// A terminal a script asked for, as the end-to-end tests' listener heard it.
+#[cfg(feature = "e2e")]
+pub struct HeardTerminal {
+    pub name: String,
+    pub command: String,
+    pub working_directory: Option<String>,
+    pub replace: bool,
+}
+
+/// The listener, answering only the key `good` and refusing a terminal named `busy` as still running, for the
+/// end-to-end tests that run the module in real PowerShell: its address, and each request let in.
+#[cfg(feature = "e2e")]
+pub fn listen_for_e2e() -> io::Result<(String, std::sync::mpsc::Receiver<HeardTerminal>)> {
+    use crate::services::runs::{RunStatus, RunTarget};
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let (seen, heard) = std::sync::mpsc::channel();
+    let target = RunTarget {
+        project_id: "p1".into(),
+        project_path: "/repo".into(),
+        project_name: "Repo".into(),
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (seen, target) = (seen.clone(), target.clone());
+            let grant_for = |key: &str| {
+                (key == "good").then(|| Grant {
+                    target: target.clone(),
+                    terminal_id: "e2e".into(),
+                    run: 3,
+                })
+            };
+            let _ = serve_connection(stream, grant_for, move |_, request| {
+                let refuse = request.name == "busy";
+                let info = RunInfo {
+                    id: request.name.clone(),
+                    name: request.name.clone(),
+                    project_id: "p1".into(),
+                    project_name: "Repo".into(),
+                    project_path: "/repo".into(),
+                    status: RunStatus::Running,
+                    exit_code: None,
+                    stopped: false,
+                    started_at: 0,
+                    ended_at: None,
+                    is_page_script: false,
+                    is_live: false,
+                    script: String::new(),
+                    args: Vec::new(),
+                    interactive: true,
+                    run: 9,
+                    rev: 1,
+                    cleared: 0,
+                };
+                let _ = seen.send(HeardTerminal {
+                    name: request.name,
+                    command: request.command,
+                    working_directory: request.working_directory,
+                    replace: request.replace,
+                });
+                if refuse {
+                    Err("The terminal 'busy' is still running.".into())
+                } else {
+                    Ok(info)
+                }
+            });
+        }
+    });
+    Ok((address, heard))
 }
 
 #[cfg(test)]
@@ -644,131 +722,126 @@ mod tests {
         (address, received)
     }
 
-    fn pwsh() -> Option<&'static str> {
-        ["pwsh", "pwsh.exe"].into_iter().find(|program| {
-            Command::new(program)
-                .args(["-NoProfile", "-Command", "exit 0"])
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
+    /// Sends what the module's `Start-TaskProxyTerminal` sends: a POST of the terminal asked for, as JSON, with the
+    /// run's key in its header. The status and body of the answer.
+    fn send_as_the_module(address: &str, key: Option<&str>, body: &str) -> (u16, String) {
+        let host = address.trim_start_matches("http://");
+        let mut stream = TcpStream::connect(host).unwrap();
+        let key_line = key.map(|key| format!("X-TaskProxy-Run: {key}\r\n")).unwrap_or_default();
+        write!(
+            stream,
+            "POST /terminal HTTP/1.1\r\nHost: {host}\r\n{key_line}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let status = answer.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = answer.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
+        (status, body)
     }
 
-    /// Runs PowerShell as Task Proxy would, with the module on the module path and the given key.
-    fn run_script(address: &str, key: Option<&str>, script: &str) -> std::process::Output {
-        let modules = tempfile::tempdir().unwrap();
-        fs::create_dir_all(modules.path().join("TaskProxy")).unwrap();
-        fs::write(modules.path().join("TaskProxy/TaskProxy.psm1"), MODULE).unwrap();
-        let mut command = Command::new(pwsh().unwrap());
-        command
-            // Errors are written plainly, since PowerShell colors and wraps the ones it shows.
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "try {{ {} }} catch {{ Write-Output \"ERROR: $($_.Exception.Message)\"; exit 1 }}",
-                    script
-                ),
-            ])
-            .env(
-                "PSModulePath",
-                module_path(
-                    modules.path(),
-                    std::env::var("PSModulePath").ok().as_deref(),
-                ),
-            )
-            .env("TASKPROXY_URL", address)
-            .env_remove("TASKPROXY_RUN");
-        if let Some(key) = key {
-            command.env("TASKPROXY_RUN", key);
-        }
-        command.output().unwrap()
+    /// What `Start-TaskProxyTerminal -Name iris -Command "& 'x.ps1'" -Replace` sends from `/tmp`.
+    const ASKED: &str = r#"{"name":"iris","command":"& 'x.ps1'","workingDirectory":"/tmp","replace":true}"#;
+
+    /// A refused request's answer reaches the client even when it reads only after the listener closed: its unread
+    /// body is read and dropped first, so the close never resets the connection (2026-12-07: a request without a key
+    /// now and then failed with "Connection reset by peer").
+    #[test]
+    fn a_refused_requests_answer_survives_the_listener_closing_first() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let mut stream = TcpStream::connect(&host).unwrap();
+        // (A body larger than the listener reads with the headers, so some of it is still unread when it answers)
+        let body = format!(r#"{{"name":"iris","command":"{}"}}"#, "x".repeat(32 * 1024));
+        write!(
+            stream,
+            "POST /terminal HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        serve_connection(served, |_| None, |_, _| unreachable!("refused before anything opens")).unwrap();
+        // (Only now, once the listener's side is closed, is the answer read)
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 401") || answer.starts_with("HTTP/1.1 403"), "{answer}");
     }
 
     #[test]
-    fn the_module_opens_a_terminal_from_a_script() {
-        if pwsh().is_none() {
-            eprintln!("PowerShell is not installed, so the module was not tried.");
-            return;
+    fn the_module_sends_what_the_listener_reads() {
+        // The module's own words for the request, which `send_as_the_module` stands in for (its real runs are in e2e)
+        for part in [
+            "Invoke-RestMethod -Method Post -Uri \"$env:TASKPROXY_URL/terminal\"",
+            "'X-TaskProxy-Run' = $env:TASKPROXY_RUN",
+            "-ContentType 'application/json'",
+            "name             = $Name",
+            "command          = $Command",
+            "workingDirectory = $WorkingDirectory",
+            "replace          = [bool]$Replace",
+            "[bool]($env:TASKPROXY_URL -and $env:TASKPROXY_RUN)",
+        ] {
+            assert!(MODULE.contains(part), "{part}");
         }
+        assert!(KEY_HEADER.eq_ignore_ascii_case("X-TaskProxy-Run"));
+    }
+
+    #[test]
+    fn a_terminal_a_script_asks_for_is_opened_and_its_run_answered() {
         let (address, received) = listen();
-        let output = run_script(
-            &address,
-            Some("good"),
-            "if (Get-Command Start-TaskProxyTerminal -ErrorAction SilentlyContinue) { Set-Location ([IO.Path]::GetTempPath()); $r = Start-TaskProxyTerminal -Name iris -Command \"& 'x.ps1'\" -Replace; Write-Output \"opened $($r.terminal) $($r.run)\" } else { Write-Output 'not found' }",
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains("opened iris 9"),
-            "{}{}",
-            stdout,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let (status, body) = send_as_the_module(&address, Some("good"), ASKED);
+        assert_eq!(status, 200, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((answer["terminal"].as_str(), answer["run"].as_u64()), (Some("iris"), Some(9)));
         let request = received.try_recv().unwrap();
         assert_eq!(
-            (
-                request.name.as_str(),
-                request.command.as_str(),
-                request.replace
-            ),
-            ("iris", "& 'x.ps1'", true)
-        );
-        assert!(
-            request
-                .working_directory
-                .is_some_and(|folder| !folder.is_empty())
+            (request.name.as_str(), request.command.as_str(), request.replace, request.working_directory.as_deref()),
+            ("iris", "& 'x.ps1'", true, Some("/tmp"))
         );
     }
 
     #[test]
-    fn the_module_says_why_task_proxy_refused() {
-        if pwsh().is_none() {
-            return;
-        }
+    fn why_task_proxy_refused_is_answered_for_the_module_to_say() {
         let (address, received) = listen();
-        let output = run_script(
+        let (status, body) = send_as_the_module(
             &address,
             Some("good"),
-            "Start-TaskProxyTerminal -Name busy -Command 'x'",
+            r#"{"name":"busy","command":"x","workingDirectory":"/tmp","replace":false}"#,
         );
-        assert!(!output.status.success());
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains("ERROR: Task Proxy could not open the terminal 'busy'"),
-            "{}",
-            stdout
-        );
-        assert!(stdout.contains("still running"), "{}", stdout);
+        assert_eq!(status, 409);
+        assert!(body.contains("still running"), "{body}");
         assert_eq!(received.try_recv().unwrap().name, "busy");
     }
 
     #[test]
-    fn outside_task_proxy_the_module_says_so_and_sends_nothing() {
-        if pwsh().is_none() {
-            return;
-        }
+    fn a_request_without_a_runs_key_is_refused_and_nothing_is_opened() {
         let (address, received) = listen();
-        let output = run_script(
-            &address,
-            None,
-            "Write-Output (Test-TaskProxy); Start-TaskProxyTerminal -Name iris -Command 'x'",
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("False"));
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains("only works in scripts Task Proxy runs")
-        );
+        for key in [None, Some("wrong")] {
+            let (status, body) = send_as_the_module(&address, key, ASKED);
+            assert_eq!(status, 401);
+            assert!(body.contains("only answers scripts Task Proxy is running"), "{body}");
+        }
         assert!(received.try_recv().is_err());
-        // A wrong key is refused by the listener.
-        let output = run_script(
-            &address,
-            Some("wrong"),
-            "Start-TaskProxyTerminal -Name iris -Command 'x'",
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains("only answers scripts Task Proxy is running")
-        );
-        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_script_gets_the_address_its_key_and_the_module_path_from_the_computers() {
+        let played = crate::os::Played::new();
+        played.set_var("PSModulePath", "/usr/lib/ps");
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let env = script_env(&played, "k1");
+        if let (Some(address), Some(modules)) = (ADDRESS.get(), MODULES.get()) {
+            assert_eq!(
+                env,
+                vec![
+                    ("TASKPROXY_URL".into(), address.clone()),
+                    ("TASKPROXY_RUN".into(), "k1".into()),
+                    ("PSModulePath".into(), format!("{}{separator}/usr/lib/ps", modules.to_string_lossy())),
+                ]
+            );
+        } else {
+            assert!(env.is_empty(), "nothing until the listener started");
+        }
     }
 }

@@ -9,9 +9,11 @@
 use crate::common::{host_env, with_user_tool_dirs};
 use std::ffi::OsString;
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 /// How long reading the environment may take before the app's own is used instead.
+#[cfg(unix)]
 const READ_LIMIT: Duration = Duration::from_secs(5);
 
 /// Variables a shell sets for itself, which mean nothing to a program started elsewhere.
@@ -64,17 +66,6 @@ pub(crate) fn user_env() -> Vec<(String, Option<String>)> {
     changes
 }
 
-/// The PATH a program started now gets.
-pub(crate) fn user_path() -> OsString {
-    user_env()
-        .into_iter()
-        .rev()
-        .find(|(name, _)| is_path(name))
-        .and_then(|(_, value)| value.map(OsString::from))
-        .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_default()
-}
-
 /// Applies `user_env` to a command.
 pub(crate) fn apply(command: &mut std::process::Command) {
     for (name, value) in user_env() {
@@ -118,36 +109,19 @@ fn changed(own: &[(String, String)], fresh: &[(String, String)]) -> Vec<(String,
         .collect()
 }
 
-/// Runs `command` with its output read, ending it when it takes longer than `limit`. Its output, when it ended well.
-fn output_within(mut command: std::process::Command, limit: Duration) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut child = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    // Read apart from the wait, so a full pipe can't hold the program up
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        stdout.read_to_end(&mut out).map(|_| out)
-    });
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = reader.join().ok()?.ok()?;
-                return status.success().then_some(out);
-            }
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+/// Runs a program for what it prints, as reading the environment does: its output, when it ended well within
+/// `READ_LIMIT`.
+pub(crate) type Runner<'a> = &'a dyn Fn(&crate::os::Spec) -> Option<Vec<u8>>;
+
+/// `Runner` on this computer.
+#[cfg(unix)]
+fn run_here(spec: &crate::os::Spec) -> Option<Vec<u8>> {
+    use crate::os::Os;
+    crate::os::ThisComputer::default()
+        .run(spec, Some(READ_LIMIT))
+        .ok()
+        .filter(|ran| ran.success())
+        .map(|ran| ran.stdout)
 }
 
 /// `KEY=VALUE` lines, as systemd's environment generators print them.
@@ -190,35 +164,54 @@ fn with_vars(base: &[(String, String)], vars: Vec<(String, String)>) -> Vec<(Str
 
 #[cfg(unix)]
 fn read_session_env(base: &[(String, String)]) -> Option<Vec<(String, String)>> {
-    let after_systemd = with_vars(base, environment_d(base));
-    Some(login_shell(&after_systemd).unwrap_or(after_systemd))
+    session_env(base, &run_here, &|path| path.is_file())
 }
+
+/// The environment a new session would have, from `base`: systemd's `environment.d`, then the login shell.
+#[cfg(unix)]
+pub(crate) fn session_env(
+    base: &[(String, String)],
+    run: Runner<'_>,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Option<Vec<(String, String)>> {
+    let after_systemd = with_vars(base, environment_d(base, run, is_file));
+    Some(login_shell(&after_systemd, run).unwrap_or(after_systemd))
+}
+
+/// Where systemd's environment generator is.
+#[cfg(unix)]
+pub(crate) const GENERATORS: [&str; 2] = [
+    "/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator",
+    "/lib/systemd/user-environment-generators/30-systemd-environment-d-generator",
+];
 
 /// What systemd's `environment.d` files set (`~/.config/environment.d`, `/etc/environment.d`, ...), worked out by
 /// systemd's own generator from `base`, as it does when a session starts. Nothing where there's no systemd.
 #[cfg(unix)]
-fn environment_d(base: &[(String, String)]) -> Vec<(String, String)> {
-    let Some(generator) = [
-        "/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator",
-        "/lib/systemd/user-environment-generators/30-systemd-environment-d-generator",
-    ]
-    .into_iter()
-    .map(Path::new)
-    .find(|path| path.is_file()) else {
+pub(crate) fn environment_d(
+    base: &[(String, String)],
+    run: Runner<'_>,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Vec<(String, String)> {
+    let Some(generator) = GENERATORS.into_iter().find(|path| is_file(Path::new(path))) else {
         return Vec::new();
     };
-    let mut command = std::process::Command::new(generator);
-    command.env_clear().envs(base.iter().map(|(n, v)| (n, v)));
-    output_within(command, READ_LIMIT)
+    let spec = crate::os::Spec::new(generator)
+        .start_env(crate::os::StartEnv::Empty)
+        .envs(base.iter().map(|(n, v)| (n.clone(), Some(v.clone()))));
+    run(&spec)
         .map(|out| parse_lines(&String::from_utf8_lossy(&out)))
         .unwrap_or_default()
 }
 
+/// The marker a login shell prints before its environment.
+#[cfg(unix)]
+const MARKER: &str = "__TASKPROXY_ENVIRONMENT__";
+
 /// The environment the user's login shell has, started from `base`: interactive too, so `.bashrc` and `.zshrc` load,
 /// where many installers add their folders, and on macOS `/etc/paths` through `path_helper`.
 #[cfg(unix)]
-fn login_shell(base: &[(String, String)]) -> Option<Vec<(String, String)>> {
-    const MARKER: &str = "__TASKPROXY_ENVIRONMENT__";
+pub(crate) fn login_shell(base: &[(String, String)], run: Runner<'_>) -> Option<Vec<(String, String)>> {
     let shell = base
         .iter()
         .find(|(name, _)| name == "SHELL")
@@ -232,17 +225,16 @@ fn login_shell(base: &[(String, String)]) -> Option<Vec<(String, String)>> {
             }
             .to_string()
         });
-    let mut command = std::process::Command::new(shell);
-    command
+    let spec = crate::os::Spec::new(shell)
         .args([
-            "-l",
-            "-i",
-            "-c",
-            &format!("printf '\\n%s\\n' {MARKER}; env -0"),
+            "-l".to_string(),
+            "-i".to_string(),
+            "-c".to_string(),
+            format!("printf '\\n%s\\n' {MARKER}; env -0"),
         ])
-        .env_clear()
-        .envs(base.iter().map(|(n, v)| (n, v)));
-    parse_env0(&output_within(command, READ_LIMIT)?, MARKER)
+        .start_env(crate::os::StartEnv::Empty)
+        .envs(base.iter().map(|(n, v)| (n.clone(), Some(v.clone()))));
+    parse_env0(&run(&spec)?, MARKER)
 }
 
 #[cfg(windows)]
@@ -583,99 +575,87 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_program_that_takes_too_long_is_ended() {
-        if !cfg!(unix) {
-            return;
-        }
-        let mut slow = std::process::Command::new("sh");
-        slow.args(["-c", "sleep 5; echo late"]);
-        let start = std::time::Instant::now();
-        assert_eq!(output_within(slow, Duration::from_millis(200)), None);
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "it didn't wait for the program"
-        );
-        let mut quick = std::process::Command::new("sh");
-        quick.args(["-c", "echo done"]);
-        assert_eq!(output_within(quick, READ_LIMIT), Some(b"done\n".to_vec()));
-    }
+    /// What a played runner was asked to run.
+    #[cfg(unix)]
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<crate::os::Spec>>>;
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_variable_added_to_environment_d_after_the_app_started_is_given_to_programs() {
-        let generator = Path::new(
-            "/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator",
-        );
-        if !generator.is_file() {
-            eprintln!("No systemd environment generator here, so environment.d was not tried.");
-            return;
-        }
-        let home = tempfile::tempdir().unwrap();
-        let config = home.path().join(".config/environment.d");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(
-            config.join("50-tool.conf"),
-            "TASKPROXY_TEST_TOOL=/opt/tool\nTASKPROXY_TEST_PATH=/opt/tool/bin:${TASKPROXY_TEST_PATH}\n",
-        )
-        .unwrap();
-        let base = vars(&[
-            ("HOME", home.path().to_str().unwrap()),
-            (
-                "XDG_CONFIG_HOME",
-                home.path().join(".config").to_str().unwrap(),
-            ),
-            ("PATH", "/usr/bin:/bin"),
-            ("TASKPROXY_TEST_PATH", "/usr/bin:/bin"),
-            ("SHELL", "/bin/sh"),
-        ]);
-        // environment.d alone: a machine's login profile may set PATH outright afterwards (as GitHub's runners'
-        // /etc/profile does), which the login shell's own test covers. A list of the test's own is extended in place
-        // of PATH, which the machine's files may set outright too (Ubuntu reads /etc/environment as
-        // 99-environment.conf, after the test's file).
-        let fresh = with_vars(&base, environment_d(&base));
-        let get = |name: &str| {
-            fresh
+    /// A runner standing in for the programs: what each prints, by program, recording what it was started with.
+    #[cfg(unix)]
+    fn played(
+        answers: Vec<(&'static str, &'static [u8])>,
+    ) -> (impl Fn(&crate::os::Spec) -> Option<Vec<u8>>, Asked) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = seen.clone();
+        let run = move |spec: &crate::os::Spec| {
+            kept.lock().unwrap().push(spec.clone());
+            answers
                 .iter()
-                .rev()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.as_str())
+                .find(|(program, _)| *program == spec.program)
+                .map(|(_, out)| out.to_vec())
         };
-        assert_eq!(get("TASKPROXY_TEST_TOOL"), Some("/opt/tool"));
-        assert_eq!(
-            get("TASKPROXY_TEST_PATH"),
-            Some("/opt/tool/bin:/usr/bin:/bin")
-        );
+        (run, seen)
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_variable_a_login_shell_profile_sets_is_given_to_programs() {
-        let home = tempfile::tempdir().unwrap();
-        std::fs::write(home.path().join(".profile"), "echo 'a profile that prints'\nexport TASKPROXY_TEST_PROFILE=yes\nexport PATH=\"/opt/profile/bin:$PATH\"\n").unwrap();
-        let base = vars(&[
-            ("HOME", home.path().to_str().unwrap()),
-            (
-                "XDG_CONFIG_HOME",
-                home.path().join(".config").to_str().unwrap(),
-            ),
-            ("PATH", "/usr/bin:/bin"),
-            ("SHELL", "/bin/sh"),
-            ("ENV", ""),
-        ]);
-        let fresh = login_shell(&base).expect("the shell's environment");
-        let get = |name: &str| {
-            fresh
-                .iter()
-                .rev()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.as_str())
-        };
-        assert_eq!(get("TASKPROXY_TEST_PROFILE"), Some("yes"));
-        assert!(
-            get("PATH").unwrap().starts_with("/opt/profile/bin:"),
-            "{:?}",
-            get("PATH")
+    fn systemds_generator_is_run_with_the_base_environment_alone_and_its_lines_read() {
+        let generator = GENERATORS[0];
+        let (run, seen) = played(vec![(
+            generator,
+            b"TASKPROXY_TEST_TOOL=/opt/tool\nTASKPROXY_TEST_PATH=/opt/tool/bin:/usr/bin\n",
+        )]);
+        let base = vars(&[("HOME", "/home/a"), ("TASKPROXY_TEST_PATH", "/usr/bin")]);
+        let found = environment_d(&base, &run, &|path| path == Path::new(generator));
+        assert_eq!(
+            found,
+            vars(&[
+                ("TASKPROXY_TEST_TOOL", "/opt/tool"),
+                ("TASKPROXY_TEST_PATH", "/opt/tool/bin:/usr/bin")
+            ])
+        );
+        let spec = seen.lock().unwrap()[0].clone();
+        assert_eq!(spec.start_env, crate::os::StartEnv::Empty, "nothing of Task Proxy's own");
+        assert_eq!(
+            spec.env,
+            base.iter()
+                .map(|(n, v)| (n.clone(), Some(v.clone())))
+                .collect::<Vec<_>>()
+        );
+        // Without systemd there's nothing to run
+        let (run, seen) = played(Vec::new());
+        assert!(environment_d(&base, &run, &|_| false).is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_users_login_shell_is_asked_interactively_and_what_its_profiles_print_is_left_out() {
+        let (run, seen) = played(vec![(
+            "/usr/bin/zsh",
+            b"a profile that prints\n\n__TASKPROXY_ENVIRONMENT__\nTASKPROXY_TEST_PROFILE=yes\0PATH=/opt/profile/bin:/usr/bin\0",
+        )]);
+        let base = vars(&[("SHELL", "/usr/bin/zsh"), ("PATH", "/usr/bin")]);
+        let fresh = login_shell(&base, &run).expect("the shell's environment");
+        assert_eq!(
+            fresh,
+            vars(&[
+                ("TASKPROXY_TEST_PROFILE", "yes"),
+                ("PATH", "/opt/profile/bin:/usr/bin")
+            ])
+        );
+        let spec = seen.lock().unwrap()[0].clone();
+        assert_eq!(&spec.args[..3], ["-l", "-i", "-c"]);
+        assert!(spec.args[3].contains(MARKER) && spec.args[3].ends_with("env -0"));
+        assert_eq!(spec.start_env, crate::os::StartEnv::Empty);
+        // A shell that fails, or isn't there, leaves the environment as systemd's left it
+        let (run, _) = played(Vec::new());
+        let generator = GENERATORS[1];
+        let (with_generator, _) = played(vec![(generator, b"A=1\n")]);
+        assert_eq!(login_shell(&base, &run), None);
+        let both = |spec: &crate::os::Spec| with_generator(spec).or_else(|| run(spec));
+        assert_eq!(
+            session_env(&base, &both, &|path| path == Path::new(generator)),
+            Some(with_vars(&base, vars(&[("A", "1")])))
         );
     }
 }

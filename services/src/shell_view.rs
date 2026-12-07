@@ -364,6 +364,13 @@ pub mod testing {
 
     use super::*;
 
+    /// Gives `app` a new played computer (`os::Played`: no programs, environment or network until given some) and
+    /// returns it to script. An app in a test build already starts with one of its own; this is for a test that plays
+    /// programs, downloads, the clipboard, the trash and the rest (see `os.rs`).
+    pub fn play_computer(app: &AppCtx) -> crate::os::Played {
+        crate::os::play(app)
+    }
+
     /// Uses `key` as the security key for the whole process, so nothing it does reads or writes the OS keychain, and
     /// what it saves is encrypted with that key: for a process working only in a data folder of its own (the native
     /// app's recordings and snapshots), never the app.

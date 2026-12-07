@@ -4,8 +4,8 @@
 // (Without the recorder, only its test uses it)
 #![cfg_attr(not(feature = "record"), allow(dead_code))]
 
+use crate::repo_setup::Author;
 use std::path::Path;
-use std::process::Command;
 
 pub const NAME: &str = "Acme Storefront";
 
@@ -306,22 +306,15 @@ fn write(root: &Path, path: &str, text: &str) -> Result<(), String> {
     std::fs::write(&file, text).map_err(|err| format!("{}: {err}", file.display()))
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<(), String> {
-    let out = Command::new("git")
-        .args(["-c", "user.name=Sam Rivera", "-c", "user.email=sam@acme.test", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|err| format!("git couldn't run: {err}"))?;
-    if out.status.success() { Ok(()) } else { Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr))) }
-}
+/// Who makes the demo's commits.
+const SAM: Author = Author { name: "Sam Rivera", email: "sam@acme.test" };
 
 /// Adds `origin` named by `shown` (as the Git Controller shows it, a GitHub address), which git and libgit2 read as
 /// `remote` (a folder beside it, through `url.<remote>.insteadOf`), so a recording shows no temporary folder and
 /// never reaches GitHub.
 fn add_remote(dir: &Path, remote: &str, shown: &str) -> Result<(), String> {
-    git(dir, &["remote", "add", "origin", shown])?;
-    git(dir, &["config", &format!("url.{remote}.insteadOf"), shown])
+    SAM.add_remote(dir, "origin", shown)?;
+    SAM.set_config(dir, &format!("url.{remote}.insteadOf"), shown)
 }
 
 /// Where the demo project's remote is: a bare repository beside it.
@@ -359,9 +352,8 @@ pub fn make_others(root: &Path) -> Result<Vec<(String, String)>, String> {
         write(&dir, "README.md", &format!("# {name}\n"))?;
         write(&dir, "assets/logo.svg", &logo(background, art))?;
         write(&dir, ".taskproxy/Project.json", "{\n  \"icon\": \"assets/logo.svg\"\n}\n")?;
-        git(&dir, &["init", "-q"])?;
-        git(&dir, &["add", "-A"])?;
-        git(&dir, &["commit", "-q", "-m", "Feature: The first commit"])?;
+        SAM.init(&dir)?;
+        SAM.commit_all(&dir, "Feature: The first commit")?;
         if *folder == "acme-mobile" {
             write(&dir, "README.md", &format!("# {name}\n\nThe app for iOS and Android.\n"))?;
         }
@@ -380,32 +372,29 @@ pub fn make_workspace(beside: &Path) -> Result<String, String> {
         let dir = base.join(folder);
         let remote = base.with_file_name(format!(".acme-{folder}-remote.git")).to_string_lossy().replace('\\', "/");
         write(&dir, "README.md", &format!("# {folder}\n"))?;
-        git(&dir, &["init", "-q"])?;
-        git(&dir, &["add", "-A"])?;
-        git(&dir, &["commit", "-q", "-m", "Feature: The first commit"])?;
-        git(&dir, &["init", "-q", "--bare", &remote])?;
+        SAM.init(&dir)?;
+        SAM.commit_all(&dir, "Feature: The first commit")?;
+        SAM.init_bare(Path::new(&remote))?;
         add_remote(&dir, &remote, &format!("https://github.com/acme/{folder}.git"))?;
-        git(&dir, &["push", "-q", "-u", "origin", "main"])?;
+        SAM.push(&dir, &["main"], true)?;
         let other = base.with_file_name(format!(".acme-{folder}-teammate"));
-        git(&dir, &["clone", "-q", &remote, &other.to_string_lossy()])?;
+        SAM.clone(&remote, &other, None)?;
         for n in 0..behind {
             write(&other, &format!("notes/{n}.md"), "A teammate's change.\n")?;
-            git(&other, &["add", "-A"])?;
-            git(&other, &["commit", "-q", "-m", "Docs: A teammate's change"])?;
+            SAM.commit_all(&other, "Docs: A teammate's change")?;
         }
         if behind > 0 {
-            git(&other, &["push", "-q"])?;
+            SAM.push(&other, &["main"], false)?;
         }
         let _ = std::fs::remove_dir_all(&other);
         for n in 0..ahead {
             write(&dir, &format!("src/{n}.js"), "export {};\n")?;
-            git(&dir, &["add", "-A"])?;
-            git(&dir, &["commit", "-q", "-m", "Feature: A component"])?;
+            SAM.commit_all(&dir, "Feature: A component")?;
         }
         for n in 0..changes {
             write(&dir, &format!("src/change{n}.js"), "export {};\n")?;
         }
-        git(&dir, &["fetch", "-q"])?;
+        SAM.fetch(&dir)?;
     }
     Ok(base.to_string_lossy().replace('\\', "/"))
 }
@@ -454,31 +443,28 @@ pub fn make(root: &Path) -> Result<(), String> {
         write(root, path, svg)?;
     }
     write(root, ".taskproxy/Project.json", "{\n  \"icon\": \"assets/brand/storefront-logo.svg\"\n}\n")?;
-    git(root, &["init", "-q"])?;
-    git(root, &["add", "-A"])?;
-    git(root, &["commit", "-q", "-m", "Feature: The storefront's first pages"])?;
-    git(root, &["branch", "bug/checkout-rounding"])?;
-    git(root, &["checkout", "-q", "-b", "feature/cart-discounts"])?;
+    SAM.init(root)?;
+    SAM.commit_all(root, "Feature: The storefront's first pages")?;
+    SAM.branch(root, "bug/checkout-rounding")?;
+    SAM.switch_new(root, "feature/cart-discounts")?;
     // Its remote a bare repository beside it, so fetches stay on this computer: the branch pushed, then two commits
     // made here (ahead 2), and one pushed from another clone (behind 1, once fetched)
     let remote = remote_of(root);
-    git(root, &["init", "-q", "--bare", &remote])?;
+    SAM.init_bare(Path::new(&remote))?;
     add_remote(root, &remote, "https://github.com/acme/storefront.git")?;
-    git(root, &["push", "-q", "origin", "main", "bug/checkout-rounding"])?;
-    git(root, &["push", "-q", "-u", "origin", "feature/cart-discounts"])?;
+    SAM.push(root, &["main", "bug/checkout-rounding"], false)?;
+    SAM.push(root, &["feature/cart-discounts"], true)?;
     let other = root.with_file_name(".acme-storefront-teammate");
-    git(root, &["clone", "-q", "-b", "feature/cart-discounts", &remote, &other.to_string_lossy()])?;
+    SAM.clone(&remote, &other, Some("feature/cart-discounts"))?;
     write(&other, "docs/discounts.md", "# Discounts\n\nA discount lowers the cart total, never below zero.\n")?;
-    git(&other, &["add", "-A"])?;
-    git(&other, &["commit", "-q", "-m", "Docs: How discounts apply"])?;
-    git(&other, &["push", "-q"])?;
+    SAM.commit_all(&other, "Docs: How discounts apply")?;
+    SAM.push(&other, &["feature/cart-discounts"], false)?;
     let _ = std::fs::remove_dir_all(&other);
     write(root, "src/discounts.js", "export const percentOff = (total, percent) => total * (1 - percent / 100);\n")?;
-    git(root, &["add", "-A"])?;
-    git(root, &["commit", "-q", "-m", "Feature: Percent-off discounts"])?;
+    SAM.commit_all(root, "Feature: Percent-off discounts")?;
     write(root, "src/discounts.js", "export const percentOff = (total, percent) => Math.max(0, total * (1 - percent / 100));\n")?;
-    git(root, &["commit", "-q", "-am", "Bug: A discount over 100% made the total negative"])?;
-    git(root, &["fetch", "-q"])?;
+    SAM.commit_all(root, "Bug: A discount over 100% made the total negative")?;
+    SAM.fetch(root)?;
 
     write(root, "README.md", README_AFTER)?;
     write(root, "src/cart.js", CART_AFTER)?;
@@ -493,13 +479,12 @@ pub fn make(root: &Path) -> Result<(), String> {
 
 /// Commits everything in the demo project, as `message`.
 pub fn commit_all(root: &Path, message: &str) -> Result<(), String> {
-    git(root, &["add", "-A"])?;
-    git(root, &["commit", "-q", "-m", message])
+    SAM.commit_all(root, message).map(|_| ())
 }
 
 /// Makes a branch in the demo project where it is, without switching to it.
 pub fn branch(root: &Path, name: &str) -> Result<(), String> {
-    git(root, &["branch", name])
+    SAM.branch(root, name)
 }
 
 /// Where a plugin of TaskProxyPlugins is, its demo's screens in its `demo/` folder: its publish script writes them
@@ -526,7 +511,7 @@ fn plugin_screens(id: &str, names: &[&'static str]) -> Result<std::collections::
 /// The branch checked out in the open project.
 fn open_branch(app: &taskproxy::app::AppCtx) -> String {
     let path = taskproxy::shell_view::open_project(app).map(|p| p.path).unwrap_or_default();
-    Command::new("git").args(["-C", &path, "rev-parse", "--abbrev-ref", "HEAD"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    crate::repo_setup::current_branch(Path::new(&path)).unwrap_or_default()
 }
 
 /// Shows plugin `manifest` in `app` with `render` and `action` in place of running it, listed in the catalog too.
@@ -590,7 +575,7 @@ const LOGIN_RS: &str = "use std::time::{Duration, Instant};\n\npub struct Login 
 pub fn github_branch(root: &Path) -> Result<(), String> {
     write(root, GITHUB_FILE, LOGIN_RS)?;
     commit_all(root, "Feature: Discounts")?;
-    git(root, &["checkout", "-q", "-b", GITHUB_BRANCH])?;
+    SAM.switch_new(root, GITHUB_BRANCH)?;
     let changed = LOGIN_RS
         .replace("let timeout = Duration::from_secs(10);", "let timeout = self.settings.request_timeout().unwrap_or(DEFAULT_TIMEOUT);")
         .replace("                    std::thread::sleep", "                    self.progress.tick();\n                    std::thread::sleep");
@@ -698,12 +683,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("acme-storefront");
         make(&root).unwrap();
-        let status = Command::new("git").args(["status", "--porcelain", "--branch"]).current_dir(&root).output().unwrap();
-        let status = String::from_utf8_lossy(&status.stdout);
-        assert!(status.starts_with("## feature/cart-discounts"), "{status}");
+        assert_eq!(crate::repo_setup::current_branch(&root).unwrap(), "feature/cart-discounts");
+        let changes = crate::repo_setup::changes(&root);
         for change in [" M README.md", " M src/cart.js", " M src/nav.json", "?? tests/"] {
-            assert!(status.contains(change), "{change} in {status}");
+            assert!(changes.iter().any(|c| c == change), "{change} in {changes:?}");
         }
+        // Two commits ahead of its remote branch, and one behind once fetched
+        let repo = git2::Repository::open(&root).unwrap();
+        let (local, upstream) = (repo.revparse_single("HEAD").unwrap().id(), repo.revparse_single("refs/remotes/origin/feature/cart-discounts").unwrap().id());
+        assert_eq!(repo.graph_ahead_behind(local, upstream).unwrap(), (2, 1));
         let page = taskproxy::services::page_format::parse(&std::fs::read_to_string(root.join(format!(".taskproxy/pages/{ONBOARDING}.md"))).unwrap());
         assert_eq!((page.title.as_str(), page.segments.len()), ("Team Onboarding", 4));
         assert_eq!(navigation()[2]["children"].as_array().map(Vec::len), Some(2));

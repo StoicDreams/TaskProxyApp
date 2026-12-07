@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.4.2"
+version = "0.4.3"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -18,6 +18,9 @@ name = "taskproxy"
 [features]
 # What another crate's tests need of this one's state (the native app's): never on in a build.
 test-support = []
+# What the end-to-end tests (e2e/, run only on a developer's computer) check on the real computer (src/e2e.rs): never
+# on in a build, and never with test-support.
+e2e = []
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -42,6 +45,8 @@ base64 = "0.23"
 fastembed = { version = "6.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
 emojis = "0.9"
 git2 = { version = "0.19", features = ["vendored-openssl"] }
+# zlib built in rather than the system's, so no build (the tests' included) needs a libz installed to load
+libz-sys = { version = "1", features = ["static"] }
 chrono = "0.4"
 ignore = "0.4"
 portable-pty = "0.9"

@@ -250,7 +250,7 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
             $files = @{ 'native/Cargo.toml' = "[package]`nname = `"native`"`n" }
             $passed = Invoke-Publish -Environment (& $cargo $false) -Files $files
             $passed.Code | Should -Be 0 -Because $passed.Output
-            $passed.Lines | Should -Contain 'cargo test -p taskproxy-native --features record'
+            $passed.Lines | Should -Contain 'cargo test -p taskproxy-native --no-default-features --features record'
             $failed = Invoke-Publish -Environment (& $cargo $true) -Files $files
             $failed.Code | Should -Not -Be 0
             $failed.Output | Should -MatchExactly (Text "Run the native app's tests failed")

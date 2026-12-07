@@ -9,7 +9,6 @@
 //! gets the account's id and name, never the cookies. Apps belong to client companies, so MyFi gives them no more
 //! than that, never the user's email.
 use crate::prelude::*;
-use keyring::Entry;
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -486,14 +485,13 @@ pub(crate) fn sign_in_page_url(request: &str) -> Result<String, String> {
     Ok(format!("{}?app=taskproxy&request={}", SIGNIN_PAGE, request))
 }
 
-fn keychain_entry() -> Result<Entry, String> {
-    Entry::new(KEYCHAIN_SERVICE_NAME, KEYCHAIN_SESSION)
-        .map_err(|err| format!("The keychain could not be opened: {:?}", err))
-}
-
+/// The sign-in kept in the keychain, through this computer (`os::process`: in tests a played one, whose keychain is
+/// empty, so a test is always signed out unless it plays MyFi).
 async fn read_stored() -> Option<StoredSignIn> {
     task::spawn_blocking(|| {
-        let password = keychain_entry().ok()?.get_password().ok()?;
+        let password = crate::os::process()
+            .secret(KEYCHAIN_SERVICE_NAME, KEYCHAIN_SESSION)
+            .ok()??;
         serde_json::from_str(&password).ok()
     })
     .await
@@ -504,9 +502,9 @@ async fn read_stored() -> Option<StoredSignIn> {
 async fn write_stored(stored: StoredSignIn) -> Result<(), String> {
     task::spawn_blocking(move || {
         let json = serde_json::to_string(&stored).map_err(|err| err.to_string())?;
-        keychain_entry()?
-            .set_password(&json)
-            .map_err(|err| format!("Your sign-in could not be saved in the keychain: {:?}", err))
+        crate::os::process()
+            .set_secret(KEYCHAIN_SERVICE_NAME, KEYCHAIN_SESSION, &json)
+            .map_err(|err| format!("Your sign-in could not be saved in the keychain: {}", err))
     })
     .await
     .map_err(|err| err.to_string())?
@@ -514,14 +512,17 @@ async fn write_stored(stored: StoredSignIn) -> Result<(), String> {
 
 async fn delete_stored() {
     let _ = task::spawn_blocking(|| {
-        if let Ok(entry) = keychain_entry() {
-            let _ = entry.delete_credential();
-        }
+        crate::os::process().delete_secret(KEYCHAIN_SERVICE_NAME, KEYCHAIN_SESSION);
     })
     .await;
 }
 
+/// api.myfi.ws. A test's computer has no network, so there it's refused (`os::played_by_default`): tests play MyFi
+/// instead (`shell_view::testing::play_myfi`).
 pub(crate) fn api() -> Result<MyFiApi, String> {
+    if crate::os::played_by_default() {
+        return Err(String::from("A test's computer has no network, so api.myfi.ws isn't asked."));
+    }
     MyFiApi::new(API)
 }
 
@@ -605,7 +606,7 @@ pub(crate) async fn myfi_sign_in_start() -> Result<SignInStarted, String> {
         return Ok(SignInStarted { code: String::from(PLAYED_CODE), url: String::from("https://www.stoicdreams.com/"), opened: true });
     }
     let (secret, challenge) = new_secret();
-    let name = computer_name(sysinfo::System::host_name().ok());
+    let name = computer_name(crate::os::process().host_name());
     let started = api()?.start(&challenge, &name).await?;
     let url = sign_in_page_url(&started.request)?;
     SIGN_INS.begin(
@@ -614,7 +615,7 @@ pub(crate) async fn myfi_sign_in_start() -> Result<SignInStarted, String> {
         Duration::from_secs(started.expires_in.min(3600)),
     )?;
     // The dialog shows the page's address when the browser doesn't open, so that is not the end of it.
-    let opened = crate::services::browser::open_in_browser(&url)
+    let opened = crate::services::browser::open_in_browser(crate::os::process(), &url)
         .await
         .is_ok();
     Ok(SignInStarted {

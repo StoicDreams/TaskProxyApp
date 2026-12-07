@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use taskproxy::app::AppCtx;
+#[cfg(feature = "web-view")]
 use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
 
 /// Messages for the window's thread, which GTK is asked to drain there.
@@ -241,54 +242,19 @@ pub fn run(
     overlay.set_overlay_pass_through(&sites_layer, true);
     sites_layer.show();
     page.pack_end(&overlay, true, true, 0);
-    let hosted: Rc<RefCell<crate::site_view::Hosted<wry::WebView>>> = Rc::default();
+    #[cfg(feature = "web-view")]
+    let hosted: Rc<RefCell<crate::site_view::Hosted<wry::WebView, wry::WebContext>>> = Rc::default();
     let sync_sites: Rc<dyn Fn()> = Rc::new({
-        let (shell, hosted, layer, app, wake) = (shell.clone(), hosted.clone(), sites_layer.clone(), app.clone(), wake.clone());
+        #[cfg(feature = "web-view")]
+        let (hosted, layer, app, wake) = (hosted.clone(), sites_layer.clone(), app.clone(), wake.clone());
+        let shell = shell.clone();
         move || {
             let Ok(frame) = shell.try_borrow_mut().map(|mut shell| shell.take_sites()) else { return };
             for url in &frame.open {
                 let _ = open::that_detached(url);
             }
-            let mut hosted = hosted.borrow_mut();
-            for key in hosted.stale(&frame.requests, 600) {
-                let _ = key;
-            }
-            let data_dir = app.data_dir().unwrap_or_default();
-            for request in &frame.requests {
-                // A view showing something else is made again
-                if hosted.views.get(&request.key).is_some_and(|(_, shown)| *shown != request.content) {
-                    hosted.views.remove(&request.key);
-                }
-                let r = request.rect;
-                let bounds = wry::Rect { position: wry::dpi::LogicalPosition::new(r.min.x as f64, r.min.y as f64).into(), size: wry::dpi::LogicalSize::new(r.width() as f64, r.height() as f64).into() };
-                if !hosted.views.contains_key(&request.key) {
-                    let crate::site_view::Hosted { contexts, views, .. } = &mut *hosted;
-                    let context = contexts.entry(request.data.clone()).or_insert_with(|| wry::WebContext::new(Some(crate::site_view::data_folder(&data_dir, &request.data))));
-                    match crate::site_view::builder(context, &request.key, &request.content, frame.events.clone(), wake.clone()).with_bounds(bounds).build_gtk(&layer) {
-                        Ok(view) => {
-                            views.insert(request.key.clone(), (view, request.content.clone()));
-                        }
-                        Err(err) => eprintln!("A website couldn't be shown: {err}"),
-                    }
-                }
-                if let Some((view, _)) = hosted.views.get(&request.key) {
-                    let _ = view.set_bounds(bounds);
-                    let widget = view.webview();
-                    layer.move_(&widget, r.min.x.round() as i32, r.min.y.round() as i32);
-                    widget.set_size_request(r.width().round() as i32, r.height().round() as i32);
-                    let _ = view.set_visible(true);
-                }
-            }
-            for (key, (view, _)) in &hosted.views {
-                if !frame.requests.iter().any(|r| r.key == *key) {
-                    let _ = view.set_visible(false);
-                }
-            }
-            for (key, command) in &frame.commands {
-                if let Some((view, _)) = hosted.views.get(key) {
-                    crate::site_view::run(view, command);
-                }
-            }
+            #[cfg(feature = "web-view")]
+            host_sites(&hosted, &layer, &app, &wake, &frame);
         }
     });
 
@@ -413,4 +379,50 @@ pub fn run(
     gtk::main();
     taskproxy::lifecycle::shutdown(&app);
     0
+}
+
+/// Makes, places, shows and hides the isolated web views as the native page asked this frame (in `layer`, over the
+/// page), and runs what was asked of them.
+#[cfg(feature = "web-view")]
+fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebContext>>, layer: &gtk::Fixed, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, frame: &crate::shell::SiteFrame) {
+    let mut hosted = hosted.borrow_mut();
+    for key in hosted.stale(&frame.requests, 600) {
+        let _ = key;
+    }
+    let data_dir = app.data_dir().unwrap_or_default();
+    for request in &frame.requests {
+        // A view showing something else is made again
+        if hosted.views.get(&request.key).is_some_and(|(_, shown)| *shown != request.content) {
+            hosted.views.remove(&request.key);
+        }
+        let r = request.rect;
+        let bounds = wry::Rect { position: wry::dpi::LogicalPosition::new(r.min.x as f64, r.min.y as f64).into(), size: wry::dpi::LogicalSize::new(r.width() as f64, r.height() as f64).into() };
+        if !hosted.views.contains_key(&request.key) {
+            let crate::site_view::Hosted { contexts, views, .. } = &mut *hosted;
+            let context = contexts.entry(request.data.clone()).or_insert_with(|| wry::WebContext::new(Some(crate::site_view::data_folder(&data_dir, &request.data))));
+            match crate::site_view::builder(context, &request.key, &request.content, frame.events.clone(), wake.clone()).with_bounds(bounds).build_gtk(layer) {
+                Ok(view) => {
+                    views.insert(request.key.clone(), (view, request.content.clone()));
+                }
+                Err(err) => eprintln!("A website couldn't be shown: {err}"),
+            }
+        }
+        if let Some((view, _)) = hosted.views.get(&request.key) {
+            let _ = view.set_bounds(bounds);
+            let widget = view.webview();
+            layer.move_(&widget, r.min.x.round() as i32, r.min.y.round() as i32);
+            widget.set_size_request(r.width().round() as i32, r.height().round() as i32);
+            let _ = view.set_visible(true);
+        }
+    }
+    for (key, (view, _)) in &hosted.views {
+        if !frame.requests.iter().any(|r| r.key == *key) {
+            let _ = view.set_visible(false);
+        }
+    }
+    for (key, command) in &frame.commands {
+        if let Some((view, _)) = hosted.views.get(key) {
+            crate::site_view::run(view, command);
+        }
+    }
 }

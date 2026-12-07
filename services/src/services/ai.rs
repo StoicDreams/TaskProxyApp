@@ -185,6 +185,16 @@ pub(crate) enum ProviderKind {
 #[derive(Clone, Default)]
 struct Reach(Option<AppCtx>);
 
+impl Reach {
+    /// The computer a command provider runs on: the app's, else this one.
+    fn os(&self) -> Arc<dyn crate::os::Os> {
+        self.0
+            .as_ref()
+            .map(crate::os::of)
+            .unwrap_or_else(crate::os::process)
+    }
+}
+
 impl std::fmt::Debug for Reach {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Reach")
@@ -1882,174 +1892,6 @@ fn model_in_single_quotes(command: &str) -> bool {
     false
 }
 
-/// A command's process, and every process it starts. Dropped before it ends, such as when the user cancels or it
-/// takes too long, it ends all of them: `kill_on_drop` ends only PowerShell, and `claude` would keep running. Once
-/// the command ends, what it left running in the background ends too, which nothing else would end.
-struct ProcessTree {
-    /// Always set until it is dropped, when Windows hands it to the thread that ends the tree.
-    child: Option<tokio::process::Child>,
-    /// A job holding the command and everything it starts, which ends them all when it is closed.
-    #[cfg(windows)]
-    job: Option<Job>,
-}
-
-impl ProcessTree {
-    fn new(child: tokio::process::Child) -> Self {
-        Self {
-            #[cfg(windows)]
-            job: Job::holding(&child),
-            child: Some(child),
-        }
-    }
-
-    /// Waits for the command to end. On Unix, what it left in its process group is ended before the command is
-    /// waited for: until then the group's id can't go to another group, and after it, it could.
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let Some(child) = self.child.as_mut() else {
-            return Err(std::io::Error::other("The command was already ended."));
-        };
-        #[cfg(unix)]
-        if let Some(pid) = child.id()
-            && let Ok(group) = libc::pid_t::try_from(pid)
-            && task::spawn_blocking(move || ended_unreaped(pid))
-                .await
-                .unwrap_or(false)
-        {
-            // SAFETY: killpg only sends a signal. The command leads the group and hasn't been waited for yet, so
-            // the group is still its own.
-            unsafe {
-                libc::killpg(group, libc::SIGKILL);
-            }
-        }
-        child.wait().await
-    }
-}
-
-/// Waits for a process to end, leaving it to be waited for again, so its id stays its own. False when it can't be
-/// waited for, such as when it was already.
-#[cfg(unix)]
-fn ended_unreaped(pid: u32) -> bool {
-    loop {
-        // SAFETY: waitid writes only to the zeroed siginfo given. WNOWAIT leaves the process to be reaped later.
-        let result = unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
-        };
-        if result == 0 {
-            return true;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return false;
-        }
-    }
-}
-
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        // The id is gone once the process has ended and been waited for, when `wait` has already ended its group.
-        if let Some(child) = self.child.take()
-            && child.id().is_some()
-        {
-            kill_tree(child);
-        }
-        // On Windows, closing the job as this is dropped ends what is left in it.
-    }
-}
-
-/// A Windows job object that ends every process in it when it is closed. PowerShell is put in it as it starts, and
-/// every process it starts after that is in it too.
-#[cfg(windows)]
-struct Job(windows_sys::Win32::Foundation::HANDLE);
-
-// SAFETY: a job's handle can be used and closed from any thread.
-#[cfg(windows)]
-unsafe impl Send for Job {}
-#[cfg(windows)]
-unsafe impl Sync for Job {}
-
-#[cfg(windows)]
-impl Job {
-    /// A job holding `child`, or None when one couldn't be made, when the command ends as it did before jobs.
-    fn holding(child: &tokio::process::Child) -> Option<Job> {
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        };
-        let process = child.raw_handle()?;
-        // SAFETY: each call is given a valid handle, and the limits a pointer to a value of the size given.
-        unsafe {
-            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if handle.is_null() {
-                return None;
-            }
-            // Closed by its drop if it can't be set up.
-            let job = Job(handle);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_ref(&limits).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            ) == 0
-            {
-                return None;
-            }
-            if AssignProcessToJobObject(job.0, process.cast()) == 0 {
-                return None;
-            }
-            Some(job)
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Job {
-    fn drop(&mut self) {
-        // SAFETY: the handle is this job's own, and closed only here.
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-/// Ends a command's process group. The command leads its own group, so this reaches only what it started.
-#[cfg(unix)]
-fn kill_tree(mut child: tokio::process::Child) {
-    if let Some(group) = child.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
-        // SAFETY: killpg only sends a signal. The group can't be another's, since its leader hasn't been waited for.
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
-    }
-    let _ = child.start_kill();
-}
-
-/// Ends a command's process and every process under it. `taskkill` is waited for on a thread of its own, since this
-/// runs on one of the async runtime's threads. The thread keeps the process until then, so PowerShell is still
-/// running for `taskkill` to find the tree under it, and its id can't go to another process meanwhile.
-#[cfg(windows)]
-fn kill_tree(mut child: tokio::process::Child) {
-    let Some(id) = child.id() else {
-        return;
-    };
-    std::thread::spawn(move || {
-        let _ = create_command("taskkill")
-            .args(["/PID", &id.to_string(), "/T", "/F"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = child.start_kill();
-    });
-}
-
-#[cfg(not(any(unix, windows)))]
-fn kill_tree(mut child: tokio::process::Child) {
-    let _ = child.start_kill();
-}
-
 /// A pipe's output up to `limit` bytes, and the pipe when there was more.
 async fn read_upto<R: AsyncRead + Unpin>(pipe: Option<R>, limit: usize) -> (Vec<u8>, Option<R>) {
     let mut output = Vec::new();
@@ -2124,37 +1966,41 @@ async fn run_command_capped(
     folder: Option<&Path>,
     limit: usize,
 ) -> Result<String, String> {
-    let (installed, pwsh) = crate::services::terminal_controller::resolve_pwsh();
+    let os = provider.reach.os();
+    let looking = os.clone();
+    let (installed, pwsh) = task::spawn_blocking(move || {
+        crate::services::terminal_controller::resolve_pwsh(looking.as_ref())
+    })
+    .await
+    .map_err(|err| err.to_string())?;
     if !installed {
         return Err(String::from(
             "PowerShell is needed to run an AI command, and it isn't installed.",
         ));
     }
-    let mut command = tokio::process::Command::from(create_command(&pwsh));
-    command
+    // The command and everything it starts are one tree, ended together when the request ends.
+    let mut spec = crate::os::Spec::new(pwsh)
         .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &command_line(&provider.command),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            command_line(&provider.command),
         ])
         .env(MODEL_VARIABLE, model)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
+        .piped_in()
+        .piped_out()
+        .piped_err()
+        .tree();
     if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
-        command.current_dir(folder);
+        spec = spec.cwd(folder);
     }
-    let mut child = command
-        .spawn()
+    let started = os
+        .start(&spec)
         .map_err(|err| format!("{} could not start: {}", provider.name, err))?;
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let mut tree = ProcessTree::new(child);
+    let stdin = started.stdin;
+    let stdout = started.stdout;
+    let stderr = started.stderr;
+    let mut tree = started.process;
     // The prompt is written while the output is read, since a command can fill its output pipe before reading all of
     // its input, and then neither side would go on.
     let write = async move {
@@ -2194,13 +2040,30 @@ async fn run_command_capped(
             "{} failed{}: {}",
             provider.name,
             status
-                .code()
+                .code
                 .map(|code| format!(" (exit code {})", code))
                 .unwrap_or_default(),
             error_detail(detail)
         ));
     }
     Ok(stdout)
+}
+
+/// Runs `command` as a command provider does, on this computer, for the end-to-end tests (`crate::e2e`).
+#[cfg(feature = "e2e")]
+pub(crate) async fn run_command_for_e2e(command: &str, model: &str, prompt: &str) -> Result<String, String> {
+    let provider = StoredProvider {
+        id: "e2e".into(),
+        name: "Command".into(),
+        kind: ProviderKind::Command,
+        command: command.into(),
+        models: vec![AiModel {
+            id: model.into(),
+            name: String::new(),
+        }],
+        ..Default::default()
+    };
+    run_command(&provider, model, prompt, None).await
 }
 
 /// What a command printed when it failed, kept short. A long one keeps its start and its end, since tools often end
@@ -4113,27 +3976,40 @@ mod tests {
         provider
     }
 
+    /// `provider` on a played computer whose PowerShell plays `pwsh`, kept with the app it's reached through.
+    fn on_played(
+        mut provider: StoredProvider,
+        pwsh: impl Fn(crate::os::Call) -> i32 + Send + Sync + 'static,
+    ) -> (StoredProvider, crate::os::Played, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let played = crate::os::play(&app);
+        played.pwsh(pwsh);
+        provider.reach = Reach(Some(app));
+        (provider, played, dir)
+    }
+
+    /// The PowerShell line a played command was given to run.
+    fn command_of(call: &crate::os::Call) -> String {
+        call.arg_after("-Command").unwrap_or_default().to_string()
+    }
+
     #[tokio::test]
     async fn a_command_can_write_much_output_before_reading_a_large_prompt() {
-        assert!(
-            crate::services::terminal_controller::resolve_pwsh().0,
-            "pwsh is required"
-        );
         // Each side fills its pipe before the other reads, which once stopped both for good.
-        let command = command_provider(
-            "[Console]::Out.Write('x' * 200000); [Console]::Out.Flush(); $text = [Console]::In.ReadToEnd(); \
-             [Console]::Out.Write(' ' + $text.Length)",
-        );
+        let (command, _played, _dir) = on_played(command_provider("llm"), |mut call| {
+            call.print(&"x".repeat(200_000));
+            let text = call.read_input();
+            call.print(&format!(" {}", text.len()));
+            0
+        });
         let user = "y".repeat(300_000);
-        let reply = complete(
-            &command,
-            "opus",
-            "System",
-            &user,
-            None,
-            Duration::from_secs(120),
+        let reply = tokio::time::timeout(
+            Duration::from_secs(60),
+            complete(&command, "opus", "System", &user, None, Duration::from_secs(120)),
         )
         .await
+        .expect("the command and Task Proxy each waited for the other")
         .unwrap();
         assert!(reply.starts_with("xxxx"));
         assert!(
@@ -4143,55 +4019,41 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn ending_a_command_early_ends_every_process_it_started() {
-        use tokio::io::AsyncBufReadExt;
-        let mut command = tokio::process::Command::new("sh");
-        command
-            .args(["-c", "sleep 60 & echo $!; wait"])
-            .stdout(std::process::Stdio::piped())
-            .process_group(0);
-        let mut child = command.spawn().unwrap();
-        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        stdout.read_line(&mut line).await.unwrap();
-        assert!(line.trim().parse::<u32>().is_ok());
-        drop(ProcessTree::new(child));
-        // The sleep holds the output open while it runs, so the output ends only once both processes have.
-        let mut rest = String::new();
-        tokio::time::timeout(Duration::from_secs(30), stdout.read_to_string(&mut rest))
+        let (child_tx, child_rx) = std::sync::mpsc::channel();
+        let child_tx = std::sync::Mutex::new(child_tx);
+        let (command, played, _dir) = on_played(command_provider("claude -p"), move |mut call| {
+            let _ = child_tx.lock().unwrap().send(call.start_child());
+            // It never stops printing, so only reaching the limit ends it.
+            while !call.killed() {
+                call.print(&"x".repeat(1000));
+            }
+            0
+        });
+        let error = run_command_capped(&command, "opus", "prompt", None, 64 * 1024)
             .await
-            .expect("A process the command started is still running")
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(error, "Test printed more than 64 KB.");
+        let pid = played.calls_of("pwsh").last().unwrap().pid;
+        assert_eq!(played.exit_of(pid), Some(crate::os::Exit { code: None }));
+        assert!(!played.is_running(child_rx.recv().unwrap()));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_that_ended_well_still_ends_what_it_left_running() {
-        use tokio::io::AsyncBufReadExt;
-        let mut command = tokio::process::Command::new("sh");
-        // The sleep keeps the error output open, and its own output goes nowhere, so the command itself ends.
-        command
-            .args(["-c", "sleep 60 >/dev/null & echo $!"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0);
-        let mut child = command.spawn().unwrap();
-        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
-        let mut stderr = child.stderr.take().unwrap();
-        let mut line = String::new();
-        stdout.read_line(&mut line).await.unwrap();
-        assert!(line.trim().parse::<u32>().is_ok());
-        let mut tree = ProcessTree::new(child);
-        assert!(tree.wait().await.unwrap().success());
-        // Ended before the command was waited for, while its group's id was still its own, not once it is dropped.
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(30), stderr.read_to_end(&mut rest))
+        let (child_tx, child_rx) = std::sync::mpsc::channel();
+        let child_tx = std::sync::Mutex::new(child_tx);
+        let (command, played, _dir) = on_played(command_provider("claude -p"), move |mut call| {
+            let _ = child_tx.lock().unwrap().send(call.start_child());
+            call.print("Done.");
+            0
+        });
+        let reply = run_command_capped(&command, "opus", "prompt", None, 64 * 1024)
             .await
-            .expect("A process the command left running is still running")
             .unwrap();
-        drop(tree);
+        assert_eq!(reply, "Done.");
+        assert!(!played.is_running(child_rx.recv().unwrap()));
     }
 
     #[tokio::test]
@@ -4414,12 +4276,20 @@ mod tests {
         }
     }
 
+    /// Plays `Write-Output <token>`, as gcloud prints its token, and `Write-Error '<why>'; exit 1` as it fails.
+    fn gcloud(mut call: crate::os::Call) -> i32 {
+        let line = command_of(&call);
+        if let Some(token) = line.strip_prefix("Write-Output ") {
+            call.print(&format!("{token}\n"));
+            return 0;
+        }
+        let why = line.split('\'').nth(1).unwrap_or_default().to_string();
+        call.eprint(&why);
+        1
+    }
+
     #[tokio::test]
     async fn vertex_ai_asks_gemini_through_its_openai_endpoint_with_a_gcloud_token() {
-        assert!(
-            crate::services::terminal_controller::resolve_pwsh().0,
-            "pwsh is required"
-        );
         let (address, sent) = serve_each(
             200,
             vec![
@@ -4428,7 +4298,7 @@ mod tests {
             ],
         )
         .await;
-        let vertex = vertex_provider(&address, "token-for-gemini");
+        let (vertex, played, _dir) = on_played(vertex_provider(&address, "token-for-gemini"), gcloud);
         for expected in ["One", "Two"] {
             let reply = complete(
                 &vertex,
@@ -4454,18 +4324,20 @@ mod tests {
         }
         // Its models are the ones typed in.
         assert_eq!(list_models(&vertex).await.unwrap(), vertex.models);
+        // The token was asked for once, and kept
+        assert_eq!(
+            played.calls_of("pwsh").iter().filter(|call| call.args != ["-v"]).count(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn vertex_ai_asks_claude_in_anthropics_form_without_a_model_in_the_body() {
-        assert!(
-            crate::services::terminal_controller::resolve_pwsh().0,
-            "pwsh is required"
-        );
         let (address, sent) =
             serve_once(200, r#"{"content":[{"type":"text","text":"Bug: Fixed"}]}"#).await;
+        let (vertex, _played, _dir) = on_played(vertex_provider(&address, "token-for-claude"), gcloud);
         let reply = complete(
-            &vertex_provider(&address, "token-for-claude"),
+            &vertex,
             "claude-sonnet-5-5",
             "Sys",
             "Usr",
@@ -4491,16 +4363,15 @@ mod tests {
 
     #[tokio::test]
     async fn vertex_ai_without_a_gcloud_sign_in_says_how_to_sign_in() {
-        assert!(
-            crate::services::terminal_controller::resolve_pwsh().0,
-            "pwsh is required"
+        let (vertex, _played, _dir) = on_played(
+            StoredProvider {
+                command: String::from(
+                    "Write-Error 'You do not currently have an active account selected.'; exit 1",
+                ),
+                ..vertex_provider("http://127.0.0.1:1", "")
+            },
+            gcloud,
         );
-        let vertex = StoredProvider {
-            command: String::from(
-                "Write-Error 'You do not currently have an active account selected.'; exit 1",
-            ),
-            ..vertex_provider("http://127.0.0.1:1", "")
-        };
         let error = complete(
             &vertex,
             "google/gemini-3.5-flash",
@@ -4692,12 +4563,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_printing_more_than_the_limit_fails_and_ends() {
-        assert!(
-            crate::services::terminal_controller::resolve_pwsh().0,
-            "pwsh is required"
-        );
         // It never stops printing, so only reaching the limit ends it.
-        let command = command_provider("while ($true) { [Console]::Out.Write('x' * 1000) }");
+        let (command, played, _dir) = on_played(command_provider("llm"), |mut call| {
+            while !call.killed() {
+                call.print(&"x".repeat(1000));
+            }
+            0
+        });
         let error = tokio::time::timeout(
             Duration::from_secs(60),
             run_command_capped(&command, "opus", "prompt", None, 64 * 1024),
@@ -4706,6 +4578,7 @@ mod tests {
         .expect("The command kept running past the limit")
         .unwrap_err();
         assert_eq!(error, "Test printed more than 64 KB.");
+        assert!(!played.is_running(played.calls_of("pwsh").last().unwrap().pid));
         assert_eq!(size_text(BODY_LIMIT), "16 MB");
     }
 
@@ -4729,15 +4602,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_commands_errors_are_read_only_up_to_their_limit_keeping_how_they_end() {
-        assert!(
-            crate::services::terminal_controller::resolve_pwsh().0,
-            "pwsh is required"
-        );
         // As Codex does, the errors start with the whole prompt and end with why it failed.
-        let command = command_provider(&format!(
-            "[Console]::Error.Write('e' * {}); [Console]::Error.Write('ERROR: the usage limit was reached'); [Console]::Out.Write('done'); exit 3",
-            REFUSAL_LIMIT * 4
-        ));
+        let (command, _played, _dir) = on_played(command_provider("codex exec"), |mut call| {
+            call.eprint(&"e".repeat(REFUSAL_LIMIT * 4));
+            call.eprint("ERROR: the usage limit was reached");
+            call.print("done");
+            3
+        });
         let error = run_command_capped(&command, "opus", "prompt", None, 64 * 1024)
             .await
             .unwrap_err();
@@ -4920,13 +4791,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_reads_the_prompt_from_stdin_and_its_output_is_the_reply() {
-        assert!(
-            crate::services::terminal_controller::resolve_pwsh().0,
-            "pwsh is required"
-        );
         // Echoes the model it was given and how the prompt starts.
-        let mut command = command_provider(
-            "$model = {model}; $text = [Console]::In.ReadToEnd(); $model + ':' + $text.Substring(0, 6)",
+        let (mut command, played, _dir) = on_played(
+            command_provider("$model = {model}; $text = [Console]::In.ReadToEnd()"),
+            |mut call| {
+                if command_of(&call).starts_with("Write-Error") {
+                    call.eprint("no sign-in");
+                    return 3;
+                }
+                let model = call.var(MODEL_VARIABLE).unwrap_or_default().to_string();
+                let text = call.read_input();
+                call.print(&format!("{}:{}", model, &text[..6]));
+                0
+            },
         );
         let reply = complete(
             &command,
@@ -4939,6 +4816,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(reply, "opus:System");
+        let call = played.calls_of("pwsh").into_iter().rfind(|call| call.args != ["-v"]).unwrap();
+        // The model is never put in the command line itself
+        assert_eq!(
+            call.args,
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$model = ${env:TASKPROXY_AI_MODEL}; $text = [Console]::In.ReadToEnd()"
+            ]
+        );
         command.command = "Write-Error 'no sign-in'; exit 3".into();
         let error = complete(&command, "opus", "s", "u", None, Duration::from_secs(60))
             .await

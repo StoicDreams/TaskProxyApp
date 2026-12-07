@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use taskproxy::app::AppCtx;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
+#[cfg(feature = "web-view")]
+use winit::dpi::LogicalPosition;
+use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
+#[cfg(feature = "web-view")]
 use wry::{WebContext, WebView};
 
 struct ProxySender(Mutex<EventLoopProxy<UiMessage>>);
@@ -174,6 +177,7 @@ fn clear_color(color: fabric_ui::Color, srgb: bool) -> wgpu::Color {
 }
 
 /// A rect of the window, in logical points, as wry places a web view.
+#[cfg(feature = "web-view")]
 fn bounds(page: fabric_ui::Rect) -> wry::Rect {
     wry::Rect {
         position: LogicalPosition::new(page.min.x as f64, page.min.y as f64).into(),
@@ -232,7 +236,10 @@ struct App {
     start: Instant,
     closing: bool,
     /// The isolated web views native pages show (websites in pages, HTML previews), and what asks for a frame.
-    sites: crate::site_view::Hosted<WebView>,
+    #[cfg(feature = "web-view")]
+    sites: crate::site_view::Hosted<WebView, WebContext>,
+    /// Asks for a frame (a web view's page loaded).
+    #[cfg_attr(not(feature = "web-view"), allow(dead_code))]
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -361,11 +368,17 @@ impl App {
     /// Makes, places, shows and hides the isolated web views as the native page asked this frame (in the window's
     /// coordinates, as it's drawn in the window), and runs what was asked of them.
     fn sync_sites(&mut self) {
-        let Some(main) = &self.main else { return };
         let frame = self.shell.take_sites();
         for url in &frame.open {
             let _ = open::that_detached(url);
         }
+        #[cfg(feature = "web-view")]
+        self.host_sites(&frame);
+    }
+
+    #[cfg(feature = "web-view")]
+    fn host_sites(&mut self, frame: &crate::shell::SiteFrame) {
+        let Some(main) = &self.main else { return };
         let _ = self.sites.stale(&frame.requests, 600);
         let data_dir = self.app.data_dir().unwrap_or_default();
         for request in &frame.requests {
@@ -646,6 +659,7 @@ pub fn run(
     crate::screen_saver::watch(app.clone());
     let mut window = App {
         shell,
+        #[cfg(feature = "web-view")]
         sites: crate::site_view::Hosted::default(),
         wake,
         app: app.clone(),
@@ -672,7 +686,6 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::layout;
 
     #[test]
     fn a_saver_window_sees_presses_and_where_the_pointer_is_on_the_screen() {
@@ -692,6 +705,7 @@ mod tests {
     #[test]
     fn a_frame_copies_its_text_and_the_paste_shortcut_reads_the_clipboard() {
         let mut ctx = Context::new();
+        ctx.fonts.set_system_fonts(false);
         let mut text = String::from("copy me");
         let mut frame = |ctx: &mut Context, events: Vec<fabric_ui::InputEvent>| {
             let input = fabric_ui::UiInput { events, modifiers: fabric_ui::Modifiers::COMMAND, ..Default::default() };
@@ -727,8 +741,10 @@ mod tests {
         assert_eq!(clear_color(fabric_ui::Color::BLACK, true).r, 0.0);
     }
 
+    #[cfg(feature = "web-view")]
     #[test]
     fn a_web_view_goes_where_it_was_asked_in_logical_points() {
+        use crate::shell::layout;
         let page = layout(vec2(900.0, 600.0), true, false, false, false).page;
         let b = bounds(page);
         assert_eq!(

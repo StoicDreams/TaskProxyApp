@@ -26,7 +26,7 @@ pub const LEVELS: [(&str, &str); 3] = [
 /// A time in milliseconds since 1970 as this computer shows times, or "never".
 pub fn when(ms: Option<i64>) -> String {
     match ms.and_then(chrono::DateTime::from_timestamp_millis) {
-        Some(at) => at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string(),
+        Some(at) => crate::clock::local(&at).format("%Y-%m-%d %H:%M:%S").to_string(),
         None => String::from("never"),
     }
 }
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn the_name_and_its_buttons_and_the_awake_choice_are_each_on_one_line() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let remote = std::rc::Rc::new(std::cell::RefCell::new(Remote::new(app, Arc::new(|| {}))));
         {
             let mut r = remote.borrow_mut();
@@ -546,7 +546,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn your_computers_connects_to_another_computer_and_shows_what_it_may_do_there() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", |_, _| Ok(Value::Null)).unwrap();
         let remote = std::rc::Rc::new(std::cell::RefCell::new(Remote::new(app, Arc::new(|| {}))));
         {
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn times_show_in_this_computers_time_zone_or_never() {
         assert_eq!(when(None), "never");
-        let shown = when(Some(1_700_000_000_000));
-        assert!(shown.starts_with("2023-11-1") && shown.len() == 19, "{shown}");
+        crate::clock::set_zone(chrono::FixedOffset::east_opt(2 * 3600).unwrap());
+        assert_eq!(when(Some(1_700_000_000_000)), "2023-11-15 00:13:20");
     }
 }

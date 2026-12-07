@@ -264,7 +264,7 @@ mod tests {
     async fn a_project_opens_on_its_last_page_and_the_page_shown_is_kept_for_next_time() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("repo")).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
         let mut core = Core::new(app.clone(), Arc::new(|| {}));
         core.open_project("Repo", &path);

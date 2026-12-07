@@ -419,7 +419,7 @@ mod tests {
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
         std::fs::write(root.join(".taskproxy/Navigation.json"), r#"[{"name":"Home","icon":"star","url":"/home"},{"name":"Docs","icon":"star","children":[]}]"#).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         command(&app, "get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await.unwrap();
         let nav = || taskproxy::shell_view::open_project(&app).map(|o| names(&o.navigation)).unwrap_or_default();

@@ -1290,20 +1290,11 @@ mod tests {
         json!({ "repo": "", "ignored": [], "script": "build.ps1", "scriptText": "param([Parameter(Mandatory)][string]$Version)\n", "values": {} })
     }
 
-    fn git(dir: &std::path::Path, args: &[&str]) {
-        let ok = std::process::Command::new("git")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(dir)
-            .env_remove("GIT_DIR")
-            .output()
-            .unwrap();
-        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
-    }
+    use crate::repo_setup::TEST;
 
-    fn head(path: &std::path::Path) -> String {
-        let out = std::process::Command::new("git").args(["log", "-1", "--format=%s%n%D"]).current_dir(path).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
+    /// The branch checked out in `path`, and its last commit's subject.
+    fn head(path: &std::path::Path) -> (String, String) {
+        (crate::repo_setup::current_branch(path).unwrap(), crate::repo_setup::subjects(path).remove(0))
     }
 
     async fn until(repos: &Rc<RefCell<Repos>>, harness: &mut Harness<'_>, done: impl Fn(&Repos) -> bool) {
@@ -1326,21 +1317,19 @@ mod tests {
     async fn a_branch_and_a_commit_are_made_in_each_project_after_a_review() {
         let dir = tempfile::tempdir().unwrap();
         let remote = dir.path().join("remote.git");
-        std::fs::create_dir_all(&remote).unwrap();
-        git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        TEST.init_bare(&remote).unwrap();
         let seed = dir.path().join("seed");
         std::fs::create_dir_all(&seed).unwrap();
-        git(&seed, &["init", "-q", "-b", "main"]);
+        TEST.init(&seed).unwrap();
         std::fs::write(seed.join("a.txt"), "one\n").unwrap();
-        git(&seed, &["add", "."]);
-        git(&seed, &["commit", "-q", "-m", "start"]);
-        git(&seed, &["remote", "add", "origin", &remote.to_string_lossy()]);
-        git(&seed, &["push", "-q", "-u", "origin", "main"]);
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        TEST.commit_all(&seed, "start").unwrap();
+        TEST.add_remote(&seed, "origin", &remote.to_string_lossy()).unwrap();
+        TEST.push(&seed, &["main"], true).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let mut paths = Vec::new();
         for name in ["lib", "app"] {
-            git(dir.path(), &["clone", "-q", &remote.to_string_lossy(), name]);
             let path = dir.path().join(name);
+            TEST.clone(&remote.to_string_lossy(), &path, None).unwrap();
             taskproxy::shell_view::testing::remember_project(&app, name, &path.to_string_lossy().replace('\\', "/"));
             paths.push(path);
         }
@@ -1357,7 +1346,7 @@ mod tests {
         until(&repos, &mut harness, |r| r.batch.is_none() && r.rows.len() == 2).await;
         assert!(repos.borrow().rows.values().all(|o| matches!(o, Outcome::Done { ok: true, .. })), "{:?}", repos.borrow().rows);
         for path in &paths {
-            assert!(head(path).contains("HEAD -> shared-change"), "{}", head(path));
+            assert_eq!(head(path).0, "shared-change");
         }
         // A change in each, one with a file to leave out
         for path in &paths {
@@ -1374,11 +1363,10 @@ mod tests {
         until(&repos, &mut harness, |r| r.batch.is_none() && r.done_what == "Commit").await;
         assert!(repos.borrow().rows.values().all(|o| matches!(o, Outcome::Done { ok: true, .. })), "{:?}", repos.borrow().rows);
         for path in &paths {
-            assert!(head(path).starts_with("Share the change"), "{}", head(path));
+            assert_eq!(head(path), (String::from("shared-change"), String::from("Share the change")));
         }
         assert!(paths[1].join("scratch.txt").exists());
-        let status = std::process::Command::new("git").args(["status", "--porcelain"]).current_dir(&paths[1]).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&status.stdout), "?? scratch.txt\n", "the file left out stays uncommitted");
+        assert_eq!(crate::repo_setup::changes(&paths[1]), ["?? scratch.txt"], "the file left out stays uncommitted");
     }
 
     /// Pull requests open in each chosen project through the plugin that contributes `pullRequests`, only once asked
@@ -1386,11 +1374,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pull_requests_open_in_each_project_after_asking() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         for name in ["lib", "app"] {
             let path = dir.path().join(name);
             std::fs::create_dir_all(&path).unwrap();
-            git(&path, &["init", "-q", "-b", "feature"]);
+            TEST.init_on(&path, "feature").unwrap();
             taskproxy::shell_view::testing::remember_project(&app, name, &path.to_string_lossy().replace('\\', "/"));
         }
         let asked: Arc<Mutex<Vec<Value>>> = Arc::default();

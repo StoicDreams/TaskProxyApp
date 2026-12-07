@@ -1,0 +1,719 @@
+//! What Task Proxy asks of the computer it runs on, in one place: the programs it starts (piped, in a pseudo-terminal,
+//! or run for their output), the user's environment as a new session would have it, files where programs are, the
+//! limits scripts run with, the process list, the memory and graphics cards, and the web addresses it downloads from.
+//!
+//! The app asks through `of(app)`, an `Os` each app context keeps (`OsState`, made by `with_app_states`), and code
+//! without an app through `process()`. Both are `ThisComputer` in the app. In this crate's tests, and wherever the
+//! `test-support` feature is on (another crate's tests, snapshots, recordings), each app starts with a `Played`
+//! computer of its own, which has no programs, an empty environment and no network until a test gives it some, so no
+//! test can reach the real computer by forgetting a call. `play(app)` gives an app a new `Played` to script.
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod played;
+pub mod pipe;
+mod real;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use played::{Call, Called, Played};
+pub use real::ThisComputer;
+
+use crate::app::{AppCtx, BoxFuture};
+use crate::services::performance::ScriptPerformance;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// The environment a program starts with, before its `Spec::env`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartEnv {
+    /// The user's as a new session would have it now (`Os::user_env`), so a tool installed since Task Proxy started is
+    /// found: every program Task Proxy runs for the user.
+    #[default]
+    User,
+    /// Task Proxy's own.
+    Own,
+    /// Nothing but `Spec::env`.
+    Empty,
+}
+
+/// Whether a program's standard input or output is connected to Task Proxy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Io {
+    #[default]
+    Null,
+    Piped,
+}
+
+/// A program to start: what, with what, where, and how it ends.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub start_env: StartEnv,
+    /// Variables set (Some) or removed (None), in order, over `start_env`.
+    pub env: Vec<(String, Option<String>)>,
+    pub cwd: Option<PathBuf>,
+    pub stdin: Io,
+    pub stdout: Io,
+    pub stderr: Io,
+    /// Leads a process group of its own (Unix), so `Process::end_tree` ends what it started too.
+    pub own_group: bool,
+    /// It and everything it starts are one tree: in a group (Unix) or a job (Windows) of their own, ended together when
+    /// it's dropped before it ends, and what it left running ends when it ends (an AI command, whose tools would
+    /// otherwise keep running).
+    pub tree: bool,
+    /// Ended when dropped before it ends.
+    pub end_on_drop: bool,
+    /// Windows: in a console window of its own, rather than none.
+    pub new_console: bool,
+}
+
+impl Spec {
+    /// `program` with the user's environment, no input or output, and no window.
+    pub fn new(program: impl Into<String>) -> Self {
+        Spec {
+            program: program.into(),
+            ..Spec::default()
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn args<I: IntoIterator<Item = S>, S: Into<String>>(mut self, args: I) -> Self {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((name.into(), Some(value.into())));
+        self
+    }
+
+    pub fn env_remove(mut self, name: impl Into<String>) -> Self {
+        self.env.push((name.into(), None));
+        self
+    }
+
+    /// Each of `changes` (set, or removed for None), in order.
+    pub fn envs(mut self, changes: impl IntoIterator<Item = (String, Option<String>)>) -> Self {
+        self.env.extend(changes);
+        self
+    }
+
+    pub fn start_env(mut self, start: StartEnv) -> Self {
+        self.start_env = start;
+        self
+    }
+
+    pub fn cwd(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(folder.into());
+        self
+    }
+
+    pub fn piped_in(mut self) -> Self {
+        self.stdin = Io::Piped;
+        self
+    }
+
+    pub fn piped_out(mut self) -> Self {
+        self.stdout = Io::Piped;
+        self
+    }
+
+    pub fn piped_err(mut self) -> Self {
+        self.stderr = Io::Piped;
+        self
+    }
+
+    pub fn own_group(mut self) -> Self {
+        self.own_group = true;
+        self
+    }
+
+    pub fn tree(mut self) -> Self {
+        self.tree = true;
+        self.own_group = true;
+        self
+    }
+
+    pub fn end_on_drop(mut self) -> Self {
+        self.end_on_drop = true;
+        self
+    }
+
+    pub fn new_console(mut self) -> Self {
+        self.new_console = true;
+        self
+    }
+}
+
+/// How a program ended: its exit code, or None when a signal ended it or it was stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exit {
+    pub code: Option<i32>,
+}
+
+impl Exit {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "exit code {code}"),
+            None => write!(f, "it was stopped"),
+        }
+    }
+}
+
+impl From<std::process::ExitStatus> for Exit {
+    fn from(status: std::process::ExitStatus) -> Self {
+        Exit {
+            code: status.code(),
+        }
+    }
+}
+
+pub type ReadPipe = Box<dyn AsyncRead + Send + Unpin>;
+pub type WritePipe = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// A program started with `Os::start`, its pipes read and written asynchronously.
+pub struct Started {
+    pub stdin: Option<WritePipe>,
+    pub stdout: Option<ReadPipe>,
+    pub stderr: Option<ReadPipe>,
+    pub process: Box<dyn Process>,
+}
+
+/// A running program, waited for asynchronously.
+pub trait Process: Send {
+    fn id(&self) -> Option<u32>;
+    /// Waits for it to end. With `Spec::tree`, what it left running is ended first.
+    fn wait(&mut self) -> BoxFuture<'_, io::Result<Exit>>;
+    fn try_wait(&mut self) -> io::Result<Option<Exit>>;
+    /// Ends it, and with `Spec::own_group` or `Spec::tree` everything it started.
+    fn end_tree(&mut self);
+}
+
+/// A program started with `Os::start_blocking`, its pipes read and written by threads that may wait.
+pub struct StartedBlocking {
+    pub stdin: Option<Box<dyn Write + Send>>,
+    pub stdout: Option<Box<dyn Read + Send>>,
+    pub stderr: Option<Box<dyn Read + Send>>,
+    pub process: Box<dyn BlockingProcess>,
+}
+
+/// A running program, waited for by a thread.
+pub trait BlockingProcess: Send {
+    fn id(&self) -> Option<u32>;
+    fn wait(&mut self) -> io::Result<Exit>;
+    fn try_wait(&mut self) -> io::Result<Option<Exit>>;
+    fn kill(&mut self);
+}
+
+/// A pseudo-terminal's size, in characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// A program started in a pseudo-terminal (`Os::start_pty`): its output (and errors) and its input are the terminal's.
+pub struct PtyStarted {
+    pub id: Option<u32>,
+    pub reader: Box<dyn Read + Send>,
+    pub writer: Box<dyn Write + Send>,
+    pub terminal: Box<dyn Terminal>,
+    pub process: Box<dyn PtyProcess>,
+}
+
+/// The pseudo-terminal a program runs in. Dropping it closes the terminal, which ends its output.
+pub trait Terminal: Send + Sync {
+    fn resize(&self, size: TerminalSize) -> Result<(), String>;
+}
+
+/// A program running in a pseudo-terminal.
+pub trait PtyProcess: Send {
+    /// Something that ends it and everything it started, from another thread.
+    fn killer(&self) -> Box<dyn FnMut() + Send + Sync>;
+    /// Waits for it to end: None when that couldn't be told.
+    fn wait(self: Box<Self>) -> Option<Exit>;
+}
+
+/// What a program run for its output (`Os::run`) printed, and how it ended: `exit` is None when it took too long and
+/// was ended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ran {
+    pub exit: Option<Exit>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Ran {
+    pub fn success(&self) -> bool {
+        self.exit.is_some_and(|exit| exit.success())
+    }
+}
+
+/// A web address to read, with the headers sent, as much as may be read, and how long it may take.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpGet {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub most: usize,
+    pub https_only: bool,
+    pub timeout: Duration,
+}
+
+/// A server's answer: its status and body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpAnswer {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl HttpAnswer {
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+/// One process as the Task Manager reads it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessRecord {
+    pub pid: u32,
+    pub parent: Option<u32>,
+    pub session: Option<u32>,
+    pub name: String,
+    pub cmd: Vec<OsString>,
+    pub exe: String,
+    pub cwd: String,
+    /// Seconds since 1970.
+    pub started: u64,
+    /// Percent of one CPU thread.
+    pub cpu: f32,
+    pub memory: u64,
+    pub status: String,
+    /// Its user, as the system names them.
+    pub user: Option<String>,
+}
+
+/// The process list and the machine's use, read at once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessSnapshot {
+    pub processes: Vec<ProcessRecord>,
+    pub cpu_count: usize,
+    pub cpu: f32,
+    pub memory_total: u64,
+    pub memory_used: u64,
+    /// Task Proxy's own process.
+    pub me: u32,
+    /// The ports each process listens on, when read.
+    pub ports: std::collections::HashMap<u32, Vec<u16>>,
+}
+
+/// The computer's processes, read again on each refresh while the Task Manager shows (`Os::processes`).
+pub trait Processes: Send {
+    /// Reads every process again, and with `ports` the ports they listen on.
+    fn refresh(&mut self, ports: bool) -> ProcessSnapshot;
+    /// Asks `pid` to stop, or with `force` ends it. Whether that was done.
+    fn stop(&mut self, pid: u32, force: bool) -> bool;
+}
+
+/// A graphics card, with its memory in bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Graphics {
+    pub name: String,
+    pub memory: u64,
+    /// `nvidia`, `amd`, `apple` or `other`.
+    pub kind: String,
+}
+
+/// The computer's memory and graphics cards, for whether a model fits.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hardware {
+    pub memory: u64,
+    pub graphics: Vec<Graphics>,
+}
+
+/// What is put on the clipboard.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Clip {
+    Text(String),
+    /// Formatted text, with plain text for apps that can't paste it formatted.
+    Html { html: String, text: String },
+    /// Files, pasted as a file manager pastes copied files.
+    Files(Vec<PathBuf>),
+    /// An image's RGBA pixels.
+    Image {
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+}
+
+/// What the clipboard holds for a page: a picture or files copied, when it holds no text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pasted {
+    /// Text, or nothing: the text field pastes it itself.
+    Nothing,
+    /// A picture (a screenshot, an image copied in a browser), as PNG.
+    Image(Vec<u8>),
+    /// Files copied in a file manager.
+    Files(Vec<PathBuf>),
+}
+
+/// Held while the computer is kept from sleeping (`Os::keep_awake`); dropping it lets it sleep.
+pub type AwakeHold = Box<dyn std::any::Any + Send>;
+
+/// What Task Proxy asks of the computer (see the module's notes).
+pub trait Os: Send + Sync + 'static {
+    /// What a program started now needs over Task Proxy's own environment: each variable to set, or to remove (None).
+    fn user_env(&self) -> Vec<(String, Option<String>)>;
+    /// A variable of Task Proxy's own environment.
+    fn var(&self, name: &str) -> Option<String>;
+    /// The user's home folder.
+    fn home(&self) -> Option<PathBuf>;
+    /// Whether there's a file at `path`, such as a program.
+    fn is_file(&self, path: &Path) -> bool;
+    /// Whether anything is at `path`.
+    fn exists(&self, path: &Path) -> bool;
+    /// What every program started gets over Task Proxy's own environment so it has the computer's own rather than an
+    /// AppImage's (`common::host_env_changes`).
+    fn host_env(&self) -> Vec<(String, Option<String>)>;
+    /// The computer's network name.
+    fn host_name(&self) -> Option<String>;
+
+    /// Starts a program, its pipes read and written asynchronously.
+    fn start(&self, spec: &Spec) -> io::Result<Started>;
+    /// Starts a program, its pipes read and written by threads that may wait.
+    fn start_blocking(&self, spec: &Spec) -> io::Result<StartedBlocking>;
+    /// Starts a program in a pseudo-terminal of `size`. Its environment is `Spec::env` over Task Proxy's own.
+    fn start_pty(&self, spec: &Spec, size: TerminalSize) -> Result<PtyStarted, String>;
+
+    /// The CPU threads Task Proxy itself may use, which scripts are limited to the first of.
+    fn cpus(&self) -> Vec<usize>;
+    /// Limits a script that has just started, and what it starts, to the choices in Settings.
+    fn limit_started(&self, pid: u32, settings: ScriptPerformance);
+
+    /// The computer's processes, for the Task Manager.
+    fn processes(&self) -> Result<Box<dyn Processes>, String>;
+    /// The computer's memory and graphics cards.
+    fn hardware(&self) -> Hardware;
+
+    /// Reads a web address.
+    fn http_get(&self, request: HttpGet) -> BoxFuture<'static, Result<HttpAnswer, String>>;
+    /// Opens a web or mail address (checked already) in the computer's own browser. Waits while the browser starts.
+    fn open_in_browser(&self, url: &str) -> Result<(), String>;
+
+    /// Puts `clip` on the clipboard.
+    fn clipboard_put(&self, clip: Clip) -> Result<(), String>;
+    /// The clipboard's text, empty when it holds none.
+    fn clipboard_text(&self) -> Result<String, String>;
+    /// The picture or files the clipboard holds, when it holds no text.
+    fn clipboard_media(&self) -> Result<Pasted, String>;
+    /// Moves a file or folder to the system's trash; where there is none, an error rather than removing it for good.
+    fn trash(&self, path: &Path) -> Result<(), String>;
+    /// Keeps the computer from sleeping until what this returns is dropped.
+    fn keep_awake(&self) -> Result<AwakeHold, String>;
+    /// A secret kept in the OS keychain under `service` and `name`.
+    fn secret(&self, service: &str, name: &str) -> Result<Option<String>, String>;
+    fn set_secret(&self, service: &str, name: &str, value: &str) -> Result<(), String>;
+    fn delete_secret(&self, service: &str, name: &str);
+
+    /// The PATH a program started now gets.
+    fn user_path(&self) -> OsString {
+        let name_is_path = |name: &str| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case("PATH")
+            } else {
+                name == "PATH"
+            }
+        };
+        self.user_env()
+            .into_iter()
+            .rev()
+            .find(|(name, _)| name_is_path(name))
+            .and_then(|(_, value)| value.map(OsString::from))
+            .or_else(|| self.var("PATH").map(OsString::from))
+            .unwrap_or_default()
+    }
+
+    /// Runs a program for its output, with no input, ending it once it takes longer than `limit` (None: no limit).
+    /// An error when it couldn't start.
+    fn run(&self, spec: &Spec, limit: Option<Duration>) -> io::Result<Ran> {
+        let mut spec = spec.clone();
+        spec.stdin = Io::Null;
+        spec.stdout = Io::Piped;
+        spec.stderr = Io::Piped;
+        let mut started = self.start_blocking(&spec)?;
+        // Read as it runs, so a program that prints a lot can't fill its pipe and wait forever
+        let read = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut out);
+                }
+                out
+            })
+        };
+        let out = read(started.stdout.take());
+        let err = read(started.stderr.take());
+        let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
+        let exit = wait_within(started.process.as_mut(), || {
+            deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        });
+        if exit.is_none() {
+            // Ended for taking too long: what it printed isn't waited for, since a program it left running can hold its
+            // pipes open long after.
+            return Ok(Ran::default());
+        }
+        Ok(Ran {
+            exit,
+            stdout: out.join().unwrap_or_default(),
+            stderr: err.join().unwrap_or_default(),
+        })
+    }
+
+    /// Downloads `url`, refusing more than `most` bytes, or an answer that isn't a success.
+    fn download(&self, url: &str, most: usize) -> BoxFuture<'static, Result<Vec<u8>, String>> {
+        let answer = self.http_get(HttpGet {
+            url: url.to_string(),
+            headers: Vec::new(),
+            most,
+            https_only: true,
+            timeout: Duration::from_secs(60),
+        });
+        let url = url.to_string();
+        Box::pin(async move {
+            let answer = answer.await?;
+            if !answer.is_success() {
+                return Err(format!("The server answered {} for {}.", answer.status, url));
+            }
+            Ok(answer.body)
+        })
+    }
+
+    /// PowerShell's program, when it's installed (`look_for_pwsh`).
+    fn find_pwsh(&self) -> Option<String> {
+        look_for_pwsh(|spec| self.run(spec, Some(PWSH_CHECK)).is_ok())
+    }
+}
+
+/// PowerShell's program, when `starts` can start it: `pwsh` on the PATH, else where installers put it, else Windows
+/// PowerShell.
+pub(crate) fn look_for_pwsh(starts: impl Fn(&Spec) -> bool) -> Option<String> {
+    let mut candidates = vec!["pwsh"];
+    if !cfg!(windows) {
+        candidates.extend([
+            "/opt/homebrew/bin/pwsh",
+            "/usr/local/bin/pwsh",
+            "/usr/bin/pwsh",
+            "/snap/bin/pwsh",
+        ]);
+    }
+    candidates.push("powershell");
+    candidates
+        .into_iter()
+        .find(|program| starts(&Spec::new(*program).arg("-v")))
+        .map(String::from)
+}
+
+/// How long `pwsh -v` may take when looking for PowerShell.
+pub(crate) const PWSH_CHECK: Duration = Duration::from_secs(20);
+
+/// Waits for a program to end, ending it once `expired` says it took too long: how it ended, or None when it was
+/// ended for taking too long.
+pub fn wait_within(
+    process: &mut dyn BlockingProcess,
+    mut expired: impl FnMut() -> bool,
+) -> Option<Exit> {
+    loop {
+        match process.try_wait() {
+            Ok(Some(exit)) => return Some(exit),
+            Ok(None) if !expired() => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                process.kill();
+                let _ = process.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// The `Os` an app context keeps, which a test can replace (`play`).
+pub struct OsState(RwLock<Arc<dyn Os>>);
+
+impl Default for OsState {
+    fn default() -> Self {
+        OsState(RwLock::new(default_os()))
+    }
+}
+
+/// The computer as Task Proxy's builds have it: this one, or in tests a played one with nothing on it.
+fn default_os() -> Arc<dyn Os> {
+    #[cfg(any(test, feature = "test-support"))]
+    return Arc::new(Played::new());
+    #[cfg(not(any(test, feature = "test-support")))]
+    Arc::new(ThisComputer::default())
+}
+
+/// Whether this build plays the computer by default (tests, snapshots, recordings), rather than using the real one.
+pub fn played_by_default() -> bool {
+    cfg!(any(test, feature = "test-support"))
+}
+
+/// The `Os` `app` uses.
+pub fn of(app: &AppCtx) -> Arc<dyn Os> {
+    match app.try_state::<OsState>() {
+        Some(state) => state
+            .0
+            .read()
+            .map(|os| os.clone())
+            .unwrap_or_else(|_| default_os()),
+        None => process(),
+    }
+}
+
+/// The `Os` for code that has no app: this computer, or in tests a played one with nothing on it.
+pub fn process() -> Arc<dyn Os> {
+    #[cfg(any(test, feature = "test-support"))]
+    return Arc::new(Played::new());
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        static THIS: std::sync::LazyLock<Arc<dyn Os>> =
+            std::sync::LazyLock::new(|| Arc::new(ThisComputer::default()));
+        THIS.clone()
+    }
+}
+
+/// Makes `app` use `os` from now on.
+pub fn use_os(app: &AppCtx, os: Arc<dyn Os>) {
+    if let Some(state) = app.try_state::<OsState>()
+        && let Ok(mut slot) = state.0.write()
+    {
+        *slot = os;
+    }
+}
+
+/// Gives `app` a new played computer, with no programs, environment or network, and returns it to script.
+#[cfg(any(test, feature = "test-support"))]
+pub fn play(app: &AppCtx) -> Played {
+    let played = Played::new();
+    use_os(app, Arc::new(played.clone()));
+    played
+}
+
+/// Set by the test binary's constructor as it loads (`app.rs`), before any test runs.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) static KEPT_AT_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Under a test build, libgit2 never reads the user's or the system's git configuration (`~/.gitconfig`,
+/// `/etc/gitconfig`), so a test acts the same on any computer: its search paths are emptied before any test runs (a
+/// constructor in the binary), and again when an app is made, in case the constructor was left out.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn keep_git_to_its_repos() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for level in [
+            git2::ConfigLevel::System,
+            git2::ConfigLevel::XDG,
+            git2::ConfigLevel::Global,
+            git2::ConfigLevel::ProgramData,
+        ] {
+            // SAFETY: done once, before tests use libgit2 (or as an app is made, before it reads any repo).
+            unsafe {
+                let _ = git2::opts::set_search_path(level, "");
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program that's only ever done after `polls` checks.
+    struct Slow {
+        polls: usize,
+        killed: bool,
+    }
+
+    impl BlockingProcess for Slow {
+        fn id(&self) -> Option<u32> {
+            Some(1)
+        }
+        fn wait(&mut self) -> io::Result<Exit> {
+            Ok(Exit { code: None })
+        }
+        fn try_wait(&mut self) -> io::Result<Option<Exit>> {
+            if self.killed {
+                return Ok(Some(Exit { code: None }));
+            }
+            self.polls = self.polls.saturating_sub(1);
+            Ok((self.polls == 0).then_some(Exit { code: Some(0) }))
+        }
+        fn kill(&mut self) {
+            self.killed = true;
+        }
+    }
+
+    #[test]
+    fn a_program_that_takes_too_long_is_ended_and_one_that_ends_in_time_says_how() {
+        let mut slow = Slow {
+            polls: 100,
+            killed: false,
+        };
+        let mut checks = 0;
+        let exit = wait_within(&mut slow, || {
+            checks += 1;
+            checks > 3
+        });
+        assert_eq!(exit, None);
+        assert!(slow.killed, "it was ended");
+        let mut quick = Slow {
+            polls: 2,
+            killed: false,
+        };
+        assert_eq!(wait_within(&mut quick, || false), Some(Exit { code: Some(0) }));
+        assert!(!quick.killed);
+    }
+
+    #[test]
+    fn libgit2_reads_no_configuration_but_a_repos_own() {
+        assert!(
+            KEPT_AT_LOAD.load(std::sync::atomic::Ordering::SeqCst),
+            "kept to its repos as the test binary loaded, before any test could use libgit2"
+        );
+        for level in [
+            git2::ConfigLevel::System,
+            git2::ConfigLevel::XDG,
+            git2::ConfigLevel::Global,
+        ] {
+            // SAFETY: reading the search path set above
+            let path = unsafe { git2::opts::get_search_path(level) }.unwrap();
+            assert_eq!(path.as_bytes(), b"", "{level:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let config = repo.config().unwrap().snapshot().unwrap();
+        let mut levels = Vec::new();
+        config
+            .entries(None)
+            .unwrap()
+            .for_each(|entry| levels.push(entry.level()))
+            .unwrap();
+        assert!(
+            levels.iter().all(|level| *level == git2::ConfigLevel::Local),
+            "{levels:?}"
+        );
+    }
+}

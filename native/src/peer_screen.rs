@@ -23,15 +23,25 @@ pub trait Painter: Send {
     fn paint(&mut self, updates: &[fabric_ui::AtlasUpdate], output: &FrameOutput, size_px: [u32; 2], ppp: f32) -> Result<Vec<u8>, String>;
 }
 
-/// The GPU, through an offscreen renderer made on the drawing thread when the first frame comes.
+/// The GPU, through an offscreen renderer made on the drawing thread when the first frame comes (in a test, Fabric
+/// UI's renderer on the CPU, so no GPU is needed).
 #[derive(Default)]
-struct Offscreen(Option<fabric_ui::OffscreenRenderer>);
+struct Offscreen(Option<Box<dyn fabric_ui::FrameRenderer + Send>>);
+
+/// A renderer `size_px` big: the GPU's, or in a test the CPU's.
+fn renderer(size_px: [u32; 2]) -> Result<Box<dyn fabric_ui::FrameRenderer + Send>, String> {
+    #[cfg(test)]
+    return Ok(Box::new(fabric_ui::SoftwareRenderer::new(size_px, fabric_ui::ImageFormat::Rgba8)));
+    #[cfg(not(test))]
+    fabric_ui::OffscreenRenderer::headless(size_px, fabric_ui::ImageFormat::Rgba8)
+        .map(|made| Box::new(made) as Box<dyn fabric_ui::FrameRenderer + Send>)
+        .map_err(|err| format!("The other computer's screen can't be drawn here: {err}"))
+}
 
 impl Painter for Offscreen {
     fn paint(&mut self, updates: &[fabric_ui::AtlasUpdate], output: &FrameOutput, size_px: [u32; 2], ppp: f32) -> Result<Vec<u8>, String> {
         if self.0.is_none() {
-            let made = fabric_ui::OffscreenRenderer::headless(size_px, fabric_ui::ImageFormat::Rgba8).map_err(|err| format!("The other computer's screen can't be drawn here: {err}"))?;
-            self.0 = Some(made);
+            self.0 = Some(renderer(size_px)?);
         }
         let renderer = self.0.as_mut().ok_or_else(|| String::from("No renderer."))?;
         renderer.set_size(size_px);
@@ -412,9 +422,22 @@ mod tests {
         assert_eq!(PeerScreen::parse("/files"), None);
     }
 
+    /// The painter another computer's screen is drawn with draws a frame it sent into pixels of its size (a test's
+    /// on the CPU).
+    #[test]
+    fn a_frame_from_the_other_computer_is_drawn_into_pixels_of_its_size() {
+        let bytes = STANDARD.decode(frame_bytes()).unwrap();
+        let mut decoder = FrameDecoder::new();
+        let decoded = decoder.decode(&bytes).unwrap();
+        let rgba = Offscreen::default().paint(&decoded.atlas_updates, decoded.output, [400, 300], 1.0).unwrap();
+        assert_eq!(rgba.len(), 400 * 300 * 4);
+        assert!(rgba.chunks(4).any(|p| p[..3] != [0, 0, 0]), "the button drawn over the black");
+    }
+
     /// A frame of a window with a button, as the other computer sends it.
     fn frame_bytes() -> String {
         let mut ctx = Context::new();
+        ctx.fonts.set_system_fonts(false);
         let out = ctx.run(UiInput::default(), Rect::from_min_size(vec2(0.0, 0.0), vec2(400.0, 300.0)), |ui| {
             ui.button("On the other computer");
         });
@@ -433,7 +456,7 @@ mod tests {
 
     async fn opened() -> Opened {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::shell_view::testing::use_throwaway_key();
         let (frame, sent) = (frame_bytes(), Arc::new(Mutex::new(Vec::<(String, Value)>::new())));
         // Its first frame, then nothing new until the test ends (the far side holds a frame request open)

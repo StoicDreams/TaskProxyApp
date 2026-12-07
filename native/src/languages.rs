@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn what_a_missing_server_needs_is_offered_with_its_steps() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let languages = std::rc::Rc::new(std::cell::RefCell::new(Languages::new(app, Arc::new(|| {}))));
         let pack = json!({ "id": "rust", "name": "Rust", "command": "rust-analyzer", "server": null,
             "install": [{ "title": "Install rust-analyzer", "command": "rustup component add rust-analyzer" }],
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn a_ready_packs_update_steps_stay_collapsed_until_opened() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let languages = std::rc::Rc::new(std::cell::RefCell::new(Languages::new(app, Arc::new(|| {}))));
         let pack = json!({ "id": "biome", "name": "Biome", "version": "2.1.2", "command": "biome", "server": "/usr/bin/biome",
             "homepage": "https://biomejs.dev", "extensions": [".js", ".ts"],

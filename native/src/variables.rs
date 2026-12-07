@@ -868,7 +868,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("repo")).unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().join("data")),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
         let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
         let args = Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap();

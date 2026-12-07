@@ -140,15 +140,60 @@ pub(crate) fn read_amd_sysfs(drm: &Path) -> Vec<Gpu> {
 }
 
 /// NVIDIA's cards, when its driver's `nvidia-smi` is installed.
-fn read_nvidia() -> Vec<Gpu> {
+pub(crate) fn read_nvidia(os: &dyn crate::os::Os) -> Vec<Gpu> {
     let paths = [String::from("/usr/bin/nvidia-smi"), String::from("C:/Windows/System32/nvidia-smi.exe")];
-    let Some(program) = super::languages::find_program("nvidia-smi", &paths) else { return Vec::new() };
+    let Some(program) = super::languages::find_program(os, "nvidia-smi", &paths) else { return Vec::new() };
     let args = ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"].map(String::from);
-    super::languages::run_check(&program, &args, "nvidia-smi").map(|out| parse_nvidia_smi(&out)).unwrap_or_default()
+    super::languages::run_check(os, &program, &args, "nvidia-smi").map(|out| parse_nvidia_smi(&out)).unwrap_or_default()
+}
+
+/// The computer's memory and graphics cards, read now (`Os::hardware` on this computer).
+pub(crate) fn read_hardware(os: &dyn crate::os::Os) -> crate::os::Hardware {
+    let computer = read_computer(os);
+    crate::os::Hardware {
+        memory: computer.memory,
+        graphics: computer
+            .gpus
+            .into_iter()
+            .map(|gpu| crate::os::Graphics {
+                name: gpu.name,
+                memory: gpu.memory,
+                kind: match gpu.kind {
+                    GpuKind::Nvidia => "nvidia",
+                    GpuKind::Amd => "amd",
+                    GpuKind::Apple => "apple",
+                    GpuKind::Other => "other",
+                }
+                .to_string(),
+            })
+            .collect(),
+    }
+}
+
+impl From<crate::os::Hardware> for Computer {
+    fn from(hardware: crate::os::Hardware) -> Self {
+        Computer {
+            memory: hardware.memory,
+            gpus: hardware
+                .graphics
+                .into_iter()
+                .map(|card| Gpu {
+                    name: card.name,
+                    memory: card.memory,
+                    kind: match card.kind.as_str() {
+                        "nvidia" => GpuKind::Nvidia,
+                        "amd" => GpuKind::Amd,
+                        "apple" => GpuKind::Apple,
+                        _ => GpuKind::Other,
+                    },
+                })
+                .collect(),
+        }
+    }
 }
 
 /// The computer's memory and graphics cards, read now.
-pub(crate) fn read_computer() -> Computer {
+fn read_computer(os: &dyn crate::os::Os) -> Computer {
     use sysinfo::{MemoryRefreshKind, RefreshKind, System};
     let system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
     let memory = system.map(|system| system.total_memory()).unwrap_or_default();
@@ -159,7 +204,7 @@ pub(crate) fn read_computer() -> Computer {
     #[cfg(windows)]
     gpus.extend(dxgi::adapters());
     if cfg!(target_os = "linux") {
-        gpus.extend(read_nvidia());
+        gpus.extend(read_nvidia(os));
         gpus.extend(read_amd_sysfs(Path::new("/sys/class/drm")));
     }
     Computer { memory, gpus }

@@ -249,7 +249,10 @@ impl Host for BrowserHost {
 pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
     use crate::datatypes::{Project, ProjectData, TaskProxyData};
     use std::sync::Mutex;
+    #[cfg(any(test, feature = "test-support"))]
+    crate::os::keep_git_to_its_repos();
     builder
+        .manage(crate::os::OsState::default())
         .manage(Arc::new(Mutex::new(Vec::<Project>::new())))
         .manage(Arc::new(Mutex::new(TaskProxyData::new())))
         .manage(Arc::new(Mutex::new(ProjectData::new())))
@@ -269,6 +272,25 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::remote::screens::RemoteScreens::default())
         .manage(crate::events::Listeners::default())
 }
+
+/// In a test build, libgit2's configuration is kept to each repo's own before any test runs (`os::keep_git_to_its_repos`):
+/// a constructor, run as the test binary loads. It's here, beside `with_app_states`, which every test binary uses, so
+/// the linker never leaves it out.
+#[cfg(any(test, feature = "test-support"))]
+#[used]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
+    unsafe(link_section = ".init_array")
+)]
+#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
+static KEEP_GIT_TO_ITS_REPOS: extern "C" fn() = {
+    extern "C" fn keep() {
+        crate::os::KEPT_AT_LOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::os::keep_git_to_its_repos();
+    }
+    keep
+};
 
 /// The runtime the app's background work runs on, set once as the app starts.
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();

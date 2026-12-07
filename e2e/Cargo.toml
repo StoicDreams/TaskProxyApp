@@ -1,0 +1,27 @@
+[package]
+name = "taskproxy-e2e"
+version = "0.1.0"
+description = "Task Proxy's end-to-end tests: what its services do on the real computer"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+publish = false
+
+# Run only on a developer's computer, by PowerShell/Publish.ps1 (`cargo test -p taskproxy-e2e`), never by CI: these
+# start real programs (sh, sleep, pwsh, git's own config aside), read the login shell and systemd's environment, the
+# process list and network interfaces, and ask GitHub and GitLab; and for the native app (tests/native.rs), read its
+# data folder from the environment, WebKit's helper programs, and decode H.264, HEVC and AAC with this computer's own
+# decoders (FFmpeg's libavcodec on Linux). They fail, never skip, when something is missing.
+# Run on their own: with another crate's tests in one cargo run, `test-support` would be on for the services too.
+
+[dependencies]
+taskproxy = { path = "../services", features = ["e2e"] }
+tokio = { version = "1.44", features = ["full"] }
+serde_json = "1.0"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# The native app's video and sound, decoded as it decodes them (its features, with the computer's own decoders)
+fabric_media = { version = "0.1", default-features = false, features = ["mp4", "matroska", "system-codecs"] }

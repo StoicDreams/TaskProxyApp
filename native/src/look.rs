@@ -496,7 +496,7 @@ mod tests {
     async fn the_theme_tool_lays_tiles_in_rows_by_scheme_and_colours_end_their_rows() {
         use fabric_ui::Harness;
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let drawn = app.clone();
         let mut category = 0;
         let mut harness = Harness::new(move |ui| theme_ui(ui, &drawn, &mut category, &mut crate::kept_tab::KeptTab::new("_themeTab")));
@@ -548,7 +548,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_theme_is_made_again_only_when_its_settings_change() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let made = THEMES_MADE.with(|n| n.get());
         for _ in 0..10 {
             assert_eq!(theme(&app), web_sized("task-proxy").with_accessibility(&Accessibility::default()));
@@ -574,7 +574,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().join("data")),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
         assert_eq!(
             theme(&app),

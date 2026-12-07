@@ -37,7 +37,7 @@ pub async fn cdn_doc(app: &AppCtx, url: &str) -> Result<String, String> {
     {
         return Ok(text.clone());
     }
-    match crate::plugins::catalog::download_limited(&format!("{ROOT}{name}"), MOST).await {
+    match crate::plugins::catalog::download_limited(crate::os::of(app).as_ref(), &format!("{ROOT}{name}"), MOST).await {
         Ok(bytes) => {
             let text = String::from_utf8(bytes).map_err(|_| format!("{name} isn't text."))?.replace('\r', "");
             let _ = crate::common::write_atomic(&path, text.as_bytes());

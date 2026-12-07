@@ -741,7 +741,7 @@ async fn launch(
         .lock()?
         .grant(key.clone(), target, &info.id, info.run);
     let env = if granted {
-        script_api::script_env(&key)
+        script_api::script_env(crate::os::of(app).as_ref(), &key)
     } else {
         Vec::new()
     };

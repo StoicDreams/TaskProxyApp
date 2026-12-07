@@ -460,11 +460,6 @@ pub(crate) fn delete(
     to_trash(&target).map_err(|err| format!("{}: {}", CONTEXT, err))
 }
 
-/// The system's trash. Where there is none, deleting fails rather than removing the file for good.
-fn system_trash(path: &Path) -> Result<(), String> {
-    trash::delete(path).map_err(|err| format!("Couldn't move it to the trash: {}", err))
-}
-
 /// One place in a file that matches a search, with the text around it on its line.
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -647,9 +642,11 @@ pub(crate) async fn explorer_rename(
     blocking(move || rename(&root, &from, &to)).await
 }
 
-pub(crate) async fn explorer_delete(state: &CurrentProject, path: String) -> Result<(), String> {
-    let root = root_of(&state)?;
-    blocking(move || delete(&root, &path, system_trash)).await
+pub(crate) async fn explorer_delete(app: &AppCtx, path: String) -> Result<(), String> {
+    let root = root_of(&app.state::<CurrentProject>())?;
+    // The system's trash. Where there is none, deleting fails rather than removing the file for good.
+    let os = crate::os::of(app);
+    blocking(move || delete(&root, &path, |target| os.trash(target))).await
 }
 
 /// Searches the project's files (`search`).
@@ -1143,5 +1140,21 @@ mod tests {
         let err = delete(dir.path(), "a.txt", |_| Err("no trash here".into())).unwrap_err();
         assert!(err.contains("no trash here"), "{err}");
         assert!(dir.path().join("a.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn deleting_moves_it_to_the_computers_trash_and_never_removes_it_for_good() {
+        let dir = project(&[("a.txt", "a"), ("b.txt", "b")]);
+        let data = TempDir::new().unwrap();
+        let (app, _) = crate::app::tests::test_app(data.path());
+        app.state::<CurrentProject>().lock().unwrap().path = dir.path().to_string_lossy().into_owned();
+        let played = crate::os::play(&app);
+        explorer_delete(&app, String::from("a.txt")).await.unwrap();
+        assert_eq!(played.trashed(), vec![dir.path().join("a.txt")]);
+        assert!(!dir.path().join("a.txt").exists());
+        played.without_trash();
+        let err = explorer_delete(&app, String::from("b.txt")).await.unwrap_err();
+        assert!(err.contains("trash"), "{err}");
+        assert!(dir.path().join("b.txt").is_file(), "kept where there's no trash");
     }
 }

@@ -254,8 +254,8 @@ impl PageMedia {
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
         taskproxy::app::spawn_blocking(move || {
             let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_VIDEO_BYTES).and_then(|bytes| {
-                let video = fabric_media::video::read_video(&bytes)?;
-                let audio = match fabric_media::decode_audio(&bytes) {
+                let video = crate::media_codecs::read_video(&bytes)?;
+                let audio = match crate::media_codecs::decode_audio(&bytes) {
                     Ok(audio) => Some(audio),
                     Err(err) if err == fabric_media::NO_SOUND => None,
                     Err(err) => return Err(err),
@@ -360,7 +360,7 @@ impl PageMedia {
                     (Some(_), State::Paused) => self.player.as_ref().map_or((), |p| p.resume()),
                     (Some((format, samples)), _) => {
                         if self.player.as_ref().is_none_or(|p| p.format() != *format) {
-                            self.player = match Player::open_default(*format) {
+                            self.player = match crate::media_codecs::open_player(*format) {
                                 Ok(player) => Some(player),
                                 Err(err) => {
                                     self.note = Some(err.to_string());
@@ -444,7 +444,7 @@ mod tests {
             253, 29, 51, 51, 112, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
         ];
         std::fs::write(root.join(".taskproxy/media/shot.png"), png).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let media = std::rc::Rc::new(std::cell::RefCell::new(PageMedia::new(app, Arc::new(|| {}))));
@@ -483,7 +483,7 @@ mod tests {
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".taskproxy/media")).unwrap();
         std::fs::write(root.join(".taskproxy/media/clip.mp4"), include_bytes!("../tests/fixtures/clip-h264.mp4")).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let media = std::rc::Rc::new(std::cell::RefCell::new(PageMedia::new(app, Arc::new(|| {}))));

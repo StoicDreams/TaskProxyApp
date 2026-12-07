@@ -328,7 +328,7 @@ mod tests {
     fn a_variables_icon_says_whether_it_syncs_and_where_it_last_changed() {
         assert!(variable_tip(&json!({ "synced": false })).starts_with("Not synced."));
         let tip = variable_tip(&json!({ "synced": true, "last": { "by": "Studio", "at": 1_700_000_000_000u64 } }));
-        assert!(tip.starts_with("Synced with your computers. Last changed on Studio, 2023-11-1"), "{tip}");
+        assert!(tip.starts_with("Synced with your computers. Last changed on Studio, 2023-11-14 22:13:20"), "{tip}");
         assert_eq!(choice_label(&json!({ "value": "ghp_abcdef123", "by": "Studio" }), false), "Keep ghp***123 (Studio's)");
         assert_eq!(choice_label(&json!({ "value": null, "deleted": true }), true), "Keep deleted (this computer's)");
         assert_eq!((scope_name(true), scope_name(false)), ("project", "global"));
@@ -351,7 +351,7 @@ mod tests {
     async fn settings_list_the_computers_and_variables_offer_each_value_of_a_conflict() {
         taskproxy::shell_view::testing::use_throwaway_key();
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_app_data", Args::default()).await.unwrap();
         taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", Args::new(json!({ "patch": { "set": { "token": "ghp_mine_123" }, "fields": { "variables": ["token|secret|"] } } })).unwrap()).await.unwrap();
         taskproxy::shell_view::testing::play_sync_computer(&app, "Studio").unwrap();

@@ -1170,7 +1170,7 @@ impl Git {
         let report = self.data("_aiReviews")[repo].clone();
         let Some(project) = taskproxy::shell_view::open_project(&self.app) else { return };
         self.tabs.saving_review = true;
-        let at = report["at"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
+        let at = report["at"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|d| crate::clock::local(&d)).unwrap_or_else(crate::clock::now);
         let page = git_model::review_page(&report, repo, &at.format("%-m/%-d/%Y").to_string());
         let id = uuid::Uuid::new_v4().to_string();
         let file = format!(".taskproxy/pages/{id}.md");
@@ -1491,7 +1491,7 @@ fn review_heading(report: &Value) -> String {
         .and_then(chrono::DateTime::from_timestamp_millis)
         .or_else(|| report["at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.to_utc()));
     match at {
-        Some(at) => format!("{what}, {}", at.with_timezone(&chrono::Local).format("%-m/%-d/%Y, %-I:%M:%S %p")),
+        Some(at) => format!("{what}, {}", crate::clock::local(&at).format("%-m/%-d/%Y, %-I:%M:%S %p")),
         None => what.to_string(),
     }
 }

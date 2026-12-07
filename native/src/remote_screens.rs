@@ -293,7 +293,9 @@ impl Screen {
 
 fn run(app: AppCtx, size: [f32; 2], pixels_per_point: f32, receiver: Receiver<Message>, wake: Arc<dyn Fn() + Send + Sync>) {
     let mut ctx = Context::new();
-    ctx.fonts.set_system_fonts(true);
+    // The system's fonts, as the window has them (a test's screen draws with the bundled ones only: the same on every
+    // computer)
+    ctx.fonts.set_system_fonts(!cfg!(test));
     ctx.set_pixels_per_point(pixels_per_point);
     let mut s = Screen {
         shell: crate::shell::Shell::new(app.clone(), wake),
@@ -388,7 +390,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_browsers_screen_sends_frames_that_draw_back_and_takes_its_input() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let screens = NativeScreens::new(app.clone());
         let id = screens.open(app.for_browser("phone"), [900.0, 700.0], 1.0).unwrap();
         // The first frame: everything, the atlas whole
@@ -438,6 +440,7 @@ mod tests {
         let mut queue = InputQueue::new();
         let mut held = UiInput::default();
         let mut ctx = Context::new();
+        ctx.fonts.set_system_fonts(false);
         let mut size = [10.0, 10.0];
         apply(&mut queue, &mut held, &mut ctx, &mut size, &json!({ "size": [640, 480], "ppp": 2, "events": [
             { "t": "button", "b": 0, "down": true, "x": 5, "y": 6 },

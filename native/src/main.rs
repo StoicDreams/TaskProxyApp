@@ -9,6 +9,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod account;
 mod crash_log;
+mod clock;
+mod data_folder;
 mod ai;
 mod ai_instructions;
 mod ai_presets;
@@ -34,6 +36,7 @@ mod idle;
 mod languages;
 mod local_models;
 mod look;
+mod media_codecs;
 mod nav_manager;
 mod page_manage;
 mod page_media;
@@ -55,12 +58,17 @@ mod settings;
 mod shell;
 mod single;
 mod site_view;
+mod webkit_check;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 #[cfg(any(test, feature = "record"))]
 mod demo;
 #[cfg(feature = "record")]
 mod record;
+#[cfg(any(test, feature = "record"))]
+mod repo_setup;
+#[cfg(test)]
+mod testing;
 mod task_manager;
 mod terminals;
 mod tray;
@@ -76,26 +84,7 @@ mod winit_window;
 
 use taskproxy::app::AppCtx;
 
-/// The app-local data folder the Tauri app keeps its files in, which the native app shares: it replaces that app.
-fn data_dir() -> Result<std::path::PathBuf, String> {
-    const IDENTIFIER: &str = "com.stoic-dreams.task-proxy";
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(|home| std::path::PathBuf::from(home).join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .filter(|dir| !dir.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| std::path::PathBuf::from(home).join(".local/share"))
-            })
-    };
-    base.map(|base| base.join(IDENTIFIER))
-        .ok_or_else(|| String::from("Could not find the app's data folder."))
-}
+use data_folder::data_dir;
 
 /// Whether the window is GTK's: on Linux, unless `--backend winit` asks for winit's (X11 only, to check it there).
 fn use_gtk(args: &[String]) -> bool {
@@ -179,15 +168,5 @@ mod tests {
         let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         assert_eq!(super::use_gtk(&args(&["app"])), cfg!(target_os = "linux"));
         assert!(!super::use_gtk(&args(&["app", "--backend", "winit"])));
-    }
-
-    #[test]
-    fn the_data_folder_is_the_tauri_apps() {
-        let dir = super::data_dir().unwrap();
-        assert!(
-            dir.ends_with("com.stoic-dreams.task-proxy"),
-            "{}",
-            dir.display()
-        );
     }
 }

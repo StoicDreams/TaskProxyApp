@@ -2186,7 +2186,7 @@ mod tests {
     #[test]
     fn a_plugin_page_is_titled_by_its_plugin_then_its_page() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
         let mut page = PluginPage::new(app, Arc::new(|| {}));
         page.plugin = String::from("jira");
         page.page = String::from("issues");
@@ -2264,7 +2264,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_says_its_message_by_the_button_or_in_the_alerts_and_moves_where_it_says() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let mut page = PluginPage::new(app, Arc::new(|| {}));
         page.plugin = String::from("jira");
         page.page = String::from("issues");
@@ -2287,7 +2287,7 @@ mod tests {
     async fn a_page_beside_another_goes_to_a_third_beside_it_and_closes() {
         use fabric_ui::Role;
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
         {
             let mut page = page.borrow_mut();
@@ -2326,7 +2326,7 @@ mod tests {
     async fn a_select_in_a_clickable_row_takes_its_own_click_and_the_row_takes_the_rest() {
         use fabric_ui::Role;
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
         {
             let mut page = page.borrow_mut();
@@ -2365,7 +2365,7 @@ mod tests {
     async fn a_table_wider_than_its_pane_scrolls_sideways_and_its_cells_never_overlap() {
         use fabric_ui::Role;
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
         {
             let mut page = page.borrow_mut();
@@ -2400,7 +2400,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_tables_dates_stay_on_one_line_and_its_rows_keep_their_height_frame_after_frame() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
         let dates = ["2026-12-03 22:50", "2026-11-28 09:05", "2026-12-01 17:41", "2026-10-30 11:11"];
         {
@@ -2452,7 +2452,7 @@ mod tests {
     async fn labels_sit_beside_their_values_and_a_fields_buttons_and_a_cells_links_stay_on_its_line() {
         use fabric_ui::Role;
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
         {
             let mut page = page.borrow_mut();
@@ -2498,7 +2498,7 @@ mod tests {
     async fn a_required_field_left_empty_is_said_by_the_button_and_a_section_opens_and_stays_open() {
         use fabric_ui::Role;
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
         {
             let mut page = page.borrow_mut();

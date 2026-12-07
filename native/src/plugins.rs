@@ -851,7 +851,7 @@ mod tests {
     fn manager() -> (tempfile::TempDir, Rc<RefCell<Plugins>>) {
         taskproxy::shell_view::testing::use_throwaway_key();
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let mut plugins = Plugins::new(app, Arc::new(|| {}));
         let jira = json!({ "id": "jira", "version": "2.1.0", "enabled": true, "configured": false, "signed": true,
             "manifest": { "id": "jira", "name": "Jira", "icon": "cloud_puzzle-piece", "description": "Your Jira issues.",

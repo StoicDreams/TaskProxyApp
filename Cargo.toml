@@ -3,7 +3,10 @@
 # at local checkouts beside this repository; without one, they come from crates.io.
 [workspace]
 resolver = "3"
-members = ["services", "native"]
+# e2e/ is Task Proxy's end-to-end tests on the real computer, run only by PowerShell/Publish.ps1 (`cargo test -p
+# taskproxy-e2e`), never by CI or a plain `cargo test` at the root.
+members = ["services", "native", "e2e"]
+default-members = ["services", "native"]
 
 [profile.dev]
 incremental = true

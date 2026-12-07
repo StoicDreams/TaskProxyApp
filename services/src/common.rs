@@ -1,21 +1,8 @@
 use crate::prelude::*;
 use ignore::WalkBuilder;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
 /// Directories that never contain project files worth listing.
 pub(crate) const COMMON_SKIP_DIRS: &[&str] = &["target", "dist", "build", "node_modules", ".git"];
-
-/// A command for `program` with the user's environment as a new session would have it now (`user_env`), so it's
-/// found, and finds its own tools, when it was installed after Task Proxy started.
-pub(crate) fn create_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    crate::user_env::apply(&mut cmd);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x08000000); // 0x08000000 is the CREATE_NO_WINDOW flag
-    cmd
-}
 
 /// The PATH with the user's tool folders added at its end: `~/.local/bin`, where Claude Code's installer puts `claude`,
 /// and `~/.cargo/bin`, where rustup and the tools installed with it go. Installers add these to shell profiles, which
@@ -44,8 +31,12 @@ pub(crate) fn with_user_tool_dirs(
 
 /// The environment a script starts with: the user's as a new session would have it now (`user_env`), so a tool
 /// another script just installed is found, with `env` over it.
-pub(crate) async fn user_script_env(env: &[(String, String)]) -> Vec<(String, String)> {
-    let user = task::spawn_blocking(crate::user_env::user_env)
+pub(crate) async fn user_script_env(
+    os: &Arc<dyn crate::os::Os>,
+    env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let os = os.clone();
+    let user = task::spawn_blocking(move || os.user_env())
         .await
         .unwrap_or_default();
     let mut out: Vec<(String, String)> = user

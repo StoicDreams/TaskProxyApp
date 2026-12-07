@@ -36,8 +36,10 @@ pub fn priority_note(priority: &str, idle: bool) -> &'static str {
 
 enum Incoming {
     Info(Value),
-    Update(Result<Value, String>),
-    Installed(Result<Value, String>),
+    /// An update check's answer, with the dialog opening it was asked in (`Settings::opened`).
+    Update(u64, Result<Value, String>),
+    /// An install's answer, with the dialog opening it was asked in.
+    Installed(u64, Result<Value, String>),
 }
 
 pub struct Settings {
@@ -50,10 +52,34 @@ pub struct Settings {
     /// The update found, when one was.
     pub update: Option<Value>,
     pub note: Option<(String, Variant)>,
+    /// The header's Check for Updates dialog, while it's open.
+    pub ask: Option<Ask>,
+    /// Counts the dialog's openings, so an answer to one asked in an earlier opening never moves this one.
+    opened: u64,
     /// What Start Now said.
     saver_note: Option<(String, Variant)>,
     /// The screen saver's choices sent, until the app's data has them.
     saver_sent: Option<crate::screen_saver::Config>,
+}
+
+/// This app's version without a leading "v" (`app-version` is kept as "v1.2.3").
+fn current_version(app: &AppCtx) -> String {
+    let version = taskproxy::shell_view::app_value(app, "app-version");
+    version.as_str().unwrap_or(crate::VERSION).trim_start_matches('v').to_string()
+}
+
+/// Where the header's Check for Updates dialog is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    Checking,
+    /// No newer version.
+    Latest,
+    /// The update found (`update`), to install or not.
+    Offer,
+    Installing,
+    /// What installing said.
+    Done(String),
+    Failed(String),
 }
 
 /// An idle time offered, as Settings says it.
@@ -79,6 +105,8 @@ impl Settings {
             asked: false,
             update: None,
             note: None,
+            ask: None,
+            opened: 0,
             saver_note: None,
             saver_sent: None,
         }
@@ -129,11 +157,13 @@ impl Settings {
             match item {
                 Incoming::Info(info) if !info.is_null() => self.info = Some(info),
                 Incoming::Info(_) => {}
-                Incoming::Update(Ok(Value::Null)) => {
+                Incoming::Update(asked, Ok(Value::Null)) => {
+                    self.asked_now(asked, Ask::Latest);
                     self.update = None;
                     self.note = Some((String::from("App is up to date."), Variant::Info));
                 }
-                Incoming::Update(Ok(update)) => {
+                Incoming::Update(asked, Ok(update)) => {
+                    self.asked_now(asked, Ask::Offer);
                     self.note = Some((
                         format!(
                             "Version {} is available. Click Install Updates to proceed.",
@@ -143,14 +173,14 @@ impl Settings {
                     ));
                     self.update = Some(update);
                 }
-                Incoming::Installed(Ok(message)) => {
+                Incoming::Installed(asked, Ok(message)) => {
+                    let message = message.as_str().unwrap_or("Installed.").to_string();
+                    self.asked_now(asked, Ask::Done(message.clone()));
                     self.update = None;
-                    self.note = Some((
-                        message.as_str().unwrap_or("Installed.").to_string(),
-                        Variant::Success,
-                    ));
+                    self.note = Some((message, Variant::Success));
                 }
-                Incoming::Update(Err(err)) | Incoming::Installed(Err(err)) => {
+                Incoming::Update(asked, Err(err)) | Incoming::Installed(asked, Err(err)) => {
+                    self.asked_now(asked, Ask::Failed(err.clone()));
                     self.note = Some((err, Variant::Error))
                 }
             }
@@ -228,12 +258,104 @@ impl Settings {
     /// Asks whether there's a newer app, saying so while it does.
     pub fn check_updates(&mut self) {
         self.note = Some((String::from("Checking for updates..."), Variant::Info));
-        self.call("check_update", json!({}), Incoming::Update);
+        let asked = self.opened;
+        self.call("check_update", json!({}), move |r| Incoming::Update(asked, r));
+    }
+
+    /// The header's Check for Updates: asks, in a dialog over the page shown, which then offers what was found.
+    pub fn ask_for_updates(&mut self) {
+        self.open_dialog();
+        self.check_updates();
+    }
+
+    /// Opens the Check for Updates dialog afresh, checking.
+    fn open_dialog(&mut self) {
+        self.opened += 1;
+        self.ask = Some(Ask::Checking);
+    }
+
+    /// Moves the open dialog on to what the services answered, when it was asked in this opening of it.
+    fn asked_now(&mut self, asked: u64, now: Ask) {
+        if self.ask.is_some() && asked == self.opened {
+            self.ask = Some(now);
+        }
+    }
+
+    /// Downloads and installs the update found.
+    fn install(&mut self) {
+        if self.ask.is_some() {
+            self.ask = Some(Ask::Installing);
+        }
+        self.note = Some((String::from("Downloading and installing update... Please wait."), Variant::Info));
+        let asked = self.opened;
+        self.call("install_update", json!({}), move |r| Incoming::Installed(asked, r));
+    }
+
+    /// The Check for Updates dialog, while asked: checking, then the version found with its notes and Install
+    /// Update (Cancel at the left), or that this is the newest, or why it couldn't tell. A link clicked in the notes.
+    pub fn update_dialog_ui(&mut self, ui: &mut Ui) -> Option<String> {
+        self.take_incoming();
+        let ask = self.ask.clone()?;
+        let mut link = None;
+        let current = current_version(&self.app);
+        let title = match &ask {
+            Ask::Checking => "Checking for Updates",
+            Ask::Latest => "Task Proxy Is Up to Date",
+            Ask::Offer => "Update Available",
+            Ask::Installing | Ask::Done(_) => "Installing Update",
+            Ask::Failed(_) => "Couldn't Update",
+        };
+        let mut open = true;
+        let (mut close, mut install) = (false, false);
+        let width = (ui.max_rect().width() * 0.8).clamp(320.0, 640.0);
+        fabric_ui::widgets::Dialog::new(title).width(width).show(ui, &mut open, |ui| {
+            match &ask {
+                Ask::Checking => {
+                    ui.wrapped_label(&format!("Asking whether there's a newer Task Proxy than v{current}…"));
+                }
+                Ask::Latest => {
+                    ui.wrapped_label(&format!("v{current} is the newest Task Proxy."));
+                }
+                Ask::Offer => {
+                    let found = self.update.clone().unwrap_or(Value::Null);
+                    ui.wrapped_label(&format!(
+                        "Task Proxy v{} is available. This is v{current}.",
+                        found["version"].as_str().unwrap_or_default().trim_start_matches('v')
+                    ));
+                    if let Some(notes) = found["notes"].as_str().filter(|n| !n.trim().is_empty()) {
+                        link = crate::webui_md::markdown_ui(ui, notes);
+                    }
+                    ui.wrapped_label("Installing it saves your work and restarts Task Proxy.");
+                }
+                Ask::Installing => {
+                    ui.wrapped_label("Downloading and installing the update… Task Proxy restarts once it's done.");
+                }
+                Ask::Done(message) => {
+                    ui.wrapped_label(message);
+                }
+                Ask::Failed(why) => {
+                    crate::widgets::alert(ui, why, "danger", false);
+                }
+            }
+            if ask == Ask::Offer {
+                let (cancel, chosen) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Install Update", "success")]);
+                close = cancel;
+                install = chosen[0].clicked();
+            } else if ask != Ask::Checking && ask != Ask::Installing {
+                let ((), chosen) = crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::new("Close", "primary")]);
+                close = chosen[0].clicked();
+            }
+        });
+        if install {
+            self.install();
+        } else if close || !open {
+            self.ask = None;
+        }
+        link
     }
 
     pub(crate) fn updates_ui(&mut self, ui: &mut Ui) {
         self.take_incoming();
-        let version = taskproxy::shell_view::app_value(&self.app, "app-version");
         ui.horizontal_wrapped(|ui| {
             if crate::widgets::button(ui, "Check for Updates", "primary").clicked() {
                 self.check_updates();
@@ -242,16 +364,12 @@ impl Settings {
                 .add_enabled(self.update.is_some(), |ui| crate::widgets::button(ui, "Install Updates", "success"))
                 .clicked()
             {
-                self.note = Some((
-                    String::from("Downloading and installing update... Please wait."),
-                    Variant::Info,
-                ));
-                self.call("install_update", json!({}), Incoming::Installed);
+                self.install();
             }
         });
         crate::widgets::badge(
             ui,
-            &format!("Current Version: v{}", version.as_str().unwrap_or(env!("CARGO_PKG_VERSION"))),
+            &format!("Current Version: v{}", current_version(&self.app)),
             "info",
         );
         if let Some((note, variant)) = self.note.clone() {
@@ -370,10 +488,52 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    /// The header's Check for Updates asks in a dialog: the version found, its notes and Install Update, or that this
+    /// is the newest, never "vv" (2026-12-07: it went to Settings, whose badge said "vv0.4.0").
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_for_updates_offers_what_it_found_in_a_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let settings = Rc::new(RefCell::new(Settings::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = settings.clone();
+        let mut harness = Harness::new(move |ui| {
+            drawn.borrow_mut().update_dialog_ui(ui);
+        });
+        harness.set_size(fabric_ui::vec2(1000.0, 700.0)).step();
+        assert!(harness.query(Role::Dialog, "Checking for Updates").is_none(), "nothing until asked");
+        // (Asked as the header asks, with the answer given here rather than by the update server)
+        let answer = |settings: &Rc<RefCell<Settings>>, update: Value| {
+            let asked = settings.borrow().opened;
+            settings.borrow().inbox.lock().unwrap().push(Incoming::Update(asked, Ok(update)));
+        };
+        settings.borrow_mut().open_dialog();
+        harness.step();
+        harness.get(Role::Dialog, "Checking for Updates");
+        answer(&settings, json!({ "version": "2.3.1", "currentVersion": "2.3.0", "notes": "Faster pages." }));
+        harness.steps(2);
+        harness.get(Role::Dialog, "Update Available");
+        let shown = harness.tree().dump();
+        assert!(shown.contains("Task Proxy v2.3.1 is available") && shown.contains("Faster pages."), "{shown}");
+        assert!(!shown.contains("vv"), "{shown}");
+        // (Install Update installs: the played computer has no update to download, so it may answer already)
+        harness.click(Role::Button, "Install Update").step();
+        assert!(matches!(settings.borrow().ask, Some(Ask::Installing | Ask::Done(_) | Ask::Failed(_))), "{:?}", settings.borrow().ask);
+        // Opened again: no newer version says so, and the install's answer, coming late, never moves it
+        // (2026-12-07: it turned the new dialog into "Installing Update")
+        let earlier = settings.borrow().opened;
+        settings.borrow_mut().open_dialog();
+        answer(&settings, Value::Null);
+        settings.borrow().inbox.lock().unwrap().push(Incoming::Installed(earlier, Ok(json!("App is up to date."))));
+        harness.steps(2);
+        harness.get(Role::Dialog, "Task Proxy Is Up to Date");
+        harness.click(Role::Button, "Close").step();
+        assert_eq!(settings.borrow().ask, None);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tray_switch_saves_app_tray_and_says_why_when_it_couldnt_show() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let heard = heard.clone();
@@ -414,7 +574,7 @@ mod tests {
         let heard = Arc::new(Heard(std::sync::Mutex::new(Vec::new())));
         crate::screen_saver::attach_here(heard.clone());
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let settings = Rc::new(RefCell::new(Settings::new(app.clone(), Arc::new(|| {}))));
         let drawn = settings.clone();
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().screen_saver_ui(ui));
@@ -469,7 +629,7 @@ mod tests {
     #[test]
     fn the_cpu_threads_slider_shows_whole_threads_while_it_is_dragged() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let settings = Rc::new(RefCell::new(Settings::new(app, Arc::new(|| {}))));
         settings.borrow_mut().info = Some(json!({ "threads": 12, "canLimitThreads": true, "hasIdlePriority": true }));
         settings.borrow_mut().asked = true;
@@ -490,7 +650,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().join("data")),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
         let settings = Rc::new(RefCell::new(Settings::new(app.clone(), Arc::new(|| {}))));
         let drawn = settings.clone();

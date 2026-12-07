@@ -8,7 +8,7 @@
 //! another file shows, its tab closes or the project changes.
 
 use super::media::{Media, Read};
-use fabric_media::fabric_audio::{Format, Player, State};
+use fabric_media::fabric_audio::{Format, State};
 use fabric_media::video::{Playback, Shown, Video};
 use fabric_ui::{TextureId, Ui, vec2};
 use std::sync::mpsc::{Sender, channel};
@@ -88,7 +88,7 @@ impl Frames {
         let decoded = Arc::new(Mutex::new(Decoded::default()));
         let given = decoded.clone();
         let started = std::thread::Builder::new().name(String::from("video frames")).spawn(move || {
-            let mut playback = Playback::new(video);
+            let mut playback = crate::media_codecs::playback(video);
             while let Ok(mut index) = asks.recv() {
                 // (Only the newest moment asked for: the window may ask faster than frames decode)
                 while let Ok(newer) = asks.try_recv() {
@@ -170,9 +170,9 @@ pub fn clock_position(at: f64, playing_for: Option<f64>, duration: f64) -> f64 {
 /// view instead.
 pub fn read_clip(bytes: &[u8]) -> Result<Clip, String> {
     super::preview::unpanicked(|| {
-        let video = fabric_media::video::read_video(bytes)?;
+        let video = crate::media_codecs::read_video(bytes)?;
         // (Sound it can't decode plays in the web view with the picture, rather than not at all)
-        let audio = match fabric_media::decode_audio(bytes) {
+        let audio = match crate::media_codecs::decode_audio(bytes) {
             Ok(audio) => Some(audio),
             Err(err) if err == fabric_media::NO_SOUND => None,
             Err(err) => return Err(err),
@@ -289,7 +289,7 @@ impl Media {
                     (Some(_), State::Paused) => self.player.as_ref().map_or((), |p| p.resume()),
                     (Some((format, samples)), _) => {
                         if self.player.as_ref().is_none_or(|p| p.format() != *format) {
-                            self.player = match Player::open_default(*format) {
+                            self.player = match crate::media_codecs::open_player(*format) {
                                 Ok(player) => Some(player),
                                 Err(err) => {
                                     self.note = Some(err.to_string());
@@ -402,8 +402,8 @@ mod tests {
         assert_eq!(frame_index(&Video { frames: Vec::new(), ..video }, 1.0), None);
     }
 
-    /// H.264 with AAC in MP4 plays here, by this computer's decoder (FFmpeg's libavcodec on Linux, installed where
-    /// the tests run): its frames, stored out of the order they're shown, and its sound.
+    /// H.264 with AAC in MP4 plays here, by this computer's decoder (the stand-ins in a test: media_codecs.rs): its
+    /// frames, stored out of the order they're shown, and its sound.
     #[test]
     fn an_h264_video_with_aac_sound_is_read_to_play_here() {
         let clip = read_clip(include_bytes!("../tests/fixtures/clip-h264.mp4")).unwrap_or_else(|why| panic!("{why}"));
@@ -417,7 +417,8 @@ mod tests {
         let (shown, failed) = waits_for(&frames, |(shown, failed)| shown.is_some() || failed.is_some());
         assert_eq!(failed, None);
         let shown = shown.unwrap();
-        assert_eq!((shown.index, shown.width, shown.height, shown.rgba.len()), (0, 96, 72, 96 * 72 * 4));
+        let (width, height) = crate::media_codecs::stand_in::PICTURE;
+        assert_eq!((shown.index, shown.width, shown.height, shown.rgba.len()), (0, width, height, (width * height * 4) as usize));
         assert_eq!(FRAMES_DECODED_HERE.with(|n| n.get()), 0, "nothing decoded on the asking thread");
     }
 

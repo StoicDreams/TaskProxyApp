@@ -4,28 +4,16 @@
 //! apps can paste, so the window sends what it copies here on every platform. The clipboard lives on its own thread for the
 //! life of the app: on Linux the app that copied serves the image to whoever pastes, so it must stay alive.
 
+use crate::os::{Clip, Os, Pasted};
 use std::borrow::Cow;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The largest image downloaded for copying.
 const MAX_DOWNLOAD: usize = 50 * 1024 * 1024;
 
-/// What to put on the clipboard.
-enum Content {
-    Image(arboard::ImageData<'static>),
-    Text(String),
-    /// Formatted text, with plain text for apps that can't paste it formatted.
-    Html {
-        html: String,
-        text: String,
-    },
-    /// Files, pasted as a file manager pastes copied files.
-    Files(Vec<std::path::PathBuf>),
-}
-
-type Job = (Content, Sender<Result<(), String>>);
+type Job = (Clip, Sender<Result<(), String>>);
 
 static CLIPBOARD: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
 
@@ -40,16 +28,16 @@ fn clipboard() -> Sender<Job> {
                         clipboard = arboard::Clipboard::new().ok();
                     }
                     let result = match (clipboard.as_mut(), content) {
-                        (Some(clipboard), Content::Image(image)) => clipboard
-                            .set_image(image)
+                        (Some(clipboard), Clip::Image { width, height, rgba }) => clipboard
+                            .set_image(arboard::ImageData { width, height, bytes: Cow::Owned(rgba) })
                             .map_err(|err| format!("The image could not be copied: {err}")),
-                        (Some(clipboard), Content::Text(text)) => clipboard
+                        (Some(clipboard), Clip::Text(text)) => clipboard
                             .set_text(text)
                             .map_err(|err| format!("The text could not be copied: {err}")),
-                        (Some(clipboard), Content::Html { html, text }) => clipboard
+                        (Some(clipboard), Clip::Html { html, text }) => clipboard
                             .set_html(html, Some(text))
                             .map_err(|err| format!("The page could not be copied: {err}")),
-                        (Some(clipboard), Content::Files(files)) => clipboard
+                        (Some(clipboard), Clip::Files(files)) => clipboard
                             .set()
                             .file_list(&files)
                             .map_err(|err| format!("The file could not be copied: {err}")),
@@ -78,18 +66,52 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<arboard::ImageData<'static>, String
     })
 }
 
-fn set_image(image: arboard::ImageData<'static>) -> Result<(), String> {
-    put(Content::Image(image))
+/// An image file's bytes as what goes on the clipboard.
+fn image_clip(bytes: &[u8]) -> Result<Clip, String> {
+    let image = decode(bytes)?;
+    Ok(Clip::Image {
+        width: image.width,
+        height: image.height,
+        rgba: image.bytes.into_owned(),
+    })
 }
 
-fn put(content: Content) -> Result<(), String> {
+/// Puts `clip` on this computer's clipboard (`Os::clipboard_put` on this computer). The clipboard lives on a thread
+/// of its own for the life of the app.
+pub(crate) fn put_here(clip: Clip) -> Result<(), String> {
     let (reply, result) = channel();
     clipboard()
-        .send((content, reply))
+        .send((clip, reply))
         .map_err(|_| "The clipboard could not be reached.".to_string())?;
     result
         .recv()
         .map_err(|_| "The clipboard could not be reached.".to_string())?
+}
+
+/// This computer's clipboard's text (`Os::clipboard_text`).
+pub(crate) fn text_here() -> Result<String, String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|err| format!("The clipboard could not be reached: {err}"))?;
+    Ok(clipboard.get_text().unwrap_or_default())
+}
+
+/// What this computer's clipboard holds for a page (`Os::clipboard_media`): a picture (as PNG) or files copied in a
+/// file manager, but only when it holds no text, which the text field pastes itself.
+pub(crate) fn media_here() -> Result<Pasted, String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|err| format!("The clipboard could not be reached: {err}"))?;
+    if clipboard.get_text().is_ok_and(|text| !text.trim().is_empty()) {
+        return Ok(Pasted::Nothing);
+    }
+    if let Ok(files) = clipboard.get().file_list()
+        && !files.is_empty()
+    {
+        return Ok(Pasted::Files(files));
+    }
+    match clipboard.get_image() {
+        Ok(image) => png_of(image.width as u32, image.height as u32, image.bytes.into_owned()).map(Pasted::Image),
+        Err(_) => Ok(Pasted::Nothing),
+    }
 }
 
 /// Whether an image address may be downloaded for copying: any https site, or a file this app's own file server
@@ -101,37 +123,24 @@ pub(crate) fn may_download(url: &str, file_server_base: Option<&str>) -> bool {
     file_server_base.is_some_and(|base| url.starts_with(&format!("{base}/")))
 }
 
-/// The clipboard's text (empty when it holds none), for a window that pastes it itself (the winit window's Ctrl+V).
-pub async fn read_text() -> Result<String, String> {
-    crate::app::spawn_blocking(|| {
-        let mut clipboard = arboard::Clipboard::new().map_err(|err| format!("The clipboard could not be reached: {err}"))?;
-        Ok(clipboard.get_text().unwrap_or_default())
-    })
-    .await
-    .map_err(|err| err.to_string())?
+/// Runs `work` with the computer `app` uses, on a thread that may wait.
+async fn with_os<T: Send + 'static>(
+    os: Arc<dyn Os>,
+    work: impl FnOnce(&dyn Os) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    crate::app::spawn_blocking(move || work(os.as_ref()))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
-/// What the clipboard holds for a page (`page_media`): a picture (as PNG) or files copied in a file manager, but only
-/// when it holds no text, which the text field pastes itself.
-pub(crate) async fn read_media() -> Result<crate::services::page_media::Pasted, String> {
-    use crate::services::page_media::Pasted;
-    crate::app::spawn_blocking(|| {
-        let mut clipboard = arboard::Clipboard::new().map_err(|err| format!("The clipboard could not be reached: {err}"))?;
-        if clipboard.get_text().is_ok_and(|text| !text.trim().is_empty()) {
-            return Ok(Pasted::Nothing);
-        }
-        if let Ok(files) = clipboard.get().file_list()
-            && !files.is_empty()
-        {
-            return Ok(Pasted::Files(files));
-        }
-        match clipboard.get_image() {
-            Ok(image) => png_of(image.width as u32, image.height as u32, image.bytes.into_owned()).map(Pasted::Image),
-            Err(_) => Ok(Pasted::Nothing),
-        }
-    })
-    .await
-    .map_err(|err| err.to_string())?
+/// The clipboard's text (empty when it holds none), for a window that pastes it itself (the winit window's Ctrl+V).
+pub async fn read_text(app: &crate::app::AppCtx) -> Result<String, String> {
+    with_os(crate::os::of(app), |os| os.clipboard_text()).await
+}
+
+/// What the clipboard holds for a page (`page_media`).
+pub(crate) async fn read_media(os: Arc<dyn Os>) -> Result<Pasted, String> {
+    with_os(os, |os| os.clipboard_media()).await
 }
 
 /// RGBA pixels as a PNG file's bytes.
@@ -143,66 +152,55 @@ pub(crate) fn png_of(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>, 
 }
 
 /// Copies text, such as the sign-in code.
-pub async fn copy_text(text: String) -> Result<(), String> {
-    crate::app::spawn_blocking(move || put(Content::Text(text)))
-        .await
-        .map_err(|err| err.to_string())?
+pub async fn copy_text(app: &crate::app::AppCtx, text: String) -> Result<(), String> {
+    with_os(crate::os::of(app), move |os| os.clipboard_put(Clip::Text(text))).await
 }
 
 /// Copies formatted text as HTML, with `text` for apps that only paste plain text.
-pub async fn copy_html(html: String, text: String) -> Result<(), String> {
-    crate::app::spawn_blocking(move || put(Content::Html { html, text }))
-        .await
-        .map_err(|err| err.to_string())?
+pub async fn copy_html(app: &crate::app::AppCtx, html: String, text: String) -> Result<(), String> {
+    with_os(crate::os::of(app), move |os| os.clipboard_put(Clip::Html { html, text })).await
 }
 
 /// Puts files on the clipboard, to paste where files go, such as a folder or an email.
-pub(crate) fn copy_files(files: Vec<std::path::PathBuf>) -> Result<(), String> {
-    put(Content::Files(files))
+pub(crate) fn copy_files(os: &dyn Os, files: Vec<std::path::PathBuf>) -> Result<(), String> {
+    os.clipboard_put(Clip::Files(files))
 }
 
 /// Copies an image the window sends as the request's raw bytes.
-pub async fn copy_image(bytes: Option<Vec<u8>>) -> Result<(), String> {
+pub async fn copy_image(app: &crate::app::AppCtx, bytes: Option<Vec<u8>>) -> Result<(), String> {
     let Some(bytes) = bytes else {
         return Err("The image was not sent.".to_string());
     };
-    crate::app::spawn_blocking(move || set_image(decode(&bytes)?))
-        .await
-        .map_err(|err| err.to_string())?
+    with_os(crate::os::of(app), move |os| os.clipboard_put(image_clip(&bytes)?)).await
 }
 
 /// Copies an image the window can't read itself, such as one from another website.
-pub async fn copy_image_url(url: String) -> Result<(), String> {
+pub async fn copy_image_url(app: &crate::app::AppCtx, url: String) -> Result<(), String> {
     let base = crate::services::file_server::get_file_server_base().ok();
     if !may_download(&url, base.as_deref()) {
         return Err("Only images from https websites or this project can be copied.".to_string());
     }
-    crate::common::use_tls();
-    let client = reqwest::Client::builder()
-        .user_agent("TaskProxy")
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|err| err.to_string())?;
-    let mut response = client
-        .get(&url)
-        .send()
+    let os = crate::os::of(app);
+    let answer = os
+        .http_get(crate::os::HttpGet {
+            url: url.clone(),
+            headers: Vec::new(),
+            most: MAX_DOWNLOAD,
+            https_only: false,
+            timeout: Duration::from_secs(30),
+        })
         .await
-        .and_then(|response| response.error_for_status())
-        .map_err(|err| format!("The image could not be downloaded: {err}"))?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| format!("The image could not be downloaded: {err}"))?
-    {
-        if bytes.len() + chunk.len() > MAX_DOWNLOAD {
-            return Err("The image is too large to copy.".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
+        .map_err(|err| {
+            if err.contains("larger than") {
+                "The image is too large to copy.".to_string()
+            } else {
+                format!("The image could not be downloaded: {err}")
+            }
+        })?;
+    if !answer.is_success() {
+        return Err(format!("The image could not be downloaded: the server answered {}.", answer.status));
     }
-    crate::app::spawn_blocking(move || set_image(decode(&bytes)?))
-        .await
-        .map_err(|err| err.to_string())?
+    with_os(os, move |os| os.clipboard_put(image_clip(&answer.body)?)).await
 }
 
 #[cfg(test)]
@@ -251,5 +249,27 @@ mod tests {
         assert!(!may_download("http://example.com/a.png", base));
         assert!(!may_download("file:///etc/passwd", base));
         assert!(!may_download("http://127.0.0.1:4000/token/a.png", None));
+    }
+
+    #[tokio::test]
+    async fn text_pages_and_images_go_to_the_computers_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let played = crate::os::play(&app);
+        copy_text(&app, String::from("ABCD-1234")).await.unwrap();
+        assert_eq!(played.clipboard(), Some(Clip::Text(String::from("ABCD-1234"))));
+        assert_eq!(read_text(&app).await.unwrap(), "ABCD-1234");
+        copy_html(&app, String::from("<b>Hi</b>"), String::from("Hi")).await.unwrap();
+        assert_eq!(read_text(&app).await.unwrap(), "Hi");
+        copy_image(&app, Some(png(2, 1))).await.unwrap();
+        let Some(Clip::Image { width, height, rgba }) = played.clipboard() else { panic!("no image") };
+        assert_eq!((width, height, &rgba[..4]), (2, 1, &[200u8, 30, 30, 255][..]));
+        assert!(copy_image(&app, None).await.is_err());
+        // An image from a website is downloaded through the computer, never by a test from the internet
+        played.answer("https://example.com/a.png", 200, png(3, 3));
+        copy_image_url(&app, String::from("https://example.com/a.png")).await.unwrap();
+        assert!(matches!(played.clipboard(), Some(Clip::Image { width: 3, height: 3, .. })));
+        assert!(copy_image_url(&app, String::from("https://example.com/missing.png")).await.is_err());
+        assert!(copy_image_url(&app, String::from("http://example.com/a.png")).await.is_err());
     }
 }

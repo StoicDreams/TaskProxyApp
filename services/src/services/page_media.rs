@@ -145,22 +145,15 @@ pub(crate) async fn page_media_import(state: &CurrentProject, files: Vec<String>
         .map_err(|err| err.to_string())?
 }
 
-/// What the clipboard holds that can be put into a page.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Pasted {
-    /// Text, or nothing: the text field pastes it itself.
-    Nothing,
-    /// A picture (a screenshot, an image copied in a browser), as PNG.
-    Image(Vec<u8>),
-    /// Files copied in a file manager.
-    Files(Vec<PathBuf>),
-}
+/// What the clipboard holds for a page (`Os::clipboard_media`).
+pub(crate) use crate::os::Pasted;
 
 /// Puts what the clipboard holds into the open project's media, when it holds a picture or files and no text (text
 /// the text field pastes itself): each one's path and markdown; none for text or nothing.
-pub(crate) async fn page_media_paste(state: &CurrentProject) -> Result<Vec<Value>, String> {
+pub(crate) async fn page_media_paste(app: &AppCtx) -> Result<Vec<Value>, String> {
+    let state = app.state::<CurrentProject>();
     let root = current_project_path(&state, "Page media")?;
-    let pasted = crate::services::clipboard::read_media().await?;
+    let pasted = crate::services::clipboard::read_media(crate::os::of(app)).await?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     task::spawn_blocking(move || paste_into(&root, pasted, &stamp)).await.map_err(|err| err.to_string())?
 }
@@ -233,5 +226,24 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, root.join(MEDIA_DIR)).unwrap();
         assert!(save_media(&root, "a.png", b"x").is_err());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_picture_on_the_clipboard_is_pasted_into_the_pages_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
+        let played = crate::os::play(&app);
+        assert!(page_media_paste(&app).await.unwrap().is_empty(), "nothing on the clipboard");
+        played.copy(crate::os::Clip::Text(String::from("words")));
+        assert!(page_media_paste(&app).await.unwrap().is_empty(), "text the field pastes itself");
+        played.copy(crate::os::Clip::Image { width: 1, height: 1, rgba: vec![1, 2, 3, 255] });
+        let placed = page_media_paste(&app).await.unwrap();
+        assert_eq!(placed.len(), 1);
+        let markdown = placed[0]["markdown"].as_str().unwrap_or_default().to_string();
+        assert!(markdown.starts_with("![pasted-") && markdown.ends_with(".png)"), "{placed:?}");
+        assert_eq!(fs::read_dir(root.join(MEDIA_DIR)).unwrap().count(), 1);
     }
 }

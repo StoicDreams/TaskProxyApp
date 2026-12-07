@@ -823,9 +823,9 @@ impl Shell {
         });
     }
 
-    /// The Help button's colours: its background, and its text's.
+    /// The Help button's colours: its background (the theme's info colour, as Web UI's Help button), and its text's.
     fn help_colors(ui: &Ui) -> (Color, Color) {
-        let bg = crate::widgets::color(ui, "title").unwrap_or(ui.theme().accent);
+        let bg = crate::widgets::color(ui, "info").unwrap_or(ui.theme().accent);
         (bg, crate::widgets::text_on(bg))
     }
 
@@ -1025,7 +1025,7 @@ impl Shell {
 
     /// Whether the native page area shows, in the webview's place: a native page, or a dialog over the page.
     pub fn shows_native(&self) -> bool {
-        self.native_page.is_some() || self.feedback.is_some()
+        self.native_page.is_some() || self.feedback.is_some() || self.home.settings.ask.is_some()
     }
 
     /// Sends the feedback typed, as the web dialog does.
@@ -1241,6 +1241,9 @@ impl Shell {
         self.page_manage_ui(ui);
         self.help_ui(ui);
         self.feedback_ui(ui);
+        if let Some(url) = self.home.settings.update_dialog_ui(ui) {
+            self.open_url(&url);
+        }
     }
 
     /// What the page bar's Page menu chose, for the page shown.
@@ -1765,8 +1768,8 @@ impl Shell {
         // (Only the computer updates Task Proxy: a remote browser's screen shows it, off)
         let remote = crate::remote_screens::is_remote();
         if ui.add_enabled(!remote, |ui| crate::icons::button(ui, UPDATE_ICON, 38.0, "Check for Updates")).clicked() {
-            self.go("/");
-            self.home.settings.check_updates();
+            // (In a dialog over the page shown, offering what it found: 2026-12-07, it went to Settings instead)
+            self.home.settings.ask_for_updates();
         }
         if crate::icons::button(ui, SAVE_ICON, 38.0, "Save").clicked() {
             self.core.save();
@@ -2211,7 +2214,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().to_path_buf()),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
         (app, dir)
     }
@@ -2580,10 +2583,11 @@ mod tests {
         assert_eq!(shell.borrow().panel, Some(Panel::Terminals));
         harness.click(Role::Button, "Tools").step();
         assert_eq!(shell.borrow().panel, None);
-        // Updates checks in the native Settings
-        // Updates checks on home, where Application Updates is
+        // Updates asks in a dialog over the page shown, not on Settings (2026-12-07)
+        let page = shell.borrow().native_page;
         harness.click(Role::Button, "Check for Updates").step();
-        assert_eq!(shell.borrow().native_page, Some(NativePage::Home));
+        assert_eq!(shell.borrow().native_page, page);
+        assert!(shell.borrow().home.settings.ask.is_some() && shell.borrow().shows_native());
     }
 
     #[test]

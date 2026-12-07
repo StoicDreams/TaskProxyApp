@@ -4,9 +4,9 @@
 //! `tools/sign-update` and TaskProxyPlugins' build sign them), and the app checks both against the updater's public key before installing, so a changed file on the
 //! CDN cannot be installed.
 use super::manifest::{Permissions, PluginManifest};
+use crate::os::Os;
 use crate::prelude::*;
 use minisign_verify::{PublicKey, Signature};
-use std::sync::LazyLock;
 
 pub(crate) const CATALOG_URL: &str = "https://cdn.myfi.ws/apps/task-proxy/plugins/catalog.json";
 /// Catalog files may only come from here.
@@ -144,65 +144,34 @@ pub(crate) fn verify_package(
     Ok(text)
 }
 
-static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
-    crate::common::use_tls();
-    reqwest::Client::builder()
-        .user_agent("TaskProxy")
-        .timeout(Duration::from_secs(60))
-        .https_only(true)
-        .build()
-        .ok()
-});
-
-async fn download(url: &str) -> Result<Vec<u8>, String> {
+async fn download(os: &dyn Os, url: &str) -> Result<Vec<u8>, String> {
     if !url.starts_with(CATALOG_ROOT) {
         return Err(format!(
             "The catalog points outside the plugin catalog: {}",
             url
         ));
     }
-    download_limited(url, DOWNLOAD_MAX_BYTES).await
+    download_limited(os, url, DOWNLOAD_MAX_BYTES).await
 }
 
-/// Downloads `url`, refusing more than `most` bytes. Callers check where it is first.
-pub(crate) async fn download_limited(url: &str, most: usize) -> Result<Vec<u8>, String> {
-    let client = CLIENT
-        .as_ref()
-        .ok_or_else(|| String::from("HTTP is not available."))?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| format!("Could not reach the plugin catalog: {}", err))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "The plugin catalog answered {} for {}.",
-            response.status(),
-            url
-        ));
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
-        if body.len() + chunk.len() > most {
-            return Err(format!("The download is larger than {} KB.", most / 1024));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+/// Downloads `url` through `os` (`Os::download`), refusing more than `most` bytes. Callers check where it is first.
+pub(crate) async fn download_limited(os: &dyn Os, url: &str, most: usize) -> Result<Vec<u8>, String> {
+    os.download(url, most).await
 }
 
-pub(crate) async fn fetch_catalog() -> Result<Vec<CatalogEntry>, String> {
-    let body = download(CATALOG_URL).await?;
+pub(crate) async fn fetch_catalog(os: &dyn Os) -> Result<Vec<CatalogEntry>, String> {
+    let body = download(os, CATALOG_URL).await?;
     read_catalog(&body)
 }
 
 /// Downloads a plugin from the catalog and checks it. Returns its manifest text and code.
 pub(crate) async fn download_package(
+    os: &dyn Os,
     entry: &CatalogEntry,
     public_key: &str,
 ) -> Result<(String, Vec<u8>), String> {
-    let manifest = download(&entry.manifest).await?;
-    let wasm = download(&entry.wasm).await?;
+    let manifest = download(os, &entry.manifest).await?;
+    let wasm = download(os, &entry.wasm).await?;
     let text = verify_package(entry, &manifest, &wasm, public_key)?;
     Ok((text, wasm))
 }
@@ -324,9 +293,34 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_only_come_from_the_catalog() {
-        let err = download("https://example.com/plugin.wasm")
+        let played = crate::os::Played::new();
+        played.answer("https://example.com/plugin.wasm", 200, "x");
+        let err = download(&played, "https://example.com/plugin.wasm")
             .await
             .unwrap_err();
         assert!(err.contains("outside the plugin catalog"), "{}", err);
+        assert!(played.asked().is_empty(), "nothing was asked of it");
+    }
+
+    #[tokio::test]
+    async fn a_plugin_is_downloaded_from_the_catalog_and_checked_against_it() {
+        let played = crate::os::Played::new();
+        let listed = serde_json::to_string(&vec![json!({
+            "id": "test", "name": "Test Plugin", "version": "0.1.0", "apiVersion": 1, "category": "testing",
+            "permissions": {}, "manifest": entry().manifest, "manifestSignature": MANIFEST_SIGNATURE,
+            "wasm": entry().wasm, "wasmSignature": WASM_SIGNATURE,
+        })])
+        .unwrap();
+        played
+            .answer(CATALOG_URL, 200, listed)
+            .answer(&entry().manifest, 200, TEST_MANIFEST)
+            .answer(&entry().wasm, 200, TEST_WASM);
+        let catalog = fetch_catalog(&played).await.unwrap();
+        assert_eq!(catalog.len(), 1);
+        let (manifest, wasm) = download_package(&played, &entry(), TEST_KEY).await.unwrap();
+        assert_eq!((manifest.as_str(), wasm.as_slice()), (TEST_MANIFEST, TEST_WASM));
+        // A catalog that can't be reached says so
+        let offline = crate::os::Played::new();
+        assert!(fetch_catalog(&offline).await.unwrap_err().contains(CATALOG_URL));
     }
 }

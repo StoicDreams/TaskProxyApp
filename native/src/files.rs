@@ -2698,7 +2698,7 @@ mod tests {
         std::fs::create_dir_all(root.join("target")).unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().join("data")),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
         let path = root.to_string_lossy().replace('\\', "/");
         let args = Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap();
@@ -3080,6 +3080,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_script_runs_with_its_parameters_once_its_project_is_trusted() {
         let (app, dir) = project().await;
+        // (PowerShell played)
+        let runs = crate::testing::play_pwsh(&app, |_, _| 0);
         std::fs::write(
             dir.path().join("repo/greet.ps1"),
             "param([string]$Name, [switch]$Loud)\nWrite-Host \"Hello $Name\"\n",
@@ -3115,9 +3117,16 @@ mod tests {
             trusted,
             json!([dir.path().join("repo").to_string_lossy().replace('\\', "/")])
         );
-        // Stop it, so nothing is left running after the test.
-        let stop = Args::new(json!({ "terminalId": "greet.ps1" })).unwrap();
-        let _ = taskproxy::commands::from_window(&app, "taskproxy", "stop_run", stop).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runs.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the script started");
+        let ran = runs.lock().unwrap()[0].clone();
+        assert!(ran.script.contains("Write-Host \"Hello $Name\""), "{ran:?}");
+        assert_eq!(ran.args, ["-Name", "Erik", "-Loud"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3418,7 +3427,7 @@ mod tests {
     }
 
     /// A WAV file opens to its player (read and decoded by Fabric Media), as does AAC in M4A (by the computer's own
-    /// decoder), and a sound it can't decode says so. (Play isn't pressed: a test makes no sound.)
+    /// decoder: in a test, its stand-in), and a sound it can't decode says so.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sound_file_opens_to_its_player() {
         let (app, dir) = project().await;
@@ -3432,7 +3441,7 @@ mod tests {
         assert!(harness.query(Role::Label, "8000 Hz, 1 channel, 0:01").is_some());
         assert!(harness.query(Role::Button, "Play").is_some());
         assert!(harness.query(Role::Label, "0:00 / 0:01").is_some());
-        // AAC in M4A, by the computer's own decoder (FFmpeg's libavcodec on Linux)
+        // AAC in M4A, by the computer's own decoder (FFmpeg's libavcodec on Linux; a stand-in here)
         std::fs::write(dir.path().join("repo/tone-aac.m4a"), include_bytes!("../tests/fixtures/tone-aac.m4a")).unwrap();
         files.borrow_mut().open("tone-aac.m4a");
         until(&files, &mut harness, |files| matches!(files.media.sound, Some((ref path, ref sound)) if path == "tone-aac.m4a" && !matches!(sound, sound::Sound::Reading))).await;
@@ -3468,7 +3477,7 @@ mod tests {
         harness.step();
         assert!(harness.all(Role::Label).iter().any(|l| l.label.starts_with("96 × 64 pixels, 0:0") && !l.label.ends_with("with sound")), "{}", harness.tree().dump());
         assert!(harness.query(Role::Image, "clip-av1.mp4").is_some(), "its first frame drawn");
-        // H.264 with AAC sound in MP4 plays here too, by the computer's own decoder (FFmpeg's libavcodec on Linux),
+        // H.264 with AAC sound in MP4 plays here too, by the computer's own decoder (its stand-in in a test),
         // not in the web view (2026-12-07: H.264 and AAC went to the web view, which can't play them on Linux)
         std::fs::write(dir.path().join("repo/clip-h264.mp4"), include_bytes!("../tests/fixtures/clip-h264.mp4")).unwrap();
         files.borrow_mut().open("clip-h264.mp4");

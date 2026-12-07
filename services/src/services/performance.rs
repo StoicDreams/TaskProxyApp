@@ -14,7 +14,7 @@ pub(crate) const SETTINGS_KEY: &str = "app-script-performance";
 /// How a script's priority is lowered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Priority {
+pub enum Priority {
     /// As any program the user starts.
     #[default]
     Normal,
@@ -27,9 +27,9 @@ pub(crate) enum Priority {
 /// The choices, as saved in app data. `threads` of 0 means every thread Task Proxy may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct ScriptPerformance {
-    pub(crate) priority: Priority,
-    pub(crate) threads: usize,
+pub struct ScriptPerformance {
+    pub priority: Priority,
+    pub threads: usize,
 }
 
 impl ScriptPerformance {
@@ -58,8 +58,8 @@ pub(crate) struct PerformanceInfo {
     pub(crate) has_idle_priority: bool,
 }
 
-/// The CPU threads Task Proxy itself may use, which scripts are limited to the first of.
-fn allowed_cpus() -> Vec<usize> {
+/// The CPU threads Task Proxy itself may use, which scripts are limited to the first of (`Os::cpus` on this computer).
+pub(crate) fn allowed_cpus() -> Vec<usize> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: the set is zeroed and its size passed with it.
@@ -118,9 +118,9 @@ fn nice_for(priority: Priority) -> Option<i32> {
 }
 
 /// What the Performance tab shows about this computer.
-pub(crate) fn script_performance_info() -> PerformanceInfo {
+pub(crate) fn script_performance_info(app: &AppCtx) -> PerformanceInfo {
     PerformanceInfo {
-        threads: allowed_cpus().len(),
+        threads: crate::os::of(app).cpus().len(),
         can_limit_threads: cfg!(any(target_os = "linux", windows)),
         has_idle_priority: cfg!(any(target_os = "linux", windows)),
     }
@@ -139,9 +139,15 @@ pub(crate) fn apply_saved(app_handle: &AppCtx, process_id: Option<u32>) {
         return;
     };
     let settings = current(app_handle);
-    if !settings.limits(allowed_cpus().len()) {
+    let os = crate::os::of(app_handle);
+    if !settings.limits(os.cpus().len()) {
         return;
     }
+    os.limit_started(process_id, settings);
+}
+
+/// Limits a script that has just started on this computer (`Os::limit_started`), and looks again a little later.
+pub(crate) fn limit_started(process_id: u32, settings: ScriptPerformance) {
     if let Err(err) = apply(process_id, settings) {
         eprintln!("Could not limit script {}: {}", process_id, err);
     }
@@ -155,7 +161,7 @@ pub(crate) fn apply_saved(app_handle: &AppCtx, process_id: Option<u32>) {
     });
 }
 
-/// Limits a process, and on Linux each of its threads and the processes it has started.
+/// Limits a process on this computer, and on Linux each of its threads and the processes it has started.
 pub(crate) fn apply(process_id: u32, settings: ScriptPerformance) -> Result<(), String> {
     let cpus = chosen_cpus(&allowed_cpus(), settings.threads);
     platform::apply(process_id, settings.priority, &cpus)
@@ -381,94 +387,32 @@ mod tests {
 
     #[test]
     fn the_info_names_the_threads_task_proxy_may_use() {
-        let info = script_performance_info();
-        assert_eq!(info.threads, allowed_cpus().len());
-        assert!(info.threads >= 1);
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        crate::os::play(&app).set_cpus(vec![0, 2, 4]);
+        let info = script_performance_info(&app);
+        assert_eq!(info.threads, 3);
     }
 
-    /// Reads a Linux process's nice value, scheduling class, and the CPUs it may run on.
-    #[cfg(target_os = "linux")]
-    fn limits_of(pid: u32) -> (i32, i32, Vec<usize>) {
-        // SAFETY: getpriority, sched_getscheduler and sched_getaffinity only write the zeroed set passed with its size.
-        unsafe {
-            let nice = libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t);
-            let class = libc::sched_getscheduler(pid as libc::pid_t);
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::sched_getaffinity(
-                pid as libc::pid_t,
-                std::mem::size_of::<libc::cpu_set_t>(),
-                &mut set,
-            );
-            let cpus = (0..libc::CPU_SETSIZE as usize)
-                .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
-                .collect();
-            (nice, class, cpus)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
-    fn a_limited_script_and_what_it_starts_afterwards_keep_to_its_threads_and_priority() {
-        let allowed = allowed_cpus();
-        let threads = if allowed.len() > 1 { 1 } else { 0 };
-        let expected = chosen_cpus(&allowed, threads);
-        // The shell starts its second sleep after the limits are set, as a script starts its tools. The true after it
-        // keeps the shell from running that sleep in its own place.
-        let mut script = std::process::Command::new("sh")
-            .args(["-c", "sleep 0.3; sleep 5; true"])
-            .spawn()
-            .unwrap();
-        apply(
-            script.id(),
-            ScriptPerformance {
-                priority: Priority::Lowest,
-                threads,
-            },
-        )
-        .unwrap();
-        let (nice, class, cpus) = limits_of(script.id());
-        assert_eq!((nice, cpus.clone()), (19, expected.clone()));
-        assert!(class == libc::SCHED_IDLE || class == libc::SCHED_OTHER);
-        let started_after = (0..50)
-            .find_map(|_| {
-                std::thread::sleep(Duration::from_millis(50));
-                fs::read_to_string(format!(
-                    "/proc/{}/task/{}/children",
-                    script.id(),
-                    script.id()
-                ))
-                .ok()
-                .and_then(|list| {
-                    list.split_whitespace()
-                        .next()
-                        .and_then(|pid| pid.parse::<u32>().ok())
-                })
-                .filter(|&pid| {
-                    fs::read_to_string(format!("/proc/{}/cmdline", pid))
-                        .is_ok_and(|cmd| cmd.contains('5'))
-                })
-            })
-            .expect("the script started its second sleep");
-        let (child_nice, _, child_cpus) = limits_of(started_after);
-        assert_eq!((child_nice, child_cpus), (19, expected));
-        let _ = script.kill();
-        let _ = script.wait();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn normal_with_every_thread_leaves_a_script_as_it_started() {
-        let mut script = std::process::Command::new("sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
-        apply(script.id(), ScriptPerformance::default()).unwrap();
-        let (nice, _, cpus) = limits_of(script.id());
-        assert_eq!(
-            (nice, cpus),
-            (limits_of(std::process::id()).0, allowed_cpus())
-        );
-        let _ = script.kill();
-        let _ = script.wait();
+    fn a_started_script_is_limited_only_when_something_is_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let played = crate::os::play(&app);
+        played.set_cpus(vec![0, 1, 2, 3]);
+        apply_saved(&app, Some(41));
+        apply_saved(&app, None);
+        assert!(played.limits().is_empty(), "Normal with every thread leaves it as it started");
+        let chosen = ScriptPerformance {
+            priority: Priority::Lowest,
+            threads: 2,
+        };
+        app.state::<SharedAppData>()
+            .lock()
+            .unwrap()
+            .data
+            .insert(SETTINGS_KEY.into(), serde_json::to_value(chosen).unwrap());
+        apply_saved(&app, Some(42));
+        assert_eq!(played.limits(), vec![(42, chosen)]);
     }
 }

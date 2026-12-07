@@ -946,7 +946,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn made_up_processes_are_listed_and_stopped_in_place_of_the_computers() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::shell_view::testing::show_processes(&app, crate::demo::processes(100_000, "/p")).unwrap();
         let call = |name: &'static str, args: serde_json::Value| {
             let app = app.clone();
@@ -965,7 +965,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().to_path_buf()),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
         (TaskManager::new(app, Arc::new(|| {})), dir)
     }

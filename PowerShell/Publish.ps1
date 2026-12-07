@@ -22,8 +22,8 @@ date first, so the build and the tests use them, when this project has that scri
 Do not run Minify.ps1, which regenerates any .min.js and .min.css files.
 
 .PARAMETER SkipTests
-Do not run the tests that the deploy workflow runs: the PowerShell scripts' (with Pester), the services' and the native
-app's.
+Do not run the tests: those the deploy workflow runs (the PowerShell scripts' with Pester, the services' and the native
+app's), and the end-to-end tests (e2e/), which run only here.
 
 .PARAMETER NoCache
 Kept so Publish takes the same switches as other Stoic Dreams projects'. Task Proxy has no test cache, so every test
@@ -106,9 +106,15 @@ function Invoke-Tests {
     elseif (Test-Path 'Cargo.toml') {
         Invoke-Check 'Run the Rust tests' { cargo test }
     }
-    # The native app's screens' tests, with the recorder's
+    # The native app's screens' tests, with the recorder's, built without the isolated web views as CI builds them
     if (Test-Path 'native/Cargo.toml') {
-        Invoke-Check "Run the native app's tests" { cargo test -p taskproxy-native --features record }
+        Invoke-Check "Run the native app's tests" { cargo test -p taskproxy-native --no-default-features --features record }
+    }
+    # The end-to-end tests, on this computer only and never in CI: real programs, PowerShell, the login shell, the
+    # process list, the network, which the services' own tests only play. Run on their own, so the services are built
+    # without test-support.
+    if (Test-Path 'e2e/Cargo.toml') {
+        Invoke-Check 'Run the end-to-end tests' { cargo test -p taskproxy-e2e }
     }
     if (Test-Path 'package.json') {
         if (-not (Test-Path 'node_modules') -and (Test-Path 'package-lock.json')) { Invoke-Check 'Install the test tools' { npm ci } }

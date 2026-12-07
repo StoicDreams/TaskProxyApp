@@ -1751,7 +1751,7 @@ mod tests {
     #[test]
     fn a_long_page_draws_only_what_is_in_sight_and_still_scrolls_to_its_end() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let pages = Rc::new(RefCell::new(Pages::new(app, Arc::new(|| {}))));
         let segments: Vec<String> = (0..80).map(|n| format!("Segment {n} of the long page.\n\nWith a second line of words.")).collect();
         pages.borrow_mut().show_for_test(segments.clone(), segments.clone());
@@ -1793,7 +1793,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_reads_its_markdown_once_and_highlights_its_code_off_the_windows_thread() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let pages = Rc::new(RefCell::new(Pages::new(app, Arc::new(|| {}))));
         let segments = vec![String::from("Read **once** here.\n\n```rust\nfn drawn_plain_first() {}\n```"), String::from("More words, read once.")];
         pages.borrow_mut().show_for_test(segments.clone(), segments);
@@ -1831,7 +1831,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
         let file = ".taskproxy/pages/p.md";
         std::fs::write(root.join(file), "# Old\n\nThe old list.\n").unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let mut pages = Pages::new(app.clone(), Arc::new(|| {}));
@@ -1868,7 +1868,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir_all(&root).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        // (PowerShell played)
+        let runs = crate::testing::play_pwsh(&app, |_, _| 0);
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "P", "path": path } })).unwrap()).await.unwrap();
         let pages = Rc::new(RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
@@ -1893,6 +1895,14 @@ mod tests {
         })
         .await
         .expect("the project trusted");
+        // And the block runs
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !runs.lock().unwrap().iter().any(|r| r.script.contains("Write-Host hi")) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the block ran");
     }
 
     /// Run on another computer sends the page's block to that computer, which runs its own saved copy, and the run
@@ -1900,7 +1910,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_script_run_on_another_computer_is_sent_there() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let sent = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
         let kept = sent.clone();
         taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", move |cmd, args| {
@@ -1943,7 +1953,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir_all(&root).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "P", "path": path } })).unwrap()).await.unwrap();
         let on = Args::new(json!({ "patch": { "set": { "app-ai-integrations": { "pages": true } } }, "screen": "test" })).unwrap();
@@ -1974,7 +1984,7 @@ mod tests {
     #[tokio::test]
     async fn a_scripts_page_values_are_those_set_for_the_page() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let mut pages = Pages::new(app, Arc::new(|| {}));
         let page = Page { title: String::from("Dev"), subtitle: String::new(), fields: vec![(String::from("Port"), String::from("8080"))], segments: vec![String::from("Run it:\n\n```pwsh\nWrite-Host $Name $Port $Other\n```")] };
         pages.loaded = Some(Loaded { id: String::from("p"), file: String::from("f"), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::new()] });
@@ -2051,7 +2061,7 @@ mod tests {
     #[test]
     fn a_moved_segment_takes_what_it_goes_back_to_and_its_editing_with_it() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let mut pages = Pages::new(app, Arc::new(|| {}));
         let page = Page { segments: vec![String::from("a"), String::from("b"), String::from("c")], ..Page::default() };
         pages.loaded = Some(Loaded { id: String::from("p"), file: String::new(), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::from("a"), String::from("b"), String::from("c")] });
@@ -2084,7 +2094,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_segments_delete_takes_it_out_of_the_page() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (pages, mut harness) = drawn_page(app, &["One.", "Two.", "Three."], &["One.", "Two.", "Three."]);
         for (at, left) in [(1, vec!["One.", "Three."]), (1, vec!["One."])] {
             let edits = harness.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").collect::<Vec<_>>();
@@ -2103,7 +2113,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_page_bars_revert_shows_with_changes_and_puts_the_page_back_once_asked() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (pages, mut harness) = drawn_page(app, &["Saved."], &["Saved."]);
         let reverts = |h: &Harness| h.all(Role::Button).into_iter().filter(|b| b.label == "Revert").count();
         assert_eq!(reverts(&harness), 0, "no Revert without changes");
@@ -2140,7 +2150,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn leaving_a_page_with_unsaved_changes_asks_to_stay_leave_or_save_and_leave() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
         let path = root.to_string_lossy().replace('\\', "/");
@@ -2196,7 +2206,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pages_changes_are_never_kept_in_another_project_opened_since() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let open = |name: &str| {
             let root = dir.path().join(name);
             std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
@@ -2223,7 +2233,7 @@ mod tests {
         assert_eq!(drop_place(2, 0, false), Some(1));
         assert_eq!(drop_place(2, 1, false), None);
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (pages, mut harness) = drawn_page(app, &["a", "b", "c"], &["a", "b", "c"]);
         let edits = |h: &Harness| h.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").map(|b| b.rect).collect::<Vec<_>>();
         // a onto the bottom half of b
@@ -2249,7 +2259,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_added_to_the_navigation_opens_empty_before_its_file_is_saved() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
         let path = root.to_string_lossy().replace('\\', "/");
@@ -2276,7 +2286,7 @@ mod tests {
     async fn a_segments_headings_have_no_mark_before_their_text_in_a_theme_with_one() {
         assert!(crate::look::mark_of("graphite").is_some(), "a theme with a heading mark");
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(json!({ "patch": { "set": { "session-theme": "graphite" } }, "screen": "test" })).unwrap()).await.unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
@@ -2311,7 +2321,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_is_read_edited_kept_as_a_draft_and_saved_in_the_page_format() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
         std::fs::write(root.join(".taskproxy/pages/p1.md"), "---\ntitle: Dev\nsubtitle: \"\"\n---\n\n## Run\n\n<!-- segment -->\n\nRun it\n\n```pwsh\nWrite-Host hi\n```\n").unwrap();
@@ -2362,7 +2372,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let (pages, harness) = drawn_page(app.clone(), saved, now);
@@ -2416,7 +2426,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_segments_bar_adds_moves_duplicates_splits_merges_and_deletes_with_undo() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (pages, mut harness) = drawn_page(app, &["A", "B"], &["A", "B"]);
         let edit = |h: &mut Harness, at: usize| {
             let edits = h.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").collect::<Vec<_>>();
@@ -2464,7 +2474,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_segments_menu_adds_and_deletes_without_opening_its_editor() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (pages, mut harness) = drawn_page(app, &["A", "B"], &["A", "B"]);
         let pencil = |h: &Harness, at: usize| h.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").nth(at).unwrap().rect.center();
         let p = pencil(&harness, 0);
@@ -2513,7 +2523,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_picture_placed_while_a_segment_is_edited_goes_in_at_the_caret() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (pages, mut harness) = drawn_page(app, &["One.\nTwo."], &["One.\nTwo."]);
         harness.click(Role::Button, "Edit segment").step();
         harness.step();
@@ -2535,7 +2545,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_page_menu_asks_for_new_rename_and_delete() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (pages, mut harness) = drawn_page(app, &["A"], &["A"]);
         harness.click(Role::ComboBox, "Page").step();
         harness.step();
@@ -2550,7 +2560,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn typing_into_a_saved_page_keeps_focus_when_the_unsaved_warning_shows() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (pages, mut harness) = drawn_page(app, &["Saved"], &["Saved"]);
         harness.click(Role::Button, "Edit segment").step();
         harness.step();

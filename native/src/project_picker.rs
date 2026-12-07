@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn the_picker_lists_the_projects_and_says_which_was_picked() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let picker = Rc::new(RefCell::new(ProjectPicker::new(app, Arc::new(|| {}))));
         let projects = vec![
             ProjectEntry { name: "Acme Storefront".into(), path: "/a".into() },
@@ -261,7 +261,7 @@ mod tests {
         std::fs::create_dir_all(repo.join(".taskproxy")).unwrap();
         std::fs::write(repo.join("logo.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#0f766e"/></svg>"##).unwrap();
         std::fs::write(repo.join(".taskproxy/Project.json"), r#"{"icon":"logo.svg"}"#).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = repo.to_string_lossy().replace('\\', "/");
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
         let picker = Rc::new(RefCell::new(ProjectPicker::new(app, Arc::new(|| {}))));

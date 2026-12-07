@@ -68,7 +68,7 @@ pub(crate) struct Remote {
     pub poller: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub reachability: Mutex<service::Reachability>,
     /// Held while the computer is kept awake, and why it couldn't be when it failed.
-    pub awake: Mutex<Option<awake::Awake>>,
+    pub awake: Mutex<Option<crate::os::AwakeHold>>,
     pub awake_error: Mutex<Option<String>>,
 }
 

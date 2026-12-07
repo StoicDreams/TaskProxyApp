@@ -1280,7 +1280,7 @@ mod tests {
     #[test]
     fn an_ollama_here_leads_to_local_models_and_its_limits_follow_each_models_context() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
         let mut settings = AiSettings::new(app, Arc::new(|| {}));
         settings.asked = true;
         settings.view = Some(json!({ "providers": [], "suggestions": [{ "name": "Qwen2.5", "matches": ["qwen2.5"], "timeoutSecs": 300, "maxChars": 32000 }], "fallback": { "name": "Other models", "timeoutSecs": 120, "maxChars": 40000 } }));
@@ -1302,7 +1302,7 @@ mod tests {
     async fn a_new_server_lists_its_models_once_saved_whichever_answer_comes_first() {
         taskproxy::shell_view::testing::use_throwaway_key();
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
         let mut settings = AiSettings::new(app, Arc::new(|| {}));
         settings.asked = true;
         settings.add_provider();
@@ -1349,7 +1349,7 @@ mod tests {
     async fn a_limit_typed_or_stepped_in_a_models_row_is_a_change_saved_for_that_model() {
         taskproxy::shell_view::testing::use_throwaway_key();
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
         let mut settings = AiSettings::new(app, Arc::new(|| {}));
         settings.asked = true;
         settings.view = Some(json!({ "providers": [], "suggestions": [{ "name": "Llama", "matches": ["llama"], "timeoutSecs": 200, "maxChars": 30000 }], "fallback": { "name": "Other models", "timeoutSecs": 120, "maxChars": 40000 } }));

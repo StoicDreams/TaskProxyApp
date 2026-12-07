@@ -6,7 +6,7 @@
 //! and plays in the isolated web view below, as other sound formats do.
 
 use super::media::{Media, Read};
-use fabric_media::fabric_audio::{Format, Player, State};
+use fabric_media::fabric_audio::{Format, State};
 use fabric_ui::Ui;
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ impl Media {
     fn read_sound(&self, path: &str) {
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
         taskproxy::app::spawn_blocking(move || {
-            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_SOUND_BYTES).and_then(|bytes| super::preview::unpanicked(|| fabric_media::decode_audio(&bytes)));
+            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_SOUND_BYTES).and_then(|bytes| super::preview::unpanicked(|| crate::media_codecs::decode_audio(&bytes)));
             if let Ok(mut inbox) = inbox.lock() {
                 inbox.push(Read::Sound { path, result });
             }
@@ -94,7 +94,7 @@ impl Media {
                     State::Paused => self.player.as_ref().map_or((), |p| p.resume()),
                     State::Stopped | State::Ended => {
                         if self.player.as_ref().is_none_or(|p| p.format() != format) {
-                            self.player = match Player::open_default(format) {
+                            self.player = match crate::media_codecs::open_player(format) {
                                 Ok(player) => Some(player),
                                 Err(err) => {
                                     self.note = Some(err.to_string());

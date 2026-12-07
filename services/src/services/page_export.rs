@@ -130,9 +130,10 @@ pub async fn export_copy_file(
     let (extension, _) = kind(&kind_name)?;
     let dir = app.data_dir()?.join(COPY_DIR);
     let name = file_name(&title, extension);
+    let os = crate::os::of(&app);
     crate::app::spawn_blocking(move || {
         let path = store_copy(&dir, &name, &bytes)?;
-        crate::services::clipboard::copy_files(vec![path])
+        crate::services::clipboard::copy_files(os.as_ref(), vec![path])
     })
     .await
     .map_err(|err| err.to_string())?

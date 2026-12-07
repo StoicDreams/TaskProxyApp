@@ -5,7 +5,7 @@
 # Fabric checkouts (see the Native App page); without one, their crates come from crates.io.
 [package]
 name = "taskproxy-native"
-version = "0.4.2"
+version = "0.4.3"
 description = "Stoic Dreams Task Proxy"
 license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"
@@ -88,7 +88,8 @@ fabric_ui = { version = "0.1", features = ["intl", "winit", "images", "themes"] 
 fabric_media = { version = "0.1", default-features = false, features = ["wav", "flac", "ogg", "vorbis", "opus", "mp3", "mp4", "matroska", "vp8", "vp9", "av1", "output", "system-codecs"] }
 # Website loops encoded as Faryn's recordings are (the `record` feature)
 fabric_recorder = { version = "0.1", optional = true }
-wry = "0.57"
+# The isolated web views websites and HTML previews show in (`web-view`, on by default)
+wry = { version = "0.57", optional = true }
 serde_json = "1"
 tokio = { version = "1.44", features = ["full"] }
 base64 = "0.23"
@@ -111,14 +112,23 @@ winit = "0.30"
 wgpu = "29.0"
 pollster = "0.4"
 
+# The demo project's repositories, made for recordings with libgit2 (`record`), as the services build it.
+git2 = { version = "0.19", features = ["vendored-openssl"], optional = true }
+
 # For `--snapshot` (snapshot.rs): a data folder of its own, and a project remembered without saving the list.
 tempfile = { version = "3", optional = true }
 
 [features]
+# No default features: the unit tests (`cargo test -p taskproxy-native`) load nothing from the computer.
+default = []
+# The isolated web views (wry: WebKitGTK on Linux, WebView2, WKWebView) the windows show websites and HTML previews in:
+# the app as it ships, turned on by RunNative.ps1 and deploy.yml's release builds (`--features web-view`). Without it,
+# pages ask for web views as always (site_view.rs), and no window shows them.
+web-view = ["dep:wry"]
 # `taskproxy-native --snapshot <file.ppm>`: draws the window headless.
 snapshot = ["dep:tempfile", "taskproxy/test-support"]
 # `taskproxy-native --record <folder>`: records TaskProxy.com's loops from the native app (needs ffmpeg).
-record = ["snapshot", "dep:fabric_recorder"]
+record = ["snapshot", "dep:fabric_recorder", "dep:git2"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fabric_gtk = "0.1"
@@ -135,7 +145,7 @@ x11rb = { version = "0.13", features = ["screensaver"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
-# (The demo's test checks its remotes as the app reads them: libgit2, as the services crate builds it)
+# (Tests make their repositories with libgit2, as the services crate builds it: repo_setup.rs)
 git2 = { version = "0.19", features = ["vendored-openssl"] }
 tempfile = "3"
 taskproxy = { path = "../services", features = ["test-support"] }

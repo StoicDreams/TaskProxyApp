@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn signed_out_it_offers_to_sign_in() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let account = std::rc::Rc::new(std::cell::RefCell::new(Account::new(app, Arc::new(|| {}))));
         account.borrow_mut().asked = true;
         account.borrow_mut().account = Some(None);

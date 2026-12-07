@@ -69,8 +69,9 @@ pub(crate) async fn catalog(app: &AppCtx) -> (Vec<CatalogModel>, Option<String>)
     }
     let read = async {
         let key = app_public_key(app)?;
-        let body = download_limited(CATALOG_URL, CATALOG_MAX_BYTES).await?;
-        let signature = download_limited(&format!("{CATALOG_URL}.sig"), 4096).await?;
+        let os = crate::os::of(app);
+        let body = download_limited(os.as_ref(), CATALOG_URL, CATALOG_MAX_BYTES).await?;
+        let signature = download_limited(os.as_ref(), &format!("{CATALOG_URL}.sig"), 4096).await?;
         verified(&body, &String::from_utf8_lossy(&signature), &key)
     };
     match read.await {

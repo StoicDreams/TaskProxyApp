@@ -10,7 +10,7 @@ use super::browsers::{self, Decision, Level, no_such_browser};
 use super::dispatch::Caller;
 use super::protocol::{BrowserMessage, DesktopMessage};
 use super::signal::{self, Offer, Status};
-use super::{Remote, audit, awake, keys, now_ms, stun, webrtc};
+use super::{Remote, audit, keys, now_ms, stun, webrtc};
 use crate::prelude::*;
 use crate::services::myfi::{self, MyFiApi};
 use reqwest::Method;
@@ -319,14 +319,14 @@ pub(crate) fn computer_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-fn host_name() -> String {
-    myfi::computer_name(sysinfo::System::host_name().ok())
+fn host_name(app: &AppCtx) -> String {
+    myfi::computer_name(crate::os::of(app).host_name())
 }
 
 /// What this computer is called: the name chosen for Remote Connections, or its host name.
 pub(crate) fn this_computer_name(app: &AppCtx) -> String {
     let name = app.state::<Remote>().store.lock().map(|store| store.name.clone()).unwrap_or_default();
-    if name.trim().is_empty() { host_name() } else { name }
+    if name.trim().is_empty() { host_name(app) } else { name }
 }
 
 /// What the panel shows now.
@@ -342,7 +342,7 @@ pub(crate) fn status(app: &AppCtx) -> Result<RemoteStatus, String> {
     Ok(RemoteStatus {
         enabled: store.enabled,
         name: if store.name.is_empty() {
-            host_name()
+            host_name(app)
         } else {
             store.name.clone()
         },
@@ -391,7 +391,8 @@ pub(crate) fn status(app: &AppCtx) -> Result<RemoteStatus, String> {
 }
 
 /// Keeps the computer awake while Remote Connections is on and that is wanted, and lets it sleep otherwise.
-fn apply_awake(remote: &Remote) {
+fn apply_awake(app: &AppCtx) {
+    let remote = app.state::<Remote>();
     let wanted = remote
         .store
         .lock()
@@ -409,7 +410,7 @@ fn apply_awake(remote: &Remote) {
     if awake.is_some() {
         return;
     }
-    let held = awake::hold();
+    let held = crate::os::of(app).keep_awake();
     if let Ok(mut error) = remote.awake_error.lock() {
         *error = held.as_ref().err().cloned();
     }
@@ -507,8 +508,7 @@ pub(crate) async fn turn_on(app: &AppCtx, name: &str) -> Result<(), String> {
         store.desktop_id = Some(desktop_id.clone());
     }
     save(app).await?;
-    let remote = app.state::<Remote>();
-    apply_awake(remote);
+    apply_awake(app);
     start_polling(app, api, desktop_id);
     changed(app, None);
     Ok(())
@@ -533,7 +533,13 @@ fn stop(remote: &Remote, abort_poller: bool) {
     if let Ok(mut reachability) = remote.reachability.lock() {
         *reachability = Reachability::default();
     }
-    apply_awake(remote);
+    // Off, so the computer may sleep again
+    if let Ok(mut awake) = remote.awake.lock() {
+        awake.take();
+    }
+    if let Ok(mut error) = remote.awake_error.lock() {
+        *error = None;
+    }
 }
 
 /// Turns Remote Connections off: stops asking for requests, ends every connection, and removes this computer from
@@ -580,7 +586,7 @@ pub(crate) async fn resume(app: AppCtx) {
         went_off(&app, false).await;
         return;
     };
-    apply_awake(app.state::<Remote>());
+    apply_awake(&app);
     start_polling(&app, api, desktop_id);
     changed(&app, None);
 }
@@ -1032,7 +1038,7 @@ pub(crate) async fn remote_settings(
 ) -> Result<RemoteStatus, String> {
     let remote = app.state::<Remote>();
     lock(&remote.store)?.allow_sleep = !settings.keep_awake;
-    apply_awake(remote);
+    apply_awake(&app);
     save(&app).await?;
     changed(&app, None);
     status(&app)

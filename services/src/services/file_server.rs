@@ -590,34 +590,3 @@ mod tests {
         assert_eq!(header_of(&response, header::CONTENT_LENGTH), "256");
     }
 }
-
-#[cfg(test)]
-mod manual {
-    use super::*;
-
-    /// Serves FILE_SERVER_ROOT for three minutes and prints its address, to try the real server in a real webview.
-    /// Run with: FILE_SERVER_ROOT=<folder> cargo test -p taskproxy -- --ignored --nocapture serve_a_folder
-    #[test]
-    #[ignore = "manual check with a webview"]
-    fn serve_a_folder() {
-        let root = PathBuf::from(std::env::var("FILE_SERVER_ROOT").expect("set FILE_SERVER_ROOT"));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let token = random_token();
-        println!("SERVING http://127.0.0.1:{}/{}", port, token);
-        let started = std::time::Instant::now();
-        listener.set_nonblocking(true).unwrap();
-        while started.elapsed() < Duration::from_secs(180) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    let (root, token) = (root.clone(), token.clone());
-                    std::thread::spawn(move || {
-                        serve_connection(stream, &token, || Some(root.clone()), |_| None)
-                    });
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
-    }
-}

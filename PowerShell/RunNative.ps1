@@ -84,8 +84,9 @@ function Invoke-Program([string]$file, [string[]]$arguments, [string]$where, [Ti
 
 function Build-Native {
     for ($try = 1; $try -le 2; $try++) {
-        Write-Step 'Building the native app (cargo build)...'
-        $result = Invoke-Program 'cargo' @('build') $native $buildTimeout
+        Write-Step 'Building the native app (cargo build --features web-view)...'
+        # (With its web views, as the app ships: they're off by default so the unit tests load no WebKit)
+        $result = Invoke-Program 'cargo' @('build', '--features', 'web-view') $native $buildTimeout
         if ($result -eq 'ok') { return $true }
         if ($result -eq 'failed') {
             Write-Step 'The native app did not build: see above. The app before it keeps running.' 'Red'

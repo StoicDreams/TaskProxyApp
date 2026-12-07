@@ -1717,71 +1717,69 @@ impl Git {
         self.ai_message_ui(ui);
         self.before_commit_ui(ui);
         let job = self.job().cloned();
-        if job.is_none() {
-            // The switches just left of Commit, at the right (moved over by their width last drawn)
-            let blocked = self.commit_blocked();
-            let action = crate::widgets::Action::new("Commit", "primary").enabled(blocked.is_none());
-            let commit_w = action.width(ui);
-            let ((), commit) = crate::widgets::action_row(
-                ui,
-                |ui| {
-                    let gap = ui.theme().item_spacing.x;
-                    let room = ui.available_width() - commit_w - gap - self.switches_w;
-                    if self.switches_w > 0.0 && room > 0.0 {
-                        ui.add_space(room);
+        // One row at the right: the switches, then Commit, or while a commit is made what it's doing and its Cancel in
+        // Commit's place (2026-12-07: they showed on a row of their own at the left). Moved over by the width of what's
+        // left of the button, as last drawn.
+        let state = job.as_ref().map(|job| match job["state"].as_str() {
+            Some("script") => format!("Running {}", job["script"]["path"].as_str().unwrap_or("the script")),
+            Some("committing") => String::from("Processing Commit"),
+            _ => match job["ahead"].as_u64() {
+                Some(0) | None => String::from("Currently Queued, next"),
+                Some(n) => format!("Currently Queued, {n} ahead of it"),
+            },
+        });
+        let queued = job.as_ref().is_some_and(|job| job["state"] == "queued");
+        let blocked = self.commit_blocked();
+        let action = match &job {
+            Some(_) => crate::widgets::Action::new(if queued { "Cancel Queue" } else { "Cancel" }, "warning"),
+            None => crate::widgets::Action::new("Commit", "primary").enabled(blocked.is_none()),
+        };
+        let action_w = action.width(ui);
+        // (What it's doing measured first, so it's placed on the row from its first frame)
+        let state_w = state.as_ref().map_or(0.0, |state| ui.layout_text(state, ui.theme().text_size, None).size.x + ui.theme().item_spacing.x);
+        let ((), pressed) = crate::widgets::action_row(
+            ui,
+            |ui| {
+                let gap = ui.theme().item_spacing.x;
+                let room = ui.available_width() - action_w - gap - self.switches_w - state_w;
+                if self.switches_w > 0.0 && room > 0.0 {
+                    ui.add_space(room);
+                }
+                let mut drawn: Option<fabric_ui::Rect> = None;
+                for (key, label) in [("app-git-queue", "Queue"), ("app-git-autosync", "Sync after commit")] {
+                    let mut on = taskproxy::shell_view::app_value(&self.app, key).as_bool().unwrap_or(false);
+                    let toggle = ui.toggle(&mut on, label);
+                    drawn = Some(drawn.map_or(toggle.rect, |d| d.union(&toggle.rect)));
+                    if toggle.changed() {
+                        self.set_app(key, Value::Bool(on));
                     }
-                    let mut drawn: Option<fabric_ui::Rect> = None;
-                    for (key, label) in [
-                        ("app-git-queue", "Queue"),
-                        ("app-git-autosync", "Sync after commit"),
-                    ] {
-                        let mut on = taskproxy::shell_view::app_value(&self.app, key)
-                            .as_bool()
-                            .unwrap_or(false);
-                        let toggle = ui.toggle(&mut on, label);
-                        drawn = Some(drawn.map_or(toggle.rect, |d| d.union(&toggle.rect)));
-                        if toggle.changed() {
-                            self.set_app(key, Value::Bool(on));
-                        }
-                    }
-                    let width = drawn.map_or(0.0, |d| d.width());
-                    if (width - self.switches_w).abs() > 0.5 {
-                        self.switches_w = width;
-                        ui.request_repaint();
-                    }
-                },
-                &[action],
-            );
-            if let Some(why) = blocked {
-                ui.tooltip(&commit[0], why);
-            }
-            if commit[0].clicked() {
-                self.commit();
-            }
-        }
-        if let Some(job) = &job {
-            ui.horizontal_wrapped(|ui| {
-                let state = match job["state"].as_str() {
-                    Some("script") => format!(
-                        "Running {}",
-                        job["script"]["path"].as_str().unwrap_or("the script")
-                    ),
-                    Some("committing") => String::from("Processing Commit"),
-                    _ => match job["ahead"].as_u64() {
-                        Some(0) | None => String::from("Currently Queued, next"),
-                        Some(n) => format!("Currently Queued, {n} ahead of it"),
-                    },
-                };
-                ui.weak(&state);
-                let queued = job["state"] == "queued";
-                if ui
-                    .small_button(if queued { "Cancel Queue" } else { "Cancel" })
-                    .clicked()
-                {
+                }
+                if let Some(state) = &state {
+                    ui.weak(state);
+                }
+                let width = drawn.map_or(0.0, |d| d.width());
+                if (width - self.switches_w).abs() > 0.5 {
+                    self.switches_w = width;
+                    ui.request_repaint();
+                }
+            },
+            &[action],
+        );
+        match &job {
+            Some(job) => {
+                if pressed[0].clicked() {
                     let id = job["id"].as_str().unwrap_or_default().to_string();
                     self.cancel_job(&id);
                 }
-            });
+            }
+            None => {
+                if let Some(why) = blocked {
+                    ui.tooltip(&pressed[0], why);
+                }
+                if pressed[0].clicked() {
+                    self.commit();
+                }
+            }
         }
         if self.trust {
             ui.wrapped_label("Run Before Commit runs a script from this project, which can do anything your user account can. Only trust a project you know.");
@@ -2189,7 +2187,7 @@ fn queue_table(ui: &mut Ui, id: &str, label: &str, last: &str, jobs: &[Value], f
                 _ if finished => {
                     let ended = job["endedAt"].as_i64().and_then(chrono::DateTime::from_timestamp_millis);
                     if let Some(ended) = ended {
-                        ui.weak(&ended.with_timezone(&chrono::Local).format("%-I:%M:%S %p").to_string());
+                        ui.weak(&crate::clock::local(&ended).format("%-I:%M:%S %p").to_string());
                     }
                 }
                 _ => {
@@ -2357,42 +2355,19 @@ mod tests {
         assert_eq!(repo_markers(&status["/b"], &ci["/b"]), "1 behind");
     }
 
-    fn git(dir: &std::path::Path, args: &[&str]) {
-        let ok = std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .env_remove("GIT_DIR")
-            .output()
-            .unwrap();
-        assert!(
-            ok.status.success(),
-            "{}",
-            String::from_utf8_lossy(&ok.stderr)
-        );
-    }
-
     /// A project that is a git repo with one commit, then a file changed and one added.
     async fn project() -> (AppCtx, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "-q", "-b", "main"]);
+        crate::repo_setup::TEST.init(&root).unwrap();
         std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-q", "-m", "First"]);
+        crate::repo_setup::TEST.commit_all(&root, "First").unwrap();
         std::fs::write(root.join("a.txt"), "one\n2\nthree\n").unwrap();
         std::fs::write(root.join("new.txt"), "new\n").unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().join("data")),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
         let path = root.to_string_lossy().replace('\\', "/");
         let args = Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap();
@@ -2499,7 +2474,7 @@ mod tests {
         let clip = full("clip.webm");
         until(&git, &mut harness, |g| g.media.video_state(&clip) == Some((true, false))).await;
         assert!(harness.query(fabric_ui::Role::Button, "Play").is_some(), "its player shows");
-        // H.264 with AAC, by the computer's own decoder (FFmpeg's libavcodec on Linux), plays here too
+        // H.264 with AAC, by the computer's own decoder (its stand-in in a test), plays here too
         git.borrow_mut().select("clip-h264.mp4");
         let h264 = full("clip-h264.mp4");
         until(&git, &mut harness, |g| g.media.video_state(&h264).is_some_and(|(drawn, web)| drawn || web)).await;
@@ -2786,13 +2761,8 @@ mod tests {
             Inclusion::Exclude,
             "still left out"
         );
-        let log = std::process::Command::new("git")
-            .args(["log", "--format=%s"])
-            .current_dir(dir.path().join("repo"))
-            .output()
-            .unwrap();
         assert_eq!(
-            String::from_utf8_lossy(&log.stdout).lines().next(),
+            crate::repo_setup::subjects(&dir.path().join("repo")).first().map(String::as_str),
             Some("Change a")
         );
         // Delete new file asks first, in a dialog (2026-12-07: the question was a line above the tabs), and Cancel
@@ -2814,6 +2784,31 @@ mod tests {
         })
         .await;
         assert!(!dir.path().join("repo/new.txt").exists());
+    }
+
+    /// While a commit is made, what it's doing and its Cancel show at the right, in Commit's place, beside the switches
+    /// (2026-12-07: they showed on a row of their own at the left, under the empty space Commit left).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_being_made_shows_its_cancel_in_commits_place() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        // (Wide enough for the switches, what it's doing and Cancel on one row, as a desktop window is)
+        harness.set_size(vec2(2400.0, 900.0));
+        until(&git, &mut harness, |g| g.changes.len() == 2).await;
+        git.borrow_mut().message = String::from("Change a");
+        harness.steps(3);
+        let commit = harness.get(Role::Button, "Commit").rect;
+        // (A job running Run Before Commit, as the commit queue says one is)
+        let path = taskproxy::shell_view::open_project(&app).unwrap().path;
+        let repo = git.borrow().repo.clone();
+        git.borrow_mut().jobs = json!({ "active": [{ "id": "j1", "projectPath": path, "repo": repo, "state": "script", "script": { "path": "PowerShell/Publish.ps1" } }] });
+        harness.step();
+        assert!(harness.query(Role::Button, "Commit").is_none());
+        let cancel = harness.get(Role::Button, "Cancel").rect;
+        let running = harness.get(Role::Label, "Running PowerShell/Publish.ps1").rect;
+        let sync = harness.get(Role::Switch, "Sync after commit").rect;
+        assert!((cancel.max.x - commit.max.x).abs() < 1.0 && (cancel.center().y - commit.center().y).abs() < 1.0, "in Commit's place: {cancel:?} {commit:?}");
+        assert!(running.max.x <= cancel.min.x && running.min.x >= sync.max.x - 1.0 && (running.center().y - cancel.center().y).abs() < 6.0, "between the switches and Cancel: {running:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2890,6 +2885,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn run_before_commit_asks_to_trust_the_project_then_runs_the_script_with_its_values() {
         let (app, dir) = project().await;
+        // (PowerShell played: what it was asked to run is checked)
+        let runs = crate::testing::play_pwsh(&app, |_, _| 0);
         let root = dir.path().join("repo");
         std::fs::write(
             root.join("check.ps1"),
@@ -2940,12 +2937,10 @@ mod tests {
             g.job().is_none() && g.message.is_empty()
         })
         .await;
-        assert_eq!(
-            std::fs::read_to_string(root.join("ran.txt"))
-                .unwrap()
-                .trim(),
-            "Erik"
-        );
+        let ran = runs.lock().unwrap().first().cloned().expect("the script ran before the commit");
+        assert!(ran.script.contains("& './check.ps1' -Name 'Erik'"), "{ran:?}");
+        assert_eq!(ran.cwd, root);
+        assert_eq!(crate::repo_setup::subjects(&root).first().map(String::as_str), Some("Checked"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2981,7 +2976,7 @@ mod tests {
     async fn branches_are_made_switched_to_and_deleted_unmerged_only_when_asked_again() {
         let (app, dir) = project().await;
         let root = dir.path().join("repo");
-        git(&root, &["checkout", "-q", "--", "."]);
+        crate::repo_setup::TEST.restore(&root).unwrap();
         std::fs::remove_file(root.join("new.txt")).unwrap();
         let (git_screen, mut harness) = screen(&app);
         until(&git_screen, &mut harness, |g| {
@@ -3008,8 +3003,7 @@ mod tests {
             "feature"
         );
         std::fs::write(root.join("f.txt"), "f\n").unwrap();
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-q", "-m", "On feature"]);
+        crate::repo_setup::TEST.commit_all(&root, "On feature").unwrap();
         git_screen.borrow_mut().load_branches();
         until(&git_screen, &mut harness, |g| {
             g.tabs
@@ -3080,7 +3074,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn git_across_repos_is_a_click_away() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (git, mut harness) = screen(&app);
         harness.step();
         harness.click(Role::Link, "Git Across Repos").step();

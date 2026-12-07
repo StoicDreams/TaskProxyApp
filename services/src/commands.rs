@@ -237,12 +237,12 @@ commands! {
     View get_git_branches => git_controller::get_git_branches(a.get("repo")?, app.state()).await;
     View get_git_remote_status => git_controller::get_git_remote_status(a.get("repo")?, app.state()).await;
     View git_fetch => git_controller::git_fetch(a.get("repo")?, app.state(), app.clone()).await;
-    View list_processes => task_manager::list_processes(app.state(), app.state(), a.get("ports")?).await;
+    View list_processes => task_manager::list_processes(crate::os::of(app), app.state(), app.state(), a.get("ports")?).await;
     View close_task_manager => task_manager::close_task_manager(app.state());
     View plugin_list => crate::plugins::commands::plugin_list(app.clone()).await;
     View plugin_catalog => crate::plugins::commands::plugin_catalog(app.clone()).await;
     View language_installed => languages::language_installed(app.clone()).await;
-    View language_catalog => languages::language_catalog().await;
+    View language_catalog => languages::language_catalog(app.clone()).await;
     // Ollama on this computer: whether it runs, its models, and what fits, with no variable values.
     View ollama_status => ollama::ollama_status(app.clone()).await;
     View ollama_models => ollama::ollama_models(app.clone()).await;
@@ -265,12 +265,12 @@ commands! {
     View remote_browsers => crate::remote::service::browser_lists(app, from.browser().map(|by| by.key.as_str()));
     View remote_browser_approve => crate::remote::service::approve_browser(app, &a.get::<String>("key")?, from.browser()).await;
     View remote_browser_remove => crate::remote::service::remove_browser(app, &a.get::<String>("key")?, from.browser()).await;
-    View get_powershell_status => terminal_controller::get_powershell_status().await;
+    View get_powershell_status => terminal_controller::get_powershell_status(app).await;
     View init_emoji_search => emojis::init_emoji_search(app.clone(), a.get("supportedEmojis")?, app.state()).await;
     View search_emojis => emojis::search_emojis(app.clone(), a.get("query")?, app.state()).await;
     View favorite_candidates => favorites::favorite_candidates(app.state(), a.get("page")?).await;
     View favorite_script => favorites::favorite_script(app.state(), a.get("project")?, a.get("source")?).await;
-    View script_performance_info => Ok::<_, String>(performance::script_performance_info());
+    View script_performance_info => Ok::<_, String>(performance::script_performance_info(app));
 
     // Work: edit, set variables, run trusted scripts, type into and stop what runs.
     Work patch_app_data => {
@@ -369,7 +369,7 @@ commands! {
         a.get("terminalId")?, a.get("cols")?, a.get("rows")?, a.get("projectId")?, app.state(), app.state(),
     ).await;
     Work stop_process => task_manager::stop_process(
-        app.state(), a.get("pid")?, a.get("started")?, a.get("children")?, a.get("force")?,
+        crate::os::of(app), app.state(), a.get("pid")?, a.get("started")?, a.get("children")?, a.get("force")?,
     ).await;
     // Language servers read the project and can run its code, so they start only in trusted projects, as scripts do.
     Work lsp_open => lsp::lsp_open(app.clone(), app.state(), a.get("path")?, a.get("text")?).await;
@@ -432,7 +432,7 @@ commands! {
     Commit git_stash_pop => git_controller::git_stash_pop(a.get("repo")?, app.state()).await;
     Commit git_restore_file => git_controller::git_restore_file(a.get("repo")?, a.get("file")?, app.state()).await;
     Commit git_delete_file => git_controller::git_delete_file(a.get("repo")?, a.get("file")?, app.state()).await;
-    Commit explorer_delete => explorer::explorer_delete(app.state(), a.get("path")?).await;
+    Commit explorer_delete => explorer::explorer_delete(app, a.get("path")?).await;
     Commit git_restore_all => git_controller::git_restore_all(a.get("repo")?, a.get("kept")?, app.state()).await;
 
     // The app's own screens, run here for the browser and shown there (remote/screens.rs).
@@ -463,20 +463,20 @@ commands! {
     // Opens the desktop's own file manager.
     Desktop explorer_reveal => explorer::explorer_reveal(app.clone(), app.state(), a.get("path")?).await;
     // Opens a page in the desktop's browser. A remote browser opens links itself.
-    Desktop open_url => crate::services::browser::open_url(a.get("url")?).await;
+    Desktop open_url => crate::services::browser::open_url(app, a.get("url")?).await;
     // The desktop's own clipboard.
-    Desktop copy_image => clipboard::copy_image(a.bytes()).await;
-    Desktop copy_text => clipboard::copy_text(a.get("text")?).await;
-    Desktop copy_html => clipboard::copy_html(a.get("html")?, a.get("text")?).await;
-    Desktop copy_image_url => clipboard::copy_image_url(a.get("url")?).await;
-    Desktop read_clipboard_text => clipboard::read_text().await;
+    Desktop copy_image => clipboard::copy_image(app, a.bytes()).await;
+    Desktop copy_text => clipboard::copy_text(app, a.get("text")?).await;
+    Desktop copy_html => clipboard::copy_html(app, a.get("html")?, a.get("text")?).await;
+    Desktop copy_image_url => clipboard::copy_image_url(app, a.get("url")?).await;
+    Desktop read_clipboard_text => clipboard::read_text(app).await;
     // Pictures and files put into a page: pasted from the desktop's clipboard, or dropped from its file manager.
-    Desktop page_media_paste => crate::services::page_media::page_media_paste(app.state()).await;
+    Desktop page_media_paste => crate::services::page_media::page_media_paste(app).await;
     Desktop page_media_import => crate::services::page_media::page_media_import(app.state(), a.get("files")?).await;
     // Saves to a file chosen in the desktop's own save dialog. A remote browser saves exports itself.
     Desktop export_save => page_export::export_save(app.clone(), a.bytes(), &a.headers).await;
     Desktop export_copy_file => page_export::export_copy_file(app.clone(), a.bytes(), &a.headers).await;
-    Desktop auto_install_powershell => terminal_controller::auto_install_powershell().await;
+    Desktop auto_install_powershell => terminal_controller::auto_install_powershell(app).await;
     Desktop check_update => updates::check_update(app.clone()).await;
     Desktop install_update => updates::install_update(app.clone()).await;
     Desktop send_feedback => myfi::send_feedback(a.get("message")?).await;

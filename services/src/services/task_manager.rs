@@ -5,6 +5,7 @@
 //! It costs nothing until the drawer opens: the process list is kept only while it is open, and dropped when it
 //! closes. Each refresh reads only what changes (CPU, memory, status), and names, commands, and folders once per
 //! process. Ports take longer to read, so they are read at most every few seconds.
+use crate::os::{Os, ProcessRecord, ProcessSnapshot, Processes};
 use crate::prelude::*;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -39,16 +40,20 @@ const COMMAND_LIMIT: usize = 4000;
 /// The Task Manager's state while its drawer is open, and a made-up list shown in place of the computer's
 /// (`show_processes`, for recordings: never set in the app).
 #[derive(Default, Clone)]
-pub(crate) struct TaskManagerState(Arc<Mutex<Option<Monitor>>>, Arc<Mutex<Option<ProcessList>>>);
+pub(crate) struct TaskManagerState(
+    Arc<Mutex<Option<Box<dyn Processes>>>>,
+    Arc<Mutex<Option<ProcessList>>>,
+);
 
-struct Monitor {
+/// This computer's processes, read with sysinfo, and the ports they listen on with listeners (`Os::processes`).
+pub(crate) struct SystemProcesses {
     system: System,
     ports: HashMap<u32, Vec<u16>>,
     ports_at: Option<Instant>,
 }
 
-impl Monitor {
-    fn new() -> Result<Self, String> {
+impl SystemProcesses {
+    pub(crate) fn read() -> Result<Self, String> {
         let mut system =
             System::new().map_err(|err| format!("The process list cannot be read: {}", err))?;
         refresh(&mut system);
@@ -84,6 +89,62 @@ impl Monitor {
             .values_mut()
             .for_each(|ports| ports.sort_unstable());
         self.ports_at = Some(Instant::now());
+    }
+}
+
+impl Processes for SystemProcesses {
+    fn refresh(&mut self, ports: bool) -> ProcessSnapshot {
+        refresh(&mut self.system);
+        if ports {
+            self.refresh_ports();
+        }
+        let system = &self.system;
+        ProcessSnapshot {
+            processes: system
+                .processes()
+                .iter()
+                .map(|(pid, process)| ProcessRecord {
+                    pid: pid.as_u32(),
+                    parent: process.parent().map(Pid::as_u32),
+                    session: process.session_id().map(Pid::as_u32),
+                    name: process.name().to_string_lossy().into_owned(),
+                    cmd: process.cmd().to_vec(),
+                    exe: process
+                        .exe()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    cwd: process
+                        .cwd()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    started: process.start_time(),
+                    cpu: process.cpu_usage(),
+                    memory: process.memory(),
+                    status: process.status().to_string(),
+                    user: process.user_id().map(|user| user.to_string()),
+                })
+                .collect(),
+            cpu_count: system.cpus().len(),
+            cpu: system.global_cpu_usage(),
+            memory_total: system.total_memory(),
+            memory_used: system.used_memory(),
+            me: std::process::id(),
+            ports: if ports { self.ports.clone() } else { HashMap::new() },
+        }
+    }
+
+    fn stop(&mut self, pid: u32, force: bool) -> bool {
+        let Some(process) = self.system.process(Pid::from_u32(pid)) else {
+            return false;
+        };
+        if force {
+            process.kill()
+        } else {
+            match process.kill_with(Signal::Term) {
+                Some(done) => done,
+                None => ask_to_close(pid),
+            }
+        }
     }
 }
 
@@ -307,18 +368,18 @@ fn join_command(args: &[std::ffi::OsString]) -> String {
     command
 }
 
-fn tree_of(system: &System) -> Tree {
-    system
-        .processes()
+fn tree_of(snapshot: &ProcessSnapshot) -> Tree {
+    snapshot
+        .processes
         .iter()
-        .map(|(pid, process)| {
+        .map(|process| {
             (
-                pid.as_u32(),
+                process.pid,
                 Node {
-                    parent: process.parent().map(Pid::as_u32),
-                    session: process.session_id().map(Pid::as_u32),
-                    name: process.name().to_string_lossy().into_owned(),
-                    started: process.start_time(),
+                    parent: process.parent,
+                    session: process.session,
+                    name: process.name.clone(),
+                    started: process.started,
                 },
             )
         })
@@ -326,59 +387,46 @@ fn tree_of(system: &System) -> Tree {
 }
 
 /// Task Proxy's own process, and the processes it runs in, which the Task Manager never stops.
-fn protected(tree: &Tree) -> (u32, HashSet<u32>) {
-    let me = std::process::id();
+fn protected(tree: &Tree, me: u32) -> (u32, HashSet<u32>) {
     let mut set: HashSet<u32> = ancestors(tree, me).into_iter().collect();
     set.insert(me);
     (me, set)
 }
 
 /// The user's own processes, the only ones listed or stopped.
-fn current_user(system: &System) -> Option<sysinfo::Uid> {
-    let me = Pid::from_u32(std::process::id());
-    system
-        .process(me)
-        .and_then(|process| process.user_id())
-        .cloned()
+fn current_user(snapshot: &ProcessSnapshot) -> Option<String> {
+    snapshot
+        .processes
+        .iter()
+        .find(|process| process.pid == snapshot.me)
+        .and_then(|process| process.user.clone())
 }
 
-fn list(monitor: &mut Monitor, projects: &[Project], with_ports: bool) -> ProcessList {
-    refresh(&mut monitor.system);
-    if with_ports {
-        monitor.refresh_ports();
-    }
-    let system = &monitor.system;
-    let tree = tree_of(system);
-    let user = current_user(system);
-    let (me, _) = protected(&tree);
-    let cpu_count = system.cpus().len().max(1);
-    let processes = system
-        .processes()
+fn list(snapshot: &ProcessSnapshot, projects: &[Project], with_ports: bool) -> ProcessList {
+    let tree = tree_of(snapshot);
+    let user = current_user(snapshot);
+    let (me, _) = protected(&tree, snapshot.me);
+    let cpu_count = snapshot.cpu_count.max(1);
+    let processes = snapshot
+        .processes
         .iter()
-        .filter(|(_, process)| user.is_none() || process.user_id() == user.as_ref())
-        .map(|(pid, process)| {
-            let pid = pid.as_u32();
-            let folder = process
-                .cwd()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default();
+        .filter(|process| user.is_none() || process.user == user)
+        .map(|process| {
+            let pid = process.pid;
             ProcessInfo {
                 pid,
                 parent: live_parent(&tree, pid),
-                name: process.name().to_string_lossy().into_owned(),
-                command: join_command(process.cmd()),
-                exe: process
-                    .exe()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                project: project_for(&folder, projects),
-                folder,
-                started: process.start_time(),
-                cpu: process.cpu_usage() / cpu_count as f32,
-                memory: process.memory(),
-                status: process.status().to_string(),
+                name: process.name.clone(),
+                command: join_command(&process.cmd),
+                exe: process.exe.clone(),
+                project: project_for(&process.cwd, projects),
+                folder: process.cwd.clone(),
+                started: process.started,
+                cpu: process.cpu / cpu_count as f32,
+                memory: process.memory,
+                status: process.status.clone(),
                 ports: if with_ports {
-                    monitor.ports.get(&pid).cloned().unwrap_or_default()
+                    snapshot.ports.get(&pid).cloned().unwrap_or_default()
                 } else {
                     Vec::new()
                 },
@@ -391,15 +439,16 @@ fn list(monitor: &mut Monitor, projects: &[Project], with_ports: bool) -> Proces
     ProcessList {
         processes,
         cpu_count,
-        cpu: system.global_cpu_usage(),
-        memory_total: system.total_memory(),
-        memory_used: system.used_memory(),
+        cpu: snapshot.cpu,
+        memory_total: snapshot.memory_total,
+        memory_used: snapshot.memory_used,
         ports_read: with_ports,
     }
 }
 
 /// Lists the user's processes. Ports are read only when `ports` is set, since that takes longer.
 pub(crate) async fn list_processes(
+    os: Arc<dyn Os>,
     state: &TaskManagerState,
     projects: &SharedProjects,
     ports: bool,
@@ -418,13 +467,27 @@ pub(crate) async fn list_processes(
             .lock()
             .map_err(|err| format!("State failure: {}", err))?;
         if guard.is_none() {
-            *guard = Some(Monitor::new()?);
+            *guard = Some(os.processes()?);
         }
-        let monitor = guard.as_mut().ok_or("The process list cannot be read.")?;
-        Ok(list(monitor, &known, ports))
+        let processes = guard.as_mut().ok_or("The process list cannot be read.")?;
+        Ok(list(&processes.refresh(ports), &known, ports))
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+/// The Task Manager's list on this computer, for the end-to-end tests (`crate::e2e`).
+#[cfg(feature = "e2e")]
+pub(crate) async fn list_for_e2e(ports: bool) -> Result<Value, String> {
+    let projects: SharedProjects = Default::default();
+    let list = list_processes(crate::os::process(), &TaskManagerState::default(), &projects, ports).await?;
+    serde_json::to_value(list).map_err(|err| err.to_string())
+}
+
+/// Stops a process from the Task Manager on this computer, for the end-to-end tests (`crate::e2e`).
+#[cfg(feature = "e2e")]
+pub(crate) async fn stop_for_e2e(pid: u32, started: u64, children: bool, force: bool) -> Result<String, String> {
+    stop_process(crate::os::process(), &TaskManagerState::default(), pid, started, children, force).await
 }
 
 /// Shows `list` (the Task Manager's form) in this app's Task Manager in place of the computer's processes, which are
@@ -451,27 +514,21 @@ pub(crate) fn close_task_manager(state: &TaskManagerState) -> Result<(), String>
 /// stop, as Ctrl+C or closing its window would: SIGTERM on Linux and macOS, and on Windows a request to close,
 /// which a console program cannot take, so it must be forced. With `force` each is ended at once.
 fn stop(
-    system: &mut System,
+    processes: &mut dyn Processes,
     pid: u32,
     started: u64,
     children: bool,
     force: bool,
 ) -> Result<String, String> {
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .without_tasks()
-            .with_user(UpdateKind::OnlyIfNotSet),
-    );
-    let tree = tree_of(system);
-    let (_, protect) = protected(&tree);
-    let user = current_user(system);
-    let process = system
-        .process(Pid::from_u32(pid))
-        .filter(|process| process.start_time() == started)
+    let snapshot = processes.refresh(false);
+    let tree = tree_of(&snapshot);
+    let (_, protect) = protected(&tree, snapshot.me);
+    let user = current_user(&snapshot);
+    let find = |pid: u32| snapshot.processes.iter().find(|process| process.pid == pid);
+    let process = find(pid)
+        .filter(|process| process.started == started)
         .ok_or("That process has already ended.")?;
-    if user.is_some() && process.user_id() != user.as_ref() {
+    if user.is_some() && process.user != user {
         return Err("Only your own processes can be stopped.".into());
     }
     if protect.contains(&pid) {
@@ -480,32 +537,20 @@ fn stop(
                 .into(),
         );
     }
-    let name = process.name().to_string_lossy().into_owned();
+    let name = process.name.clone();
     let mut targets = if children {
         descendants(&tree, pid, &protect)
     } else {
         Vec::new()
     };
-    targets.retain(|child| {
-        system
-            .process(Pid::from_u32(*child))
-            .is_some_and(|process| user.is_none() || process.user_id() == user.as_ref())
-    });
+    targets.retain(|child| find(*child).is_some_and(|process| user.is_none() || process.user == user));
     targets.push(pid);
     let mut failed = Vec::new();
     for target in &targets {
-        let Some(process) = system.process(Pid::from_u32(*target)) else {
+        if find(*target).is_none() {
             continue;
-        };
-        let done = if force {
-            process.kill()
-        } else {
-            match process.kill_with(Signal::Term) {
-                Some(done) => done,
-                None => ask_to_close(*target),
-            }
-        };
-        if !done {
+        }
+        if !processes.stop(*target, force) {
             failed.push(*target);
         }
     }
@@ -543,10 +588,12 @@ fn stop(
 /// Asks a Windows process to close, as closing its window does.
 #[cfg(windows)]
 fn ask_to_close(pid: u32) -> bool {
-    create_command("taskkill")
-        .args(["/PID", &pid.to_string()])
-        .output()
-        .is_ok_and(|output| output.status.success())
+    crate::os::ThisComputer::default()
+        .run(
+            &crate::os::Spec::new("taskkill").args(["/PID", &pid.to_string()]),
+            Some(Duration::from_secs(10)),
+        )
+        .is_ok_and(|ran| ran.success())
 }
 
 #[cfg(not(windows))]
@@ -555,6 +602,7 @@ fn ask_to_close(_pid: u32) -> bool {
 }
 
 pub(crate) async fn stop_process(
+    os: Arc<dyn Os>,
     state: &TaskManagerState,
     pid: u32,
     started: u64,
@@ -576,10 +624,10 @@ pub(crate) async fn stop_process(
             .lock()
             .map_err(|err| format!("State failure: {}", err))?;
         if guard.is_none() {
-            *guard = Some(Monitor::new()?);
+            *guard = Some(os.processes()?);
         }
-        let monitor = guard.as_mut().ok_or("The process list cannot be read.")?;
-        stop(&mut monitor.system, pid, started, children, force)
+        let processes = guard.as_mut().ok_or("The process list cannot be read.")?;
+        stop(processes.as_mut(), pid, started, children, force)
     })
     .await
     .map_err(|err| err.to_string())?
@@ -718,89 +766,98 @@ mod tests {
         assert!(joined.len() <= COMMAND_LIMIT + 3 && joined.ends_with('…'));
     }
 
-    #[test]
-    fn the_list_has_this_process_marked_as_task_proxy_with_its_own_numbers() {
-        let mut monitor = Monitor::new().unwrap();
-        let listed = list(&mut monitor, &[], false);
-        let me = listed
-            .processes
-            .iter()
-            .find(|process| process.pid == std::process::id())
-            .unwrap();
-        assert!(me.task_proxy);
-        assert!(me.memory > 0);
-        assert!(listed.memory_total >= listed.memory_used && listed.cpu_count >= 1);
-        assert!(
-            listed
-                .processes
-                .iter()
-                .all(|process| process.ports.is_empty())
-        );
+    /// A process for a played list.
+    fn record(pid: u32, parent: Option<u32>, session: u32, name: &str, user: &str) -> ProcessRecord {
+        ProcessRecord {
+            pid,
+            parent,
+            session: Some(session),
+            name: name.into(),
+            cmd: vec![name.into()],
+            cwd: String::from("/work/app"),
+            started: u64::from(pid),
+            cpu: 50.0,
+            memory: 1024,
+            status: String::from("Run"),
+            user: Some(user.into()),
+            ..ProcessRecord::default()
+        }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn stopping_with_children_ends_the_whole_tree_and_never_this_process() {
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 60 & sleep 60; wait"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        std::thread::sleep(Duration::from_millis(300));
-        let mut monitor = Monitor::new().unwrap();
-        let tree = tree_of(&monitor.system);
-        let below = descendants(&tree, pid, &HashSet::new());
-        assert_eq!(below.len(), 2, "both sleeps");
-        let started = tree[&pid].started;
-        assert!(
-            stop(&mut monitor.system, pid, started + 1, true, false)
-                .unwrap_err()
-                .contains("already ended")
-        );
-        assert!(
-            stop(
-                &mut monitor.system,
-                std::process::id(),
-                tree[&std::process::id()].started,
-                false,
-                true
-            )
-            .unwrap_err()
-            .contains("Task Proxy runs in that process")
-        );
-        let message = stop(&mut monitor.system, pid, started, true, false).unwrap();
-        assert!(
-            message.contains("and 2 processes it started"),
-            "{}",
-            message
-        );
-        child.wait().unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        let is_alive = |pid: u32| unsafe { libc::kill(pid as i32, 0) == 0 };
-        assert!(below.iter().all(|pid| !is_alive(*pid)));
+    /// Task Proxy (700) started by the user's service manager (100), a terminal's shell (300) running cargo (400) with
+    /// trunk (500), and another user's process (800).
+    fn snapshot() -> ProcessSnapshot {
+        ProcessSnapshot {
+            processes: vec![
+                record(100, None, 100, "systemd", "me"),
+                record(300, Some(100), 300, "bash", "me"),
+                record(400, Some(300), 300, "cargo", "me"),
+                record(500, Some(400), 300, "trunk", "me"),
+                record(700, Some(100), 100, "taskproxy", "me"),
+                record(710, Some(700), 710, "pwsh", "me"),
+                record(800, Some(100), 800, "sshd", "root"),
+            ],
+            cpu_count: 4,
+            cpu: 12.5,
+            memory_total: 1 << 30,
+            memory_used: 1 << 29,
+            me: 700,
+            ports: HashMap::from([(500, vec![8080])]),
+        }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn force_close_ends_a_process_that_ignores_being_asked() {
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "trap '' TERM; while true; do sleep 1; done"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        std::thread::sleep(Duration::from_millis(300));
-        let mut monitor = Monitor::new().unwrap();
-        let started = tree_of(&monitor.system)[&pid].started;
-        stop(&mut monitor.system, pid, started, false, false).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(child.try_wait().unwrap().is_none(), "it ignored SIGTERM");
-        // The name is what the system reports for the shell: bash on macOS, where /bin/sh is bash.
-        let message = stop(&mut monitor.system, pid, started, true, true).unwrap();
-        assert!(
-            message.starts_with("Closed ") && message.contains(&format!("({})", pid)),
-            "{}",
-            message
-        );
-        child.wait().unwrap();
+    fn the_list_has_only_the_users_processes_with_task_proxys_own_marked() {
+        let projects = vec![Project {
+            name: "App".into(),
+            path: "/work/app".into(),
+        }];
+        let listed = list(&snapshot(), &projects, true);
+        let find = |pid: u32| listed.processes.iter().find(|p| p.pid == pid).cloned();
+        assert!(find(800).is_none(), "another user's");
+        assert!(find(700).unwrap().task_proxy && find(710).unwrap().task_proxy);
+        assert!(!find(400).unwrap().task_proxy);
+        assert!(find(400).unwrap().terminal);
+        assert_eq!(find(500).unwrap().ports, vec![8080]);
+        assert_eq!(find(500).unwrap().cpu, 12.5, "a share of the whole machine");
+        assert_eq!(find(500).unwrap().project.as_deref(), Some("App"));
+        assert_eq!((listed.cpu_count, listed.memory_total), (4, 1 << 30));
+        let without = list(&snapshot(), &projects, false);
+        assert!(without.processes.iter().all(|p| p.ports.is_empty()) && !without.ports_read);
+    }
+
+    #[tokio::test]
+    async fn stopping_with_children_ends_the_whole_tree_deepest_first_and_never_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let played = crate::os::play(&app);
+        played.set_processes(snapshot());
+        let os = crate::os::of(&app);
+        let state = app.state::<TaskManagerState>();
+        let stop_it = |pid: u32, started: u64, children: bool, force: bool| {
+            stop_process(os.clone(), state, pid, started, children, force)
+        };
+        assert!(stop_it(300, 301, true, false).await.unwrap_err().contains("already ended"));
+        assert!(stop_it(800, 800, false, true).await.unwrap_err().contains("your own"));
+        assert!(stop_it(700, 700, false, true).await.unwrap_err().contains("Task Proxy runs in that process"));
+        assert!(played.stopped().is_empty());
+        let message = stop_it(300, 300, true, false).await.unwrap();
+        assert_eq!(message, "Asked to stop bash (300) and 2 processes it started.");
+        assert_eq!(played.stopped(), vec![(500, false), (400, false), (300, false)]);
+        let listed = list_processes(os.clone(), state, app.state(), false).await.unwrap();
+        assert!(listed.processes.iter().all(|p| ![300, 400, 500].contains(&p.pid)));
+    }
+
+    #[tokio::test]
+    async fn force_close_is_said_and_a_process_that_couldnt_be_reached_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let played = crate::os::play(&app);
+        played.set_processes(snapshot());
+        let os = crate::os::of(&app);
+        let state = app.state::<TaskManagerState>();
+        let message = stop_process(os.clone(), state, 500, 500, false, true).await.unwrap();
+        assert_eq!(message, "Closed trunk (500).");
+        assert_eq!(played.stopped(), vec![(500, true)]);
     }
 }

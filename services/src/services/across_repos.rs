@@ -654,33 +654,70 @@ mod tests {
     use super::*;
     use crate::app::tests::test_app;
 
-    fn git(dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
-            .args(args)
-            .current_dir(dir)
-            .output()
+    /// A repository at `path` whose first branch is main.
+    fn init(path: &Path, bare: bool) -> Repository {
+        let mut options = git2::RepositoryInitOptions::new();
+        options.bare(bare).initial_head("main");
+        Repository::init_opts(path, &options).unwrap()
+    }
+
+    /// Commits every change in the work tree, as `git add -A; git commit -m` does.
+    fn commit_all(repo: &Repository, message: &str) {
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"], git2::IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+        commit_tree(repo, message, index.write_tree().unwrap());
+    }
+
+    /// A commit of `tree` on HEAD, with HEAD as its parent when there is one.
+    fn commit_tree(repo: &Repository, message: &str, tree: git2::Oid) {
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree = repo.find_tree(tree).unwrap();
+        let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+        let parents: Vec<&git2::Commit> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &parents).unwrap();
+    }
+
+    /// A commit with nothing changed, as `git commit --allow-empty` makes.
+    fn commit_empty(repo: &Repository, message: &str) {
+        let tree = repo.head().unwrap().peel_to_tree().unwrap().id();
+        commit_tree(repo, message, tree);
+    }
+
+    /// Pushes `branch` to origin and tracks it there, as `git push -u origin <branch>` does.
+    fn push(repo: &Repository, branch: &str) {
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        repo.find_remote("origin").unwrap().push(&[refspec.as_str()], None).unwrap();
+        repo.find_branch(branch, git2::BranchType::Local)
+            .unwrap()
+            .set_upstream(Some(&format!("origin/{branch}")))
             .unwrap();
-        assert!(status.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&status.stderr));
+    }
+
+    /// Makes `branch` at HEAD and checks it out, as `git checkout -b` does.
+    fn checkout_new(repo: &Repository, branch: &str) {
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch(branch, &head, false).unwrap();
+        repo.set_head(&format!("refs/heads/{branch}")).unwrap();
+    }
+
+    fn fetch(repo: &Repository) {
+        repo.find_remote("origin").unwrap().fetch(&[] as &[&str], None, None).unwrap();
     }
 
     /// A bare remote with one commit on main, and `names` projects cloned from it beside it.
     fn projects(dir: &Path, names: &[&str]) -> Vec<String> {
         let remote = dir.join("remote.git");
-        std::fs::create_dir_all(&remote).unwrap();
-        git(&remote, &["init", "--bare", "-b", "main"]);
-        let seed = dir.join("seed");
-        std::fs::create_dir_all(&seed).unwrap();
-        git(&seed, &["init", "-b", "main"]);
-        std::fs::write(seed.join("a.txt"), "one\n").unwrap();
-        git(&seed, &["add", "."]);
-        git(&seed, &["commit", "-m", "start"]);
-        git(&seed, &["remote", "add", "origin", &remote.to_string_lossy()]);
-        git(&seed, &["push", "-u", "origin", "main"]);
+        init(&remote, true);
+        let seed = init(&dir.join("seed"), false);
+        std::fs::write(dir.join("seed/a.txt"), "one\n").unwrap();
+        commit_all(&seed, "start\n");
+        seed.remote("origin", &remote.to_string_lossy()).unwrap();
+        push(&seed, "main");
         names
             .iter()
             .map(|name| {
-                git(dir, &["clone", &remote.to_string_lossy(), name]);
+                Repository::clone(&remote.to_string_lossy(), dir.join(name)).unwrap();
                 dir.join(name).to_string_lossy().replace('\\', "/")
             })
             .collect()
@@ -717,8 +754,9 @@ mod tests {
         let paths = projects(dir.path(), &["one", "two", "three", "four", "five"]);
         // A new commit on the remote, and one project with no repo at all
         std::fs::write(dir.path().join("seed/a.txt"), "two\n").unwrap();
-        git(&dir.path().join("seed"), &["commit", "-am", "second"]);
-        git(&dir.path().join("seed"), &["push"]);
+        let seed = Repository::open(dir.path().join("seed")).unwrap();
+        commit_all(&seed, "second\n");
+        push(&seed, "main");
         let plain = dir.path().join("plain").to_string_lossy().replace('\\', "/");
         std::fs::create_dir_all(&plain).unwrap();
         let mut chosen = paths.clone();
@@ -747,9 +785,10 @@ mod tests {
         let paths = projects(dir.path(), &["one", "two"]);
         save(&app, &paths);
         // One has the branch on its remote already
-        git(&dir.path().join("seed"), &["checkout", "-b", "feature"]);
-        git(&dir.path().join("seed"), &["push", "-u", "origin", "feature"]);
-        git(Path::new(&paths[1]), &["fetch"]);
+        let seed = Repository::open(dir.path().join("seed")).unwrap();
+        checkout_new(&seed, "feature");
+        push(&seed, "feature");
+        fetch(&Repository::open(&paths[1]).unwrap());
         let made = repos_branch(app.clone(), String::from("b2"), paths.clone(), String::from(" feature ")).await.unwrap();
         assert!(made.iter().all(|r| r.ok), "{made:?}");
         assert!(made[0].text.starts_with("Made feature"), "{:?}", made[0]);
@@ -802,7 +841,7 @@ mod tests {
         let paths = projects(dir.path(), &["one", "two"]);
         save(&app, &paths);
         std::fs::write(Path::new(&paths[0]).join("new.txt"), "x\n").unwrap();
-        git(Path::new(&paths[1]), &["commit", "--allow-empty", "-m", "mine"]);
+        commit_empty(&Repository::open(&paths[1]).unwrap(), "mine");
         let statuses = repos_status(app.clone(), paths.clone()).await.unwrap();
         assert_eq!(statuses[&paths[0]], RepoStatus { repo: String::new(), branch: String::from("main"), changes: 1, ahead: 0, behind: 0 });
         assert_eq!(statuses[&paths[1]].ahead, 1);
@@ -836,15 +875,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_runs_in_each_project_with_each_ones_output_kept_apart() {
-        let has_pwsh = ["pwsh", "pwsh.exe"].into_iter().any(|program| {
-            std::process::Command::new(program).args(["-NoProfile", "-Command", "exit 0"]).output().is_ok_and(|o| o.status.success())
-        });
-        if !has_pwsh {
-            eprintln!("PowerShell is not installed, so no script was run.");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = test_app(&dir.path().join("data"));
+        // PowerShell runs the command in each project's folder, and the second project's fails
+        crate::os::play(&app).pwsh(|mut call| {
+            let script = std::fs::read_to_string(call.arg_after("-File").unwrap()).unwrap();
+            assert!(script.contains("Write-Output"), "{script}");
+            let leaf = call.cwd.as_ref().and_then(|cwd| cwd.file_name()).unwrap().to_string_lossy().into_owned();
+            call.print(&format!("in {leaf}\r\n"));
+            if leaf == "two" { 3 } else { 0 }
+        });
         let paths = projects(dir.path(), &["one", "two"]);
         save(&app, &paths);
         trust(&app, &paths);
@@ -910,7 +950,7 @@ mod tests {
         let paths = projects(dir.path(), &["one", "two", "three"]);
         save(&app, &paths);
         for path in &paths[..2] {
-            git(Path::new(path), &["checkout", "-b", "feature"]);
+            checkout_new(&Repository::open(path).unwrap(), "feature");
         }
         let mut manifest: Value = serde_json::from_str(include_str!("../../tests/fixtures/plugins/test/plugin.json")).unwrap();
         manifest["id"] = serde_json::json!("hosting");

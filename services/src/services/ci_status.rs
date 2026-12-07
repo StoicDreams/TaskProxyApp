@@ -4,6 +4,7 @@
 //! Finding the pushed commit, caching, and the icon are shared. Only asking the server is not, since every
 //! Git server has its own API: adding one means a `CiServer` variant, a match in `CiServer::from_remote_url`,
 //! and a request in `CiServer::fetch`.
+use crate::os::Os;
 use crate::prelude::*;
 use crate::services::git_controller::{
     Pat, credentials_for, find_git_repos, other_project_values, selected_repo,
@@ -100,7 +101,7 @@ impl CiServer {
     }
 
     /// Asks the server for the runs on a commit. `None` when it has none, or cannot say.
-    async fn fetch(&self, sha: &str, token: Option<String>) -> Option<CiStatus> {
+    async fn fetch(&self, os: &dyn Os, sha: &str, token: Option<String>) -> Option<CiStatus> {
         match self {
             CiServer::GitHub { owner, repo } => {
                 let url = format!(
@@ -111,7 +112,7 @@ impl CiServer {
                     ("Accept", "application/vnd.github+json"),
                     ("X-GitHub-Api-Version", "2022-11-28"),
                 ];
-                let body = get_json(&url, &headers, token).await?;
+                let body = get_json(os, &url, &headers, token).await?;
                 summarize_github_runs(&body)
             }
             CiServer::GitLab { host, path } => {
@@ -122,7 +123,7 @@ impl CiServer {
                     path.replace('/', "%2F"),
                     sha
                 );
-                let body = get_json(&url, &[("Accept", "application/json")], token).await?;
+                let body = get_json(os, &url, &[("Accept", "application/json")], token).await?;
                 summarize_gitlab_pipelines(&body)
             }
         }
@@ -235,39 +236,42 @@ fn summarize_gitlab_pipelines(body: &Value) -> Option<CiStatus> {
     find(&["success"]).map(|pipeline| status(CiState::Success, pipeline))
 }
 
-static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
-    // The updater sets this up the same way, and whichever runs first installs it.
-    crate::common::use_tls();
-    reqwest::Client::builder()
-        .user_agent("TaskProxy")
-        .timeout(Duration::from_secs(15))
-        .build()
-        .ok()
-});
-
-/// Reads a JSON response. A token the server refuses is dropped and the request made again, since the
+/// Reads a JSON response through `os`. A token the server refuses is dropped and the request made again, since the
 /// token may be for another server and a public repo needs none.
-async fn get_json(url: &str, headers: &[(&str, &str)], token: Option<String>) -> Option<Value> {
-    let client = CLIENT.as_ref()?;
+async fn get_json(
+    os: &dyn Os,
+    url: &str,
+    headers: &[(&str, &str)],
+    token: Option<String>,
+) -> Option<Value> {
     let request = |token: Option<&str>| {
-        let mut request = client.get(url);
-        for (name, value) in headers {
-            request = request.header(*name, *value);
-        }
+        let mut headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
         if let Some(token) = token {
-            request = request.bearer_auth(token);
+            headers.push((String::from("Authorization"), format!("Bearer {}", token)));
         }
-        request.send()
+        os.http_get(crate::os::HttpGet {
+            url: url.to_string(),
+            headers,
+            most: RESPONSE_MOST,
+            https_only: false,
+            timeout: Duration::from_secs(15),
+        })
     };
     let mut response = request(token.as_deref()).await.ok()?;
-    if token.is_some() && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+    if token.is_some() && response.status == 401 {
         response = request(None).await.ok()?;
     }
-    if !response.status().is_success() {
+    if !response.is_success() {
         return None;
     }
-    response.json().await.ok()
+    serde_json::from_slice(&response.body).ok()
 }
+
+/// The most a CI server's answer may be.
+const RESPONSE_MOST: usize = 8 * 1024 * 1024;
 
 /// How long to wait before asking again about a commit whose runs are unfinished or not started yet.
 /// Finished results do not change, so they are kept.
@@ -288,7 +292,12 @@ fn is_fresh(status: &Option<CiStatus>, age: Duration) -> bool {
     }
 }
 
-async fn cached_status(server: &CiServer, sha: &str, token: Option<String>) -> Option<CiStatus> {
+async fn cached_status(
+    os: &dyn Os,
+    server: &CiServer,
+    sha: &str,
+    token: Option<String>,
+) -> Option<CiStatus> {
     let key = format!("{}@{}", server.key(), sha);
     if let Ok(cache) = CACHE.lock()
         && let Some((when, status)) = cache.get(&key)
@@ -296,7 +305,7 @@ async fn cached_status(server: &CiServer, sha: &str, token: Option<String>) -> O
     {
         return status.clone();
     }
-    let status = server.fetch(sha, token).await;
+    let status = server.fetch(os, sha, token).await;
     if let Ok(mut cache) = CACHE.lock() {
         if cache.len() >= CACHE_LIMIT {
             cache.clear();
@@ -323,6 +332,7 @@ fn pushed_commit(path: &Path) -> Option<(CiServer, String)> {
 }
 
 async fn repo_ci_status(
+    os: Arc<dyn Os>,
     root: PathBuf,
     repo: String,
     token: impl Fn() -> Option<Pat>,
@@ -332,7 +342,32 @@ async fn repo_ci_status(
         .ok()??;
     // The token goes only to the server it is for: a repo's remote can name any server, gitlab.anything included.
     let token = token().and_then(|pat| pat.for_host(found.0.host()));
-    cached_status(&found.0, &found.1, token).await
+    cached_status(os.as_ref(), &found.0, &found.1, token).await
+}
+
+/// What GitHub says of the commit the repo at `root` last pushed, for the end-to-end tests (`crate::e2e`).
+#[cfg(feature = "e2e")]
+pub(crate) async fn pushed_ci_for_e2e(root: &Path) -> Result<(String, Option<String>), String> {
+    let (server, sha) = pushed_commit(root).ok_or("The repo doesn't track a branch on GitHub or GitLab.")?;
+    let status = server.fetch(crate::os::process().as_ref(), &sha, None).await;
+    Ok((format!("{} @ {}", server.key(), sha), status.map(|status| format!("{:?}", status.state))))
+}
+
+/// What gitlab.com says of the newest commit on a public project's default branch, for the end-to-end tests.
+#[cfg(feature = "e2e")]
+pub(crate) async fn public_gitlab_for_e2e() -> Result<Option<String>, String> {
+    let os = crate::os::process();
+    let server = CiServer::from_remote_url("https://gitlab.com/gitlab-org/gitlab-runner.git").ok_or("Not a GitLab project.")?;
+    let commit = get_json(
+        os.as_ref(),
+        "https://gitlab.com/api/v4/projects/gitlab-org%2Fgitlab-runner/repository/commits/main",
+        &[],
+        None,
+    )
+    .await
+    .ok_or("gitlab.com didn't answer.")?;
+    let sha = commit["id"].as_str().ok_or("gitlab.com named no commit.")?;
+    Ok(server.fetch(os.as_ref(), sha, None).await.map(|status| format!("{:?}", status.state)))
 }
 
 /// The CI result for each saved project's selected repo, by project path. Projects with no result are left out.
@@ -370,6 +405,7 @@ pub(crate) async fn get_project_ci_status(
         };
         let token = credentials_for(app_handle.clone(), other);
         let limit = limit.clone();
+        let os = crate::os::of(&app_handle);
         // Projects are asked about a few at a time: one after another, the list waited for all of them in turn.
         checks.spawn(async move {
             let _turn = limit.acquire_owned().await.ok()?;
@@ -384,7 +420,7 @@ pub(crate) async fn get_project_ci_status(
             let repo = selected
                 .filter(|selected| repos.contains(selected))
                 .or_else(|| repos.first().cloned())?;
-            let status = repo_ci_status(root, repo, token).await?;
+            let status = repo_ci_status(os, root, repo, token).await?;
             Some((project.path, status))
         });
     }
@@ -433,9 +469,10 @@ pub(crate) async fn get_git_repo_ci_status(
     for repo in repos {
         let token = credentials_for(app_handle.clone(), None);
         let (root, limit) = (root.clone(), limit.clone());
+        let os = crate::os::of(&app_handle);
         checks.spawn(async move {
             let _turn = limit.acquire_owned().await.ok()?;
-            let status = repo_ci_status(root, repo.clone(), token).await?;
+            let status = repo_ci_status(os, root, repo.clone(), token).await?;
             Some((repo, status))
         });
     }
@@ -701,40 +738,37 @@ mod tests {
 }
 
 #[cfg(test)]
-mod network_tests {
+mod played_server_tests {
     use super::*;
 
-    /// Asks GitHub about this repo's pushed commit. Run with: cargo test -p taskproxy -- --ignored github_answers
     #[tokio::test]
-    #[ignore = "needs network access"]
-    async fn github_answers_for_this_repos_pushed_commit() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let (server, sha) = pushed_commit(&root).expect("this repo tracks a GitHub branch");
-        let status = server.fetch(&sha, None).await;
-        println!("{} @ {}: {:?}", server.key(), sha, status);
-        assert!(status.is_some(), "GitHub returned no runs for {}", sha);
+    async fn githubs_runs_are_asked_with_the_token_and_again_without_one_it_refuses() {
+        let played = crate::os::Played::new();
+        let server = CiServer::from_remote_url("https://github.com/owner/name.git").unwrap();
+        let url = "https://api.github.com/repos/owner/name/actions/runs?head_sha=abc123&per_page=100";
+        played.answer(url, 401, "");
+        assert_eq!(server.fetch(&played, "abc123", Some(String::from("secret"))).await, None);
+        let asked = played.asked();
+        assert_eq!(asked.len(), 2, "asked again without the token");
+        assert!(asked[0].headers.contains(&(String::from("Authorization"), String::from("Bearer secret"))));
+        assert!(asked[1].headers.iter().all(|(name, _)| name != "Authorization"));
+        assert!(asked[0].headers.contains(&(String::from("X-GitHub-Api-Version"), String::from("2022-11-28"))));
+        let runs = serde_json::json!({ "workflow_runs": [
+            { "status": "completed", "conclusion": "success", "html_url": "https://github.com/owner/name/actions/runs/1" }
+        ] });
+        played.answer(url, 200, runs.to_string());
+        let status = server.fetch(&played, "abc123", None).await.unwrap();
+        assert_eq!(status.state, CiState::Success);
     }
 
-    /// Asks gitlab.com about the newest commit on a public project's default branch.
-    /// Run with: cargo test -p taskproxy -- --ignored gitlab_answers
     #[tokio::test]
-    #[ignore = "needs network access"]
-    async fn gitlab_answers_for_a_public_projects_commit() {
-        let server = CiServer::from_remote_url("https://gitlab.com/gitlab-org/gitlab-runner.git")
-            .expect("a GitLab project");
-        let commit = get_json(
-            "https://gitlab.com/api/v4/projects/gitlab-org%2Fgitlab-runner/repository/commits/main",
-            &[],
-            None,
-        )
-        .await
-        .expect("gitlab.com answers");
-        let sha = commit["id"].as_str().expect("a commit id");
-        let status = server.fetch(sha, None).await;
-        println!("{} @ {}: {:?}", server.key(), sha, status);
-        assert!(status.is_some(), "GitLab returned no pipelines for {}", sha);
+    async fn gitlabs_pipelines_are_asked_of_its_own_host() {
+        let played = crate::os::Played::new();
+        let server = CiServer::from_remote_url("https://gitlab.example.com/group/sub/app.git").unwrap();
+        let url = "https://gitlab.example.com/api/v4/projects/group%2Fsub%2Fapp/pipelines?sha=abc123&per_page=100";
+        played.answer(url, 200, r#"[{"status":"failed","web_url":"https://gitlab.example.com/p/1"}]"#);
+        let status = server.fetch(&played, "abc123", None).await.unwrap();
+        assert_eq!(status.state, CiState::Failure);
+        assert_eq!(played.asked()[0].url, url);
     }
 }

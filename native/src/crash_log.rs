@@ -40,7 +40,7 @@ pub fn install(dir: &Path) {
 pub fn entry(thread: &str, what: &str, trace: &str) -> String {
     format!(
         "== {} Task Proxy {} on thread '{}'\n{}\n{}\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        crate::clock::now().format("%Y-%m-%d %H:%M:%S"),
         crate::VERSION,
         thread,
         what,

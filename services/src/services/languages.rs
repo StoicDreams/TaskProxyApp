@@ -9,6 +9,7 @@
 //! Installed packs are kept as their signed JSON in `languages/` in the app-local data folder.
 use super::lsp;
 use crate::plugins::catalog::{app_public_key, verify};
+use crate::os::Os;
 use crate::prelude::*;
 use std::sync::LazyLock;
 
@@ -289,19 +290,15 @@ pub(crate) fn pack_for(path: &str) -> Option<(LanguagePack, String)> {
         .find_map(|pack| pack.language_of(path).map(|language| (pack, language)))
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-}
-
 /// Where the pack's server is: one of its `paths`, or its command on the PATH with the user's tool folders.
-pub(crate) fn find_server(pack: &LanguagePack) -> Option<PathBuf> {
-    find_program(&pack.server.command, &pack.server.paths)
+pub(crate) fn find_server(os: &dyn Os, pack: &LanguagePack) -> Option<PathBuf> {
+    find_program(os, &pack.server.command, &pack.server.paths)
 }
 
 /// A program by its name or path: at one of `paths` (`~` for the home folder), else on the PATH a program started now
 /// gets.
-pub(crate) fn find_program(command: &str, paths: &[String]) -> Option<PathBuf> {
-    let home = home();
+pub(crate) fn find_program(os: &dyn Os, command: &str, paths: &[String]) -> Option<PathBuf> {
+    let home = os.home();
     let expand = |path: &str| match (path.strip_prefix("~/"), &home) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),
@@ -311,9 +308,9 @@ pub(crate) fn find_program(command: &str, paths: &[String]) -> Option<PathBuf> {
             ["exe", "cmd", "bat"]
                 .iter()
                 .map(|ext| path.with_extension(ext))
-                .find(|path| path.is_file())
+                .find(|path| os.is_file(path))
         } else {
-            path.is_file().then(|| path.to_path_buf())
+            os.is_file(path).then(|| path.to_path_buf())
         }
     };
     if let Some(found) = paths.iter().find_map(|path| executable(&expand(path))) {
@@ -326,7 +323,7 @@ pub(crate) fn find_program(command: &str, paths: &[String]) -> Option<PathBuf> {
     }
     // The PATH a program started now gets, with the user's tool folders, so a server installed since Task Proxy
     // started is found
-    let path = crate::user_env::user_path();
+    let path = os.user_path();
     std::env::split_paths(&path).find_map(|folder| executable(&folder.join(command)))
 }
 
@@ -342,55 +339,34 @@ pub(crate) enum ServerProblem {
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Finds the pack's server, and runs its check when it has one.
-pub(crate) fn check_server(pack: &LanguagePack) -> Result<PathBuf, ServerProblem> {
-    let program = find_server(pack).ok_or(ServerProblem::Missing)?;
+pub(crate) fn check_server(os: &dyn Os, pack: &LanguagePack) -> Result<PathBuf, ServerProblem> {
+    let program = find_server(os, pack).ok_or(ServerProblem::Missing)?;
     if pack.server.check.is_empty() {
         return Ok(program);
     }
-    run_check(&program, &pack.server.check, &pack.server.command).map_err(ServerProblem::Fails)?;
+    run_check(os, &program, &pack.server.check, &pack.server.command).map_err(ServerProblem::Fails)?;
     Ok(program)
 }
 
 /// Runs `program` with `args` to check it, as long as `CHECK_TIMEOUT` at most: what it printed when it ended well,
 /// else why it didn't (its last line, or how it ended), `name` saying which program.
-pub(crate) fn run_check(program: &Path, args: &[String], name: &str) -> Result<String, String> {
-    let mut child = create_command(&program.to_string_lossy())
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+pub(crate) fn run_check(os: &dyn Os, program: &Path, args: &[String], name: &str) -> Result<String, String> {
+    let ran = os
+        .run(
+            &crate::os::Spec::new(program.to_string_lossy()).args(args.iter().cloned()),
+            Some(CHECK_TIMEOUT),
+        )
         .map_err(|err| err.to_string())?;
-    // Read as it runs, so a check that prints a lot can't fill its pipe and wait forever.
-    let read = |pipe: Option<Box<dyn io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut text);
-            }
-            text
-        })
+    let Some(exit) = ran.exit else {
+        return Err(format!("{name} took too long to answer its check."));
     };
-    let out = read(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn io::Read + Send>));
-    let err = read(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn io::Read + Send>));
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < CHECK_TIMEOUT => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{name} took too long to answer its check."));
-            }
-        }
-    };
-    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
-    if status.success() {
+    let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+    if exit.success() {
         return Ok(out);
     }
+    let err = String::from_utf8_lossy(&ran.stderr).into_owned();
     let said = last_line(&err).or_else(|| last_line(&out));
-    Err(said.unwrap_or_else(|| match status.code() {
+    Err(said.unwrap_or_else(|| match exit.code {
         Some(code) => format!("{name} ended with exit code {code}."),
         None => format!("{name} was stopped."),
     }))
@@ -398,17 +374,30 @@ pub(crate) fn run_check(program: &Path, args: &[String], name: &str) -> Result<S
 
 /// Whether what a pack needs is installed: found, its check ending well, and a line of what it printed matching
 /// what's expected.
-pub(crate) fn need_met(need: &PackNeed) -> bool {
-    let Some(program) = find_program(&need.command, &need.paths) else { return false };
+pub(crate) fn need_met(os: &dyn Os, need: &PackNeed) -> bool {
+    let Some(program) = find_program(os, &need.command, &need.paths) else { return false };
     if need.check.is_empty() {
         return true;
     }
-    let Ok(out) = run_check(&program, &need.check, &need.command) else { return false };
+    let Ok(out) = run_check(os, &program, &need.check, &need.command) else { return false };
     match need.expect.as_deref().map(regex::Regex::new) {
         Some(Ok(pattern)) => out.lines().any(|line| pattern.is_match(without_colors(line).trim())),
         Some(Err(_)) => false,
         None => true,
     }
+}
+
+/// `need_met` on this computer, for the end-to-end tests (`crate::e2e`).
+#[cfg(feature = "e2e")]
+pub(crate) fn need_met_for_e2e(command: &str, check: &[&str], expect: Option<&str>) -> bool {
+    let need = PackNeed {
+        name: command.to_string(),
+        command: command.to_string(),
+        check: check.iter().map(|arg| arg.to_string()).collect(),
+        expect: expect.map(String::from),
+        ..PackNeed::default()
+    };
+    need_met(&crate::os::ThisComputer::default(), &need)
 }
 
 /// The last line of a program's output with something on it, without the codes that color terminal text.
@@ -444,14 +433,14 @@ pub(crate) fn without_colors(text: &str) -> String {
 
 /* ---- Downloads ---- */
 
-async fn download(url: &str) -> Result<Vec<u8>, String> {
+async fn download(os: &dyn Os, url: &str) -> Result<Vec<u8>, String> {
     if !url.starts_with(CATALOG_ROOT) {
         return Err(format!(
             "The catalog points outside the language catalog: {}",
             url
         ));
     }
-    crate::plugins::catalog::download_limited(url, PACK_MAX_BYTES).await
+    crate::plugins::catalog::download_limited(os, url, PACK_MAX_BYTES).await
 }
 
 pub(crate) fn read_catalog(body: &[u8]) -> Result<Vec<LanguageCatalogEntry>, String> {
@@ -495,8 +484,8 @@ pub(crate) struct MissingNeed {
     pub install: Vec<PackStep>,
 }
 
-fn shown(pack: &LanguagePack) -> InstalledLanguage {
-    let (server, problem) = match check_server(pack) {
+fn shown(os: &dyn Os, pack: &LanguagePack) -> InstalledLanguage {
+    let (server, problem) = match check_server(os, pack) {
         Ok(path) => (Some(path.to_string_lossy().into_owned()), None),
         Err(ServerProblem::Missing) => (None, None),
         Err(ServerProblem::Fails(why)) => (None, Some(why)),
@@ -526,7 +515,7 @@ fn shown(pack: &LanguagePack) -> InstalledLanguage {
         needs: pack
             .needs
             .iter()
-            .filter(|need| !need_met(need))
+            .filter(|need| !need_met(os, need))
             .map(|need| MissingNeed { name: need.name.clone(), install: need.install.for_this_os() })
             .collect(),
     }
@@ -536,13 +525,14 @@ pub(crate) async fn language_installed(
     app_handle: AppCtx,
 ) -> Result<Vec<InstalledLanguage>, String> {
     folder(&app_handle)?;
-    task::spawn_blocking(|| installed().iter().map(shown).collect())
+    let os = crate::os::of(&app_handle);
+    task::spawn_blocking(move || installed().iter().map(|pack| shown(os.as_ref(), pack)).collect())
         .await
         .map_err(|err| err.to_string())
 }
 
-pub(crate) async fn language_catalog() -> Result<Vec<LanguageCatalogEntry>, String> {
-    read_catalog(&download(CATALOG_URL).await?)
+pub(crate) async fn language_catalog(app_handle: AppCtx) -> Result<Vec<LanguageCatalogEntry>, String> {
+    read_catalog(&download(crate::os::of(&app_handle).as_ref(), CATALOG_URL).await?)
 }
 
 /// Installs, or updates, a pack from the catalog, after checking its signature.
@@ -550,12 +540,13 @@ pub(crate) async fn language_install(
     app_handle: AppCtx,
     id: String,
 ) -> Result<InstalledLanguage, String> {
-    let catalog = read_catalog(&download(CATALOG_URL).await?)?;
+    let os = crate::os::of(&app_handle);
+    let catalog = read_catalog(&download(os.as_ref(), CATALOG_URL).await?)?;
     let entry = catalog
         .into_iter()
         .find(|entry| entry.id == id)
         .ok_or_else(|| format!("{} is not in the language catalog.", id))?;
-    let body = download(&entry.pack).await?;
+    let body = download(os.as_ref(), &entry.pack).await?;
     let pack = verify_pack(&entry, &body, &app_public_key(&app_handle)?)?;
     let folder = folder(&app_handle)?;
     fs::create_dir_all(&folder).map_err(|err| format!("Languages: {}", err))?;
@@ -564,7 +555,9 @@ pub(crate) async fn language_install(
     forget_installed();
     // A server started from the old version stops, and starts again from the new one.
     lsp::stop_pack(&pack.id);
-    Ok(shown(&pack))
+    task::spawn_blocking(move || shown(os.as_ref(), &pack))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 pub(crate) async fn language_remove(app_handle: AppCtx, id: String) -> Result<(), String> {
@@ -595,14 +588,23 @@ mod tests {
             expect: expect.map(String::from),
             ..PackNeed::default()
         };
-        assert!(need_met(&need("git", Some(r"^git version \d"))));
-        assert!(!need_met(&need("git", Some(r"^git version 999\."))), "too old");
-        assert!(!need_met(&need("no-such-program-for-task-proxy", None)), "missing");
+        let played = crate::os::Played::new();
+        played.set_session_var("PATH", "/usr/bin").program("git", |mut call| {
+            if call.args == ["--version"] {
+                call.print("\u{1b}[1mgit version 2.47.1\u{1b}[0m\n");
+                0
+            } else {
+                1
+            }
+        });
+        assert!(need_met(&played, &need("git", Some(r"^git version \d"))));
+        assert!(!need_met(&played, &need("git", Some(r"^git version 999\."))), "too old");
+        assert!(!need_met(&played, &need("no-such-program-for-task-proxy", None)), "missing");
         let pack = |need: &str| format!(r#"{{ "id": "x", "name": "X", "version": "2.0.0", "languages": [{{ "id": "x", "extensions": [".x"] }}], "server": {{ "command": "x" }}, "needs": [{need}] }}"#);
         assert!(LanguagePack::parse(&pack(r#"{ "name": "Git", "command": "git", "expect": "^git" }"#)).is_ok());
         assert!(LanguagePack::parse(&pack(r#"{ "name": "Git", "command": "git; rm -rf ~" }"#)).is_err());
         assert!(LanguagePack::parse(&pack(r#"{ "name": "Git", "command": "git", "expect": "(" }"#)).is_err());
-        let missing = shown(&LanguagePack::parse(&pack(r#"{ "name": "Nothing", "command": "no-such-program-for-task-proxy", "install": { "windows": [{ "title": "I", "command": "i" }], "macos": [{ "title": "I", "command": "i" }], "linux": [{ "title": "I", "command": "i" }] } }"#)).unwrap()).needs;
+        let missing = shown(&played, &LanguagePack::parse(&pack(r#"{ "name": "Nothing", "command": "no-such-program-for-task-proxy", "install": { "windows": [{ "title": "I", "command": "i" }], "macos": [{ "title": "I", "command": "i" }], "linux": [{ "title": "I", "command": "i" }] } }"#)).unwrap()).needs;
         assert_eq!(missing.len(), 1);
         assert_eq!((missing[0].name.as_str(), missing[0].install.len()), ("Nothing", 1));
     }
@@ -677,22 +679,24 @@ mod tests {
     }
 
     #[test]
-    fn the_server_is_found_at_one_of_its_paths_first() {
-        let folder = std::env::temp_dir().join(format!("languages-server-{}", Uuid::new_v4()));
-        fs::create_dir_all(&folder).unwrap();
-        let program = folder.join(if cfg!(windows) {
-            "fake-ls.exe"
-        } else {
-            "fake-ls"
-        });
-        fs::write(&program, "").unwrap();
+    fn the_server_is_found_at_one_of_its_paths_first_then_on_the_path() {
+        let played = crate::os::Played::new();
+        played.set_home("/home/me");
+        let program = if cfg!(windows) { "/home/me/.cargo/bin/fake-ls.exe" } else { "/home/me/.cargo/bin/fake-ls" };
+        played.add_file(program);
         let mut pack = LanguagePack::parse(&pack()).unwrap();
         pack.server.command = String::from("no-such-language-server-anywhere");
-        pack.server.paths = vec![folder.join("fake-ls").to_string_lossy().into_owned()];
-        assert_eq!(find_server(&pack), Some(program));
+        pack.server.paths = vec![String::from("~/.cargo/bin/fake-ls")];
+        assert_eq!(find_server(&played, &pack), Some(PathBuf::from(program)));
         pack.server.paths.clear();
-        assert_eq!(find_server(&pack), None);
-        let _ = fs::remove_dir_all(&folder);
+        assert_eq!(find_server(&played, &pack), None);
+        // On the PATH a program started now gets, which the user's session sets
+        played.set_session_var("PATH", "/opt/tools/bin").program("rust-analyzer", |_| 0);
+        pack.server.command = String::from("rust-analyzer");
+        let on_path = PathBuf::from("/opt/tools/bin").join("rust-analyzer");
+        if !cfg!(windows) {
+            assert_eq!(find_server(&played, &pack), Some(on_path));
+        }
     }
 
     #[test]
@@ -705,44 +709,53 @@ mod tests {
         assert_eq!(last_line(" \n\t\n"), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_server_that_is_found_but_fails_its_check_says_why() {
-        // The shell stands in for a server, so no test writes a program and runs it, which a process another test
-        // starts at that moment can make fail with "Text file busy".
+        let played = crate::os::Played::new();
+        let path = "/opt/ls/proxy-ls";
+        played.program(path, |mut call| match call.args.first().map(String::as_str) {
+            // As rustup's proxy says for a component that isn't installed.
+            Some("--fail") => {
+                call.print("starting\n");
+                call.eprint("error: Unknown binary 'proxy-ls'\n");
+                1
+            }
+            Some("--exit") => 3,
+            _ => {
+                call.print("proxy-ls 1.0\n");
+                0
+            }
+        });
         let mut pack = LanguagePack::parse(&pack()).unwrap();
         pack.server.command = String::from("no-such-language-server-anywhere");
-        pack.server.paths = vec![String::from("/bin/sh")];
-        let shell = PathBuf::from("/bin/sh");
+        pack.server.paths = vec![String::from(path)];
+        let found = PathBuf::from(path);
         // Without a check, being found is enough.
-        assert_eq!(check_server(&pack), Ok(shell.clone()));
-        // As rustup's proxy says for a component that isn't installed.
-        pack.server.check = vec![
-            String::from("-c"),
-            String::from("echo starting; echo \"error: Unknown binary 'proxy-ls'\" >&2; exit 1"),
-        ];
+        assert_eq!(check_server(&played, &pack), Ok(found.clone()));
+        assert!(played.calls().is_empty());
+        pack.server.check = vec![String::from("--fail")];
         assert_eq!(
-            check_server(&pack),
+            check_server(&played, &pack),
             Err(ServerProblem::Fails(String::from(
                 "error: Unknown binary 'proxy-ls'"
             )))
         );
-        assert_eq!(shown(&pack).server, None);
+        assert_eq!(shown(&played, &pack).server, None);
         assert_eq!(
-            shown(&pack).problem.as_deref(),
+            shown(&played, &pack).problem.as_deref(),
             Some("error: Unknown binary 'proxy-ls'")
         );
-        pack.server.check = vec![String::from("-c"), String::from("echo 'proxy-ls 1.0'")];
-        assert_eq!(check_server(&pack), Ok(shell));
-        pack.server.check = vec![String::from("-c"), String::from("exit 3")];
+        pack.server.check = vec![String::from("--version")];
+        assert_eq!(check_server(&played, &pack), Ok(found));
+        pack.server.check = vec![String::from("--exit")];
         assert_eq!(
-            check_server(&pack),
+            check_server(&played, &pack),
             Err(ServerProblem::Fails(String::from(
                 "no-such-language-server-anywhere ended with exit code 3."
             )))
         );
         pack.server.paths = vec![String::from("/no/such/folder/proxy-ls")];
-        assert_eq!(check_server(&pack), Err(ServerProblem::Missing));
+        assert_eq!(check_server(&played, &pack), Err(ServerProblem::Missing));
     }
 
     #[test]

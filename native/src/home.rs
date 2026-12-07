@@ -907,7 +907,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn update_all_pages_asks_then_writes_every_projects_pages_and_says_how_many() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let page = dir.path().join("site/.taskproxy/pages/a.md");
         std::fs::create_dir_all(page.parent().unwrap()).unwrap();
         std::fs::write(&page, "<webui-data data-page-title=\"Setup\"></webui-data>\n\n<webui-page-segment>\n\nRun it.\n\n</webui-page-segment>\n").unwrap();
@@ -960,7 +960,7 @@ mod tests {
     #[test]
     fn project_tiles_stay_clear_of_the_cards_beside_them() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         for n in 0..12 {
             taskproxy::shell_view::testing::remember_project(&app, &format!("Project {n}"), &dir.path().join(format!("repo{n}")).to_string_lossy());
         }
@@ -992,7 +992,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_ai_and_local_models_tabs_lead_to_each_other() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &dir.path().join("repo").to_string_lossy());
         let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));
         let drawn = home.clone();
@@ -1022,7 +1022,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tab_chosen_is_kept_and_a_generated_key_can_be_saved() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         // Settings show once there's a project (before it, the page that adds the first one)
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &dir.path().join("repo").to_string_lossy());
         let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));
@@ -1050,7 +1050,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn save_key_is_at_the_rows_right_and_delete_and_generate_at_its_left() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let mut home = Home::new(app, Arc::new(|| {}));
         home.has_key = Some(true);
         let row = std::rc::Rc::new(std::cell::Cell::new(fabric_ui::Rect::default()));
@@ -1077,7 +1077,7 @@ mod tests {
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/setup.md"), "# Setup\n").unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
         taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", taskproxy::commands::Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
@@ -1103,7 +1103,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn settings_taller_than_the_window_scroll_with_the_wheel() {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         for n in 0..40 {
             taskproxy::shell_view::testing::remember_project(&app, &format!("Project {n:02}"), &dir.path().join(format!("p{n}")).to_string_lossy());
         }
@@ -1129,7 +1129,7 @@ mod tests {
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join("assets")).unwrap();
         std::fs::write(repo.join("assets/logo.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#0f766e"/></svg>"##).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = repo.to_string_lossy().replace('\\', "/");
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
         let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));

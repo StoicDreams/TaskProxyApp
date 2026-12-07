@@ -208,7 +208,7 @@ pub fn paint(ui: &mut Ui, saver: Saver, rect: Rect, t: f64, pace: Pace, still: b
             }
         }
         Saver::Clock => {
-            let now = chrono::Local::now();
+            let now = crate::clock::now();
             let (place, level) = clock(t, pace);
             let time = ui.layout_text(&now.format("%H:%M").to_string(), (rect.height() * 0.12).max(10.0), None);
             let date = ui.layout_text(&now.format("%A, %-d %B").to_string(), (rect.height() * 0.03).max(6.0), None);

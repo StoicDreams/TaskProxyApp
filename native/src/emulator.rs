@@ -323,6 +323,19 @@ mod tests {
         assert_eq!((grid.cursor.col, grid.cursor.row), (8, 1));
     }
 
+    /// PowerShell's DarkGray (`Write-Host -ForegroundColor DarkGray`, sent as it sends it: reset, then bright black)
+    /// is the palette's bright black, light enough to read on the terminal's dark background (2026-12-07: Publish's
+    /// grey lines drew nearly black).
+    #[test]
+    fn powershells_dark_gray_is_the_palettes_bright_black() {
+        let mut emulator = Emulator::new(20, 2);
+        emulator.feed("\x1b[39;49m\x1b[90m\x1b[39;49m\x1b[90mx\r\n\x1b[39;49m");
+        let mut grid = TerminalGrid::default();
+        emulator.to_grid(&mut grid);
+        let cell = grid.cell(0, 0).unwrap();
+        assert_eq!(cell.fg, TermColor::Rgb(0x66, 0x66, 0x66), "{:?}", cell.flags);
+    }
+
     #[test]
     fn a_line_longer_than_the_screen_wraps_and_is_marked_so() {
         let mut emulator = Emulator::new(5, 3);

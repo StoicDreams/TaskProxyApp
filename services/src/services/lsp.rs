@@ -329,7 +329,7 @@ pub(crate) struct Server {
     connection: Arc<Connection>,
     capabilities: Value,
     docs: Mutex<HashMap<String, Doc>>,
-    child: Mutex<Option<std::process::Child>>,
+    child: Mutex<Option<Box<dyn crate::os::BlockingProcess>>>,
 }
 
 /// What the window needs to know about a server: whether it runs, and what it can be asked.
@@ -675,7 +675,7 @@ impl Server {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                let _ = child.kill();
+                child.kill();
                 let _ = child.wait();
             })
             .await;
@@ -1228,7 +1228,8 @@ async fn server_for(
             ..Default::default()
         })
     };
-    let program = match super::languages::check_server(pack) {
+    let os = crate::os::of(app);
+    let program = match super::languages::check_server(os.as_ref(), pack) {
         Ok(program) => program,
         Err(super::languages::ServerProblem::Missing) => {
             return Err(failed(
@@ -1250,21 +1251,21 @@ async fn server_for(
             ));
         }
     };
-    let mut command = create_command(&program.to_string_lossy());
-    command
-        .args(&pack.server.args)
-        .current_dir(root)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn().map_err(|err| {
+    let spec = crate::os::Spec::new(program.to_string_lossy())
+        .args(pack.server.args.iter().cloned())
+        .cwd(root)
+        .piped_in()
+        .piped_out()
+        .piped_err();
+    let started = os.start_blocking(&spec).map_err(|err| {
         failed(
             "failed",
             format!("{} couldn't start: {}", pack.server.command, err),
         )
     })?;
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
+    let mut child = started.process;
+    let (Some(stdin), Some(stdout)) = (started.stdin, started.stdout) else {
+        child.kill();
         return Err(failed(
             "failed",
             format!("{} couldn't start.", pack.server.command),
@@ -1273,7 +1274,7 @@ async fn server_for(
     // What the server prints about itself, read as it comes so its pipe never fills, keeping the last lines to say
     // why it stopped.
     let said = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = started.stderr {
         let said = said.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -1338,7 +1339,7 @@ async fn server_for(
     {
         Ok(server) => server,
         Err(err) => {
-            let _ = child.kill();
+            child.kill();
             let _ = child.wait();
             let last = said.lock().ok().and_then(|lines| {
                 super::languages::last_line(&lines.iter().cloned().collect::<Vec<_>>().join("\n"))

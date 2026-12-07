@@ -56,9 +56,14 @@ pub(crate) struct OllamaState {
     shown: Mutex<Option<Shown>>,
 }
 
+/// Where a test's Ollama is unless the test serves one: an address nothing answers at, so no test reaches an Ollama
+/// running on the computer.
+const PLAYED_BASE: &str = "http://127.0.0.1:0";
+
 impl Default for OllamaState {
     fn default() -> Self {
-        OllamaState { base: Mutex::new(String::from(DEFAULT_BASE)), pulls: Mutex::default(), shown: Mutex::default() }
+        let base = if crate::os::played_by_default() { PLAYED_BASE } else { DEFAULT_BASE };
+        OllamaState { base: Mutex::new(String::from(base)), pulls: Mutex::default(), shown: Mutex::default() }
     }
 }
 
@@ -306,20 +311,22 @@ pub(crate) fn version_in(text: &str) -> Option<String> {
 pub(crate) async fn ollama_status(app: AppCtx) -> Result<OllamaStatus, String> {
     let keep_alive = keep_alive_of(&app);
     let state = app.state::<OllamaState>();
-    let os = std::env::consts::OS.to_string();
-    let (install, update) = install_steps(&os);
+    let system = std::env::consts::OS.to_string();
+    let (install, update) = install_steps(&system);
     if let Some(shown) = state.shown() {
-        return Ok(OllamaStatus { installed: shown.installed.then(|| String::from("/usr/local/bin/ollama")), version: shown.installed.then(|| shown.version.clone()), running: shown.running, install, update, start: Vec::new(), keep_alive, os });
+        return Ok(OllamaStatus { installed: shown.installed.then(|| String::from("/usr/local/bin/ollama")), version: shown.installed.then(|| shown.version.clone()), running: shown.running, install, update, start: Vec::new(), keep_alive, os: system });
     }
     let base = state.base();
     let running = version_of(&base).await;
-    let found = task::spawn_blocking(|| find_program("ollama", &ollama_paths())).await.map_err(|err| err.to_string())?;
+    let os = crate::os::of(&app);
+    let looking = os.clone();
+    let found = task::spawn_blocking(move || find_program(looking.as_ref(), "ollama", &ollama_paths())).await.map_err(|err| err.to_string())?;
     let version = match (&running, &found) {
         (Ok(version), _) => Some(version.clone()),
         (Err(_), Some(program)) => {
-            let program = program.clone();
+            let (program, os) = (program.clone(), os.clone());
             task::spawn_blocking(move || {
-                let said = run_check(&program, &[String::from("--version")], "ollama");
+                let said = run_check(os.as_ref(), &program, &[String::from("--version")], "ollama");
                 version_in(&said.unwrap_or_else(|err| err))
             })
             .await
@@ -327,12 +334,12 @@ pub(crate) async fn ollama_status(app: AppCtx) -> Result<OllamaStatus, String> {
         }
         _ => None,
     };
-    let start = if os == "linux" && found.is_some() && Path::new(LINUX_SERVICE).exists() {
+    let start = if system == "linux" && found.is_some() && os.exists(Path::new(LINUX_SERVICE)) {
         vec![step("Start Ollama's service", "sudo systemctl start ollama")]
     } else {
         Vec::new()
     };
-    Ok(OllamaStatus { installed: found.map(|p| p.to_string_lossy().into_owned()), version, running: running.is_ok(), install, update, start, keep_alive, os })
+    Ok(OllamaStatus { installed: found.map(|p| p.to_string_lossy().into_owned()), version, running: running.is_ok(), install, update, start, keep_alive, os: system })
 }
 
 /// Starts Ollama, installed but not running, with the user's environment and the keep-alive chosen, and waits for it
@@ -353,28 +360,22 @@ pub(crate) async fn ollama_start(app: AppCtx) -> Result<OllamaStatus, String> {
     if version_of(&base).await.is_ok() {
         return ollama_status(app).await;
     }
-    let program = task::spawn_blocking(|| find_program("ollama", &ollama_paths()))
+    let os = crate::os::of(&app);
+    let looking = os.clone();
+    let program = task::spawn_blocking(move || find_program(looking.as_ref(), "ollama", &ollama_paths()))
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| String::from("Ollama isn't installed. Install it with the steps above first."))?;
     task::spawn_blocking(move || {
-        let mac_app = Path::new("/Applications/Ollama.app");
-        let mut command = if cfg!(target_os = "macos") && mac_app.exists() {
-            let mut open = create_command("open");
-            open.args(["-a", "Ollama"]);
-            open
+        let spec = if cfg!(target_os = "macos") && os.exists(Path::new("/Applications/Ollama.app")) {
+            crate::os::Spec::new("open").args(["-a", "Ollama"])
         } else {
-            let mut serve = create_command(&program.to_string_lossy());
-            serve.arg("serve").env("OLLAMA_KEEP_ALIVE", &keep_alive);
-            serve
+            crate::os::Spec::new(program.to_string_lossy()).arg("serve").env("OLLAMA_KEEP_ALIVE", &keep_alive)
         };
-        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         // In its own group, so it carries on when Task Proxy closes.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let mut child = command.spawn().map_err(|err| format!("Ollama couldn't be started: {err}"))?;
+        let mut started = os.start_blocking(&spec.own_group()).map_err(|err| format!("Ollama couldn't be started: {err}"))?;
         // (Waited for on a thread of its own, so it's never left a zombie)
-        std::thread::spawn(move || child.wait());
+        std::thread::spawn(move || started.process.wait());
         Ok::<_, String>(())
     })
     .await
@@ -768,7 +769,8 @@ pub(crate) async fn ollama_catalog(app: AppCtx) -> Result<CatalogView, String> {
         return Ok(CatalogView { models: with_fit(catalog::built_in(), &shown.computer), computer: shown.computer, note: None });
     }
     let (models, note) = catalog::catalog(&app).await;
-    let computer = task::spawn_blocking(fit::read_computer).await.map_err(|err| err.to_string())?;
+    let os = crate::os::of(&app);
+    let computer = task::spawn_blocking(move || fit::Computer::from(os.hardware())).await.map_err(|err| err.to_string())?;
     Ok(CatalogView { models: with_fit(models, &computer), computer, note })
 }
 
@@ -970,6 +972,24 @@ pub(crate) mod tests {
         assert!(ollama_pulls(app).unwrap().is_empty());
         assert!(host.events.lock().unwrap().iter().any(|e| e.0 == "ollama-pull" && e.1["cancelled"] == true));
         drop(listener);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_tests_ollama_is_never_the_computers_and_one_installed_but_not_running_says_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        assert_eq!(app.state::<OllamaState>().base(), PLAYED_BASE);
+        let played = crate::os::play(&app);
+        played.program("/usr/local/bin/ollama", |mut call| {
+            call.print("Warning: could not connect to a running Ollama instance\nWarning: client version is 0.12.3\n");
+            0
+        });
+        let status = ollama_status(app).await.unwrap();
+        assert!(!status.running);
+        assert_eq!(status.installed.as_deref(), Some("/usr/local/bin/ollama"));
+        assert_eq!(status.version.as_deref(), Some("0.12.3"));
+        assert_eq!(played.calls()[0].args, ["--version"]);
     }
 
     #[tokio::test]

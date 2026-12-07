@@ -167,10 +167,16 @@ async fn load_model(app_handle: AppCtx, shared_state: SharedEmojiState) -> Resul
             .map(|entry| entry.description.clone())
             .collect::<Vec<_>>()
     };
-    let cache_dir = app_handle
-        .data_dir()
-        .map_err(|e| e.to_string())
-        .map(|dir| dir.join("fastembed"));
+    // The model is downloaded from Hugging Face the first time, which a test's computer can't reach: there, search
+    // matches names only.
+    let cache_dir = if crate::os::played_by_default() {
+        Err(String::from("A test's computer has no network to download the model from."))
+    } else {
+        app_handle
+            .data_dir()
+            .map_err(|e| e.to_string())
+            .map(|dir| dir.join("fastembed"))
+    };
     let built = match cache_dir {
         Ok(cache_dir) => task::spawn_blocking(move || build_emoji_index(descriptions, cache_dir))
             .await
@@ -285,6 +291,19 @@ mod tests {
     fn keyword_search_prefers_whole_words_then_word_starts() {
         let list = entries(&["scarf", "carpentry_saw", "car"]);
         assert_eq!(found(&list, "car"), vec!["car", "carpentry_saw", "scarf"]);
+    }
+
+    #[tokio::test]
+    async fn a_tests_computer_never_downloads_the_model_and_searches_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let state: SharedEmojiState = Default::default();
+        let keys = vec![String::from("heart"), String::from("broken_heart")];
+        let error = init_emoji_search(app.clone(), keys, &state).await.unwrap_err();
+        assert!(error.contains("no network"), "{error}");
+        assert!(!dir.path().join("fastembed").exists(), "nothing was downloaded");
+        let found = search_emojis(app, String::from("heart"), &state).await.unwrap();
+        assert_eq!(found[0]["emoji"], "heart");
     }
 
     #[test]

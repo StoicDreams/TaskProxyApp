@@ -65,7 +65,7 @@ pub async fn icon_definition(app: &AppCtx, name: &str) -> Result<String, String>
     if let Some((text, false)) = &kept {
         return Ok(text.clone());
     }
-    match fetch(name).await {
+    match fetch(crate::os::of(app).as_ref(), name).await {
         Ok(text) => {
             if let Ok(path) = kept_path(app, name) {
                 // (Kept for next time: a copy that can't be written is read again then)
@@ -103,7 +103,7 @@ async fn icon_list_online(app: &AppCtx) -> Result<Vec<(String, String)>, String>
         .is_some_and(|age| age <= Duration::from_secs(24 * 60 * 60));
     let text = match (&kept, fresh) {
         (Some(text), true) => text.clone(),
-        _ => match crate::plugins::catalog::download_limited(&format!("{ROOT}all.json"), 4 * 1024 * 1024).await {
+        _ => match crate::plugins::catalog::download_limited(crate::os::of(app).as_ref(), &format!("{ROOT}all.json"), 4 * 1024 * 1024).await {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|_| String::from("The icon list isn't text."))?;
                 let _ = crate::common::write_atomic(&path, text.as_bytes());
@@ -127,8 +127,8 @@ fn list_of(text: &str) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-async fn fetch(name: &str) -> Result<String, String> {
-    let bytes = crate::plugins::catalog::download_limited(&format!("{ROOT}{name}.webui"), MOST).await?;
+async fn fetch(os: &dyn crate::os::Os, name: &str) -> Result<String, String> {
+    let bytes = crate::plugins::catalog::download_limited(os, &format!("{ROOT}{name}.webui"), MOST).await?;
     let text = String::from_utf8(bytes).map_err(|_| format!("Icon {name} isn't text."))?.replace('\r', "");
     if is_definition(&text) { Ok(text) } else { Err(format!("Icon {name} isn't on the CDN.")) }
 }
@@ -177,6 +177,19 @@ mod tests {
         let list = list_of(r#"[{"name":"anchor","tags":"ship"},{"name":"../x"},{"name":"bell"}]"#).unwrap();
         assert_eq!(list, vec![(String::from("anchor"), String::from("ship")), (String::from("bell"), String::new())]);
         assert!(list_of("not json").is_err());
+    }
+
+    #[tokio::test]
+    async fn an_icon_newer_than_the_app_is_read_from_the_cdn_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        let played = crate::os::play(&app);
+        played.answer(&format!("{ROOT}zz-from-cdn.webui"), 200, "WEBUI-ICON-CDN\r\nM0 0L1 1");
+        assert_eq!(icon_definition(&app, "zz-from-cdn").await.unwrap(), "WEBUI-ICON-CDN\nM0 0L1 1");
+        assert!(kept_path(&app, "zz-from-cdn").unwrap().exists());
+        // One that isn't on the CDN is an error, never a request anywhere else
+        assert!(icon_definition(&app, "zz-nowhere").await.is_err());
+        assert!(played.asked().iter().all(|asked| asked.url.starts_with(ROOT)));
     }
 
     #[tokio::test]

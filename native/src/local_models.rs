@@ -95,9 +95,9 @@ pub fn computer_line(computer: &Value) -> String {
 
 /// When a loaded model is unloaded, from `/api/ps`' `expires_at`, in this computer's time.
 pub fn unloads_at(expires: &str) -> Option<String> {
-    let at = chrono::DateTime::parse_from_rfc3339(expires).ok()?.with_timezone(&chrono::Local);
+    let at = crate::clock::local(&chrono::DateTime::parse_from_rfc3339(expires).ok()?);
     // (Kept until Ollama stops, it says a time hundreds of years away)
-    if at.signed_duration_since(chrono::Local::now()).num_days() > 365 {
+    if at.signed_duration_since(crate::clock::now()).num_days() > 365 {
         return Some(String::from("Stays loaded until Ollama stops"));
     }
     Some(format!("Unloads at {}", at.format("%H:%M")))
@@ -692,7 +692,7 @@ mod tests {
 
     fn app() -> (AppCtx, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         // (Whatever a screen asks is answered made up: no test reaches this computer's Ollama)
         taskproxy::shell_view::testing::show_ollama(&app, json!({ "installed": true, "running": true, "version": "0.13.1" })).unwrap();
         (app, dir)
@@ -720,6 +720,11 @@ mod tests {
         assert_eq!(list_words(&["commit messages", "reviews", "page drafts"]), "commit messages, reviews and page drafts");
         assert_eq!(unloads_at("2999-01-01T00:00:00Z").as_deref(), Some("Stays loaded until Ollama stops"));
         assert!(unloads_at("soon").is_none());
+        // In this computer's time zone (here, the one the test sets)
+        crate::clock::set_zone(chrono::FixedOffset::east_opt(3 * 3600 + 1800).unwrap());
+        let soon = chrono::Utc::now() + chrono::Duration::hours(1);
+        let shown = soon.with_timezone(&chrono::FixedOffset::east_opt(3 * 3600 + 1800).unwrap()).format("%H:%M").to_string();
+        assert_eq!(unloads_at(&soon.to_rfc3339()), Some(format!("Unloads at {shown}")));
     }
 
     #[test]

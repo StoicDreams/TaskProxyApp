@@ -1050,8 +1050,10 @@ mod tests {
         .unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().join("data")),
-            crate::host::NativeHost::default(),
+            crate::host::TestHost::default(),
         );
+        // (PowerShell played: the script file, run in its project's folder with its values)
+        let runs = crate::testing::play_pwsh(&app, |_, _| 0);
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(
             &app,
@@ -1095,16 +1097,12 @@ mod tests {
         f.trust_and_run(&id, &[]);
         f.trust = None;
         wait(&mut f, &|f| f.started.is_some());
-        // The script makes the file before it writes to it, so wait for what it wrote, not for the file
-        let wrote = || {
-            std::fs::read_to_string(root.join("ran.txt"))
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default()
-        };
         let started = tokio::time::Instant::now();
-        while wrote() != "Hi Erik" && started.elapsed() < Duration::from_secs(20) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        while runs.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(wrote(), "Hi Erik");
+        let ran = runs.lock().unwrap().first().cloned().expect("the script ran");
+        assert!(ran.script.contains("Set-Content -Path ran.txt"), "{ran:?}");
+        assert_eq!((ran.param("Name"), ran.cwd.as_path()), (Some("Erik"), root.as_path()));
     }
 }

@@ -358,7 +358,7 @@ mod tests {
     async fn app() -> (AppCtx, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("repo")).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::NativeHost::default());
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
         let args = Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap();
         taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", args).await.unwrap();

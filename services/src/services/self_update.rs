@@ -100,46 +100,70 @@ pub fn verify(data: &[u8], signature: &str, public_key: &str) -> Result<(), Stri
         .map_err(|_| String::from("The update's signature doesn't match, so it wasn't installed."))
 }
 
-/// Asks `endpoint` for a release of `platform` newer than `current`.
+/// How much a manifest of releases may be.
+const MANIFEST_MOST: usize = 1024 * 1024;
+
+/// Asks `endpoint` for a release of `platform` newer than `current`, through this computer (`os::process`: in tests
+/// and recordings a played one with no network).
 pub async fn check(endpoint: &str, platform: &str, current: &str) -> Result<Option<Offer>, String> {
-    crate::common::use_tls();
-    let response = reqwest::Client::new()
-        .get(endpoint)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(30))
-        .send()
+    check_with(crate::os::process().as_ref(), endpoint, platform, current).await
+}
+
+/// `check`, through `os`.
+pub async fn check_with(
+    os: &dyn crate::os::Os,
+    endpoint: &str,
+    platform: &str,
+    current: &str,
+) -> Result<Option<Offer>, String> {
+    let answer = os
+        .http_get(crate::os::HttpGet {
+            url: endpoint.to_string(),
+            headers: vec![(String::from("Accept"), String::from("application/json"))],
+            most: MANIFEST_MOST,
+            https_only: false,
+            timeout: Duration::from_secs(30),
+        })
         .await
-        .and_then(|response| response.error_for_status())
         .map_err(|err| format!("Updates couldn't be checked: {err}"))?;
-    let body = response
-        .bytes()
-        .await
-        .map_err(|err| format!("Updates couldn't be checked: {err}"))?;
-    read_manifest(&body, platform, current)
+    if !answer.is_success() {
+        return Err(format!("Updates couldn't be checked: the server answered {}.", answer.status));
+    }
+    read_manifest(&answer.body, platform, current)
 }
 
 /// Downloads the offer, and checks it was signed with `public_key`.
 pub async fn download(offer: &Offer, public_key: &str) -> Result<Vec<u8>, String> {
-    crate::common::use_tls();
-    let mut response = reqwest::Client::new()
-        .get(&offer.url)
-        .send()
+    download_with(crate::os::process().as_ref(), offer, public_key).await
+}
+
+/// `download`, through `os`.
+pub async fn download_with(
+    os: &dyn crate::os::Os,
+    offer: &Offer,
+    public_key: &str,
+) -> Result<Vec<u8>, String> {
+    let answer = os
+        .http_get(crate::os::HttpGet {
+            url: offer.url.clone(),
+            headers: Vec::new(),
+            most: MOST,
+            https_only: false,
+            timeout: Duration::from_secs(30 * 60),
+        })
         .await
-        .and_then(|response| response.error_for_status())
-        .map_err(|err| format!("The update couldn't be downloaded: {err}"))?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| format!("The update couldn't be downloaded: {err}"))?
-    {
-        if bytes.len() + chunk.len() > MOST {
-            return Err(String::from("The update is larger than an update can be."));
-        }
-        bytes.extend_from_slice(&chunk);
+        .map_err(|err| {
+            if err.contains("larger than") {
+                String::from("The update is larger than an update can be.")
+            } else {
+                format!("The update couldn't be downloaded: {err}")
+            }
+        })?;
+    if !answer.is_success() {
+        return Err(format!("The update couldn't be downloaded: the server answered {}.", answer.status));
     }
-    verify(&bytes, &offer.signature, public_key)?;
-    Ok(bytes)
+    verify(&answer.body, &offer.signature, public_key)?;
+    Ok(answer.body)
 }
 
 /// Replaces the AppImage at `path` with `bytes`, keeping it runnable. The new file is written beside it and moved
@@ -300,6 +324,27 @@ mod tests {
                 .contains("doesn't match")
         );
         assert!(verify(SIGNED, "not base64!", KEY).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_update_is_checked_and_downloaded_through_the_computer_never_reaching_the_cdn_in_a_test() {
+        let played = crate::os::Played::new();
+        let url = "https://cdn.example/native.AppImage";
+        played
+            .answer(UPDATE_ENDPOINT, 200, manifest("2.4.0", url))
+            .answer(url, 200, SIGNED);
+        let offer = check_with(&played, UPDATE_ENDPOINT, "linux-x86_64", "2.3.9")
+            .await
+            .unwrap()
+            .unwrap();
+        let offer = Offer { signature: SIGNATURE.into(), ..offer };
+        assert_eq!(download_with(&played, &offer, KEY).await.unwrap(), SIGNED);
+        assert_eq!(played.asked()[0].headers, [("Accept".into(), "application/json".into())]);
+        // A test's own computer has no network, so the CDN is never asked
+        assert!(check(UPDATE_ENDPOINT, "linux-x86_64", "2.3.9").await.unwrap_err().contains("no network"));
+        let gone = crate::os::Played::new();
+        gone.answer(url, 404, "");
+        assert!(download_with(&gone, &offer, KEY).await.unwrap_err().contains("404"));
     }
 
     #[test]
