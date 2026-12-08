@@ -9,11 +9,11 @@
         - **Revert**: Click the arrow below the pencil to put the segment back as the page is saved and close the editor. It is only on while the segment has changes, which a mark beside the segment shows.
         - **Delete**: Click **Delete** in the editor. **Undo Delete** above the page puts it back where it was, and **Revert** in the top bar brings it back until the page is saved.
         - **Add**: Click **Add** in the top bar to add a segment at the top, or in the bottom bar to add one at the end. **Add Below** in a segment's editor adds one right after it. A new segment opens ready to type in.
-        - **Move**: Click **Move Up** or **Move Down** in a segment's editor, drag a segment by its pencil, or focus the pencil and press Alt+Up or Alt+Down.
+        - **Move**: Click **Move Up** or **Move Down** in a segment's editor, drag a segment by its pencil, or focus the pencil and press {key:list.moveUp} or {key:list.moveDown}.
         - **Duplicate, Split and Merge**: **Duplicate** adds a copy after the segment. **Split** cuts it in two where the caret is. **Merge Down** joins the next segment into it.
         - **Segment menu**: Right-click a segment's pencil to add a segment above or below it, duplicate, move, merge or delete it without opening its editor.
         - **Title**: Click the page title at the top of the window to change the title and subtitle.
-        - **Save**: Press Ctrl+S (Cmd+S on a Mac), or click **Save** in the top or bottom bar. It is only on while the page has changes. Closing a segment's editor does not save the page.
+        - **Save**: Press {key:save}, or click **Save** in the top or bottom bar. It is only on while the page has changes. Closing a segment's editor does not save the page.
         - **Unsaved changes**: Changes are kept until you save or revert them, even when you leave the page or close Task Proxy. Following a link away asks whether to save them first. **Revert** beside **Save** discards them all.
         - **Write with AI**: With AI on for pages (Settings, **AI**), **Write with AI** in the top bar rewrites the whole page from what you ask, and the one in a segment's editor writes that segment. Check the draft, then save or revert it.
         - **Export**: Choose **Export** in the top bar to save the page as a file, or copy it, as a PDF, a web page (HTML), Markdown without Task Proxy's components, the page's own Web UI Markdown file, or plain text. A copied PDF pastes as a file; copied HTML pastes formatted. Variables are exported as their `{NAME}`, never their values.
@@ -41,20 +41,22 @@
     <webui-button slot="tabs">Markdown</webui-button>
     <webui-content slot="content" nodetach>
         <webui-page-segment>
-        Segments are written in markdown. Leave a blank line between paragraphs, lists, and code blocks.
+        Segments are written in markdown. Each line shows as a line of its own, as Web UI's pages show them; leave a blank line between paragraphs, lists, tables and code blocks.
 
         | Write | To get |
         | --- | --- |
         | `**bold**` or `__bold__` | **bold** |
         | `*italic*` or `_italic_` | *italic* |
+        | `***both***` | ***both*** |
         | `~~struck out~~` | ~~struck out~~ |
         | `` `code` `` | `code` |
-        | `[Task Proxy](https://www.taskproxy.com)` | a link |
-        | `![Logo](https://example.com/logo.png "A title")` | an image, with an optional title |
-        | `:rocket:` | :rocket: an emoji, by name |
+        | `[Task Proxy](https://www.taskproxy.com)` | [Task Proxy](https://www.taskproxy.com) |
+        | `<https://www.taskproxy.com>` | <https://www.taskproxy.com> |
+        | `:rocket:` | :rocket: (an emoji, by name) |
         | `\*not italic\*` | \*not italic\* |
+        | `line<br>break` | line<br>break |
 
-        **Headings** start with one to six `#` and a space. Give each heading its own segment by choosing **h1** to **h6**, so the page keeps its outline.
+        **Headings** start with one to six `#` and a space (the smallest shown here, so this help keeps its outline).
 
         ```md:Headings
         # Page heading
@@ -62,26 +64,49 @@
         ### Subsection
         ```
 
-        **Lists** start with `-` or `*` for bullets, or a number and a period. Indent an item to nest it.
+        Shows as:
+
+        ### Subsection
+
+        **Lists** start with `-`, `*` or `+` for bullets, or a number and a period. Indent an item two spaces to nest it. `[ ]` and `[x]` after the bullet make a task, shown as a box.
 
         ```md:Lists
         - Install the tools
           - Node.js
           - PowerShell
-        - Clone the repo
+        - [x] Clone the repo
+        - [ ] Build it
 
         1. Build
         2. Test
         3. Release
         ```
 
-        **Quotes** start with `>`, and a line of `---` draws a line across the segment.
+        Shows as:
+
+        - Install the tools
+          - Node.js
+          - PowerShell
+        - [x] Clone the repo
+        - [ ] Build it
+
+        1. Build
+        2. Test
+        3. Release
+
+        **Quotes** start with `>`. A line of `---`, `***` or `___` draws a line across the segment.
 
         ```md:Quotes and lines
         > Commit early, commit often.
 
         ---
         ```
+
+        Shows as:
+
+        > Commit early, commit often.
+
+        ---
 
         **Callouts** are quotes whose first line is `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]`, as GitHub shows them.
 
@@ -90,7 +115,48 @@
         > Pushing to main releases.
         ```
 
+        Shows as:
+
+        > [!WARNING]
+        > Pushing to main releases.
+
+        **Tables** use `|` between cells, with a line of dashes under the header. A colon in that line aligns its column: `:---` left, `:---:` centred, `---:` right.
+
+        ```md:Tables
+        | Environment | Url | Servers |
+        | --- | --- | ---: |
+        | Dev | https://dev.example.com | 1 |
+        | Prod | https://example.com | 4 |
+        ```
+
+        Shows as:
+
+        | Environment | Url | Servers |
+        | --- | --- | ---: |
+        | Dev | https://dev.example.com | 1 |
+        | Prod | https://example.com | 4 |
+
+        **Code blocks** start and end with three backticks (or `~~~`). Name the language after the opening backticks to color the code, and add a colon and a title to name the block. Every code block has a copy button; PowerShell blocks run (see **Scripts & Variables**).
+
+        ````md:Code blocks
+        ```json:appsettings.json
+        { "logging": "debug" }
+        ```
+        ````
+
+        Shows as:
+
+        ```json:appsettings.json
+        { "logging": "debug" }
+        ```
+
+        **Pictures and videos** on a line of their own show in the page: `![Chart](../media/chart.png)`. See **Editing Pages** for pasting, sizes, posters and galleries. A picture inside a sentence shows its name.
+
+        **Comments** (`<!-- like this -->`) don't show, and other HTML tags show only the text inside them (see **HTML & Components**).
+
         **Tabs** show parts of a segment one at a time. Each tab starts with a `<!-- tab: Name -->` line, between `<!-- tabs -->` and `<!-- /tabs -->` (`<!-- tabs: side -->` puts the tabs down the side). A tab with `(os: windows)`, `(os: macos)` or `(os: linux)` after its name opens on that computer, and the tab you choose is kept for the page. Code in a tab runs as any other.
+
+        Tabs, inputs and included files show in pages, so their examples here are code only.
 
         ```md:Tabs
         <!-- tabs -->
@@ -101,16 +167,6 @@
         <!-- /tabs -->
         ```
 
-        **Inputs** set a page variable where it's used, so a page reads as steps: fill this in, then run that. The value is the variable the **Variables** tool shows under **Page**, and the page's scripts get it as `$Episode`. `kind` is `text` (the default), `message` (several lines), `choice` with `options: a, b, c`, or `file` with `filter: *.ps1` (a file of the project).
-
-        ~~~md:Inputs
-        ```taskproxy-input
-        variable: Episode
-        label: Episode
-        kind: text
-        ```
-        ~~~
-
         **Including another file** shows a markdown file's content in its place, so shared steps are written once: a file of the project (from the page's own file, as `../../docs/steps.md`), or one of Web UI's documents at `https://cdn.myfi.ws/d/`.
 
         ~~~md:Including a file
@@ -118,32 +174,15 @@
         src: ../../docs/steps.md
         ```
         ~~~
-
-        **Tables** use `|` between cells, with a line of dashes under the header.
-
-        ```md:Tables
-        | Environment | Url |
-        | --- | --- |
-        | Dev | https://dev.example.com |
-        | Prod | https://example.com |
-        ```
-
-        **Code blocks** start and end with three backticks. Name the language after the opening backticks to color the code, and add a colon and a label to title the block. Every code block has a copy button.
-
-        ````md:Code blocks
-        ```json:appsettings.json
-        { "logging": "debug" }
-        ```
-        ````
         </webui-page-segment>
     </webui-content>
 
     <webui-button slot="tabs">Scripts & Variables</webui-button>
     <webui-content slot="content" nodetach>
         <webui-page-segment>
-        A code block in `powershell`, `pwsh`, or `ps1` gets a run button. Scripts run in your project's folder, and their output shows in the Terminals drawer. The first time you run a project's scripts, Task Proxy asks whether you trust the project.
+        A code block in `powershell`, `pwsh`, `ps1` or `ps` gets a run button. Scripts run in your project's folder, and their output shows in Terminals. The first time you run a project's scripts, Task Proxy asks whether you trust the project.
 
-        Name the step in the line just above the block, since the run button takes its name from that line.
+        The run takes its name from the block's title (`pwsh:Install the tools`), or else from the line just above the block.
 
         ````md:A step with a script
         Install the tools
@@ -153,7 +192,7 @@
         ```
         ````
 
-        **Variables in scripts**: Give a variable a default with `$Name = 'value'`. When a variable named `Name` has a value in the Page, Project, or Global scope, Task Proxy puts that value in its place before the script runs. The code block shows the value it will use, and long values are partly hidden.
+        **Variables in scripts**: Give a variable a default with `$Name = 'value'`. When a variable named `Name` has a value in the Page, Project, or Global scope, Task Proxy puts that value in its place before the script runs. The code block shows the value it will use, with values longer than six characters partly hidden.
 
         ```pwsh:Variables in a script
         $Branch = 'main'
@@ -163,33 +202,39 @@
 
         **Variables in text**: Write a variable's name in capitals with underscores, inside curly braces, to show its value in the page. For example, `{MY_VARIABLE}` shows the value of `my_variable`.
 
-        **Asking for values**: An input bound to a name with `data-bind` makes a Page variable, which scripts on the page can use. Text typed into this input replaces the default in `$Version = '1.0.0'`:
+        **Asking for values**: An input sets a Page variable where the page uses it, so a page reads as steps: fill this in, then run that. Text typed into this input replaces the default in `$Version = '1.0.0'`. `kind` is `text` (the default), `message` (several lines), `choice` with `options: a, b, c`, or `file` with `filter: *.ps1` (a file of the project). The **Variables** tool shows the value under **Page**.
 
-        ```html:An input for a script
-        <webui-input-text label="Version" data-bind="Version"></webui-input-text>
+        ~~~md:An input for a script
+        ```taskproxy-input
+        variable: Version
+        label: Version
+        kind: text
         ```
+        ~~~
 
-        Use the Variables drawer to manage Project and Global variables, and environments for different sets of values.
+        Use the **Variables** tool to manage Project and Global variables, and environments for different sets of values.
         </webui-page-segment>
     </webui-content>
 
     <webui-button slot="tabs">HTML & Components</webui-button>
     <webui-content slot="content" nodetach>
         <webui-page-segment>
-        Segments can hold HTML, including the Web UI components below, mixed with markdown. Put a blank line between a component's tags and markdown inside it.
+        Pages can come from any project you open, so Task Proxy never runs what a page holds: no scripts, styles, frames or events. These Web UI elements show as they do on the web, with markdown inside them (leave a blank line between an element's tags and the markdown in it):
 
-        ```html:A component holding markdown
-        <webui-alert show variant="warning">
+        - `<webui-alert variant="warning">`: a message in its colour (`info`, `success`, `warning` or `danger`).
+        - `<webui-quote theme="primary">`: a quote beside a bar of its colour.
+        - `<webui-tabs>`: tabs, each a `<webui-button slot="tabs">` naming it and the `<webui-content slot="content">` after it.
+        - `<webui-content src="...">`: one of Web UI's shared documents, read in its place.
+
+        ```html:A message holding markdown
+        <webui-alert variant="warning">
 
         Run **Build** before **Release**.
 
         </webui-alert>
         ```
 
-        Pages can come from any project you open, so Task Proxy removes scripts, styles, frames, and event attributes such as `onclick` before showing them.
-
-        Choose a component to see how to use it, with live examples you can copy.
+        Any other tag shows only the text inside it, `<br>` a line break and `<img>` its `alt` text. Web UI's other components (inputs, buttons, data tables) aren't drawn by Task Proxy; use markdown, a `taskproxy-input` block for a value, and a PowerShell block for an action.
         </webui-page-segment>
-        <webui-components nohash exclude="app-template webui-alerts webui-app webui-app-config webui-components webui-data-loader webui-dialogs webui-drawer webui-feedback webui-myfi-dev-settings webui-myfi-info webui-myfi-storage-consent webui-nav webui-nav-group webui-openapi webui-page-footer webui-page-help webui-page-not-found webui-page-requires webui-poweredby webui-restrict-to-role webui-site-settings webui-standard-methods webui-stoic-dreams-logo webui-stoic-social-links"></webui-components>
     </webui-content>
 </webui-tabs>

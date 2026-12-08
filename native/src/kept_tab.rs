@@ -42,7 +42,7 @@ impl KeptTab {
         }
         let args = json!({ "id": id, "patch": { "set": { self.key: name } }, "screen": "native-tabs" });
         let app = app.clone();
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }

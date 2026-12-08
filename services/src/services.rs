@@ -22,6 +22,7 @@ pub(crate) mod page_import;
 pub mod page_media;
 pub mod logs;
 pub mod log_reports;
+pub mod parts;
 pub mod web_media;
 pub(crate) mod page_scripts;
 pub mod performance;
@@ -36,7 +37,7 @@ pub mod self_update;
 pub(crate) mod shared_data;
 pub(crate) mod task_manager;
 pub(crate) mod terminal_controller;
-pub(crate) mod updates;
+pub mod updates;
 pub mod web_icons;
 
 pub(crate) use emojis::*;

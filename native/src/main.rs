@@ -16,6 +16,7 @@ mod ai_instructions;
 mod ai_presets;
 mod ai_settings;
 mod kept_tab;
+mod keys;
 mod assets;
 mod code_block;
 mod core;
@@ -43,6 +44,7 @@ mod page_manage;
 mod page_media;
 mod notifications;
 mod pages;
+mod parts;
 mod run_on;
 mod saver_art;
 mod screen_saver;
@@ -130,7 +132,14 @@ fn main() {
         crash_log::install(dir);
     }
     // One copy at a time: a copy started while one runs shows that one's window instead.
-    let listener = match dir.as_deref().map(single::claim) {
+    // (A copy started by an update's restart waits for the copy it replaces to end)
+    let replacing = std::env::var_os(single::REPLACES).is_some();
+    if replacing {
+        // SAFETY: the process's one thread so far; nothing else reads the environment yet
+        unsafe { std::env::remove_var(single::REPLACES) };
+    }
+    let claim = |dir: &std::path::Path| if replacing { single::claim_replacing(dir, std::time::Duration::from_secs(60)) } else { single::claim(dir) };
+    let listener = match dir.as_deref().map(claim) {
         Ok(single::Claim::Other) => return,
         Ok(single::Claim::First(listener)) => listener,
         Err(_) => None,

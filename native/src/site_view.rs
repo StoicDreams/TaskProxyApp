@@ -225,6 +225,24 @@ impl Sites {
         }
     }
 
+    /// A document the web view shows itself, such as a PDF from the local file server, `height` tall, with no
+    /// address bar: its own viewer, as a browser shows one.
+    pub fn document_ui(&mut self, ui: &mut Ui, key: &str, url: &str, height: f32, data: &str) {
+        self.take_events();
+        let width = ui.available_width();
+        let rect = ui.allocate(vec2(width, height));
+        let bg = ui.theme().code_bg;
+        ui.paint_rect(rect, bg, 0.0);
+        let shown = rect.intersect(&ui.clip_rect());
+        if crate::remote_screens::is_remote() {
+            remote_note(ui, rect);
+        } else if !web_view_ready(ui, rect) {
+            // (A note says why, where it would go)
+        } else if (shown.height() - rect.height()).abs() < 0.5 && shown.width() > 1.0 {
+            self.want(Request { key: key.to_string(), content: Content::Url(url.to_string()), rect, data: data.to_string() });
+        }
+    }
+
     /// Asks for a web view, in place of one asked for already under its key (a frame drawn again before the window
     /// took them).
     fn want(&mut self, request: Request) {

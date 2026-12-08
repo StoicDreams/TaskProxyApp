@@ -186,13 +186,15 @@ impl NavManager {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        // (The keymap's actions, as bound now, for drawing on its own too)
+        crate::keys::apply(ui, &self.app);
         self.load(false);
         if self.project.is_none() {
             ui.wrapped_label("Open a project to manage its navigation.");
             return;
         }
         // Ctrl+S (Cmd+S on macOS) saves, as Save does
-        if ui.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S) && self.changed() {
+        if self.changed() && ui.action("save") {
             self.save();
         }
         self.delete_ui(ui);
@@ -294,9 +296,8 @@ impl NavManager {
                 }
             }
             if chosen && r.has_focus {
-                let alt = fabric_ui::Modifiers { alt: true, ..fabric_ui::Modifiers::NONE };
-                for (key, up) in [(fabric_ui::Key::Up, true), (fabric_ui::Key::Down, false)] {
-                    if ui.shortcut(alt, key)
+                for (id, up) in [("list.moveUp", true), ("list.moveDown", false)] {
+                    if ui.action(id)
                         && let Some(now) = shift(&mut self.nav, &here, up)
                     {
                         self.chosen = Some(now);

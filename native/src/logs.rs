@@ -296,7 +296,8 @@ impl Logs {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        taskproxy::app::spawn(async move {
+        let ordered = name.starts_with("patch_");
+        crate::ui::spawn_command(ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -768,6 +769,14 @@ impl Logs {
         ui.weak("An indexed source is read from its start into an index on this computer, then as it's written while the project is open.");
     }
 
+    /// Shows the Search and Reports tab searching for `search` (a part's entries, from Parts).
+    pub fn show_search(&mut self, search: &str) {
+        self.tab = 1;
+        self.kept.keep(&self.app, TABS[1]);
+        self.search.query = Query { search: search.to_string(), ..Default::default() };
+        self.search.narrowed = None;
+    }
+
     /// Opens the project's formats file in Files, writing one with an example first when there's none.
     fn edit_formats(&mut self) {
         let has_own = matches!(&self.formats, Some(Ok(got)) if got["project"].as_array().is_some_and(|f| !f.is_empty()));
@@ -817,6 +826,11 @@ impl Logs {
             }
         });
     }
+}
+
+/// What an index entry's row says (its time, short fields and first line), as the Search and Reports tab lists it.
+pub fn entry_summary(entry: &Value) -> String {
+    reports::summary(entry)
 }
 
 /// "Copied 1 line." or "Copied 3 lines."

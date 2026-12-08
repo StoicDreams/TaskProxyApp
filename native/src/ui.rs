@@ -47,3 +47,17 @@ pub fn close_on_signals(ui: std::sync::Arc<dyn UiSender>) {
 pub trait UiSender: Send + Sync {
     fn send(&self, message: UiMessage);
 }
+
+/// Runs a command's work on the app's runtime: in order with the others when it's a data patch (`patch_app_data`,
+/// `patch_project_data`, `ordered`), so two quick changes to one value land in the order made
+/// (`taskproxy::app::spawn_ordered`), else on its own.
+pub fn spawn_command<F>(ordered: bool, work: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if ordered {
+        taskproxy::app::spawn_ordered(work);
+    } else {
+        drop(taskproxy::app::spawn(work));
+    }
+}

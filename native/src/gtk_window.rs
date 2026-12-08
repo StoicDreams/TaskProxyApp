@@ -261,13 +261,16 @@ pub fn run(
     // The page is always the native one, with the side panel beside it.
     native_page.widget().set_visible(true);
     overlay.set_visible(true);
+    // Help detached into a borderless window of its own (`Shell::help_window_ui`), while the shell has it so
+    let help_window: Rc<RefCell<Option<HelpWindow>>> = Rc::default();
     let sync_views = Rc::new({
-        let (native_page, sync_terminals) = (native_page.clone(), sync_terminals.clone());
+        let (native_page, sync_terminals, shell, help_window) = (native_page.clone(), sync_terminals.clone(), shell.clone(), help_window.clone());
         move |from: Option<usize>, changed: bool| {
             sync_terminals(from, changed);
             if changed && from != Some(PAGE) {
                 native_page.redraw();
             }
+            sync_help(&shell, &help_window, &native_page, changed);
         }
     });
     // What the services, the page and the shell ask the window for.
@@ -334,7 +337,16 @@ pub fn run(
             glib::Propagation::Proceed
         });
     }
-    window.connect_is_active_notify(|window| crate::screen_saver::focus_changed(window.is_active()));
+    window.connect_is_active_notify({
+        let native_page = native_page.clone();
+        move |window| {
+            crate::screen_saver::focus_changed(window.is_active());
+            if window.is_active() {
+                crate::files::window_focused();
+                native_page.redraw();
+            }
+        }
+    });
 
     window.connect_delete_event({
         let (app, ui, shell) = (app.clone(), ui.clone(), shell.clone());
@@ -379,6 +391,105 @@ pub fn run(
     gtk::main();
     taskproxy::lifecycle::shutdown(&app);
     0
+}
+
+/// The detached Help window and the area drawing it.
+struct HelpWindow {
+    window: gtk::Window,
+    area: fabric_gtk::FabricArea,
+}
+
+/// Opens the detached Help window when the shell has help detached, and closes it when not. Open, it's drawn again
+/// after a frame of the app's with input (the page shown, so its help, may have changed). Borderless, sized from its
+/// corner and moved by its header through the system (`help_window_grab`), and kept above other windows where the
+/// system lets an app ask (X11); on Wayland the window menu's Keep Above Others does it.
+fn sync_help(shell: &Rc<RefCell<Shell>>, slot: &Rc<RefCell<Option<HelpWindow>>>, page: &fabric_gtk::FabricArea, changed: bool) {
+    let Ok((detached, size)) = shell.try_borrow().map(|s| (s.help_detached, s.help_window_size)) else { return };
+    let Ok(mut open) = slot.try_borrow_mut() else { return };
+    match (detached, open.is_some()) {
+        (true, false) => {
+            let area = match fabric_gtk::FabricArea::new({
+                let shell = shell.clone();
+                move |ui| {
+                    if let Ok(mut shell) = shell.try_borrow_mut() {
+                        shell.help_window_ui(ui);
+                    }
+                }
+            }) {
+                Ok(area) => area,
+                Err(err) => {
+                    eprintln!("Help's window can't be drawn: {err}");
+                    return;
+                }
+            };
+            let window = gtk::Window::new(gtk::WindowType::Toplevel);
+            window.set_title("Task Proxy Help");
+            window.set_decorated(false);
+            window.set_keep_above(true);
+            window.set_default_size(size.x.round() as i32, size.y.round() as i32);
+            window.add(area.widget());
+            // The header moves it and the corner sizes it, by the system, from the press itself
+            area.widget().connect_button_press_event({
+                let window = window.clone();
+                move |widget, event| {
+                    let (x, y) = event.position();
+                    let at = fabric_ui::vec2(x as f32, y as f32);
+                    let size = fabric_ui::vec2(widget.allocated_width() as f32, widget.allocated_height() as f32);
+                    let (rx, ry) = event.root();
+                    match (event.button(), crate::shell::help_window_grab(at, size)) {
+                        (1, Some(crate::shell::HelpGrab::Move)) => window.begin_move_drag(1, rx as i32, ry as i32, event.time()),
+                        (1, Some(crate::shell::HelpGrab::Resize)) => window.begin_resize_drag(gtk::gdk::WindowEdge::SouthEast, 1, rx as i32, ry as i32, event.time()),
+                        _ => return glib::Propagation::Proceed,
+                    }
+                    glib::Propagation::Stop
+                }
+            });
+            // Its size is kept with the app
+            window.connect_configure_event({
+                let shell = shell.clone();
+                move |window, _| {
+                    let (w, h) = window.size();
+                    if let Ok(mut shell) = shell.try_borrow_mut() {
+                        shell.help_window_size = fabric_ui::vec2(w as f32, h as f32);
+                    }
+                    false
+                }
+            });
+            // Closed by the system (its window menu): as Close
+            window.connect_delete_event({
+                let shell = shell.clone();
+                move |_, _| {
+                    if let Ok(mut shell) = shell.try_borrow_mut() {
+                        shell.close_help_window();
+                    }
+                    glib::Propagation::Proceed
+                }
+            });
+            // A frame of its own that changed something (Attach, Close) shows in the app's window
+            area.on_output({
+                let (page, this) = (page.clone(), area.downgrade());
+                move |_| {
+                    if this.upgrade().is_some_and(|a| a.last_frame_had_input()) {
+                        page.redraw();
+                    }
+                }
+            });
+            window.show_all();
+            *open = Some(HelpWindow { window, area });
+        }
+        (false, true) => {
+            if let Some(help) = open.take() {
+                // (Its delete handler finds help no longer detached, and changes nothing)
+                help.window.close();
+            }
+        }
+        (true, true) => {
+            if changed && let Some(help) = open.as_ref() {
+                help.area.redraw();
+            }
+        }
+        (false, false) => {}
+    }
 }
 
 /// Makes, places, shows and hides the isolated web views as the native page asked this frame (in `layer`, over the

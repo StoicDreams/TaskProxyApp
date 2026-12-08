@@ -21,6 +21,7 @@ fn kind(name: &str) -> Result<(&'static str, &'static str), String> {
         "md" => Ok(("md", "Markdown")),
         "txt" => Ok(("txt", "Text")),
         "csv" => Ok(("csv", "Comma-separated values")),
+        "json" => Ok(("json", "JSON")),
         _ => Err(format!("A page can't be exported as {name}.")),
     }
 }

@@ -554,7 +554,8 @@ impl PluginPage {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        taskproxy::app::spawn(async move {
+        let ordered = name.starts_with("patch_");
+        crate::ui::spawn_command(ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -1004,6 +1005,8 @@ impl PluginPage {
     /// Draws the page, with the plugin's settings (from `plugins`) when it isn't set up for this project. Returns
     /// what it asks of the shell.
     pub fn ui(&mut self, ui: &mut Ui, plugins: &mut crate::plugins::Plugins) -> Asks {
+        // (The keymap's actions, as bound now, for drawing on its own too)
+        crate::keys::apply(ui, &self.app);
         self.take_incoming();
         let mut runs = Vec::new();
         if self.side.is_some() && !self.is_side {
@@ -2094,7 +2097,11 @@ impl PluginPage {
         let mut order = self.reorders.get(path).filter(|o| { let mut a = (*o).clone(); let mut b = given.clone(); a.sort(); b.sort(); a == b }).cloned().unwrap_or_else(|| given.clone());
         let mut moved: Option<(usize, usize)> = None;
         let theme_now = ui.theme().clone();
-        let alt = fabric_ui::Modifiers { alt: true, ..fabric_ui::Modifiers::NONE };
+        // (The keys that move an item, as bound now)
+        let keys = match (ui.ctx().keymap.label("list.moveUp"), ui.ctx().keymap.label("list.moveDown")) {
+            (Some(up), Some(down)) => format!(", or press {up} or {down},"),
+            _ => String::new(),
+        };
         for (pos, id) in order.iter().enumerate() {
             let Some(item) = items.iter().find(|i| value_text(&i["id"]) == *id) else { continue };
             let label = item["children"].as_array().into_iter().flatten().find(|c| c["type"] == "text").and_then(|c| c["text"].as_str()).map(String::from).unwrap_or_else(|| id.clone());
@@ -2108,17 +2115,17 @@ impl PluginPage {
                 let g = ui.layout_text("⠿", theme_now.text_size * 1.2, None);
                 let ink = if r.hovered || r.has_focus { theme_now.accent } else { theme_now.text };
                 ui.paint_galley(vec2(rect.center().x - g.size.x / 2.0, rect.center().y - g.size.y / 2.0), &g, ink);
-                ui.access(&r, fabric_ui::Role::Button, &format!("{label}. Drag, or press Alt+Up or Alt+Down, to move it."));
-                ui.tooltip(&r, "Drag, or press Alt+Up or Alt+Down, to move");
+                ui.access(&r, fabric_ui::Role::Button, &format!("{label}. Drag{keys} to move it."));
+                ui.tooltip(&r, &format!("Drag{keys} to move"));
                 if self.refocus.as_deref() == Some(id.as_str()) {
                     self.refocus = None;
                     ui.ctx().request_focus(hid);
                 }
                 ui.drag_source(&r, Reordering(path.to_string(), pos));
                 if r.has_focus {
-                    if pos > 0 && ui.shortcut(alt, fabric_ui::Key::Up) {
+                    if pos > 0 && ui.action("list.moveUp") {
                         moved = Some((pos, pos - 1));
-                    } else if pos + 1 < order.len() && ui.shortcut(alt, fabric_ui::Key::Down) {
+                    } else if pos + 1 < order.len() && ui.action("list.moveDown") {
                         moved = Some((pos, pos + 1));
                     }
                 }

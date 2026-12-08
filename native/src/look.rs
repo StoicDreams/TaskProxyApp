@@ -150,6 +150,8 @@ thread_local! {
 
 /// Draws `ui`'s context with the app's theme from now on, when it changed.
 pub fn apply(ui: &mut Ui, app: &AppCtx) {
+    // (The app's key bindings, as they're kept: every area's keymap, a remote screen's too)
+    crate::keys::apply(ui, app);
     let name = taskproxy::shell_view::app_value(app, "session-theme");
     MARK.with(|m| m.set(mark_of(name.as_str().unwrap_or_default())));
     let mut wanted = theme(app);
@@ -166,7 +168,7 @@ pub fn apply(ui: &mut Ui, app: &AppCtx) {
 fn save(app: &AppCtx, key: &str, value: Value) {
     let app = app.clone();
     let key = key.to_string();
-    taskproxy::app::spawn(async move {
+    taskproxy::app::spawn_ordered(async move {
         let patch = json!({ "patch": { "set": { key: value } }, "screen": "native-look" });
         if let Ok(args) = taskproxy::commands::Args::new(patch) {
             let _ =

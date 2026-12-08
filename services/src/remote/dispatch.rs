@@ -430,6 +430,10 @@ mod tests {
         "logs_save_reports",
         "logs_index",
         "logs_find_file",
+        // A project's parts (a file of the project) and the commits touching a part's code.
+        "parts_list",
+        "parts_save",
+        "parts_commits",
         // Providers' names and models only.
         "ai_models_for_peers",
         "import_page_file",

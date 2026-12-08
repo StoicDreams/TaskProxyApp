@@ -126,6 +126,59 @@ thread_local! {
     static PARSED: RefCell<Parsed> = RefCell::new(HashMap::new());
 }
 
+/// `text` with each emoji shortcode (`:rocket:`) as its emoji, as Web UI's markdown and GitHub show them, except in
+/// code (fenced blocks and `code` spans). A name that isn't an emoji's stays as written.
+pub fn with_emoji(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(':') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<String> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let mark: String = trimmed.chars().take_while(|c| *c == '`' || *c == '~').collect();
+        if mark.len() >= 3 && mark.chars().all(|c| c == mark.chars().next().unwrap_or('`')) {
+            match &fence {
+                Some(open) if mark.starts_with(open.as_str()) && trimmed.trim_end().chars().all(|c| c == mark.chars().next().unwrap_or('`')) => fence = None,
+                Some(_) => {}
+                None => fence = Some(mark),
+            }
+            out.push_str(line);
+            continue;
+        }
+        if fence.is_some() {
+            out.push_str(line);
+            continue;
+        }
+        // Outside code spans, `:name:` becomes its emoji
+        let mut in_code = false;
+        let mut rest = line;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix('`') {
+                in_code = !in_code;
+                out.push('`');
+                rest = after;
+                continue;
+            }
+            if !in_code
+                && let Some(after) = rest.strip_prefix(':')
+                && let Some(end) = after.find(':')
+                && end > 0
+                && after[..end].chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+                && let Some(emoji) = taskproxy::shell_view::emoji(&after[..end])
+            {
+                out.push_str(emoji);
+                rest = &after[end + 1..];
+                continue;
+            }
+            let c = rest.chars().next().unwrap_or_default();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// `text`'s markdown blocks, read once for it as `reading` says.
 fn parsed(text: &str, reading: Reading) -> std::rc::Rc<Vec<fabric_ui::widgets::MarkdownBlock>> {
     use std::hash::{Hash, Hasher};
@@ -148,7 +201,7 @@ fn parsed(text: &str, reading: Reading) -> std::rc::Rc<Vec<fabric_ui::widgets::M
         };
         let line_breaks = if reading.joined { fabric_ui::widgets::LineBreaks::Joined } else { fabric_ui::widgets::LineBreaks::Paragraphs };
         let options = fabric_ui::widgets::MarkdownOptions { links, line_breaks, front_matter: reading.front_matter };
-        let blocks = std::rc::Rc::new(fabric_ui::widgets::markdown_blocks(text, &options));
+        let blocks = std::rc::Rc::new(fabric_ui::widgets::markdown_blocks(&with_emoji(text), &options));
         #[cfg(test)]
         MARKDOWN_READ.with(|n| n.set(n.get() + 1));
         kept.insert(key, (text.to_string(), blocks.clone()));
@@ -204,17 +257,18 @@ fn web_style(ui: &Ui, front_matter: bool) -> fabric_ui::widgets::MarkdownStyle {
 struct CodeBlocks;
 
 impl fabric_ui::widgets::MarkdownHooks for CodeBlocks {
-    fn code_block(&mut self, ui: &mut Ui, language: &str, code: &str) -> bool {
-        code_ui(ui, language, code);
+    fn code_block(&mut self, ui: &mut Ui, language: &str, title: &str, code: &str) -> bool {
+        code_ui(ui, language, title, code);
         true
     }
 }
 
-/// A code block of `language` as pages draw one, with Copy and no Run: a bar in the info colour with Copy and the
-/// language, over the code, highlighted off the window's thread (plain until it is).
-pub fn code_ui(ui: &mut Ui, language: &str, code: &str) {
+/// A code block of `language` as pages draw one, with Copy and no Run: a bar in the info colour with its title (Web
+/// UI's ```` ```pwsh:Title ````), Copy and the language, over the code, highlighted off the window's thread (plain
+/// until it is).
+pub fn code_ui(ui: &mut Ui, language: &str, title: &str, code: &str) {
     let language = language.to_lowercase();
-    if crate::code_block::bar(ui, "", &language, "Copy code", |_| {}) {
+    if crate::code_block::bar(ui, title, &language, "Copy code", |_| {}) {
         ui.copy_text(code);
     }
     let path = crate::code_block::block_path(&language);
@@ -249,7 +303,10 @@ const ELEMENTS: [&str; 7] = ["webui-tabs", "webui-alert", "webui-page-segment", 
 
 /// Reads a file into blocks.
 pub fn parse(text: &str) -> Vec<Block> {
-    let fenced = fences(text);
+    // (Tags are found in `text` with its code's `<` hidden, so an element written as an example, in a code block or a
+    // `code` span, is shown, never read: 2026-12-07, the page guide's `<webui-tabs>` in a code span broke its tabs)
+    let masked = mask_code(text);
+    let fenced: Vec<(usize, usize)> = Vec::new();
     let mut out = Vec::new();
     let mut rest = 0;
     let mut markdown = String::new();
@@ -264,8 +321,8 @@ pub fn parse(text: &str) -> Vec<Block> {
         // The next of the elements read on their own, not in fenced code (an example of one is code, 2026-12-07)
         let next = ELEMENTS
             .iter()
-            .filter_map(|name| find_outside(text, rest, &format!("<{name}"), &fenced).map(|i| (i, name.to_string())))
-            .chain(find_outside(text, rest, "<app-", &fenced).map(|at| {
+            .filter_map(|name| find_outside(&masked, rest, &format!("<{name}"), &fenced).map(|i| (i, name.to_string())))
+            .chain(find_outside(&masked, rest, "<app-", &fenced).map(|at| {
                 let name: String = text[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
                 (at, name)
             }))
@@ -276,12 +333,12 @@ pub fn parse(text: &str) -> Vec<Block> {
         };
         let name = name.as_str();
         markdown.push_str(&text[rest..start]);
-        let Some(tag_end) = text[start..].find('>').map(|i| i + start) else {
+        let Some(tag_end) = masked[start..].find('>').map(|i| i + start) else {
             markdown.push_str(&text[start..]);
             break;
         };
         let tag = &text[start..=tag_end];
-        let Some((inner_end, end)) = closing(text, name, start) else {
+        let Some((inner_end, end)) = closing(&masked, name, start) else {
             markdown.push_str(&text[start..]);
             break;
         };
@@ -301,7 +358,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                 None => Block::Segment(parse(inner)),
             },
             // (`data-subscribe="app-os-tab:setTab"`: opened on the tab named for this computer's system)
-            "webui-tabs" => Block::Tabs { theme: attr(tag, "theme").unwrap_or_default(), tabs: tabs(inner), by_os: attr(tag, "data-subscribe").is_some_and(|s| s.contains("app-os-tab")) },
+            "webui-tabs" => Block::Tabs { theme: attr(tag, "theme").unwrap_or_default(), tabs: tabs(inner, &masked[tag_end + 1..inner_end]), by_os: attr(tag, "data-subscribe").is_some_and(|s| s.contains("app-os-tab")) },
             "webui-alert" => Block::Alert { variant: attr(tag, "variant").or_else(|| attr(tag, "theme")).unwrap_or_else(|| String::from("info")), text: dedent(inner) },
             _ => Block::Segment(parse(inner)),
         });
@@ -343,6 +400,64 @@ fn fences(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// `text` with every `<` in its code (fenced blocks and `code` spans) a control character instead, the same length, so
+/// tags are found only outside code, at the same places.
+fn mask_code(text: &str) -> String {
+    let mut bytes = text.as_bytes().to_vec();
+    let fenced = fences(text);
+    for (a, b) in &fenced {
+        for byte in &mut bytes[*a..*b] {
+            if *byte == b'<' {
+                *byte = 1;
+            }
+        }
+    }
+    // `code` spans: a run of backticks to the next run as long, on lines outside fenced code
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        if fenced.iter().any(|(a, b)| (*a..*b).contains(&start)) {
+            continue;
+        }
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] != b'`' {
+                i += 1;
+                continue;
+            }
+            let run = b[i..].iter().take_while(|c| **c == b'`').count();
+            let mut j = i + run;
+            let mut closed = None;
+            while j < b.len() {
+                if b[j] == b'`' {
+                    let r = b[j..].iter().take_while(|c| **c == b'`').count();
+                    if r == run {
+                        closed = Some(j);
+                        break;
+                    }
+                    j += r;
+                } else {
+                    j += 1;
+                }
+            }
+            match closed {
+                Some(end) => {
+                    for k in i + run..end {
+                        if bytes[start + k] == b'<' {
+                            bytes[start + k] = 1;
+                        }
+                    }
+                    i = end + run;
+                }
+                None => i += run,
+            }
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| text.to_string())
+}
+
 /// Where `pat` is next in `text` from byte `from`, outside the `fenced` ranges.
 fn find_outside(text: &str, from: usize, pat: &str, fenced: &[(usize, usize)]) -> Option<usize> {
     let mut at = from;
@@ -356,19 +471,19 @@ fn find_outside(text: &str, from: usize, pat: &str, fenced: &[(usize, usize)]) -
 }
 
 /// A `<webui-tabs>`'s tabs: each `<webui-button slot="tabs">`'s text, and the `<webui-content slot="content">` after it.
-fn tabs(inner: &str) -> Vec<(String, Vec<Block>)> {
+fn tabs(inner: &str, masked: &str) -> Vec<(String, Vec<Block>)> {
     let mut out = Vec::new();
     let mut at = 0;
-    while let Some(b) = inner[at..].find("<webui-button").map(|i| i + at) {
-        let Some(tag_end) = inner[b..].find('>').map(|i| i + b) else { break };
-        let Some((name_end, after)) = closing(inner, "webui-button", b) else { break };
+    while let Some(b) = masked[at..].find("<webui-button").map(|i| i + at) {
+        let Some(tag_end) = masked[b..].find('>').map(|i| i + b) else { break };
+        let Some((name_end, after)) = closing(masked, "webui-button", b) else { break };
         let name = inner[tag_end + 1..name_end].trim().to_string();
         let mut content = Vec::new();
         at = after;
-        if let Some(c) = inner[at..].find("<webui-content").map(|i| i + at)
-            && inner[at..c].find("<webui-button").is_none()
-            && let Some(c_tag_end) = inner[c..].find('>').map(|i| i + c)
-            && let Some((c_end, c_after)) = closing(inner, "webui-content", c)
+        if let Some(c) = masked[at..].find("<webui-content").map(|i| i + at)
+            && masked[at..c].find("<webui-button").is_none()
+            && let Some(c_tag_end) = masked[c..].find('>').map(|i| i + c)
+            && let Some((c_end, c_after)) = closing(masked, "webui-content", c)
         {
             content = parse(&inner[c_tag_end + 1..c_end]);
             at = c_after;
@@ -585,8 +700,25 @@ pub fn app_page(route: &str) -> Option<(String, String)> {
 
 /// Draws one of the app's help files (`d/help/...`), read from the files built into the app.
 pub fn help(ui: &mut Ui, path: &str) {
-    let blocks = app_file(path);
+    // (`{key:files.find}` in help says that action's keys as they're bound now)
+    let blocks = help_file(path, &ui.ctx().keymap);
     ui.push_id(path, |ui| self::ui(ui, path, &blocks));
+}
+
+thread_local! {
+    /// Help files read, by path and the keymap they were filled from.
+    static HELP_READ: RefCell<HashMap<(String, u64), Vec<Block>>> = RefCell::new(HashMap::new());
+}
+
+/// Help file `path` read, its `{key:...}` filled from `keymap` (`keys::fill_keys`), read again only when the keymap
+/// changes.
+fn help_file(path: &str, keymap: &fabric_ui::Keymap) -> Vec<Block> {
+    HELP_READ.with(|read| {
+        read.borrow_mut()
+            .entry((path.to_string(), keymap.applied))
+            .or_insert_with(|| crate::assets::page(path).map(|bytes| parse(&crate::keys::fill_keys(&String::from_utf8_lossy(bytes), keymap))).unwrap_or_default())
+            .clone()
+    })
 }
 
 /// Draws one of the app's pages (`app_page`), returning a link clicked in it.
@@ -802,5 +934,45 @@ Inner text
         harness.click(fabric_ui::Role::Tab, "Second").step();
         assert_eq!(harness.get(fabric_ui::Role::Tab, "Second").selected, Some(true));
         assert_eq!(CHOSEN.with(|c| c.borrow().get(&(String::from("help.md"), 0)).copied()), Some(1));
+    }
+
+    /// Emoji shortcodes show as their emoji, as Web UI's markdown showed them, but never in code, and a name that
+    /// isn't an emoji's stays as written.
+    #[test]
+    fn emoji_shortcodes_show_as_their_emoji_outside_code() {
+        assert_eq!(with_emoji("Ship it :rocket: now"), "Ship it 🚀 now");
+        assert_eq!(with_emoji("`:rocket:` and :rocket:"), "`:rocket:` and 🚀");
+        assert_eq!(with_emoji("```md\n:rocket:\n```\n:rocket:"), "```md\n:rocket:\n```\n🚀");
+        assert_eq!(with_emoji("at 10:30:45 and :not_an_emoji_name:"), "at 10:30:45 and :not_an_emoji_name:");
+    }
+
+    /// The page guide's Markdown tab shows what it teaches as Task Proxy draws it: an emoji by name, a task's box, a
+    /// titled code block's title (2026-12-07: shown as `MD:A`, the title cut to its first word), and no Web UI element
+    /// Task Proxy doesn't draw.
+    #[test]
+    fn the_page_guide_shows_what_it_teaches() {
+        let guide = include_str!("../d/help/page_guide.md");
+        assert!(!guide.contains("webui-input-text") && !guide.contains("webui-components"), "elements Task Proxy doesn't draw");
+        let mut h = fabric_ui::Harness::new(|ui| help(ui, "d/help/page_guide.md"));
+        h.set_size(fabric_ui::vec2(900.0, 6000.0)).step();
+        h.click(fabric_ui::Role::Tab, "Markdown").steps(3);
+        let labels: Vec<String> = h.tree().dump().lines().map(String::from).collect();
+        assert!(labels.iter().any(|l| l.contains('🚀')), "an emoji by name");
+        assert!(labels.iter().any(|l| l.contains("CheckBox")), "a task's box: {}", h.tree().dump());
+        let blocks = parse(guide);
+        let titled = fabric_ui::widgets::fence_info("md:Quotes and lines");
+        assert_eq!(titled.1, "Quotes and lines");
+        assert!(!blocks.is_empty());
+    }
+
+    /// An element written as an example, in a `code` span or a code block, is shown, not read: the page guide's
+    /// `<webui-tabs>` in a code span made its whole tab set one block (2026-12-07).
+    #[test]
+    fn elements_in_code_spans_and_blocks_are_examples_not_elements() {
+        let text = "<webui-tabs>\n<webui-button slot=\"tabs\">One</webui-button>\n<webui-content slot=\"content\">\nUse `<webui-tabs>` and `<webui-alert>`.\n\n```html\n</webui-content>\n```\n</webui-content>\n<webui-button slot=\"tabs\">Two</webui-button>\n<webui-content slot=\"content\">\nSecond.\n</webui-content>\n</webui-tabs>";
+        let blocks = parse(text);
+        let Block::Tabs { tabs, .. } = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(tabs.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+        assert!(matches!(&tabs[0].1[..], [Block::Markdown(m)] if m.contains("`<webui-tabs>`") && m.contains("</webui-content>")), "{:?}", tabs[0].1);
     }
 }

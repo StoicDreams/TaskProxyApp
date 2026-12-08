@@ -18,7 +18,7 @@ use crate::services::secrets::{self, redact_app_data, redact_project_data};
 use crate::services::shared_data::DataPatch;
 use crate::services::{
     across_repos, ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
-    git_controller, highlight, languages, log_reports, logs, lsp, myfi, ollama, page_export, page_format, page_import,
+    git_controller, highlight, languages, log_reports, logs, lsp, parts, myfi, ollama, page_export, page_format, page_import,
     page_scripts, performance, project_icons, projects, runs, script_controller, shared_data,
     task_manager, terminal_controller, updates,
 };
@@ -241,6 +241,9 @@ commands! {
         if from.is_browser() { secrets::redact_text(&csv, &secrets::known_values_now(app)) } else { csv }
     });
     View logs_find_file => { let (app2, path) = (app.clone(), a.get("path")?); log_reports::off_thread(move || log_reports::logs_find_file(&app2, path)).await };
+    View parts_list => parts::parts_list(app);
+    Work parts_save => parts::parts_save(app, a.get("parts")?);
+    View parts_commits => { let (app2, id, limit) = (app.clone(), a.get("id")?, a.get("limit")?); log_reports::off_thread(move || parts::parts_commits(&app2, id, limit)).await };
     View explorer_list => explorer::explorer_list(app.state(), a.get("dir")?).await;
     View explorer_read => explorer::explorer_read(app.state(), a.get("path")?).await;
     View explorer_search => explorer::explorer_search(

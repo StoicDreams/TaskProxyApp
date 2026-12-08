@@ -292,6 +292,8 @@ impl PeerScreen {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        // (The keymap's actions, as bound now, for drawing on its own too)
+        crate::keys::apply(ui, &self.app);
         // Its name and Close on one line
         let mut closed = false;
         ui.horizontal_wrapped(|ui| {
@@ -303,7 +305,8 @@ impl PeerScreen {
             self.desktop_id.clear();
             return;
         }
-        ui.small("What you do here is done on that computer, at the level it gave this one. While its screen has focus, keys go to it, Tab included; Shift+Escape gives them back, so Tab moves on from it.");
+        let keys = ui.ctx().keymap.label("remote.releaseKeys").unwrap_or_else(|| String::from("Give the Keys Back (no key set in Settings, Keymap)"));
+        ui.small(&format!("What you do here is done on that computer, at the level it gave this one. While its screen has focus, keys go to it, Tab included; {keys} gives them back, so Tab moves on from it."));
         let note = self.shared.lock().ok().and_then(|s| s.note.clone());
         if let Some(note) = &note {
             crate::widgets::alert(ui, note, "warning", false);
@@ -352,11 +355,12 @@ impl PeerScreen {
             self.released = false;
         }
         let mut input = ui.ctx().input().clone();
-        let shift_escape = input.modifiers.shift && input.events.contains(&InputEvent::Key(fabric_ui::Key::Escape));
-        if r.has_focus && !self.released && shift_escape {
+        // (Give the Keys Back, Shift+Escape unless changed in the keymap)
+        let release = crate::keys::pressed_in(&ui.ctx().keymap, "remote.releaseKeys", &input);
+        if r.has_focus && !self.released && let Some(key) = release {
             self.released = true;
-            ui.ctx().consume_key(fabric_ui::Key::Escape);
-            input.events.retain(|e| *e != InputEvent::Key(fabric_ui::Key::Escape));
+            ui.ctx().consume_key(key);
+            input.events.retain(|e| *e != InputEvent::Key(key));
         }
         let keys = r.has_focus && !self.released;
         if keys {

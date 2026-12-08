@@ -224,7 +224,18 @@ impl Reader {
     fn read(&self, text: &str) -> (Vec<(String, String)>, Option<i64>) {
         let (first, rest) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
         let mut fields: Vec<(String, String)> = match self.kind {
-            FormatKind::Plain => vec![(String::from("message"), text.to_string())],
+            FormatKind::Plain => {
+                // (Its `key=value` pairs are fields too, as logfmt writes them: `form=contact user="Pat Lee"`)
+                static PAIR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r#"(?:^|\s)([A-Za-z_][\w.-]*)=("[^"]*"|[^\s"]+)"#).expect("a key=value pair"));
+                let mut fields = vec![(String::from("message"), text.to_string())];
+                for c in PAIR.captures_iter(first) {
+                    let key = c[1].to_string();
+                    if key != "message" && !fields.iter().any(|(k, _)| *k == key) {
+                        fields.push((key, c[2].trim_matches('"').to_string()));
+                    }
+                }
+                fields
+            }
             FormatKind::Json => match serde_json::from_str::<Value>(first) {
                 Ok(Value::Object(map)) => map
                     .into_iter()
@@ -694,28 +705,35 @@ impl Run {
         }
     }
 
-    /// Puts entries read into the index and its file, letting the oldest go past `MOST_ENTRIES`.
-    fn add(&self, new: Vec<Entry>) {
+    /// Keeps a batch: its entries written to the index's file, then `state` (how far it's read, when it changed)
+    /// saved, and only then the entries put where searches see them, letting the oldest go past `MOST_ENTRIES`. (In
+    /// that order, a search that sees them can never be ahead of what's saved: reading again after a restart starts
+    /// past them, 2026-12-07, when a search saw entries whose state wasn't saved yet and CI's read started again
+    /// from the start.)
+    fn keep(&self, new: Vec<Entry>, state: Option<&SourceState>) {
+        let line = |e: &Entry| json!({ "t": e.t, "f": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "x": &*e.text }).to_string();
+        if !new.is_empty() {
+            if let Some(dir) = self.entries_file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.entries_file) {
+                let text: String = new.iter().map(|e| line(e) + "\n").collect();
+                let _ = file.write_all(text.as_bytes());
+            }
+        }
+        if let Some(state) = state {
+            self.save(state);
+        }
         if new.is_empty() {
             return;
         }
-        if let Some(dir) = self.entries_file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let line = |e: &Entry| json!({ "t": e.t, "f": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "x": &*e.text }).to_string();
         let mut entries = self.index.entries.write().unwrap_or_else(|e| e.into_inner());
-        entries.extend(new.iter().cloned());
+        entries.extend(new);
         if entries.len() > MOST_ENTRIES + MOST_ENTRIES / 4 {
             let drop = entries.len() - MOST_ENTRIES;
             entries.drain(..drop);
             let text: String = entries.iter().map(|e| line(e) + "\n").collect();
             let _ = crate::common::write_atomic(&self.entries_file, text.as_bytes());
-            return;
-        }
-        drop(entries);
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.entries_file) {
-            let text: String = new.iter().map(|e| line(e) + "\n").collect();
-            let _ = file.write_all(text.as_bytes());
         }
     }
 
@@ -835,10 +853,7 @@ impl Run {
             }
             parsers.retain(|k, _| state.files.contains_key(k));
             let changed = !out.is_empty() || state.files != old;
-            self.add(out);
-            if changed {
-                self.save(&state);
-            }
+            self.keep(out, changed.then_some(&state));
             let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);
             if !files.is_empty() {
                 self.index.set_status(format!("{} {} entries{}.", if busy { "Reading:" } else { "Up to date:" }, thousands(count as u64), if files.len() > 1 { format!(" from {} files", files.len()) } else { String::new() }));
@@ -927,10 +942,11 @@ impl Run {
                 self.flush(&mut parser, &mut names, &mut out, ended);
                 let saved = Run::kept(&parser, read);
                 let changed = !out.is_empty();
-                self.add(out);
                 if changed {
                     state.files.insert(key.clone(), FileState { offset: saved, ..Default::default() });
-                    self.save(&state);
+                }
+                self.keep(out, changed.then_some(&state));
+                if changed {
                     let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);
                     self.index.set_status(format!("Up to date: {} entries from {} on {}.", thousands(count as u64), self.source.path, self.source.host));
                 }
@@ -1344,8 +1360,9 @@ mod tests {
 
     #[test]
     fn plain_and_json_lines_give_their_level_and_time() {
-        let (fields, t) = reader("plain").read("2026-12-07T10:15:23Z [WARN] disk nearly full");
+        let (fields, t) = reader("plain").read("2026-12-07T10:15:23Z [WARN] disk nearly full form=contact user=\"Pat Lee\"");
         assert!(fields.contains(&(String::from("level"), String::from("warning"))));
+        assert!(fields.contains(&(String::from("form"), String::from("contact"))) && fields.contains(&(String::from("user"), String::from("Pat Lee"))), "key=value pairs are fields: {fields:?}");
         assert_eq!(t, time_from("2026-12-07 10:15:23", ""));
         let (fields, t) = reader("json").read(r#"{"level":"ERROR","msg":"boom","time":"2026-12-07T10:15:23.500+02:00","n":3}"#);
         assert!(fields.contains(&(String::from("level"), String::from("error"))) && fields.contains(&(String::from("n"), String::from("3"))));
@@ -1472,6 +1489,10 @@ mod tests {
         assert_eq!(logs_query(&app, Query { search: String::from("level:error"), ..Default::default() }).unwrap()["total"], 1);
         let call = played.calls_of("ssh").pop().unwrap();
         assert_eq!(call.args.last().unwrap(), "tail -c +1 -F -- '/var/log/app.log'");
+        // What a search sees is already saved as read, so a restart reads on from after it
+        let index = dir.path().join("log-index").read_dir().unwrap().next().unwrap().unwrap().path();
+        let state: SourceState = serde_json::from_str(&std::fs::read_to_string(index.join("web.state.json")).unwrap()).unwrap();
+        assert_eq!(state.files["ssh:/var/log/app.log"].offset, 59);
         // Started again (another project, then this one): from the byte after what was read
         app.state::<LogIndexState>().root.lock().unwrap().clear();
         let started = Instant::now();

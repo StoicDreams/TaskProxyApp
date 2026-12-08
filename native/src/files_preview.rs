@@ -37,6 +37,11 @@ pub fn media_kind(path: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `path` is a PDF, shown by the isolated web view's own viewer.
+pub fn is_pdf(path: &str) -> bool {
+    path.to_lowercase().ends_with(".pdf")
+}
+
 /// A file's address on the local file server, as `projectFileUrl` in app.js makes it.
 pub fn file_url(base: &str, path: &str) -> String {
     format!("{base}/{}", url::form_urlencoded::byte_serialize(path.replace('\\', "/").as_bytes()).collect::<String>().replace('+', "%20"))

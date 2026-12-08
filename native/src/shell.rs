@@ -34,6 +34,8 @@ pub fn drawer_width(text: &str) -> Option<f32> {
 
 /// The header's icons, as the web header's are.
 const UPDATE_ICON: &str = "refresh|theme:info|fill|backing|bordered";
+/// The Updates icon when updates were found.
+const UPDATES_FOUND_ICON: &str = "download|theme:success|fill|backing|bordered";
 const SAVE_ICON: &str = "save|theme:success|fill|backing|bordered";
 const FEEDBACK_ICON: &str = "feedback|fill";
 const TOOLS_ICON: &str = "circle_toolbox|theme:info|fill|backing|bordered";
@@ -41,12 +43,38 @@ const TOOLS_ICON: &str = "circle_toolbox|theme:info|fill|backing|bordered";
 const NEW_PAGE_ICON: &str = "circle_plus|fill|bordered|theme:success|backing";
 /// What a favorite without an icon of its own shows.
 pub const FAVORITE_ICON: &str = "play|theme:success|fill|backing";
+/// The detached Help window's size until it's sized, its header's height, the room its header's buttons take at its
+/// right, and its corner that sizes it.
+pub const HELP_WINDOW_SIZE: Vec2 = Vec2 { x: 480.0, y: 640.0 };
+const HELP_HEADER_H: f32 = 44.0;
+const HELP_BUTTONS_W: f32 = 84.0;
+const HELP_CORNER: f32 = 18.0;
+
+/// What a press in the detached Help window at `at` (its size `size`) takes hold of: its header moves the window and
+/// its corner sizes it, which the window around it hands to the system.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HelpGrab {
+    Move,
+    Resize,
+}
+
+pub fn help_window_grab(at: Vec2, size: Vec2) -> Option<HelpGrab> {
+    if at.x >= size.x - HELP_CORNER && at.y >= size.y - HELP_CORNER && at.x <= size.x && at.y <= size.y {
+        Some(HelpGrab::Resize)
+    } else if at.y >= 0.0 && at.y < HELP_HEADER_H && at.x >= 0.0 && at.x < size.x - HELP_BUTTONS_W {
+        Some(HelpGrab::Move)
+    } else {
+        None
+    }
+}
+
 /// The project's own screens, as icons at the bottom of the nav.
 pub const PROJECT_LINKS: &[(&str, &str, &str)] = &[
     ("Navigation Manager", "/nav-manager", "circle_list-tree|fill|bordered|theme:success|backing"),
     ("Git Controller", "/git-controller", "circle_git|fill|theme:success|inverted"),
     ("Files", "/files", "circle_folder-tree|fill|bordered|theme:success|backing"),
     ("Logs", "/logs", "circle_scroll|fill|bordered|theme:success|backing"),
+    ("Parts", "/parts", "circle_cube|fill|bordered|theme:success|backing"),
 ];
 
 /// The Tools drawer's tabs: id, label, icon, and the native screen (None: drawn by the page's Tools for now).
@@ -95,6 +123,8 @@ pub enum NativePage {
     Repos,
     /// The project's logs (`logs`).
     Logs,
+    /// The project's parts, one view each (`parts`).
+    Parts,
     /// Another of the account's computers' screens (`peer_screen`), its route `/computer/{desktopId}`.
     Peer,
     /// A route the app has no page for.
@@ -123,6 +153,7 @@ impl NativePage {
             NativePage::Plugin => "/plugin",
             NativePage::Repos => "/repos",
             NativePage::Logs => "/logs",
+            NativePage::Parts => "/parts",
             NativePage::Peer => "/computer",
             NativePage::NotFound => "/not-found",
         }
@@ -140,6 +171,7 @@ impl NativePage {
             NativePage::Plugin => "Plugin",
             NativePage::Repos => "Git Across Repos",
             NativePage::Logs => "Logs",
+            NativePage::Parts => "Parts",
             NativePage::Peer => "Another Computer",
             NativePage::NotFound => "Page Not Found",
         }
@@ -200,6 +232,8 @@ pub struct Shell {
     pub repos: crate::repos::Repos,
     /// The project's logs.
     pub logs: crate::logs::Logs,
+    /// The project's parts.
+    pub parts: crate::parts::PartsPage,
     after_open: Option<String>,
     pub variables: crate::variables::Variables,
     /// The theme category the Theme tool shows.
@@ -240,7 +274,15 @@ pub struct Shell {
     pub doc: String,
     /// The page's Help is open.
     pub help_open: bool,
-    /// The Help bubble's place, as its distance from the page's right and bottom (Web UI's), once moved.
+    /// The window's size when it's drawn whole (`window_ui`), which the Help bubble moves within.
+    window_size: Option<Vec2>,
+    /// Help shows in a borderless window of its own (`help_window_ui`), which the window around the app opens while
+    /// this is on, rather than in the page.
+    pub help_detached: bool,
+    /// That window's size, kept with the app.
+    pub help_window_size: Vec2,
+    /// The Help bubble's place, as its distance from the window's right and bottom (Web UI's from the page's), once
+    /// moved.
     pub help_at: Option<Vec2>,
     /// The Help panel's place and size in the page, once moved or sized.
     pub help_panel: Option<Rect>,
@@ -320,6 +362,7 @@ impl Shell {
             git: crate::git::Git::new(app.clone(), wake.clone()),
             repos: crate::repos::Repos::new(app.clone(), wake.clone()),
             logs: crate::logs::Logs::new(app.clone(), wake.clone()),
+            parts: crate::parts::PartsPage::new(app.clone(), wake.clone()),
             after_open: None,
             variables: crate::variables::Variables::new(app.clone(), wake.clone()),
             theme_category: 0,
@@ -344,6 +387,9 @@ impl Shell {
             plugins_tab: 0,
             doc: String::new(),
             help_open: false,
+            window_size: None,
+            help_detached: false,
+            help_window_size: HELP_WINDOW_SIZE,
             help_at: None,
             help_panel: None,
             help_grab: None,
@@ -431,7 +477,7 @@ impl Shell {
             self.peer_screen.open(desktop_id, &name);
             return;
         }
-        if let Some(page) = [NativePage::Files, NativePage::Git, NativePage::Nav, NativePage::Favorites, NativePage::Repos, NativePage::Logs]
+        if let Some(page) = [NativePage::Files, NativePage::Git, NativePage::Nav, NativePage::Favorites, NativePage::Repos, NativePage::Logs, NativePage::Parts]
             .into_iter()
             .find(|page| page.path() == path)
         {
@@ -542,6 +588,7 @@ impl Shell {
             l = layout_docked(size, self.nav_open.then_some(self.nav_w), self.panel.is_some().then_some(self.tools_w), self.nav_right, self.tools_left, self.nav_docked, self.tools_docked);
         }
         self.whole = true;
+        self.window_size = Some(size);
         // (A floating drawer is drawn last, over the page, and takes the pointer where it is)
         self.floating = [(l.nav, self.nav_docked), (l.tools, self.tools_docked)].into_iter().filter_map(|(r, docked)| r.filter(|_| !docked)).collect();
         if let Some(nav) = l.nav.filter(|_| self.nav_docked) {
@@ -716,7 +763,7 @@ impl Shell {
         }
         let args = serde_json::json!({ "id": id, "patch": { "set": { key: value } }, "screen": "native-shell" });
         let app = self.app.clone();
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }
@@ -754,6 +801,7 @@ impl Shell {
             NativePage::Git => ("Git Controller Help", vec![("", "d/help/git_controller.md")]),
             NativePage::Repos => ("Git Across Repos Help", vec![("", "d/help/git_across_repos.md")]),
             NativePage::Logs => ("Logs Help", vec![("", "d/help/logs.md")]),
+            NativePage::Parts => ("Parts Help", vec![("", "d/help/parts.md")]),
             NativePage::Page => ("Page Help", vec![("", "d/help/page_guide.md")]),
             NativePage::Nav => ("Documentation & Navigation Help", vec![("", "d/help/docs_nav.md")]),
             NativePage::Home => ("Settings Help", vec![("Project Management", "d/help/project_management.md"), ("Utilities & Settings", "d/help/utilities_settings.md")]),
@@ -770,13 +818,26 @@ impl Shell {
             return;
         };
         self.restore_help();
-        let area = ui.max_rect();
+        // (Detached, it shows in its own window, `help_window_ui`)
+        if self.help_detached {
+            self.help_grab = None;
+            return;
+        }
+        // Moved anywhere in the window, over its header, nav and Tools too, as the web app's: the window drawn whole
+        // (winit), or the window the page's surface is part of (GTK, whose floating layers come out over the rest of
+        // it). Where it starts is the page's corner.
+        let page = ui.max_rect();
+        let area = match (self.window_size, ui.ctx().host_window_rect()) {
+            (_, Some(window)) => window,
+            (Some(size), None) => Rect::from_min_size(vec2(0.0, 0.0), size),
+            (None, None) => page,
+        };
         let theme = ui.theme().clone();
         let (bg, _) = Self::help_colors(ui);
         let label = ui.layout_text("Help", theme.text_size * 1.1, None);
         let h = theme.row_height + 16.0;
         let w = label.size.x + h + 24.0;
-        let off = self.help_at.unwrap_or(vec2(16.0, 16.0));
+        let off = self.help_at.unwrap_or(vec2(area.max.x - page.max.x + 16.0, area.max.y - page.max.y + 16.0));
         let x = (area.max.x - w - off.x).clamp(area.min.x, (area.max.x - w).max(area.min.x));
         let y = (area.max.y - h - off.y).clamp(area.min.y, (area.max.y - h).max(area.min.y));
         let pill = Rect::from_min_size(vec2(x, y), vec2(w, h));
@@ -785,7 +846,7 @@ impl Shell {
         let open = ui.animate_bool_timed("page-help-open", self.help_open, fabric_ui::widgets::animate::ENTER, fabric_ui::widgets::animate::EXIT);
         if open > 0.0 {
             self.help_grab = None;
-            self.help_panel_ui(ui, area, heading, &parts, open, pill);
+            self.help_panel_ui(ui, (area, page), heading, &parts, open, pill);
             return;
         }
         // On a floating layer over the page, taking the pointer only where it is: drawn after the page, it's still the
@@ -847,17 +908,19 @@ impl Shell {
         ui.paint_galley(vec2(pill.min.x + 18.0 + side, pill.center().y - label.size.y / 2.0), &label, ink);
     }
 
-    /// The Help panel, `open` of the way grown from the Help button at `pill` (1: open): its header (dragged to move it,
+    /// The Help panel (moved within `area`, starting in `page`'s corner), `open` of the way grown from the Help button
+    /// at `pill` (1: open): its header (dragged to move it,
     /// with its close button), its help, and its corner to size it. Growing, its box goes from the button's to its
     /// own, the button's face fading out and the help fading in.
-    fn help_panel_ui(&mut self, ui: &mut Ui, area: Rect, heading: &str, parts: &[(&str, &str)], open: f32, pill: Rect) {
+    fn help_panel_ui(&mut self, ui: &mut Ui, (area, page): (Rect, Rect), heading: &str, parts: &[(&str, &str)], open: f32, pill: Rect) {
         let theme = ui.theme().clone();
         let (pill_bg, _) = Self::help_colors(ui);
         let (min_w, min_h): (f32, f32) = (240.0, 120.0);
         let default = {
-            let w = (area.width() * 0.45).clamp(min_w.min(area.width()), 640.0);
-            let h = (area.height() * 0.7).max(min_h.min(area.height()));
-            Rect::from_min_size(vec2(area.max.x - w - 16.0, area.min.y + 16.0), vec2(w, h))
+            // (In the page's top right corner until moved)
+            let w = (page.width() * 0.45).clamp(min_w.min(page.width()), 640.0);
+            let h = (page.height() * 0.7).max(min_h.min(page.height()));
+            Rect::from_min_size(vec2(page.max.x - w - 16.0, page.min.y + 16.0), vec2(w, h))
         };
         let mut kept = self.help_panel.map(|r| r.translate(area.min)).unwrap_or(default);
         // Held by its header or corner, it's drawn where the pointer is this frame, never a frame behind it
@@ -877,6 +940,7 @@ impl Shell {
         let at = vec2(kept.min.x.clamp(area.min.x, area.max.x - size.x), kept.min.y.clamp(area.min.y, area.max.y - size.y));
         let rect = Rect::from_min_size(at, size);
         let mut close = false;
+        let mut detach = false;
         let mut place: Option<Rect> = None;
         let mut done = false;
         // (The grab is this drag's, taken when it was pressed: one left from a drag whose release wasn't seen, the
@@ -900,8 +964,11 @@ impl Shell {
             ui.with_opacity((open - 0.35) / 0.65, |ui| {
             let header = Rect::from_min_size(rect.min, vec2(rect.width(), 44.0));
             let close_rect = Rect::from_min_size(vec2(header.max.x - 40.0, header.min.y + 6.0), vec2(32.0, 32.0));
+            // (A browser's remote screen can't open a window on this computer's desktop for it)
+            let detachable = !crate::remote_screens::is_remote();
+            let detach_rect = Rect::from_min_size(vec2(close_rect.min.x - 36.0, close_rect.min.y), vec2(32.0, 32.0));
             // The header moves the panel
-            let handle = Rect::from_min_max(header.min, vec2(close_rect.min.x - 4.0, header.max.y));
+            let handle = Rect::from_min_max(header.min, vec2(if detachable { detach_rect.min.x } else { close_rect.min.x } - 4.0, header.max.y));
             let hid = ui.make_id("page-help-move");
             let hr = ui.interact(handle, hid, Sense::DRAG);
             let pointer = ui.pointer();
@@ -929,6 +996,12 @@ impl Shell {
                 close = true;
             }
             drop(row);
+            if detachable {
+                let mut row = ui.child_ui(detach_rect, fabric_ui::Direction::Horizontal { wrap: false });
+                if crate::icons::button_tip(&mut row, "window", 28.0, "Detach help", "Detach: help in a window of its own, anywhere on the desktop").clicked() {
+                    detach = true;
+                }
+            }
             // The help, scrolling in the rest of the panel
             let body = Rect::from_min_max(vec2(rect.min.x + 16.0, header.max.y), vec2(rect.max.x - 16.0, rect.max.y - 16.0));
             let mut content = ui.child_ui_clipped(body, fabric_ui::Direction::Vertical);
@@ -980,6 +1053,11 @@ impl Shell {
             });
         });
         self.help_panel_grab = new_grab;
+        if detach {
+            self.help_detached = true;
+            self.help_panel_grab = None;
+            self.save_help();
+        }
         if let Some(r) = place {
             let r = r.translate(vec2(-area.min.x, -area.min.y));
             // (Drawn where it went at once, not when the pointer next moves)
@@ -1011,6 +1089,15 @@ impl Shell {
         if let (Some(l), Some(t), Some(w), Some(h)) = (num(&p["left"]), num(&p["top"]), num(&p["width"]), num(&p["height"])) {
             self.help_panel = Some(Rect::from_min_size(vec2(l, t), vec2(w, h)));
         }
+        let w = &kept["window"];
+        if let (Some(width), Some(height)) = (num(&w["width"]), num(&w["height"])) {
+            self.help_window_size = vec2(width.max(240.0), height.max(160.0));
+        }
+        // (Detached and open when the app closed: it opens detached again)
+        if kept["detached"] == true && !crate::remote_screens::is_remote() {
+            self.help_detached = true;
+            self.help_open = true;
+        }
     }
 
     /// Keeps where the Help bubble and panel are, with the app (as Web UI keeps them in the browser).
@@ -1023,13 +1110,86 @@ impl Shell {
         if let Some(r) = self.help_panel {
             kept["panel"] = serde_json::json!({ "left": r.min.x.round(), "top": r.min.y.round(), "width": r.width().round(), "height": r.height().round() });
         }
+        kept["window"] = serde_json::json!({ "width": self.help_window_size.x.round(), "height": self.help_window_size.y.round() });
+        kept["detached"] = serde_json::json!(self.help_detached && self.help_open);
         let args = serde_json::json!({ "patch": { "set": { HELP_KEY: kept } }, "screen": "native-shell" });
         let app = self.app.clone();
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
             }
         });
+    }
+
+    /// The detached Help window's content, filling it: its header (dragged by the system to move the window, see
+    /// `help_window_grab`) with the help's title, Attach (back in the page, open) and Close, the help of the page shown
+    /// (following it as pages change), and its corner (sizing the window). Escape closes it.
+    pub fn help_window_ui(&mut self, ui: &mut Ui) {
+        crate::look::apply(ui, &self.app);
+        let rect = ui.max_rect();
+        let theme = ui.theme().clone();
+        let edge = crate::widgets::color(ui, "info").unwrap_or(theme.accent);
+        ui.paint_rect(rect, theme.popup_bg, 0.0);
+        ui.paint_stroke(rect, edge, 0.0, 1.0);
+        let help = self.help_of();
+        let heading = help.as_ref().map_or("Help", |h| h.0);
+        let header = Rect::from_min_size(rect.min, vec2(rect.width(), HELP_HEADER_H));
+        let handle = Rect::from_min_max(header.min, vec2(header.max.x - HELP_BUTTONS_W, header.max.y));
+        let (title, cut) = ui.layout_text_fitted(heading, theme.heading_size, handle.width() - 24.0);
+        ui.paint_galley(vec2(header.min.x + 16.0, header.center().y - title.size.y / 2.0), &title, theme.strong_text);
+        let hr = ui.interact(handle, ui.make_id("help-window-move"), Sense::HOVER);
+        ui.access(&hr, Role::Heading, heading);
+        if cut {
+            ui.tooltip(&hr, heading);
+        }
+        if hr.hovered {
+            ui.set_cursor_icon(fabric_ui::CursorIcon::Grab);
+        }
+        let buttons = Rect::from_min_size(vec2(header.max.x - HELP_BUTTONS_W + 8.0, header.min.y + 6.0), vec2(HELP_BUTTONS_W - 12.0, 32.0));
+        let mut row = ui.child_ui(buttons, fabric_ui::Direction::Horizontal { wrap: false });
+        let attach = crate::icons::button_tip(&mut row, "compress", 28.0, "Attach help", "Attach: help back in Task Proxy's window").clicked();
+        let close = crate::icons::button_tip(&mut row, "xmark", 28.0, "Close help", "Close help").clicked();
+        drop(row);
+        let body = Rect::from_min_max(vec2(rect.min.x + 16.0, header.max.y), vec2(rect.max.x - 16.0, rect.max.y - 16.0));
+        let mut content = ui.child_ui_clipped(body, fabric_ui::Direction::Vertical);
+        content.scroll_area(("help-window", heading), body.height(), |ui| match &help {
+            Some((_, parts)) => {
+                for (part, file) in parts {
+                    if !part.is_empty() {
+                        ui.heading(part);
+                    }
+                    crate::webui_md::help(ui, file);
+                }
+            }
+            None => {
+                ui.wrapped_label("This page has no help.");
+            }
+        });
+        drop(content);
+        let corner = Rect::from_min_size(rect.max - vec2(HELP_CORNER, HELP_CORNER), vec2(HELP_CORNER, HELP_CORNER));
+        for i in 0..3 {
+            let d = 4.0 + i as f32 * 4.0;
+            let (a, b, n) = (corner.max - vec2(d, 2.0), corner.max - vec2(2.0, d), vec2(0.7, 0.7));
+            ui.paint_corners([a - n, a + n, b + n, b - n], theme.weak_text);
+        }
+        if ui.pointer().is_some_and(|p| corner.contains(p)) {
+            ui.set_cursor_icon(fabric_ui::CursorIcon::ResizeNwSe);
+        }
+        let escape = ui.consume_plain_key(fabric_ui::Key::Escape);
+        if attach || close || escape {
+            self.help_detached = false;
+            self.help_open = attach;
+            self.save_help();
+        }
+    }
+
+    /// The detached Help window closed by the system (its window menu, Alt+F4): help closes, kept so.
+    pub fn close_help_window(&mut self) {
+        if self.help_detached {
+            self.help_detached = false;
+            self.help_open = false;
+            self.save_help();
+        }
     }
 
     /// Whether the native page area shows, in the webview's place: a native page, or a dialog over the page.
@@ -1164,6 +1324,19 @@ impl Shell {
                 // A file an entry named, or the formats file: Files opens the file `_explorer` names
                 if self.logs.open_file.take().is_some() {
                     self.go("/files");
+                }
+            }
+            Some(NativePage::Parts) => {
+                self.parts.ui(ui);
+                for asked in std::mem::take(&mut self.parts.asked) {
+                    match asked {
+                        crate::parts::Asked::Go(to) => self.go(&to),
+                        crate::parts::Asked::Logs(search) => {
+                            self.logs.show_search(&search);
+                            self.go("/logs");
+                        }
+                        crate::parts::Asked::Started => self.open_screen("terminals", None, None),
+                    }
                 }
             }
             Some(NativePage::Repos) => {
@@ -1468,7 +1641,7 @@ impl Shell {
         }
         let args = serde_json::json!({ "patch": { "set": { key: state } }, "screen": "native-shell" });
         let app = self.app.clone();
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
             }
@@ -1786,7 +1959,15 @@ impl Shell {
         }
         // (Only the computer updates Task Proxy: a remote browser's screen shows it, off)
         let remote = crate::remote_screens::is_remote();
-        if ui.add_enabled(!remote, |ui| crate::icons::button(ui, UPDATE_ICON, 38.0, "Check for Updates")).clicked() {
+        // (Checking every 6 hours when that's on: what's found shows on the icon, with how many)
+        self.home.settings.auto_check(ui);
+        let found = self.home.settings.updates_found();
+        let (icon, label) = if found > 0 { (UPDATES_FOUND_ICON, format!("{found} update{} available", if found == 1 { "" } else { "s" })) } else { (UPDATE_ICON, String::from("Check for Updates")) };
+        let r = ui.add_enabled(!remote, |ui| crate::icons::button(ui, icon, 38.0, &label));
+        if found > 0 {
+            ui.badge(&r, found as u32);
+        }
+        if r.clicked() {
             // (In a dialog over the page shown, offering what it found: 2026-12-07, it went to Settings instead)
             self.home.settings.ask_for_updates();
         }
@@ -1797,8 +1978,20 @@ impl Shell {
         if let Some((text, variant)) = self.home.settings.said.take() {
             self.alert(text, variant.to_string());
         }
-        if crate::icons::button(ui, SAVE_ICON, 38.0, "Save").clicked() {
+        // (Its tooltip says its keys as they're bound now)
+        let save_tip = crate::keys::tip(ui, "Save", "save");
+        if crate::icons::button_tip(ui, SAVE_ICON, 38.0, "Save", &save_tip).clicked() {
             self.core.save();
+        }
+        // Open or Close Tools, and Open Terminals, wherever focus is, by the keymap
+        if ui.action("tools.terminals") {
+            self.open_screen("terminals", None, None);
+        }
+        if ui.action("tools.toggle") {
+            match self.panel {
+                Some(_) => self.set_panel(None),
+                None => self.open_screen(TOOLS.first().map_or("terminals", |t| t.0), None, None),
+            }
         }
         if crate::icons::button(ui, FEEDBACK_ICON, 38.0, "Provide us your feedback").clicked() {
             self.feedback = Some((String::new(), None));
@@ -2245,6 +2438,17 @@ mod tests {
         (app, dir)
     }
 
+    /// Parts is one of the project's screens, at its own route with its help.
+    #[test]
+    fn parts_is_a_projects_screen_at_its_own_route() {
+        let (app, _dir) = app();
+        assert!(PROJECT_LINKS.iter().any(|(name, path, _)| *name == "Parts" && *path == "/parts"));
+        let mut shell = Shell::new(app, std::sync::Arc::new(|| {}));
+        shell.go("/parts");
+        assert_eq!(shell.native_page, Some(NativePage::Parts));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Parts Help"));
+    }
+
     /// Logs is one of the project's screens, at its own route with its help.
     #[test]
     fn logs_is_a_projects_screen_at_its_own_route() {
@@ -2591,6 +2795,21 @@ mod tests {
         assert_eq!((shell.borrow().panel, shell.borrow().plugins_tab), (Some(Panel::Plugins), 1));
     }
 
+    /// Updates found (by checking every 6 hours, or the button) show on the header's Updates icon, with how many.
+    #[test]
+    fn the_updates_icon_says_how_many_updates_were_found() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().header_ui(ui));
+        harness.set_size(vec2(1200.0, 60.0)).step();
+        assert!(harness.query(Role::Button, "Check for Updates").is_some());
+        shell.borrow_mut().home.settings.update = Some(serde_json::json!({ "version": "2.3.1" }));
+        shell.borrow_mut().home.settings.plugin_updates = vec![serde_json::json!({ "id": "jira" })];
+        harness.step();
+        assert!(harness.query(Role::Button, "2 updates available").is_some(), "{}", harness.tree().dump());
+    }
+
     #[test]
     fn the_header_shows_the_pages_title_and_saves_natively() {
         let (app, _dir) = app();
@@ -2802,6 +3021,77 @@ mod tests {
         assert!((before.width() - after.width() - 60.0).abs() < 2.0 && (before.height() - after.height() - 80.0).abs() < 2.0, "{before:?} {after:?}");
         harness.click(Role::Button, "Close help").step();
         assert!(!shell.borrow().help_open);
+    }
+
+    /// The Help bubble moves anywhere in the window, over the header and nav too, not only the page (2026-12-07: GTK
+    /// draws the page on a surface of its own, and the bubble was held to it). Its floating layer comes out over the
+    /// rest of the window, which the host gives the page's frame.
+    #[test]
+    fn the_help_bubble_moves_over_the_whole_window_not_only_the_page() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().native_page = Some(NativePage::Files);
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        // The page, with the nav to its left and the header above it
+        harness.ctx().set_separate_popups(true);
+        harness.ctx().set_window_rect(Some(Rect::from_min_max(vec2(-240.0, -56.0), vec2(900.0, 740.0))));
+        harness.set_size(vec2(900.0, 700.0)).step();
+        let bubble = harness.get(Role::Button, "Help").rect;
+        assert!(bubble.max.y <= 700.5 && bubble.max.x <= 900.5, "it starts in the page's corner: {bubble:?}");
+        harness.drag_at(bubble.center(), vec2(-200.0, -40.0), 8).step();
+        let moved = harness.get(Role::Button, "Help").rect;
+        assert!(moved.min.x < -150.0 && moved.min.y < -20.0, "over the nav and header: {moved:?}");
+        // And no further than the window
+        let at = moved.center();
+        harness.drag_at(at, vec2(-600.0, -400.0), 8).step();
+        let edge = harness.get(Role::Button, "Help").rect;
+        assert!((edge.min.x + 240.0).abs() < 1.0 && (edge.min.y + 56.0).abs() < 1.0, "{edge:?}");
+    }
+
+    /// The detached Help window's header moves it and its corner sizes it, its buttons and help being its own.
+    #[test]
+    fn the_help_windows_header_moves_it_and_its_corner_sizes_it() {
+        let size = vec2(480.0, 640.0);
+        assert_eq!(help_window_grab(vec2(100.0, 20.0), size), Some(HelpGrab::Move));
+        assert_eq!(help_window_grab(vec2(470.0, 20.0), size), None, "its buttons");
+        assert_eq!(help_window_grab(vec2(100.0, 200.0), size), None, "its help");
+        assert_eq!(help_window_grab(vec2(475.0, 635.0), size), Some(HelpGrab::Resize));
+        assert_eq!(help_window_grab(vec2(-5.0, 20.0), size), None);
+    }
+
+    /// Detach takes the Help panel out of the page into a window of its own, which shows the page's help, Attach puts
+    /// it back open, and Close closes it.
+    #[test]
+    fn help_is_detached_into_its_own_window_attached_and_closed() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().native_page = Some(NativePage::Logs);
+        let drawn = shell.clone();
+        let mut page = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        page.set_size(vec2(900.0, 700.0)).step();
+        page.click(Role::Button, "Help").steps(30);
+        page.click(Role::Button, "Detach help").steps(30);
+        assert!(shell.borrow().help_detached && shell.borrow().help_open);
+        assert!(page.query(Role::Button, "Help").is_none() && page.query(Role::Button, "Close help").is_none(), "nothing of it in the page");
+        let drawn = shell.clone();
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().help_window_ui(ui));
+        window.set_size(HELP_WINDOW_SIZE).step();
+        window.get(Role::Heading, "Logs Help");
+        window.click(Role::Button, "Attach help").step();
+        assert!(!shell.borrow().help_detached && shell.borrow().help_open, "back in the page, open");
+        page.steps(30);
+        assert!(page.query(Role::Button, "Close help").is_some());
+        page.click(Role::Button, "Detach help").steps(30);
+        window.click(Role::Button, "Close help").step();
+        assert!(!shell.borrow().help_detached && !shell.borrow().help_open, "closed");
+        page.steps(30);
+        assert!(page.query(Role::Button, "Help").is_some(), "the bubble is back");
+        // Closed by the system (its window menu) as Close
+        shell.borrow_mut().help_detached = true;
+        shell.borrow_mut().help_open = true;
+        shell.borrow_mut().close_help_window();
+        assert!(!shell.borrow().help_detached && !shell.borrow().help_open);
     }
 
     /// Dragged by its header in many small moves, the Help panel stays under the pointer where it was taken, even

@@ -50,6 +50,28 @@ pub fn claim(dir: &Path) -> Claim {
     }
 }
 
+/// Set by a copy restarting into an update for the copy it starts: that copy waits for this one to end, rather than
+/// asking it to show its window and ending (2026-12-07: every update's restart said the new copy "stopped at once
+/// with exit code 0", since this copy was still running when it started).
+pub const REPLACES: &str = taskproxy::services::updates::REPLACES;
+
+/// Claims the app for this copy, which replaces the copy running (`REPLACES`): it waits up to `wait` for that copy to
+/// end (its port no longer taking connections), never asking it to show itself, then claims it as `claim` does.
+pub fn claim_replacing(dir: &Path, wait: Duration) -> Claim {
+    let started = std::time::Instant::now();
+    while started.elapsed() < wait {
+        let alive = std::fs::read_to_string(dir.join(FILE))
+            .ok()
+            .and_then(|port| port.trim().parse::<u16>().ok())
+            .is_some_and(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).is_ok());
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    claim(dir)
+}
+
 /// Calls `show` whenever a copy started later asks, on a thread of its own.
 pub fn listen(listener: TcpListener, show: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
@@ -80,6 +102,45 @@ mod tests {
         listen(listener, move || shown.send(()).unwrap());
         assert!(matches!(claim(dir.path()), Claim::Other));
         heard.recv().unwrap();
+    }
+
+    /// A copy started by an update's restart waits for the copy it replaces to end, never asking it to show itself,
+    /// then runs: before, it asked, ended at once, and the update said the restart failed.
+    #[test]
+    fn a_copy_replacing_the_running_one_waits_for_it_to_end_then_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let Claim::First(Some(old)) = claim(dir.path()) else {
+            panic!("the first copy runs")
+        };
+        // The old copy hears what it's asked, until it ends
+        old.set_nonblocking(true).unwrap();
+        let (asked, heard) = mpsc::channel::<String>();
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let running = std::thread::spawn({
+            let ended = ended.clone();
+            move || {
+                while !ended.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok((stream, _)) = old.accept() {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut line = String::new();
+                        let _ = BufReader::new(&stream).read_line(&mut line);
+                        let _ = asked.send(line);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        let (claimed, new) = mpsc::channel();
+        let path = dir.path().to_path_buf();
+        std::thread::spawn(move || claimed.send(claim_replacing(&path, Duration::from_secs(30))).unwrap());
+        // It's waiting while the old copy runs: it has checked the old copy is there at least once
+        heard.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(new.try_recv().is_err(), "it waits for the old copy");
+        ended.store(true, std::sync::atomic::Ordering::Relaxed);
+        running.join().unwrap();
+        assert!(matches!(new.recv_timeout(Duration::from_secs(10)).unwrap(), Claim::First(Some(_))), "then it runs");
+        assert!(heard.try_iter().all(|line| line.trim() != SHOW), "the old copy was never asked to show itself");
     }
 
     #[test]

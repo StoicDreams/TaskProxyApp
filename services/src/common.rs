@@ -455,7 +455,7 @@ mod host_env_tests {
 /// Makes aws-lc-rs the TLS provider for every HTTPS client, once: reqwest is built without one of its own
 /// (`rustls-no-provider`), so a client made before it is set can't reach any https address (2026-12-04: the native
 /// app's had none at all, since only the Tauri updater turned TLS on). Not ring: rustls deprecated its ring provider
-/// (0.23.48) for having no post-quantum key exchange. Call it before making a client.
+/// for having no post-quantum key exchange. Call it before making a client.
 pub(crate) fn use_tls() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

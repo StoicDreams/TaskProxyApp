@@ -139,7 +139,7 @@ fn part_ui(ui: &mut Ui, key: &str, part: &crate::pages::Part, reading: Reading) 
             None
         }
         crate::pages::Part::Code { language, code, .. } => {
-            webui_md::code_ui(ui, language, code);
+            webui_md::code_ui(ui, language, "", code);
             None
         }
         crate::pages::Part::Media(media) => {

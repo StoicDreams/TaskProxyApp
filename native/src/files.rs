@@ -17,6 +17,8 @@ use taskproxy::commands::Args;
 mod ai_write;
 #[path = "files_assist.rs"]
 mod assist;
+#[path = "files_find.rs"]
+mod find;
 #[path = "files_markdown.rs"]
 pub mod markdown;
 #[path = "files_media.rs"]
@@ -127,6 +129,12 @@ pub enum Action {
 
 #[derive(Debug)]
 enum Incoming {
+    /// The file's symbols, from its language server.
+    Symbols { path: String, result: Result<Value, String> },
+    /// The file's formatting edits.
+    Formatted { path: String, result: Result<Value, String> },
+    /// The clipboard's text, for Paste in the editor's menu.
+    Paste { path: String, result: Result<Value, String> },
     Listed {
         dir: String,
         entries: Vec<Entry>,
@@ -324,6 +332,25 @@ pub fn marks_of(lines: &[(String, String)]) -> BTreeMap<String, char> {
     marks
 }
 
+/// How many times the window has come into focus: Files lists its folders again each time (as the web app did),
+/// for what changed outside Task Proxy meanwhile.
+static FOCUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Says the window came into focus (the windows call it).
+pub fn window_focused() {
+    FOCUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A row of the Files tree as drawn: its path, widget, whether it's a folder and open, and how deep.
+#[derive(Clone, Debug)]
+struct TreeKeyRow {
+    path: String,
+    id: fabric_ui::Id,
+    dir: bool,
+    open: bool,
+    depth: usize,
+}
+
 pub struct Files {
     /// HTML previews, in isolated web views.
     pub sites: crate::site_view::Sites,
@@ -339,6 +366,13 @@ pub struct Files {
     pub expanded: BTreeSet<String>,
     /// The chosen entry is scrolled into sight once its row is drawn (a tab shown: its file).
     reveal: bool,
+    /// The tree's rows drawn this frame, in order, and the one with focus, for its keys (`tree_keys`).
+    tree_rows: Vec<TreeKeyRow>,
+    tree_focus: Option<usize>,
+    /// The editor's find, go to line and symbols bar, and its shortcuts' state.
+    pub find: find::Find,
+    /// The window's focus count last seen (`FOCUSED`; MAX before the first look).
+    focus_seen: u64,
     pub hide_ignored: bool,
     /// The name filter ("Find files by name"), when it was last changed, and the files it found (None: the tree).
     pub filter: String,
@@ -564,6 +598,10 @@ impl Files {
             folders: BTreeMap::new(),
             expanded: BTreeSet::new(),
             reveal: false,
+            tree_rows: Vec::new(),
+            tree_focus: None,
+            find: find::Find::default(),
+            focus_seen: u64::MAX,
             hide_ignored: false,
             filter: String::new(),
             filter_changed: None,
@@ -622,7 +660,8 @@ impl Files {
             self.wake.clone(),
             name.to_string(),
         );
-        taskproxy::app::spawn(async move {
+        let ordered = name.starts_with("patch_");
+        crate::ui::spawn_command(ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => {
                     taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await
@@ -1120,6 +1159,9 @@ impl Files {
                 }
             }
             Incoming::Failed(err) => self.note = Some(err),
+            Incoming::Symbols { path, result } => self.take_symbols(path, result),
+            Incoming::Formatted { path, result } => self.take_formatted(path, result),
+            Incoming::Paste { path, result } => self.take_paste(path, result),
             Incoming::FoundNames { text, paths } => {
                 if text == self.filter.trim() {
                     self.named = Some(paths);
@@ -1321,7 +1363,7 @@ impl Files {
             .unwrap_or_default();
         let args = crate::script::args(&crate::script::params(&tab.saved), &values);
         let path = path.to_string();
-        let request = json!({ "terminalId": path, "scriptContent": tab.saved, "args": args, "inSeparateWindow": false, "queue": false, "isPageScript": false });
+        let request = json!({ "terminalId": path, "scriptContent": tab.saved, "args": args, "inSeparateWindow": crate::terminals::switch_on(&self.app, "app-script-separate-window"), "queue": crate::terminals::switch_on(&self.app, "app-script-queue"), "isPageScript": false });
         self.call("run_script", request, move |result| match result {
             Ok(started) => Incoming::Started {
                 queued: started["result"].as_str() == Some("Queued"),
@@ -1361,7 +1403,7 @@ impl Files {
         }
         let patch = json!({ "set": { "app-trusted-projects": trusted } });
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             let result = match Args::new(json!({ "patch": patch, "screen": "native-files" })) {
                 Ok(args) => {
                     taskproxy::commands::from_window(
@@ -1728,7 +1770,7 @@ pub fn open_in_files(app: &AppCtx, path: &str) {
     let explorer = taskproxy::shell_view::project_value(app, "_explorer").map(|(_, v)| v).unwrap_or(Value::Null);
     let patch = json!({ "id": project.id, "patch": { "set": { "_explorer": explorer_opening(explorer, path) } }, "screen": "native-open-in-files" });
     let app = app.clone();
-    taskproxy::app::spawn(async move {
+    taskproxy::app::spawn_ordered(async move {
         if let Ok(args) = Args::new(patch) {
             let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
         }
@@ -1825,6 +1867,8 @@ impl Files {
 impl Files {
     /// The screen, filling `ui`'s region: the tree or the search beside the open files.
     pub fn ui(&mut self, ui: &mut Ui) {
+        // (The keymap's actions, as bound now, for drawing on its own too)
+        crate::keys::apply(ui, &self.app);
         self.load_project();
         self.follow_explorer();
         for texture in std::mem::take(&mut self.unused_textures) {
@@ -1848,55 +1892,33 @@ impl Files {
             ui.wrapped_label("Open a project to see its files.");
             return;
         }
-        // F12 goes to the definition, Shift+F12 finds the references, and Alt+Left and Alt+Right go back and forward.
-        let none = fabric_ui::Modifiers::NONE;
-        if ui.shortcut(none, fabric_ui::Key::F12) {
+        // Go to Definition, Find References, back and forward, the editor tools, Word Wrap, Save and Search Every
+        // File, by the keymap (`keys.rs`)
+        if ui.action("files.definition") {
             self.ask_where("definition");
         }
-        if ui.shortcut(
-            fabric_ui::Modifiers {
-                shift: true,
-                ..none
-            },
-            fabric_ui::Key::F12,
-        ) {
+        if ui.action("files.references") {
             self.ask_where("references");
         }
-        if ui.shortcut(
-            fabric_ui::Modifiers { alt: true, ..none },
-            fabric_ui::Key::Left,
-        ) {
+        if ui.action("files.back") {
             self.go_back(false);
         }
-        if ui.shortcut(
-            fabric_ui::Modifiers { alt: true, ..none },
-            fabric_ui::Key::Right,
-        ) {
+        if ui.action("files.forward") {
             self.go_back(true);
         }
-        // Alt+Z switches word wrap, as in the web Files.
-        if ui.shortcut(
-            fabric_ui::Modifiers { alt: true, ..none },
-            fabric_ui::Key::Z,
-        ) {
+        self.find_shortcuts(ui);
+        if ui.action("files.wordWrap") {
             self.toggle_wrap();
         }
-        // Ctrl+S (Cmd+S on macOS) saves the file shown wherever focus is in Files, as its editor's own does (2026-12-06:
-        // only the editor took it, so with focus in the tree or a bar it did nothing)
-        if ui.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S)
+        // Save saves the file shown wherever focus is in Files, as its editor's own does (2026-12-06: only the
+        // editor took it, so with focus in the tree or a bar it did nothing)
+        if ui.action("save")
             && let Some(at) = self.active.filter(|at| self.tabs.get(*at).is_some_and(|tab| tab.dirty))
         {
             self.save(at, false);
         }
-        // Ctrl+Shift+F searches every file, for the editor's selection when there is one.
-        if ui.shortcut(
-            fabric_ui::Modifiers {
-                shift: true,
-                command: true,
-                ..fabric_ui::Modifiers::NONE
-            },
-            fabric_ui::Key::F,
-        ) {
+        // Search Every File, for the editor's selection when there is one.
+        if ui.action("files.searchAll") {
             self.side = Side::Search;
             if let Some(editor) = self
                 .active
@@ -1943,6 +1965,9 @@ impl Files {
     }
 
     fn tree_ui(&mut self, ui: &mut Ui) {
+        self.tree_rows.clear();
+        self.tree_focus = None;
+        self.refresh_on_focus();
         // New entries go in the chosen folder, or the chosen file's
         let dir = self.chosen.as_ref().map(|path| {
             let is_dir = self.folders.values().flatten().any(|entry| entry.path == *path && entry.dir);
@@ -1965,11 +1990,7 @@ impl Files {
             let r = ui.button("Refresh");
             ui.tooltip(&r, "List the folders again, for changes made outside Task Proxy");
             if r.clicked() {
-                self.list("");
-                for dir in self.expanded.clone() {
-                    self.list(&dir);
-                }
-                self.read_marks();
+                self.refresh();
             }
         });
         // The filter and Hide ignored on one row, as the web one's (a field takes the width it's given)
@@ -2029,12 +2050,111 @@ impl Files {
             ui.allocate_response(vec2(ui.available_width(), rest), fabric_ui::Sense::CLICK)
         });
         ui.context_menu(&tree, |ui| self.tree_menu(ui, "", true));
+        self.tree_keys(ui);
         if dragging {
             let row = ui.label("Drop here to move to the project's top folder").rect;
             if let Some(Moving(from)) = ui.drop_target::<Moving>(row) {
                 let to = from.rsplit('/').next().unwrap_or(&from).to_string();
                 self.move_entry(&from, &to);
             }
+        }
+    }
+
+    /// Lists the open folders again and reads git's marks, for changes made outside Task Proxy.
+    fn refresh(&mut self) {
+        self.list("");
+        for dir in self.expanded.clone() {
+            self.list(&dir);
+        }
+        self.read_marks();
+    }
+
+    /// Refreshes once the window has come back into focus since this screen last looked (`window_focused`).
+    fn refresh_on_focus(&mut self) {
+        let now = FOCUSED.load(std::sync::atomic::Ordering::Relaxed);
+        if self.focus_seen != now {
+            let first = self.focus_seen == u64::MAX;
+            self.focus_seen = now;
+            if !first && self.folders.contains_key("") {
+                self.refresh();
+            }
+        }
+    }
+
+    /// Opens or closes folder `path` in the tree: read the first time it opens, and kept as open with the project.
+    fn set_open(&mut self, path: &str, open: bool) {
+        if open {
+            self.expanded.insert(path.to_string());
+            if !self.folders.contains_key(path) {
+                self.list(path);
+            }
+        } else {
+            self.expanded.remove(path);
+        }
+        self.unsynced = Some(Instant::now());
+    }
+
+    /// Notes a tree row drawn, for the keys.
+    fn note_row(&mut self, response: &fabric_ui::Response, path: &str, dir: bool, open: bool, depth: usize) {
+        if response.has_focus {
+            self.tree_focus = Some(self.tree_rows.len());
+        }
+        self.tree_rows.push(TreeKeyRow { path: path.to_string(), id: response.id, dir, open, depth });
+    }
+
+    /// The tree's keys, on the row with focus: Up and Down (Home, End) move to the row before or after, choosing it;
+    /// Right opens a folder (then goes into it) and Left closes it (else goes to its folder); Enter opens a file or
+    /// opens and closes a folder; F2 renames and Delete deletes, asking first. As the web app's tree, and VS Code's.
+    fn tree_keys(&mut self, ui: &mut Ui) {
+        use fabric_ui::Key;
+        let Some(at) = self.tree_focus else { return };
+        let rows = self.tree_rows.clone();
+        let Some(row) = rows.get(at).cloned() else { return };
+        let go = |files: &mut Files, ui: &mut Ui, to: usize| {
+            if let Some(next) = rows.get(to) {
+                files.chosen = Some(next.path.clone());
+                ui.ctx().request_focus_visible(next.id);
+            }
+        };
+        if ui.consume_plain_key(Key::Down) {
+            go(self, ui, at + 1);
+        } else if ui.consume_plain_key(Key::Up) {
+            if at > 0 {
+                go(self, ui, at - 1);
+            }
+        } else if ui.consume_plain_key(Key::Home) {
+            go(self, ui, 0);
+        } else if ui.consume_plain_key(Key::End) {
+            go(self, ui, rows.len().saturating_sub(1));
+        } else if ui.consume_plain_key(Key::Right) {
+            if row.dir && !row.open {
+                self.chosen = Some(row.path.clone());
+                self.set_open(&row.path, true);
+            } else if row.dir && rows.get(at + 1).is_some_and(|next| next.depth > row.depth) {
+                go(self, ui, at + 1);
+            }
+        } else if ui.consume_plain_key(Key::Left) {
+            if row.dir && row.open {
+                self.chosen = Some(row.path.clone());
+                self.set_open(&row.path, false);
+            } else {
+                let parent = parent_of(&row.path);
+                if let Some(up) = rows[..at].iter().rposition(|r| r.path == parent) {
+                    go(self, ui, up);
+                }
+            }
+        } else if ui.consume_plain_key(Key::Enter) {
+            self.chosen = Some(row.path.clone());
+            if row.dir {
+                self.set_open(&row.path, !row.open);
+            } else {
+                self.open(&row.path);
+            }
+        } else if ui.consume_plain_key(Key::F2) {
+            self.name = row.path.rsplit('/').next().unwrap_or_default().to_string();
+            self.action = Some(Action::Rename(row.path.clone()));
+        } else if ui.consume_plain_key(Key::Delete) {
+            self.action = Some(Action::Delete(row.path.clone()));
         }
     }
 
@@ -2059,6 +2179,7 @@ impl Files {
                 unsaved: self.is_unsaved(path),
             };
             let response = crate::widgets::tree_row(ui, &row);
+            self.note_row(&response, path, false, false, 0);
             if response.clicked() {
                 self.chosen = Some(path.clone());
                 self.open(path);
@@ -2103,6 +2224,7 @@ impl Files {
                 unsaved: !entry.dir && self.is_unsaved(&entry.path),
             };
             let response = crate::widgets::tree_row(ui, &row);
+            self.note_row(&response, &entry.path, entry.dir, open, depth);
             if chosen && self.reveal {
                 ui.scroll_to_rect(response.rect);
                 self.reveal = false;
@@ -2118,15 +2240,7 @@ impl Files {
                 // Clicked, it's chosen and opens or closes: read the first time it opens, and kept as open
                 if response.clicked() {
                     self.chosen = Some(entry.path.clone());
-                    if open {
-                        self.expanded.remove(&entry.path);
-                    } else {
-                        self.expanded.insert(entry.path.clone());
-                        if !self.folders.contains_key(&entry.path) {
-                            self.list(&entry.path);
-                        }
-                    }
-                    self.unsynced = Some(Instant::now());
+                    self.set_open(&entry.path, !open);
                 }
                 if self.expanded.contains(&entry.path) {
                     self.folder_ui(ui, &entry.path, depth + 1);
@@ -2354,6 +2468,10 @@ impl Files {
             }
             if played {
                 // (Played here)
+            } else if let (true, Some(base)) = (preview::is_pdf(&path), taskproxy::shell_view::file_server_base()) {
+                // A PDF in the isolated web view's own viewer, from the local file server, as the web Files showed it
+                let height = ui.available_height().max(120.0);
+                self.sites.document_ui(ui, &format!("files:{path}"), &preview::file_url(&base, &path), height, "previews");
             } else if let (Some(kind), Some(base)) = (preview::media_kind(&path), taskproxy::shell_view::file_server_base()) {
                 let html = preview::media_page(&preview::file_url(&base, &path), kind);
                 let height = ui.available_height().max(120.0);
@@ -2400,6 +2518,8 @@ impl Files {
             editor.set_selections(vec![Caret::range(from, to)], None, true);
             self.pending_place = None;
         }
+        self.find_bar_ui(ui, at);
+        let features: Vec<String> = self.tabs[at].lsp.as_ref().filter(|s| s["state"] == "running").and_then(|s| s["features"].as_array().cloned()).unwrap_or_default().iter().filter_map(|f| f.as_str().map(String::from)).collect();
         let Some(editor) = self.tabs[at].editor.as_mut() else {
             ui.weak("Reading…");
             return;
@@ -2407,6 +2527,10 @@ impl Files {
         editor.wrap = wrap;
         let before = editor.primary_selection().head;
         let response = ui.code_editor(editor);
+        // Its right-click menu, done once the editor's frame is
+        let feature_names: Vec<&str> = features.iter().map(String::as_str).collect();
+        let menu_ask = ui.context_menu(&response.response, |ui| Files::editor_menu(ui, &feature_names)).flatten();
+        self.find.editor_id = Some(response.response.id);
         let mut save = false;
         let mut changed = false;
         let mut asked = Vec::new();
@@ -2463,6 +2587,9 @@ impl Files {
         }
         if changed {
             self.after_typing(at, before);
+        }
+        if let Some(ask) = menu_ask {
+            self.menu_asked(ui, at, ask);
         }
     }
 }
@@ -2796,6 +2923,108 @@ mod tests {
         assert_eq!(marks["sub"], 'M');
         assert_eq!(marks["lib/new.rs"], 'M');
         assert!(!marks.contains_key("old.rs"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tree_is_moved_through_opened_and_acted_on_from_the_keyboard() {
+        use fabric_ui::Key;
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        harness.step();
+        harness.focus(Role::TreeItem, "src").step();
+        // Right opens a folder, then goes into it
+        harness.press(Key::Right).step();
+        assert!(files.borrow().expanded.contains("src"));
+        until(&files, &mut harness, |files| files.folders.contains_key("src")).await;
+        harness.step();
+        harness.press(Key::Right).steps(2);
+        assert_eq!(files.borrow().chosen.as_deref(), Some("src/main.rs"));
+        // Enter opens a file
+        harness.press(Key::Enter).step();
+        until(&files, &mut harness, |files| files.tabs.iter().any(|t| t.path == "src/main.rs")).await;
+        // Left goes to its folder, then closes it
+        harness.focus(Role::TreeItem, "main.rs").step();
+        harness.press(Key::Left).steps(2);
+        assert_eq!(files.borrow().chosen.as_deref(), Some("src"));
+        harness.press(Key::Left).step();
+        assert!(!files.borrow().expanded.contains("src"));
+        // Down chooses the next row; F2 renames and Delete deletes, each asking first
+        harness.press(Key::Down).steps(2);
+        assert_eq!(files.borrow().chosen.as_deref(), Some("target"));
+        harness.press(Key::F2).step();
+        assert!(matches!(&files.borrow().action, Some(Action::Rename(p)) if p == "target"));
+        assert_eq!(files.borrow().name, "target");
+        files.borrow_mut().action = None;
+        harness.focus(Role::TreeItem, "target").step();
+        harness.press(Key::Delete).step();
+        assert!(matches!(&files.borrow().action, Some(Action::Delete(p)) if p == "target"));
+    }
+
+    /// The editor's find, replace, go to line and symbols, from their shortcuts, and its right-click menu, as the web
+    /// Files' editor had them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_editor_finds_replaces_goes_to_lines_and_symbols_and_has_a_menu() {
+        use fabric_ui::{Key, Modifiers};
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        files.borrow_mut().open("src/main.rs");
+        until(&files, &mut harness, |files| files.tabs.iter().any(|t| t.path == "src/main.rs" && t.editor.is_some())).await;
+        harness.step();
+        let editor = |files: &std::rc::Rc<std::cell::RefCell<Files>>| files.borrow().tabs.iter().find(|t| t.path == "src/main.rs").and_then(|t| t.editor.as_ref().map(|e| (e.text(), e.primary_selection()))).unwrap();
+        // Ctrl+F, then Enter chooses the match
+        harness.shortcut(Modifiers::COMMAND, Key::F).step();
+        harness.type_text("println");
+        harness.step();
+        harness.press(Key::Enter).steps(2);
+        let (_, chosen) = editor(&files);
+        assert_eq!((chosen.anchor.line, chosen.anchor.ch, chosen.head.ch), (1, 4, 11), "println chosen");
+        assert!(harness.query(Role::Label, "1 of 1").is_some(), "{}", harness.tree().dump());
+        // Ctrl+H, Replace All
+        harness.shortcut(Modifiers::COMMAND, Key::H).step();
+        harness.focus(Role::TextInput, "Replace with");
+        harness.type_text("eprintln");
+        harness.click(Role::Button, "Replace All").step();
+        assert!(editor(&files).0.contains("eprintln!(\"hi\")"));
+        assert!(files.borrow().tabs.iter().any(|t| t.path == "src/main.rs" && t.dirty), "unsaved, to save or revert");
+        // Escape closes the bar
+        harness.focus(Role::TextInput, "Find");
+        harness.press(Key::Escape).step();
+        assert!(harness.query(Role::TextInput, "Find").is_none());
+        // Ctrl+G goes to a line
+        harness.shortcut(Modifiers::COMMAND, Key::G).step();
+        harness.type_text("3");
+        harness.step();
+        harness.press(Key::Enter).steps(2);
+        assert_eq!(editor(&files).1.head.line, 2);
+        // Ctrl+Shift+O lists what the file defines, read from its text without a language server
+        harness.shortcut(Modifiers { shift: true, ..Modifiers::COMMAND }, Key::O).step();
+        harness.click(Role::ToggleButton, "main  fn").steps(2);
+        assert_eq!(editor(&files).1.head.line, 0);
+        // The right-click menu: Select All
+        harness.right_click(Role::Code, "Contents of src/main.rs").step();
+        harness.click(Role::MenuItem, "Select All").step();
+        let (text, chosen) = editor(&files);
+        assert_eq!(chosen.anchor, fabric_ui::widgets::code_editor::Pos { line: 0, ch: 0 });
+        assert_eq!(chosen.head.line, text.lines().count().max(1) - 1 + usize::from(text.ends_with('\n')));
+        // F2 without a language server says why it can't rename
+        harness.focus(Role::Code, "Contents of src/main.rs");
+        harness.press(Key::F2).step();
+        assert!(files.borrow().note.as_deref().is_some_and(|n| n.contains("language server")));
+    }
+
+    /// A file made outside Task Proxy shows once the window comes back into focus, as the web app's Files did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tree_is_read_again_when_the_window_comes_back_into_focus() {
+        let (app, dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        harness.step();
+        std::fs::write(dir.path().join("repo/NOTES.md"), "made elsewhere").unwrap();
+        window_focused();
+        harness.step();
+        until(&files, &mut harness, |files| files.folders[""].iter().any(|e| e.name == "NOTES.md")).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3753,6 +3982,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn html_is_previewed_in_the_isolated_web_view_and_videos_in_the_web_files() {
         let (app, dir) = project().await;
+        // (What's shown from the local file server, at a made-up address: nothing here reaches it)
+        let base = taskproxy::shell_view::testing::play_file_server();
+        std::fs::write(dir.path().join("repo/guide.pdf"), b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n").unwrap();
         std::fs::write(dir.path().join("repo/page.html"), "<h1>Hi</h1>").unwrap();
         std::fs::write(
             dir.path().join("repo/clip.mp4"),
@@ -3787,13 +4019,20 @@ mod tests {
         harness.step();
         // A video plays in the isolated web view, from the file server, once it's started
         let requests = files.borrow_mut().sites.take().0;
-        if let Some(base) = taskproxy::shell_view::file_server_base() {
-            assert!(
-                requests.iter().any(|r| r.key == "files:clip.mp4"
-                    && matches!(&r.content, crate::site_view::Content::Html(html) if html.contains(&preview::file_url(&base, "clip.mp4")))),
-                "{requests:?}"
-            );
-        }
+        assert!(
+            requests.iter().any(|r| r.key == "files:clip.mp4"
+                && matches!(&r.content, crate::site_view::Content::Html(html) if html.contains(&preview::file_url(&base, "clip.mp4")))),
+            "{requests:?}"
+        );
+        // A PDF shows in the isolated web view's own viewer, from the file server (2026-12-07: it said it wasn't text)
+        files.borrow_mut().open("guide.pdf");
+        until(&files, &mut harness, |files| files.tabs.iter().any(|tab| tab.path == "guide.pdf" && tab.not_text.is_some())).await;
+        harness.steps(2);
+        let requests = files.borrow_mut().sites.take().0;
+        assert!(
+            requests.iter().any(|r| r.key == "files:guide.pdf" && r.content == crate::site_view::Content::Url(preview::file_url(&base, "guide.pdf"))),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

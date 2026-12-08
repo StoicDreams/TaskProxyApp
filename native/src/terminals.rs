@@ -200,7 +200,7 @@ pub fn copied(text: &str) -> String {
 }
 
 /// Bold text as tall as a button, centred on it, as the web rows' bold labels sit beside their buttons.
-fn bold_label(ui: &mut Ui, text: &str) -> fabric_ui::Response {
+pub fn bold_label(ui: &mut Ui, text: &str) -> fabric_ui::Response {
     let t = ui.theme().clone();
     let galley = ui.layout_text(text, t.text_size, None);
     let rect = ui.allocate(fabric_ui::vec2(galley.size.x + 1.0, t.row_height.max(galley.size.y)));
@@ -439,6 +439,12 @@ enum Incoming {
     },
 }
 
+/// Whether one of the app's switches is on (`app-script-queue`, ...), as the web app reads them: true, or "true".
+pub fn switch_on(app: &AppCtx, key: &str) -> bool {
+    let value = taskproxy::shell_view::app_value(app, key);
+    value == json!(true) || value == json!("true")
+}
+
 /// A script to run from the runner: `run_script`'s arguments, and a saved script's file to save first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunRequest {
@@ -628,7 +634,8 @@ impl Terminals {
             }
             None => (name, args),
         };
-        taskproxy::app::spawn(async move {
+        let ordered = name.starts_with("patch_");
+        crate::ui::spawn_command(ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -966,8 +973,18 @@ impl Terminals {
     /// Whether one of the app's switches is on (`app-script-queue`, `app-script-separate-window`), as the web runner
     /// reads them: true, or "true".
     fn setting(&self, key: &str) -> bool {
-        let value = taskproxy::shell_view::app_value(&self.app, key);
-        value == json!(true) || value == json!("true")
+        switch_on(&self.app, key)
+    }
+
+    /// Sets one of the app's switches, for every screen (`patch_app_data`).
+    fn set_setting(&self, key: &str, on: bool) {
+        let args = json!({ "patch": { "set": { key: on } }, "screen": "native-terminals" });
+        let app = self.app.clone();
+        taskproxy::app::spawn_ordered(async move {
+            if let Ok(args) = Args::new(args) {
+                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
+            }
+        });
     }
 
     /// What running the runner's script sends: its terminal, text and arguments, in a separate window or the queue
@@ -1030,7 +1047,7 @@ impl Terminals {
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         let in_flight = self.in_flight.clone();
         in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             let ask = |name: &'static str, args: Value| {
                 let app = app.clone();
                 async move { taskproxy::commands::from_window(&app, WINDOW, name, Args::new(args)?).await }
@@ -1460,6 +1477,24 @@ impl Terminals {
     /// The script beside the terminal, as the web script runner: "Script Content:" with Run, Reset, Save, Save As,
     /// Clear Params, Full Path and Write with AI (all hidden for a script only shown), its parameters, the command it
     /// runs as (with Copy), and its text.
+    /// The runner's switches: Queue (a script run while another runs in the project waits its turn) and Separate
+    /// Window (it runs in a terminal window of its own), as the web runner had them, kept with the app.
+    fn switches_ui(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (key, label, tip) in [
+                ("app-script-queue", "Queue", "A script run while another runs in this project waits for it to end"),
+                ("app-script-separate-window", "Separate Window", "Run scripts in a terminal window of their own"),
+            ] {
+                let mut on = self.setting(key);
+                let r = ui.checkbox(&mut on, label);
+                ui.tooltip(&r, tip);
+                if r.changed() {
+                    self.set_setting(key, on);
+                }
+            }
+        });
+    }
+
     fn runner_ui(&mut self, ui: &mut Ui) {
         self.save_as_ui(ui);
         if self.runner.read_only {
@@ -1477,6 +1512,9 @@ impl Terminals {
         // A saved script can run on another computer that has the project too
         if is_file {
             self.run_on.ui(ui, "Run on");
+        }
+        if editable {
+            self.switches_ui(ui);
         }
         ui.horizontal_wrapped(|ui| {
             bold_label(ui, "Script Content:");
@@ -2252,6 +2290,24 @@ mod tests {
         assert!(panel.query(Role::Heading, "PowerShell Not Found").is_some());
         assert!(panel.query(Role::Button, "Install PowerShell").is_some());
         assert!(panel.query(Role::ComboBox, "Script").is_none());
+    }
+
+    /// The runner's Queue and Separate Window switches are shown and kept with the app, as the web runner's were
+    /// (2026-12-07: the native one had none, so runs could never be queued).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runners_queue_and_separate_window_switches_are_kept() {
+        let (terminals, mut panel, _dir) = panel(Vec::new(), 1200.0);
+        terminals.borrow_mut().runner = Runner { key: Some((String::new(), String::from("live"))), text: String::from("Get-Date"), ..Runner::default() };
+        panel.steps(2);
+        panel.click(Role::CheckBox, "Queue").step();
+        let app = terminals.borrow().app.clone();
+        let started = std::time::Instant::now();
+        while !switch_on(&app, "app-script-queue") {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept with the app");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(terminals.borrow().run_request().run["queue"], json!(true));
+        assert!(panel.query(Role::CheckBox, "Separate Window").is_some());
     }
 
     /// A run goes to the queue, or a separate window, as the app's settings say, as the web runner sends it.

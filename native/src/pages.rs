@@ -202,7 +202,9 @@ pub fn parts(segment: &str) -> Vec<Part> {
         let trimmed = line.trim_start();
         let fence: String = trimmed.chars().take_while(|c| *c == '`' || *c == '~').collect();
         if fence.len() >= 3 && fence.chars().all(|c| c == fence.chars().next().unwrap_or('`')) {
-            let language = trimmed[fence.len()..].trim().to_lowercase();
+            // (Web UI's ```` ```pwsh:Deploy the site ````: the language, then the block's title, its name)
+            let (language, title) = fabric_ui::widgets::fence_info(&trimmed[fence.len()..]);
+            let language = language.to_lowercase();
             let mut code = Vec::new();
             for inner in lines.by_ref() {
                 if inner.trim_start().starts_with(&fence) && inner.trim().chars().all(|c| fence.starts_with(c)) {
@@ -210,7 +212,7 @@ pub fn parts(segment: &str) -> Vec<Part> {
                 }
                 code.push(inner);
             }
-            let before = last_text(&since_code.join("\n"));
+            let before = if title.is_empty() { last_text(&since_code.join("\n")) } else { title };
             let text = prose.join("\n");
             if !text.trim().is_empty() {
                 out.push(Part::Prose(text.trim().to_string()));
@@ -678,7 +680,8 @@ impl Pages {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        taskproxy::app::spawn(async move {
+        let ordered = name.starts_with("patch_");
+        crate::ui::spawn_command(ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -985,7 +988,7 @@ impl Pages {
     fn patch(&self, fields: Value) {
         let Some(project) = self.drafts_project() else { return };
         let app = self.app.clone();
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             let patch = json!({ "id": project, "patch": { "set": fields }, "screen": "native-pages" });
             if let Ok(args) = Args::new(patch) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
@@ -1247,7 +1250,7 @@ impl Pages {
             });
             return;
         }
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             let call = |name: &'static str, args: Value| {
                 let app = app.clone();
                 async move { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, Args::new(args)?).await }
@@ -1316,6 +1319,8 @@ impl Pages {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        // (The keymap's actions, as bound now, for drawing on its own too)
+        crate::keys::apply(ui, &self.app);
         self.take_incoming();
         if self.draft_changed.is_some_and(|at| at.elapsed() >= DRAFT_DELAY) {
             self.keep_draft();
@@ -1340,7 +1345,7 @@ impl Pages {
             return;
         }
         // Ctrl+S (Cmd+S on macOS) saves, as Save does
-        if ui.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S) {
+        if ui.action("save") {
             if self.changed() {
                 self.save();
             } else {
@@ -1626,11 +1631,10 @@ impl Pages {
             ghost_ui(ui, &segment);
         }
         if r.has_focus {
-            let alt = fabric_ui::Modifiers { alt: true, ..fabric_ui::Modifiers::NONE };
-            if at > 0 && ui.shortcut(alt, fabric_ui::Key::Up) {
+            if at > 0 && ui.action("list.moveUp") {
                 self.move_segment(at, at - 1);
                 self.focus_segment = Some(at - 1);
-            } else if ui.shortcut(alt, fabric_ui::Key::Down) && at + 1 < self.loaded.as_ref().map_or(0, |l| l.now.segments.len()) {
+            } else if at + 1 < self.loaded.as_ref().map_or(0, |l| l.now.segments.len()) && ui.action("list.moveDown") {
                 self.move_segment(at, at + 1);
                 self.focus_segment = Some(at + 1);
             }
@@ -2260,6 +2264,9 @@ mod tests {
             Part::Prose(String::from("After.")),
         ]);
         assert!(runs("pwsh") && runs("powershell") && !runs("rust"));
+        // Web UI's titled block: its language before the colon, its title its name (it had no Run button before)
+        let titled = parts("Words\n\n```pwsh:Deploy the site\nnpm run deploy\n```");
+        assert!(titled.iter().any(|p| matches!(p, Part::Code { language, before, .. } if language == "pwsh" && before == "Deploy the site")), "{titled:?}");
         // Named as the web app names it: markdown and tags taken out
         let found = parts("### Start the **storefront**\n<b>now</b>\n\n```pwsh\nnpm run dev\n```");
         assert!(matches!(&found[1], Part::Code { before, .. } if before == "now"));

@@ -326,6 +326,71 @@ where
     runtime().spawn(future)
 }
 
+/// `spawn_ordered`'s turns: the next given out, the one whose turn it is, what's told when it moves on, and turns
+/// given up (their work dropped with its runtime before it ran), which are passed over.
+static ORDERED_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ORDERED_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ORDERED_MOVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static ORDERED_GIVEN_UP: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// A turn of `spawn_ordered`'s: done, it moves the turn on; dropped undone, it's given up, so the turns after it
+/// never wait for it.
+struct Turn {
+    at: u64,
+    done: bool,
+}
+
+impl Turn {
+    /// Moves the turn on from this one, past any given up (under the lock that guards turns).
+    fn pass(given_up: &mut std::collections::BTreeSet<u64>, at: u64) {
+        let mut next = at + 1;
+        while given_up.remove(&next) {
+            next += 1;
+        }
+        ORDERED_TURN.store(next, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut given_up = ORDERED_GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+        if self.done || ORDERED_TURN.load(std::sync::atomic::Ordering::SeqCst) == self.at {
+            Turn::pass(&mut given_up, self.at);
+        } else {
+            given_up.insert(self.at);
+        }
+        drop(given_up);
+        ORDERED_MOVED.notify_waiters();
+    }
+}
+
+/// Runs `future` on the app's runtime after every future given here before it has finished, so changes sent one
+/// after another land in that order. The window's data patches go this way: each spawned alone, two quick changes
+/// to one value could land the older last and undo the newer (2026-12-07, the screen saver's choices). Each takes a
+/// turn and runs on a task of its own once it's its turn; one dropped with its runtime before its turn is passed
+/// over (2026-12-07: one task running them all ended with a test's runtime, and nothing given after ran).
+pub fn spawn_ordered<F>(future: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let turn = Turn { at: ORDERED_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst), done: false };
+    runtime().spawn(async move {
+        // (The whole turn, not its fields: it's dropped with the work, and gives up its turn if the work never runs)
+        let mut turn = turn;
+        loop {
+            let moved = ORDERED_MOVED.notified();
+            tokio::pin!(moved);
+            moved.as_mut().enable();
+            if ORDERED_TURN.load(std::sync::atomic::Ordering::SeqCst) == turn.at {
+                break;
+            }
+            moved.await;
+        }
+        future.await;
+        turn.done = true;
+    });
+}
+
 /// Runs blocking work on the runtime's threads for it.
 pub fn spawn_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
 where
@@ -397,6 +462,48 @@ pub(crate) mod tests {
         let app =
             with_app_states(AppCtx::builder()).build(Ok(data_dir.to_path_buf()), host.clone());
         (app, host)
+    }
+
+    /// Work given to `spawn_ordered` finishes in the order it was given, however long each takes.
+    #[test]
+    fn ordered_work_finishes_in_the_order_given() {
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let (tell, finished) = std::sync::mpsc::channel();
+        for (i, wait) in [(0, 30u64), (1, 0), (2, 10)] {
+            let (done, tell) = (done.clone(), tell.clone());
+            spawn_ordered(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                done.lock().unwrap().push(i);
+                let _ = tell.send(());
+            });
+        }
+        for _ in 0..3 {
+            finished.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        }
+        assert_eq!(*done.lock().unwrap(), [0, 1, 2]);
+    }
+
+    /// Work given after the runtime that ran earlier work has ended still runs (2026-12-07: the one task running
+    /// them all ended with a test's runtime, and every later test's saves never ran).
+    #[test]
+    fn ordered_work_still_runs_after_an_earlier_runtime_ends() {
+        // Work that never ends on its own, on a runtime that ends while it waits or runs
+        {
+            let first = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            first.block_on(async {
+                spawn_ordered(std::future::pending::<()>());
+                tokio::task::yield_now().await;
+            });
+        }
+        // Work given after still runs
+        let (tell, finished) = std::sync::mpsc::channel();
+        let second = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        second.block_on(async move {
+            spawn_ordered(async move {
+                let _ = tell.send("after");
+            });
+        });
+        assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "after");
     }
 
     #[test]

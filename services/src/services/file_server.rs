@@ -301,6 +301,13 @@ fn saved_project_root(app: &AppCtx, path: &str) -> Option<PathBuf> {
 }
 
 /// Starts the server on a free port. Each connection gets its own thread, since a video player opens several.
+/// A made-up address for the file server, for tests of what's shown from it (nothing listens there): the one the
+/// server was started on, if it was.
+#[cfg(feature = "test-support")]
+pub(crate) fn play_base() -> String {
+    BASE.get_or_init(|| String::from("http://127.0.0.1:9/played")).clone()
+}
+
 pub(crate) fn start(app: AppCtx) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|err| err.to_string())?;
     let port = listener.local_addr().map_err(|err| err.to_string())?.port();

@@ -5,7 +5,7 @@
 # Fabric checkouts (see the Native App page); without one, their crates come from crates.io.
 [package]
 name = "taskproxy-native"
-version = "0.4.5"
+version = "0.4.6"
 description = "Stoic Dreams Task Proxy"
 license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"

@@ -56,6 +56,9 @@ fn current_binary() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|err| err.to_string())
 }
 
+/// Tells the copy a restart starts that it replaces this one (the native app's `single::REPLACES`).
+pub const REPLACES: &str = "TASKPROXY_REPLACES";
+
 /// How long a new copy of the app must keep running before this copy exits, in checks a tenth of a second apart.
 const RESTART_CHECKS: usize = 20;
 const RESTART_STEP: Duration = Duration::from_millis(100);
@@ -67,18 +70,7 @@ const RESTART_ATTEMPTS: usize = 3;
 pub(crate) async fn restart_app(app: &AppCtx) -> Result<(), String> {
     let path = current_binary()?;
     let os = crate::os::of(app);
-    // The new copy starts with the computer's own environment. An AppImage sets up its own as it starts, and handing
-    // it this copy's made each restart nest another AppImage's folders in front of the last.
-    let mut spec = Spec::new(path.to_string_lossy())
-        .args(std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()))
-        .start_env(StartEnv::Own)
-        .envs(os.host_env());
-    // AppImageLauncher 3.0.0-beta-3 starts AppImages through an interpreter that hands AppImageLauncher an argument
-    // list with no end marker, so a start fails whenever the memory after that list is not empty. This variable makes
-    // the interpreter start the AppImage directly.
-    if cfg!(target_os = "linux") && os.var("APPIMAGE").is_some() {
-        spec = spec.env("APPIMAGELAUNCHER_DISABLE", "1");
-    }
+    let spec = restart_spec(os.as_ref(), &path);
     let mut error = String::new();
     for _ in 0..RESTART_ATTEMPTS {
         match start_and_confirm(os.as_ref(), &spec, RESTART_CHECKS, || sleep(RESTART_STEP)).await {
@@ -93,6 +85,26 @@ pub(crate) async fn restart_app(app: &AppCtx) -> Result<(), String> {
         }
     }
     Err(error)
+}
+
+/// How the new copy is started: `path` with this copy's arguments, the computer's own environment, and told it
+/// replaces this one.
+fn restart_spec(os: &dyn Os, path: &std::path::Path) -> Spec {
+    // The new copy starts with the computer's own environment. An AppImage sets up its own as it starts, and handing
+    // it this copy's made each restart nest another AppImage's folders in front of the last.
+    let mut spec = Spec::new(path.to_string_lossy())
+        .args(std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()))
+        .start_env(StartEnv::Own)
+        .envs(os.host_env());
+    // AppImageLauncher 3.0.0-beta-3 starts AppImages through an interpreter that hands AppImageLauncher an argument
+    // list with no end marker, so a start fails whenever the memory after that list is not empty. This variable makes
+    // the interpreter start the AppImage directly.
+    if cfg!(target_os = "linux") && os.var("APPIMAGE").is_some() {
+        spec = spec.env("APPIMAGELAUNCHER_DISABLE", "1");
+    }
+    // The new copy replaces this one: it waits for this one to end rather than asking it to show its window and ending
+    // (the native app's `single::REPLACES`)
+    spec.env(REPLACES, "1")
 }
 
 /// Starts a program and checks `checks` times, `pause` apart, that it is still running.
@@ -116,6 +128,15 @@ async fn start_and_confirm<F: Future<Output = ()>>(
 mod tests {
     use super::*;
     use crate::os::Played;
+
+    /// The new copy is told it replaces this one, so it waits for this one to end rather than handing over to it and
+    /// ending at once, which made every restart into an update fail (2026-12-07).
+    #[test]
+    fn the_new_copy_is_told_it_replaces_this_one() {
+        let played = Played::new();
+        let spec = restart_spec(&played, std::path::Path::new("/opt/taskproxy"));
+        assert!(spec.env.iter().any(|(name, value)| name == REPLACES && value.as_deref() == Some("1")), "{:?}", spec.env);
+    }
 
     #[tokio::test]
     async fn a_process_that_keeps_running_counts_as_started() {

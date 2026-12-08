@@ -368,6 +368,11 @@ pub fn project_file_bytes(app: &AppCtx, path: &str, most: u64) -> Result<Vec<u8>
 /// tests never touch).
 #[cfg(feature = "test-support")]
 pub mod testing {
+    /// The local file server's address, made up when it wasn't started, so a test sees what's shown from it.
+    pub fn play_file_server() -> String {
+        crate::services::file_server::play_base()
+    }
+
     /// Sends `event` as the services send it, to every listener (a native screen's, a browser's), for a test.
     pub fn send_event(app: &crate::app::AppCtx, event: &str, payload: serde_json::Value) {
         crate::events::send(app, event, payload);

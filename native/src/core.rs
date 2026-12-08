@@ -127,7 +127,7 @@ impl Core {
             });
         }
         let (app, inbox, wake, changing, busy) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone(), self.busy.clone());
-        taskproxy::app::spawn(async move {
+        drop(taskproxy::app::spawn(async move {
             let (data, version) = tokio::join!(Core::run(&app, "get_app_data", json!({})), Core::run(&app, "get_version", json!({})));
             let data = match data {
                 Ok(data) => data,
@@ -155,7 +155,7 @@ impl Core {
                 busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Core::open_now(&app, &inbox, &wake, &changing, name.to_string(), path.replace('\\', "/")).await;
             }
-        });
+        }));
     }
 
     async fn open_now(app: &AppCtx, inbox: &Arc<Mutex<Vec<Done>>>, wake: &Arc<dyn Fn() + Send + Sync>, changing: &Arc<tokio::sync::Mutex<()>>, name: String, path: String) {
@@ -194,7 +194,7 @@ impl Core {
         let (app, inbox, wake, changing) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone());
         self.kept_page = None;
         self.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             let _turn = changing.lock().await;
             let _ = taskproxy::lifecycle::save_now(&app).await;
             let _ = Core::run(&app, "clear_current_project", json!({})).await;
@@ -215,7 +215,7 @@ impl Core {
         self.kept_page = Some((id.clone(), path.to_string()));
         let app = self.app.clone();
         let path = path.to_string();
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             let _ = Core::run(&app, "patch_project_data", json!({ "id": id, "patch": { "fields": { "currentPage": path } }, "screen": "native-core" })).await;
         });
     }

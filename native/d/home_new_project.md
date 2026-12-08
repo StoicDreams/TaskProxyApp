@@ -20,7 +20,7 @@ Great! Your security key is set. Now, let's tell Task Proxy where your first pro
 
 <webui-page-segment>
 
-* **What happens:** When you add a project, Task Proxy creates a `.taskproxy` folder inside your chosen project folder.
+* **What happens:** Task Proxy keeps a project's pages, navigation and variable definitions in a `.taskproxy` folder inside your chosen project folder, made when first needed.
   * This `.taskproxy` folder stores project-specific configurations, scripts, documentation links, and *default* variable values managed by Task Proxy.
   * Sensitive variable values (your 'secrets') are **not** stored here; they remain encrypted using the security key you just created and are stored securely elsewhere.
 
@@ -48,7 +48,7 @@ If you were expecting projects to be loaded but none were, you may have entered 
 
 <webui-quote theme="danger">
 
-NOTE: Once you have set your first project with a new key, any projects set with an old key will be erased.
+NOTE: With a new key, what was saved with an old key can't be read. It is set aside, not erased, and comes back if you enter that key again.
 
 </webui-quote>
 
@@ -62,6 +62,3 @@ NOTE: Once you have set your first project with a new key, any projects set with
 <app-update-manager></app-update-manager>
 </webui-page-segment>
 
-<webui-page-help heading="Utilities & Settings Help">
-<webui-content src="d/help/utilities_settings.md"></webui-content>
-</webui-page-help>

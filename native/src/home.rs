@@ -17,7 +17,7 @@ mod import_ai;
 mod icon;
 
 /// The settings' tabs: their names and icons, as the web Settings has them.
-pub const TABS: [(&str, &str); 8] = [
+pub const TABS: [(&str, &str); 9] = [
     ("Projects", "folder-open"),
     ("Import", "download"),
     ("Security Key", "key"),
@@ -25,6 +25,7 @@ pub const TABS: [(&str, &str); 8] = [
     ("Performance", "gauge"),
     ("AI", "robot"),
     ("Local Models", "microchip"),
+    ("Keymap", "keyboard"),
     ("Danger", "exclamation"),
 ];
 /// The tab chosen, kept as the web one keeps it.
@@ -150,6 +151,8 @@ pub struct Home {
     pub ai: crate::ai_settings::AiSettings,
     /// The Local Models tab: Ollama and its models.
     pub local_models: crate::local_models::LocalModels,
+    /// The Keymap tab.
+    pub keymap: crate::keys::KeymapTab,
     /// Import's suggestions with AI.
     pub import_ai: import_ai::ImportAi,
     /// Import: the folder chosen, where the pages go (0 in a new folder, 1 at the top), the new folder's name (and the
@@ -183,6 +186,7 @@ impl Home {
             remote: crate::remote::Remote::new(app.clone(), wake.clone()),
             ai: crate::ai_settings::AiSettings::new(app.clone(), wake.clone()),
             local_models: crate::local_models::LocalModels::new(app.clone(), wake.clone()),
+            keymap: crate::keys::KeymapTab::default(),
             import_ai: import_ai::ImportAi::default(),
             app,
             inbox,
@@ -216,7 +220,8 @@ impl Home {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        taskproxy::app::spawn(async move {
+        let ordered = name.starts_with("patch_");
+        crate::ui::spawn_command(ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -479,6 +484,7 @@ impl Home {
                 "Remote Connections" => self.remote.ui(&mut c),
                 "AI" => self.ai.ui(&mut c),
                 "Local Models" => self.local_models.ui(&mut c),
+                "Keymap" => self.keymap.ui(&mut c, &self.app),
                 _ => self.danger_ui(&mut c, open.as_ref().map(|o| (o.name.clone(), o.path.clone()))),
             }
             let content_used = c.used_rect();

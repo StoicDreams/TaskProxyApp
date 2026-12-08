@@ -16,8 +16,8 @@
     <webui-content slot="content" nodetach>
         <webui-page-segment>
         - **Switching Branches**: Locate the target branch in the Branches table and click **Switch**. Uncommitted changes must be stashed or committed first.
-        - **Creating Branches**: Click **New** next to an existing branch to branch off of it.
-        - **Merging**: Click **Merge** on a target branch to merge its changes into your currently active branch.
+        - **Creating Branches**: Click **New** next to an existing branch to branch off of it, and switch to the new branch.
+        - **Merging**: Click **Merge** on a target branch, and confirm, to merge its changes into your currently active branch.
         - **Deleting**: Click **Delete** to remove a local branch. This only cleans up your local environment and will **not** delete the branch from the remote repository. A branch with commits no other branch has asks again first, since deleting it loses them.
         </webui-page-segment>
     </webui-content>
@@ -26,8 +26,8 @@
         <webui-page-segment>
         - **Stashing**: Click **Stash** to temporarily save your uncommitted modifications and clean your working directory.
         - **Pop Stash**: Click **Pop Stash** to restore the most recently stashed changes back into your working directory.
-        - **Revert All**: Click **Revert All** to permanently discard all uncommitted changes, modified tracked files, and untracked additions. Files you always leave out of commits, and other repositories inside this one, are kept.
-        - **Revert Single File**: Click the trash can icon next to any pending file change to discard modifications for that specific file.
+        - **Revert All**: Click **Revert All**, and confirm, to permanently discard all uncommitted changes, modified tracked files, and untracked additions. Files you always leave out of commits, and other repositories inside this one, are kept.
+        - **Revert Single File**: Click **Revert** beside a changed file (or **Delete** beside a new one), and confirm, to discard that file's changes.
         </webui-page-segment>
     </webui-content>
     <webui-button slot="tabs">Authentication</webui-button>

@@ -233,6 +233,11 @@ struct App {
     /// When the main window asked for its next frame, with nothing happening (`FrameOutput::repaint_after`).
     main_next: Option<Instant>,
     saver: Option<Saver>,
+    /// Help detached into a borderless window of its own (`Shell::help_window_ui`), when frames are next due in it,
+    /// and where the pointer is in it (points).
+    help: Option<Surface>,
+    help_next: Option<Instant>,
+    help_pointer: Vec2,
     start: Instant,
     closing: bool,
     /// The isolated web views native pages show (websites in pages, HTML previews), and what asks for a frame.
@@ -287,6 +292,107 @@ impl App {
         }
         self.main_next = out.repaint_delay().map(|wait| Instant::now() + wait);
         self.sync_sites();
+        // (The page shown, so its help, may have changed)
+        if let Some(help) = &self.help {
+            help.window.request_redraw();
+        }
+    }
+
+    /// Opens the detached Help window when the shell has help detached, and closes it when not: borderless, kept
+    /// above other windows, sized as it was left.
+    fn sync_help(&mut self, event_loop: &ActiveEventLoop) {
+        match (self.shell.help_detached, self.help.is_some()) {
+            (true, false) => {
+                let (Some(gpu), Some(instance)) = (&self.gpu, &self.instance) else { return };
+                let size = self.shell.help_window_size;
+                let attributes = with_app_icon(
+                    Window::default_attributes()
+                        .with_title("Task Proxy Help")
+                        .with_decorations(false)
+                        .with_window_level(WindowLevel::AlwaysOnTop)
+                        .with_inner_size(LogicalSize::new(size.x as f64, size.y as f64)),
+                );
+                let Ok(window) = event_loop.create_window(attributes).map(Arc::new) else { return };
+                let Ok(surface) = instance.create_surface(window.clone()) else { return };
+                window.request_redraw();
+                self.help = Some(Surface::new(gpu, window, surface));
+            }
+            (false, true) => {
+                self.help = None;
+                self.help_next = None;
+                if let Some(main) = &self.main {
+                    main.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_help(&mut self) {
+        let (Some(gpu), Some(help)) = (&self.gpu, &mut self.help) else { return };
+        let ppp = help.window.scale_factor() as f32;
+        help.ctx.set_pixels_per_point(ppp);
+        help.input.pixels_per_point = ppp;
+        let size = help.size();
+        let input = help.input.take(self.start.elapsed().as_secs_f64());
+        let shell = &mut self.shell;
+        let out = help.ctx.run(input, Rect::from_min_size(vec2(0.0, 0.0), size), |ui| shell.help_window_ui(ui));
+        let under = help.ctx.theme.popup_bg;
+        help.present(gpu, &out, under);
+        let focused = help.ctx.focused();
+        help.input.apply_output(&help.window, &out, focused);
+        if out.needs_repaint {
+            help.window.request_redraw();
+        }
+        self.help_next = out.repaint_delay().map(|wait| Instant::now() + wait);
+        // (Attach or Close shows in the app's window)
+        if !self.shell.help_detached
+            && let Some(main) = &self.main
+        {
+            main.window.request_redraw();
+        }
+    }
+
+    /// An event in the detached Help window: drawn, sized, moved or sized by the system from its header or corner,
+    /// closed (as Close), or its input.
+    fn help_event(&mut self, event: WindowEvent) {
+        let Some(help) = &mut self.help else { return };
+        match &event {
+            WindowEvent::RedrawRequested => return self.draw_help(),
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = &self.gpu {
+                    help.resize(gpu, size.width, size.height);
+                }
+                self.shell.help_window_size = help.size();
+                help.window.request_redraw();
+                return;
+            }
+            WindowEvent::CloseRequested => {
+                self.shell.close_help_window();
+                return;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let ppp = help.window.scale_factor();
+                self.help_pointer = vec2((position.x / ppp) as f32, (position.y / ppp) as f32);
+            }
+            WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, button: winit::event::MouseButton::Left, .. } => {
+                match crate::shell::help_window_grab(self.help_pointer, help.size()) {
+                    Some(crate::shell::HelpGrab::Move) => {
+                        let _ = help.window.drag_window();
+                        return;
+                    }
+                    Some(crate::shell::HelpGrab::Resize) => {
+                        let _ = help.window.drag_resize_window(winit::window::ResizeDirection::SouthEast);
+                        return;
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        if help.input.on_event(&event) {
+            help.window.request_redraw();
+        }
     }
 
     /// Shows the screen saver over every monitor, unless it shows already.
@@ -514,9 +620,20 @@ impl ApplicationHandler<UiMessage> for App {
         if let Some(at) = self.saver.as_ref().and_then(|s| s.surfaces.iter().position(|s| s.surface.window.id() == id)) {
             return self.saver_event(at, event);
         }
+        if self.help.as_ref().is_some_and(|h| h.window.id() == id) {
+            return self.help_event(event);
+        }
         // This computer is in use while its window has input, for the screen saver where the system can't say
         match &event {
-            WindowEvent::Focused(focused) => crate::screen_saver::focus_changed(*focused),
+            WindowEvent::Focused(focused) => {
+                crate::screen_saver::focus_changed(*focused);
+                if *focused {
+                    crate::files::window_focused();
+                    if let Some(main) = &self.main {
+                        main.window.request_redraw();
+                    }
+                }
+            }
             event if is_input(event) => crate::screen_saver::local_input(),
             _ => {}
         }
@@ -567,15 +684,24 @@ impl ApplicationHandler<UiMessage> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_help(event_loop);
         // Frames asked for later (the screen saver's, a preview's, glyphs tried again) drawn when due
         let now = Instant::now();
         let mut soonest: Option<Instant> = None;
+        if let (Some(due), Some(help)) = (self.help_next, &self.help) {
+            if due <= now {
+                self.help_next = None;
+                help.window.request_redraw();
+            } else {
+                soonest = Some(due);
+            }
+        }
         if let (Some(due), Some(main)) = (self.main_next, &self.main) {
             if due <= now {
                 self.main_next = None;
                 main.window.request_redraw();
             } else {
-                soonest = Some(due);
+                soonest = Some(soonest.map_or(due, |at| at.min(due)));
             }
         }
         for s in self.saver.iter_mut().flat_map(|s| s.surfaces.iter_mut()) {
@@ -669,6 +795,9 @@ pub fn run(
         main: None,
         main_next: None,
         saver: None,
+        help: None,
+        help_next: None,
+        help_pointer: vec2(0.0, 0.0),
         start: Instant::now(),
         closing: false,
     };

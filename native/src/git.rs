@@ -255,7 +255,7 @@ fn set_pending(app: &AppCtx, all: serde_json::Map<String, Value>) {
         p.insert(key.clone(), Value::Object(all));
     }
     let app = app.clone();
-    taskproxy::app::spawn(async move {
+    taskproxy::app::spawn_ordered(async move {
         // (One save at a time, so the one reading the latest is the one that lands last)
         let _saving = SAVING_PENDING.lock().await;
         let all = PENDING.lock().ok().and_then(|p| p.get(&key).cloned()).unwrap_or_default();
@@ -333,7 +333,7 @@ pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
             set.insert(String::from("_aiReviews"), Value::Object(reviews));
         }
         let app2 = app.clone();
-        taskproxy::app::spawn(async move {
+        taskproxy::app::spawn_ordered(async move {
             if let Ok(args) = taskproxy::commands::Args::new(json!({ "id": id, "patch": { "set": set }, "screen": "native-git" })) {
                 let _ = taskproxy::commands::from_window(&app2, crate::host::WINDOW, "patch_project_data", args).await;
             }
@@ -524,7 +524,8 @@ impl Git {
             self.wake.clone(),
             name.to_string(),
         );
-        taskproxy::app::spawn(async move {
+        let ordered = name.starts_with("patch_");
+        crate::ui::spawn_command(ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => {
                     taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await
@@ -2062,6 +2063,12 @@ impl Git {
             if played {
                 return true;
             }
+        }
+        // A PDF in the web view's own viewer, as in Files
+        if let (true, Some(base)) = (preview::is_pdf(full), taskproxy::shell_view::file_server_base()) {
+            let height = ui.available_height().max(120.0);
+            self.sites.document_ui(ui, &format!("git:{full}"), &preview::file_url(&base, full), height, "previews");
+            return true;
         }
         if let (Some(kind), Some(base)) = (preview::media_kind(full), taskproxy::shell_view::file_server_base()) {
             let html = preview::media_page(&preview::file_url(&base, full), kind);

@@ -84,7 +84,8 @@ impl Editor {
 
     fn send(&self, name: &str, args: Value) {
         let (app, wake, name) = (self.app.clone(), self.wake.clone(), name.to_string());
-        taskproxy::app::spawn(async move {
+        let ordered = name.starts_with("patch_");
+        crate::ui::spawn_command(ordered, async move {
             if let Ok(args) = Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await;
             }

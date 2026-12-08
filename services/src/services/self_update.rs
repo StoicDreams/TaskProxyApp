@@ -51,6 +51,15 @@ pub fn is_newer(offered: &str, current: &str) -> bool {
     matches!((numbers(offered), numbers(current)), (Some(offered), Some(current)) if offered > current)
 }
 
+/// Notes as written for people: the release upload writes line ends escaped (`\\n`) into `update.json`, so notes with
+/// no line end of their own have theirs read back (2026-12-07: a release's showed as one heading, `\\n` and all).
+fn unescaped_notes(notes: &str) -> String {
+    if notes.contains('\n') || !notes.contains("\\n") {
+        return notes.to_string();
+    }
+    notes.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+}
+
 /// The release `update.json` offers for `platform`, when it is newer than `current`.
 pub fn read_manifest(body: &[u8], platform: &str, current: &str) -> Result<Option<Offer>, String> {
     let manifest: Value = serde_json::from_slice(body)
@@ -75,9 +84,9 @@ pub fn read_manifest(body: &[u8], platform: &str, current: &str) -> Result<Optio
         version: version.to_string(),
         notes: manifest["notes"]
             .as_str()
-            .map(str::trim)
-            .filter(|notes| !notes.is_empty())
-            .map(String::from),
+            .map(unescaped_notes)
+            .map(|notes| notes.trim().to_string())
+            .filter(|notes| !notes.is_empty()),
         url: url.to_string(),
         signature: signature.to_string(),
     }))
@@ -294,6 +303,16 @@ mod tests {
             read_manifest(&body, "linux-x86_64", "2.4.0").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn notes_written_with_escaped_line_ends_read_as_lines() {
+        assert_eq!(unescaped_notes("# Release Notes\\n\\nRelease 2.4.5."), "# Release Notes\n\nRelease 2.4.5.");
+        assert_eq!(unescaped_notes("Line one\nUse `\\n` in strings."), "Line one\nUse `\\n` in strings.", "real line ends: as written");
+        let mut body: serde_json::Value = serde_json::from_slice(&manifest("2.4.0", "https://cdn.example/native.AppImage")).unwrap();
+        body["notes"] = serde_json::json!("# Release Notes\\n\\nFixes.");
+        let offer = read_manifest(body.to_string().as_bytes(), "linux-x86_64", "2.3.9").unwrap().unwrap();
+        assert_eq!(offer.notes.as_deref(), Some("# Release Notes\n\nFixes."));
     }
 
     #[test]
