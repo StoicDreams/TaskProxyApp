@@ -262,6 +262,8 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::services::commit_queue::CommitQueue::default())
         .manage(crate::services::shared_data::DataRevs::default())
         .manage(crate::services::task_manager::TaskManagerState::default())
+        .manage(crate::services::logs::LogsState::default())
+        .manage(crate::services::log_reports::LogIndexState::default())
         .manage(crate::services::ci_status::CiShown::default())
         .manage(crate::services::ai::ModelsShown::default())
         .manage(crate::services::ollama::OllamaState::default())

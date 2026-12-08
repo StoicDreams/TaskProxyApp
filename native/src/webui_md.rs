@@ -16,7 +16,7 @@ use taskproxy::app::AppCtx;
 pub enum Block {
     Markdown(String),
     /// Tabs: their theme colour, and each one's name and what it shows.
-    Tabs { theme: String, tabs: Vec<(String, Vec<Block>)> },
+    Tabs { theme: String, tabs: Vec<(String, Vec<Block>)>, by_os: bool },
     Alert { variant: String, text: String },
     /// A `webui-quote`: a bar of its theme's colour beside the text, not an alert.
     Quote { variant: String, text: String },
@@ -300,7 +300,8 @@ pub fn parse(text: &str) -> Vec<Block> {
                 Some(src) => Block::Remote(src),
                 None => Block::Segment(parse(inner)),
             },
-            "webui-tabs" => Block::Tabs { theme: attr(tag, "theme").unwrap_or_default(), tabs: tabs(inner) },
+            // (`data-subscribe="app-os-tab:setTab"`: opened on the tab named for this computer's system)
+            "webui-tabs" => Block::Tabs { theme: attr(tag, "theme").unwrap_or_default(), tabs: tabs(inner), by_os: attr(tag, "data-subscribe").is_some_and(|s| s.contains("app-os-tab")) },
             "webui-alert" => Block::Alert { variant: attr(tag, "variant").or_else(|| attr(tag, "theme")).unwrap_or_else(|| String::from("info")), text: dedent(inner) },
             _ => Block::Segment(parse(inner)),
         });
@@ -375,6 +376,18 @@ fn tabs(inner: &str) -> Vec<(String, Vec<Block>)> {
         out.push((name, content));
     }
     out
+}
+
+/// Which of tabs named for systems (Windows, macOS, Linux, any case) is this computer's: its place, else the first.
+pub fn os_tab<'a>(names: impl Iterator<Item = &'a str>) -> usize {
+    let os = crate::pages::this_os();
+    names
+        .map(|name| name.trim().to_lowercase())
+        .position(|name| match os {
+            "macos" => name == "macos" || name == "mac" || name == "osx",
+            other => name == other,
+        })
+        .unwrap_or(0)
 }
 
 /// Where Web UI's shared documents are read from, and what to wake when one has been.
@@ -518,11 +531,11 @@ fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, componen
                     ui.weak("Reading…");
                 }
             },
-            Block::Tabs { theme, tabs } => {
+            Block::Tabs { theme, tabs, by_os } => {
                 let which = *counter;
                 *counter += 1;
                 let key = (file.to_string(), which);
-                let mut chosen = CHOSEN.with(|c| c.borrow().get(&key).copied().unwrap_or(0));
+                let mut chosen = CHOSEN.with(|c| c.borrow().get(&key).copied()).unwrap_or_else(|| if *by_os { os_tab(tabs.iter().map(|(name, _)| name.as_str())) } else { 0 });
                 let names: Vec<&str> = tabs.iter().map(|(name, _)| name.as_str()).collect();
                 let _ = theme;
                 if ui.push_id(("tabs", which), |ui| ui.tabs(&mut chosen, &names)).changed() {
@@ -593,7 +606,7 @@ mod tests {
     fn web_ui_elements_are_read_into_blocks_and_their_lines_out_of_their_indent() {
         let blocks = parse(HELP);
         assert_eq!(blocks[0], Block::Markdown(String::from("## Help")));
-        let Block::Tabs { theme, tabs } = &blocks[1] else { panic!("{:?}", blocks[1]) };
+        let Block::Tabs { theme, tabs, .. } = &blocks[1] else { panic!("{:?}", blocks[1]) };
         assert_eq!(theme, "info");
         assert_eq!(tabs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["First", "Second"]);
         assert_eq!(tabs[0].1, vec![Block::Segment(vec![Block::Markdown(String::from("Some text.\n1. **One**: a step."))])]);
@@ -717,6 +730,18 @@ Inner text
         assert!(group("Windows: failed") != quote && group("MacOS: TODO") != quote, "the lines round it aren't");
         let (quoted, after) = (harness.get(Role::Paragraph, "Rust: not found").rect, harness.get(Role::Paragraph, "MacOS: TODO").rect);
         assert!(quoted.min.x > after.min.x, "a quote's text is beside its bar");
+    }
+
+    /// GitHub's alerts are callouts in a page: `> [!WARNING]` is a warning with its title, never its marker
+    /// (2026-12-07: the marker showed as text).
+    #[test]
+    fn a_quote_marked_as_an_alert_is_a_callout() {
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            prose_ui(ui, "callout", "> [!WARNING]\n> Pushing to main releases.", Reading::WEB);
+        });
+        harness.step();
+        let tree = harness.tree().dump();
+        assert!(tree.contains("Warning") && tree.contains("Pushing to main releases.") && !tree.contains("[!WARNING]"), "{tree}");
     }
 
     /// A markdown table is drawn as a table: its header's and rows' cells each text of their own, side by side in their

@@ -19,7 +19,9 @@ use taskproxy::services::page_format::{self, Page};
 #[path = "pages_ai.rs"]
 mod ai_write;
 #[path = "pages_bar.rs"]
-mod bar;
+pub(crate) mod bar;
+#[path = "page_inputs.rs"]
+mod inputs;
 
 /// How long typing pauses before the draft is kept.
 const DRAFT_DELAY: Duration = Duration::from_millis(400);
@@ -85,6 +87,65 @@ pub enum Part {
     Code { language: String, code: String, before: String },
     Media(crate::page_media::Media),
     Gallery(Vec<crate::page_media::Media>),
+    /// Tabs (`<!-- tabs -->`, `<!-- tab: Name -->`, `<!-- /tabs -->`): across the top, or down the side.
+    Tabs { side: bool, tabs: Vec<PageTab> },
+}
+
+/// A tab of a page's tabs: its name, the system it opens on (`windows`, `macos` or `linux`), and its parts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageTab {
+    pub name: String,
+    pub os: Option<String>,
+    pub parts: Vec<Part>,
+}
+
+/// `parts` and every part in their tabs, in order.
+pub fn every_part(parts: &[Part]) -> Vec<&Part> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.push(part);
+        if let Part::Tabs { tabs, .. } = part {
+            for tab in tabs {
+                out.extend(every_part(&tab.parts));
+            }
+        }
+    }
+    out
+}
+
+/// What an HTML comment on a line of its own says, trimmed (`<!-- tabs: side -->` is `tabs: side`).
+fn comment_of(line: &str) -> Option<&str> {
+    line.trim().strip_prefix("<!--")?.strip_suffix("-->").map(str::trim)
+}
+
+/// Whether a line starts tabs, and whether they're down the side: `<!-- tabs -->`, `<!-- tabs: side -->`.
+fn tabs_start(line: &str) -> Option<bool> {
+    let said = comment_of(line)?;
+    let rest = said.strip_prefix("tabs")?;
+    match rest.trim() {
+        "" => Some(false),
+        rest => rest.strip_prefix(':').map(|how| how.trim() == "side"),
+    }
+}
+
+/// A tab's line: `<!-- tab: Windows (os: windows) -->` is its name and the system it opens on.
+fn tab_line(line: &str) -> Option<(String, Option<String>)> {
+    let said = comment_of(line)?.strip_prefix("tab:")?.trim();
+    if let Some((name, rest)) = said.rsplit_once('(')
+        && let Some(os) = rest.trim().strip_suffix(')').and_then(|r| r.trim().strip_prefix("os:"))
+    {
+        return Some((name.trim().to_string(), Some(os.trim().to_lowercase())));
+    }
+    Some((said.to_string(), None))
+}
+
+/// This computer's system as tabs name it.
+pub fn this_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macos",
+        "windows" => "windows",
+        _ => "linux",
+    }
 }
 
 /// The last line of `prose` as the web page handler names a block's run by it (`lastText`): tags taken out, then
@@ -101,6 +162,9 @@ thread_local! {
     /// How many segments were drawn on this thread, for tests that check those out of sight aren't.
     pub static SEGMENTS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// Where the tabs chosen in pages are kept, in the project's data: by page, segment and tabs, the tab's name.
+const PAGE_TABS: &str = "_pageTabs";
 
 /// How far out of sight (points above and below) a page's segments are still drawn.
 const SIGHT_MARGIN: f32 = 400.0;
@@ -173,6 +237,42 @@ pub fn parts(segment: &str) -> Vec<Part> {
             }
             since_media = true;
             continue;
+        } else if let Some(side) = tabs_start(line) {
+            // Tabs: their lines to the `<!-- /tabs -->` that ends them (tabs in them, and code, kept whole)
+            let text = prose.join("\n");
+            if !text.trim().is_empty() {
+                out.push(Part::Prose(text.trim().to_string()));
+            }
+            prose.clear();
+            let mut tabs: Vec<(String, Option<String>, Vec<&str>)> = Vec::new();
+            let (mut depth, mut fence): (usize, Option<String>) = (1, None);
+            for inner in lines.by_ref() {
+                let t = inner.trim_start();
+                let mark: String = t.chars().take_while(|c| *c == '`' || *c == '~').collect();
+                match &fence {
+                    Some(open) if t.starts_with(open.as_str()) && t.trim().chars().all(|c| open.starts_with(c)) => fence = None,
+                    Some(_) => {}
+                    None if mark.len() >= 3 => fence = Some(mark),
+                    None if tabs_start(inner).is_some() => depth += 1,
+                    None if comment_of(inner) == Some("/tabs") => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    None if depth == 1 && let Some((name, os)) = tab_line(inner) => {
+                        tabs.push((name, os, Vec::new()));
+                        continue;
+                    }
+                    None => {}
+                }
+                if let Some((_, _, lines)) = tabs.last_mut() {
+                    lines.push(inner);
+                }
+            }
+            out.push(Part::Tabs { side, tabs: tabs.into_iter().map(|(name, os, lines)| PageTab { name, os, parts: parts(&lines.join("\n")) }).collect() });
+            since_code.clear();
+            since_media = false;
         } else {
             prose.push(line);
             since_code.push(line);
@@ -382,6 +482,8 @@ enum Incoming {
     /// Pictures or files put into the project for the segment at `at` (pasted or dropped): their markdown, typed at
     /// the caret of its editor (`field`) when it's still edited, or added at its end.
     Placed { at: usize, field: Option<fabric_ui::Id>, markdown: Vec<String> },
+    /// The project's files a file input's filter found.
+    InputFiles { filter: String, files: Vec<String> },
 }
 
 /// What the page bar's Page menu asks the shell for: the page's own place in the project.
@@ -440,6 +542,8 @@ pub struct Pages {
     /// The page's own variables' values, set in Variables' Page scope (or by the page's front matter), for its
     /// scripts and placeholders; gone when another page opens, as the web page's are.
     pub values: BTreeMap<String, String>,
+    /// The project's files the page's file inputs list.
+    input_files: inputs::Files,
     /// Write with AI for the segment edited.
     pub ai: ai_write::AiState,
     /// The page bar's Import, Export and Write with AI.
@@ -524,6 +628,7 @@ impl Pages {
             follow: None,
             focus_segment: None,
             values: BTreeMap::new(),
+            input_files: inputs::Files::default(),
             ai: ai_write::AiState::default(),
             bar: bar::BarState::default(),
             sites: crate::site_view::Sites::default(),
@@ -594,6 +699,7 @@ impl Pages {
         }
         self.keep_draft();
         self.values.clear();
+        self.input_files = inputs::Files::default();
         self.asked = Some(id.to_string());
         self.editing.clear();
         self.field_ids.clear();
@@ -613,11 +719,12 @@ impl Pages {
         let Some(segments) = self.loaded.as_ref().map(|l| l.now.segments.clone()) else { return Vec::new() };
         let mut scripts = Vec::new();
         for segment in &segments {
-            for part in self.parts(segment).iter() {
-                if let Part::Code { language, code, .. } = part
-                    && runs(language)
-                {
-                    scripts.extend(script_vars(code));
+            for part in every_part(&self.parts(segment)) {
+                if let Part::Code { language, code, .. } = part {
+                    if runs(language) {
+                        scripts.extend(script_vars(code));
+                    }
+                    scripts.extend(inputs::variables_of(language, code));
                 }
             }
         }
@@ -644,12 +751,16 @@ impl Pages {
             .collect()
     }
 
+    /// A page variable's value: set on the page, else its front matter's.
+    fn page_value(&self, name: &str) -> Option<String> {
+        self.values.get(name).cloned().or_else(|| self.loaded.as_ref().and_then(|l| l.now.fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())))
+    }
+
     /// The page values a script is sent with: those of its `$variables` the page has.
     fn page_values(&self, script: &str) -> Value {
         let mut out = serde_json::Map::new();
         for name in script_vars(script) {
-            let value = self.values.get(&name).cloned().or_else(|| self.loaded.as_ref().and_then(|l| l.now.fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())));
-            if let Some(value) = value {
+            if let Some(value) = self.page_value(&name) {
                 out.insert(name, Value::String(value));
             }
         }
@@ -808,6 +919,9 @@ impl Pages {
                 }
                 None => self.note = Some((err, "danger")),
             },
+            Incoming::InputFiles { filter, files } => {
+                self.input_files.0.insert(filter, Some(files));
+            }
             Incoming::Preview { script, masked } => {
                 self.previews.insert(script, masked);
             }
@@ -1667,30 +1781,104 @@ impl Pages {
         let page_key = format!("page:{}#{at}", l.id);
         let found = self.parts(&text);
         // (In the theme's segment look, see-through, Web UI's 1.5 × padding inside, as the web page's segments)
-        ui.segment(12.0, |ui| {
-            for part in found.iter() {
-                match part {
-                    // (With Web UI's elements it holds drawn, as Files' Preview draws a page file: one renderer)
-                    Part::Prose(prose) => {
-                        let filled = self.filled(prose);
-                        if let Some(url) = crate::webui_md::prose_ui(ui, &page_key, &filled, crate::webui_md::Reading::WEB) {
-                            self.link(&url);
-                        }
+        let mut tab_sets = 0;
+        ui.segment(12.0, |ui| self.parts_ui(ui, &found, &page_key, &mut index, &mut tab_sets));
+    }
+
+    /// A segment's parts drawn in order, `index` numbering its code blocks and `tab_sets` its tabs.
+    fn parts_ui(&mut self, ui: &mut Ui, found: &[Part], page_key: &str, index: &mut usize, tab_sets: &mut usize) {
+        for part in found.iter() {
+            match part {
+                // (With Web UI's elements it holds drawn, as Files' Preview draws a page file: one renderer)
+                Part::Prose(prose) => {
+                    let filled = self.filled(prose);
+                    if let Some(url) = crate::webui_md::prose_ui(ui, page_key, &filled, crate::webui_md::Reading::WEB) {
+                        self.link(&url);
                     }
-                    Part::Code { language, code, before } => {
-                        index += 1;
-                        ui.push_id(("code", index), |ui| self.code_ui(ui, language, code, before, index));
-                    }
-                    Part::Media(media) => ui.push_id(("media", &media.path), |ui| self.media.ui(ui, media)),
-                    Part::Gallery(items) => ui.push_id(("gallery", &items[0].path), |ui| self.media.gallery_ui(ui, items)),
+                }
+                Part::Code { language, code, before } => {
+                    *index += 1;
+                    let at = *index;
+                    ui.push_id(("code", at), |ui| self.code_ui(ui, language, code, before, at));
+                }
+                Part::Media(media) => ui.push_id(("media", &media.path), |ui| self.media.ui(ui, media)),
+                Part::Gallery(items) => ui.push_id(("gallery", &items[0].path), |ui| self.media.gallery_ui(ui, items)),
+                Part::Tabs { side, tabs } => {
+                    *tab_sets += 1;
+                    let key = format!("{page_key}#tabs{tab_sets}");
+                    ui.push_id(("tabs", *tab_sets), |ui| self.tabs_ui(ui, &key, *side, tabs, index, tab_sets));
                 }
             }
-        });
+        }
+    }
+
+    /// Tabs: the one last chosen on this page (kept with the project), else the one for this computer's system,
+    /// else the first; across the top, or down the side.
+    fn tabs_ui(&mut self, ui: &mut Ui, key: &str, side: bool, tabs: &[PageTab], index: &mut usize, tab_sets: &mut usize) {
+        if tabs.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = tabs.iter().map(|t| t.name.as_str()).collect();
+        let kept = taskproxy::shell_view::project_value(&self.app, PAGE_TABS).and_then(|(_, v)| v[key].as_str().map(String::from));
+        let mut chosen = kept
+            .and_then(|name| names.iter().position(|n| *n == name))
+            .or_else(|| tabs.iter().position(|t| t.os.as_deref() == Some(this_os())))
+            .unwrap_or_else(|| crate::webui_md::os_tab(names.iter().copied()));
+        let shown = chosen.min(tabs.len() - 1);
+        // (Code blocks and tabs are numbered in the page's order, those in tabs not shown included, so a block keeps
+        // its number, and its run's name, whichever tab shows)
+        let count = |tabs: &[PageTab], code: bool| tabs.iter().flat_map(|t| every_part(&t.parts)).filter(|p| if code { matches!(p, Part::Code { .. }) } else { matches!(p, Part::Tabs { .. }) }).count();
+        let (mut at, mut sets) = (*index + count(&tabs[..shown], true), *tab_sets + count(&tabs[..shown], false));
+        if side {
+            ui.horizontal(|ui| {
+                let w = names.iter().map(|n| ui.layout_text(n, ui.theme().text_size, None).size.x).fold(0.0, f32::max) + 32.0;
+                ui.vertical_sized(w.min(ui.available_width() * 0.4), |ui| {
+                    for (k, name) in names.iter().enumerate() {
+                        if ui.selectable(k == shown, name).clicked() {
+                            chosen = k;
+                        }
+                    }
+                });
+                let w = ui.available_width();
+                ui.vertical_sized(w, |ui| self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets));
+            });
+        } else {
+            ui.tabs(&mut chosen, &names);
+            self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets);
+        }
+        *index += count(tabs, true);
+        *tab_sets += count(tabs, false);
+        if chosen != shown {
+            self.keep_tab(key, names[chosen.min(names.len() - 1)]);
+        }
+    }
+
+    /// Keeps the tab chosen in a page's tabs with the open project.
+    fn keep_tab(&self, key: &str, name: &str) {
+        let Some((id, mut kept)) = taskproxy::shell_view::project_value(&self.app, PAGE_TABS) else { return };
+        if !kept.is_object() {
+            kept = json!({});
+        }
+        kept[key] = json!(name);
+        self.call("patch_project_data", json!({ "id": id, "patch": { "set": { PAGE_TABS: kept } }, "screen": "native-pages" }), |_| None);
     }
 
     /// A code block, as the web page draws one: a bar with Copy (and Run for PowerShell) and its language, over the
     /// code, highlighted. A PowerShell block shows its values filled in and masked, as they'll run.
     fn code_ui(&mut self, ui: &mut Ui, language: &str, code: &str, before: &str, index: usize) {
+        // A field for a page variable
+        if language == "taskproxy-input" {
+            self.input_ui(ui, code);
+            return;
+        }
+        // Another markdown file, drawn in its place
+        if language == "taskproxy-include" {
+            let page = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
+            if let Some(url) = self.media.include_ui(ui, code, &format!("{page}#{index}")) {
+                self.link(&url);
+            }
+            return;
+        }
         // A website, in the isolated web view
         if language == "taskproxy-website" {
             let settings = crate::site_view::block_settings(code);
@@ -2594,6 +2782,97 @@ mod tests {
         harness.click(Role::ComboBox, "Page").step();
         harness.step();
         assert!(harness.query(Role::ListBoxOption, "Hide Web Pictures").is_some());
+    }
+
+    /// An input block is a field for the page variable it names: what's typed or chosen is that variable's value,
+    /// which Variables' Page scope lists and the page's scripts are sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_input_block_sets_the_page_variable_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let segment = "```taskproxy-input\nvariable: Episode\nlabel: Episode number\n```\n```taskproxy-input\nvariable: Stage\nkind: choice\noptions: dev, prod\n```\n```pwsh\nWrite-Host $Episode $Stage\n```";
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        harness.get(Role::Label, "Episode number");
+        harness.focus(Role::TextInput, "Episode number");
+        harness.type_text("12");
+        harness.step();
+        harness.click(Role::ComboBox, "Stage").step();
+        harness.step();
+        harness.click(Role::ListBoxOption, "prod").step();
+        harness.step();
+        let mut pages = pages.borrow_mut();
+        assert_eq!(pages.values.get("Episode").map(String::as_str), Some("12"));
+        assert_eq!(pages.values.get("Stage").map(String::as_str), Some("prod"));
+        assert_eq!(pages.page_values("Write-Host $Episode $Stage"), json!({ "Episode": "12", "Stage": "prod" }));
+        let listed: Vec<String> = pages.variables().into_iter().map(|(name, _)| name).collect();
+        assert!(listed.contains(&String::from("Episode")) && listed.contains(&String::from("Stage")), "{listed:?}");
+    }
+
+    /// A file input lists the project's files its filter finds, and the one chosen is the page variable's value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_input_offers_the_projects_files_its_filter_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/build.ps1"), "").unwrap();
+        std::fs::write(root.join("notes.md"), "").unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let segment = "```taskproxy-input\nvariable: Script\nkind: file\nfilter: *.ps1\n```";
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while harness.query(Role::ComboBox, "Script").is_none() {
+                harness.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the files listed: {}", harness.tree().dump()));
+        harness.click(Role::ComboBox, "Script").step();
+        harness.step();
+        assert!(harness.query(Role::ListBoxOption, "notes.md").is_none());
+        harness.click(Role::ListBoxOption, "scripts/build.ps1").step();
+        assert_eq!(pages.borrow().values.get("Script").map(String::as_str), Some("scripts/build.ps1"));
+    }
+
+    /// Tabs in a page (`<!-- tabs -->` … `<!-- /tabs -->`): one shown at a time, opened on this computer's system,
+    /// their code blocks still run, and the tab chosen kept with the project.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tabs_show_one_at_a_time_open_on_this_system_and_keep_the_one_chosen() {
+        let segment = "Set up:\n<!-- tabs -->\n<!-- tab: Windows (os: windows) -->\nOn Windows.\n```pwsh\nwinget install x\n```\n<!-- tab: macOS (os: macos) -->\nOn a Mac.\n<!-- tab: Linux (os: linux) -->\nOn Linux.\n<!-- /tabs -->\nAfter.";
+        let found = parts(segment);
+        let [Part::Prose(before), Part::Tabs { side: false, tabs }, Part::Prose(after)] = &found[..] else { panic!("{found:?}") };
+        assert_eq!((before.as_str(), after.as_str()), ("Set up:", "After."));
+        assert_eq!(tabs.iter().map(|t| (t.name.as_str(), t.os.as_deref())).collect::<Vec<_>>(), vec![("Windows", Some("windows")), ("macOS", Some("macos")), ("Linux", Some("linux"))]);
+        assert!(matches!(&tabs[0].parts[..], [Part::Prose(_), Part::Code { language, .. }] if language == "pwsh"), "{:?}", tabs[0].parts);
+        assert!(matches!(&parts("<!-- tabs: side -->\n<!-- tab: A -->\na\n<!-- /tabs -->")[..], [Part::Tabs { side: true, .. }]));
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let (pages, mut harness) = drawn_page(app.clone(), &[segment], &[segment]);
+        let shown = |h: &Harness<'static>, text: &str| h.tree().dump().contains(text);
+        let mine = match this_os() { "windows" => "On Windows.", "macos" => "On a Mac.", _ => "On Linux." };
+        assert!(shown(&harness, mine), "{}", harness.tree().dump());
+        let other = if mine == "On Linux." { ("macOS", "On a Mac.") } else { ("Linux", "On Linux.") };
+        assert!(!shown(&harness, other.1));
+        harness.click(Role::Tab, other.0).step();
+        harness.step();
+        assert!(shown(&harness, other.1) && !shown(&harness, mine));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !taskproxy::shell_view::project_value(&app, PAGE_TABS).is_some_and(|(_, v)| v.as_object().is_some_and(|o| o.values().any(|v| v == other.0))) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the tab chosen kept with the project");
+        // Shown again (another page, then this), the tab chosen is the one shown
+        drop(pages);
+        let (_, harness) = drawn_page(app, &[segment], &[segment]);
+        assert!(shown(&harness, other.1) && !shown(&harness, mine));
     }
 
     /// Typing into a saved page's segment keeps going into it once the page shows its unsaved-changes warning above

@@ -153,6 +153,7 @@ struct Playing {
 
 enum Loaded {
     Image(String, Result<fabric_ui::images::DecodedImage, String>),
+    Include(String, Result<String, String>),
     Video(String, Result<Clip, String>),
 }
 
@@ -177,14 +178,19 @@ pub struct PageMedia {
     pub large: Option<Media>,
     /// Why a picture couldn't be copied.
     copy_notes: Arc<Mutex<Vec<String>>>,
+    /// Project files included in the page (`taskproxy-include`), by path: None while read.
+    includes: HashMap<String, Option<Result<String, String>>>,
 }
+
+/// The most of a file included in a page.
+const MOST_INCLUDED: u64 = 1024 * 1024;
 
 /// How wide a gallery's thumbnails are, unless its pictures say.
 pub const THUMBNAIL: f32 = 200.0;
 
 impl PageMedia {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PageMedia {
-        PageMedia { app, wake, inbox: Arc::default(), images: HashMap::new(), video: None, player: None, unused: Vec::new(), note: None, open_in_files: None, open_url: None, large: None, copy_notes: Arc::default() }
+        PageMedia { app, wake, inbox: Arc::default(), images: HashMap::new(), video: None, player: None, unused: Vec::new(), note: None, open_in_files: None, open_url: None, large: None, copy_notes: Arc::default(), includes: HashMap::new() }
     }
 
     /// Lets every picture and video go (another page, or another project): freed on the next frame.
@@ -195,6 +201,7 @@ impl PageMedia {
             }
         }
         self.large = None;
+        self.includes.clear();
         self.stop();
     }
 
@@ -231,6 +238,11 @@ impl PageMedia {
                             Ok(image) => Preview::Decoded(image),
                             Err(err) => Preview::Failed(err),
                         });
+                    }
+                }
+                Loaded::Include(path, result) => {
+                    if self.includes.contains_key(&path) {
+                        self.includes.insert(path, Some(result));
                     }
                 }
                 Loaded::Video(path, result) => {
@@ -297,6 +309,50 @@ impl PageMedia {
                 }
             }
             _ => self.video_ui(ui, media),
+        }
+    }
+
+    /// A `taskproxy-include` block (`src: ../docs/steps.md`, or one of Web UI's documents at
+    /// `https://cdn.myfi.ws/d/...`): the markdown file it names drawn in its place, as the page's own prose is. A link
+    /// clicked in it, for the page to follow.
+    pub fn include_ui(&mut self, ui: &mut Ui, settings: &str, key: &str) -> Option<String> {
+        // (Ids of its own: two includes drawn together never share what's kept of their blocks)
+        ui.push_id(("include", key), |ui| self.include_in(ui, settings, key))
+    }
+
+    fn include_in(&mut self, ui: &mut Ui, settings: &str, key: &str) -> Option<String> {
+        let src = crate::site_view::block_settings(settings).get("src").cloned().unwrap_or_default();
+        let src = src.trim();
+        if taskproxy::services::cdn_docs::doc_name(src).is_some() {
+            return crate::webui_md::ui(ui, key, &[crate::webui_md::Block::Remote(src.to_string())]);
+        }
+        let Some(path) = resolve(src).filter(|p| !is_web_address(p)) else {
+            crate::widgets::alert(ui, "This include block needs a src: setting with a markdown file of the project (from this page's file, as ../../docs/steps.md), or one of Web UI's documents at https://cdn.myfi.ws/d/.", "warning", false);
+            return None;
+        };
+        if !self.includes.contains_key(&path) {
+            self.includes.insert(path.clone(), None);
+            let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.clone());
+            taskproxy::app::spawn_blocking(move || {
+                let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_INCLUDED)
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(|_| String::from("It isn't text.")))
+                    .map(|text| text.replace('\r', ""));
+                PageMedia::push(&inbox, &wake, Loaded::Include(path, result));
+            });
+        }
+        match self.includes.get(&path) {
+            Some(Some(Ok(text))) => {
+                let text = text.clone();
+                crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), &text, crate::webui_md::Reading::WEB)
+            }
+            Some(Some(Err(err))) => {
+                crate::widgets::alert(ui, &format!("{path} can't be included: {err}"), "warning", false);
+                None
+            }
+            _ => {
+                ui.weak(&format!("Reading {path}…"));
+                None
+            }
         }
     }
 
@@ -849,5 +905,42 @@ mod tests {
         // Kept: read again from the data folder with the server gone
         played.answer("https://example.com/a.png", 404, Vec::new());
         assert!(web_media::fetch(&app, "https://example.com/a.png", web_media::MOST_PICTURE_BYTES).await.is_ok());
+    }
+
+    /// A `taskproxy-include` block draws the markdown file it names: a file of the project, from the page's file, or
+    /// one of Web UI's documents at cdn.myfi.ws (read through the computer and kept); anything else says what it needs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_include_block_draws_the_file_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/steps.md"), "## Shared Steps\r\n\r\nRun the tests.\r\n").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let played = taskproxy::os::play(&app);
+        played.answer("https://cdn.myfi.ws/d/content/test-guide.md", 200, b"## Test Guide\n\nEvery test passes every time.".to_vec());
+        crate::webui_md::init(&app, Arc::new(|| {}));
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let media = std::rc::Rc::new(std::cell::RefCell::new(PageMedia::new(app, Arc::new(|| {}))));
+        let drawn = media.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut m = drawn.borrow_mut();
+            m.tick(ui);
+            m.include_ui(ui, "src: ../../docs/steps.md", "a");
+            m.include_ui(ui, "src: https://cdn.myfi.ws/d/content/test-guide.md", "b");
+            m.include_ui(ui, "src: https://example.com/x.md", "c");
+        });
+        h.set_size(vec2(900.0, 1200.0)).step();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while h.query(Role::Heading, "Shared Steps").is_none() || h.query(Role::Heading, "Test Guide").is_none() {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both included: {}", h.tree().dump()));
+        let tree = h.tree().dump();
+        assert!(tree.contains("Run the tests.") && tree.contains("Every test passes every time."), "{tree}");
+        assert!(tree.contains("This include block needs a src:"), "a web address elsewhere isn't read: {tree}");
     }
 }

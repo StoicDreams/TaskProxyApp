@@ -151,6 +151,21 @@ fn part_ui(ui: &mut Ui, key: &str, part: &crate::pages::Part, reading: Reading) 
             ui.weak(&format!("A gallery: {}", names.join(", ")));
             None
         }
+        // (Every tab, each under its name: the page view shows one at a time)
+        crate::pages::Part::Tabs { tabs, .. } => {
+            let mut clicked = None;
+            for (t, tab) in tabs.iter().enumerate() {
+                ui.push_id(("tab", t), |ui| {
+                    ui.rich_label(&fabric_ui::RichText::new().bold(format!("Tab: {}", tab.name)));
+                    for (p, part) in tab.parts.iter().enumerate() {
+                        if let Some(url) = ui.push_id(("part", p), |ui| part_ui(ui, key, part, reading)) {
+                            clicked = Some(url);
+                        }
+                    }
+                });
+            }
+            clicked
+        }
     }
 }
 
@@ -181,6 +196,20 @@ mod tests {
     use fabric_ui::{Harness, Role};
 
     const PAGE: &str = "---\ntitle: \"Dev Guide\"\nsubtitle: \"\"\n---\n\n### Run Project\n\n<!-- segment -->\n\nRun the app.\n\n<app-files data-path=\"src\"></app-files>\n<webui-dropdown label=\"Pick\" data-options=\"a,b\"></webui-dropdown>\n\n```pwsh\n./PowerShell/RunNative.ps1\nWrite-Host done\n```\n\n<!-- segment -->\n\n---\n\n<!-- segment -->\n\n<webui-alert variant=\"warning\">Careful now.</webui-alert>\n";
+
+    /// A page's tabs preview with every tab under its name, as the preview shows the whole page.
+    #[test]
+    fn a_pages_tabs_preview_each_under_its_name() {
+        let parts = crate::pages::parts("<!-- tabs -->\n<!-- tab: Windows -->\nOn Windows.\n<!-- tab: Linux -->\nOn Linux.\n<!-- /tabs -->");
+        let mut h = Harness::new(move |ui| {
+            for part in &parts {
+                part_ui(ui, "tabs", part, Reading::WEB);
+            }
+        });
+        h.step();
+        let tree = h.tree().dump();
+        assert!(["Tab: Windows", "On Windows.", "Tab: Linux", "On Linux."].iter().all(|t| tree.contains(t)) && !tree.contains("<!--"), "{tree}");
+    }
 
     /// A page file previews as the page view shows it: its title, its segments' text, its heading as a heading and
     /// its code as one block, while its front matter, `<!-- segment -->` lines and the tags of components show

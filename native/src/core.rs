@@ -168,6 +168,9 @@ impl Core {
             Ok(project) => {
                 let _ = Core::run(app, "patch_app_data", json!({ "patch": { "set": { "app-current-project": { "display": name, "value": path } } }, "screen": "native-core" })).await;
                 let page = moved_page(project["currentPage"].as_str().unwrap_or("/")).to_string();
+                // Its logs marked for searches and reports are read into the index while it's open
+                let offset = crate::clock::now().offset().local_minus_utc() as i64 / 60;
+                let _ = Core::run(app, "logs_index", json!({ "offset": offset })).await;
                 Core::push(inbox, wake, Done::Opened { path, page });
             }
             Err(err) => {

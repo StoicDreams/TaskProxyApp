@@ -46,6 +46,7 @@ pub const PROJECT_LINKS: &[(&str, &str, &str)] = &[
     ("Navigation Manager", "/nav-manager", "circle_list-tree|fill|bordered|theme:success|backing"),
     ("Git Controller", "/git-controller", "circle_git|fill|theme:success|inverted"),
     ("Files", "/files", "circle_folder-tree|fill|bordered|theme:success|backing"),
+    ("Logs", "/logs", "circle_scroll|fill|bordered|theme:success|backing"),
 ];
 
 /// The Tools drawer's tabs: id, label, icon, and the native screen (None: drawn by the page's Tools for now).
@@ -92,6 +93,8 @@ pub enum NativePage {
     Plugin,
     /// Git Across Repos: git actions and scripts in many projects at once (`repos`).
     Repos,
+    /// The project's logs (`logs`).
+    Logs,
     /// Another of the account's computers' screens (`peer_screen`), its route `/computer/{desktopId}`.
     Peer,
     /// A route the app has no page for.
@@ -119,6 +122,7 @@ impl NativePage {
             NativePage::Nav => "/nav-manager",
             NativePage::Plugin => "/plugin",
             NativePage::Repos => "/repos",
+            NativePage::Logs => "/logs",
             NativePage::Peer => "/computer",
             NativePage::NotFound => "/not-found",
         }
@@ -135,6 +139,7 @@ impl NativePage {
             NativePage::Nav => "Project Navigation",
             NativePage::Plugin => "Plugin",
             NativePage::Repos => "Git Across Repos",
+            NativePage::Logs => "Logs",
             NativePage::Peer => "Another Computer",
             NativePage::NotFound => "Page Not Found",
         }
@@ -193,6 +198,8 @@ pub struct Shell {
     pub git: crate::git::Git,
     /// Git Across Repos, and the page to show once the project it asked to open opens (`after_open`).
     pub repos: crate::repos::Repos,
+    /// The project's logs.
+    pub logs: crate::logs::Logs,
     after_open: Option<String>,
     pub variables: crate::variables::Variables,
     /// The theme category the Theme tool shows.
@@ -312,6 +319,7 @@ impl Shell {
             files: crate::files::Files::new(app.clone(), wake.clone()),
             git: crate::git::Git::new(app.clone(), wake.clone()),
             repos: crate::repos::Repos::new(app.clone(), wake.clone()),
+            logs: crate::logs::Logs::new(app.clone(), wake.clone()),
             after_open: None,
             variables: crate::variables::Variables::new(app.clone(), wake.clone()),
             theme_category: 0,
@@ -423,7 +431,7 @@ impl Shell {
             self.peer_screen.open(desktop_id, &name);
             return;
         }
-        if let Some(page) = [NativePage::Files, NativePage::Git, NativePage::Nav, NativePage::Favorites, NativePage::Repos]
+        if let Some(page) = [NativePage::Files, NativePage::Git, NativePage::Nav, NativePage::Favorites, NativePage::Repos, NativePage::Logs]
             .into_iter()
             .find(|page| page.path() == path)
         {
@@ -745,6 +753,7 @@ impl Shell {
             NativePage::Files => ("Files Help", vec![("", "d/help/files.md")]),
             NativePage::Git => ("Git Controller Help", vec![("", "d/help/git_controller.md")]),
             NativePage::Repos => ("Git Across Repos Help", vec![("", "d/help/git_across_repos.md")]),
+            NativePage::Logs => ("Logs Help", vec![("", "d/help/logs.md")]),
             NativePage::Page => ("Page Help", vec![("", "d/help/page_guide.md")]),
             NativePage::Nav => ("Documentation & Navigation Help", vec![("", "d/help/docs_nav.md")]),
             NativePage::Home => ("Settings Help", vec![("Project Management", "d/help/project_management.md"), ("Utilities & Settings", "d/help/utilities_settings.md")]),
@@ -1147,6 +1156,16 @@ impl Shell {
                     self.go(&url);
                 }
             }
+            Some(NativePage::Logs) => {
+                self.logs.ui(ui);
+                for (text, variant) in std::mem::take(&mut self.logs.alerts) {
+                    self.alert(text, variant);
+                }
+                // A file an entry named, or the formats file: Files opens the file `_explorer` names
+                if self.logs.open_file.take().is_some() {
+                    self.go("/files");
+                }
+            }
             Some(NativePage::Repos) => {
                 self.repos.ui(ui);
                 if std::mem::take(&mut self.repos.started) {
@@ -1243,9 +1262,6 @@ impl Shell {
         self.feedback_ui(ui);
         if let Some(url) = self.home.settings.update_dialog_ui(ui) {
             self.open_url(&url);
-        }
-        if let Some((text, variant)) = self.home.settings.said.take() {
-            self.alert(text, variant.to_string());
         }
     }
 
@@ -1774,6 +1790,13 @@ impl Shell {
             // (In a dialog over the page shown, offering what it found: 2026-12-07, it went to Settings instead)
             self.home.settings.ask_for_updates();
         }
+        // (No newer version, or no answer, is said in an alert: only an update found opens the dialog)
+        if self.home.settings.ask.is_some() {
+            self.home.settings.take_incoming();
+        }
+        if let Some((text, variant)) = self.home.settings.said.take() {
+            self.alert(text, variant.to_string());
+        }
         if crate::icons::button(ui, SAVE_ICON, 38.0, "Save").clicked() {
             self.core.save();
         }
@@ -2222,6 +2245,17 @@ mod tests {
         (app, dir)
     }
 
+    /// Logs is one of the project's screens, at its own route with its help.
+    #[test]
+    fn logs_is_a_projects_screen_at_its_own_route() {
+        let (app, _dir) = app();
+        assert!(PROJECT_LINKS.iter().any(|(name, path, _)| *name == "Logs" && *path == "/logs"));
+        let mut shell = Shell::new(app, std::sync::Arc::new(|| {}));
+        shell.go("/logs");
+        assert_eq!(shell.native_page, Some(NativePage::Logs));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Logs Help"));
+    }
+
     /// Git Across Repos is its own route, and a row's project opens on the page it asked for (its Git Controller, a
     /// plugin's New pull request), not its last page.
     #[tokio::test(flavor = "multi_thread")]
@@ -2590,14 +2624,12 @@ mod tests {
         let page = shell.borrow().native_page;
         harness.click(Role::Button, "Check for Updates").step();
         assert_eq!(shell.borrow().native_page, page);
-        // (The played computer has no update server: what it found, or why not, is said in an alert)
-        let started = std::time::Instant::now();
-        while shell.borrow().home.settings.ask.is_some() && started.elapsed() < std::time::Duration::from_secs(10) {
-            harness.step();
-            std::thread::yield_now();
-        }
+        assert!(harness.all(Role::Dialog).is_empty(), "no dialog while checking");
+        // (Answered here, as the update server would) The newest is said in an info alert, with no dialog
+        shell.borrow().home.settings.answer_for_test(serde_json::Value::Null);
+        harness.steps(2);
         assert!(harness.all(Role::Dialog).is_empty());
-        assert!(shell.borrow().alerts.iter().any(|(text, _)| text.contains("check for updates") || text.contains("newest")), "{:?}", shell.borrow().alerts);
+        assert!(shell.borrow().alerts.iter().any(|(text, variant)| text.ends_with("is the newest Task Proxy.") && variant == "info"), "{:?}", shell.borrow().alerts);
     }
 
     #[test]

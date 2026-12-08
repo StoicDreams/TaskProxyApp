@@ -83,6 +83,42 @@
         ---
         ```
 
+        **Callouts** are quotes whose first line is `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]`, as GitHub shows them.
+
+        ```md:Callouts
+        > [!WARNING]
+        > Pushing to main releases.
+        ```
+
+        **Tabs** show parts of a segment one at a time. Each tab starts with a `<!-- tab: Name -->` line, between `<!-- tabs -->` and `<!-- /tabs -->` (`<!-- tabs: side -->` puts the tabs down the side). A tab with `(os: windows)`, `(os: macos)` or `(os: linux)` after its name opens on that computer, and the tab you choose is kept for the page. Code in a tab runs as any other.
+
+        ```md:Tabs
+        <!-- tabs -->
+        <!-- tab: Windows (os: windows) -->
+        Install with winget.
+        <!-- tab: Linux (os: linux) -->
+        Install with your package manager.
+        <!-- /tabs -->
+        ```
+
+        **Inputs** set a page variable where it's used, so a page reads as steps: fill this in, then run that. The value is the variable the **Variables** tool shows under **Page**, and the page's scripts get it as `$Episode`. `kind` is `text` (the default), `message` (several lines), `choice` with `options: a, b, c`, or `file` with `filter: *.ps1` (a file of the project).
+
+        ~~~md:Inputs
+        ```taskproxy-input
+        variable: Episode
+        label: Episode
+        kind: text
+        ```
+        ~~~
+
+        **Including another file** shows a markdown file's content in its place, so shared steps are written once: a file of the project (from the page's own file, as `../../docs/steps.md`), or one of Web UI's documents at `https://cdn.myfi.ws/d/`.
+
+        ~~~md:Including a file
+        ```taskproxy-include
+        src: ../../docs/steps.md
+        ```
+        ~~~
+
         **Tables** use `|` between cells, with a line of dashes under the header.
 
         ```md:Tables

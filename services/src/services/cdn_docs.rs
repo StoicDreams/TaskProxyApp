@@ -13,8 +13,9 @@ const FRESH: Duration = Duration::from_secs(24 * 60 * 60);
 /// The document's name in `url` when it's one of Web UI's shared documents (`about-stoic-dreams.md`), else None.
 pub fn doc_name(url: &str) -> Option<&str> {
     let name = url.strip_prefix(ROOT)?;
-    (name.ends_with(".md") && name.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.') && !name.contains(".."))
-        .then_some(name)
+    // (In folders too, as `content/test-guide.md`, each part a plain name)
+    let plain = name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'));
+    (name.ends_with(".md") && name.len() <= 100 && plain && !name.contains("..")).then_some(name)
 }
 
 fn kept_path(app: &AppCtx, name: &str) -> Result<PathBuf, String> {
@@ -54,7 +55,8 @@ mod tests {
     #[test]
     fn only_web_uis_documents_are_read() {
         assert_eq!(doc_name("https://cdn.myfi.ws/d/privacy.md"), Some("privacy.md"));
-        for bad in ["https://cdn.myfi.ws/d/../x.md", "https://cdn.myfi.ws/icons/x.md", "https://evil.example/d/x.md", "https://cdn.myfi.ws/d/x.js", "https://cdn.myfi.ws/d/a/b.md"] {
+        assert_eq!(doc_name("https://cdn.myfi.ws/d/content/test-guide.md"), Some("content/test-guide.md"));
+        for bad in ["https://cdn.myfi.ws/d/../x.md", "https://cdn.myfi.ws/d/a/../x.md", "https://cdn.myfi.ws/d//x.md", "https://cdn.myfi.ws/d/.a/x.md", "https://cdn.myfi.ws/icons/x.md", "https://evil.example/d/x.md", "https://cdn.myfi.ws/d/x.js"] {
             assert_eq!(doc_name(bad), None, "{bad}");
         }
     }

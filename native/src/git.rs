@@ -1957,18 +1957,26 @@ impl Git {
             ui.weak("Choose a changed file to see its changes.");
             return;
         };
+        let deleted = self.changes.iter().any(|c| c.path == path && c.kind == ChangeKind::Delete);
+        let drawn = crate::files::preview::drawn_kind(&path);
+        let ready = matches!(self.sides, Some(Ok(_)));
+        // The file's name, Open in Files, Raw | Preview and Show Full File on one row where they fit, wrapping where not
         ui.horizontal_wrapped(|ui| {
             ui.heading(&path);
-            let deleted = self
-                .changes
-                .iter()
-                .any(|c| c.path == path && c.kind == ChangeKind::Delete);
             if !deleted && ui.small_button("Open in Files").clicked() {
                 self.open_in_files(&path);
             }
+            if ready && drawn.is_some() {
+                let mut shown = usize::from(self.render_preview);
+                if ui.segmented(&mut shown, &["Raw", "Preview"]).changed() {
+                    self.render_preview = shown == 1;
+                }
+            }
+            if ready && !(drawn.is_some() && self.render_preview) {
+                ui.checkbox(&mut self.full_file, "Show Full File");
+            }
         });
         self.notes_ui(ui);
-        let deleted = self.changes.iter().any(|c| c.path == path && c.kind == ChangeKind::Delete);
         let full = match self.repo.as_deref() {
             Some(repo) if !repo.is_empty() => format!("{repo}/{path}"),
             _ => path.clone(),
@@ -1990,30 +1998,25 @@ impl Git {
             Some(Ok(_)) => {}
         }
         // Raw | Preview, for a file that can be drawn: the new file (a deleted one as it was)
-        if let Some(kind) = crate::files::preview::drawn_kind(&path) {
-            let mut shown = usize::from(self.render_preview);
-            if ui.segmented(&mut shown, &["Raw", "Preview"]).changed() {
-                self.render_preview = shown == 1;
+        if let Some(kind) = drawn
+            && self.render_preview
+        {
+            let Some(Ok(sides)) = &self.sides else { return };
+            let lines = if deleted { &sides.old } else { &sides.new };
+            let text = lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
+            // (Markdown by the app's one markdown renderer, as Files previews it)
+            let clicked = if kind == crate::files::preview::Drawn::Markdown {
+                crate::files::markdown::preview_ui(ui, &format!("git:{full}"), &full, &text)
+            } else {
+                crate::files::preview::draw_text(ui, &mut self.sites, &format!("git:{full}"), &full, kind, &text, &mut self.drawing)
+            };
+            match clicked.and_then(|url| crate::files::preview::link_target(&full, &url)) {
+                Some(Ok(url)) => self.call("open_url", json!({ "url": url }), |_| Incoming::Wake),
+                Some(Err(file)) => self.open_in_files(&file),
+                None => {}
             }
-            if self.render_preview {
-                let Some(Ok(sides)) = &self.sides else { return };
-                let lines = if deleted { &sides.old } else { &sides.new };
-                let text = lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
-                // (Markdown by the app's one markdown renderer, as Files previews it)
-                let clicked = if kind == crate::files::preview::Drawn::Markdown {
-                    crate::files::markdown::preview_ui(ui, &format!("git:{full}"), &full, &text)
-                } else {
-                    crate::files::preview::draw_text(ui, &mut self.sites, &format!("git:{full}"), &full, kind, &text, &mut self.drawing)
-                };
-                match clicked.and_then(|url| crate::files::preview::link_target(&full, &url)) {
-                    Some(Ok(url)) => self.call("open_url", json!({ "url": url }), |_| Incoming::Wake),
-                    Some(Err(file)) => self.open_in_files(&file),
-                    None => {}
-                }
-                return;
-            }
+            return;
         }
-        ui.checkbox(&mut self.full_file, "Show Full File");
         // (Lined up once for the file read and the Show Full File chosen, not every frame: a long file's thousands of
         // lines were copied and lined up each frame)
         let full_file = self.full_file;

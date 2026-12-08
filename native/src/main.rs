@@ -35,6 +35,7 @@ mod icons;
 mod idle;
 mod languages;
 mod local_models;
+mod logs;
 mod look;
 mod media_codecs;
 mod nav_manager;

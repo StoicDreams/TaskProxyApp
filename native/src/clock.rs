@@ -23,6 +23,14 @@ pub fn local<Tz: TimeZone>(at: &DateTime<Tz>) -> DateTime<FixedOffset> {
     at.with_timezone(&chrono::Local).fixed_offset()
 }
 
+/// A time written without a zone (as a log writes it), taken as this computer's time zone's, in UTC.
+pub fn local_to_utc(at: chrono::NaiveDateTime) -> Option<DateTime<Utc>> {
+    #[cfg(test)]
+    return ZONE.with(|zone| zone.get()).from_local_datetime(&at).earliest().map(|t| t.with_timezone(&Utc));
+    #[cfg(not(test))]
+    chrono::Local.from_local_datetime(&at).earliest().map(|t| t.with_timezone(&Utc))
+}
+
 /// Now, in this computer's time zone.
 pub fn now() -> DateTime<FixedOffset> {
     local(&Utc::now())
@@ -39,5 +47,13 @@ mod tests {
         set_zone(FixedOffset::west_opt(5 * 3600).unwrap());
         assert_eq!(local(&at).format("%Y-%m-%d %H:%M").to_string(), "2023-11-14 17:13");
         assert_eq!(now().offset().local_minus_utc(), -5 * 3600);
+    }
+
+    #[test]
+    fn a_time_written_without_a_zone_is_this_zones() {
+        set_zone(FixedOffset::east_opt(2 * 3600).unwrap());
+        let written = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_opt(12, 0, 0).unwrap();
+        assert_eq!(local_to_utc(written).unwrap().to_rfc3339(), "2026-12-07T10:00:00+00:00");
+        set_zone(FixedOffset::east_opt(0).unwrap());
     }
 }

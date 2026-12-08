@@ -417,6 +417,19 @@ mod tests {
         "remote_browser_remove",
         // Projects' names, folders and remotes with any user name or password taken out.
         "remote_projects",
+        // Log sources: paths, servers, and a key file's path as written (its `{VARIABLES}` unfilled); following
+        // one starts nothing but ssh with them.
+        "logs_settings",
+        "logs_save_settings",
+        "logs_follow",
+        "logs_stop",
+        // Log formats and reports (files of the project), starting its index, and a project file a log names.
+        "logs_formats",
+        "logs_save_formats",
+        "logs_reports",
+        "logs_save_reports",
+        "logs_index",
+        "logs_find_file",
         // Providers' names and models only.
         "ai_models_for_peers",
         "import_page_file",
@@ -436,6 +449,11 @@ mod tests {
         "get_scripts",
         "get_runs",
         "get_run_output",
+        // A log's lines, with every known secret value in them as ***, as a run's output has them
+        "logs_lines",
+        // A search of the log index, and as CSV, with every known secret value in them as ***
+        "logs_query",
+        "logs_query_csv",
         "commit_jobs",
         "page_script_preview",
         "get_git_changes",

@@ -284,6 +284,12 @@ impl Settings {
         self.ask = Some(Ask::Checking);
     }
 
+    /// Answers the check asked now with `update` (Null: none newer), as the update server would.
+    #[cfg(test)]
+    pub fn answer_for_test(&self, update: Value) {
+        self.inbox.lock().unwrap().push(Incoming::Update(self.opened, Ok(update)));
+    }
+
     /// Whether an answer asked in opening `asked` is for the dialog open now.
     fn asking(&self, asked: u64) -> bool {
         self.ask.is_some() && asked == self.opened

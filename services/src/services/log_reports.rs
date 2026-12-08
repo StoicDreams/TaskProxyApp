@@ -1,0 +1,1504 @@
+//! A project's logs as reports: its log sources read into an index kept on this computer, searched and counted, so a
+//! question ("was this email sent?") is a search and a recurring one a saved report.
+//!
+//! - **Log formats are files**: `.taskproxy/logs/formats.json` (committed, so the team shares them) says how each
+//!   kind of log is read into fields: CSV columns, a regular expression's named groups, or JSON lines; where an entry
+//!   starts (a stack trace's lines join the entry before); which fields hold its time; and `derived` expressions that
+//!   take more fields out of one (a mail's recipient out of its message, a form's name out of a path). A project's
+//!   format can `extend` another. ColdFusion's logs, JSON lines and plain text are built in.
+//! - **The index**: each source marked `index` is read from its start (a folder's every matching file, a server's file
+//!   over ssh) into the data folder's `log-index/`, and then as lines are written, while its project is open. A file
+//!   is known by its first bytes, so a rotated one isn't read twice. Entries keep the time the log says, as written
+//!   (wall clock), else when they were read in this computer's time.
+//! - **Questions**: `logs_query` finds entries by words and `field:value` terms over a time, counts them by a field
+//!   and by hour, day, week or month, and gives the newest; `logs_query_csv` gives every one as CSV.
+//! - **Reports** are saved searches in `.taskproxy/logs/reports.json`, committed like the formats.
+
+use super::logs::{self, LogSource, SourceKind};
+use crate::app::AppCtx;
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// Where a project keeps its log formats.
+pub const FORMATS_FILE: &str = ".taskproxy/logs/formats.json";
+/// Where a project keeps its reports.
+pub const REPORTS_FILE: &str = ".taskproxy/logs/reports.json";
+/// The most entries a source keeps; the oldest go first.
+pub const MOST_ENTRIES: usize = 1_000_000;
+/// The longest entry kept, in bytes.
+const MOST_ENTRY: usize = 32 * 1024;
+/// How much of a file is read in a pass.
+const MOST_READ: u64 = 4 * 1024 * 1024;
+/// How often a source is looked at for more.
+const EVERY: Duration = Duration::from_millis(500);
+/// How long an entry waits for more lines (a stack trace) once its file has stopped growing.
+const PENDING_WAIT: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
+/// How many bytes of a file's start know it, wherever it's moved.
+const HEAD: u64 = 1024;
+/// The most entries a query gives back.
+const MOST_SHOWN: usize = 2_000;
+/// The most bars over time.
+const MOST_BUCKETS: usize = 400;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Formats
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FormatKind {
+    /// Each line (or entry) is its message; a level and a leading time are found in it.
+    #[default]
+    Plain,
+    /// JSON objects, one a line: their fields.
+    Json,
+    /// Comma-separated values named by `columns`, quotes as CSV has them.
+    Csv,
+    /// A regular expression's named groups.
+    Pattern,
+}
+
+/// More fields taken out of one by a regular expression's named groups.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Derived {
+    pub from: String,
+    pub pattern: String,
+}
+
+/// How a kind of log is read into fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LogFormat {
+    pub id: String,
+    pub name: String,
+    /// Another format's id this one starts from: its kind, columns and the rest, unless set here, and its derived
+    /// fields before these.
+    pub extends: String,
+    pub kind: Option<FormatKind>,
+    pub columns: Vec<String>,
+    pub pattern: String,
+    /// Where an entry starts (a regular expression); other lines join the entry before. Empty: every line.
+    pub entry_start: String,
+    /// Lines left out (a CSV header).
+    pub skip: String,
+    /// The fields holding the time, joined by a space.
+    pub time: Vec<String>,
+    /// How that time is written (chrono's `%Y-%m-%d %H:%M:%S`); empty: the usual ways are tried.
+    pub time_format: String,
+    pub derived: Vec<Derived>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Formats {
+    pub formats: Vec<LogFormat>,
+}
+
+fn derived(from: &str, pattern: &str) -> Derived {
+    Derived { from: from.to_string(), pattern: pattern.to_string() }
+}
+
+/// The formats every project has.
+pub fn built_in() -> Vec<LogFormat> {
+    vec![
+        LogFormat {
+            id: String::from("plain"),
+            name: String::from("Plain text"),
+            kind: Some(FormatKind::Plain),
+            entry_start: String::from(r"^\S"),
+            ..Default::default()
+        },
+        LogFormat {
+            id: String::from("json"),
+            name: String::from("JSON lines"),
+            kind: Some(FormatKind::Json),
+            time: vec![String::from("time"), String::from("timestamp"), String::from("@timestamp"), String::from("ts")],
+            ..Default::default()
+        },
+        LogFormat {
+            id: String::from("coldfusion"),
+            name: String::from("ColdFusion (application, exception, mailsent and the others)"),
+            kind: Some(FormatKind::Csv),
+            columns: ["level", "thread", "date", "time", "app", "message"].map(String::from).to_vec(),
+            entry_start: String::from(r#"^""#),
+            skip: String::from(r#"^"Severity","#),
+            time: vec![String::from("date"), String::from("time")],
+            time_format: String::from("%m/%d/%y %H:%M:%S"),
+            derived: vec![
+                derived("message", r"^Mail:\s*'(?P<subject>.*?)'\s*From:\s*'(?P<from>.*?)'\s*To:\s*'(?P<to>.*?)'"),
+                derived("message", r"The (?:specific sequence of files included or processed is|error occurred in):?\s*(?P<file>[^\s:]+\.cf[cm]l?)(?::\s*line\s*(?P<line>\d+))?"),
+            ],
+            ..Default::default()
+        },
+    ]
+}
+
+/// A format read for use: its expressions compiled, `extends` followed.
+#[derive(Clone)]
+struct Reader {
+    kind: FormatKind,
+    columns: Vec<String>,
+    pattern: Option<Regex>,
+    entry_start: Option<Regex>,
+    skip: Option<Regex>,
+    time: Vec<String>,
+    time_format: String,
+    derived: Vec<(String, Regex)>,
+}
+
+fn compile(pattern: &str, what: &str, format: &str) -> Result<Option<Regex>, String> {
+    if pattern.is_empty() {
+        return Ok(None);
+    }
+    Regex::new(pattern).map(Some).map_err(|err| format!("{format}'s {what} isn't a regular expression: {err}"))
+}
+
+/// `id` of `formats` (a project's first, then the built-in ones) made whole by following what it extends.
+fn whole(id: &str, formats: &[LogFormat], depth: usize) -> Result<LogFormat, String> {
+    let format = formats.iter().find(|f| f.id == id).ok_or_else(|| format!("There's no log format {id}."))?;
+    if format.extends.is_empty() {
+        return Ok(format.clone());
+    }
+    if depth > 8 {
+        return Err(format!("{id} extends formats in a circle."));
+    }
+    let base = whole(&format.extends, formats, depth + 1)?;
+    let or = |a: &String, b: &String| if a.is_empty() { b.clone() } else { a.clone() };
+    Ok(LogFormat {
+        id: format.id.clone(),
+        name: format.name.clone(),
+        extends: String::new(),
+        kind: format.kind.or(base.kind),
+        columns: if format.columns.is_empty() { base.columns } else { format.columns.clone() },
+        pattern: or(&format.pattern, &base.pattern),
+        entry_start: or(&format.entry_start, &base.entry_start),
+        skip: or(&format.skip, &base.skip),
+        time: if format.time.is_empty() { base.time } else { format.time.clone() },
+        time_format: or(&format.time_format, &base.time_format),
+        derived: base.derived.into_iter().chain(format.derived.iter().cloned()).collect(),
+    })
+}
+
+impl Reader {
+    fn of(format: &LogFormat) -> Result<Reader, String> {
+        let name = if format.name.is_empty() { &format.id } else { &format.name };
+        let kind = format.kind.unwrap_or_default();
+        if kind == FormatKind::Pattern && format.pattern.is_empty() {
+            return Err(format!("{name} needs a pattern."));
+        }
+        if kind == FormatKind::Csv && format.columns.is_empty() {
+            return Err(format!("{name} needs its columns named."));
+        }
+        let mut out = Vec::new();
+        for d in &format.derived {
+            if let Some(re) = compile(&d.pattern, "derived field", name)? {
+                out.push((d.from.clone(), re));
+            }
+        }
+        Ok(Reader {
+            kind,
+            columns: format.columns.clone(),
+            pattern: compile(&format.pattern, "pattern", name)?,
+            entry_start: compile(&format.entry_start, "entry start", name)?,
+            skip: compile(&format.skip, "lines left out", name)?,
+            time: format.time.clone(),
+            time_format: format.time_format.clone(),
+            derived: out,
+        })
+    }
+
+    /// Whether `line` starts an entry.
+    fn starts(&self, line: &str) -> bool {
+        self.entry_start.as_ref().is_none_or(|re| re.is_match(line))
+    }
+
+    /// An entry's fields, and its time as written (wall clock, milliseconds), from its text.
+    fn read(&self, text: &str) -> (Vec<(String, String)>, Option<i64>) {
+        let (first, rest) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
+        let mut fields: Vec<(String, String)> = match self.kind {
+            FormatKind::Plain => vec![(String::from("message"), text.to_string())],
+            FormatKind::Json => match serde_json::from_str::<Value>(first) {
+                Ok(Value::Object(map)) => map
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let v = match v {
+                            Value::String(s) => s,
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        };
+                        (k, v)
+                    })
+                    .chain(rest.map(|r| (String::from("more"), r.to_string())))
+                    .collect(),
+                _ => vec![(String::from("message"), text.to_string())],
+            },
+            FormatKind::Csv => {
+                let (values, used) = csv_record(text);
+                let mut fields: Vec<(String, String)> = self.columns.iter().cloned().zip(values).collect();
+                // (What follows the record, such as a stack trace, belongs to its last column)
+                let after = text[used..].trim_start_matches(['\r', '\n']);
+                if !after.is_empty() {
+                    match fields.last_mut() {
+                        Some((_, last)) => {
+                            last.push('\n');
+                            last.push_str(after);
+                        }
+                        None => fields.push((String::from("message"), after.to_string())),
+                    }
+                }
+                fields
+            }
+            FormatKind::Pattern => match self.pattern.as_ref().and_then(|re| re.captures(first).map(|c| (re, c))) {
+                Some((re, caps)) => {
+                    let mut fields: Vec<(String, String)> = re.capture_names().flatten().filter_map(|n| caps.name(n).map(|m| (n.to_string(), m.as_str().to_string()))).collect();
+                    if let Some(rest) = rest {
+                        match fields.iter_mut().find(|(k, _)| k == "message") {
+                            Some((_, message)) => {
+                                message.push('\n');
+                                message.push_str(rest);
+                            }
+                            None => fields.push((String::from("more"), rest.to_string())),
+                        }
+                    }
+                    fields
+                }
+                None => vec![(String::from("message"), text.to_string())],
+            },
+        };
+        for (from, re) in &self.derived {
+            let Some(value) = fields.iter().find(|(k, _)| k == from).map(|(_, v)| v.clone()) else { continue };
+            if let Some(caps) = re.captures(&value) {
+                for name in re.capture_names().flatten() {
+                    if let Some(m) = caps.name(name) {
+                        set(&mut fields, name, m.as_str().trim());
+                    }
+                }
+            }
+        }
+        // A level as one word everywhere: error, warning, info, debug
+        let level = fields.iter().find(|(k, _)| k == "level" || k == "severity" || k == "lvl").map(|(_, v)| v.clone()).or_else(|| (self.kind == FormatKind::Plain).then(|| level_in(first)).flatten().map(String::from));
+        if let Some(level) = level.and_then(|l| level_named(&l)) {
+            set(&mut fields, "level", level);
+        }
+        let time = if self.time.is_empty() {
+            leading_time(first)
+        } else {
+            let written: Vec<&str> = self.time.iter().filter_map(|t| fields.iter().find(|(k, _)| k == t).map(|(_, v)| v.as_str())).filter(|v| !v.is_empty()).collect();
+            if written.is_empty() { None } else { time_from(&written.join(" "), &self.time_format) }
+        };
+        (fields, time)
+    }
+}
+
+fn set(fields: &mut Vec<(String, String)>, name: &str, value: &str) {
+    match fields.iter_mut().find(|(k, _)| k == name) {
+        Some((_, v)) => *v = value.to_string(),
+        None => fields.push((name.to_string(), value.to_string())),
+    }
+}
+
+/// A level's one word, from the ways logs write it.
+fn level_named(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "error" | "err" | "fatal" | "severe" | "critical" | "crit" | "emergency" | "alert" | "e" => Some("error"),
+        "warning" | "warn" | "w" => Some("warning"),
+        "information" | "info" | "notice" | "i" => Some("info"),
+        "debug" | "trace" | "verbose" | "fine" | "finer" | "finest" | "d" => Some("debug"),
+        _ => None,
+    }
+}
+
+/// A level word standing alone in a line (`ERROR`, `[warn]`, `level=info`).
+fn level_in(line: &str) -> Option<&'static str> {
+    static WORD: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?:^|[\s\[(|<=])(ERROR|ERR|FATAL|SEVERE|CRITICAL|WARNING|WARN|INFO|INFORMATION|NOTICE|DEBUG|TRACE)(?:$|[\s\]):|>,])").expect("a level's word"));
+    static LOWER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?i)(?:\[|level=|lvl=)(error|err|fatal|warning|warn|info|notice|debug|trace)\b").expect("a level's word"));
+    WORD.captures(line).or_else(|| LOWER.captures(line)).and_then(|c| level_named(&c[1]))
+}
+
+/// A time at the start of a line (after a `[` perhaps): `2026-12-07 10:15:23`, ISO, Apache's.
+fn leading_time(line: &str) -> Option<i64> {
+    static TIME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\d{2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})").expect("a time")
+    });
+    TIME.captures(line).and_then(|c| time_from(&c[1], ""))
+}
+
+/// A time as written, in `format` or the usual ways, as wall-clock milliseconds (its zone, if it says one, aside).
+pub fn time_from(text: &str, format: &str) -> Option<i64> {
+    let text = text.trim();
+    let ms = |t: NaiveDateTime| t.and_utc().timestamp_millis();
+    if !format.is_empty() {
+        if let Ok(t) = NaiveDateTime::parse_from_str(text, format) {
+            return Some(ms(t));
+        }
+        if let Ok(t) = chrono::DateTime::parse_from_str(text, format) {
+            return Some(ms(t.naive_local()));
+        }
+        return NaiveDate::parse_from_str(text, format).ok().and_then(|d| d.and_hms_opt(0, 0, 0)).map(ms);
+    }
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&text.replacen(' ', "T", 1)) {
+        return Some(ms(t.naive_local()));
+    }
+    let text = text.replace(',', ".");
+    for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%m/%d/%y %H:%M:%S", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %I:%M:%S %p"] {
+        if let Ok(t) = NaiveDateTime::parse_from_str(&text, f) {
+            return Some(ms(t));
+        }
+    }
+    chrono::DateTime::parse_from_str(&text, "%d/%b/%Y:%H:%M:%S %z").ok().map(|t| ms(t.naive_local()))
+}
+
+/// The values of a CSV record at the start of `text`, quotes as CSV has them (a quoted value may hold commas, line
+/// ends and doubled quotes), and how many bytes it took.
+pub fn csv_record(text: &str) -> (Vec<String>, usize) {
+    let mut values = Vec::new();
+    let mut value = String::new();
+    let mut quoted = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' if quoted => {
+                if chars.peek().is_some_and(|(_, n)| *n == '"') {
+                    value.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            }
+            '"' if value.is_empty() => quoted = true,
+            ',' if !quoted => values.push(std::mem::take(&mut value)),
+            '\n' | '\r' if !quoted => {
+                values.push(value);
+                return (values, at);
+            }
+            c => value.push(c),
+        }
+    }
+    values.push(value);
+    (values, text.len())
+}
+
+/// A project's own formats (none saved: none).
+fn project_formats(root: &Path) -> Result<Vec<LogFormat>, String> {
+    match std::fs::read_to_string(root.join(FORMATS_FILE)) {
+        Ok(text) => serde_json::from_str::<Formats>(&text).map(|f| f.formats).map_err(|err| format!("{FORMATS_FILE} can't be read: {err}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("{FORMATS_FILE} can't be read: {err}")),
+    }
+}
+
+/// Every format a project can use: its own, then the built-in ones it doesn't replace.
+fn all_formats(root: &Path) -> Result<Vec<LogFormat>, String> {
+    let own = project_formats(root)?;
+    let built: Vec<LogFormat> = built_in().into_iter().filter(|b| !own.iter().any(|o| o.id == b.id)).collect();
+    Ok(own.into_iter().chain(built).collect())
+}
+
+/// The open project's formats and the built-in ones.
+pub fn logs_formats(app: &AppCtx) -> Result<Value, String> {
+    let root = logs::root(app)?;
+    Ok(json!({ "project": project_formats(&root)?, "builtIn": built_in(), "file": FORMATS_FILE }))
+}
+
+/// Saves the open project's own formats, each checked.
+pub fn logs_save_formats(app: &AppCtx, formats: Vec<LogFormat>) -> Result<(), String> {
+    let mut ids = std::collections::HashSet::new();
+    for f in &formats {
+        if f.id.trim().is_empty() || !ids.insert(f.id.clone()) {
+            return Err(String::from("Each log format needs an id of its own."));
+        }
+    }
+    let all: Vec<LogFormat> = formats.iter().cloned().chain(built_in().into_iter().filter(|b| !ids.contains(&b.id))).collect();
+    for f in &formats {
+        Reader::of(&whole(&f.id, &all, 0)?)?;
+    }
+    let root = logs::root(app)?;
+    let text = serde_json::to_string_pretty(&Formats { formats }).map_err(|err| err.to_string())? + "\n";
+    crate::common::write_atomic(&root.join(FORMATS_FILE), text.as_bytes()).map_err(|err| format!("{FORMATS_FILE} can't be saved: {err}"))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reports
+
+/// A saved search: what it finds, over how long, counted by what.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Report {
+    pub name: String,
+    pub query: Query,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Reports {
+    pub reports: Vec<Report>,
+}
+
+pub fn logs_reports(app: &AppCtx) -> Result<Reports, String> {
+    match std::fs::read_to_string(logs::root(app)?.join(REPORTS_FILE)) {
+        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{REPORTS_FILE} can't be read: {err}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Reports::default()),
+        Err(err) => Err(format!("{REPORTS_FILE} can't be read: {err}")),
+    }
+}
+
+pub fn logs_save_reports(app: &AppCtx, reports: Reports) -> Result<(), String> {
+    if reports.reports.iter().any(|r| r.name.trim().is_empty()) {
+        return Err(String::from("Each report needs a name."));
+    }
+    let text = serde_json::to_string_pretty(&reports).map_err(|err| err.to_string())? + "\n";
+    crate::common::write_atomic(&logs::root(app)?.join(REPORTS_FILE), text.as_bytes()).map_err(|err| format!("{REPORTS_FILE} can't be saved: {err}"))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The index
+
+/// An entry of a log: when (wall clock, milliseconds), its fields, and its text.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub t: i64,
+    pub fields: Vec<(Arc<str>, Box<str>)>,
+    pub text: Box<str>,
+}
+
+impl Entry {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| &**v)
+    }
+}
+
+/// A file read so far: how far, and its first bytes' hash (and how many), which know it if it moves.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct FileState {
+    offset: u64,
+    head: String,
+    head_len: u64,
+}
+
+/// What's been read of a source, kept beside its entries.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SourceState {
+    /// The source and its format as they were read with; a change reads it again from the start.
+    config: String,
+    files: BTreeMap<String, FileState>,
+}
+
+/// A source's index: its entries and how it's going.
+#[derive(Default)]
+struct SourceIndex {
+    name: String,
+    entries: RwLock<Vec<Entry>>,
+    status: Mutex<String>,
+    stop: AtomicBool,
+    /// Its thread has ended.
+    ended: AtomicBool,
+    config: String,
+}
+
+impl SourceIndex {
+    fn set_status(&self, status: impl Into<String>) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status.into();
+    }
+}
+
+/// The indexes of the open project's sources: its root, each source by id, and this computer's offset from UTC (for
+/// entries without a time of their own).
+#[derive(Default)]
+pub struct LogIndexState {
+    root: Mutex<String>,
+    sources: Mutex<HashMap<String, Arc<SourceIndex>>>,
+    offset_ms: Arc<AtomicI64>,
+}
+
+/// Where the open project's index is kept.
+fn index_dir(app: &AppCtx, root: &Path) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(root.to_string_lossy().as_bytes());
+    let name: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    Ok(app.data_dir()?.join("log-index").join(name))
+}
+
+/// A source id as a file name.
+fn file_of(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+/// Starts indexing each source of the open project marked `index` (and stops what isn't, or belongs to a project no
+/// longer open), `offset` minutes east of UTC for entries with no time of their own. Says how each is going.
+pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
+    let root = logs::root(app)?;
+    let settings = logs::log_settings(app)?;
+    let formats = all_formats(&root)?;
+    let state = app.state::<LogIndexState>();
+    state.offset_ms.store(offset * 60_000, Ordering::Relaxed);
+    let root_name = root.to_string_lossy().to_string();
+    let mut sources = state.sources.lock().map_err(|_| String::from("The log index is busy."))?;
+    {
+        let mut kept_root = state.root.lock().unwrap_or_else(|e| e.into_inner());
+        if *kept_root != root_name {
+            for index in sources.values() {
+                index.stop.store(true, Ordering::Relaxed);
+            }
+            sources.clear();
+            *kept_root = root_name.clone();
+        }
+    }
+    let dir = index_dir(app, &root)?;
+    let mut wanted = std::collections::HashSet::new();
+    for source in settings.sources.iter().filter(|s| s.index) {
+        wanted.insert(source.id.clone());
+        let format_id = if source.format.is_empty() { "plain" } else { &source.format };
+        let config = (|| -> Result<(String, Reader), String> {
+            let format = whole(format_id, &formats, 0)?;
+            let reader = Reader::of(&format)?;
+            let config = serde_json::to_string(&(source, &format)).map_err(|e| e.to_string())?;
+            Ok((config, reader))
+        })();
+        let (config, reader) = match config {
+            Ok(c) => c,
+            Err(err) => {
+                let index = Arc::new(SourceIndex { name: source.name.clone(), ..Default::default() });
+                index.set_status(err);
+                if let Some(old) = sources.insert(source.id.clone(), index) {
+                    old.stop.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+        };
+        if sources.get(&source.id).is_some_and(|s| s.config == config && !s.stop.load(Ordering::Relaxed)) {
+            continue;
+        }
+        let index = Arc::new(SourceIndex { name: source.name.clone(), config: config.clone(), ..Default::default() });
+        index.set_status("Starting…");
+        if let Some(old) = sources.insert(source.id.clone(), index.clone()) {
+            old.stop.store(true, Ordering::Relaxed);
+        }
+        let run = Run {
+            app: app.clone(),
+            index,
+            reader,
+            source: source.clone(),
+            root: root.clone(),
+            home: crate::os::of(app).home(),
+            entries_file: dir.join(format!("{}.jsonl", file_of(&source.id))),
+            state_file: dir.join(format!("{}.state.json", file_of(&source.id))),
+            config,
+            offset_ms: state.offset_ms.clone(),
+        };
+        match source.kind {
+            SourceKind::File | SourceKind::Folder => logs::spawn_named("log-index", move || run.local()),
+            SourceKind::Ssh => {
+                let os = crate::os::of(app);
+                logs::spawn_named("log-index-ssh", move || run.ssh(os.as_ref()));
+            }
+        }
+    }
+    sources.retain(|id, index| {
+        let keep = wanted.contains(id);
+        if !keep {
+            index.stop.store(true, Ordering::Relaxed);
+        }
+        keep
+    });
+    Ok(status_of(&sources))
+}
+
+fn status_of(sources: &HashMap<String, Arc<SourceIndex>>) -> Value {
+    let mut out: Vec<Value> = sources
+        .iter()
+        .map(|(id, s)| json!({ "source": id, "name": s.name, "entries": s.entries.read().map(|e| e.len()).unwrap_or(0), "status": s.status.lock().map(|s| s.clone()).unwrap_or_default() }))
+        .collect();
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Value::Array(out)
+}
+
+/// Entries being put together from lines: the one not ended yet, where it started, and when its file last grew.
+struct Parser {
+    pending: String,
+    pending_from: u64,
+    partial: Vec<u8>,
+    grew: Instant,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Parser { pending: String::new(), pending_from: 0, partial: Vec::new(), grew: Instant::now() }
+    }
+}
+
+/// A source being indexed.
+struct Run {
+    app: AppCtx,
+    index: Arc<SourceIndex>,
+    reader: Reader,
+    source: LogSource,
+    root: PathBuf,
+    home: Option<PathBuf>,
+    entries_file: PathBuf,
+    state_file: PathBuf,
+    config: String,
+    offset_ms: Arc<AtomicI64>,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.index.ended.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Run {
+    /// Stopped, or its project is no longer the one open.
+    fn stopped(&self) -> bool {
+        self.index.stop.load(Ordering::Relaxed) || logs::root(&self.app).ok().as_ref() != Some(&self.root)
+    }
+
+    /// The source's state and entries kept from before, unless it was read another way.
+    fn load(&self) -> SourceState {
+        let state: SourceState = std::fs::read_to_string(&self.state_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if state.config != self.config {
+            let _ = std::fs::remove_file(&self.entries_file);
+            return SourceState { config: self.config.clone(), files: BTreeMap::new() };
+        }
+        let mut names: HashMap<String, Arc<str>> = HashMap::new();
+        let mut entries = Vec::new();
+        if let Ok(file) = std::fs::File::open(&self.entries_file) {
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let fields = v["f"].as_array().into_iter().flatten().filter_map(|p| {
+                    let (k, val) = (p.get(0)?.as_str()?, p.get(1)?.as_str()?);
+                    let k = names.entry(k.to_string()).or_insert_with(|| Arc::from(k)).clone();
+                    Some((k, Box::from(val)))
+                });
+                entries.push(Entry { t: v["t"].as_i64().unwrap_or(0), fields: fields.collect(), text: Box::from(v["x"].as_str().unwrap_or_default()) });
+            }
+        }
+        if let Ok(mut kept) = self.index.entries.write() {
+            *kept = entries;
+        }
+        state
+    }
+
+    fn save(&self, state: &SourceState) {
+        if let Ok(text) = serde_json::to_string(state) {
+            let _ = crate::common::write_atomic(&self.state_file, text.as_bytes());
+        }
+    }
+
+    /// Puts entries read into the index and its file, letting the oldest go past `MOST_ENTRIES`.
+    fn add(&self, new: Vec<Entry>) {
+        if new.is_empty() {
+            return;
+        }
+        if let Some(dir) = self.entries_file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let line = |e: &Entry| json!({ "t": e.t, "f": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "x": &*e.text }).to_string();
+        let mut entries = self.index.entries.write().unwrap_or_else(|e| e.into_inner());
+        entries.extend(new.iter().cloned());
+        if entries.len() > MOST_ENTRIES + MOST_ENTRIES / 4 {
+            let drop = entries.len() - MOST_ENTRIES;
+            entries.drain(..drop);
+            let text: String = entries.iter().map(|e| line(e) + "\n").collect();
+            let _ = crate::common::write_atomic(&self.entries_file, text.as_bytes());
+            return;
+        }
+        drop(entries);
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.entries_file) {
+            let text: String = new.iter().map(|e| line(e) + "\n").collect();
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+
+    /// An entry from its text.
+    fn entry(&self, names: &mut HashMap<String, Arc<str>>, text: &str) -> Entry {
+        let mut text = text.trim_end_matches(['\r', '\n']).to_string();
+        if text.len() > MOST_ENTRY {
+            let mut cut = MOST_ENTRY;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            text.push('…');
+        }
+        let (fields, t) = self.reader.read(&text);
+        let t = t.unwrap_or_else(|| chrono::Utc::now().timestamp_millis() + self.offset_ms.load(Ordering::Relaxed));
+        let fields = fields.into_iter().map(|(k, v)| (names.entry(k.clone()).or_insert_with(|| Arc::from(k.as_str())).clone(), Box::from(v.as_str()))).collect();
+        Entry { t, fields, text: Box::from(text) }
+    }
+
+    /// Takes `bytes` read at `from` into entries: whole lines only, an entry ended when the next starts.
+    fn take(&self, parser: &mut Parser, names: &mut HashMap<String, Arc<str>>, from: u64, bytes: &[u8], out: &mut Vec<Entry>) {
+        let mut at = from - parser.partial.len() as u64;
+        parser.partial.extend_from_slice(bytes);
+        while let Some(end) = parser.partial.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = parser.partial.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_end_matches(['\r', '\n']);
+            let starts_at = at;
+            at += raw.len() as u64;
+            if self.reader.skip.as_ref().is_some_and(|re| re.is_match(line)) {
+                if parser.pending.is_empty() {
+                    parser.pending_from = at;
+                }
+                continue;
+            }
+            if self.reader.starts(line) || parser.pending.is_empty() {
+                if !parser.pending.is_empty() {
+                    out.push(self.entry(names, &parser.pending));
+                }
+                parser.pending = line.to_string();
+                parser.pending_from = starts_at;
+            } else if parser.pending.len() < MOST_ENTRY {
+                parser.pending.push('\n');
+                parser.pending.push_str(line);
+            }
+        }
+        if !bytes.is_empty() {
+            parser.grew = Instant::now();
+        }
+    }
+
+    /// Ends the entry waiting for more lines once its file has stopped growing a while.
+    fn flush(&self, parser: &mut Parser, names: &mut HashMap<String, Arc<str>>, out: &mut Vec<Entry>, now: bool) {
+        if !parser.pending.is_empty() && (now || parser.grew.elapsed() >= PENDING_WAIT) {
+            out.push(self.entry(names, &std::mem::take(&mut parser.pending)));
+        }
+    }
+
+    /// How far a file has been taken into entries: up to the entry waiting for more, else all read.
+    fn kept(parser: &Parser, read: u64) -> u64 {
+        if parser.pending.is_empty() { read - parser.partial.len() as u64 } else { parser.pending_from }
+    }
+
+    /// Indexes a file or a folder's every matching file of this computer, until stopped.
+    fn local(self) {
+        let mut state = self.load();
+        let path = logs::local_path(&self.root, self.home.as_deref(), &self.source.path);
+        let mut parsers: HashMap<String, (Parser, u64)> = HashMap::new();
+        let mut names = HashMap::new();
+        while !self.stopped() {
+            let files = match self.source.kind {
+                SourceKind::Folder => logs::matching(&path, &self.source.pattern),
+                _ => if path.is_file() { vec![path.clone()] } else { Vec::new() },
+            };
+            if files.is_empty() {
+                self.index.set_status(format!("Waiting for {}.", path.display()));
+            }
+            let old = std::mem::take(&mut state.files);
+            let mut busy = false;
+            let mut out = Vec::new();
+            for file in &files {
+                let key = file.to_string_lossy().to_string();
+                let len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+                let same = |s: &FileState| len >= s.offset && head(file, s.head_len).is_some_and(|h| h == s.head);
+                let mut fs = match old.get(&key).filter(|s| same(s)) {
+                    Some(s) => s.clone(),
+                    None => {
+                        // (Read again from its start, unless it's a file read before under another name)
+                        parsers.remove(&key);
+                        old.values().find(|s| s.head_len > 0 && same(s)).cloned().unwrap_or_default()
+                    }
+                };
+                let (parser, read) = parsers.entry(key.clone()).or_insert_with(|| (Parser::default(), fs.offset));
+                if *read < fs.offset || *read > len {
+                    *parser = Parser::default();
+                    *read = fs.offset;
+                }
+                if len > *read {
+                    match logs::read_from(file, *read, len.min(*read + MOST_READ)) {
+                        Ok(bytes) => {
+                            let from = *read;
+                            *read += bytes.len() as u64;
+                            self.take(parser, &mut names, from, &bytes, &mut out);
+                            busy |= *read < len;
+                        }
+                        Err(err) => self.index.set_status(format!("{} can't be read: {err}", file.display())),
+                    }
+                }
+                self.flush(parser, &mut names, &mut out, false);
+                fs.offset = Run::kept(parser, *read);
+                if fs.head_len < HEAD && len > fs.head_len {
+                    fs.head_len = len.min(HEAD);
+                    fs.head = head(file, fs.head_len).unwrap_or_default();
+                }
+                state.files.insert(key, fs);
+            }
+            parsers.retain(|k, _| state.files.contains_key(k));
+            let changed = !out.is_empty() || state.files != old;
+            self.add(out);
+            if changed {
+                self.save(&state);
+            }
+            let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);
+            if !files.is_empty() {
+                self.index.set_status(format!("{} {} entries{}.", if busy { "Reading:" } else { "Up to date:" }, thousands(count as u64), if files.len() > 1 { format!(" from {} files", files.len()) } else { String::new() }));
+            }
+            if !busy {
+                std::thread::sleep(EVERY);
+            }
+        }
+    }
+
+    /// Indexes a server's file through ssh (`tail -c +N -F`, from where it was left), until stopped or ssh ends.
+    fn ssh(self, os: &dyn crate::os::Os) {
+        let mut state = self.load();
+        let key = format!("ssh:{}", self.source.path);
+        let from = state.files.get(&key).map(|f| f.offset).unwrap_or(0);
+        let spec = match logs::ssh_spec(&self.app, &self.source, &format!("tail -c +{} -F -- {}", from + 1, logs::quoted(self.source.path.trim()))) {
+            Ok(spec) => spec,
+            Err(err) => return self.index.set_status(err),
+        };
+        let mut started = match os.start_blocking(&spec) {
+            Ok(started) => started,
+            Err(err) => return self.index.set_status(format!("ssh couldn't be started: {err}. Is OpenSSH installed?")),
+        };
+        let (out, errors) = (started.stdout.take(), started.stderr.take());
+        let restarted = Arc::new(AtomicBool::new(false));
+        let said = Arc::new(Mutex::new(String::new()));
+        std::thread::scope(|scope| {
+            if let Some(errors) = errors {
+                let (restarted, said) = (restarted.clone(), said.clone());
+                scope.spawn(move || {
+                    for line in std::io::BufReader::new(errors).lines().map_while(Result::ok) {
+                        if line.contains("truncated") || line.contains("has been replaced") {
+                            restarted.store(true, Ordering::Relaxed);
+                        }
+                        *said.lock().unwrap_or_else(|e| e.into_inner()) = line;
+                    }
+                });
+            }
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            if let Some(out) = out {
+                scope.spawn(move || {
+                    let mut out = std::io::BufReader::new(out);
+                    loop {
+                        let got = match out.fill_buf() {
+                            Ok([]) | Err(_) => break,
+                            Ok(got) => got.to_vec(),
+                        };
+                        out.consume(got.len());
+                        if tx.send(got).is_err() {
+                            break;
+                        }
+                    }
+                });
+            } else {
+                drop(tx);
+            }
+            let mut parser = Parser { pending_from: from, ..Default::default() };
+            let mut read = from;
+            let mut names = HashMap::new();
+            self.index.set_status(format!("Reading {} on {}.", self.source.path, self.source.host));
+            loop {
+                let mut out = Vec::new();
+                let mut ended = false;
+                loop {
+                    match rx.recv_timeout(EVERY) {
+                        Ok(bytes) => {
+                            if restarted.swap(false, Ordering::Relaxed) {
+                                self.flush(&mut parser, &mut names, &mut out, true);
+                                parser = Parser::default();
+                                read = 0;
+                            }
+                            let at = read;
+                            read += bytes.len() as u64;
+                            self.take(&mut parser, &mut names, at, &bytes, &mut out);
+                            if out.len() > 10_000 || self.stopped() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            ended = true;
+                            break;
+                        }
+                    }
+                }
+                self.flush(&mut parser, &mut names, &mut out, ended);
+                let saved = Run::kept(&parser, read);
+                let changed = !out.is_empty();
+                self.add(out);
+                if changed {
+                    state.files.insert(key.clone(), FileState { offset: saved, ..Default::default() });
+                    self.save(&state);
+                    let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);
+                    self.index.set_status(format!("Up to date: {} entries from {} on {}.", thousands(count as u64), self.source.path, self.source.host));
+                }
+                if self.stopped() || ended {
+                    break;
+                }
+            }
+            started.process.kill();
+        });
+        let _ = started.process.wait();
+        if !self.stopped() {
+            let said = said.lock().map(|s| s.clone()).unwrap_or_default();
+            self.index.set_status(if said.is_empty() { String::from("ssh ended.") } else { format!("ssh ended: {said}") });
+        }
+    }
+}
+
+/// A count with thousands apart: 1,234,567.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The hash of `file`'s first `len` bytes (none when it's shorter).
+fn head(file: &Path, len: u64) -> Option<String> {
+    use sha2::Digest;
+    if len == 0 {
+        return Some(String::new());
+    }
+    let bytes = logs::read_from(file, 0, len).ok().filter(|b| b.len() as u64 == len)?;
+    Some(sha2::Sha256::digest(&bytes).iter().take(16).map(|b| format!("{b:02x}")).collect())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Questions
+
+/// What to find, over how long, and how to count it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Query {
+    /// Words found anywhere, `field:value` (a field holding it), `field=value` (exactly it), `field:*` (any value),
+    /// `-word` (not it), and
+    /// "quoted words" together.
+    pub search: String,
+    /// The sources searched (none: every indexed one).
+    pub sources: Vec<String>,
+    /// Only the last so many minutes (before `to`, else now).
+    pub minutes: Option<u64>,
+    /// From and to, wall clock milliseconds.
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    /// The field counted by ("" for none).
+    pub group: String,
+    /// `hour`, `day`, `week` or `month`, counted over time ("" for none).
+    pub bucket: String,
+    /// The most entries given back.
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Term {
+    Text(String),
+    Has(String, String),
+    Is(String, String),
+    Not(Box<Term>),
+}
+
+/// The terms of a search.
+fn terms(search: &str) -> Vec<Term> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    for c in search.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    static FIELD: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^([A-Za-z_@][\w.@-]*)([:=])(.+)$").expect("a field term"));
+    words
+        .into_iter()
+        .map(|w| {
+            let (not, w) = match w.strip_prefix('-') {
+                Some(rest) if !rest.is_empty() => (true, rest.to_string()),
+                _ => (false, w),
+            };
+            let term = match FIELD.captures(&w) {
+                Some(c) if &c[2] == ":" => Term::Has(c[1].to_string(), c[3].to_lowercase()),
+                Some(c) => Term::Is(c[1].to_string(), c[3].to_lowercase()),
+                None => Term::Text(w.to_lowercase()),
+            };
+            if not { Term::Not(Box::new(term)) } else { term }
+        })
+        .collect()
+}
+
+fn holds(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() && needle.is_ascii() {
+        haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes())) || needle.is_empty()
+    } else {
+        haystack.to_lowercase().contains(needle)
+    }
+}
+
+fn found(term: &Term, e: &Entry) -> bool {
+    match term {
+        Term::Text(t) => holds(&e.text, t),
+        // (`field:*`: it has the field, with something in it)
+        Term::Has(f, v) if v == "*" => e.field(f).is_some_and(|x| !x.trim().is_empty()),
+        Term::Has(f, v) => e.field(f).is_some_and(|x| holds(x, v)),
+        Term::Is(f, v) => e.field(f).is_some_and(|x| x.to_lowercase() == *v),
+        Term::Not(t) => !found(t, e),
+    }
+}
+
+/// The start of the hour, day, week (Monday) or month `t` is in, and its name.
+pub fn bucket_of(t: i64, bucket: &str) -> Option<(i64, String)> {
+    let at = chrono::DateTime::from_timestamp_millis(t)?.naive_utc();
+    let start = match bucket {
+        "hour" => at.date().and_hms_opt(at.hour(), 0, 0)?,
+        "day" => at.date().and_hms_opt(0, 0, 0)?,
+        "week" => (at.date() - chrono::Duration::days(at.weekday().num_days_from_monday() as i64)).and_hms_opt(0, 0, 0)?,
+        "month" => NaiveDate::from_ymd_opt(at.year(), at.month(), 1)?.and_hms_opt(0, 0, 0)?,
+        _ => return None,
+    };
+    let name = match bucket {
+        "hour" => start.format("%b %-d %H:00").to_string(),
+        "day" => start.format("%b %-d").to_string(),
+        "week" => start.format("Week of %b %-d").to_string(),
+        _ => start.format("%b %Y").to_string(),
+    };
+    Some((start.and_utc().timestamp_millis(), name))
+}
+
+/// The start of the bucket after the one starting at `t`.
+fn next_bucket(t: i64, bucket: &str) -> Option<i64> {
+    let at = chrono::DateTime::from_timestamp_millis(t)?.naive_utc();
+    let next = match bucket {
+        "hour" => at + chrono::Duration::hours(1),
+        "day" => at + chrono::Duration::days(1),
+        "week" => at + chrono::Duration::days(7),
+        "month" => {
+            let (y, m) = if at.month() == 12 { (at.year() + 1, 1) } else { (at.year(), at.month() + 1) };
+            NaiveDate::from_ymd_opt(y, m, 1)?.and_hms_opt(0, 0, 0)?
+        }
+        _ => return None,
+    };
+    Some(next.and_utc().timestamp_millis())
+}
+
+/// The indexes a query reads.
+fn chosen(app: &AppCtx, query: &Query) -> Result<Vec<(String, Arc<SourceIndex>)>, String> {
+    let root = logs::root(app)?.to_string_lossy().to_string();
+    let state = app.state::<LogIndexState>();
+    if *state.root.lock().unwrap_or_else(|e| e.into_inner()) != root {
+        return Ok(Vec::new());
+    }
+    let sources = state.sources.lock().map_err(|_| String::from("The log index is busy."))?;
+    let mut out: Vec<(String, Arc<SourceIndex>)> = sources.iter().filter(|(id, _)| query.sources.is_empty() || query.sources.contains(id)).map(|(id, s)| (id.clone(), s.clone())).collect();
+    out.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    Ok(out)
+}
+
+/// Runs `each` on every entry `query` finds, with its source's id.
+fn each_found(app: &AppCtx, query: &Query, mut each: impl FnMut(&str, &Entry)) -> Result<(), String> {
+    let terms = terms(&query.search);
+    let now = chrono::Utc::now().timestamp_millis() + app.state::<LogIndexState>().offset_ms.load(Ordering::Relaxed);
+    let to = query.to.unwrap_or(i64::MAX);
+    let from = match query.minutes {
+        Some(m) => query.from.unwrap_or(i64::MIN).max(query.to.unwrap_or(now) - m as i64 * 60_000),
+        None => query.from.unwrap_or(i64::MIN),
+    };
+    for (id, index) in chosen(app, query)? {
+        let entries = index.entries.read().unwrap_or_else(|e| e.into_inner());
+        for e in entries.iter().filter(|e| e.t >= from && e.t <= to && terms.iter().all(|t| found(t, e))) {
+            each(&id, e);
+        }
+    }
+    Ok(())
+}
+
+/// What `query` finds: how many, the newest (`limit`, 500 by default), counts by `group` and over time, the fields
+/// seen, and how each source's index is going.
+pub fn logs_query(app: &AppCtx, query: Query) -> Result<Value, String> {
+    let limit = query.limit.unwrap_or(500).min(MOST_SHOWN);
+    let mut total = 0u64;
+    let mut newest: Vec<(i64, String, Entry)> = Vec::new();
+    let mut groups: HashMap<String, (u64, i64, i64)> = HashMap::new();
+    let mut fields: BTreeMap<String, u64> = BTreeMap::new();
+    let mut times: Vec<(i64, String)> = Vec::new();
+    let counting = !query.group.is_empty();
+    let over_time = !query.bucket.is_empty();
+    each_found(app, &query, |id, e| {
+        total += 1;
+        for (k, _) in &e.fields {
+            *fields.entry(k.to_string()).or_default() += 1;
+        }
+        let key = if counting { e.field(&query.group).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| String::from("(none)")) } else { String::new() };
+        if counting {
+            let g = groups.entry(key.clone()).or_insert((0, i64::MAX, i64::MIN));
+            g.0 += 1;
+            g.1 = g.1.min(e.t);
+            g.2 = g.2.max(e.t);
+        }
+        if over_time {
+            times.push((e.t, key));
+        }
+        // The newest `limit`, kept as they come
+        if newest.len() < limit || newest.first().is_some_and(|f| f.0 < e.t) {
+            let at = newest.partition_point(|n| n.0 < e.t);
+            newest.insert(at, (e.t, id.to_string(), e.clone()));
+            if newest.len() > limit {
+                newest.remove(0);
+            }
+        }
+    })?;
+    let mut groups: Vec<(String, (u64, i64, i64))> = groups.into_iter().collect();
+    groups.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    // Over time: a series for each of the five groups counted most, and the rest together
+    let series: Vec<String> = if counting {
+        let mut s: Vec<String> = groups.iter().take(5).map(|g| g.0.clone()).collect();
+        if groups.len() > 5 {
+            s.push(String::from("Others"));
+        }
+        s
+    } else {
+        vec![String::from("Entries")]
+    };
+    let mut buckets: Vec<Value> = Vec::new();
+    if over_time && !times.is_empty() {
+        let first = times.iter().map(|t| t.0).min().unwrap_or(0);
+        let last = times.iter().map(|t| t.0).max().unwrap_or(0);
+        let mut starts: Vec<(i64, String)> = Vec::new();
+        let mut at = bucket_of(first, &query.bucket);
+        while let Some((start, name)) = at {
+            if start > last {
+                break;
+            }
+            starts.push((start, name));
+            at = next_bucket(start, &query.bucket).and_then(|n| bucket_of(n, &query.bucket));
+        }
+        if starts.len() > MOST_BUCKETS {
+            starts.drain(..starts.len() - MOST_BUCKETS);
+        }
+        let mut counts = vec![vec![0u64; series.len()]; starts.len()];
+        for (t, key) in &times {
+            let i = starts.partition_point(|s| s.0 <= *t);
+            if i == 0 {
+                continue;
+            }
+            let s = if counting { series.iter().position(|s| s == key).unwrap_or(series.len() - 1) } else { 0 };
+            counts[i - 1][s] += 1;
+        }
+        buckets = starts.into_iter().zip(counts).map(|((start, name), counts)| json!({ "at": start, "name": name, "counts": counts })).collect();
+    }
+    let sources = {
+        let state = app.state::<LogIndexState>();
+        let sources = state.sources.lock().map_err(|_| String::from("The log index is busy."))?;
+        status_of(&sources)
+    };
+    newest.reverse();
+    Ok(json!({
+        "total": total,
+        "entries": newest.into_iter().map(|(t, source, e)| json!({ "t": t, "source": source, "fields": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "text": &*e.text })).collect::<Vec<_>>(),
+        "groups": groups.into_iter().take(200).map(|(key, (count, first, last))| json!({ "key": key, "count": count, "first": first, "last": last })).collect::<Vec<_>>(),
+        "series": series,
+        "buckets": buckets,
+        "fields": fields.into_keys().collect::<Vec<_>>(),
+        "sources": sources,
+    }))
+}
+
+/// `work` off the runtime's threads: a search reads up to a million entries.
+pub async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    crate::app::spawn_blocking(work).await.map_err(|err| format!("The log index stopped: {err}"))?
+}
+
+/// A CSV value: quoted when it holds a comma, a quote or a line end.
+fn csv_value(text: &str) -> String {
+    if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.to_string() }
+}
+
+/// Every entry `query` finds as CSV, oldest first: its time, its source, and each field seen (in `columns`' order
+/// first, if given), so a list (who was emailed) goes to a spreadsheet.
+pub fn logs_query_csv(app: &AppCtx, query: Query, columns: Vec<String>) -> Result<String, String> {
+    let mut found: Vec<(String, Entry)> = Vec::new();
+    each_found(app, &query, |id, e| found.push((id.to_string(), e.clone())))?;
+    found.sort_by_key(|f| f.1.t);
+    let mut names: Vec<String> = columns;
+    for (_, e) in &found {
+        for (k, _) in &e.fields {
+            if !names.iter().any(|n| n == &**k) {
+                names.push(k.to_string());
+            }
+        }
+    }
+    let mut out = String::from("time,source");
+    for n in &names {
+        out.push(',');
+        out.push_str(&csv_value(n));
+    }
+    out.push_str("\r\n");
+    for (source, e) in &found {
+        let time = chrono::DateTime::from_timestamp_millis(e.t).map(|t| t.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
+        out.push_str(&time);
+        out.push(',');
+        out.push_str(&csv_value(source));
+        for n in &names {
+            out.push(',');
+            out.push_str(&csv_value(e.field(n).unwrap_or_default()));
+        }
+        out.push_str("\r\n");
+    }
+    Ok(out)
+}
+
+/// The open project's file a log names (`/var/www/site/forms/contact.cfm` → `site/forms/contact.cfm`): the one
+/// ending with the most of its path, so code on a server opens here.
+pub fn logs_find_file(app: &AppCtx, path: String) -> Result<Option<String>, String> {
+    let root = logs::root(app)?;
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let Some(name) = parts.last() else { return Ok(None) };
+    let mut best: Option<(usize, String)> = None;
+    let walker = ignore::WalkBuilder::new(&root).hidden(false).filter_entry(|e| e.file_name() != ".git").build();
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) || !entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&root) else { continue };
+        let rel_parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+        let same = rel_parts.iter().rev().zip(parts.iter().rev()).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
+        if best.as_ref().is_none_or(|b| same > b.0) {
+            best = Some((same, rel_parts.join("/")));
+        }
+    }
+    Ok(best.map(|b| b.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::logs::LogSettings;
+
+    fn project(dir: &Path) -> AppCtx {
+        let (app, _) = crate::app::tests::test_app(dir);
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
+        app
+    }
+
+    fn reader(id: &str) -> Reader {
+        Reader::of(&whole(id, &built_in(), 0).unwrap()).unwrap()
+    }
+
+    /// The query's answer, asked again until `done` says it's all there (the index reads on a thread of its own).
+    fn answer_until(app: &AppCtx, query: &Query, done: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let got = logs_query(app, query.clone()).unwrap();
+            if done(&got) || started.elapsed() > Duration::from_secs(10) {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn field<'a>(entry: &'a Value, name: &str) -> Option<&'a str> {
+        entry["fields"].as_array()?.iter().find(|p| p[0] == name).and_then(|p| p[1].as_str())
+    }
+
+    #[test]
+    fn csv_records_keep_quoted_commas_quotes_and_line_ends() {
+        let (values, used) = csv_record("\"a, b\",\"say \"\"hi\"\"\",,plain\nnext");
+        assert_eq!(values, ["a, b", "say \"hi\"", "", "plain"]);
+        assert_eq!(used, 26, "the record ends at its line end");
+        assert_eq!(csv_record("\"two\nlines\",x").0, ["two\nlines", "x"]);
+    }
+
+    #[test]
+    fn coldfusion_logs_are_read_into_fields_with_mail_and_files_taken_out() {
+        let cf = reader("coldfusion");
+        let (fields, t) = cf.read(r#""Information","scheduler-1","12/07/26","09:30:01",,"Mail: 'Welcome' From:'site@example.com' To:'pat@example.com' was successfully sent using mail.example.com""#);
+        let get = |n: &str| fields.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(get("level"), Some("info"));
+        assert_eq!(get("to"), Some("pat@example.com"));
+        assert_eq!(get("subject"), Some("Welcome"));
+        assert_eq!(t, time_from("2026-12-07 09:30:01", ""));
+        let (fields, _) = cf.read("\"Error\",\"ajp-1\",\"12/07/26\",\"10:00:00\",\"shop\",\"Element X is undefined. The specific sequence of files included or processed is: /var/www/shop/forms/contact.cfm, line: 42 \"\ncoldfusion.runtime.UndefinedElementException\n\tat cfcontact2ecfm.runPage");
+        let get = |n: &str| fields.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(get("level"), Some("error"));
+        assert_eq!(get("app"), Some("shop"));
+        assert_eq!(get("file"), Some("/var/www/shop/forms/contact.cfm"));
+        assert!(get("message").unwrap().ends_with("runPage"), "the stack trace stays with its entry");
+    }
+
+    #[test]
+    fn plain_and_json_lines_give_their_level_and_time() {
+        let (fields, t) = reader("plain").read("2026-12-07T10:15:23Z [WARN] disk nearly full");
+        assert!(fields.contains(&(String::from("level"), String::from("warning"))));
+        assert_eq!(t, time_from("2026-12-07 10:15:23", ""));
+        let (fields, t) = reader("json").read(r#"{"level":"ERROR","msg":"boom","time":"2026-12-07T10:15:23.500+02:00","n":3}"#);
+        assert!(fields.contains(&(String::from("level"), String::from("error"))) && fields.contains(&(String::from("n"), String::from("3"))));
+        assert_eq!(t, time_from("2026-12-07 10:15:23.5", ""), "the time as written, its zone aside");
+    }
+
+    #[test]
+    fn a_format_extends_another_adding_its_own_fields() {
+        let own = LogFormat { id: String::from("shop"), name: String::from("Shop"), extends: String::from("coldfusion"), derived: vec![derived("message", r"/forms/(?P<form>\w+)\.cfm")], ..Default::default() };
+        let all: Vec<LogFormat> = std::iter::once(own).chain(built_in()).collect();
+        let shop = Reader::of(&whole("shop", &all, 0).unwrap()).unwrap();
+        let (fields, _) = shop.read(r#""Error","t","12/07/26","10:00:00","shop","The error occurred in /var/www/forms/contact.cfm: line 3""#);
+        assert!(fields.contains(&(String::from("form"), String::from("contact"))) && fields.contains(&(String::from("line"), String::from("3"))));
+        let circle = [LogFormat { id: String::from("a"), extends: String::from("b"), ..Default::default() }, LogFormat { id: String::from("b"), extends: String::from("a"), ..Default::default() }];
+        assert!(whole("a", &circle, 0).is_err());
+        let bad = LogFormat { id: String::from("bad"), kind: Some(FormatKind::Pattern), pattern: String::from("(unclosed"), ..Default::default() };
+        assert!(Reader::of(&bad).is_err());
+    }
+
+    #[test]
+    fn searches_have_words_fields_exact_values_phrases_and_nots() {
+        assert_eq!(terms(r#"to:pat@example.com level=error "not found" -debug"#), [
+            Term::Has(String::from("to"), String::from("pat@example.com")),
+            Term::Is(String::from("level"), String::from("error")),
+            Term::Text(String::from("not found")),
+            Term::Not(Box::new(Term::Text(String::from("debug")))),
+        ]);
+    }
+
+    #[test]
+    fn days_weeks_and_months_start_where_people_count_them() {
+        let t = time_from("2026-12-09 15:42:00", "").unwrap();
+        assert_eq!(bucket_of(t, "day").unwrap(), (time_from("2026-12-09 00:00:00", "").unwrap(), String::from("Dec 9")));
+        assert_eq!(bucket_of(t, "week").unwrap().0, time_from("2026-12-07 00:00:00", "").unwrap(), "weeks start on Monday");
+        assert_eq!(bucket_of(t, "hour").unwrap().1, "Dec 9 15:00");
+        let dec = bucket_of(t, "month").unwrap().0;
+        assert_eq!(next_bucket(dec, "month"), time_from("2027-01-01 00:00:00", ""));
+    }
+
+    #[test]
+    fn a_folders_logs_are_indexed_once_even_after_rotating_and_answer_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let logs = dir.path().join("repo/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let header = "\"Severity\",\"ThreadID\",\"Date\",\"Time\",\"Application\",\"Message\"\n";
+        let mail = |day: u32, to: &str| format!("\"Information\",\"s\",\"12/{day:02}/26\",\"09:00:00\",,\"Mail: 'Hi' From:'site@example.com' To:'{to}' was successfully sent\"\n");
+        std::fs::write(logs.join("mailsent.log"), format!("{header}{}{}", mail(1, "pat@example.com"), mail(2, "sam@example.com"))).unwrap();
+        let source = LogSource { id: String::from("mail"), name: String::from("Mail"), kind: SourceKind::Folder, path: String::from("logs"), format: String::from("coldfusion"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs_index(&app, 0).unwrap();
+        let everything = Query { bucket: String::from("day"), group: String::from("to"), ..Default::default() };
+        let got = answer_until(&app, &everything, |g| g["total"] == 2);
+        assert_eq!(got["total"], 2);
+        assert_eq!(got["buckets"].as_array().unwrap().len(), 2, "a bar a day: {got}");
+        assert_eq!(got["groups"][0]["count"], 1);
+        // Was an email sent to Pat?
+        let pat = answer_until(&app, &Query { search: String::from("to:pat@"), ..Default::default() }, |g| g["total"] == 1);
+        assert_eq!(field(&pat["entries"][0], "to"), Some("pat@example.com"));
+        // Rotated: the file moves aside and a new one starts; neither is read twice
+        std::fs::rename(logs.join("mailsent.log"), logs.join("mailsent.1.log")).unwrap();
+        std::fs::write(logs.join("mailsent.log"), format!("{header}{}", mail(3, "lee@example.com"))).unwrap();
+        let got = answer_until(&app, &everything, |g| g["total"] == 3);
+        assert_eq!(got["total"], 3, "{got}");
+        // Kept: a new index of the same project reads what was saved, and nothing again
+        let entries = std::fs::read_to_string(dir.path().join("log-index").read_dir().unwrap().next().unwrap().unwrap().path().join("mail.jsonl")).unwrap();
+        assert_eq!(entries.lines().count(), 3);
+        let csv = logs_query_csv(&app, Query { search: String::from("to:example.com"), ..Default::default() }, vec![String::from("to")]).unwrap();
+        let mut lines = csv.lines();
+        assert!(lines.next().unwrap().starts_with("time,source,to,"));
+        assert!(lines.next().unwrap().starts_with("2026-12-01 09:00:00,mail,pat@example.com,"));
+        // Another project open: its index stops reading (its thread ends), and starts again when it's back
+        let index = app.state::<LogIndexState>().sources.lock().unwrap().get("mail").cloned().unwrap();
+        let run_root = app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path.clone();
+        app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = dir.path().join("other").to_string_lossy().into_owned();
+        std::fs::write(logs.join("mailsent.log"), format!("{header}{}{}", mail(3, "lee@example.com"), mail(4, "kim@example.com"))).unwrap();
+        let started = Instant::now();
+        while !index.ended.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(index.ended.load(Ordering::Relaxed), "its thread ends");
+        assert_eq!(index.entries.read().unwrap().len(), 3, "nothing read while another project is open");
+        app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = run_root;
+        app.state::<LogIndexState>().root.lock().unwrap().clear();
+        logs_index(&app, 0).unwrap();
+        let got = answer_until(&app, &everything, |g| g["total"] == 4);
+        assert_eq!(got["total"], 4, "{got}");
+        // Not indexed any more: its index stops
+        logs::save_log_settings(&app, LogSettings::default()).unwrap();
+        assert_eq!(logs_index(&app, 0).unwrap(), json!([]));
+        assert_eq!(logs_query(&app, Query::default()).unwrap()["total"], 0);
+    }
+
+    #[test]
+    fn an_entry_waits_for_its_stack_trace_and_the_first_line_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let log = dir.path().join("repo/exception.log");
+        std::fs::write(&log, "\"Severity\",\"ThreadID\",\"Date\",\"Time\",\"Application\",\"Message\"\n\"Error\",\"t\",\"12/07/26\",\"10:00:00\",\"shop\",\"Boom\"\njava.lang.Exception\n\tat Shop.run\n").unwrap();
+        let source = LogSource { id: String::from("ex"), name: String::from("Exceptions"), path: String::from("exception.log"), format: String::from("coldfusion"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs_index(&app, 0).unwrap();
+        let got = answer_until(&app, &Query::default(), |g| g["total"] == 1);
+        assert_eq!(got["total"], 1, "the header is no entry");
+        assert_eq!(field(&got["entries"][0], "message"), Some("Boom\njava.lang.Exception\n\tat Shop.run"));
+        assert_eq!(field(&got["entries"][0], "level"), Some("error"));
+    }
+
+    #[test]
+    fn a_servers_log_is_indexed_through_ssh_from_where_it_was_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let played = crate::os::play(&app);
+        played.program("ssh", |mut call| {
+            let _ = call.stdout.write_all(b"2026-12-07 10:00:00 ERROR one\n2026-12-07 10:01:00 INFO two\n");
+            call.wait_until_ended();
+            0
+        });
+        let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("web1"), path: String::from("/var/log/app.log"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs_index(&app, 0).unwrap();
+        let got = answer_until(&app, &Query::default(), |g| g["total"] == 2);
+        assert_eq!(got["total"], 2);
+        assert_eq!(logs_query(&app, Query { search: String::from("level:error"), ..Default::default() }).unwrap()["total"], 1);
+        let call = played.calls_of("ssh").pop().unwrap();
+        assert_eq!(call.args.last().unwrap(), "tail -c +1 -F -- '/var/log/app.log'");
+        // Started again (another project, then this one): from the byte after what was read
+        app.state::<LogIndexState>().root.lock().unwrap().clear();
+        let started = Instant::now();
+        loop {
+            logs_index(&app, 0).unwrap();
+            if played.calls_of("ssh").len() >= 2 || started.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = "2026-12-07 10:00:00 ERROR one\n2026-12-07 10:01:00 INFO two\n";
+        let wanted = format!("tail -c +{} -F -- '/var/log/app.log'", sent.len() + 1);
+        let again = played.calls_of("ssh");
+        assert_eq!(again.last().unwrap().args.last().unwrap(), &wanted);
+    }
+
+    #[test]
+    fn a_file_a_log_names_is_found_in_the_project_by_the_most_of_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = dir.path().join("repo");
+        for p in ["site/forms/contact.cfm", "old/contact.cfm"] {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), "").unwrap();
+        }
+        assert_eq!(logs_find_file(&app, String::from("/var/www/site/forms/contact.cfm")).unwrap().as_deref(), Some("site/forms/contact.cfm"));
+        assert_eq!(logs_find_file(&app, String::from("C:\\inetpub\\nothing.cfm")).unwrap(), None);
+    }
+
+}

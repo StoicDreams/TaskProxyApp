@@ -18,7 +18,7 @@ use crate::services::secrets::{self, redact_app_data, redact_project_data};
 use crate::services::shared_data::DataPatch;
 use crate::services::{
     across_repos, ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
-    git_controller, highlight, languages, lsp, myfi, ollama, page_export, page_format, page_import,
+    git_controller, highlight, languages, log_reports, logs, lsp, myfi, ollama, page_export, page_format, page_import,
     page_scripts, performance, project_icons, projects, runs, script_controller, shared_data,
     task_manager, terminal_controller, updates,
 };
@@ -189,6 +189,58 @@ commands! {
     });
     View plan_page_folder => page_import::plan_page_folder(app.state(), a.get("folder")?).await;
     View search_project_files => projects::search_project_files(app.state(), a.get("filter")?, a.get("display")?).await;
+    View logs_settings => logs::log_settings(app);
+    Work logs_save_settings => logs::save_log_settings(app, a.get("settings")?);
+    Work logs_follow => logs::logs_follow(app, a.get("source")?);
+    Work logs_stop => logs::logs_stop(app, a.get("source")?);
+    View logs_lines => logs::logs_lines(app, a.get("source")?, a.get("since")?).map(|mut got| {
+        // (A browser gets every known secret value in the lines as ***, as with a run's output)
+        if from.is_browser() {
+            let secrets = secrets::known_values_now(app);
+            for line in got["lines"].as_array_mut().into_iter().flatten() {
+                if let Some(text) = line["text"].as_str() {
+                    line["text"] = Value::String(secrets::redact_text(text, &secrets));
+                }
+            }
+        }
+        got
+    });
+    View logs_formats => log_reports::logs_formats(app);
+    Work logs_save_formats => log_reports::logs_save_formats(app, a.get("formats")?);
+    View logs_reports => log_reports::logs_reports(app);
+    Work logs_save_reports => log_reports::logs_save_reports(app, a.get("reports")?);
+    Work logs_index => log_reports::logs_index(app, a.get("offset")?);
+    View logs_query => { let (app2, query) = (app.clone(), a.get("query")?); log_reports::off_thread(move || log_reports::logs_query(&app2, query)).await }.map(|mut got| {
+        // (A browser gets every known secret value in the entries as ***, as with a log's lines)
+        if from.is_browser() {
+            let secrets = secrets::known_values_now(app);
+            for entry in got["entries"].as_array_mut().into_iter().flatten() {
+                if let Some(text) = entry["text"].as_str() {
+                    entry["text"] = Value::String(secrets::redact_text(text, &secrets));
+                }
+                for pair in entry["fields"].as_array_mut().into_iter().flatten() {
+                    if let Some(value) = pair[1].as_str() {
+                        pair[1] = Value::String(secrets::redact_text(value, &secrets));
+                    }
+                }
+            }
+            for group in got["groups"].as_array_mut().into_iter().flatten() {
+                if let Some(key) = group["key"].as_str() {
+                    group["key"] = Value::String(secrets::redact_text(key, &secrets));
+                }
+            }
+            for series in got["series"].as_array_mut().into_iter().flatten() {
+                if let Some(name) = series.as_str() {
+                    *series = Value::String(secrets::redact_text(name, &secrets));
+                }
+            }
+        }
+        got
+    });
+    View logs_query_csv => { let (app2, query, columns) = (app.clone(), a.get("query")?, a.get::<Option<Vec<String>>>("columns")?.unwrap_or_default()); log_reports::off_thread(move || log_reports::logs_query_csv(&app2, query, columns)).await }.map(|csv| {
+        if from.is_browser() { secrets::redact_text(&csv, &secrets::known_values_now(app)) } else { csv }
+    });
+    View logs_find_file => { let (app2, path) = (app.clone(), a.get("path")?); log_reports::off_thread(move || log_reports::logs_find_file(&app2, path)).await };
     View explorer_list => explorer::explorer_list(app.state(), a.get("dir")?).await;
     View explorer_read => explorer::explorer_read(app.state(), a.get("path")?).await;
     View explorer_search => explorer::explorer_search(
