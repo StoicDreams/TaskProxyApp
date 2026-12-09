@@ -1,5 +1,5 @@
 //! Ollama on this computer: whether it's installed and running, and its version; the steps that install or update it
-//! (run in the Terminal Manager, as language packs' are); starting it; and its models: listed with what `/api/show`
+//! (run in Terminals, as language packs' are); starting it; and its models: listed with what `/api/show`
 //! says of each, pulled with progress and cancelled, deleted, loaded ones unloaded, and how long one stays loaded after
 //! its last request (`app-ollama-keep-alive`).
 //!

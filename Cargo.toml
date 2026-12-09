@@ -5,8 +5,8 @@
 resolver = "3"
 # e2e/ is Task Proxy's end-to-end tests on the real computer, run only by PowerShell/Publish.ps1 (`cargo test -p
 # taskproxy-e2e`), never by CI or a plain `cargo test` at the root.
-members = ["services", "native", "e2e"]
-default-members = ["services", "native"]
+members = ["services", "native", "items", "e2e"]
+default-members = ["services", "native", "items"]
 
 [profile.dev]
 incremental = true

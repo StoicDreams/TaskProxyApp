@@ -1,0 +1,900 @@
+//! Time on tickets: a timer on the ticket being worked on, started from the Git Controller's tickets, shown in the
+//! header with the ticket's key and its time (clicked to pause or go on), and logged to the ticket through its plugin
+//! when stopped (spec 0.1.6's `ticket_time`), after the time and a comment are checked. Kept in app data
+//! (`app-ticket-timer`), so it carries on across a restart. Away from the computer (no input for `AWAY`, as the
+//! system says), it pauses from when the input stopped, and on return asks whether to keep the time away. Stopped
+//! time can also be kept for later (`ENTRIES_KEY`): the day's entries are reviewed and edited in one list, sent
+//! together, and what was sent (`LOG_KEY`) shows as the week's time per ticket and day, copied as a table.
+//!
+//! A ticket chosen or timed in the Git Controller is linked to the branch checked out (`BRANCHES_KEY`); with
+//! `FOLLOW_KEY` on, checking out a branch linked to another ticket moves the timer to it (`follow_branch`). Logged time
+//! lowers the ticket's remaining estimate unless turned off (`LOWER_REMAINING_KEY`, sent as spec 0.1.7's
+//! `lowerRemaining`). A plugin's page can start the timer on a ticket too (spec 0.1.7's `timer.start` host action).
+
+use fabric_ui::Ui;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+
+/// Where the timer is kept.
+pub const KEY: &str = "app-ticket-timer";
+/// Where time kept for later waits to be sent: `[Entry]`.
+pub const ENTRIES_KEY: &str = "app-ticket-entries";
+/// Where time sent is remembered, for the week's table: `[Logged]`, the last `LOG_DAYS` days'.
+pub const LOG_KEY: &str = "app-ticket-log";
+const LOG_DAYS: i64 = 60;
+/// Each branch's ticket, linked when one was chosen or timed for it: `{"<project>\u{1}<branch>": {plugin, key, title}}`.
+pub const BRANCHES_KEY: &str = "app-ticket-branches";
+/// Whether checking out a branch linked to another ticket moves the timer to it.
+pub const FOLLOW_KEY: &str = "app-ticket-follow-branch";
+/// How often the branch checked out is looked at, while following it.
+const BRANCH_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+pub use taskproxy::shell_view::LOWER_REMAINING_KEY;
+
+/// A project's folder and the branch checked out there, when there is one.
+type Branch = Option<(String, String)>;
+
+/// The open project's folder and the branch checked out there (`shell_view::checked_out_branch`), or a stand-in's.
+pub type BranchNow = Arc<dyn Fn(&AppCtx) -> Option<(String, String)> + Send + Sync>;
+
+/// The ticket `branch` of the project at `root` is linked to: `(plugin, key, title)`.
+pub fn linked(app: &AppCtx, root: &str, branch: &str) -> Option<(String, String, String)> {
+    let all = taskproxy::shell_view::app_value(app, BRANCHES_KEY);
+    let t = all.get(format!("{root}\u{1}{branch}"))?;
+    Some((t["plugin"].as_str()?.to_string(), t["key"].as_str()?.to_string(), t["title"].as_str().unwrap_or_default().to_string()))
+}
+
+/// Turns following the branch on or off.
+pub fn set_follow(app: &AppCtx, on: bool) {
+    keep_value(app, FOLLOW_KEY, json!(on));
+}
+
+/// Links the branch checked out in the open project (read off the window's thread) to a ticket.
+pub fn link_branch(app: &AppCtx, plugin: &str, key: &str, title: &str) {
+    let (app, link) = (app.clone(), json!({ "plugin": plugin, "key": key, "title": title }));
+    crate::ui::spawn_command(false, async move {
+        let read = app.clone();
+        let Ok(Some((root, branch))) = taskproxy::app::spawn_blocking(move || taskproxy::shell_view::checked_out_branch(&read)).await else { return };
+        let mut all = taskproxy::shell_view::app_value(&app, BRANCHES_KEY);
+        if !all.is_object() {
+            all = json!({});
+        }
+        all[format!("{root}\u{1}{branch}")] = link;
+        keep_value(&app, BRANCHES_KEY, all);
+    });
+}
+
+/// Time on a ticket kept for later.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Entry {
+    pub plugin: String,
+    pub key: String,
+    pub title: String,
+    pub seconds: u64,
+    /// When the work started, in milliseconds since 1970.
+    pub started: u64,
+    pub comment: String,
+}
+
+/// Time sent to a ticket: its key, how long, and the day it was worked (`2026-12-08`, local).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Logged {
+    pub key: String,
+    pub seconds: u64,
+    pub day: String,
+}
+
+/// The day `ms` (since 1970) falls on here.
+fn day_of(ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms as i64).map(|t| crate::clock::local(&t).format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
+/// The week (Monday to Sunday) holding `today`, as each day's `2026-12-08` and short name.
+pub fn week_of(today: chrono::NaiveDate) -> Vec<(String, String)> {
+    use chrono::Datelike;
+    let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+    (0..7).map(|d| monday + chrono::Duration::days(d)).map(|d| (d.format("%Y-%m-%d").to_string(), d.format("%a").to_string())).collect()
+}
+
+/// The week's time per ticket and day, as hours (`1.5`), tab-separated with a header row and a total column: a table
+/// to paste into a timesheet.
+pub fn week_table(log: &[Logged], week: &[(String, String)]) -> String {
+    let mut keys: Vec<&str> = log.iter().filter(|l| week.iter().any(|(d, _)| *d == l.day)).map(|l| l.key.as_str()).collect();
+    keys.sort();
+    keys.dedup();
+    let hours = |seconds: u64| if seconds == 0 { String::new() } else { format!("{}", (seconds as f64 / 3600.0 * 100.0).round() / 100.0) };
+    let mut out = format!("Ticket\t{}\tTotal", week.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join("\t"));
+    for key in keys {
+        let per_day: Vec<u64> = week.iter().map(|(day, _)| log.iter().filter(|l| l.key == key && l.day == *day).map(|l| l.seconds).sum()).collect();
+        out.push_str(&format!("\n{key}\t{}\t{}", per_day.iter().map(|s| hours(*s)).collect::<Vec<_>>().join("\t"), hours(per_day.iter().sum())));
+    }
+    out
+}
+
+/// The list kept at `key` in app data.
+fn kept_list<T: serde::de::DeserializeOwned>(app: &AppCtx, key: &str) -> Vec<T> {
+    serde_json::from_value(taskproxy::shell_view::app_value(app, key)).unwrap_or_default()
+}
+
+/// Keeps `value` at `key` in app data.
+fn keep_value(app: &AppCtx, key: &str, value: Value) {
+    let app = app.clone();
+    let patch = json!({ "patch": { "set": { key: value } }, "screen": "native-timer" });
+    taskproxy::app::spawn_ordered(async move {
+        if let Ok(args) = Args::new(patch) {
+            let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
+        }
+    });
+}
+
+/// The time waiting to be sent.
+pub fn entries(app: &AppCtx) -> Vec<Entry> {
+    kept_list(app, ENTRIES_KEY)
+}
+
+/// Remembers time sent, for the week's table, letting go of what's older than `LOG_DAYS`.
+fn remember(app: &AppCtx, sent: &[Logged]) {
+    let mut log: Vec<Logged> = kept_list(app, LOG_KEY);
+    log.extend(sent.iter().cloned());
+    let oldest = (crate::clock::now().date_naive() - chrono::Duration::days(LOG_DAYS)).format("%Y-%m-%d").to_string();
+    log.retain(|l| l.day >= oldest);
+    keep_value(app, LOG_KEY, json!(log));
+}
+
+/// A ticket's timer: whose, when work on it started, the time before the stretch going now, and when that began
+/// (None while paused). Times in milliseconds since 1970.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Timer {
+    pub plugin: String,
+    pub key: String,
+    pub title: String,
+    pub started: u64,
+    pub spent: u64,
+    pub running_since: Option<u64>,
+    /// Paused for being away, since then: asked about on return.
+    pub away_from: Option<u64>,
+}
+
+impl Timer {
+    /// Its time by `now`.
+    pub fn elapsed(&self, now: u64) -> u64 {
+        self.spent + self.running_since.map_or(0, |since| now.saturating_sub(since))
+    }
+
+    /// Paused for being away since `at` (when input stopped), if it was running.
+    pub fn went_away(&self, at: u64) -> Timer {
+        let mut t = self.clone();
+        if let Some(since) = t.running_since.take() {
+            t.spent += at.saturating_sub(since);
+            t.away_from = Some(at.max(since));
+        }
+        t
+    }
+
+    /// Back at `now` from being away: going on, with the time away kept or left out.
+    pub fn back(&self, now: u64, keep: bool) -> Timer {
+        let mut t = self.clone();
+        if let Some(from) = t.away_from.take() {
+            if keep {
+                t.spent += now.saturating_sub(from);
+            }
+            t.running_since = Some(now);
+        }
+        t
+    }
+
+    /// Paused, or going on, at `now`.
+    pub fn toggled(&self, now: u64) -> Timer {
+        let mut t = self.clone();
+        match t.running_since.take() {
+            Some(since) => t.spent += now.saturating_sub(since),
+            None => t.running_since = Some(now),
+        }
+        t
+    }
+}
+
+/// How long without input counts as away.
+pub const AWAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A time as the header shows it: `0:25:09`.
+pub fn clock_text(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Now, in milliseconds since 1970.
+fn now_ms() -> u64 {
+    crate::clock::now().timestamp_millis().max(0) as u64
+}
+
+/// The timer kept, if one is going or paused.
+pub fn kept(app: &AppCtx) -> Option<Timer> {
+    let value = taskproxy::shell_view::app_value(app, KEY);
+    serde_json::from_value::<Timer>(value).ok().filter(|t| !t.key.is_empty())
+}
+
+/// Keeps the timer (None: none).
+fn keep(app: &AppCtx, timer: Option<&Timer>) {
+    let patch = match timer {
+        Some(t) => json!({ "patch": { "set": { KEY: t } }, "screen": "native-timer" }),
+        None => json!({ "patch": { "remove": [KEY] }, "screen": "native-timer" }),
+    };
+    let app = app.clone();
+    taskproxy::app::spawn_ordered(async move {
+        if let Ok(args) = Args::new(patch) {
+            let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
+        }
+    });
+}
+
+/// Starts a timer on a ticket. One already going on another ticket isn't lost: its time (a minute or more) is kept
+/// with the day's entries, to review and send.
+pub fn start(app: &AppCtx, plugin: &str, key: &str, title: &str) {
+    let now = now_ms();
+    if let Some(old) = kept(app) {
+        if old.key == key && old.plugin == plugin {
+            // (The same ticket: going on, not started again)
+            if old.running_since.is_none() {
+                keep(app, Some(&old.toggled(now)));
+            }
+            return;
+        }
+        let seconds = old.elapsed(now) / 1000;
+        if seconds >= 60 {
+            let mut list = entries(app);
+            list.push(Entry { plugin: old.plugin.clone(), key: old.key.clone(), title: old.title.clone(), seconds: seconds / 60 * 60, started: old.started, comment: String::new() });
+            keep_value(app, ENTRIES_KEY, json!(list));
+        }
+    }
+    keep(app, Some(&Timer { plugin: plugin.to_string(), key: key.to_string(), title: title.to_string(), started: now, spent: 0, running_since: Some(now), away_from: None }));
+}
+
+/// Whether logging lowers the ticket's remaining estimate: a switch kept in app data (on until turned off).
+fn lower_remaining_ui(ui: &mut Ui, app: &AppCtx) {
+    let mut lower = taskproxy::shell_view::app_value(app, LOWER_REMAINING_KEY) != false;
+    if ui.checkbox(&mut lower, "Lower the remaining estimate").changed() {
+        keep_value(app, LOWER_REMAINING_KEY, json!(lower));
+    }
+}
+
+/// What sending the day's entries said, each sent (as remembered) or why not.
+type SentEntries = Arc<Mutex<Option<Vec<Result<Logged, String>>>>>;
+
+/// How long the computer has been idle, where known.
+pub type IdleTime = Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>;
+
+/// The header's timer, and logging its time when stopped.
+pub struct TimerView {
+    /// Stopping: the minutes and comment to log.
+    pub stopping: Option<(String, String)>,
+    answer: Arc<Mutex<Option<Result<Value, String>>>>,
+    pub logging: bool,
+    /// What logging said, for the shell's alerts.
+    pub said: Option<(String, String)>,
+    /// The computer's idle time (the system's, as the screen saver's watcher reads it).
+    pub idle: IdleTime,
+    /// The day's entries, being reviewed (as edited: minutes and comment typed), and what sending them said.
+    pub reviewing: Option<Vec<(Entry, String, String)>>,
+    sent: SentEntries,
+    pub sending: bool,
+    /// The entries being sent, in order, for their answers.
+    sending_list: Vec<Entry>,
+    /// The last logged with Log Time, waiting for its answer: what's remembered once it's sent.
+    logging_one: Option<Logged>,
+    /// Reads the branch checked out (the open project's, through git; a test's stand-in).
+    pub branch: BranchNow,
+    /// The branch last seen, when it was last asked for, and its answer once read.
+    branch_seen: Option<(String, String)>,
+    /// (On the frames' own clock, `input().time`, which tests move on)
+    branch_asked: Option<f64>,
+    branch_read: Arc<Mutex<Option<Branch>>>,
+    /// What logging or sending said while its dialog stays open, shown in it.
+    pub dialog_note: Option<(String, String)>,
+    /// Discard was clicked in the Log Time dialog: asked before the time goes.
+    pub confirm_discard: bool,
+}
+
+impl Default for TimerView {
+    fn default() -> Self {
+        TimerView { stopping: None, answer: Arc::default(), logging: false, said: None, idle: Arc::new(crate::screen_saver::system_idle), reviewing: None, sent: Arc::default(), sending: false, sending_list: Vec::new(), logging_one: None, branch: Arc::new(taskproxy::shell_view::checked_out_branch), branch_seen: None, branch_asked: None, branch_read: Arc::default(), dialog_note: None, confirm_discard: false }
+    }
+}
+
+impl TimerView {
+    /// The ticket's key and time, clicked to pause or go on, and Stop; nothing without a timer.
+    pub fn header_ui(&mut self, ui: &mut Ui, app: &AppCtx) {
+        if let Some(answer) = self.answer.lock().ok().and_then(|mut a| a.take()) {
+            self.logging = false;
+            match answer {
+                Ok(_) => {
+                    // (The timer logged goes; one started meanwhile on another ticket stays)
+                    let logged = self.logging_one.take();
+                    let key = logged.as_ref().map(|l| l.key.clone()).unwrap_or_default();
+                    self.said = Some((format!("Time logged to {key}."), String::from("success")));
+                    self.stopping = None;
+                    if kept(app).is_some_and(|t| t.key == key) {
+                        keep(app, None);
+                    }
+                    if let Some(logged) = logged {
+                        remember(app, &[logged]);
+                    }
+                }
+                // (Said in its dialog, still open; in the alerts once it's gone)
+                Err(err) if self.stopping.is_some() => self.dialog_note = Some((format!("The time couldn't be logged: {err}"), String::from("danger"))),
+                Err(err) => self.said = Some((format!("The time couldn't be logged: {err}"), String::from("danger"))),
+            }
+        }
+        self.entries_ui(ui, app);
+        self.follow_branch(ui, app);
+        let Some(mut timer) = kept(app) else { return };
+        let now = now_ms();
+        // Away: paused from when input stopped; back: asked about the time away
+        let idle = (self.idle)();
+        if timer.running_since.is_some() && idle.is_some_and(|i| i >= AWAY) {
+            let idle_ms = idle.map_or(0, |i| i.as_millis() as u64);
+            timer = timer.went_away(now.saturating_sub(idle_ms));
+            keep(app, Some(&timer));
+        }
+        if let Some(from) = timer.away_from
+            && idle.is_none_or(|i| i < AWAY)
+        {
+            let minutes = now.saturating_sub(from) / 60_000;
+            let mut open = true;
+            let question = format!("{} was paused while you were away, for {minutes} minutes. Count that time on it?", timer.key);
+            if let Some(count) = ui.confirm_dialog(&mut open, "Welcome Back", &question, "Count It", "Leave It Out") {
+                timer = timer.back(now, count);
+                keep(app, Some(&timer));
+            } else if !open {
+                timer = timer.back(now, false);
+                keep(app, Some(&timer));
+            }
+        }
+        let running = timer.running_since.is_some();
+        // (A long key cut to fit the header, whole in the tooltip)
+        let key: String = if timer.key.chars().count() > 10 { format!("{}…", timer.key.chars().take(9).collect::<String>()) } else { timer.key.clone() };
+        let label = format!("{key} {}{}", clock_text(timer.elapsed(now)), if running { "" } else if timer.away_from.is_some() { " (away)" } else { " (paused)" });
+        let r = crate::widgets::button(ui, &label, if running { "success" } else { "secondary" });
+        ui.tooltip(&r, &format!("{} {}: {}", timer.key, timer.title, if running { "click to pause" } else { "click to go on" }));
+        if r.clicked() {
+            keep(app, Some(&timer.toggled(now)));
+        }
+        if crate::icons::button(ui, "stop", 30.0, "Stop the ticket's timer").clicked() {
+            let minutes = (timer.elapsed(now) / 60_000).max(1);
+            self.stopping = Some((minutes.to_string(), String::new()));
+        }
+        if running {
+            ui.ctx().request_repaint_after(1.0);
+        }
+        self.stop_ui(ui, app, &timer);
+    }
+
+    /// With `FOLLOW_KEY` on, looks at the branch checked out every `BRANCH_EVERY` (off the window's thread), and when it
+    /// changed to one linked to another ticket, moves the timer there (the time so far kept with the day's entries).
+    fn follow_branch(&mut self, ui: &mut Ui, app: &AppCtx) {
+        if taskproxy::shell_view::app_value(app, FOLLOW_KEY) != true {
+            self.branch_seen = None;
+            return;
+        }
+        if let Some(now) = self.branch_read.lock().ok().and_then(|mut r| r.take()) {
+            let changed = self.branch_seen.is_some() && now != self.branch_seen;
+            if changed
+                && let Some((root, branch)) = &now
+                && let Some((plugin, key, title)) = linked(app, root, branch)
+                && kept(app).is_none_or(|t| t.key != key || t.plugin != plugin)
+            {
+                start(app, &plugin, &key, &title);
+                self.said = Some((format!("The timer moved to {key} with the branch {branch}."), String::from("info")));
+            }
+            self.branch_seen = now;
+        }
+        let time = ui.ctx().input().time;
+        if self.branch_asked.is_none_or(|at| time - at >= BRANCH_EVERY.as_secs_f64()) {
+            self.branch_asked = Some(time);
+            let (app, read, answer) = (app.clone(), self.branch.clone(), self.branch_read.clone());
+            crate::ui::spawn_command(false, async move {
+                let got = taskproxy::app::spawn_blocking(move || read(&app)).await.unwrap_or(None);
+                if let Ok(mut answer) = answer.lock() {
+                    *answer = Some(got);
+                }
+            });
+        }
+        ui.ctx().request_repaint_after(BRANCH_EVERY.as_secs_f64());
+    }
+
+    /// Stopping: the minutes (as timed) and a comment, then Log Time, Discard, or going back.
+    fn stop_ui(&mut self, ui: &mut Ui, app: &AppCtx, timer: &Timer) {
+        let Some((mut minutes, mut comment)) = self.stopping.clone() else { return };
+        if self.confirm_discard {
+            let mut open = true;
+            let question = format!("Discard the time timed on {}? Nothing is logged or kept for later.", timer.key);
+            if let Some(yes) = ui.confirm_dialog(&mut open, "Discard Time", &question, "Discard", "Cancel") {
+                if yes {
+                    self.stopping = None;
+                    self.dialog_note = None;
+                    keep(app, None);
+                }
+                self.confirm_discard = false;
+            } else if !open {
+                self.confirm_discard = false;
+            }
+            return;
+        }
+        let mut open = true;
+        let mut action = None;
+        let valid = minutes.trim().parse::<u64>().is_ok_and(|m| m >= 1);
+        let log = crate::widgets::Action::icon("Log Time", "check", "success").enabled(valid && !self.logging);
+        let later = crate::widgets::Action::icon("Keep for Later", "clock", "secondary").enabled(valid);
+        let title = format!("Log Time to {}", timer.key);
+        let note = self.dialog_note.clone();
+        let answer = crate::layout::DialogForm::new(&title, &[later, log])
+            .width(560.0)
+            .cancel("Keep Timing")
+            .danger(Some(crate::widgets::Action::icon("Discard", "trash", "danger")))
+            .hint((!valid).then_some("The minutes are a whole number, 1 or more."))
+            .alert(note.as_ref().map(|(t, v)| (t.as_str(), v.as_str())))
+            .show(ui, &mut open, |ui| {
+                ui.wrapped_label(&timer.title);
+                crate::widgets::text_field(ui, "Minutes", &mut minutes, "Minutes", false);
+                ui.add_space(crate::layout::ROW_GAP);
+                ui.label("What was done (optional)");
+                ui.text_edit_multiline(&mut comment, "What was done", 3);
+                lower_remaining_ui(ui, app);
+            });
+        if answer.alert_closed {
+            self.dialog_note = None;
+        }
+        if answer.cancelled {
+            action = Some(0);
+        }
+        if answer.danger {
+            self.confirm_discard = true;
+        }
+        match answer.pressed {
+            Some(0) => action = Some(3),
+            Some(1) => action = Some(2),
+            _ => {}
+        }
+        self.stopping = Some((minutes.clone(), comment.clone()));
+        if action == Some(0) || !open {
+            self.dialog_note = None;
+        }
+        match action {
+            _ if !open => self.stopping = None,
+            Some(0) => self.stopping = None,
+            Some(3) => {
+                // Kept with the day's entries, to review and send together
+                let seconds = minutes.trim().parse::<u64>().unwrap_or(1) * 60;
+                let mut list = entries(app);
+                list.push(Entry { plugin: timer.plugin.clone(), key: timer.key.clone(), title: timer.title.clone(), seconds, started: timer.started, comment: comment.trim().to_string() });
+                keep_value(app, ENTRIES_KEY, json!(list));
+                self.stopping = None;
+                keep(app, None);
+                self.said = Some((format!("{}'s time is kept with the day's entries.", timer.key), String::from("info")));
+            }
+            Some(2) => {
+                self.logging = true;
+                self.dialog_note = None;
+                let seconds = minutes.trim().parse::<u64>().unwrap_or(1) * 60;
+                self.logging_one = Some(Logged { key: timer.key.clone(), seconds, day: day_of(timer.started) });
+                let args = json!({ "plugin": timer.plugin, "key": timer.key, "seconds": seconds, "started": timer.started, "comment": comment.trim() });
+                let (app, answer) = (app.clone(), self.answer.clone());
+                crate::ui::spawn_command(false, async move {
+                    let got = match Args::new(args) {
+                        Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "ticket_log_time", args).await,
+                        Err(err) => Err(err),
+                    };
+                    if let Ok(mut answer) = answer.lock() {
+                        *answer = Some(got);
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl TimerView {
+    /// The day's entries: a button saying how many wait, and their list to edit, send together, or remove; and the
+    /// week's time per ticket and day.
+    fn entries_ui(&mut self, ui: &mut Ui, app: &AppCtx) {
+        if let Some(results) = self.sent.lock().ok().and_then(|mut s| s.take()) {
+            self.sending = false;
+            let sent: Vec<Logged> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+            let failed: Vec<String> = results.iter().filter_map(|r| r.as_ref().err().cloned()).collect();
+            remember(app, &sent);
+            // (What was sent leaves the list; what failed stays, to try again)
+            // (Each answer is its own entry's, as sent: those sent leave the list, whatever was edited since)
+            let sent_entries: Vec<Entry> = std::mem::take(&mut self.sending_list).into_iter().zip(&results).filter(|(_, r)| r.is_ok()).map(|(e, _)| e).collect();
+            let mut left = entries(app);
+            for e in &sent_entries {
+                // (By which entry it is, not what it holds: the edits saved as it was sent may not have landed yet, so
+                // the list read here can hold it unedited. 2026-12-09: a quick answer left the entry, unedited, in the
+                // list after it was sent)
+                if let Some(at) = left.iter().position(|l| l.plugin == e.plugin && l.key == e.key && l.started == e.started) {
+                    left.remove(at);
+                }
+            }
+            keep_value(app, ENTRIES_KEY, json!(left));
+            if let Some(reviewing) = self.reviewing.as_mut() {
+                *reviewing = left.iter().map(|e| (e.clone(), (e.seconds / 60).to_string(), e.comment.clone())).collect();
+            }
+            let said = if failed.is_empty() {
+                (format!("Sent {} entries.", sent.len()), String::from("success"))
+            } else {
+                (format!("Sent {} entries; {} couldn't be: {}", sent.len(), failed.len(), failed.join("; ")), String::from("danger"))
+            };
+            // (Said in its dialog while it's open, else in the alerts)
+            if self.reviewing.is_some() {
+                self.dialog_note = Some(said);
+            } else {
+                self.said = Some(said);
+            }
+        }
+        let waiting = entries(app);
+        // (Shown while no timer goes: the header's room holds one or the other)
+        if !waiting.is_empty() && kept(app).is_none() && crate::widgets::button(ui, &format!("Entries ({})", waiting.len()), "info").clicked() {
+            self.reviewing = Some(waiting.iter().map(|e| (e.clone(), (e.seconds / 60).to_string(), e.comment.clone())).collect());
+        }
+        let Some(mut reviewing) = self.reviewing.take() else { return };
+        let mut open = true;
+        let log: Vec<Logged> = kept_list(app, LOG_KEY);
+        let week = week_of(crate::clock::now().date_naive());
+        let valid = !reviewing.is_empty() && reviewing.iter().all(|(_, m, _)| m.trim().parse::<u64>().is_ok_and(|m| m >= 1));
+        let label = format!("Send {} Entries", reviewing.len());
+        let note = self.dialog_note.clone();
+        let hint = if reviewing.is_empty() {
+            Some("No entries are left to send.")
+        } else if !valid {
+            Some("Each entry's minutes are a whole number, 1 or more.")
+        } else {
+            None
+        };
+        let answer = crate::layout::DialogForm::new("The Day's Entries", &[crate::widgets::Action::icon(&label, "upload", "success").enabled(valid && !self.sending)])
+            .width(640.0)
+            .cancel("Close")
+            .hint(hint)
+            .alert(note.as_ref().map(|(t, v)| (t.as_str(), v.as_str())))
+            .show(ui, &mut open, |ui| {
+                lower_remaining_ui(ui, app);
+                let mut removed = None;
+                for (i, (entry, minutes, comment)) in reviewing.iter_mut().enumerate() {
+                    ui.push_id(("entry", i), |ui| {
+                        ui.add_space(crate::layout::ROW_GAP);
+                        let remove = format!("Remove {}", entry.key);
+                        let (_, pressed) = crate::widgets::action_row(
+                            ui,
+                            |ui| {
+                                crate::widgets::row_strong(ui, &entry.key);
+                                crate::widgets::row_label(ui, &format!("{} · {}", entry.title, day_of(entry.started)));
+                            },
+                            &[crate::widgets::Action::icon(&remove, "xmark", "secondary")],
+                        );
+                        if pressed[0].clicked() {
+                            removed = Some(i);
+                        }
+                        ui.text_edit(minutes, &format!("Minutes for {}", entry.key));
+                        ui.text_edit(comment, &format!("What was done on {}", entry.key));
+                    });
+                }
+                if let Some(i) = removed {
+                    reviewing.remove(i);
+                }
+                let table = week_table(&log, &week);
+                let copy = crate::layout::section_header(ui, "This week, in hours", &[crate::widgets::Action::icon("Copy the Week", "copy", "secondary")]);
+                if copy[0].clicked() {
+                    ui.copy_text(&table);
+                }
+                for line in table.lines() {
+                    ui.weak(&line.replace('\t', "   "));
+                }
+            });
+        if answer.alert_closed {
+            self.dialog_note = None;
+        }
+        let send = answer.pressed == Some(0);
+        if !answer.stays_open() {
+            open = false;
+            self.dialog_note = None;
+        }
+        // (Edits kept once closed or sent: the list is the entries' own)
+        let left: Vec<Entry> = reviewing.iter().map(|(e, m, c)| Entry { seconds: m.trim().parse::<u64>().unwrap_or(e.seconds / 60) * 60, comment: c.clone(), ..e.clone() }).collect();
+        if (!open || send) && left != waiting {
+            keep_value(app, ENTRIES_KEY, json!(left));
+        }
+        if send {
+            self.sending = true;
+            self.sending_list = left.clone();
+            let jobs: Vec<(Value, Logged)> = left
+                .iter()
+                .map(|e| (json!({ "plugin": e.plugin, "key": e.key, "seconds": e.seconds, "started": e.started, "comment": e.comment }), Logged { key: e.key.clone(), seconds: e.seconds, day: day_of(e.started) }))
+                .collect();
+            let (app, sent) = (app.clone(), self.sent.clone());
+            crate::ui::spawn_command(false, async move {
+                let mut results = Vec::new();
+                for (args, logged) in jobs {
+                    let got = match Args::new(args) {
+                        Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "ticket_log_time", args).await,
+                        Err(err) => Err(err),
+                    };
+                    results.push(got.map(|_| logged.clone()).map_err(|err| format!("{}: {err}", logged.key)));
+                }
+                if let Ok(mut sent) = sent.lock() {
+                    *sent = Some(results);
+                }
+            });
+        }
+        // (Closed while sending: what's still sending is matched to its entry when it's answered, not to the list shown)
+        if open {
+            self.reviewing = Some(reviewing);
+        } else {
+            self.reviewing = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_ui::{Harness, Role, vec2};
+    use std::time::{Duration, Instant};
+
+    /// Starting a timer on another ticket keeps the one going's time with the day's entries, rather than losing it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timer_started_over_another_keeps_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let started = now_ms() - 30 * 60_000;
+        keep(&app, Some(&Timer { plugin: String::from("tracker"), key: String::from("PROJ-1"), title: String::from("One"), started, running_since: Some(started), ..Default::default() }));
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let at = Instant::now();
+            while !done() {
+                assert!(at.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait("kept", &|| kept(&app).is_some());
+        start(&app, "tracker", "PROJ-2", "Two");
+        wait("switched", &|| kept(&app).is_some_and(|t| t.key == "PROJ-2"));
+        let list = entries(&app);
+        assert_eq!((list.len(), list[0].key.as_str()), (1, "PROJ-1"));
+        assert!(list[0].seconds >= 29 * 60, "{:?}", list[0]);
+    }
+
+    #[test]
+    fn the_weeks_time_is_a_table_of_hours_per_ticket_and_day() {
+        let week = week_of(chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap());
+        assert_eq!((week[0].0.as_str(), week[0].1.as_str(), week[6].0.as_str()), ("2026-12-07", "Mon", "2026-12-13"));
+        let log = vec![
+            Logged { key: String::from("PROJ-2"), seconds: 5400, day: String::from("2026-12-07") },
+            Logged { key: String::from("PROJ-1"), seconds: 1800, day: String::from("2026-12-08") },
+            Logged { key: String::from("PROJ-1"), seconds: 1800, day: String::from("2026-12-08") },
+            Logged { key: String::from("PROJ-9"), seconds: 3600, day: String::from("2026-11-30") },
+        ];
+        assert_eq!(week_table(&log, &week), "Ticket\tMon\tTue\tWed\tThu\tFri\tSat\tSun\tTotal\nPROJ-1\t\t1\t\t\t\t\t\t1\nPROJ-2\t1.5\t\t\t\t\t\t\t1.5");
+    }
+
+    #[test]
+    fn a_timer_counts_while_it_runs_and_holds_while_paused() {
+        let t = Timer { key: String::from("PROJ-1"), started: 1_000, spent: 0, running_since: Some(1_000), ..Default::default() };
+        assert_eq!(t.elapsed(61_000), 60_000);
+        let paused = t.toggled(61_000);
+        assert_eq!((paused.running_since, paused.elapsed(999_000)), (None, 60_000));
+        let again = paused.toggled(100_000);
+        assert_eq!(again.elapsed(130_000), 90_000);
+        assert_eq!(clock_text(3_909_000), "1:05:09");
+    }
+
+    #[test]
+    fn time_away_is_paused_from_when_input_stopped_and_counted_only_if_asked() {
+        let t = Timer { key: String::from("PROJ-1"), started: 0, spent: 0, running_since: Some(0), ..Default::default() };
+        let away = t.went_away(600_000);
+        assert_eq!((away.running_since, away.away_from, away.elapsed(5_000_000)), (None, Some(600_000), 600_000));
+        let left_out = away.back(1_800_000, false);
+        assert_eq!((left_out.away_from, left_out.elapsed(1_860_000)), (None, 660_000));
+        let counted = away.back(1_800_000, true);
+        assert_eq!(counted.elapsed(1_860_000), 1_860_000);
+        // A paused timer isn't away
+        assert_eq!(away.went_away(900_000), away);
+    }
+
+    /// Idle past `AWAY`: the timer pauses as away; back, it asks, and Count It keeps the time away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timer_pauses_while_away_and_asks_on_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        // (Started half an hour ago)
+        let started_at = now_ms() - 30 * 60_000;
+        keep(&app, Some(&Timer { plugin: String::from("tracker"), key: String::from("PROJ-1"), title: String::from("Fix the login"), started: started_at, running_since: Some(started_at), ..Default::default() }));
+        let idle_now: Arc<Mutex<Option<std::time::Duration>>> = Arc::new(Mutex::new(Some(std::time::Duration::from_secs(1))));
+        let mut view = TimerView::default();
+        let read = idle_now.clone();
+        view.idle = Arc::new(move || *read.lock().unwrap());
+        let view = std::rc::Rc::new(std::cell::RefCell::new(view));
+        let (drawn, drawn_app) = (view.clone(), app.clone());
+        let mut h = Harness::new(move |ui| ui.horizontal(|ui| drawn.borrow_mut().header_ui(ui, &drawn_app)));
+        h.set_size(vec2(1000.0, 700.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
+            let started = Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut h, "shown", &|_| kept(&app).is_some());
+        // Away for the last 20 minutes: paused from then, the 10 minutes before kept
+        *idle_now.lock().unwrap() = Some(std::time::Duration::from_secs(20 * 60));
+        until(&mut h, "away", &|_| kept(&app).is_some_and(|t| t.away_from.is_some()));
+        let away = kept(&app).unwrap();
+        assert!(away.running_since.is_none() && (9 * 60_000..11 * 60_000).contains(&away.spent), "{away:?}");
+        *idle_now.lock().unwrap() = Some(std::time::Duration::from_secs(1));
+        until(&mut h, "asked", &|h| h.query(Role::Button, "Count It").is_some());
+        h.get_label("PROJ-1 was paused while you were away, for 20 minutes. Count that time on it?");
+        h.steps(2);
+        h.click(Role::Button, "Count It").step();
+        until(&mut h, "going again", &|_| kept(&app).is_some_and(|t| t.away_from.is_none() && t.running_since.is_some()));
+        assert!(kept(&app).unwrap().spent >= 29 * 60_000, "the time away counted");
+    }
+
+    /// A timer started on a ticket shows in the header; stopped, its time is logged through the ticket's plugin and
+    /// the timer goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tickets_time_is_logged_when_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let heard = asked.clone();
+        let manifest = json!({ "id": "tracker", "name": "Tracker", "version": "2.3.0", "apiVersion": 1, "description": "", "category": "issue-tracking", "icon": "ticket", "permissions": {}, "pages": [], "contributes": ["tickets"] });
+        taskproxy::shell_view::testing::show_plugins(&app, vec![manifest], |_, _, _| Value::Null, move |_, r| {
+            heard.lock().unwrap().push(r.clone());
+            json!({})
+        }, |_| Vec::new(), json!([]))
+        .unwrap();
+        start(&app, "tracker", "PROJ-1", "Fix the login");
+        let view = std::rc::Rc::new(std::cell::RefCell::new(TimerView::default()));
+        let (drawn, drawn_app) = (view.clone(), app.clone());
+        let mut h = Harness::new(move |ui| ui.horizontal(|ui| drawn.borrow_mut().header_ui(ui, &drawn_app)));
+        h.set_size(vec2(1000.0, 700.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
+            let started = Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut h, "shown", &|h| h.tree().dump().contains("PROJ-1 0:00:"));
+        h.click(Role::Button, "Stop the ticket's timer").steps(2);
+        h.focus(Role::TextInput, "Minutes");
+        h.type_text("5");
+        h.click(Role::Button, "Log Time").step();
+        until(&mut h, "logged", &|_| kept(&app).is_none());
+        let logged = asked.lock().unwrap().iter().find_map(|r| r.get("ticketTime").cloned()).unwrap();
+        assert_eq!((logged["key"].as_str(), logged["seconds"].as_u64()), (Some("PROJ-1"), Some(5 * 60)), "the minutes typed over those timed");
+        assert_eq!(logged["lowerRemaining"], true, "the remaining estimate lowered, unless turned off");
+        assert_eq!(view.borrow().said.as_ref().map(|s| s.0.as_str()), Some("Time logged to PROJ-1."));
+        // Turned off: logged without lowering it
+        start(&app, "tracker", "PROJ-2", "Tidy up");
+        until(&mut h, "shown", &|h| h.tree().dump().contains("PROJ-2 0:00:"));
+        h.click(Role::Button, "Stop the ticket's timer").steps(2);
+        h.click(Role::CheckBox, "Lower the remaining estimate").step();
+        until(&mut h, "turned off", &|_| taskproxy::shell_view::app_value(&app, LOWER_REMAINING_KEY) == false);
+        h.click(Role::Button, "Log Time").step();
+        until(&mut h, "logged", &|_| kept(&app).is_none());
+        let logged = asked.lock().unwrap().iter().filter_map(|r| r.get("ticketTime").cloned()).find(|t| t["key"] == "PROJ-2").unwrap();
+        assert_eq!(logged["lowerRemaining"], false);
+    }
+
+    /// Following the branch: checking out a branch linked to another ticket moves the timer there, keeping the time
+    /// so far; a branch linked to none, or following turned off, leaves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_timer_moves_with_the_branch_checked_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let branch = Arc::new(Mutex::new(String::from("feature-a")));
+        let mut view = TimerView::default();
+        let now = branch.clone();
+        view.branch = Arc::new(move |_| Some((String::from("/repo"), now.lock().unwrap().clone())));
+        set_follow(&app, true);
+        keep_value(&app, BRANCHES_KEY, json!({ "/repo\u{1}feature-b": { "plugin": "tracker", "key": "PROJ-2", "title": "B" } }));
+        start(&app, "tracker", "PROJ-1", "A");
+        let view = std::rc::Rc::new(std::cell::RefCell::new(view));
+        let (drawn, drawn_app) = (view.clone(), app.clone());
+        let mut h = Harness::new(move |ui| ui.horizontal(|ui| drawn.borrow_mut().header_ui(ui, &drawn_app)));
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+                h.pass_time(BRANCH_EVERY.as_secs_f64());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut h, "the branch seen", &|| view.borrow().branch_seen.is_some());
+        assert_eq!(kept(&app).map(|t| t.key), Some(String::from("PROJ-1")));
+        *branch.lock().unwrap() = String::from("feature-b");
+        until(&mut h, "moved", &|| kept(&app).is_some_and(|t| t.key == "PROJ-2"));
+        // A branch linked to nothing leaves it
+        *branch.lock().unwrap() = String::from("main");
+        until(&mut h, "main seen", &|| view.borrow().branch_seen.as_ref().is_some_and(|b| b.1 == "main"));
+        assert_eq!(kept(&app).map(|t| t.key), Some(String::from("PROJ-2")));
+    }
+
+    /// An entry sent leaves the list even when the plugin answers before its edits, saved as it was sent, have
+    /// landed: the list then still holds it unedited (2026-12-09: it stayed, unedited, after being sent).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_entry_sent_leaves_the_list_before_its_edits_have_landed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let unedited = Entry { plugin: String::from("tracker"), key: String::from("PROJ-1"), title: String::from("Fix the login"), seconds: 60, started: 1_765_000_000_000, comment: String::new() };
+        let edited = Entry { seconds: 600, comment: String::from("Login fix"), ..unedited.clone() };
+        let patch = json!({ "patch": { "set": { ENTRIES_KEY: [unedited] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", Args::new(patch).unwrap()).await.unwrap();
+        // Sent as edited, answered while the list holds it as it was
+        let mut view = TimerView { idle: Arc::new(|| None), ..TimerView::default() };
+        view.sending = true;
+        view.sending_list = vec![edited];
+        *view.sent.lock().unwrap() = Some(vec![Ok(Logged { key: String::from("PROJ-1"), seconds: 600, day: String::from("2026-12-09") })]);
+        let view = std::rc::Rc::new(std::cell::RefCell::new(view));
+        let (drawn, drawn_app) = (view.clone(), app.clone());
+        let mut h = Harness::new(move |ui| ui.horizontal(|ui| drawn.borrow_mut().header_ui(ui, &drawn_app)));
+        h.step();
+        let started = Instant::now();
+        while !entries(&app).is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "left: {:?}", entries(&app));
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Time kept for later waits in the day's entries; reviewed, edited and sent together, it's logged through the
+    /// plugin, leaves the list, and counts in the week's table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_days_entries_are_kept_edited_and_sent_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let heard = asked.clone();
+        let manifest = json!({ "id": "tracker", "name": "Tracker", "version": "2.3.0", "apiVersion": 1, "description": "", "category": "issue-tracking", "icon": "ticket", "permissions": {}, "pages": [], "contributes": ["tickets"] });
+        taskproxy::shell_view::testing::show_plugins(&app, vec![manifest], |_, _, _| Value::Null, move |_, r| {
+            heard.lock().unwrap().push(r.clone());
+            json!({})
+        }, |_| Vec::new(), json!([]))
+        .unwrap();
+        start(&app, "tracker", "PROJ-1", "Fix the login");
+        let view = std::rc::Rc::new(std::cell::RefCell::new(TimerView { idle: Arc::new(|| None), ..TimerView::default() }));
+        let (drawn, drawn_app) = (view.clone(), app.clone());
+        let mut h = Harness::new(move |ui| ui.horizontal(|ui| drawn.borrow_mut().header_ui(ui, &drawn_app)));
+        h.set_size(vec2(1000.0, 1200.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
+            let started = Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut h, "shown", &|h| h.tree().dump().contains("PROJ-1 0:00:"));
+        h.click(Role::Button, "Stop the ticket's timer").steps(2);
+        h.click(Role::Button, "Keep for Later").step();
+        until(&mut h, "kept", &|_| kept(&app).is_none() && entries(&app).len() == 1);
+        until(&mut h, "its button", &|h| h.query(Role::Button, "Entries (1)").is_some());
+        h.click(Role::Button, "Entries (1)").steps(2);
+        h.focus(Role::TextInput, "Minutes for PROJ-1");
+        h.type_text("10");
+        h.focus(Role::TextInput, "What was done on PROJ-1");
+        h.type_text("Login fix");
+        h.step();
+        h.click(Role::Button, "Send 1 Entries").step();
+        until(&mut h, "sent", &|_| entries(&app).is_empty() && !kept_list::<Logged>(&app, LOG_KEY).is_empty());
+        let logged = asked.lock().unwrap().iter().find_map(|r| r.get("ticketTime").cloned()).unwrap();
+        assert_eq!((logged["seconds"].as_u64(), logged["comment"].as_str()), (Some(10 * 60), Some("Login fix")), "the minutes and comment as edited");
+        assert_eq!(kept_list::<Logged>(&app, LOG_KEY)[0].seconds, 600);
+    }
+}

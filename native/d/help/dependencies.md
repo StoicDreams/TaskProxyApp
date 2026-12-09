@@ -1,0 +1,22 @@
+---
+title: "Dependencies Help"
+subtitle: ""
+---
+
+<!-- tabs -->
+<!-- tab: Dependencies -->
+
+- **Opening it**: Click **Dependencies** among the project's screens at the bottom of the navigation.
+- **Checking**: **Check Dependencies**, at the header's right (**Check Again** once checked), lists every dependency the project's `package.json`, `Cargo.toml`, `.csproj` and `requirements.txt` files name (in any folder, git-ignored ones left out), with the version used (from the lock file where there is one), the newest that fits its range, and the newest of all. It asks each registry (npm, crates.io, NuGet, PyPI) and osv.dev about the packages named, from this computer.
+- **Once a day**: **Check Once a Day**, under the header, (for this project, on this computer) checks again a day after the last check, whichever screen is open. When something is vulnerable, the alerts say how many, and the count is added to the Tools button's.
+- **Vulnerable**: A version with a security notice shows the notice's id; hover over it for what it says and the version that fixes it.
+- **Showing**: The **Show** chips narrow the list to those with an update, those vulnerable, or those with a major update waiting; the **Manager** chips to one package manager's.
+- **Each row**: A table row: the dependency's name, its package manager and the file naming it (and **dev** for a development dependency), the version used, the newest in its range, the newest of all with a **patch**, **minor** or **major** badge for how big the update is, its notices, how its last update went, and its update buttons at the right. Click a column's title to sort by it.
+- **Updating one**: **In Range** at a row's right updates to the newest version its range takes, and **To Newest** past it. Hover over either for the command it runs. Each first opens **Update … to …**, showing the release notes between the version used and the new one (from the package's GitHub releases, where its registry names a repository), with **Read More** for its changelog or releases page.
+- **On a Branch of Its Own**: Switches to a new branch named `deps/` with the package and version before updating, and puts a commit message for the update in the Git Controller, to read and commit.
+- **Run the Tests After**: Runs the project's tests once the update ends (`npm test`, `cargo test`, `dotnet test` or `python -m pytest`). Both choices are kept for the project.
+- **Running**: **Update**, at the dialog's right, runs the package manager (`npm install`, `cargo update`/`cargo add`, `dotnet add package`, `pip install`) in Terminals, in the folder of the file naming it. The row's **Last Update** then shows **Updating…**, then **Updated**, **Updated, tests passed**, or that it failed, with its exit code.
+- **Update … in Range**, at the header's right beside Check Again, updates every one that can, without asking about each.
+- **Trusted projects**: Updates run only in a trusted project. In a protected environment you're asked first. Run the project's tests after, if you didn't choose to, and **Check Again**.
+
+<!-- /tabs -->

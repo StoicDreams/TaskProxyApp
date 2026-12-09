@@ -327,11 +327,48 @@ fn level_named(name: &str) -> Option<&'static str> {
     }
 }
 
-/// A level word standing alone in a line (`ERROR`, `[warn]`, `level=info`).
-fn level_in(line: &str) -> Option<&'static str> {
-    static WORD: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?:^|[\s\[(|<=])(ERROR|ERR|FATAL|SEVERE|CRITICAL|WARNING|WARN|INFO|INFORMATION|NOTICE|DEBUG|TRACE)(?:$|[\s\]):|>,])").expect("a level's word"));
-    static LOWER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?i)(?:\[|level=|lvl=)(error|err|fatal|warning|warn|info|notice|debug|trace)\b").expect("a level's word"));
-    WORD.captures(line).or_else(|| LOWER.captures(line)).and_then(|c| level_named(&c[1]))
+/// A plain line's level: a level word written as logs write them (`ERROR`, `[warn]`, `level=info`, a CSV line's
+/// quoted first field as ColdFusion's `"Error","ajp-1",...`), or as compilers and test runners start a line
+/// (`error:`, `error[E0599]:`, `warning:`, `fatal runtime error:`), or what a failure says (`FAILED`, an exception,
+/// `panicked at`, `has overflowed its stack`, PowerShell's `TerminatingError(`, a non-zero exit code). "error" in a
+/// sentence isn't one. The Logs page and the index both read levels with this (2026-12-08: each had rules of its
+/// own, and a publish's log read as one error).
+pub fn level_in(line: &str) -> Option<&'static str> {
+    let word = |w: &str| -> Option<&'static str> {
+        match w.to_ascii_lowercase().as_str() {
+            "fatal" | "critical" | "crit" | "error" | "err" | "severe" | "emerg" | "emergency" | "alert" | "failed" | "failure" => Some("error"),
+            "warning" | "warn" => Some("warning"),
+            "info" | "information" | "notice" => Some("info"),
+            "debug" | "trace" | "verbose" | "fine" => Some("debug"),
+            _ => None,
+        }
+    };
+    // Its level and a colon first, as compilers, test runners and shells write them
+    let start = line.trim_start();
+    let start_word: String = start.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let after = &start[start_word.len()..];
+    let after = if after.starts_with('[') { after.find(']').map_or(after, |end| &after[end + 1..]) } else { after };
+    let fatal_error = start_word.eq_ignore_ascii_case("fatal") && after.split(':').next().is_some_and(|rest| rest.trim().ends_with("error"));
+    if (after.starts_with(':') || fatal_error)
+        && !start_word.eq_ignore_ascii_case("failed")
+        && let Some(level) = word(&start_word)
+    {
+        return Some(level);
+    }
+    // A level word on its own: bracketed, after `level=`, upper case, or a CSV line's quoted first field
+    for token in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '=' || c == '[' || c == ']' || c == '"' || c == ':')) {
+        let bare = token.trim_matches(|c: char| c == '[' || c == ']' || c == '"' || c == ':');
+        let bare = ["level=", "severity=", "lvl="].iter().find_map(|p| bare.strip_prefix(p)).unwrap_or(bare);
+        let first_field = token.len() > 2 && token.starts_with('"') && token.ends_with('"') && start.strip_prefix(token).is_some_and(|rest| rest.starts_with(','));
+        let marked = token.starts_with('[') || token.contains("level=") || token.contains("severity=") || token.contains("lvl=") || first_field || (bare.len() > 2 && bare.chars().all(|c| c.is_ascii_uppercase()));
+        if marked && let Some(level) = word(bare) {
+            return Some(level);
+        }
+    }
+    ["Exception", "Traceback", "panicked at", "has overflowed its stack", "TerminatingError(", "non-zero exit code", "didn't exit successfully"]
+        .iter()
+        .any(|said| line.contains(said))
+        .then_some("error")
 }
 
 /// A time at the start of a line (after a `[` perhaps): `2026-12-07 10:15:23`, ISO, Apache's.
@@ -407,7 +444,7 @@ fn project_formats(root: &Path) -> Result<Vec<LogFormat>, String> {
 }
 
 /// Every format a project can use: its own, then the built-in ones it doesn't replace.
-fn all_formats(root: &Path) -> Result<Vec<LogFormat>, String> {
+pub(crate) fn all_formats(root: &Path) -> Result<Vec<LogFormat>, String> {
     let own = project_formats(root)?;
     let built: Vec<LogFormat> = built_in().into_iter().filter(|b| !own.iter().any(|o| o.id == b.id)).collect();
     Ok(own.into_iter().chain(built).collect())
@@ -499,7 +536,7 @@ struct FileState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct SourceState {
-    /// The source and its format as they were read with; a change reads it again from the start.
+    /// The source, its format and the project's trust as they were read with; a change reads it again from the start.
     config: String,
     files: BTreeMap<String, FileState>,
 }
@@ -565,14 +602,26 @@ pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
         }
     }
     let dir = index_dir(app, &root)?;
+    let within = logs::kept_within(app, &root);
+    let home = crate::os::of(app).home();
     let mut wanted = std::collections::HashSet::new();
     for source in settings.sources.iter().filter(|s| s.index) {
         wanted.insert(source.id.clone());
+        // (Opening a project indexes its sources: an untrusted one's never reach outside it)
+        if within.is_some() && logs::reaches_outside(&root, home.as_deref(), source) {
+            let index = Arc::new(SourceIndex { name: source.name.clone(), ..Default::default() });
+            index.set_status(logs::OUTSIDE_UNTRUSTED);
+            if let Some(old) = sources.insert(source.id.clone(), index) {
+                old.stop.store(true, Ordering::Relaxed);
+            }
+            continue;
+        }
         let format_id = if source.format.is_empty() { "plain" } else { &source.format };
         let config = (|| -> Result<(String, Reader), String> {
             let format = whole(format_id, &formats, 0)?;
             let reader = Reader::of(&format)?;
-            let config = serde_json::to_string(&(source, &format)).map_err(|e| e.to_string())?;
+            // (With the project's trust: a run started before it changed reads again, inside the project or not)
+            let config = serde_json::to_string(&(source, &format, &within)).map_err(|e| e.to_string())?;
             Ok((config, reader))
         })();
         let (config, reader) = match config {
@@ -600,7 +649,8 @@ pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
             reader,
             source: source.clone(),
             root: root.clone(),
-            home: crate::os::of(app).home(),
+            home: home.clone(),
+            within: within.clone(),
             entries_file: dir.join(format!("{}.jsonl", file_of(&source.id))),
             state_file: dir.join(format!("{}.state.json", file_of(&source.id))),
             config,
@@ -608,6 +658,7 @@ pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
         };
         match source.kind {
             SourceKind::File | SourceKind::Folder => logs::spawn_named("log-index", move || run.local()),
+            SourceKind::Plugin => logs::spawn_named("log-index-plugin", move || run.plugin()),
             SourceKind::Ssh => {
                 let os = crate::os::of(app);
                 logs::spawn_named("log-index-ssh", move || run.ssh(os.as_ref()));
@@ -655,6 +706,8 @@ struct Run {
     source: LogSource,
     root: PathBuf,
     home: Option<PathBuf>,
+    /// An untrusted project's folder, which every file read must be in, links followed.
+    within: Option<PathBuf>,
     entries_file: PathBuf,
     state_file: PathBuf,
     config: String,
@@ -809,6 +862,7 @@ impl Run {
                 SourceKind::Folder => logs::matching(&path, &self.source.pattern),
                 _ => if path.is_file() { vec![path.clone()] } else { Vec::new() },
             };
+            let files: Vec<PathBuf> = files.into_iter().filter(|file| self.within.as_deref().is_none_or(|w| logs::stays_within(w, file))).collect();
             if files.is_empty() {
                 self.index.set_status(format!("Waiting for {}.", path.display()));
             }
@@ -859,6 +913,45 @@ impl Run {
                 self.index.set_status(format!("{} {} entries{}.", if busy { "Reading:" } else { "Up to date:" }, thousands(count as u64), if files.len() > 1 { format!(" from {} files", files.len()) } else { String::new() }));
             }
             if !busy {
+                std::thread::sleep(EVERY);
+            }
+        }
+    }
+
+    /// Indexes a plugin's log: from the cursor kept, its new lines every `PLUGIN_EVERY`, until stopped.
+    fn plugin(self) {
+        let mut state = self.load();
+        let key = format!("plugin:{}:{}", self.source.plugin, self.source.path);
+        let mut cursor = state.files.get(&key).map(|f| f.head.clone()).unwrap_or_default();
+        let mut read = state.files.get(&key).map(|f| f.offset).unwrap_or(0);
+        let mut parser = Parser { pending_from: read, ..Default::default() };
+        let mut names = HashMap::new();
+        self.index.set_status(format!("Reading {} through {}.", self.source.path, self.source.plugin));
+        while !self.stopped() {
+            match crate::app::block_on(crate::plugins::commands::log_lines_in(&self.app, &self.source.plugin, self.source.path.trim(), &cursor)) {
+                Ok((lines, next)) => {
+                    let mut out = Vec::new();
+                    if !lines.is_empty() {
+                        let mut bytes = lines.join("\n").into_bytes();
+                        bytes.push(b'\n');
+                        let at = read;
+                        read += bytes.len() as u64;
+                        self.take(&mut parser, &mut names, at, &bytes, &mut out);
+                    }
+                    self.flush(&mut parser, &mut names, &mut out, false);
+                    cursor = next;
+                    let changed = !out.is_empty();
+                    if changed {
+                        state.files.insert(key.clone(), FileState { offset: Run::kept(&parser, read), head: cursor.clone(), head_len: 0 });
+                    }
+                    self.keep(out, changed.then_some(&state));
+                    let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);
+                    self.index.set_status(format!("Up to date: {} entries from {} through {}.", thousands(count as u64), self.source.path, self.source.plugin));
+                }
+                Err(err) => self.index.set_status(format!("{} couldn't be read: {err}", self.source.path)),
+            }
+            let asked = std::time::Instant::now();
+            while !self.stopped() && asked.elapsed() < logs::PLUGIN_EVERY {
                 std::thread::sleep(EVERY);
             }
         }
@@ -1143,9 +1236,44 @@ fn each_found(app: &AppCtx, query: &Query, mut each: impl FnMut(&str, &Entry)) -
     Ok(())
 }
 
+/// A part with a logs search: its id, name, the search's terms, and its ticket links to a plugin's Create page.
+type PartSearch = (String, String, Vec<Term>, Vec<Value>);
+
+/// Whether a ticket link opens a plugin's page for a new ticket (`/plugin/{id}/create...`), which an entry's lines
+/// can fill (`summary`, `description`).
+fn creates_ticket(to: &str) -> bool {
+    let path = to.split('?').next().unwrap_or_default();
+    let mut parts = path.trim_start_matches('/').split('/');
+    parts.next() == Some("plugin") && parts.next().is_some_and(|id| !id.is_empty()) && parts.next() == Some("create") && parts.next().is_none()
+}
+
+/// The project's parts with a logs search.
+fn part_searches(app: &AppCtx) -> Vec<PartSearch> {
+    let parts = crate::services::parts::parts_list(app).map(|p| p.parts).unwrap_or_default();
+    parts
+        .into_iter()
+        .filter(|p| !p.logs.trim().is_empty())
+        .map(|p| {
+            let creates = p.tickets.iter().filter(|t| creates_ticket(&t.to)).map(|t| json!({ "name": t.name, "to": t.to })).collect();
+            (p.id, p.name, terms(&p.logs), creates)
+        })
+        .collect()
+}
+
+/// The parts (`{id, name, newTickets: [{name, to}]}`) whose logs search finds `e`: an entry of a part's form leads
+/// to its view, and to a new ticket filled with it.
+fn parts_of(parts: &[PartSearch], e: &Entry) -> Vec<Value> {
+    parts
+        .iter()
+        .filter(|(_, _, t, _)| !t.is_empty() && t.iter().all(|term| found(term, e)))
+        .map(|(id, name, _, creates)| json!({ "id": id, "name": name, "newTickets": creates }))
+        .collect()
+}
+
 /// What `query` finds: how many, the newest (`limit`, 500 by default), counts by `group` and over time, the fields
 /// seen, and how each source's index is going.
 pub fn logs_query(app: &AppCtx, query: Query) -> Result<Value, String> {
+    let parts = part_searches(app);
     let limit = query.limit.unwrap_or(500).min(MOST_SHOWN);
     let mut total = 0u64;
     let mut newest: Vec<(i64, String, Entry)> = Vec::new();
@@ -1225,7 +1353,7 @@ pub fn logs_query(app: &AppCtx, query: Query) -> Result<Value, String> {
     newest.reverse();
     Ok(json!({
         "total": total,
-        "entries": newest.into_iter().map(|(t, source, e)| json!({ "t": t, "source": source, "fields": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "text": &*e.text })).collect::<Vec<_>>(),
+        "entries": newest.into_iter().map(|(t, source, e)| json!({ "t": t, "source": source, "fields": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "text": &*e.text, "parts": parts_of(&parts, &e) })).collect::<Vec<_>>(),
         "groups": groups.into_iter().take(200).map(|(key, (count, first, last))| json!({ "key": key, "count": count, "first": first, "last": last })).collect::<Vec<_>>(),
         "series": series,
         "buckets": buckets,
@@ -1333,6 +1461,26 @@ mod tests {
         entry["fields"].as_array()?.iter().find(|p| p[0] == name).and_then(|p| p[1].as_str())
     }
 
+    /// An entry names the parts whose logs search finds it, every term of it; a part with no search finds none.
+    #[test]
+    fn an_entry_names_the_parts_whose_search_finds_it() {
+        let new = vec![json!({ "name": "Jira", "to": "/plugin/jira/create?project=SHOP" })];
+        let parts = vec![
+            (String::from("contact"), String::from("Contact form"), terms("form=contact -debug"), Vec::new()),
+            (String::from("shop"), String::from("Shop"), terms("app:shop"), new.clone()),
+            (String::from("none"), String::from("None"), terms(""), Vec::new()),
+        ];
+        assert!(creates_ticket("/plugin/jira/create?project=SHOP") && creates_ticket("/plugin/jira/create"));
+        assert!(!creates_ticket("/plugin/jira/issues?jql=x") && !creates_ticket("https://example.com/plugin/jira/create") && !creates_ticket("/plugin//create"));
+        let entry = |fields: &[(&str, &str)], text: &str| Entry { t: 0, fields: fields.iter().map(|(k, v)| (Arc::from(*k), Box::from(*v))).collect(), text: Box::from(text) };
+        let names = |e: &Entry| parts_of(&parts, e).iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&entry(&[("form", "contact")], "ERROR sending")), ["Contact form"]);
+        assert_eq!(names(&entry(&[("form", "Contact"), ("app", "shopfront")], "x")), ["Contact form", "Shop"]);
+        assert!(names(&entry(&[("form", "contact")], "debug trace")).is_empty());
+        assert!(names(&entry(&[], "nothing")).is_empty());
+        assert_eq!(parts_of(&parts, &entry(&[("app", "shop")], "x"))[0]["newTickets"], json!(new));
+    }
+
     #[test]
     fn csv_records_keep_quoted_commas_quotes_and_line_ends() {
         let (values, used) = csv_record("\"a, b\",\"say \"\"hi\"\"\",,plain\nnext");
@@ -1356,6 +1504,20 @@ mod tests {
         assert_eq!(get("app"), Some("shop"));
         assert_eq!(get("file"), Some("/var/www/shop/forms/contact.cfm"));
         assert!(get("message").unwrap().ends_with("runPage"), "the stack trace stays with its entry");
+    }
+
+    /// The index reads a line's level as the Logs page does: compilers', test runners' and PowerShell's failures are
+    /// errors, a word in a sentence isn't a level (2026-12-08: a publish's log read as one error).
+    #[test]
+    fn a_publishs_failures_read_as_errors_in_the_index_too() {
+        for line in ["error: test failed, to rerun pass `-p taskproxy --lib`", "fatal runtime error: stack overflow, aborting", "test result: FAILED. 0 passed; 1 failed", "thread 't' (1) has overflowed its stack", r#">> TerminatingError(): "Program "cargo" ended with non-zero exit code: 101 (0x65).""#] {
+            assert_eq!(level_in(line), Some("error"), "{line}");
+        }
+        assert_eq!(level_in("warning: unused import"), Some("warning"));
+        assert_eq!(level_in("2026-12-07 10:00:01 INFO started"), Some("info"));
+        assert_eq!(level_in("[debug] cache warm"), Some("debug"));
+        assert_eq!(level_in("no error here, all fine"), None);
+        assert_eq!(level_in("test a::b ... ok"), None);
     }
 
     #[test]
@@ -1456,6 +1618,35 @@ mod tests {
         assert_eq!(logs_query(&app, Query::default()).unwrap()["total"], 0);
     }
 
+    /// An index started before the project's trust changed reads again as its trust says now: trusted, a link out of
+    /// the project that appeared while it was kept inside is read; untrusted again, it's kept inside again.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_reads_again_when_the_projects_trust_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = dir.path().join("repo");
+        std::fs::write(dir.path().join("secret.txt"), "the key\n").unwrap();
+        let source = LogSource { id: String::from("current"), name: String::from("Current"), kind: SourceKind::File, path: String::from("current.log"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        let secret = Query { search: String::from("key"), ..Default::default() };
+        let index = || app.state::<LogIndexState>().sources.lock().unwrap().get("current").cloned().unwrap();
+        // Untrusted, while the file isn't there yet: kept inside, so the link that then appears isn't read
+        logs_index(&app, 0).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("current.log")).unwrap();
+        logs::tests::trust(&app);
+        logs_index(&app, 0).unwrap();
+        assert_eq!(answer_until(&app, &secret, |g| g["total"] == 1)["total"], 1, "trusted");
+        // Trusted, then untrusted while the file isn't there: indexed again, kept inside, what it read gone
+        std::fs::remove_file(root.join("current.log")).unwrap();
+        let trusted = index();
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.remove("app-trusted-projects");
+        logs_index(&app, 0).unwrap();
+        assert!(!Arc::ptr_eq(&trusted, &index()), "started again");
+        assert!(trusted.stop.load(Ordering::Relaxed));
+        assert_eq!(logs_query(&app, secret).unwrap()["total"], 0, "untrusted again");
+    }
+
     #[test]
     fn an_entry_waits_for_its_stack_trace_and_the_first_line_skipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -1471,6 +1662,47 @@ mod tests {
         assert_eq!(field(&got["entries"][0], "level"), Some("error"));
     }
 
+    /// A plugin's log is indexed from its recent lines, then from the cursor it gave, kept so a restart reads on.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_plugins_log_is_indexed_from_its_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let mut manifest: Value = serde_json::from_str(include_str!("../../tests/fixtures/plugins/test/plugin.json")).unwrap();
+        manifest["id"] = json!("cloud");
+        manifest["contributes"] = json!(["logSources"]);
+        let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let heard = asked.clone();
+        crate::plugins::commands::show_plugins(
+            &app,
+            vec![manifest],
+            Box::new(|_, _, _| Value::Null),
+            Box::new(move |_, request| {
+                let input = request["logLines"].clone();
+                heard.lock().unwrap().push(input.clone());
+                match input["cursor"].as_str() {
+                    Some("") => json!({ "lines": ["2026-12-07 10:00:00 ERROR one", "2026-12-07 10:01:00 INFO two"], "cursor": "c1" }),
+                    _ => json!({ "lines": [], "cursor": "c1" }),
+                }
+            }),
+            Box::new(|_| Vec::new()),
+            json!([]),
+        )
+        .unwrap();
+        let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Plugin, plugin: String::from("cloud"), path: String::from("web-prod"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs::tests::trust(&app);
+        logs_index(&app, 0).unwrap();
+        let got = answer_until(&app, &Query::default(), |g| g["total"] == 2);
+        assert_eq!(got["total"], 2);
+        assert_eq!(logs_query(&app, Query { search: String::from("level:error"), ..Default::default() }).unwrap()["total"], 1);
+        let started = std::time::Instant::now();
+        while !asked.lock().unwrap().iter().any(|a| a["cursor"] == "c1") {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "asked from the cursor");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn a_servers_log_is_indexed_through_ssh_from_where_it_was_left() {
         let dir = tempfile::tempdir().unwrap();
@@ -1483,6 +1715,10 @@ mod tests {
         });
         let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("web1"), path: String::from("/var/log/app.log"), index: true, ..Default::default() };
         logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        // (Untrusted, a server isn't read on opening the project)
+        assert_eq!(logs_index(&app, 0).unwrap()[0]["status"], logs::OUTSIDE_UNTRUSTED, "untrusted");
+        assert!(played.calls_of("ssh").is_empty());
+        logs::tests::trust(&app);
         logs_index(&app, 0).unwrap();
         let got = answer_until(&app, &Query::default(), |g| g["total"] == 2);
         assert_eq!(got["total"], 2);

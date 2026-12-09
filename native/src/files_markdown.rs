@@ -138,8 +138,8 @@ fn part_ui(ui: &mut Ui, key: &str, part: &crate::pages::Part, reading: Reading) 
             ui.weak(&what);
             None
         }
-        crate::pages::Part::Code { language, code, .. } => {
-            webui_md::code_ui(ui, language, "", code);
+        crate::pages::Part::Code { language, code, title, .. } => {
+            webui_md::code_ui(ui, language, title, code);
             None
         }
         crate::pages::Part::Media(media) => {
@@ -150,6 +150,17 @@ fn part_ui(ui: &mut Ui, key: &str, part: &crate::pages::Part, reading: Reading) 
             let names: Vec<String> = items.iter().map(|m| m.label()).collect();
             ui.weak(&format!("A gallery: {}", names.join(", ")));
             None
+        }
+        crate::pages::Part::Layout { layout, panes } => {
+            let mut clicked = None;
+            crate::page_layouts::ui(ui, layout, panes, &mut |ui, k| {
+                for (p, part) in panes[k].parts.iter().enumerate() {
+                    if let Some(url) = ui.push_id(("pane", k, p), |ui| part_ui(ui, key, part, reading)) {
+                        clicked = Some(url);
+                    }
+                }
+            });
+            clicked
         }
         // (Every tab, each under its name: the page view shows one at a time)
         crate::pages::Part::Tabs { tabs, .. } => {

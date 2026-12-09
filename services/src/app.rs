@@ -56,6 +56,17 @@ pub trait Host: Send + Sync + 'static {
         name: String,
         filter: (String, Vec<String>),
     ) -> BoxFuture<'_, Option<PathBuf>>;
+    /// Asks for a file to open, in the desktop's own dialog titled `title`, offering `filter`'s extensions. None when
+    /// the user cancels, or where there's no desktop (a remote browser's screen).
+    fn pick_file(&self, title: String, filter: (String, Vec<String>)) -> BoxFuture<'_, Option<PathBuf>> {
+        let _ = (title, filter);
+        Box::pin(async { None })
+    }
+    /// As `pick_file`, opening in `start` (a folder) when the desktop's dialog can.
+    fn pick_file_from(&self, title: String, filter: (String, Vec<String>), start: Option<PathBuf>) -> BoxFuture<'_, Option<PathBuf>> {
+        let _ = start;
+        self.pick_file(title, filter)
+    }
     /// Shows a file or folder in the desktop's file manager.
     fn reveal(&self, path: &std::path::Path) -> Result<(), String>;
     /// Shows a desktop notification.
@@ -257,16 +268,22 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(Arc::new(Mutex::new(TaskProxyData::new())))
         .manage(Arc::new(Mutex::new(ProjectData::new())))
         .manage(Arc::new(Mutex::new(crate::services::EmojiState::default())))
+        .manage(crate::services::embeddings::EmbeddingsState::default())
         .manage(crate::services::terminal_controller::TerminalManager::default())
         .manage(crate::services::runs::Runs::default())
         .manage(crate::services::commit_queue::CommitQueue::default())
         .manage(crate::services::shared_data::DataRevs::default())
         .manage(crate::services::task_manager::TaskManagerState::default())
         .manage(crate::services::logs::LogsState::default())
+        .manage(crate::services::project_services::ServicesState::default())
+        .manage(crate::services::triggers::TriggersState::default())
+        .manage(crate::services::agents::AgentJobs::default())
         .manage(crate::services::log_reports::LogIndexState::default())
+        .manage(crate::services::tasks::TasksState::default())
         .manage(crate::services::ci_status::CiShown::default())
         .manage(crate::services::ai::ModelsShown::default())
         .manage(crate::services::ollama::OllamaState::default())
+        .manage(crate::services::vpn::VpnState::default())
         .manage(crate::plugins::commands::PluginsShown::default())
         .manage(crate::remote::Remote::default())
         .manage(crate::remote::peers::Peers::default())
@@ -416,6 +433,8 @@ pub(crate) mod tests {
     #[derive(Default, Clone)]
     pub(crate) struct TestHost {
         pub events: Arc<Mutex<Vec<SentEvent>>>,
+        /// The file its open dialog answers with (None: cancelled).
+        pub picked: Arc<Mutex<Option<PathBuf>>>,
     }
 
     impl Host for TestHost {
@@ -442,6 +461,10 @@ pub(crate) mod tests {
             _filter: (String, Vec<String>),
         ) -> BoxFuture<'_, Option<PathBuf>> {
             Box::pin(async { None })
+        }
+        fn pick_file(&self, _title: String, _filter: (String, Vec<String>)) -> BoxFuture<'_, Option<PathBuf>> {
+            let picked = self.picked.lock().unwrap().clone();
+            Box::pin(async move { picked })
         }
         fn reveal(&self, _path: &std::path::Path) -> Result<(), String> {
             Ok(())

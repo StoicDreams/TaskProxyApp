@@ -79,7 +79,8 @@ type Compiled = HashMap<String, (u64, Vec<Arc<CompiledPlugin>>)>;
 static COMPILED: LazyLock<Mutex<Compiled>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Each plugin's storage, read from its encrypted file the first time it is needed.
+/// Each plugin's storage in each project (keyed `id`, `\u{1}`, project id), read from the plugin's encrypted file the
+/// first time it is needed.
 static STORES: LazyLock<Mutex<HashMap<String, Arc<Mutex<PluginStore>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Saving one plugin's storage at a time keeps an older copy from replacing a newer one.
@@ -131,6 +132,15 @@ async fn write_settings(app: &AppCtx, id: &str, settings: &PluginSettings) -> Re
     save_json_to_local_storage("plugin settings", app, json, &settings_file(id))
         .await
         .map(|_| ())
+}
+
+/// Saves a plugin's settings for a project, then tells every screen, since they decide whether the project is set up
+/// for it: its nav, pages and notifications show once it is (2026-12-08: a GitHub token saved left no GitHub pages in
+/// the nav).
+async fn write_settings_shown(app: &AppCtx, id: &str, settings: &PluginSettings) -> Result<(), String> {
+    write_settings(app, id, settings).await?;
+    plugins_changed(app, id);
+    Ok(())
 }
 
 /// One declared variable, for the settings form. Secret values are never sent to the window.
@@ -256,40 +266,72 @@ fn compiled(registry: &Registry, installed: &InstalledPlugin) -> Result<Lease, S
     lease(&key, || runtime::compile(&registry.wasm(installed)?))
 }
 
-async fn plugin_store(app: &AppCtx, id: &str) -> Result<Arc<Mutex<PluginStore>>, String> {
-    if let Some(found) = STORES.lock().map_err(|err| err.to_string())?.get(id) {
-        return Ok(found.clone());
-    }
-    let bytes = get_data_from_local_storage(app, &store_file(id)).await?;
-    let values = if bytes.is_empty() {
-        HashMap::new()
-    } else {
-        serde_json::from_slice(&bytes).map_err(|err| {
-            format!(
-                "The saved data for the plugin {} could not be read: {}",
-                id, err
-            )
-        })?
-    };
-    let store = Arc::new(Mutex::new(PluginStore {
-        values,
-        changed: false,
-    }));
-    let mut stores = STORES.lock().map_err(|err| err.to_string())?;
-    Ok(stores.entry(id.to_string()).or_insert(store).clone())
+/// What a plugin's storage file holds: each project's values, by project id, and what was saved before storage was
+/// kept per project (`before`), which a project starts from until it saves its own, so nothing saved then is lost.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct StoreFile {
+    projects: HashMap<String, HashMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    before: HashMap<String, Value>,
 }
 
-async fn save_store(app: &AppCtx, id: &str, store: &Arc<Mutex<PluginStore>>) -> Result<(), String> {
+impl StoreFile {
+    /// A storage file's text: per project, or a file from before, whose values become `before`.
+    fn read(bytes: &[u8], id: &str) -> Result<StoreFile, String> {
+        if bytes.is_empty() {
+            return Ok(StoreFile::default());
+        }
+        let value: Value = serde_json::from_slice(bytes).map_err(|err| format!("The saved data for the plugin {} could not be read: {}", id, err))?;
+        if value.get(STORE_VERSION_KEY).and_then(Value::as_u64) == Some(2) {
+            return serde_json::from_value(value).map_err(|err| format!("The saved data for the plugin {} could not be read: {}", id, err));
+        }
+        let before = serde_json::from_value(value).map_err(|err| format!("The saved data for the plugin {} could not be read: {}", id, err))?;
+        Ok(StoreFile { projects: HashMap::new(), before })
+    }
+
+    /// The text saved.
+    fn text(&self) -> Result<String, String> {
+        let mut value = serde_json::to_value(self).map_err(|err| err.to_string())?;
+        value[STORE_VERSION_KEY] = Value::from(2);
+        serde_json::to_string(&value).map_err(|err| err.to_string())
+    }
+}
+
+/// Marks a storage file kept per project.
+const STORE_VERSION_KEY: &str = "storeVersion";
+
+fn store_key(id: &str, project: &str) -> String {
+    format!("{id}\u{1}{project}")
+}
+
+/// A plugin's storage in `project` (a project's id; `""` with none open): what it saves there is never seen in another
+/// project, as a token copied into it would otherwise be.
+async fn plugin_store(app: &AppCtx, id: &str, project: &str) -> Result<Arc<Mutex<PluginStore>>, String> {
+    let key = store_key(id, project);
+    if let Some(found) = STORES.lock().map_err(|err| err.to_string())?.get(&key) {
+        return Ok(found.clone());
+    }
+    let file = StoreFile::read(&get_data_from_local_storage(app, &store_file(id)).await?, id)?;
+    let values = file.projects.get(project).cloned().unwrap_or(file.before);
+    let store = Arc::new(Mutex::new(PluginStore { values, changed: false }));
+    let mut stores = STORES.lock().map_err(|err| err.to_string())?;
+    Ok(stores.entry(key).or_insert(store).clone())
+}
+
+async fn save_store(app: &AppCtx, id: &str, project: &str, store: &Arc<Mutex<PluginStore>>) -> Result<(), String> {
     let _saving = STORE_SAVE.lock().await;
-    let json = {
+    let values = {
         let mut store = store.lock().map_err(|err| err.to_string())?;
         if !store.changed {
             return Ok(());
         }
         store.changed = false;
-        serde_json::to_string(&store.values).map_err(|err| err.to_string())?
+        store.values.clone()
     };
-    save_json_to_local_storage("plugin data", app, json, &store_file(id))
+    // (The other projects' values as saved, this one's replaced)
+    let mut file = StoreFile::read(&get_data_from_local_storage(app, &store_file(id)).await?, id)?;
+    file.projects.insert(project.to_string(), values);
+    save_json_to_local_storage("plugin data", app, file.text()?, &store_file(id))
         .await
         .map(|_| ())
 }
@@ -353,8 +395,10 @@ fn set_up_for_project(
         return settings.used_in.contains(project);
     }
     let values = declared_variables(values, manifest, &settings.values(Some(project)));
+    // (A server variable is optional: left empty, the plugin uses its own hosts)
     declared
         .iter()
+        .filter(|variable| !variable.server)
         .all(|variable| values.contains_key(&variable.key))
 }
 
@@ -372,11 +416,17 @@ fn project_and_repo(app: &AppCtx) -> (Option<PathBuf>, Option<PathBuf>, Option<S
     let chosen = selected_repo(&project.data)
         .filter(|selected| repos.contains(selected))
         .or_else(|| repos.first().cloned());
-    let repo = chosen
-        .as_deref()
-        .and_then(|repo| safe_relative_path(repo).ok())
-        .map(|repo| root.join(repo));
+    // (`""` is the project's own repository, its folder: safe_relative_path refuses an empty path, and plugins had no
+    // repo, their current branch none, in a project that is itself the repository)
+    let repo = chosen.as_deref().and_then(|repo| if repo.is_empty() { Some(root.clone()) } else { safe_relative_path(repo).ok().map(|r| root.join(r)) });
     (Some(root), repo, chosen.map(|c| c.replace('\\', "/")))
+}
+
+/// The open project's folder and the branch checked out in its selected repo (else its first), as plugins see it
+/// (`currentBranch`): for the ticket timer following the branch. Reads git: call it off the window's thread.
+pub fn checked_out_branch(app: &AppCtx) -> Option<(String, String)> {
+    let (root, repo, _) = project_and_repo(app);
+    Some((root?.to_string_lossy().replace('\\', "/"), runtime::current_branch(&repo?)?))
 }
 
 /// Writes for a plugin's `aiWrite` with the model and instructions the user chose for plugins.
@@ -419,12 +469,13 @@ async fn run_in(app: &AppCtx, id: &str, export: &'static str, input: Value, scop
     let registry = registry(app)?;
     let installed = registry.enabled(id)?;
     let manifest = registry.manifest(&installed)?;
-    let store = plugin_store(app, id).await?;
     let settings = read_settings(app, id).await?;
     let (project, values) = match &scope {
         Some(scope) => (Some(scope.id()), scope.values.as_ref().clone()),
         None => (current_project(app), open_values(app)),
     };
+    let store_project = project.clone().unwrap_or_default();
+    let store = plugin_store(app, id, &store_project).await?;
     if !set_up_for_project(&values, &manifest, &settings, project.as_deref()) {
         return Err(format!(
             "{} is not set up for this project. Set it up in the Plugins drawer.",
@@ -464,7 +515,7 @@ async fn run_in(app: &AppCtx, id: &str, export: &'static str, input: Value, scop
     })
     .await
     .map_err(|err| format!("The plugin call failed: {}", err))?;
-    if let Err(err) = save_store(app, id, &store).await {
+    if let Err(err) = save_store(app, id, &store_project, &store).await {
         eprintln!("Could not save the data for the plugin {}: {}", id, err);
     }
     result
@@ -542,11 +593,12 @@ pub(crate) async fn plugin_inspect_folder(folder: String) -> Result<PluginManife
 pub(crate) async fn plugin_install_folder(
     app_handle: AppCtx,
     folder: String,
+    seen: Option<PluginManifest>,
 ) -> Result<PluginInfo, String> {
     let registry = registry(&app_handle)?;
     let manifest = task::spawn_blocking({
         let dir = registry.dir.clone();
-        move || Registry::new(dir).install_folder(Path::new(&folder))
+        move || Registry::new(dir).install_folder_seen(Path::new(&folder), seen.as_ref())
     })
     .await
     .map_err(|err| err.to_string())??;
@@ -569,7 +621,8 @@ pub(crate) async fn plugin_remove(app_handle: AppCtx, id: String) -> Result<(), 
     forget_compiled(&id);
     registry.remove(&id)?;
     if let Ok(mut stores) = STORES.lock() {
-        stores.remove(&id);
+        let prefix = store_key(&id, "");
+        stores.retain(|key, _| !key.starts_with(&prefix));
     }
     if let Some(data_dir) = registry.dir.parent() {
         for file in [store_file(&id), settings_file(&id)] {
@@ -676,7 +729,7 @@ pub(crate) async fn plugin_save_settings(
         .ok_or_else(|| format!("Open a project to set up {} for it.", manifest.name))?;
     let mut settings = read_settings(&app_handle, &id).await?;
     settings.save(&project, values);
-    write_settings(&app_handle, &id, &settings).await
+    write_settings_shown(&app_handle, &id, &settings).await
 }
 
 /// Whether the open project is set up for a plugin, for calls made on the app's own behalf, which skip plugins
@@ -706,7 +759,7 @@ pub(crate) async fn plugin_use_in_project(
         .ok_or_else(|| format!("Open a project to use {} in it.", manifest.name))?;
     let mut settings = read_settings(&app_handle, &id).await?;
     settings.use_in(&project, used);
-    write_settings(&app_handle, &id, &settings).await
+    write_settings_shown(&app_handle, &id, &settings).await
 }
 
 /// Has the open project use one of the plugin's existing sign-ins, or none.
@@ -720,7 +773,7 @@ pub(crate) async fn plugin_use_sign_in(
         .ok_or_else(|| format!("Open a project to set up {} for it.", manifest.name))?;
     let mut settings = read_settings(&app_handle, &id).await?;
     settings.link(&project, sign_in.as_deref())?;
-    write_settings(&app_handle, &id, &settings).await
+    write_settings_shown(&app_handle, &id, &settings).await
 }
 
 pub(crate) async fn plugin_render(
@@ -898,6 +951,185 @@ pub(crate) async fn open_pull_in(
     run_in(app, plugin, "open_pull", input, Some(scope)).await
 }
 
+/// Each set-up plugin's tickets to link a commit to (`tickets`, spec 0.1.6): the user's open ones matching
+/// `search`, as `[{plugin, name, key, title, url, reference}]` (`reference` how a commit message names it, such as
+/// `PROJ-12` or `AB#12`); a plugin that failed adds `{plugin, name, error}`. A recording's plugins answer
+/// `{ "tickets": input }` with the list.
+pub(crate) async fn plugin_tickets(app_handle: AppCtx, search: String, everyone: bool) -> Result<Vec<Value>, String> {
+    let input = if everyone { json!({ "search": search, "everyone": true }) } else { json!({ "search": search }) };
+    let mut out = Vec::new();
+    let mut add = |id: &str, name: &str, answer: Result<Value, String>| match answer {
+        Ok(Value::Array(list)) => {
+            for t in list.into_iter().take(MOST_TICKETS) {
+                let key = t["key"].as_str().unwrap_or_default().to_string();
+                if key.is_empty() {
+                    continue;
+                }
+                let reference = t["reference"].as_str().filter(|r| !r.is_empty()).unwrap_or(&key).to_string();
+                out.push(json!({ "plugin": id, "name": name, "key": key, "title": t["title"], "url": t["url"], "reference": reference }));
+            }
+        }
+        Ok(_) => {}
+        Err(err) => out.push(json!({ "plugin": id, "name": name, "error": err })),
+    };
+    if let Some(shown) = shown(&app_handle) {
+        for p in shown.list.iter().filter(|p| p.manifest.as_ref().is_some_and(|m| m.contributes("tickets"))) {
+            let answer = (shown.action)(&p.id, &json!({ "tickets": input }));
+            let name = p.manifest.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| p.id.clone());
+            add(&p.id, &name, Ok(answer));
+        }
+        return Ok(out);
+    }
+    let registry = registry(&app_handle)?;
+    for installed in registry.list().into_iter().filter(|installed| installed.enabled) {
+        let Ok(manifest) = registry.manifest(&installed) else { continue };
+        if !manifest.contributes("tickets") || !plugin_set_up(&app_handle, &manifest).await {
+            continue;
+        }
+        let answer = run(&app_handle, &installed.id, "tickets", input.clone()).await;
+        add(&manifest.id, &manifest.name, answer);
+    }
+    Ok(out)
+}
+
+/// The names of the plugins set up in the open project that list tickets (`tickets`), for the AI Guide to say what an
+/// agent's `list_tickets` reaches. Nothing is asked of them.
+pub(crate) async fn ticket_plugin_names(app_handle: &AppCtx) -> Vec<String> {
+    let named = |m: &PluginManifest| m.name.clone();
+    if let Some(shown) = shown(app_handle) {
+        return shown.list.iter().filter_map(|p| p.manifest.as_ref()).filter(|m| m.contributes("tickets")).map(named).collect();
+    }
+    let Ok(registry) = registry(app_handle) else { return Vec::new() };
+    let mut names = Vec::new();
+    for installed in registry.list().into_iter().filter(|installed| installed.enabled) {
+        let Ok(manifest) = registry.manifest(&installed) else { continue };
+        if manifest.contributes("tickets") && plugin_set_up(app_handle, &manifest).await {
+            names.push(named(&manifest));
+        }
+    }
+    names
+}
+
+/// The logs set-up plugins read from their services (spec 0.1.7's `logSources`): `[{plugin, pluginName, id, name}]`,
+/// or a plugin's `{plugin, pluginName, error}`.
+pub(crate) async fn plugin_log_sources(app_handle: AppCtx) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut add = |id: &str, name: &str, answer: Result<Value, String>| match answer {
+        Ok(Value::Array(list)) => {
+            for source in list.into_iter().take(MOST_TICKETS).filter(|s| s["id"].as_str().is_some_and(|i| !i.is_empty())) {
+                out.push(json!({ "plugin": id, "pluginName": name, "id": source["id"], "name": source["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(source["id"].as_str().unwrap_or_default()) }));
+            }
+        }
+        Ok(_) => {}
+        Err(err) => out.push(json!({ "plugin": id, "pluginName": name, "error": err })),
+    };
+    if let Some(shown) = shown(&app_handle) {
+        for p in shown.list.iter().filter(|p| p.manifest.as_ref().is_some_and(|m| m.contributes("logSources"))) {
+            let answer = (shown.action)(&p.id, &json!({ "logSources": {} }));
+            let name = p.manifest.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| p.id.clone());
+            add(&p.id, &name, Ok(answer));
+        }
+        return Ok(out);
+    }
+    let registry = registry(&app_handle)?;
+    for installed in registry.list().into_iter().filter(|installed| installed.enabled) {
+        let Ok(manifest) = registry.manifest(&installed) else { continue };
+        if !manifest.contributes("logSources") || !plugin_set_up(&app_handle, &manifest).await {
+            continue;
+        }
+        let answer = run(&app_handle, &installed.id, "log_sources", json!({})).await;
+        add(&manifest.id, &manifest.name, answer);
+    }
+    Ok(out)
+}
+
+/// A plugin's log's new lines since `cursor` (spec 0.1.7's `log_lines`), and the cursor to ask from next; at most
+/// `MOST_LOG_LINES` lines an answer, each at most `MOST_LOG_LINE` characters.
+pub(crate) async fn log_lines_in(app: &AppCtx, plugin: &str, source: &str, cursor: &str) -> Result<(Vec<String>, String), String> {
+    let input = json!({ "source": source, "cursor": cursor });
+    let answer = plugin_call(app, plugin, "logSources", "log_lines", "logLines", input, "doesn't read logs.").await?;
+    let lines = answer["lines"].as_array().into_iter().flatten().filter_map(Value::as_str).take(MOST_LOG_LINES).map(|l| l.chars().take(MOST_LOG_LINE).collect()).collect();
+    Ok((lines, answer["cursor"].as_str().unwrap_or(cursor).to_string()))
+}
+
+const MOST_LOG_LINES: usize = 5_000;
+const MOST_LOG_LINE: usize = 16_000;
+
+/// The most tickets one plugin lists.
+const MOST_TICKETS: usize = 50;
+
+/// Calls a ticket plugin's `export` (spec 0.1.6's `tickets` contribution) in the open project. A recording's plugins
+/// answer `{ shown_as: input }`, an `error` field for a refusal; `refused` is what a plugin without `tickets` says.
+async fn ticket_call(app: &AppCtx, plugin: &str, export: &'static str, shown_as: &str, input: Value, refused: &str) -> Result<Value, String> {
+    plugin_call(app, plugin, "tickets", export, shown_as, input, refused).await
+}
+
+/// Calls a plugin's `export` in the open project, only when its manifest contributes `contribution` (what the export
+/// belongs to) and the project is set up for it. A recording's plugins answer `{ shown_as: input }`, an `error` field
+/// for a refusal; `refused` is what a plugin without `contribution` says.
+async fn plugin_call(app: &AppCtx, plugin: &str, contribution: &str, export: &'static str, shown_as: &str, input: Value, refused: &str) -> Result<Value, String> {
+    if let Some(shown) = shown(app) {
+        let answer = (shown.action)(plugin, &json!({ shown_as: input }));
+        return match answer.get("error").and_then(Value::as_str) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(answer),
+        };
+    }
+    let registry = registry(app)?;
+    let manifest = registry.manifest(&registry.enabled(plugin)?)?;
+    if !manifest.contributes(contribution) {
+        return Err(format!("{} {refused}", manifest.name));
+    }
+    if !plugin_set_up(app, &manifest).await {
+        return Err(format!("This project isn't set up for {}.", manifest.name));
+    }
+    run(app, plugin, export, input).await
+}
+
+/// Adds a note about a pushed commit to ticket `key` through `plugin` (`ticket_commit`, spec 0.1.6), in the open
+/// project: `{key, repo, branch, commit, message, url, moveTo}` (`moveTo` one of `ticket_moves`' ids, or null). A
+/// recording's plugins answer `{ "ticketCommit": input }`.
+pub(crate) async fn ticket_commit_in(app: &AppCtx, plugin: &str, input: Value) -> Result<Value, String> {
+    ticket_call(app, plugin, "ticket_commit", "ticketCommit", input, "doesn't link commits to tickets.").await
+}
+
+/// Adds a comment to a ticket through its plugin (spec 0.1.7's `ticket_comment`): an agent's, as the user let it.
+pub(crate) async fn ticket_comment_in(app: &AppCtx, plugin: &str, key: &str, text: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Err(String::from("The comment is empty."));
+    }
+    ticket_call(app, plugin, "ticket_comment", "ticketComment", json!({ "key": key, "text": text.trim() }), "doesn't comment on tickets.").await
+}
+
+/// Where ticket `key` can be moved now, through `plugin` (`ticket_moves`, spec 0.1.6): `[{id, name}]`, such as a
+/// Jira issue's transitions. A recording's plugins answer `{ "ticketMoves": input }`.
+pub(crate) async fn ticket_moves_in(app: &AppCtx, plugin: &str, key: &str) -> Result<Value, String> {
+    let answer = ticket_call(app, plugin, "ticket_moves", "ticketMoves", json!({ "key": key }), "doesn't move tickets.").await?;
+    let moves: Vec<Value> = answer
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["id"].as_str().filter(|id| !id.is_empty())?;
+            Some(json!({ "id": id, "name": m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id) }))
+        })
+        .take(MOST_TICKETS)
+        .collect();
+    Ok(Value::Array(moves))
+}
+
+/// App data saying whether logged time lowers a ticket's remaining estimate (true when not set).
+pub const LOWER_REMAINING_KEY: &str = "app-ticket-lower-remaining";
+
+/// Logs time spent on ticket `key` through `plugin` (`ticket_time`, spec 0.1.6), in the open project: `{key,
+/// seconds, started, comment}`. A recording's plugins answer `{ "ticketTime": input }`.
+pub(crate) async fn ticket_time_in(app: &AppCtx, plugin: &str, input: Value) -> Result<Value, String> {
+    if input["seconds"].as_u64().unwrap_or(0) < 60 {
+        return Err(String::from("Log a minute or more."));
+    }
+    ticket_call(app, plugin, "ticket_time", "ticketTime", input, "doesn't log time to tickets.").await
+}
+
 /// `message` with `line` added as its last line, or None when it already has that line.
 pub(crate) fn with_line(message: &str, line: &str) -> Option<String> {
     if message.lines().any(|existing| existing.trim() == line) {
@@ -905,6 +1137,26 @@ pub(crate) fn with_line(message: &str, line: &str) -> Option<String> {
     }
     let kept = message.trim_end();
     Some(if kept.is_empty() { line.to_string() } else { format!("{kept}\n{line}") })
+}
+
+/// Sets the open project's commit message draft (the Git Controller's, for its chosen repo) to `text`, for the user
+/// to read and commit.
+pub(crate) async fn set_commit_message(app: &AppCtx, text: &str, screen: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(String::from("Give the message's text."));
+    }
+    let handle = app.clone();
+    let repo = task::spawn_blocking(move || project_and_repo(&handle).2)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| String::from("The open project has no git repo."))?;
+    crate::services::shared_data::change_project_value(app, "_gitCommitMessages", screen, |messages| {
+        let mut messages = messages.and_then(Value::as_object).cloned().unwrap_or_default();
+        messages.insert(repo.clone(), Value::String(text.to_string()));
+        Some(Value::Object(messages))
+    })?;
+    Ok(String::from("The commit message is drafted in the Git Controller."))
 }
 
 /// Adds `text` as a line of the commit message being written for the open project's selected repo, as the Git
@@ -1141,6 +1393,104 @@ mod tests {
         let refused = open_pull_in(&app, "scoped-test", &other, "", Some(values), json!({ "branch": "feature-b" })).await;
         assert_eq!(refused.unwrap_err(), "Test Plugin doesn't open pull requests.");
         assert!(open_pull_in(&app, "scoped-test", &other, "../up", None, json!({})).await.is_err());
+    }
+
+    /// A plugin is asked for an export only when it contributes what the export belongs to: one that only contributes
+    /// `logSources` has its logs read, and is refused ticket calls; one that only contributes `tickets` is refused log
+    /// reads. Shown plugins skip the check, so the registry's real manifests are used.
+    #[tokio::test]
+    async fn a_plugin_is_checked_for_the_contribution_its_call_belongs_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        open_project(&app, dir.path()).await;
+        let registry = registry(&app).unwrap();
+        for (id, contributes) in [("logs-only", "logSources"), ("tickets-only", "tickets")] {
+            let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+            manifest["id"] = json!(id);
+            manifest["contributes"] = json!([contributes]);
+            registry.install(&manifest.to_string(), runtime::tests::TEST_WASM, false).unwrap();
+        }
+        let not_set_up = "This project isn't set up for Test Plugin.";
+        assert_eq!(log_lines_in(&app, "logs-only", "app", "").await.unwrap_err(), not_set_up);
+        assert_eq!(ticket_commit_in(&app, "logs-only", json!({})).await.unwrap_err(), "Test Plugin doesn't link commits to tickets.");
+        assert_eq!(log_lines_in(&app, "tickets-only", "app", "").await.unwrap_err(), "Test Plugin doesn't read logs.");
+        assert_eq!(ticket_commit_in(&app, "tickets-only", json!({})).await.unwrap_err(), not_set_up);
+    }
+
+    /// Saving a plugin's settings for the project tells every screen, so its nav pages show once it's set up there
+    /// (2026-12-08: a GitHub token saved left the nav without GitHub's pages).
+    #[tokio::test]
+    async fn saving_a_plugins_settings_tells_every_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+        open_project(&app, dir.path()).await;
+        let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+        manifest["id"] = json!("settings-test");
+        registry(&app).unwrap().install(&manifest.to_string(), runtime::tests::TEST_WASM, false).unwrap();
+        let told = || host.events.lock().unwrap().iter().filter(|(name, payload, _)| name == "plugins-changed" && payload["id"] == "settings-test").count();
+        let before = told();
+        let values = HashMap::from([(String::from("test_site"), String::from("site")), (String::from("test_token"), String::from("token"))]);
+        plugin_save_settings(app.clone(), String::from("settings-test"), values).await.unwrap();
+        assert_eq!(told(), before + 1);
+    }
+
+    /// A server variable is optional: a project with the plugin's other variables is set up without it.
+    #[test]
+    fn a_server_variable_is_never_needed_to_be_set_up() {
+        let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+        manifest["permissions"]["variables"] = json!([{ "key": "lab_token", "secret": true }, { "key": "lab_server", "server": true }]);
+        let manifest = PluginManifest::parse(&manifest.to_string()).unwrap();
+        let settings = PluginSettings::default();
+        let with = HashMap::from([(String::from("lab_token"), json!("t"))]);
+        assert!(set_up_for_project(&with, &manifest, &settings, Some("p1")));
+        assert!(!set_up_for_project(&HashMap::from([(String::from("lab_server"), json!("git.example.com"))]), &manifest, &settings, Some("p1")));
+    }
+
+    /// A project that is itself the repository: plugins get its folder as their repo, so its branch (it got none).
+    #[test]
+    fn a_project_that_is_its_own_repository_is_the_plugins_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("repo");
+        git2::Repository::init(&root).unwrap().set_head("refs/heads/feature-a").unwrap();
+        app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = root.to_string_lossy().to_string();
+        let (_, repo, selected) = project_and_repo(&app);
+        assert_eq!((repo.as_deref(), selected.as_deref()), (Some(root.as_path()), Some("")));
+        assert_eq!(checked_out_branch(&app).map(|b| b.1).as_deref(), Some("feature-a"));
+    }
+
+    /// What a plugin saves in one project is never seen in another, and stays after the app starts again; what was
+    /// saved before storage was per project is where each project starts.
+    #[tokio::test]
+    async fn a_plugins_storage_is_kept_per_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+        manifest["id"] = json!("store-test");
+        registry(&app).unwrap().install(&manifest.to_string(), runtime::tests::TEST_WASM, false).unwrap();
+        let values = Arc::new(HashMap::from([(String::from("test_site"), json!("s")), (String::from("test_token"), json!("t"))]));
+        let scope = |name: &str| Scope { root: dir.path().join(name), repo: String::new(), values: values.clone() };
+        let call = |params: Value| json!({ "page": "home", "pageParams": {}, "action": "call", "params": params });
+        let shown = |answer: Value| answer["ui"]["text"].as_str().unwrap_or_default().to_string();
+        let get = |name: &'static str| {
+            let app = app.clone();
+            let scope = scope(name);
+            async move { shown(run_in(&app, "store-test", "action", call(json!({ "op": "storeGet", "key": "token" })), Some(scope)).await.unwrap()) }
+        };
+        let forget = || STORES.lock().unwrap().retain(|key, _| !key.starts_with(&store_key("store-test", "")));
+        // Saved before: each project starts from it
+        save_json_to_local_storage("plugin data", &app, json!({ "token": "old" }).to_string(), &store_file("store-test")).await.unwrap();
+        assert_eq!(get("a").await, "ok: \"old\"");
+        run_in(&app, "store-test", "action", call(json!({ "op": "storeSet", "key": "token", "value": "a-secret" })), Some(scope("a"))).await.unwrap();
+        assert_eq!(get("a").await, "ok: \"a-secret\"");
+        assert_eq!(get("b").await, "ok: \"old\"", "never project a's");
+        // Read again from the file, as after a restart
+        forget();
+        assert_eq!(get("a").await, "ok: \"a-secret\"");
+        assert_eq!(get("b").await, "ok: \"old\"");
+        run_in(&app, "store-test", "action", call(json!({ "op": "storeSet", "key": "token" })), Some(scope("b"))).await.unwrap();
+        forget();
+        assert_eq!((get("a").await, get("b").await), (String::from("ok: \"a-secret\""), String::from("ok: null")));
     }
 }
 

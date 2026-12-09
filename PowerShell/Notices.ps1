@@ -28,7 +28,7 @@ $shipping = @(
     @{ Manifest = 'native/Cargo.toml'; Package = 'taskproxy-native' }
 ) | Where-Object { Test-Path (Join-Path $root $_.Manifest) }
 # Task Proxy's own crates, which aren't others' work
-$own = @('taskproxy', 'taskproxy-native')
+$own = @('taskproxy', 'taskproxy-native', 'taskproxy-items')
 
 # Licence and notice files a crate ships at its top
 $licenceFile = '^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|UNLICENSE)'
@@ -95,7 +95,9 @@ foreach ($s in $shipping) {
 # By name, every version of a crate together (no versions are written: the file then never holds Task Proxy's own,
 # which IncrementVersion.ps1 would take it for)
 $crates = [ordered]@{}
-foreach ($id in ($shipped | Where-Object { $packages[$_].name -notin $own } | Sort-Object { $packages[$_].name } -Culture '')) {
+# (By name, then version, so a crate's versions, and the texts they bring, are always in the same order, whatever
+# order the dependency graph was walked in)
+foreach ($id in ($shipped | Where-Object { $packages[$_].name -notin $own } | Sort-Object { $packages[$_].name }, { $packages[$_].version }, { $_ } -Culture '')) {
     $p = $packages[$id]
     if (-not $crates.Contains($p.name)) {
         $crates[$p.name] = @{ Licences = [System.Collections.Generic.List[string]]::new(); Authors = [System.Collections.Generic.List[string]]::new(); Sources = [System.Collections.Generic.List[string]]::new(); Texts = [ordered]@{} }

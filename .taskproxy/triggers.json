@@ -1,0 +1,34 @@
+{
+  "triggers": [
+    {
+      "id": "cargo-fetch",
+      "name": "Fetch Rust packages",
+      "run": "cargo fetch",
+      "git": [
+        "pull",
+        "checkout"
+      ],
+      "changed": "Cargo.lock"
+    },
+    {
+      "id": "notices",
+      "name": "Update third-party notices",
+      "run": "PowerShell/Notices.ps1",
+      "git": [
+        "pull",
+        "checkout"
+      ],
+      "changed": "Cargo.lock"
+    },
+    {
+      "id": "script-tests",
+      "name": "Test PowerShell scripts",
+      "run": "PowerShell/TestScripts.ps1",
+      "git": [
+        "pull",
+        "checkout"
+      ],
+      "changed": "PowerShell/*.ps1"
+    }
+  ]
+}

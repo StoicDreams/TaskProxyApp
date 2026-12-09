@@ -156,13 +156,22 @@ struct Inner {
     processes: Mutex<Option<ProcessSnapshot>>,
     stopped: Mutex<Vec<(u32, bool)>>,
     hardware: Mutex<Hardware>,
+    os_release: Mutex<Option<String>>,
     answers: Mutex<HashMap<String, Result<HttpAnswer, String>>>,
     asked: Mutex<Vec<HttpGet>>,
+    replies: Mutex<HashMap<String, HttpReply>>,
+    sent: Mutex<Vec<HttpSend>>,
+    /// The connections asked for (host, port).
+    connects: Mutex<Vec<(String, u16)>>,
     no_terminals: Mutex<bool>,
     opened: Mutex<Vec<String>>,
     clipboard: Mutex<Option<Clip>>,
     trashed: Mutex<Vec<PathBuf>>,
     no_trash: Mutex<bool>,
+    /// The file events of watched folders (`Os::watch_files`) not yet taken, and whether watching fails.
+    file_events: Arc<Mutex<Vec<super::FileChanges>>>,
+    no_file_events: Mutex<bool>,
+    watched: Mutex<Vec<PathBuf>>,
     awake: Arc<AtomicU32>,
     secrets: Mutex<HashMap<(String, String), String>>,
 }
@@ -282,6 +291,29 @@ impl Played {
         self
     }
 
+    /// Plays a Linux whose `/etc/os-release` says `text`.
+    pub fn set_os_release(&self, text: &str) -> &Self {
+        *locked(&self.0.os_release) = Some(text.to_string());
+        self
+    }
+
+    /// Answers a request sent to `url` (any method) with `reply`, its headers too. A request to an address only
+    /// `answer` answers gets that status and body, with no headers.
+    pub fn reply(&self, url: &str, reply: HttpReply) -> &Self {
+        locked(&self.0.replies).insert(url.into(), reply);
+        self
+    }
+
+    /// The TCP connections and UDP sockets asked for, as (host, port).
+    pub fn connects(&self) -> Vec<(String, u16)> {
+        locked(&self.0.connects).clone()
+    }
+
+    /// The requests sent as written, in order.
+    pub fn sent(&self) -> Vec<HttpSend> {
+        locked(&self.0.sent).clone()
+    }
+
     /// Fails `url` as an unreachable server does, with `why`.
     pub fn unreachable(&self, url: &str, why: &str) -> &Self {
         locked(&self.0.answers).insert(url.into(), Err(why.into()));
@@ -345,6 +377,27 @@ impl Played {
     /// What the clipboard holds.
     pub fn clipboard(&self) -> Option<Clip> {
         locked(&self.0.clipboard).clone()
+    }
+
+    /// Says `paths` changed to whatever watches their folder (`Os::watch_files`), as the system's file events would.
+    pub fn files_changed(&self, paths: &[PathBuf]) {
+        locked(&self.0.file_events).push(super::FileChanges::Paths(paths.to_vec()));
+    }
+
+    /// Says too much changed to tell, as when the system's queue of file events overflows.
+    pub fn files_rescanned(&self) {
+        locked(&self.0.file_events).push(super::FileChanges::Rescan);
+    }
+
+    /// Makes watching folders fail, as past the system's limit.
+    pub fn without_file_events(&self) -> &Self {
+        *locked(&self.0.no_file_events) = true;
+        self
+    }
+
+    /// The folders watched, in order.
+    pub fn watched(&self) -> Vec<PathBuf> {
+        locked(&self.0.watched).clone()
     }
 
     /// What was moved to the trash, in order.
@@ -813,6 +866,10 @@ impl Os for Played {
         Some(String::from("played-computer"))
     }
 
+    fn os_release(&self) -> Option<String> {
+        locked(&self.0.os_release).clone()
+    }
+
     fn start(&self, spec: &Spec) -> io::Result<Started> {
         let launched = self.launch(spec, None)?;
         Ok(Started {
@@ -900,6 +957,51 @@ impl Os for Played {
         Box::pin(async move { answer })
     }
 
+    fn http_send(&self, request: HttpSend) -> BoxFuture<'static, Result<HttpReply, String>> {
+        locked(&self.0.sent).push(request.clone());
+        let reply = match locked(&self.0.replies).get(&request.url).cloned() {
+            Some(reply) => Ok(reply),
+            None => locked(&self.0.answers)
+                .get(&request.url)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("The played computer has no network: nothing answers {}.", request.url)))
+                .map(|answer| HttpReply { status: answer.status, headers: Vec::new(), body: answer.body }),
+        }
+        .and_then(|reply| if reply.body.len() > request.most { Err(format!("The answer is larger than {} KB.", request.most / 1024)) } else { Ok(reply) });
+        Box::pin(async move { reply })
+    }
+
+    fn tcp_connect(&self, host: &str, port: u16, timeout: std::time::Duration) -> BoxFuture<'static, Result<tokio::net::TcpStream, String>> {
+        locked(&self.0.connects).push((host.to_string(), port));
+        // (Only a test's own servers, on this computer's loopback: there's no other network)
+        let loopback = matches!(host, "127.0.0.1" | "::1" | "[::1]");
+        let host = host.trim_matches(['[', ']']).to_string();
+        Box::pin(async move {
+            if !loopback {
+                return Err(format!("The played computer has no network: nothing answers {host}:{port}."));
+            }
+            match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host.as_str(), port))).await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(_) => Err(String::from("No answer.")),
+            }
+        })
+    }
+
+    fn udp_connect(&self, host: &str, port: u16) -> BoxFuture<'static, Result<tokio::net::UdpSocket, String>> {
+        locked(&self.0.connects).push((host.to_string(), port));
+        // (Only a test's own servers, on this computer's loopback: there's no other network)
+        let loopback = matches!(host, "127.0.0.1" | "::1" | "[::1]");
+        let host = host.trim_matches(['[', ']']).to_string();
+        Box::pin(async move {
+            if !loopback {
+                return Err(format!("The played computer has no network: nothing answers {host}:{port}."));
+            }
+            let socket = tokio::net::UdpSocket::bind((host.as_str(), 0)).await.map_err(|err| err.to_string())?;
+            socket.connect((host.as_str(), port)).await.map_err(|err| err.to_string())?;
+            Ok(socket)
+        })
+    }
+
     fn open_in_browser(&self, url: &str) -> Result<(), String> {
         locked(&self.0.opened).push(url.to_string());
         Ok(())
@@ -925,6 +1027,14 @@ impl Os for Played {
             ),
             _ => Pasted::Nothing,
         })
+    }
+
+    fn watch_files(&self, folder: &Path) -> Option<Box<dyn super::FileWatch>> {
+        if *locked(&self.0.no_file_events) {
+            return None;
+        }
+        locked(&self.0.watched).push(folder.to_path_buf());
+        Some(Box::new(PlayedWatch(self.0.file_events.clone())))
     }
 
     /// Moving to the played trash removes it from its folder, as moving it to a real trash does, and remembers it.
@@ -964,6 +1074,22 @@ impl Os for Played {
 
     fn delete_secret(&self, service: &str, name: &str) {
         locked(&self.0.secrets).remove(&(service.to_string(), name.to_string()));
+    }
+}
+
+/// A played folder's file events: what the test says changed.
+struct PlayedWatch(Arc<Mutex<Vec<super::FileChanges>>>);
+
+impl super::FileWatch for PlayedWatch {
+    fn take(&mut self) -> super::FileChanges {
+        let said: Vec<super::FileChanges> = std::mem::take(&mut *locked(&self.0));
+        if said.contains(&super::FileChanges::Rescan) {
+            return super::FileChanges::Rescan;
+        }
+        super::FileChanges::Paths(said.into_iter().flat_map(|c| match c {
+            super::FileChanges::Paths(paths) => paths,
+            super::FileChanges::Rescan => Vec::new(),
+        }).collect())
     }
 }
 
@@ -1105,3 +1231,4 @@ mod tests {
         assert_eq!(played.asked().len(), 4);
     }
 }
+

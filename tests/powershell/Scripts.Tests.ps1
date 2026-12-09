@@ -236,6 +236,15 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
         $result.Output | Should -Not -MatchExactly (Text 'Ready to commit.')
     }
 
+    It "a failed check's log holds each line its program printed once, its errors too" {
+        $result = Invoke-Publish -Files (Get-PackageJson @{ test = 'node -e "console.log(''to stdout once''); console.error(''to stderr once''); process.exit(1)"' })
+        $result.Code | Should -Not -Be 0
+        $logs = @(Get-ChildItem -LiteralPath (Join-Path $result.Dir '.logs') -Filter 'publish-*.log')
+        $lines = @(Get-Content -LiteralPath $logs[0].FullName)
+        @($lines | Where-Object { $_ -ceq 'to stdout once' }).Count | Should -Be 1
+        @($lines | Where-Object { $_ -ceq 'to stderr once' }).Count | Should -Be 1
+    }
+
     if ($hasNative) {
         It "the native app's tests run when it has one, and their failing stops Publish before the version" {
             # A stand-in cargo first on the PATH that logs what it was asked to run, or fails.

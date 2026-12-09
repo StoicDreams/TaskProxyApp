@@ -1,14 +1,8 @@
 [
   {
-    "name": "Tasks",
-    "icon": "calendar_list-check|bordered",
-    "url": "/524c217e-eda6-4c2f-8ce7-08e5963ebe92",
-    "children": null
-  },
-  {
-    "name": "Review",
-    "icon": "clipboard-check",
-    "url": "/d3a69b84-c943-4ee8-a892-dc29851dc1a8",
+    "name": "Task Items Format",
+    "icon": "list-check",
+    "url": "/8ad0f631-2c80-41ee-9b2a-37ce90c1e028",
     "children": null
   },
   {
@@ -30,33 +24,21 @@
     "children": null
   },
   {
-    "name": "IDE Plan",
-    "icon": "code",
-    "url": "/5f7d7f4a-2ef6-47dd-ab1d-336a8d23822f",
-    "children": null
-  },
-  {
-    "name": "Native UI Plan",
-    "icon": "scale-balanced",
-    "url": "/8c310070-bfc3-4f53-8bb2-1ba5a4dead27",
-    "children": null
-  },
-  {
-    "name": "Native App",
+    "name": "The App",
     "icon": "window",
     "url": "/3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47",
+    "children": null
+  },
+  {
+    "name": "UI Standards",
+    "icon": "ruler",
+    "url": "/d9dc67c1-737b-4bf4-af85-e5444f5bcf43",
     "children": null
   },
   {
     "name": "Release",
     "icon": "package",
     "url": "/901091c2-ba23-481a-8fd2-534467758277",
-    "children": null
-  },
-  {
-    "name": "Feature Ideas",
-    "icon": "feather",
-    "url": "/8b060e60-6e3c-49ef-b5bd-94af4cbeb387",
     "children": null
   }
 ]

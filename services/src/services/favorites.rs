@@ -269,12 +269,11 @@ pub(crate) fn page_overrides(params: &[FavoriteParam], values: &Values) -> Map<S
     overrides
 }
 
-/// The saved project a favorite belongs to, by its path, with either slash and any case.
+/// The saved project a favorite belongs to, by its path, with either slash, and any case where paths ignore it.
 fn saved_project(known: &[Project], wanted: &str) -> Result<Project, String> {
-    let normalize = |path: &str| path.replace('\\', "/").to_lowercase();
     known
         .iter()
-        .find(|project| normalize(&project.path) == normalize(wanted))
+        .find(|project| crate::common::same_path(&project.path, wanted))
         .cloned()
         .ok_or_else(|| format!("{} is not one of your projects any more.", wanted))
 }
@@ -743,10 +742,12 @@ mod tests {
         );
     }
 
+    /// Either slash; case only where this computer's paths ignore it (on Linux `/w/Shop` is another project).
     #[test]
-    fn a_favorite_belongs_to_a_saved_project_named_with_either_slash_and_any_case() {
+    fn a_favorite_belongs_to_a_saved_project_named_with_either_slash_and_case_as_paths_are() {
         let known = vec![Project::new("Api", "C:/Work/Api")];
-        assert_eq!(saved_project(&known, "c:\\work\\api").unwrap().name, "Api");
+        assert_eq!(saved_project(&known, "C:\\Work\\Api").unwrap().name, "Api");
+        assert_eq!(saved_project(&known, "c:\\work\\api").is_ok(), crate::common::PATHS_IGNORE_CASE);
         assert!(saved_project(&known, "C:/Work/Other").is_err());
     }
 

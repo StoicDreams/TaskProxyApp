@@ -159,6 +159,8 @@ impl Home {
         }
         let mut clear = false;
         if let Some(rows) = self.import_ai.suggestions.get_mut(&key) {
+            // The suggestions as a section, Clear Suggestions at the right of its title
+            clear = crate::layout::section_header(ui, "Suggestions", &[crate::widgets::Action::icon("Clear Suggestions", "xmark", "")])[0].clicked();
             ui.wrapped_label("Suggested by AI. Change anything before importing. Separate navigation folders with /, and leave them empty for the top of the import.");
             for (i, row) in rows.iter_mut().enumerate() {
                 ui.push_id(("import-row", i), |ui| {
@@ -170,7 +172,6 @@ impl Home {
                     });
                 });
             }
-            clear = crate::widgets::button(ui, "Clear Suggestions", "secondary").clicked();
         }
         if clear {
             self.import_ai.suggestions.remove(&key);

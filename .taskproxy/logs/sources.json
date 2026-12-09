@@ -1,0 +1,27 @@
+{
+  "sources": [
+    {
+      "id": "log-2",
+      "name": ".logs",
+      "kind": "folder",
+      "path": ".logs",
+      "pattern": "",
+      "host": "",
+      "user": "",
+      "port": null,
+      "key": "",
+      "plugin": "",
+      "format": "",
+      "index": false
+    }
+  ],
+  "filters": [
+    {
+      "name": "Live Logs",
+      "text": "",
+      "level": "",
+      "minutes": null
+    }
+  ],
+  "watches": []
+}

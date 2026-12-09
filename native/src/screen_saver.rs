@@ -283,6 +283,16 @@ pub fn shown(on: bool) {
     }
 }
 
+/// The system's idle time as the watcher last read it, in milliseconds (`u64::MAX`: unknown).
+static SYSTEM_IDLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// How long this computer has gone without input, as the system last said (None where it can't say, or before the
+/// watcher has looked): for the ticket timer's time away.
+pub fn system_idle() -> Option<Duration> {
+    let ms = SYSTEM_IDLE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    (ms != u64::MAX).then(|| Duration::from_millis(ms))
+}
+
 /// Task Proxy's own window had input (a key, a click, the pointer moved): this computer is in use.
 pub fn local_input() {
     if let Ok(mut c) = CONTROL.lock() {
@@ -314,6 +324,7 @@ pub fn watch(app: AppCtx) {
             };
             let now = Instant::now();
             let idle = Idle { system: source.idle(), window: now.saturating_duration_since(input_at), focused };
+            SYSTEM_IDLE_MS.store(idle.system.map_or(u64::MAX, |d| d.as_millis().min(u128::from(u64::MAX - 1)) as u64), std::sync::atomic::Ordering::Relaxed);
             let shown_for = shown_at.map(|at| now.saturating_duration_since(at));
             let closed_ago = closed_at.map(|at| now.saturating_duration_since(at));
             let config = config(&app);

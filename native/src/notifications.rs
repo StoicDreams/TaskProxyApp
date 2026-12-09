@@ -137,7 +137,7 @@ impl Notifications {
         if !taskproxy::shell_view::app_data_loaded(&self.app) {
             return;
         }
-        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        let project = taskproxy::shell_view::open_project_path(&self.app);
         let stale = self.stale.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or(false);
         let due = self.asked.is_none_or(|at| at.elapsed() >= EVERY) || stale || project != self.project;
         if due && !self.asking {

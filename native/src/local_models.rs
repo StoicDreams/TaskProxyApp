@@ -1,7 +1,7 @@
 //! Settings' Local Models tab: Ollama on this computer, with nothing typed in a terminal. Its own tabs (kept with the
 //! project, as the AI tab's are):
 //! - **Ollama**: whether it's installed and running and its version, the steps that install or update it (each run in
-//!   the Terminal Manager with its Run button, as language packs' are), Start, how long a model stays loaded after its
+//!   Terminals with its Run button, as language packs' are), Start, how long a model stays loaded after its
 //!   last request, the models loaded now with the memory they take and Unload, and a way to AI settings.
 //! - **Installed Models**: each model pulled, with its size, family, parameters, quantization and context length,
 //!   Pull Again and Delete (asked first), the disk they take, and pulling any model by name, with its progress and
@@ -134,6 +134,8 @@ pub struct LocalModels {
     has_provider: Option<bool>,
     /// The model name typed to pull.
     pub pull_name: String,
+    /// Pull by Name's dialog is open.
+    pub pulling_by_name: bool,
     /// A model whose Delete was chosen, asked about.
     pub confirm_delete: Option<String>,
     starting: bool,
@@ -177,6 +179,7 @@ impl LocalModels {
             pulls: BTreeMap::new(),
             has_provider: None,
             pull_name: String::new(),
+            pulling_by_name: false,
             confirm_delete: None,
             starting: false,
             notes: HashMap::new(),
@@ -285,7 +288,7 @@ impl LocalModels {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.take_incoming();
-        ui.wrapped_label("Run AI drafts on this computer with Ollama: free, and nothing you send leaves it. Install it, choose models that fit this computer, and they're offered wherever you write with AI.");
+        crate::layout::screen_header(ui, "Local Models", Some("Run AI drafts on this computer with Ollama: free, and nothing you send leaves it. Install it, choose models that fit this computer, and they're offered wherever you write with AI."), &[]);
         let app = self.app.clone();
         self.kept_tab.tabs(ui, &app, &mut self.tab, &TABS);
         ui.add_space(PADDING);
@@ -308,10 +311,10 @@ impl LocalModels {
         matches!(&self.status, Some(Ok(status)) if status["running"] == true)
     }
 
-    /// Runs a step's command in the Terminal Manager, in the open project.
+    /// Runs a step's command in Terminals, in the open project.
     fn run_step(&mut self, name: &str, command: &str) {
         if taskproxy::shell_view::open_project(&self.app).is_none() {
-            self.notes.insert("ollama", (String::from("Open a project first. Its commands run in the Terminal Manager."), "warning"));
+            self.notes.insert("ollama", (String::from("Open a project first. Its commands run in Terminals."), "warning"));
             return;
         }
         let terminal = name.to_string();
@@ -378,24 +381,21 @@ impl LocalModels {
             self.starting = true;
             self.call("ollama_start", json!({}), |r| Some(Incoming::StartEnded(r)));
         }
-        ui.add_space(PADDING * 2.0);
         self.keep_alive_ui(ui, &status);
-        ui.add_space(PADDING * 2.0);
         self.loaded_ui(ui);
-        ui.add_space(PADDING * 2.0);
-        ui.heading("Writing with its models");
+        let open_ai = crate::layout::section_header(ui, "Writing with Its Models", &[Action::icon("Open AI Settings", "robot", "")]);
         let said = match self.has_provider {
             Some(true) => "Ollama is a provider in AI settings, so the models pulled here are offered wherever you write with AI, and each one's suggested limits come from its own context length.",
             _ => "Add Ollama as a provider in AI settings, and the models pulled here are offered wherever you write with AI.",
         };
         ui.wrapped_label(said);
-        if crate::widgets::icon_button(ui, "robot", "Open AI Settings", "info").clicked() {
+        if open_ai[0].clicked() {
             self.open_ai = true;
         }
     }
 
     fn keep_alive_ui(&mut self, ui: &mut Ui, status: &Value) {
-        ui.heading("Keep a model loaded");
+        crate::layout::section_header(ui, "Keep a Model Loaded", &[]);
         ui.wrapped_label("How long a model stays in memory after its last request. Longer answers sooner the next time; shorter frees the memory for other programs. Task Proxy's own requests always ask for this, and Ollama started from here uses it for every program's.");
         let kept = taskproxy::shell_view::app_value(&self.app, KEEP_ALIVE_KEY);
         let kept = kept.as_str().or(status["keepAlive"].as_str()).unwrap_or(DEFAULT_KEEP_ALIVE).to_string();
@@ -415,7 +415,7 @@ impl LocalModels {
     }
 
     fn loaded_ui(&mut self, ui: &mut Ui) {
-        ui.heading("Loaded now");
+        crate::layout::section_header(ui, "Loaded Now", &[]);
         self.note_ui(ui, "loaded");
         match self.loaded.clone() {
             None => {
@@ -450,7 +450,7 @@ impl LocalModels {
                             if let Some(at) = model["expiresAt"].as_str().and_then(unloads_at) {
                                 ui.weak(&at);
                             }
-                            let (_, pressed) = crate::widgets::action_row(ui, |_| (), &[Action::icon("Unload", "stop", "warning")]);
+                            let (_, pressed) = crate::widgets::action_row(ui, |_| (), &[Action::icon("Unload", "stop", "")]);
                             if pressed[0].clicked() {
                                 let said = format!("{name} was unloaded.");
                                 self.call("ollama_unload", json!({ "model": name }), move |r| {
@@ -505,19 +505,14 @@ impl LocalModels {
         if !self.running() && self.status.is_some() {
             crate::widgets::alert(ui, "Ollama isn't running. Start it on the Ollama tab to see and pull its models.", "warning", false);
         }
-        // Pulling any model by name
-        ui.heading("Pull a model");
-        ui.wrapped_label("Any model in Ollama's library, by its name, such as qwen2.5-coder:7b, or one on Hugging Face, such as hf.co/user/model. Pulling one already here gets its newest version.");
-        crate::widgets::text_field(ui, "Model name", &mut self.pull_name, "qwen2.5-coder:7b", false);
-        let (_, pressed) = crate::widgets::action_row(ui, |_| (), &[Action::icon("Pull", "download", "primary")]);
+        // The installed models, Pull by Name (the primary action) at the right of their title
+        let pressed = crate::layout::section_header(ui, "Installed Models", &[Action::icon("Pull by Name", "download", "primary")]);
         if pressed[0].clicked() {
-            let name = std::mem::take(&mut self.pull_name);
-            self.pull(&name);
+            self.pulling_by_name = true;
         }
+        self.pull_dialog_ui(ui);
         self.note_ui(ui, "pull");
         self.pulls_ui(ui, None);
-        ui.add_space(PADDING * 2.0);
-        ui.heading("Installed models");
         self.note_ui(ui, "models");
         match self.models.clone() {
             None => {
@@ -532,7 +527,10 @@ impl LocalModels {
             Some(Ok(list)) => {
                 let models = list["models"].as_array().cloned().unwrap_or_default();
                 if models.is_empty() {
-                    ui.wrapped_label("No models are pulled yet. Choose one that fits this computer on the Choose a Model tab, or pull one by name above.");
+                    if crate::layout::empty_state(ui, "No models yet", "Pulled models are offered wherever you write with AI. Choose one that fits this computer, or pull one by its name.", Some(Action::icon("Choose a Model", "list", "success"))) {
+                        self.tab = 2;
+                        self.kept_tab.keep(&self.app, TABS[2]);
+                    }
                 } else {
                     let used = size_text(list["diskUsed"].as_u64().unwrap_or_default());
                     ui.wrapped_label(&format!("{} {} {used} of disk space.", models.len(), if models.len() == 1 { "model uses" } else { "models use" }));
@@ -546,41 +544,63 @@ impl LocalModels {
         }
     }
 
+    /// Pull by Name's dialog: any model in Ollama's library or on Hugging Face, by its name.
+    fn pull_dialog_ui(&mut self, ui: &mut Ui) {
+        if !self.pulling_by_name {
+            return;
+        }
+        let mut open = true;
+        let ready = !self.pull_name.trim().is_empty();
+        let answer = crate::layout::DialogForm::new("Pull a Model", &[Action::icon("Pull", "download", "primary").enabled(ready)])
+            .width(520.0)
+            .hint((!ready).then_some("Type a model's name to pull it."))
+            .show(ui, &mut open, |ui| {
+                ui.wrapped_label("Any model in Ollama's library, by its name, such as qwen2.5-coder:7b, or one on Hugging Face, such as hf.co/user/model. Pulling one already here gets its newest version.");
+                crate::widgets::text_field(ui, "Model name", &mut self.pull_name, "qwen2.5-coder:7b", false);
+            });
+        if answer.pressed == Some(0) {
+            self.pulling_by_name = false;
+            let name = std::mem::take(&mut self.pull_name);
+            self.pull(&name);
+        } else if answer.cancelled {
+            self.pulling_by_name = false;
+        }
+    }
+
     fn model_card(&mut self, ui: &mut Ui, name: &str, model: &Value) {
         crate::widgets::bordered(ui, Color::TRANSPARENT, None, |ui| {
             crate::widgets::strong(ui, name);
             ui.wrapped_label(&details_line(model));
-            if self.confirm_delete.as_deref() == Some(name) {
-                crate::widgets::alert(ui, &format!("Delete {name}? It frees {} of disk space. Pull it again to have it back.", size_text(model["size"].as_u64().unwrap_or_default())), "warning", false);
-                let (cancel, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary").clicked(), &[Action::icon("Delete", "trash", "danger")]);
-                if cancel {
-                    self.confirm_delete = None;
-                }
-                if pressed[0].clicked() {
-                    self.confirm_delete = None;
-                    let said = format!("{name} was deleted.");
-                    self.call("ollama_delete", json!({ "model": name }), move |r| {
-                        Some(match r {
-                            Ok(_) => Incoming::Note("models", said, "success"),
-                            Err(err) => Incoming::Note("models", err, "danger"),
-                        })
-                    });
-                }
-                return;
-            }
             if self.pulls.contains_key(name) {
                 return;
             }
-            // Delete, which takes it away, on the left; Pull Again on the right
-            let (delete, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::icon_button(ui, "trash", "Delete", "danger").clicked(), &[Action::icon("Pull Again", "download", "info")]);
+            // Its actions at the right: Pull Again, then Delete (asking first)
+            let (_, pressed) = crate::widgets::action_row(ui, |_| {}, &[Action::icon("Pull Again", "download", ""), Action::icon("Delete Model", "trash", "")]);
             ui.tooltip(&pressed[0], "Gets its newest version, when there is one: Ollama downloads only what changed, and nothing when it's up to date.");
-            if delete {
+            if pressed[1].clicked() {
                 self.confirm_delete = Some(name.to_string());
             }
             if pressed[0].clicked() {
                 self.pull(name);
             }
         });
+        if self.confirm_delete.as_deref() == Some(name) {
+            let mut open = true;
+            let message = format!("Delete {name}? It frees {} of disk space. Pull it again to have it back.", size_text(model["size"].as_u64().unwrap_or_default()));
+            let answer = ui.confirm_dialog(&mut open, "Delete Model", &message, "Delete", "Cancel");
+            if answer == Some(true) {
+                let said = format!("{name} was deleted.");
+                self.call("ollama_delete", json!({ "model": name }), move |r| {
+                    Some(match r {
+                        Ok(_) => Incoming::Note("models", said, "success"),
+                        Err(err) => Incoming::Note("models", err, "danger"),
+                    })
+                });
+            }
+            if answer.is_some() || !open {
+                self.confirm_delete = None;
+            }
+        }
         self.pulls_ui(ui, Some(name));
     }
 
@@ -797,13 +817,33 @@ mod tests {
         harness.get_label("1 model uses 4.7 GB of disk space.");
         harness.get_label("qwen2 · 7.6B · Q4_K_M · 32K tokens of context · 4.7 GB");
         harness.get(Role::Button, "Pull Again");
-        harness.click(Role::Button, "Delete").step();
+        harness.click(Role::Button, "Delete Model").steps(2);
+        harness.get(Role::AlertDialog, "Delete Model");
         harness.get_label("Delete qwen2.5-coder:7b? It frees 4.7 GB of disk space. Pull it again to have it back.");
         let cancel = harness.get(Role::Button, "Cancel");
         let delete = harness.get(Role::Button, "Delete");
         assert!(delete.rect.min.x > cancel.rect.max.x, "Delete at the right");
         harness.click(Role::Button, "Cancel").step();
         assert_eq!(screen.borrow().confirm_delete, None);
+    }
+
+    /// Pull by Name asks for the model's name in a dialog, Pull disabled until one is typed.
+    #[test]
+    fn pull_by_name_asks_for_the_name_in_a_dialog() {
+        let (app, _dir) = app();
+        let screen = screen(&app);
+        screen.borrow_mut().status = Some(Ok(json!({ "running": true })));
+        screen.borrow_mut().models = Some(Ok(json!({ "models": [], "diskUsed": 0 })));
+        let drawn = screen.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().models_ui(ui));
+        harness.step();
+        assert!(harness.query(Role::TextInput, "Model name").is_none(), "no form on the page");
+        harness.get_label("No models yet");
+        harness.click(Role::Button, "Pull by Name").steps(2);
+        harness.get(Role::Dialog, "Pull a Model");
+        assert!(harness.get(Role::Button, "Pull").disabled);
+        harness.click(Role::Button, "Cancel").steps(2);
+        assert!(!screen.borrow().pulling_by_name);
     }
 
     /// A pull going shows its progress with Cancel, and its end is said by the field.

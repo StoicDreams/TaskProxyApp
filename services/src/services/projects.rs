@@ -368,7 +368,7 @@ pub(crate) async fn add_project(
             .map_err(|err| format!("add_project State failure: {}", err))?;
         let path_exists = projects
             .iter()
-            .any(|item| item.path.eq_ignore_ascii_case(&project_path));
+            .any(|item| crate::common::same_path(&item.path, &project_path));
         if path_exists {
             return Err(String::from(
                 "The selected folder is already used by an existing project.",
@@ -419,7 +419,7 @@ pub(crate) async fn add_projects_multi(
                 };
             let path_exists = projects
                 .iter()
-                .any(|item| item.path.eq_ignore_ascii_case(&project_path));
+                .any(|item| crate::common::same_path(&item.path, &project_path));
             if path_exists {
                 results.push(format!("Skipped '{}': Folder already used.", project_name));
                 continue;
@@ -616,7 +616,7 @@ pub(crate) async fn rename_project(
             .map_err(|err| format!("rename_project State failure: {}", err))?;
         let name_exists = projects.iter().any(|item| {
             item.name.eq_ignore_ascii_case(&new_name_trimmed)
-                && !item.path.eq_ignore_ascii_case(&path)
+                && !crate::common::same_path(&item.path, &path)
         });
         if name_exists {
             return Err(String::from(
@@ -625,7 +625,7 @@ pub(crate) async fn rename_project(
         }
         if let Some(project) = projects
             .iter_mut()
-            .find(|item| item.path.eq_ignore_ascii_case(&path))
+            .find(|item| crate::common::same_path(&item.path, &path))
         {
             project.name = new_name_trimmed;
         } else {
@@ -649,7 +649,7 @@ pub(crate) async fn remove_project(
             .lock()
             .map_err(|err| format!("remove_project State failure: {}", err))?;
         let initial_len = projects.len();
-        projects.retain(|item| !item.path.eq_ignore_ascii_case(&path));
+        projects.retain(|item| !crate::common::same_path(&item.path, &path));
         if projects.len() == initial_len {
             return Err(String::from("Project not found."));
         }
@@ -1179,5 +1179,17 @@ mod tests {
         sort_projects(&mut projects);
         let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Alpha", "beta", "gamma"]);
+    }
+
+    /// On a computer whose paths tell case apart (Linux), removing `/w/Shop` leaves the project at `/w/shop`.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[tokio::test]
+    async fn removing_a_project_leaves_one_whose_path_differs_by_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let state: SharedProjects = Arc::new(Mutex::new(vec![Project::new("shop", "/w/shop"), Project::new("Shop", "/w/Shop")]));
+        remove_project(app.clone(), &state, "\\w\\Shop").await.unwrap();
+        let left: Vec<String> = state.lock().unwrap().iter().map(|p| p.path.clone()).collect();
+        assert_eq!(left, ["/w/shop"]);
     }
 }

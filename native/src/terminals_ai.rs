@@ -1,4 +1,4 @@
-//! The Terminal Manager's Write with AI, as the web script runner has it (`writeWithAi` in `wc/script-runner.js`,
+//! The Terminals's Write with AI, as the web script runner has it (`writeWithAi` in `wc/script-runner.js`,
 //! with `app-ai-action`'s button): the model beside the button, what to write asked in a dialog, and the script shown
 //! sent with it. The draft replaces the script, not saved, for the user to check, and isn't used when the script
 //! changed or another was shown while it was written, so nothing typed meanwhile is lost.

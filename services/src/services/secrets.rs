@@ -212,6 +212,15 @@ pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
         if redacted.contains(secret.as_str()) {
             redacted = redacted.replace(secret.as_str(), "***");
         }
+        // (And its hint, `abc***xyz`, as previews and run details show a secret on this computer: a browser sees
+        // none of a secret, not even its ends)
+        let chars: Vec<char> = secret.chars().collect();
+        if chars.len() > 6 {
+            let hint = format!("{}***{}", chars[..3].iter().collect::<String>(), chars[chars.len() - 3..].iter().collect::<String>());
+            if redacted.contains(&hint) {
+                redacted = redacted.replace(&hint, "***");
+            }
+        }
     }
     redacted
 }

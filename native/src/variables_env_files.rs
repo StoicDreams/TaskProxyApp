@@ -1,0 +1,325 @@
+//! Environments beside `.env` files and each other (a child of `variables.rs`, drawn in Manage): a project's `.env`
+//! file read into an environment (its names defined as the project's variables, secrets by their names), an
+//! environment saved as a `.env` file where the person chooses (never in the project, so never committed), and every
+//! project variable compared across the environments: missing ones, and a secret with the same value in two.
+
+use super::{Variables, key_of, sorted};
+use fabric_ui::Ui;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// A `.env` file read to import: its path and text, or why not, once it's read.
+type Read = Arc<Mutex<Option<Result<(String, String), String>>>>;
+
+/// What's read for Manage's `.env` parts: the project's `.env` files, and a file read to import.
+#[derive(Default)]
+pub struct EnvFiles {
+    pub files: Arc<Mutex<Option<Vec<String>>>>,
+    asked: bool,
+    pub chosen: usize,
+    pub into: usize,
+    /// A file read to import: its path and text, or why not.
+    pub read: Read,
+    pub comparing: bool,
+}
+
+/// A `.env` file's names and values, in order: `NAME=value`, `export NAME=value`, values quoted with `"` (escapes
+/// read) or `'` (as written), an unquoted value ending at ` #`; blank lines and `#` comments left out.
+pub fn parse_env(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-') {
+            continue;
+        }
+        let value = value.trim();
+        let value = if let Some(inner) = value.strip_prefix('"').and_then(|v| v.rfind('"').map(|end| &v[..end])) {
+            inner.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
+        } else if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.rfind('\'').map(|end| &v[..end])) {
+            inner.to_string()
+        } else {
+            value.split(" #").next().unwrap_or_default().trim().to_string()
+        };
+        out.push((key.to_string(), value));
+    }
+    out
+}
+
+/// Whether a name says its value is secret (a token, key, password or the like).
+pub fn looks_secret(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD", "KEY", "PRIVATE", "CREDENTIAL", "AUTH", "CONNECTION"].iter().any(|w| upper.contains(w))
+}
+
+/// Names and values as a `.env` file: a value with spaces, `#`, quotes or line breaks in double quotes, escaped.
+pub fn write_env(rows: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (key, value) in rows {
+        let plain = !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || "#\"'\\$`".contains(c));
+        if plain || value.is_empty() {
+            out.push_str(&format!("{key}={value}\n"));
+        } else {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+            out.push_str(&format!("{key}=\"{escaped}\"\n"));
+        }
+    }
+    out
+}
+
+/// A row of the comparison: a variable, each environment's value (None when it has none), and whether it's secret.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compared {
+    pub key: String,
+    pub values: Vec<Option<String>>,
+    pub secret: bool,
+}
+
+impl Compared {
+    /// What's worth a look: missing in some environment, or a secret the same in two.
+    pub fn problems(&self, names: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        let missing: Vec<&str> = names.iter().zip(&self.values).filter(|(_, v)| v.is_none()).map(|(n, _)| n.as_str()).collect();
+        if !missing.is_empty() && missing.len() < names.len() {
+            out.push(format!("missing in {}", missing.join(", ")));
+        }
+        if self.secret {
+            for (i, a) in self.values.iter().enumerate() {
+                for (j, b) in self.values.iter().enumerate().skip(i + 1) {
+                    if a.is_some() && a == b {
+                        out.push(format!("the same in {} and {}", names[i], names[j]));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Every project variable (`definitions`) across `environments`, the active one's from the project's values now.
+pub fn compare(definitions: &[String], environments: &[Value], active: &str, now: &HashMap<String, String>) -> Vec<Compared> {
+    sorted(definitions.to_vec())
+        .iter()
+        .map(|d| {
+            let key = key_of(d).to_string();
+            let secret = d.split('|').nth(1).is_some_and(|t| t.trim() == "secret");
+            let values = environments
+                .iter()
+                .map(|e| {
+                    let own = if e["name"] == active { now.get(&key).cloned() } else { e["variables"][key.as_str()].as_str().map(String::from) };
+                    own.filter(|v| !v.is_empty())
+                })
+                .collect();
+            Compared { key, values, secret }
+        })
+        .collect()
+}
+
+impl Variables {
+    /// Manage's `.env` parts and the comparison.
+    pub(super) fn env_files_ui(&mut self, ui: &mut Ui) {
+        let (environments, active) = self.environments();
+        let names: Vec<String> = environments.iter().filter_map(|e| e["name"].as_str().map(String::from)).collect();
+        // A file read to import: into the environment chosen
+        if let Some(read) = self.env_files.read.lock().ok().and_then(|mut r| r.take()) {
+            match read {
+                Ok((path, text)) => {
+                    let into = names.get(self.env_files.into).cloned().unwrap_or_else(|| active.clone());
+                    self.import_env(&path, &text, &into);
+                }
+                Err(err) => self.note = Some((format!("The file couldn't be read: {err}"), fabric_ui::Variant::Error)),
+            }
+        }
+        if !self.env_files.asked {
+            self.env_files.asked = true;
+            let (app, files, wake) = (self.app.clone(), self.env_files.files.clone(), self.wake.clone());
+            crate::ui::spawn_command(false, async move {
+                let found = match taskproxy::commands::Args::new(json!({ "filter": ".env*", "display": "" })) {
+                    Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "search_project_files", args).await,
+                    Err(err) => Err(err),
+                };
+                let list: Vec<String> = found.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|i| i["value"].as_str().or(i["id"].as_str()).or(i.as_str()).map(|p| p.replace('\\', "/"))).collect();
+                if let Ok(mut files) = files.lock() {
+                    *files = Some(list);
+                }
+                wake();
+            });
+        }
+        let files = self.env_files.files.lock().ok().and_then(|f| f.clone());
+        ui.horizontal_wrapped(|ui| {
+            match &files {
+                None => {
+                    ui.weak("Looking for the project's .env files…");
+                }
+                Some(files) if files.is_empty() => {
+                    ui.weak("The project has no .env files.");
+                }
+                Some(files) => {
+                    let labels: Vec<&str> = files.iter().map(String::as_str).collect();
+                    ui.combo(".env file", &mut self.env_files.chosen, &labels);
+                    let env_labels: Vec<&str> = names.iter().map(String::as_str).collect();
+                    if self.env_files.into >= names.len() {
+                        self.env_files.into = names.iter().position(|n| *n == active).unwrap_or(0);
+                    }
+                    ui.combo("Into environment", &mut self.env_files.into, &env_labels);
+                    if crate::widgets::button(ui, "Import", "primary").clicked()
+                        && let Some(path) = files.get(self.env_files.chosen).cloned()
+                    {
+                        let (app, read, wake) = (self.app.clone(), self.env_files.read.clone(), self.wake.clone());
+                        crate::ui::spawn_command(false, async move {
+                            let got = match taskproxy::commands::Args::new(json!({ "filePath": path.clone() })) {
+                                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_file", args).await,
+                                Err(err) => Err(err),
+                            };
+                            if let Ok(mut read) = read.lock() {
+                                *read = Some(got.map(|v| (path, v.as_str().unwrap_or_default().to_string())));
+                            }
+                            wake();
+                        });
+                    }
+                }
+            }
+            if crate::widgets::button(ui, &format!("Save {active} as .env"), "secondary").clicked() {
+                self.export_env(&active);
+            }
+        });
+        ui.small("Saving writes the file where you choose, never into the project, so its secrets aren't committed.");
+        // Every variable across the environments, Compare at the right
+        if crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::icon(if self.env_files.comparing { "Hide Comparison" } else { "Compare Environments" }, "layers", "")]).1[0].clicked() {
+            self.env_files.comparing = !self.env_files.comparing;
+        }
+        if self.env_files.comparing {
+            self.compare_ui(ui, &environments, &active, &names);
+        }
+    }
+
+    /// The project's values now, by name.
+    fn values_now(&self) -> HashMap<String, String> {
+        self.project_rows().into_iter().collect()
+    }
+
+    fn compare_ui(&mut self, ui: &mut Ui, environments: &[Value], active: &str, names: &[String]) {
+        let Some((_, definitions)) = taskproxy::shell_view::project_variables(&self.app) else { return };
+        let rows = compare(&definitions, environments, active, &self.values_now());
+        if rows.is_empty() {
+            ui.weak("The project has no variables yet.");
+            return;
+        }
+        for row in &rows {
+            let cells: Vec<String> = names
+                .iter()
+                .zip(&row.values)
+                .map(|(n, v)| match v {
+                    None => format!("{n}: (none)"),
+                    Some(_) if row.secret => format!("{n}: ******"),
+                    Some(v) => format!("{n}: {v}"),
+                })
+                .collect();
+            let problems = row.problems(names);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(&row.key);
+                ui.weak(&cells.join("   "));
+                if !problems.is_empty() {
+                    crate::widgets::alert(ui, &problems.join("; "), "warning", false);
+                }
+            });
+        }
+    }
+
+    /// Reads `text` (the `.env` file `path`) into environment `into`: each name defined as a project variable when
+    /// it isn't (a secret by its name), and its value set there (and now, when `into` is active).
+    pub(super) fn import_env(&mut self, path: &str, text: &str, into: &str) {
+        let rows = parse_env(text);
+        if rows.is_empty() {
+            self.note = Some((format!("{path} has no NAME=value lines."), fabric_ui::Variant::Warning));
+            return;
+        }
+        let Some((_, definitions)) = taskproxy::shell_view::project_variables(&self.app) else { return };
+        let (mut environments, active) = self.environments();
+        let mut definitions = definitions.clone();
+        for (key, _) in &rows {
+            if !definitions.iter().any(|d| key_of(d) == key) {
+                definitions.push(format!("{key}|{}|", if looks_secret(key) { "secret" } else { "text" }));
+            }
+        }
+        let mut set = Map::new();
+        for env in environments.iter_mut().filter(|e| e["name"] == into) {
+            if !env["variables"].is_object() {
+                env["variables"] = json!({});
+            }
+            for (key, value) in &rows {
+                env["variables"][key.as_str()] = Value::String(value.clone());
+            }
+        }
+        if into == active {
+            for (key, value) in &rows {
+                set.insert(key.clone(), Value::String(value.clone()));
+            }
+        }
+        set.insert(String::from("_environments"), Value::Array(environments));
+        self.patch_project(json!({ "set": set, "fields": { "variables": sorted(definitions) } }), Some(format!("Imported {} values from {path} into {into}", rows.len())));
+    }
+
+    /// Saves environment `name`'s values as a `.env` file where the person chooses.
+    fn export_env(&mut self, name: &str) {
+        let (environments, active) = self.environments();
+        let rows: Vec<(String, String)> = if name == active {
+            self.project_rows().into_iter().filter(|(_, v)| !v.is_empty()).collect()
+        } else {
+            environments.iter().find(|e| e["name"] == name).and_then(|e| e["variables"].as_object().cloned()).unwrap_or_default().into_iter().filter_map(|(k, v)| v.as_str().filter(|v| !v.is_empty()).map(|v| (k, v.to_string()))).collect()
+        };
+        let text = write_env(&rows);
+        let headers = HashMap::from([(String::from("x-export-title"), crate::pages::bar::encode_component(name)), (String::from("x-export-kind"), String::from("env"))]);
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        crate::ui::spawn_command(false, async move {
+            let saved = taskproxy::commands::from_window(&app, crate::host::WINDOW, "export_save", taskproxy::commands::Args::raw(text.into_bytes(), headers)).await;
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(match saved {
+                    Ok(Value::String(file)) => Ok(format!("Saved {file}")),
+                    Ok(_) => Ok(String::new()),
+                    Err(err) => Err(err),
+                });
+            }
+            wake();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_files_are_read_and_written_back() {
+        let text = "# Comment\nexport API_URL=https://api.example.com\nDB_PASSWORD=\"p@ss word\\n2\"\nNAME='it''s'\nPLAIN=value # a note\n\nbad line\n=nokey\nEMPTY=\n";
+        let rows = parse_env(text);
+        assert_eq!(rows, vec![
+            (String::from("API_URL"), String::from("https://api.example.com")),
+            (String::from("DB_PASSWORD"), String::from("p@ss word\n2")),
+            (String::from("NAME"), String::from("it''s")),
+            (String::from("PLAIN"), String::from("value")),
+            (String::from("EMPTY"), String::new()),
+        ]);
+        assert_eq!(parse_env(&write_env(&rows)), rows);
+        assert!(looks_secret("DB_PASSWORD") && looks_secret("stripeApiKey") && !looks_secret("API_URL"));
+    }
+
+    #[test]
+    fn environments_are_compared_for_missing_values_and_shared_secrets() {
+        let definitions = vec![String::from("token|secret|"), String::from("url|text|")];
+        let envs = vec![json!({ "name": "dev", "variables": { "token": "t1", "url": "dev.example.com" } }), json!({ "name": "prod", "variables": { "token": "t1" } })];
+        let now = HashMap::from([(String::from("token"), String::from("t1")), (String::from("url"), String::from("dev.example.com"))]);
+        let rows = compare(&definitions, &envs, "dev", &now);
+        let names = vec![String::from("dev"), String::from("prod")];
+        assert_eq!(rows[0].key, "token");
+        assert_eq!(rows[0].problems(&names), ["the same in dev and prod"]);
+        assert_eq!(rows[1].values, vec![Some(String::from("dev.example.com")), None]);
+        assert_eq!(rows[1].problems(&names), ["missing in prod"]);
+    }
+}

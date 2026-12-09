@@ -42,10 +42,17 @@ fn cached_at(dir: &Path, address: &str) -> PathBuf {
     dir.join(hex::encode(Sha256::digest(address.as_bytes())))
 }
 
-/// The bytes at `address` (at most `most`), from the cache when kept, else downloaded and kept.
+/// Why nothing is loaded from the web for the open project.
+pub const OFF: &str = "Pictures and videos from the web are off for this project.";
+
+/// The bytes at `address` (at most `most`), from the cache when kept, else downloaded and kept; only while the open
+/// project shows media from the web ([`allowed`]), checked here so no caller can miss it (a video's web poster did).
 pub async fn fetch(app: &AppCtx, address: &str, most: usize) -> Result<Vec<u8>, String> {
     if !is_web_address(address) {
         return Err(String::from("Only https addresses are loaded from the web."));
+    }
+    if !allowed(app) {
+        return Err(String::from(OFF));
     }
     let dir = app.data_dir()?.join("web-media");
     let at = cached_at(&dir, address);
@@ -112,6 +119,15 @@ mod tests {
         let (app, _) = crate::app::tests::test_app(dir.path());
         let played = crate::os::play(&app);
         played.answer("https://example.com/a.png", 200, b"picture".to_vec());
+        {
+            let mut project = app.state::<crate::datatypes::CurrentProject>().lock().unwrap();
+            project.id = String::from("p1");
+            project.path = dir.path().join("repo").to_string_lossy().into_owned();
+        }
+        // (Off for the project: nothing asked of the web)
+        assert_eq!(fetch(&app, "https://example.com/a.png", 100).await.unwrap_err(), OFF);
+        assert!(played.asked().is_empty(), "nothing asked of the web");
+        app.state::<crate::datatypes::CurrentProject>().lock().unwrap().data.insert(String::from(CHOICE), serde_json::json!(true));
         assert_eq!(fetch(&app, "https://example.com/a.png", 100).await.unwrap(), b"picture");
         // (The server gone, the kept copy is read)
         played.answer("https://example.com/a.png", 404, Vec::new());

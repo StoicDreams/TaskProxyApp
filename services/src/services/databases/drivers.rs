@@ -1,0 +1,585 @@
+//! The databases a query reaches: each connected through the computer (`Os::tcp_connect`, so a test's played
+//! computer reaches none but its own), the query run with its parameters, and its results read as JSON values.
+//! A read runs in a transaction that's rolled back.
+
+use super::{Ask, ResultSet, Target};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// How long connecting may take.
+const CONNECT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs `ask` against `target`.
+pub(crate) async fn run(os: Arc<dyn crate::os::Os>, target: Target, ask: Ask) -> Result<Vec<ResultSet>, String> {
+    match target.kind.as_str() {
+        "postgres" => postgres(os, &target, &ask).await,
+        "sqlserver" => sql_server(os, &target, &ask).await,
+        "mysql" => mysql(os, &target, &ask).await,
+        "sqlite" => {
+            let deadline = std::time::Duration::from_secs(super::MOST_TIMEOUT.as_secs());
+            tokio::task::spawn_blocking(move || sqlite(&target, &ask, deadline)).await.map_err(|err| err.to_string())?
+        }
+        "surrealdb" => surreal(os, &target, &ask).await,
+        other => Err(format!("{other} isn't a kind of database Task Proxy reaches.")),
+    }
+}
+
+/// A connection's tables and columns.
+pub(crate) async fn schema(os: Arc<dyn crate::os::Os>, target: Target) -> Result<Value, String> {
+    let sql = match target.kind.as_str() {
+        "postgres" => "SELECT table_schema || '.' || table_name, column_name, data_type FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name, ordinal_position",
+        "sqlserver" => "SELECT TABLE_SCHEMA + '.' + TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+        "mysql" => "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION",
+        "sqlite" => "SELECT m.name, p.name, p.type FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, p.cid",
+        "surrealdb" => return surreal_schema(os, &target).await,
+        other => return Err(format!("{other} isn't a kind of database Task Proxy reaches.")),
+    };
+    let sets = run(os, target, Ask { sql: sql.to_string(), params: Vec::new(), read_only: true, rows: super::MOST_ROWS }).await?;
+    let text = |v: &Value| v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+    let rows = sets.into_iter().flat_map(|s| s.rows).filter(|r| r.len() >= 3).map(|r| (text(&r[0]), text(&r[1]), text(&r[2]))).collect();
+    Ok(super::tables_of(rows))
+}
+
+/// Rows kept: once `most` are, the rest are counted out.
+struct Keeper {
+    set: ResultSet,
+    most: usize,
+}
+
+impl Keeper {
+    fn new(columns: Vec<String>, most: usize) -> Keeper {
+        Keeper { set: ResultSet { columns, ..ResultSet::default() }, most }
+    }
+
+    fn push(&mut self, row: impl FnOnce() -> Vec<Value>) {
+        if self.set.rows.len() < self.most {
+            self.set.rows.push(row());
+        } else {
+            self.set.truncated = true;
+        }
+    }
+}
+
+/// Bytes shown: as text when they are, else their size.
+fn bytes_value(bytes: &[u8]) -> Value {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Value::String(text.to_string()),
+        Err(_) => Value::String(format!("({} bytes)", bytes.len())),
+    }
+}
+
+/// A number as JSON, a float that JSON can't hold as text.
+fn float(f: f64) -> Value {
+    serde_json::Number::from_f64(f).map(Value::Number).unwrap_or_else(|| Value::String(f.to_string()))
+}
+
+/// The certificates TLS trusts: the system's, or with `trust_cert` any.
+fn tls_config(trust_cert: bool) -> rustls::ClientConfig {
+    crate::common::use_tls();
+    if trust_cert {
+        return rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(AnyCert)).with_no_client_auth();
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+}
+
+/// A certificate verifier taking any certificate, for a connection set to trust its server's own: the signatures are
+/// still checked.
+#[derive(Debug)]
+struct AnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for AnyCert {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
+    }
+}
+
+// --- PostgreSQL ------------------------------------------------------------------------------------------------
+
+/// A parameter sent as text, which PostgreSQL reads as the type it needs there.
+#[derive(Debug)]
+struct TextParam(String);
+
+impl tokio_postgres::types::ToSql for TextParam {
+    fn to_sql(&self, _: &tokio_postgres::types::Type, out: &mut bytes::BytesMut) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+
+    fn accepts(_: &tokio_postgres::types::Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &tokio_postgres::types::Type) -> tokio_postgres::types::Format {
+        tokio_postgres::types::Format::Text
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+/// A value of a type not read otherwise: its bytes.
+struct Raw(Vec<u8>);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for Raw {
+    fn from_sql(_: &tokio_postgres::types::Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Raw(raw.to_vec()))
+    }
+
+    fn accepts(_: &tokio_postgres::types::Type) -> bool {
+        true
+    }
+}
+
+/// Column `i` of a PostgreSQL row, by its type.
+fn pg_value(row: &tokio_postgres::Row, i: usize) -> Value {
+    use tokio_postgres::types::Type;
+    fn get<'a, T: tokio_postgres::types::FromSql<'a>>(row: &'a tokio_postgres::Row, i: usize, f: impl Fn(T) -> Value) -> Value {
+        match row.try_get::<_, Option<T>>(i) {
+            Ok(Some(v)) => f(v),
+            Ok(None) => Value::Null,
+            Err(err) => Value::String(format!("({err})")),
+        }
+    }
+    let kind = row.columns()[i].type_().clone();
+    match kind {
+        Type::BOOL => get(row, i, |v: bool| json!(v)),
+        Type::INT2 => get(row, i, |v: i16| json!(v)),
+        Type::INT4 => get(row, i, |v: i32| json!(v)),
+        Type::INT8 => get(row, i, |v: i64| json!(v)),
+        Type::OID => get(row, i, |v: u32| json!(v)),
+        Type::FLOAT4 => get(row, i, |v: f32| float(v as f64)),
+        Type::FLOAT8 => get(row, i, float),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => get(row, i, |v: String| json!(v)),
+        Type::JSON | Type::JSONB => get(row, i, |v: Value| v),
+        Type::UUID => get(row, i, |v: uuid::Uuid| json!(v.to_string())),
+        Type::TIMESTAMP => get(row, i, |v: chrono::NaiveDateTime| json!(v.to_string())),
+        Type::TIMESTAMPTZ => get(row, i, |v: chrono::DateTime<chrono::Utc>| json!(v.to_rfc3339())),
+        Type::DATE => get(row, i, |v: chrono::NaiveDate| json!(v.to_string())),
+        Type::TIME => get(row, i, |v: chrono::NaiveTime| json!(v.to_string())),
+        other => get(row, i, |v: Raw| match std::str::from_utf8(&v.0) {
+            Ok(text) if !text.contains('\0') => json!(text),
+            _ => json!(format!("({}, {} bytes)", other.name(), v.0.len())),
+        }),
+    }
+}
+
+async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Result<Vec<ResultSet>, String> {
+    let (host, port) = target.connect_to();
+    let stream = os.tcp_connect(host, port, CONNECT).await?;
+    let mut config = tokio_postgres::Config::new();
+    config.host(&target.host).dbname(&target.database).user(&target.user).password(&target.password).application_name("Task Proxy");
+    config.ssl_mode(match target.tls.as_str() {
+        "disable" => tokio_postgres::config::SslMode::Disable,
+        "require" => tokio_postgres::config::SslMode::Require,
+        _ => tokio_postgres::config::SslMode::Prefer,
+    });
+    let client = if target.tls == "disable" {
+        let (client, connection) = config.connect_raw(stream, tokio_postgres::NoTls).await.map_err(|err| format!("PostgreSQL refused: {err}"))?;
+        tokio::spawn(connection);
+        client
+    } else {
+        let mut make = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(target.trust_cert));
+        let tls = tokio_postgres::tls::MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(&mut make, &target.host).map_err(|err| err.to_string())?;
+        let (client, connection) = config.connect_raw(stream, tls).await.map_err(|err| format!("PostgreSQL refused: {err}"))?;
+        tokio::spawn(connection);
+        client
+    };
+    let error = |err: tokio_postgres::Error| match err.as_db_error() {
+        Some(db) => db.message().to_string(),
+        None => err.to_string(),
+    };
+    client.batch_execute(if ask.read_only { "BEGIN READ ONLY" } else { "BEGIN" }).await.map_err(error)?;
+    let ran: Result<Vec<ResultSet>, String> = async {
+        let mut sets = Vec::new();
+        if ask.params.is_empty() {
+            // (Several statements, each value as text)
+            let mut kept: Option<Keeper> = None;
+            for message in client.simple_query(&ask.sql).await.map_err(error)? {
+                match message {
+                    tokio_postgres::SimpleQueryMessage::RowDescription(columns) => kept = Some(Keeper::new(columns.iter().map(|c| c.name().to_string()).collect(), ask.rows)),
+                    tokio_postgres::SimpleQueryMessage::Row(row) => {
+                        let keeper = kept.get_or_insert_with(|| Keeper::new(row.columns().iter().map(|c| c.name().to_string()).collect(), ask.rows));
+                        keeper.push(|| (0..row.len()).map(|i| row.get(i).map_or(Value::Null, |v| json!(v))).collect());
+                    }
+                    tokio_postgres::SimpleQueryMessage::CommandComplete(n) => match kept.take() {
+                        Some(keeper) => sets.push(keeper.set),
+                        None => sets.push(ResultSet { affected: Some(n), ..ResultSet::default() }),
+                    },
+                    _ => {}
+                }
+            }
+        } else {
+            let params: Vec<TextParam> = ask.params.iter().cloned().map(TextParam).collect();
+            let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.iter().map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+            let statement = client.prepare(&ask.sql).await.map_err(error)?;
+            let columns: Vec<String> = statement.columns().iter().map(|c| c.name().to_string()).collect();
+            if columns.is_empty() {
+                let n = client.execute(&statement, &refs).await.map_err(error)?;
+                sets.push(ResultSet { affected: Some(n), ..ResultSet::default() });
+            } else {
+                let mut keeper = Keeper::new(columns, ask.rows);
+                for row in client.query(&statement, &refs).await.map_err(error)? {
+                    keeper.push(|| (0..row.len()).map(|i| pg_value(&row, i)).collect());
+                }
+                sets.push(keeper.set);
+            }
+        }
+        Ok(sets)
+    }
+    .await;
+    let end = if ran.is_ok() && !ask.read_only { "COMMIT" } else { "ROLLBACK" };
+    let ended = client.batch_execute(end).await.map_err(error);
+    let sets = ran?;
+    ended?;
+    Ok(sets)
+}
+
+// --- SQL Server --------------------------------------------------------------------------------------------------
+
+/// A SQL Server value as JSON.
+fn mssql_value(data: &tiberius::ColumnData<'static>) -> Value {
+    use tiberius::{ColumnData as D, FromSql};
+    let date = |v: Option<String>| v.map_or(Value::Null, Value::String);
+    match data {
+        D::U8(v) => json!(v),
+        D::I16(v) => json!(v),
+        D::I32(v) => json!(v),
+        D::I64(v) => json!(v),
+        D::F32(v) => v.map_or(Value::Null, |f| float(f as f64)),
+        D::F64(v) => v.map_or(Value::Null, float),
+        D::Bit(v) => json!(v),
+        D::String(v) => v.as_ref().map_or(Value::Null, |s| json!(s.to_string())),
+        D::Guid(v) => v.map_or(Value::Null, |g| json!(g.to_string())),
+        D::Binary(v) => v.as_ref().map_or(Value::Null, |b| bytes_value(b)),
+        D::Numeric(v) => v.map_or(Value::Null, |n| json!(n.to_string())),
+        D::Xml(v) => v.as_ref().map_or(Value::Null, |x| json!(x.to_string())),
+        D::DateTime(_) | D::SmallDateTime(_) | D::DateTime2(_) => date(chrono::NaiveDateTime::from_sql(data).ok().flatten().map(|d| d.to_string())),
+        D::Date(_) => date(chrono::NaiveDate::from_sql(data).ok().flatten().map(|d| d.to_string())),
+        D::Time(_) => date(chrono::NaiveTime::from_sql(data).ok().flatten().map(|d| d.to_string())),
+        D::DateTimeOffset(_) => date(chrono::DateTime::<chrono::FixedOffset>::from_sql(data).ok().flatten().map(|d| d.to_rfc3339())),
+    }
+}
+
+async fn sql_server(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Result<Vec<ResultSet>, String> {
+    use futures_util::TryStreamExt;
+    use tokio_util::compat::TokioAsyncWriteCompatExt;
+    let (host, port) = target.connect_to();
+    let stream = os.tcp_connect(host, port, CONNECT).await?;
+    stream.set_nodelay(true).map_err(|err| err.to_string())?;
+    let mut config = tiberius::Config::new();
+    config.host(&target.host);
+    config.port(target.port);
+    if !target.database.is_empty() {
+        config.database(&target.database);
+    }
+    config.application_name("Task Proxy");
+    config.authentication(tiberius::AuthMethod::sql_server(&target.user, &target.password));
+    if target.trust_cert {
+        config.trust_cert();
+    }
+    config.encryption(match target.tls.as_str() {
+        "disable" => tiberius::EncryptionLevel::NotSupported,
+        "require" => tiberius::EncryptionLevel::Required,
+        _ => tiberius::EncryptionLevel::On,
+    });
+    crate::common::use_tls();
+    let mut client = tiberius::Client::connect(config, stream.compat_write()).await.map_err(|err| format!("SQL Server refused: {err}"))?;
+    client.simple_query("SET XACT_ABORT ON; BEGIN TRANSACTION").await.map_err(|e| e.to_string())?.into_results().await.map_err(|e| e.to_string())?;
+    let ran: Result<Vec<ResultSet>, String> = async {
+        let params: Vec<&dyn tiberius::ToSql> = ask.params.iter().map(|p| p as &dyn tiberius::ToSql).collect();
+        let mut stream = if params.is_empty() { client.simple_query(ask.sql.as_str()).await } else { client.query(ask.sql.as_str(), &params).await }.map_err(|e| e.to_string())?;
+        let mut sets: Vec<ResultSet> = Vec::new();
+        let mut kept: Option<Keeper> = None;
+        while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
+            match item {
+                tiberius::QueryItem::Metadata(meta) => {
+                    if let Some(done) = kept.take() {
+                        sets.push(done.set);
+                    }
+                    kept = Some(Keeper::new(meta.columns().iter().map(|c| c.name().to_string()).collect(), ask.rows));
+                }
+                tiberius::QueryItem::Row(row) => {
+                    let keeper = kept.get_or_insert_with(|| Keeper::new(row.columns().iter().map(|c| c.name().to_string()).collect(), ask.rows));
+                    keeper.push(|| row.cells().map(|(_, data)| mssql_value(data)).collect());
+                }
+            }
+        }
+        if let Some(done) = kept.take() {
+            sets.push(done.set);
+        }
+        Ok(sets)
+    }
+    .await;
+    let end = if ran.is_ok() && !ask.read_only { "COMMIT TRANSACTION" } else { "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION" };
+    let ended = match client.simple_query(end).await {
+        Ok(stream) => stream.into_results().await.map(|_| ()).map_err(|e| e.to_string()),
+        Err(err) => Err(err.to_string()),
+    };
+    let sets = ran?;
+    ended?;
+    Ok(sets)
+}
+
+// --- MySQL -------------------------------------------------------------------------------------------------------
+
+/// A MySQL value as JSON.
+fn mysql_value(v: mysql_async::Value) -> Value {
+    use mysql_async::Value as V;
+    match v {
+        V::NULL => Value::Null,
+        V::Bytes(b) => bytes_value(&b),
+        V::Int(i) => json!(i),
+        V::UInt(u) => json!(u),
+        V::Float(f) => float(f as f64),
+        V::Double(d) => float(d),
+        V::Date(y, mo, d, h, mi, s, us) => json!(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{}", if us > 0 { format!(".{us:06}") } else { String::new() })),
+        V::Time(neg, d, h, mi, s, us) => json!(format!("{}{}{:02}:{mi:02}:{s:02}{}", if neg { "-" } else { "" }, if d > 0 { format!("{d} ") } else { String::new() }, h, if us > 0 { format!(".{us:06}") } else { String::new() })),
+    }
+}
+
+/// A MySQL result's sets read, as many rows kept as asked.
+async fn mysql_sets<P: mysql_async::prelude::Protocol>(mut result: mysql_async::QueryResult<'_, 'static, P>, most: usize) -> Result<Vec<ResultSet>, String> {
+    let mut sets = Vec::new();
+    loop {
+        let columns = result.columns();
+        let mut keeper = Keeper::new(columns.as_ref().map(|c| c.iter().map(|c| c.name_str().to_string()).collect()).unwrap_or_default(), most);
+        while let Some(row) = result.next().await.map_err(|e| e.to_string())? {
+            keeper.push(|| row.unwrap().into_iter().map(mysql_value).collect());
+        }
+        if keeper.set.columns.is_empty() {
+            keeper.set.affected = Some(result.affected_rows());
+        }
+        sets.push(keeper.set);
+        if result.is_empty() {
+            break;
+        }
+    }
+    Ok(sets)
+}
+
+async fn mysql(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Result<Vec<ResultSet>, String> {
+    use mysql_async::prelude::Queryable;
+    // (Reachable through the computer first: MySQL's client connects by itself, to the VPN's forward when there's one)
+    let (host, port) = target.connect_to();
+    drop(os.tcp_connect(host, port, CONNECT).await?);
+    crate::common::use_tls();
+    let mut opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(host.to_string())
+        .tcp_port(port)
+        .user(Some(target.user.clone()))
+        .pass(Some(target.password.clone()))
+        .db_name((!target.database.is_empty()).then(|| target.database.clone()))
+        .prefer_socket(false);
+    if target.tls != "disable" {
+        // (Through the VPN's forward, the certificate is still the database's own name's)
+        let tls = mysql_async::SslOpts::default().with_danger_accept_invalid_certs(target.trust_cert);
+        opts = opts.ssl_opts(Some(if target.via.is_some() { tls.with_danger_tls_hostname_override(Some(target.host.clone())) } else { tls }));
+    }
+    let mut conn = mysql_async::Conn::new(opts).await.map_err(|err| format!("MySQL refused: {err}"))?;
+    conn.query_drop(if ask.read_only { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" }).await.map_err(|e| e.to_string())?;
+    let ran = if ask.params.is_empty() {
+        match conn.query_iter(ask.sql.as_str()).await {
+            Ok(result) => mysql_sets(result, ask.rows).await,
+            Err(err) => Err(err.to_string()),
+        }
+    } else {
+        let params = mysql_async::Params::Positional(ask.params.iter().map(|p| mysql_async::Value::from(p.as_str())).collect());
+        match conn.exec_iter(ask.sql.as_str(), params).await {
+            Ok(result) => mysql_sets(result, ask.rows).await,
+            Err(err) => Err(err.to_string()),
+        }
+    };
+    let end = if ran.is_ok() && !ask.read_only { "COMMIT" } else { "ROLLBACK" };
+    let ended = conn.query_drop(end).await.map_err(|e| e.to_string());
+    let _ = conn.disconnect().await;
+    let sets = ran?;
+    ended?;
+    Ok(sets)
+}
+
+// --- SQLite ------------------------------------------------------------------------------------------------------
+
+/// A SQLite value as JSON.
+fn sqlite_value(v: rusqlite::types::ValueRef<'_>) -> Value {
+    use rusqlite::types::ValueRef as V;
+    match v {
+        V::Null => Value::Null,
+        V::Integer(i) => json!(i),
+        V::Real(f) => float(f),
+        V::Text(t) => json!(String::from_utf8_lossy(t)),
+        V::Blob(b) => json!(format!("({} bytes)", b.len())),
+    }
+}
+
+/// Runs `ask` on a SQLite file, opened read only for a read, interrupted after `most` (the query's own time limit is
+/// kept by the caller; this stops the work it leaves behind).
+pub(crate) fn sqlite(target: &Target, ask: &Ask, most: std::time::Duration) -> Result<Vec<ResultSet>, String> {
+    use rusqlite::OpenFlags as F;
+    if !target.file.is_file() {
+        return Err(format!("{} isn't there.", target.file.display()));
+    }
+    let flags = if ask.read_only { F::SQLITE_OPEN_READ_ONLY } else { F::SQLITE_OPEN_READ_WRITE } | F::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(&target.file, flags).map_err(|err| format!("SQLite can't open it: {err}"))?;
+    let interrupt = conn.get_interrupt_handle();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if finished.recv_timeout(most) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            interrupt.interrupt();
+        }
+    });
+    conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    let ran = (|| -> rusqlite::Result<Vec<ResultSet>> {
+        let mut sets = Vec::new();
+        use fallible_iterator::FallibleIterator;
+        let mut batch = rusqlite::Batch::new(&conn, &ask.sql);
+        while let Some(mut statement) = batch.next()? {
+            for i in 1..=statement.parameter_count() {
+                statement.raw_bind_parameter(i, ask.params.get(i - 1).map(String::as_str))?;
+            }
+            let columns: Vec<String> = statement.column_names().into_iter().map(String::from).collect();
+            if columns.is_empty() {
+                let n = statement.raw_execute()?;
+                sets.push(ResultSet { affected: Some(n as u64), ..ResultSet::default() });
+                continue;
+            }
+            let count = columns.len();
+            let mut keeper = Keeper::new(columns, ask.rows);
+            let mut rows = statement.raw_query();
+            while let Some(row) = rows.next()? {
+                if keeper.set.rows.len() >= keeper.most {
+                    keeper.set.truncated = true;
+                    break;
+                }
+                let values = (0..count).map(|i| row.get_ref(i).map(sqlite_value)).collect::<rusqlite::Result<Vec<_>>>()?;
+                keeper.push(|| values);
+            }
+            sets.push(keeper.set);
+        }
+        Ok(sets)
+    })()
+    .map_err(|err| err.to_string());
+    let end = if ran.is_ok() && !ask.read_only { "COMMIT" } else { "ROLLBACK" };
+    let ended = conn.execute_batch(end).map_err(|e| e.to_string());
+    let _ = done.send(());
+    let sets = ran?;
+    ended?;
+    Ok(sets)
+}
+
+// --- SurrealDB ---------------------------------------------------------------------------------------------------
+
+/// The address of a SurrealDB server's HTTP API.
+fn surreal_url(target: &Target) -> String {
+    let scheme = if target.tls == "disable" { "http" } else { "https" };
+    format!("{scheme}://{}:{}", target.host, target.port)
+}
+
+/// SurrealDB's answer to `sql`: each statement's result, or the first one's error.
+async fn surreal_ask(os: &Arc<dyn crate::os::Os>, target: &Target, sql: &str, params: &[String]) -> Result<Vec<Value>, String> {
+    let mut url = url::Url::parse(&format!("{}/sql", surreal_url(target))).map_err(|err| err.to_string())?;
+    for (i, value) in params.iter().enumerate() {
+        url.query_pairs_mut().append_pair(&format!("p{}", i + 1), value);
+    }
+    let mut headers = vec![(String::from("Accept"), String::from("application/json"))];
+    if !target.namespace.is_empty() {
+        headers.push((String::from("surreal-ns"), target.namespace.clone()));
+    }
+    if !target.database.is_empty() {
+        headers.push((String::from("surreal-db"), target.database.clone()));
+    }
+    if !target.user.is_empty() {
+        let pair = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{}:{}", target.user, target.password));
+        headers.push((String::from("Authorization"), format!("Basic {pair}")));
+    }
+    let send = crate::os::HttpSend { method: String::from("POST"), url: url.to_string(), headers, body: sql.as_bytes().to_vec(), most: 64 * 1024 * 1024, timeout: super::MOST_TIMEOUT, via: target.via.as_ref().and_then(|(at, port)| format!("{at}:{port}").parse().ok()) };
+    let reply = os.http_send(send).await?;
+    let answer: Value = serde_json::from_slice(&reply.body).map_err(|_| format!("SurrealDB answered {}: {}", reply.status, String::from_utf8_lossy(&reply.body).chars().take(300).collect::<String>()))?;
+    if !(200..300).contains(&reply.status) {
+        return Err(answer["information"].as_str().or(answer["details"].as_str()).map(String::from).unwrap_or_else(|| format!("SurrealDB answered {}.", reply.status)));
+    }
+    let results = answer.as_array().cloned().unwrap_or_default();
+    if let Some(failed) = results.iter().find(|r| r["status"] == "ERR") {
+        return Err(failed["result"].as_str().unwrap_or("SurrealDB refused the query.").to_string());
+    }
+    Ok(results.into_iter().map(|r| r["result"].clone()).collect())
+}
+
+/// A SurrealDB result as a table: records' fields as columns, in the order first seen.
+pub(crate) fn surreal_set(result: Value, most: usize) -> ResultSet {
+    let records = match result {
+        Value::Array(list) => list,
+        Value::Null => Vec::new(),
+        other => vec![other],
+    };
+    let mut columns: Vec<String> = Vec::new();
+    for record in &records {
+        match record {
+            Value::Object(fields) => {
+                for key in fields.keys() {
+                    if !columns.contains(key) {
+                        columns.push(key.clone());
+                    }
+                }
+            }
+            _ if !columns.iter().any(|c| c == "value") => columns.push(String::from("value")),
+            _ => {}
+        }
+    }
+    let mut keeper = Keeper::new(columns.clone(), most);
+    for record in records {
+        keeper.push(|| match &record {
+            Value::Object(fields) => columns.iter().map(|c| fields.get(c).cloned().unwrap_or(Value::Null)).collect(),
+            other => columns.iter().map(|c| if c == "value" { other.clone() } else { Value::Null }).collect(),
+        });
+    }
+    keeper.set
+}
+
+async fn surreal(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Result<Vec<ResultSet>, String> {
+    // (SurrealDB's HTTP API can't roll a read back and still answer it: what reads is judged by its words alone)
+    let results = surreal_ask(&os, target, &ask.sql, &ask.params).await?;
+    Ok(results.into_iter().map(|r| surreal_set(r, ask.rows)).collect())
+}
+
+async fn surreal_schema(os: Arc<dyn crate::os::Os>, target: &Target) -> Result<Value, String> {
+    let db = surreal_ask(&os, target, "INFO FOR DB", &[]).await?.into_iter().next().unwrap_or(Value::Null);
+    let tables: Vec<String> = db["tables"].as_object().or(db["tb"].as_object()).map(|t| t.keys().cloned().collect()).unwrap_or_default();
+    let mut rows = Vec::new();
+    for table in tables {
+        if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let info = surreal_ask(&os, target, &format!("INFO FOR TABLE {table}"), &[]).await?.into_iter().next().unwrap_or(Value::Null);
+        let fields = info["fields"].as_object().or(info["fd"].as_object()).cloned().unwrap_or_default();
+        if fields.is_empty() {
+            rows.push((table.clone(), String::from("id"), String::from("record")));
+        }
+        for (name, definition) in fields {
+            let kind = definition.as_str().and_then(|d| d.split(" TYPE ").nth(1)).map(|t| t.split_whitespace().next().unwrap_or_default().to_string()).unwrap_or_default();
+            rows.push((table.clone(), name, kind));
+        }
+    }
+    Ok(super::tables_of(rows))
+}

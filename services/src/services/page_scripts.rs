@@ -282,6 +282,68 @@ pub(crate) fn fill_script(script: &str, values: &Values, masked: bool) -> String
     filled
 }
 
+/// What a refusal to run in a protected environment starts with, so a screen can ask and send it again confirmed.
+pub const PROTECTED: &str = "Protected environment: ";
+
+/// The project's active environment (`_activeEnvironment`, else its first) when it's marked protected: its name.
+pub fn protected_environment(data: &HashMap<String, Value>) -> Option<String> {
+    let list = data.get("_environments")?.as_array()?;
+    let active = data.get("_activeEnvironment").and_then(Value::as_str);
+    let env = active.and_then(|name| list.iter().find(|e| e["name"] == name)).or_else(|| list.first())?;
+    (env["protected"] == true).then(|| env["name"].as_str().unwrap_or("this environment").to_string())
+}
+
+/// Refuses to run in a protected environment unless it was `confirmed` (asked first, naming it).
+pub(crate) fn require_confirmed(project_state: &CurrentProject, confirmed: bool) -> Result<(), String> {
+    if confirmed {
+        return Ok(());
+    }
+    let found = project_state.lock().map(|p| protected_environment(&p.data)).map_err(|err| err.to_string())?;
+    match found {
+        Some(name) => Err(format!("{PROTECTED}{name}. Running here asks first.")),
+        None => Ok(()),
+    }
+}
+
+/// The protected environment each of `projects` (paths; None for the open project) is in, as `name (project)` for
+/// another project's: the open project's from its state, the others' from their saved values. A project whose saved
+/// values can't be read may be in one, so it's named as such and asked about too (one with none saved has none).
+pub(crate) async fn protected_in(app: &AppCtx, projects: &[Option<&str>]) -> Result<Vec<String>, String> {
+    let state = app.state::<CurrentProject>();
+    let (open_path, open_env) = {
+        let open = state.lock().map_err(|err| err.to_string())?;
+        (crate::common::path_key(&open.path), protected_environment(&open.data))
+    };
+    let mut found = Vec::new();
+    for project in projects {
+        let path = project.map(|p| p.replace('\\', "/"));
+        match path.filter(|p| !p.is_empty() && crate::common::path_key(p) != open_path) {
+            None => found.extend(open_env.clone()),
+            Some(path) => {
+                let name = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or(&path).to_string();
+                match crate::services::git_controller::read_saved_project_values(app, &path).await {
+                    Ok(values) => found.extend(protected_environment(&values).map(|env| format!("{env} ({name})"))),
+                    Err(_) => found.push(format!("an environment whose values couldn't be read ({name})")),
+                }
+            }
+        }
+    }
+    found.dedup();
+    Ok(found)
+}
+
+/// Refuses to run in any of `projects`' protected environments unless `confirmed` (see `protected_in`).
+pub(crate) async fn require_confirmed_in(app: &AppCtx, projects: &[Option<&str>], confirmed: bool) -> Result<(), String> {
+    if confirmed {
+        return Ok(());
+    }
+    let found = protected_in(app, projects).await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{PROTECTED}{}. Running here asks first.", found.join(", ")))
+}
+
 /// Whether the project at `path` is trusted to run its own scripts.
 pub(crate) fn is_trusted(global: &HashMap<String, Value>, path: &str) -> bool {
     let normalize = |path: &str| path.replace('\\', "/");
@@ -360,12 +422,30 @@ fn current_values(
 /// Whether `script` is one of the PowerShell blocks on a page saved in the project, as the page handler finds them.
 /// A remote browser may only run those.
 pub(crate) fn page_has_block(root: &Path, script: &str) -> bool {
+    page_has_fenced(root, script, "powershell|pwsh|ps1")
+}
+
+/// Whether `request` is one of the request blocks (`taskproxy-request`) on a page saved in the project. A remote
+/// browser may only send those.
+pub(crate) fn page_has_request_block(root: &Path, request: &str) -> bool {
+    page_has_fenced(root, request, "taskproxy-request")
+}
+
+/// Whether `query` is one of the query blocks (`taskproxy-query`) on a page saved in the project. A remote browser
+/// may only run those.
+pub(crate) fn page_has_query_block(root: &Path, query: &str) -> bool {
+    page_has_fenced(root, query, "taskproxy-query")
+}
+
+/// Whether `text` is the whole of a fenced block in one of `languages` (a regex's alternatives) on a page saved in
+/// the project.
+fn page_has_fenced(root: &Path, script: &str, languages: &str) -> bool {
     let normal = |text: &str| text.replace("\r\n", "\n");
     let wanted = normal(script);
     if wanted.trim().is_empty() {
         return false;
     }
-    let block = Regex::new(r"(?i)```(?:powershell|pwsh|ps1)\b[^\n]*\n([\s\S]*?)```").unwrap();
+    let block = Regex::new(&format!(r"(?i)```(?:{languages})\b[^\n]*\n([\s\S]*?)```")).unwrap();
     let Ok(pages) = fs::read_dir(root.join(".taskproxy").join("pages")) else {
         return false;
     };
@@ -422,17 +502,15 @@ pub(crate) fn page_script_preview(
     ))
 }
 
-/// Runs a page's script in the open project, filled with its values, once the project is trusted to run its own
-/// scripts. The Terminal Manager shows the masked copy.
-pub(crate) async fn run_page_script(
-    app_handle: AppCtx,
+/// What runs a page's script in the open project, filled with its values: refused until the project is trusted to run
+/// its own scripts. The Terminals shows the masked copy.
+pub(crate) fn page_script_request(
     project_state: &CurrentProject,
-    projects: &SharedProjects,
     app_state: &SharedAppData,
     terminal_id: String,
     script: String,
     page_values: Option<Map<String, Value>>,
-) -> Result<RunInfo, String> {
+) -> Result<RunRequest, String> {
     let terminal_id = terminal_id.trim().to_string();
     if terminal_id.is_empty() || terminal_id == "live" {
         return Err(String::from(
@@ -461,7 +539,7 @@ pub(crate) async fn run_page_script(
         global: &global,
     };
     secrets::remember_filled(secret_fills(&script, &values, &definitions));
-    let request = RunRequest {
+    Ok(RunRequest {
         terminal_id,
         script_content: fill_script(&script, &values, false),
         args: Vec::new(),
@@ -471,15 +549,181 @@ pub(crate) async fn run_page_script(
         cols: None,
         rows: None,
         content_only: true,
-    };
+    })
+}
+
+/// Runs a page's script in the open project, filled with its values, once the project is trusted to run its own
+/// scripts. The Terminals shows the masked copy.
+pub(crate) async fn run_page_script(
+    app_handle: AppCtx,
+    project_state: &CurrentProject,
+    projects: &SharedProjects,
+    app_state: &SharedAppData,
+    terminal_id: String,
+    script: String,
+    page_values: Option<Map<String, Value>>,
+) -> Result<RunInfo, String> {
+    let request = page_script_request(project_state, app_state, terminal_id, script, page_values)?;
     let target = runs::run_target(project_state, projects, None)?;
     runs::start_now(&app_handle, &target, &request).await
+}
+
+/// A saved page's PowerShell block, for an agent: the page named by its title or file name (`page`), the block by its
+/// title (` ```pwsh:Title `) or its number on the page, from 1 (`which`). Its page's title and the block's name, and
+/// its script; else why not, naming the page's blocks.
+pub(crate) fn page_script_by(root: &Path, page: &str, which: &str) -> Result<(String, String, String), String> {
+    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?i)```(?:powershell|pwsh|ps1)(?::([^\n]*))?[^\n]*\n([\s\S]*?)```").expect("a block"));
+    let wanted = page.trim().to_lowercase();
+    let pages = fs::read_dir(root.join(".taskproxy").join("pages")).map_err(|_| String::from("This project has no pages."))?;
+    let mut titles = Vec::new();
+    for entry in pages.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "md") || ensure_inside_root(root, &path).is_err() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let parsed = super::page_format::parse(&text);
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        titles.push(parsed.title.clone());
+        if parsed.title.trim().to_lowercase() != wanted && stem != wanted {
+            continue;
+        }
+        let text = text.replace("\r\n", "\n");
+        let blocks: Vec<(String, String)> = BLOCK.captures_iter(&text).map(|c| (c.get(1).map(|t| t.as_str().trim().to_string()).unwrap_or_default(), c[2].to_string())).collect();
+        let named = |i: usize, title: &str| if title.is_empty() { format!("#{}", i + 1) } else { title.to_string() };
+        let found = match which.trim().trim_start_matches('#').parse::<usize>() {
+            Ok(n) if n >= 1 => blocks.get(n - 1).map(|(t, s)| (named(n - 1, t), s.clone())),
+            _ => blocks.iter().enumerate().find(|(_, (t, _))| t.eq_ignore_ascii_case(which.trim())).map(|(i, (t, s))| (named(i, t), s.clone())),
+        };
+        return found.map(|(name, script)| (parsed.title.clone(), name, script)).ok_or_else(|| {
+            let list: Vec<String> = blocks.iter().enumerate().map(|(i, (t, _))| named(i, t)).collect();
+            format!("{} has no script {which}. Its scripts: {}.", parsed.title, if list.is_empty() { String::from("none") } else { list.join(", ") })
+        });
+    }
+    titles.sort();
+    Err(format!("No page is named {page}. The pages: {}.", titles.join(", ")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_protected_environment_is_found_only_when_active() {
+        let data = |active: &str| -> HashMap<String, Value> {
+            serde_json::from_value(serde_json::json!({ "_environments": [{ "name": "dev" }, { "name": "prod", "protected": true }], "_activeEnvironment": active })).unwrap()
+        };
+        assert_eq!(protected_environment(&data("prod")).as_deref(), Some("prod"));
+        assert_eq!(protected_environment(&data("dev")), None);
+        assert_eq!(protected_environment(&data("gone")), None, "the first, dev, is active");
+        assert_eq!(protected_environment(&HashMap::new()), None);
+    }
+
+    /// A page's script or request in a protected environment is refused until confirmed, naming the environment.
+    #[tokio::test]
+    async fn a_protected_environment_refuses_until_confirmed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.path = dir.path().to_string_lossy().to_string();
+            project.data.insert(String::from("_environments"), serde_json::json!([{ "name": "prod", "protected": true }]));
+        }
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { crate::commands::from_window(&app, "taskproxy", name, crate::commands::Args::new(args).unwrap()).await }
+        };
+        let refused = call("run_page_script", serde_json::json!({ "terminalId": "x", "script": "Write-Host hi" })).await.unwrap_err();
+        assert!(refused.starts_with(PROTECTED) && refused.contains("prod"), "{refused}");
+        let refused = call("page_request", serde_json::json!({ "request": "GET https://example.com" })).await.unwrap_err();
+        assert!(refused.starts_with(PROTECTED), "{refused}");
+        // One of the project's own script files too, but not a command typed into a terminal
+        fs::write(dir.path().join("deploy.ps1"), "Write-Host deploy").unwrap();
+        let refused = call("run_script", serde_json::json!({ "terminalId": "deploy.ps1", "args": [] })).await.unwrap_err();
+        assert!(refused.starts_with(PROTECTED), "{refused}");
+        let typed = call("run_script", serde_json::json!({ "terminalId": "Terminal: .", "scriptContent": "Get-Date", "args": [] })).await;
+        assert!(typed.as_ref().err().is_none_or(|e| !e.starts_with(PROTECTED)), "{typed:?}");
+        // Confirmed: on to the next check (this project isn't trusted)
+        let next = call("run_page_script", serde_json::json!({ "terminalId": "x", "script": "Write-Host hi", "confirmed": true })).await.unwrap_err();
+        assert!(!next.starts_with(PROTECTED), "{next}");
+        // The project's services and its servers' commands too
+        let refused = call("project_services_start", serde_json::json!({ "ids": null })).await.unwrap_err();
+        assert!(refused.starts_with(PROTECTED), "{refused}");
+        let refused = call("server_run", serde_json::json!({ "server": "web", "action": "Restart" })).await.unwrap_err();
+        assert!(refused.starts_with(PROTECTED), "{refused}");
+        let next = call("server_run", serde_json::json!({ "server": "web", "action": "Restart", "confirmed": true })).await;
+        assert!(next.as_ref().err().is_none_or(|e| !e.starts_with(PROTECTED)), "{next:?}");
+    }
+
+    /// Another project's protected environment is read from its saved values: scripts across repos, a commit's Run
+    /// Before Commit and its favorites there are refused until confirmed, naming the environment and the project.
+    #[tokio::test]
+    async fn another_projects_protected_environment_refuses_until_confirmed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let other = dir.path().join("shop").to_string_lossy().replace('\\', "/");
+        fs::create_dir_all(&other).unwrap();
+        let values = serde_json::json!({ "_environments": [{ "name": "live", "protected": true }] });
+        let file = format!("{}.enc", crate::common::get_hash_code(&other));
+        crate::appdata::save_json_to_local_storage("values", &app, values.to_string(), &file).await.unwrap();
+        assert_eq!(protected_in(&app, &[Some(&other), None]).await.unwrap(), vec![String::from("live (shop)")]);
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { crate::commands::from_window(&app, "taskproxy", name, crate::commands::Args::new(args).unwrap()).await }
+        };
+        let refused = call("repos_script", serde_json::json!({ "batch": "b", "projects": [other], "script": { "command": "Get-Date" } })).await.unwrap_err();
+        assert_eq!(refused, format!("{PROTECTED}live (shop). Running here asks first."));
+        let item = serde_json::json!({ "project": other, "repo": "", "files": ["a.txt"], "excluded": [], "ignored": [], "script": { "path": "check.ps1", "content": "& ./check.ps1" } });
+        let refused = call("repos_commit", serde_json::json!({ "batch": "c", "message": "Fix", "items": [item] })).await.unwrap_err();
+        assert!(refused.starts_with(PROTECTED), "{refused}");
+        let refused = call("commit_enqueue", serde_json::json!({ "project": other, "repo": "", "message": "Fix", "files": ["a.txt"], "script": { "path": "check.ps1", "content": "& ./check.ps1" } })).await.unwrap_err();
+        assert!(refused.starts_with(PROTECTED), "{refused}");
+        // Confirmed: on to the next check
+        let next = call("repos_script", serde_json::json!({ "batch": "d", "projects": [other], "script": { "command": "Get-Date" }, "confirmed": true })).await;
+        assert!(next.as_ref().err().is_none_or(|e| !e.starts_with(PROTECTED)), "{next:?}");
+        // Without a script, a commit there isn't asked about
+        let plain = call("commit_enqueue", serde_json::json!({ "project": other, "repo": "", "message": "Fix", "files": ["a.txt"] })).await;
+        assert!(plain.as_ref().err().is_none_or(|e| !e.starts_with(PROTECTED)), "{plain:?}");
+    }
+
+    /// A project whose saved values can't be read (a file the key can't decrypt, or that isn't values) may be in a
+    /// protected environment, so running there asks first, naming it; one with no values saved yet has none.
+    #[tokio::test]
+    async fn another_projects_values_that_cant_be_read_ask_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let data = app.data_dir().unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let project = |name: &str| dir.path().join(name).to_string_lossy().replace('\\', "/");
+        let (broken, unparsed, unsaved) = (project("broken"), project("unparsed"), project("unsaved"));
+        fs::write(data.join(format!("{}.enc", crate::common::get_hash_code(&broken))), b"not encrypted with this key").unwrap();
+        let file = format!("{}.enc", crate::common::get_hash_code(&unparsed));
+        crate::appdata::save_json_to_local_storage("values", &app, String::from("[1, 2]"), &file).await.unwrap();
+        let refused = require_confirmed_in(&app, &[Some(&broken)], false).await.unwrap_err();
+        assert_eq!(refused, format!("{PROTECTED}an environment whose values couldn't be read (broken). Running here asks first."));
+        let refused = require_confirmed_in(&app, &[Some(&unparsed)], false).await.unwrap_err();
+        assert!(refused.starts_with(PROTECTED) && refused.contains("(unparsed)"), "{refused}");
+        assert_eq!(require_confirmed_in(&app, &[Some(&unsaved)], false).await, Ok(()));
+        assert_eq!(require_confirmed_in(&app, &[Some(&broken)], true).await, Ok(()));
+    }
+
+    /// On a computer whose paths tell case apart (Linux), a project at `/w/Shop` isn't the open `/w/shop`: its own
+    /// saved protected environment counts, not the open project's.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[tokio::test]
+    async fn a_project_differing_from_the_open_one_by_case_is_another_project() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let open = dir.path().join("shop").to_string_lossy().replace('\\', "/");
+        let other = dir.path().join("Shop").to_string_lossy().replace('\\', "/");
+        app.state::<CurrentProject>().lock().unwrap().path = open.clone();
+        let values = serde_json::json!({ "_environments": [{ "name": "live", "protected": true }] });
+        let file = format!("{}.enc", crate::common::get_hash_code(&other));
+        crate::appdata::save_json_to_local_storage("values", &app, values.to_string(), &file).await.unwrap();
+        assert_eq!(protected_in(&app, &[Some(&other)]).await.unwrap(), vec![String::from("live (Shop)")]);
+        assert!(protected_in(&app, &[Some(&open)]).await.unwrap().is_empty());
+    }
 
     #[test]
     fn only_blocks_saved_on_a_page_count_as_the_projects_own() {
@@ -501,6 +745,11 @@ mod tests {
         assert!(!page_has_block(dir.path(), "Write-Host 'hi'; calc\n"));
         assert!(!page_has_block(dir.path(), "Remove-Item ~\n"));
         assert!(!page_has_block(dir.path(), "   "));
+        // Request blocks are told apart from scripts
+        fs::write(pages.join("b.md"), "```taskproxy-request:Login\nGET https://example.com\n```\n").unwrap();
+        assert!(page_has_request_block(dir.path(), "GET https://example.com\n"));
+        assert!(!page_has_request_block(dir.path(), "Write-Host 'hi'\n"));
+        assert!(!page_has_block(dir.path(), "GET https://example.com\n"));
     }
 
     #[test]

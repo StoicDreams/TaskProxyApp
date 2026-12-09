@@ -79,7 +79,7 @@ pub(crate) struct PackNeed {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PackStep {
     pub title: String,
-    /// A PowerShell command, run in the Terminal Manager when the user clicks Run.
+    /// A PowerShell command, run in Terminals when the user clicks Run.
     pub command: String,
 }
 

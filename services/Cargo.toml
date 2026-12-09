@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.4.6"
+version = "0.4.8"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -23,9 +23,14 @@ test-support = []
 e2e = []
 
 [dependencies]
+# The Tasks page's items (Features, Problems, Solutions, Tasks, Stories), one markdown file each
+taskproxy-items = { path = "../items" }
 serde = { version = "1.0", features = ["derive"] }
 regex = "1.13"
 serde_json = "1.0"
+semver = "1"
+toml = "1"
+yaml-rust = "0.4"
 url = "2"
 postcard = "1.1"
 keyring = { version = "4.2", features = [
@@ -54,6 +59,27 @@ portable-pty = "0.9"
 # (`common::use_tls`), whose key exchange includes post-quantum X25519MLKEM768.
 reqwest = { version = "0.13", default-features = false, features = ["json", "cookies", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# Database queries in pages: PostgreSQL, SQL Server, MySQL and SQLite (SurrealDB over its HTTP API). TLS through rustls,
+# with the system's certificates.
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime", "with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+futures-util = "0.3"
+bytes = "1"
+tokio-postgres-rustls = "0.13"
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+# (Steps through a SQLite batch's statements)
+fallible-iterator = "0.3"
+rustls-native-certs = "0.8"
+# A project's VPN (services/vpn): an OpenVPN client of our own, with tls-crypt's AES-256-CTR and HMAC-SHA256, the
+# key method 2 PRF's MD5 and SHA-1, and a network stack in the process (smoltcp), so nothing on the computer changes.
+aes = "0.8"
+ctr = "0.9"
+hmac = "0.13"
+md-5 = "0.11"
+sha1 = "0.11"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
 # Checks the signatures of updates, and of plugins and language packs from their catalogs.
 minisign-verify = "0.3"
 # Runs plugins. Without its own HTTP and file access, so a plugin only reaches Task Proxy through its host calls.
@@ -79,6 +105,7 @@ syntect = { version = "5.3", default-features = false, features = ["parsing", "r
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 # The File Explorer deletes to the system's trash.
 trash = "5.4"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 # The file preview server's responses.
 http = "1"
 # Opens links in the computer's browser.
@@ -86,6 +113,8 @@ open = "5.4"
 
 [dev-dependencies]
 tempfile = "3"
+# (The VPN's tests make their certificate authority, server and client certificates)
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

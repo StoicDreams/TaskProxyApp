@@ -22,7 +22,7 @@ use taskproxy::shell_view::{app_value, open_project, project_value, project_vari
 /// The book button's name and tooltip, and its dialog's title.
 pub const LABEL: &str = "Instructions for AI";
 /// The instruction blocks: the tab's name, what it's for, and what's shown in an empty box.
-pub const BLOCKS: [(&str, &str, &str, &str); 8] = [
+pub const BLOCKS: [(&str, &str, &str, &str); 11] = [
     ("shared", "Shared", "Sent with every AI request, before the instructions for what is being written. Such as how you like things written, or what to avoid. A project's own replaces the global one there.", "For example: Write in plain English, and keep it short."),
     ("git", "Commit Messages", "Sent when writing a commit message, such as the form your messages take.", "For example: Start each change on its own line with Feature: or Bug:."),
     ("review", "Code Reviews", "Sent with every code review, such as your rules for code and what matters most to you.", "For example: Check that every public function has a doc comment."),
@@ -31,6 +31,9 @@ pub const BLOCKS: [(&str, &str, &str, &str); 8] = [
     ("files", "Files", "Sent when writing a file open in Files, such as the style your code and docs follow.", "For example: Keep the file's existing style, and leave lines you weren't asked to change alone."),
     ("markdown", "Markdown Import", "Sent when suggesting titles, descriptions, and navigation for imported markdown files.", "For example: Keep titles under five words."),
     ("plugins", "Plugins", "Sent when a plugin writes with AI, such as a pull request's description.", "For example: Describe pull requests for reviewers, with the reason first."),
+    ("tasks", "Tasks", "Sent when importing pages on the Tasks page, to suggest the problem each solution answers.", "For example: A solution answers a problem only when it names the same screen."),
+    ("setup", "Setup", "Sent when the AI Guide builds a project's Setup requirements from its files, such as tools your team always needs.", "For example: Every project here needs Docker for its database."),
+    ("ai-guide", "AI Guide", "Sent with the AI Guide's questions and its proposals of services, parts, triggers and agents, such as how your team works.", "For example: We run everything through the scripts in scripts/, never npm directly."),
 ];
 pub const SAVE_DELAY: Duration = Duration::from_millis(400);
 
@@ -223,7 +226,7 @@ impl Editor {
         for (scope, label) in scopes {
             ui.label(&label);
             let text = self.boxes.entry((scope, block)).or_default();
-            if ui.push_id((scope, block), |ui| ui.text_edit_multiline(text, example, 4)).changed() {
+            if crate::layout::markdown_editor(ui, &self.app, (scope, block), text, crate::layout::MarkdownEditor::new(example, 4)).changed {
                 self.typed = Some(Instant::now());
             }
             if scope == "global"

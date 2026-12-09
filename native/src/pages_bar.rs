@@ -82,9 +82,15 @@ pub fn page_draft(answer: &str, saved: &[String]) -> Vec<(String, String)> {
 pub struct BarState {
     /// Import's dialog, open: the file chosen and where it goes.
     pub import: Option<(usize, usize)>,
+    /// What Import reads: 0 a markdown file, 1 an API description (OpenAPI or Swagger) as request blocks.
+    pub import_kind: usize,
+    /// The project's API descriptions, once listed (for the open dialog).
+    pub api_files: Option<Result<Vec<String>, String>>,
     /// Write with AI for the whole page: what's asked, and the request being written (its id, and the page as sent).
     pub asking: Option<String>,
     pub page_job: Option<(String, Vec<String>)>,
+    /// What was asked of the request going, given back to the dialog if it fails.
+    pub asked_last: Option<String>,
     /// The model chosen in the bar's picker, when one was: `(provider, model)`.
     pub chosen: Option<(String, String)>,
 }
@@ -93,12 +99,9 @@ impl Pages {
     /// Import, Export and Write with AI, on the page bar.
     pub(super) fn bar_tools_ui(&mut self, ui: &mut Ui) {
         if crate::widgets::button(ui, "Import", "secondary").clicked() {
-            let docs = taskproxy::shell_view::project_docs(&self.app);
-            if docs.is_empty() {
-                self.note = Some((String::from("This project has no markdown files to import."), "warning"));
-            } else {
-                self.bar.import = Some((0, 1));
-            }
+            self.bar.import = Some((0, 1));
+            self.bar.api_files = None;
+            self.call("openapi_files", json!({}), |result| Some(Incoming::ApiFiles(result.map(|v| v.as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).map(String::from).collect()))));
         }
         // Export: a select of what to save or copy, shown as Export, as the web page's (tiles 9 times the text size)
         let choices = export_choices();
@@ -164,11 +167,28 @@ impl Pages {
     /// The dialogs the bar opens: Import's, and what to ask AI for the page.
     pub(super) fn bar_dialogs_ui(&mut self, ui: &mut Ui) {
         if let Some((mut file, mut place)) = self.bar.import {
-            let docs = taskproxy::shell_view::project_docs(&self.app);
+            let mut kind = self.bar.import_kind;
+            let docs = if kind == 0 { taskproxy::shell_view::project_docs(&self.app) } else { self.bar.api_files.clone().and_then(Result::ok).unwrap_or_default() };
             let has_content = self.loaded.as_ref().is_some_and(|l| l.now.segments.iter().any(|s| !s.trim().is_empty()));
             let mut open = true;
             let mut chosen = None;
-            ui.dialog(&mut open, "Import a Markdown File", |ui| {
+            let answer = crate::layout::DialogForm::new("Import", &[crate::widgets::Action::new("Import", "primary").enabled(!docs.is_empty())])
+                .width(640.0)
+                .hint(Some("The file itself is left as it is."))
+                .show(ui, &mut open, |ui| {
+                if ui.segmented(&mut kind, &["Markdown File", "API Description"]).changed() {
+                    file = 0;
+                }
+                if kind == 1 {
+                    ui.wrapped_label("An OpenAPI or Swagger file (JSON or YAML) in the project: each operation becomes a segment with a request block, its {name}s filled from the page's, project's or global values.");
+                }
+                if docs.is_empty() {
+                    ui.weak(match (kind, &self.bar.api_files) {
+                        (0, _) => "This project has no markdown files to import.",
+                        (_, None) => "Looking for the project's API descriptions…",
+                        _ => "This project has no OpenAPI or Swagger files.",
+                    });
+                }
                 let (shown, titles) = crate::widgets::file_options(&docs);
                 let names: Vec<&str> = shown.iter().map(String::as_str).collect();
                 let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
@@ -180,22 +200,20 @@ impl Pages {
                 } else {
                     ui.wrapped_label("This page is empty, so the file becomes its content.");
                 }
-                ui.wrapped_label("The file itself is left as it is.");
-                let (cancel, import) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary"), &[crate::widgets::Action::new("Import", "primary")]);
-                if cancel.clicked() {
-                    ui.close_dialog();
-                }
-                if import[0].clicked() {
-                    chosen = docs.get(file).cloned();
-                }
             });
-            self.bar.import = if open && chosen.is_none() { Some((file, place)) } else { None };
+            if answer.pressed == Some(0) {
+                chosen = docs.get(file).cloned();
+            }
+            self.bar.import = if !answer.cancelled && chosen.is_none() { Some((file, place)) } else { None };
+            self.bar.import_kind = kind;
             if let Some(name) = chosen {
                 let before = place == 0 && has_content;
                 let shown = name.clone();
-                self.call("import_page_file", json!({ "file": name }), move |result| {
+                let page = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
+                let command = if kind == 1 { "openapi_import" } else { "import_page_file" };
+                self.call(command, json!({ "file": name }), move |result| {
                     Some(match result {
-                        Ok(body) => Incoming::Imported { body: body.as_str().unwrap_or_default().to_string(), before, name: shown },
+                        Ok(body) => Incoming::Imported { body: body.as_str().unwrap_or_default().to_string(), before, name: shown, page },
                         Err(err) => Incoming::Note(err, "danger"),
                     })
                 });
@@ -203,21 +221,16 @@ impl Pages {
         }
         if let Some(mut asked) = self.bar.asking.take() {
             let mut open = true;
-            let mut send = false;
-            ui.dialog(&mut open, "Write the Page with AI", |ui| {
-                ui.text_edit_multiline(&mut asked, "What should this page say? Describe the page, or the changes to make to all of it.", 4);
-                let write = crate::widgets::Action::new("Write with AI", "primary").enabled(!asked.trim().is_empty());
-                let (cancel, written) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary"), &[write]);
-                if cancel.clicked() {
-                    ui.close_dialog();
-                }
-                if written[0].clicked() {
-                    send = true;
-                }
-            });
-            if send {
+            let ready = !asked.trim().is_empty();
+            let answer = crate::layout::DialogForm::new("Write the Page with AI", &[crate::widgets::Action::new("Write with AI", "primary").enabled(ready)])
+                .width(640.0)
+                .hint((!ready).then_some("Say what the page should say to write it."))
+                .show(ui, &mut open, |ui| {
+                    ui.text_edit_multiline(&mut asked, "What should this page say? Describe the page, or the changes to make to all of it.", 4);
+                });
+            if answer.pressed == Some(0) {
                 self.write_page_with_ai(asked.trim());
-            } else if open {
+            } else if !answer.cancelled {
                 self.bar.asking = Some(asked);
             }
         }
@@ -296,15 +309,28 @@ impl Pages {
 
     /// Sends the whole page with what was asked.
     fn write_page_with_ai(&mut self, asked: &str) {
+        self.write_page_with_ai_about(asked, "");
+    }
+
+    /// Sends the whole page with what was asked, and `more` to know (what changed in the files it names).
+    pub(super) fn write_page_with_ai_about(&mut self, asked: &str, more: &str) {
         let Some(l) = &self.loaded else { return };
         let Some(model) = self.ai.models.as_deref().and_then(|models| crate::ai::pick(&self.app, models, self.bar.chosen.as_ref(), "pages")) else {
             self.note = Some((String::from("Set up an AI provider in Settings' AI tab first."), "warning"));
+            // (What was typed kept, to send once one is; not a suggestion's ask, which would go without what it's about)
+            if more.trim().is_empty() {
+                self.bar.asking = Some(asked.to_string());
+            }
             return;
         };
+        self.bar.asked_last = Some(asked.to_string());
         let page = l.now.segments.join("\n\n<!-- segment -->\n\n");
         let title = if l.now.title.is_empty() { String::new() } else { format!(", \"{}\"", l.now.title) };
         let request = format!("{asked}\n\nReply with the whole page's markdown, as it should be once changed. Keep each part of the page that shouldn't change as it is, and the <!-- segment --> lines between its parts. Leave out the front matter that holds the page's title.");
-        let context = format!("The page{title}, as it is now:\n\n{}", if page.trim().is_empty() { String::from("(The page is empty.)") } else { page });
+        let mut context = format!("The page{title}, as it is now:\n\n{}", if page.trim().is_empty() { String::from("(The page is empty.)") } else { page });
+        if !more.trim().is_empty() {
+            context.push_str(&format!("\n\n{more}"));
+        }
         let id = format!("ai-native-page-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
         self.bar.page_job = Some((id.clone(), l.now.segments.clone()));
         let request = json!({
@@ -325,9 +351,12 @@ impl Pages {
             Ok(answer) => answer,
             Err(err) => {
                 self.note = Some((err, "danger"));
+                // (What was asked given back, to try again)
+                self.bar.asking = self.bar.asked_last.take();
                 return;
             }
         };
+        self.bar.asked_last = None;
         let Some(l) = self.loaded.as_mut() else { return };
         if l.now.segments != from {
             self.note = Some((String::from("This page changed while AI was writing, so the draft wasn't used, to keep your changes. Write with AI again to start from it as it is now."), "warning"));

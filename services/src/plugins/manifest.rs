@@ -61,6 +61,22 @@ pub(crate) struct PluginVariable {
     pub secret: bool,
     #[serde(default)]
     pub help: String,
+    /// Its value is a server of the user's own the plugin may reach as well as its `hosts` (spec 0.1.7): a company's
+    /// self-hosted GitLab, say, which no manifest can name ahead. Only https, on the port the value names.
+    #[serde(default)]
+    pub server: bool,
+}
+
+/// The host and port a server variable's value names: `git.example.com`, or an https address
+/// (`https://git.example.com:8443/`); None for anything else (another scheme, a user name in it).
+pub(crate) fn server_of(value: &str) -> Option<(String, u16)> {
+    let value = value.trim();
+    let address = if value.contains("://") { value.to_string() } else { format!("https://{value}") };
+    let url = reqwest::Url::parse(&address).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    Some((url.host_str()?.to_ascii_lowercase(), url.port_or_known_default()?))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -102,7 +118,8 @@ fn is_host_label(label: &str) -> bool {
 fn is_host_pattern(pattern: &str) -> bool {
     let domain = pattern.strip_prefix("*.").unwrap_or(pattern);
     let labels: Vec<&str> = domain.split('.').collect();
-    labels.len() >= 2 && labels.iter().all(|label| is_host_label(label))
+    // (A name, never an address: a last label of digits is an IP address, `192.168.1.1` or `*.0.1`)
+    labels.len() >= 2 && labels.iter().all(|label| is_host_label(label)) && !labels.last().is_some_and(|l| l.chars().all(|c| c.is_ascii_digit()))
 }
 
 impl PluginManifest {
@@ -149,6 +166,9 @@ impl PluginManifest {
                 host
             ));
         }
+        if let Some(variable) = self.permissions.variables.iter().find(|variable| variable.server && variable.secret) {
+            return Err(format!("The variable '{}' names a server, which is never a secret.", variable.key));
+        }
         if let Some(variable) = self.permissions.variables.iter().find(|variable| {
             variable.key.is_empty()
                 || !variable
@@ -157,6 +177,8 @@ impl PluginManifest {
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                 || variable.key.starts_with("app-")
                 || variable.key.starts_with("session-")
+                // A project's own state (`_environments` holds every environment's values, secrets included)
+                || variable.key.starts_with('_')
                 // The Git tokens reach the user's repositories, which no plugin needs.
                 || crate::services::secrets::TOKEN_KEYS
                     .iter()
@@ -299,6 +321,8 @@ mod tests {
             json!(["com"]),
             json!(["https://a.com"]),
             json!(["a..com"]),
+            json!(["192.168.1.1"]),
+            json!(["*.0.1"]),
         ] {
             assert!(
                 manifest(json!({ "permissions": { "hosts": hosts } })).is_err(),
@@ -313,6 +337,7 @@ mod tests {
         for permissions in [
             json!({ "variables": [{ "key": "app-current-project" }] }),
             json!({ "variables": [{ "key": "session-x" }] }),
+            json!({ "variables": [{ "key": "_environments" }] }),
             json!({ "variables": [{ "key": "a b" }] }),
             json!({ "git": ["push"] }),
         ] {

@@ -93,26 +93,34 @@ pub struct RunOn {
     asked_for: Option<String>,
     /// The computer chosen: 0 for this one, else one of the matches.
     pub chosen: usize,
+    /// What hears computers connect, let go with it (each page shown in a pane has a choice of its own).
+    listener: u64,
+}
+
+impl Drop for RunOn {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
 }
 
 impl RunOn {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> RunOn {
         let stale = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        {
+        let listener = {
             let (stale, wake) = (stale.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, _| {
                 if event == "peer-changed" {
                     stale.store(true, std::sync::atomic::Ordering::SeqCst);
                     wake();
                 }
-            });
-        }
-        RunOn { app, wake, matches: Arc::default(), stale, asked_for: None, chosen: 0 }
+            })
+        };
+        RunOn { app, wake, matches: Arc::default(), stale, asked_for: None, chosen: 0, listener }
     }
 
     /// Asks for the matches again when computers connected or the open project changed.
     fn refresh(&mut self) {
-        let open = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        let open = taskproxy::shell_view::open_project_path(&self.app);
         let stale = self.stale.swap(false, std::sync::atomic::Ordering::SeqCst);
         if !stale && open == self.asked_for {
             return;
@@ -156,7 +164,7 @@ impl RunOn {
     /// Sets the matches, as `peer_matches` gives them, for tests.
     #[cfg(test)]
     pub fn set_matches(&mut self, list: Vec<Match>) {
-        self.asked_for = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        self.asked_for = taskproxy::shell_view::open_project_path(&self.app);
         self.stale.store(false, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut m) = self.matches.lock() {
             *m = Some(list);
@@ -176,6 +184,18 @@ mod tests {
 
     fn studio(open: bool) -> Match {
         Match { peer: "d1".into(), name: "Studio".into(), project_name: "App".into(), project_path: "/work/app".into(), open }
+    }
+
+    /// A choice let go stops listening for computers connecting (each page in a pane has one, made and let go as tabs
+    /// open and close: before, every one made stayed listening for as long as the app ran).
+    #[test]
+    fn a_choice_let_go_stops_listening() {
+        let (app, _dir) = app();
+        let run_on = RunOn::new(app, Arc::new(|| {}));
+        let stale = run_on.stale.clone();
+        assert_eq!(Arc::strong_count(&stale), 3, "the choice's, its listener's and this one");
+        drop(run_on);
+        assert_eq!(Arc::strong_count(&stale), 1, "only this one");
     }
 
     #[test]

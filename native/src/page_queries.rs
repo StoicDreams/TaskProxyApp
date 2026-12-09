@@ -1,0 +1,414 @@
+//! A page's query blocks (`taskproxy-query`, see `taskproxy::services::databases`): the query with the connection and
+//! environment it runs in, Run (a query that changes data asks first, and in a protected environment asks for the
+//! environment's name typed), and its results under it: a tab for each result, a table sorted by any column, a page of
+//! rows at a time, Copy as CSV and Export. Tables lists the connection's tables and columns beside it, and Write with
+//! AI drafts a query from a question, knowing them.
+
+use super::Pages;
+use fabric_ui::Ui;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use taskproxy::commands::Args;
+
+/// Rows shown at a time.
+pub const PAGE_ROWS: usize = 100;
+
+pub enum Incoming {
+    /// A block run: its key, and its answer or why not.
+    Ran(String, Result<Value, String>),
+    /// A connection's tables, by its name as the block named it.
+    Tables(String, Result<Value, String>),
+}
+
+/// A block's results as shown: the answer, the tab, the sort and the page of rows.
+#[derive(Default)]
+pub struct Shown {
+    pub busy: bool,
+    pub answer: Option<Result<Value, String>>,
+    pub tab: usize,
+    pub sort: Option<fabric_ui::widgets::TableSort>,
+    pub page: usize,
+}
+
+/// A run waiting to be asked about: the block's key and text, and the protected environment's name (typed to run).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asking {
+    pub key: String,
+    pub code: String,
+    pub protected: Option<String>,
+    pub typed: String,
+}
+
+#[derive(Default)]
+pub struct Queries {
+    inbox: Arc<Mutex<Vec<Incoming>>>,
+    pub shown: HashMap<String, Shown>,
+    pub asking: Option<Asking>,
+    /// Tables by connection, and which blocks show them.
+    pub tables: HashMap<String, Option<Result<Value, String>>>,
+    pub tables_open: std::collections::HashSet<String>,
+    /// A question for AI, by block, as typed.
+    pub question: HashMap<String, String>,
+}
+
+/// Rows as CSV: the columns, then each row, values quoted where they need to be.
+pub fn csv(columns: &[Value], rows: &[Value]) -> String {
+    let cell = |v: &Value| {
+        let text = match v {
+            Value::Null => String::new(),
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text }
+    };
+    let mut out = columns.iter().map(cell).collect::<Vec<_>>().join(",");
+    for row in rows {
+        out.push('\n');
+        out.push_str(&row.as_array().map(|r| r.iter().map(cell).collect::<Vec<_>>().join(",")).unwrap_or_default());
+    }
+    out.push('\n');
+    out
+}
+
+/// The rows' order sorted by `column` (numbers as numbers, nulls last), up or down.
+pub fn sorted(rows: &[Value], column: usize, down: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    let key = |i: usize| rows[i].get(column).cloned().unwrap_or(Value::Null);
+    order.sort_by(|a, b| {
+        let (x, y) = (key(*a), key(*b));
+        let ord = match (&x, &y) {
+            (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+            (Value::Null, _) => return std::cmp::Ordering::Greater,
+            (_, Value::Null) => return std::cmp::Ordering::Less,
+            (Value::Number(p), Value::Number(q)) => p.as_f64().partial_cmp(&q.as_f64()).unwrap_or(std::cmp::Ordering::Equal),
+            _ => x.to_string().to_lowercase().cmp(&y.to_string().to_lowercase()),
+        };
+        if down { ord.reverse() } else { ord }
+    });
+    order
+}
+
+/// A value as shown in a cell.
+fn cell_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::from("NULL"),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+impl Queries {
+    fn call(&self, app: &taskproxy::app::AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
+        let (app, inbox, wake, name) = (app.clone(), self.inbox.clone(), wake.clone(), name.to_string());
+        crate::ui::spawn_command(false, async move {
+            let result = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
+                Err(err) => Err(err),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(then(result));
+            }
+            wake();
+        });
+    }
+
+    fn receive(&mut self) {
+        let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
+        for item in items {
+            match item {
+                Incoming::Ran(key, result) => {
+                    let shown = self.shown.entry(key).or_default();
+                    (shown.busy, shown.answer, shown.tab, shown.page) = (false, Some(result), 0, 0);
+                }
+                Incoming::Tables(connection, result) => {
+                    self.tables.insert(connection, Some(result));
+                }
+            }
+        }
+    }
+}
+
+impl Pages {
+    /// The page's values, as a query's `{NAME}`s are filled from.
+    fn query_values(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        if let Some(loaded) = &self.loaded {
+            for (k, v) in &loaded.now.fields {
+                out.insert(k.clone(), Value::String(v.clone()));
+            }
+        }
+        for (k, v) in &self.values {
+            out.insert(k.clone(), Value::String(v.clone()));
+        }
+        Value::Object(out)
+    }
+
+    /// Runs a query block: a change asks first (`changes`), and in a protected environment its name typed.
+    fn run_query(&mut self, key: &str, code: &str, changes: bool) {
+        if !changes && taskproxy::services::databases::read_block(code).is_ok_and(|b| taskproxy::services::databases::changes_data(&b.sql)) {
+            self.queries.asking = Some(Asking { key: key.to_string(), code: code.to_string(), protected: self.protected_now(), typed: String::new() });
+            return;
+        }
+        self.queries.shown.entry(key.to_string()).or_default().busy = true;
+        let page = self.loaded.as_ref().map(|l| l.id.clone());
+        let args = json!({ "query": code, "page": page, "pageValues": self.query_values(), "changes": changes, "confirmed": changes });
+        let answer_key = key.to_string();
+        self.queries.call(&self.app, &self.wake, "db_query", args, move |r| Incoming::Ran(answer_key, r));
+    }
+
+    /// A query block: its bar (Run, Tables, Write with AI), the query, and its results.
+    pub(super) fn query_ui(&mut self, ui: &mut Ui, code: &str, title: &str, index: usize) {
+        self.queries.receive();
+        let key = format!("{}#{index}", self.loaded.as_ref().map(|l| l.id.as_str()).unwrap_or_default());
+        let block = taskproxy::services::databases::read_block(code);
+        let connection = block.as_ref().map(|b| b.connection.clone()).unwrap_or_default();
+        let theme = ui.theme().clone();
+        let busy = self.queries.shown.get(&key).is_some_and(|s| s.busy);
+        let name = if title.is_empty() { format!("query #{index}") } else { title.to_string() };
+        let (mut run, mut tables, mut ask_ai) = (false, false, false);
+        let copy = crate::code_block::bar(ui, title, "sql", "Copy query", |row| {
+            let r = row.add_enabled(!busy, |row| crate::icons::button_tip(row, "play", theme.row_height, &format!("Run query: {name}"), "Run Query"));
+            run = r.clicked();
+            tables = crate::icons::button_tip(row, "table", theme.row_height, &format!("Tables for {name}"), "The connection's tables and columns").clicked();
+            ask_ai = crate::icons::button_tip(row, "sparkles", theme.row_height, &format!("Write {name} with AI"), "Write the query with AI").clicked();
+        });
+        if copy {
+            ui.copy_text(code);
+        }
+        let sql = block.as_ref().map(|b| b.sql.clone()).unwrap_or_else(|_| code.to_string());
+        ui.horizontal_wrapped(|ui| {
+            let env = taskproxy::shell_view::project_value(&self.app, "_activeEnvironment").and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_else(|| String::from("dev"));
+            let on = if connection.is_empty() { String::from("The project's connection") } else { connection.clone() };
+            ui.weak(&format!("{on}, in {env}"));
+            if taskproxy::services::databases::changes_data(&sql) {
+                crate::widgets::badge(ui, "Changes data", "warning");
+            }
+        });
+        if let Err(err) = &block {
+            crate::widgets::alert(ui, err, "danger", false);
+        }
+        crate::code_block::lines(ui, &sql, self.highlights.tokens(&crate::code_block::block_path("sql"), &sql), false);
+        if run {
+            self.run_query(&key, code, false);
+        }
+        if tables && !self.queries.tables_open.remove(&key) {
+            self.queries.tables_open.insert(key.clone());
+            if !self.queries.tables.contains_key(&connection) {
+                self.queries.tables.insert(connection.clone(), None);
+                let named = connection.clone();
+                self.queries.call(&self.app, &self.wake, "db_schema", json!({ "connection": connection }), move |r| Incoming::Tables(named, r));
+            }
+        }
+        if self.queries.tables_open.contains(&key) {
+            self.tables_ui(ui, &connection);
+        }
+        if ask_ai {
+            self.queries.question.entry(key.clone()).or_default();
+        }
+        if self.queries.question.contains_key(&key) {
+            self.query_ai_ui(ui, &key, &connection, &sql);
+        }
+        self.asking_ui(ui, &key);
+        self.results_ui(ui, &key);
+    }
+
+    /// The connection's tables, each with its columns (a name clicked is copied).
+    fn tables_ui(&mut self, ui: &mut Ui, connection: &str) {
+        match self.queries.tables.get(connection) {
+            None | Some(None) => {
+                ui.weak("Reading the tables…");
+            }
+            Some(Some(Err(err))) => {
+                crate::widgets::alert(ui, err, "danger", false);
+            }
+            Some(Some(Ok(tables))) => {
+                let tables = tables.as_array().cloned().unwrap_or_default();
+                if tables.is_empty() {
+                    ui.weak("The database has no tables.");
+                }
+                ui.group(|ui| {
+                    for t in &tables {
+                        let table = t["table"].as_str().unwrap_or_default();
+                        ui.collapsing(table, false, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for c in t["columns"].as_array().into_iter().flatten() {
+                                    let column = c["name"].as_str().unwrap_or_default();
+                                    let r = ui.small_button(&format!("{column} {}", c["type"].as_str().unwrap_or_default()));
+                                    if r.clicked() {
+                                        ui.copy_text(column);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    /// Write with AI: a question, sent with the connection's tables, for the page's AI writing to draft the block.
+    fn query_ai_ui(&mut self, ui: &mut Ui, key: &str, connection: &str, sql: &str) {
+        let mut send = false;
+        let mut close = false;
+        ui.group(|ui| {
+            ui.label("What should the query find or change?");
+            let question = self.queries.question.entry(key.to_string()).or_default();
+            ui.text_edit(question, "Orders over 100 this week, newest first");
+            ui.horizontal(|ui| {
+                close = crate::widgets::button(ui, "Cancel", "secondary").clicked();
+                send = crate::widgets::button(ui, "Write the Query", "primary").clicked();
+            });
+        });
+        if close {
+            self.queries.question.remove(key);
+        }
+        if send && let Some(question) = self.queries.question.remove(key).filter(|q| !q.trim().is_empty()) {
+            let tables = self.queries.tables.get(connection).cloned().flatten().and_then(Result::ok).map(|t| t.to_string()).unwrap_or_default();
+            let more = format!("Rewrite only the taskproxy-query block whose query is:\n{sql}\nKeep its @ settings. Its tables and columns: {tables}. Write values the page gives as {{NAME}} without quotes; they're sent as parameters.");
+            self.write_page_with_ai_about(&format!("A query that finds: {question}"), &more);
+        }
+    }
+
+    /// Asks before a query that changes data: what it runs on, and in a protected environment its name typed.
+    fn asking_ui(&mut self, ui: &mut Ui, key: &str) {
+        let Some(mut asking) = self.queries.asking.clone().filter(|a| a.key == key) else { return };
+        let mut open = true;
+        let mut answer: Option<bool> = None;
+        ui.dialog(&mut open, "Run a Change", |ui| {
+            ui.label("This query changes data. It runs once you say so, and can't be undone here.");
+            if let Some(env) = &asking.protected {
+                crate::widgets::alert(ui, &format!("{env} is a protected environment. Type {env} to run it there."), "warning", false);
+                ui.text_edit(&mut asking.typed, env);
+            }
+            let ready = asking.protected.as_ref().is_none_or(|env| asking.typed.trim() == env);
+            let (back, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Run Change", "danger").enabled(ready)]);
+            if back {
+                answer = Some(false);
+            } else if pressed[0].clicked() && ready {
+                answer = Some(true);
+            }
+        });
+        match answer {
+            Some(true) => {
+                self.queries.asking = None;
+                self.run_query(&asking.key, &asking.code, true);
+            }
+            Some(false) => self.queries.asking = None,
+            None if !open => self.queries.asking = None,
+            None => self.queries.asking = Some(asking),
+        }
+    }
+
+    /// A block's results: running, why not, or a tab for each result with its table.
+    fn results_ui(&mut self, ui: &mut Ui, key: &str) {
+        let Some(shown) = self.queries.shown.get_mut(key) else { return };
+        if shown.busy {
+            ui.weak("Running…");
+            return;
+        }
+        let answer = match &shown.answer {
+            None => return,
+            Some(Err(err)) => {
+                crate::widgets::alert(ui, err, "danger", false);
+                return;
+            }
+            Some(Ok(answer)) => answer.clone(),
+        };
+        let sets = answer["sets"].as_array().cloned().unwrap_or_default();
+        ui.weak(&format!("{} in {}, {} ms", answer["connection"].as_str().unwrap_or_default(), answer["environment"].as_str().unwrap_or_default(), answer["ms"]));
+        if sets.len() > 1 {
+            let names: Vec<String> = sets.iter().enumerate().map(|(i, s)| format!("Result {} ({})", i + 1, s["rows"].as_array().map_or(0, Vec::len))).collect();
+            let shown_names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut tab = shown.tab.min(sets.len() - 1);
+            if ui.segmented(&mut tab, &shown_names).changed() {
+                (shown.tab, shown.page, shown.sort) = (tab, 0, None);
+            }
+        }
+        let Some(set) = sets.get(shown.tab.min(sets.len().saturating_sub(1))) else {
+            ui.weak("Nothing came back.");
+            return;
+        };
+        let columns = set["columns"].as_array().cloned().unwrap_or_default();
+        let rows = set["rows"].as_array().cloned().unwrap_or_default();
+        if columns.is_empty() {
+            let n = set["affected"].as_u64().unwrap_or(0);
+            crate::widgets::alert(ui, &format!("{n} row{} changed.", if n == 1 { "" } else { "s" }), "success", false);
+            return;
+        }
+        let mut copy = false;
+        let mut export = false;
+        ui.horizontal_wrapped(|ui| {
+            let more = if set["truncated"] == true { " (more were left out: say @rows to keep more)" } else { "" };
+            ui.weak(&format!("{} row{}{more}", rows.len(), if rows.len() == 1 { "" } else { "s" }));
+            copy = ui.small_button("Copy as CSV").clicked();
+            export = ui.small_button("Export CSV").clicked();
+        });
+        if copy {
+            ui.copy_text(csv(&columns, &rows));
+        }
+        if export {
+            let (text, app, title) = (csv(&columns, &rows), self.app.clone(), self.loaded.as_ref().map(|l| l.now.title.clone()).unwrap_or_default());
+            crate::ui::spawn_command(false, async move {
+                let headers = HashMap::from([(String::from("x-export-title"), super::bar::encode_component(&title)), (String::from("x-export-kind"), String::from("csv"))]);
+                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "export_save", Args::raw(text.into_bytes(), headers)).await;
+            });
+        }
+        // The rows, sorted as chosen, a page at a time
+        let order = match &shown.sort {
+            Some(sort) => match columns.iter().position(|c| c.as_str() == Some(sort.column.as_str())) {
+                Some(at) => sorted(&rows, at, sort.direction == fabric_ui::SortDirection::Descending),
+                None => (0..rows.len()).collect(),
+            },
+            None => (0..rows.len()).collect(),
+        };
+        let pages = rows.len().div_ceil(PAGE_ROWS).max(1);
+        shown.page = shown.page.min(pages - 1);
+        let start = shown.page * PAGE_ROWS;
+        let on_page: Vec<usize> = order.iter().skip(start).take(PAGE_ROWS).copied().collect();
+        let width = (ui.available_width() / columns.len().max(1) as f32).max(90.0);
+        let table_columns: Vec<fabric_ui::widgets::Column> = columns.iter().map(|c| {
+            let name = c.as_str().unwrap_or_default();
+            fabric_ui::widgets::Column::new(name, name, width)
+        }).collect();
+        let height = (on_page.len() as f32 + 1.0) * (ui.theme().row_height + 10.0) + 8.0;
+        let mut selection = fabric_ui::widgets::Selection::new();
+        ui.table(("query-rows", key), fabric_ui::widgets::ListOptions::new("Query results", on_page.len()).height(height.min(520.0)).not_selectable(), &table_columns, &mut shown.sort, &mut selection, |ui, cell| {
+            if let Some(v) = on_page.get(cell.row).and_then(|r| rows[*r].get(cell.column)) {
+                let text = cell_text(v);
+                if v.is_null() { ui.weak(&text) } else { ui.label(&text) };
+            }
+        });
+        if pages > 1 {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(shown.page > 0, |ui| ui.small_button("Previous rows")).clicked() {
+                    shown.page -= 1;
+                }
+                ui.weak(&format!("Rows {}–{} of {}", start + 1, (start + PAGE_ROWS).min(rows.len()), rows.len()));
+                if ui.add_enabled(shown.page + 1 < pages, |ui| ui.small_button("Next rows")).clicked() {
+                    shown.page += 1;
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_become_csv_quoted_where_they_need_to_be() {
+        let columns = vec![json!("id"), json!("note")];
+        let rows = vec![json!([1, "plain"]), json!([2, "a, \"b\"\nc"]), json!([null, null])];
+        assert_eq!(csv(&columns, &rows), "id,note\n1,plain\n2,\"a, \"\"b\"\"\nc\"\n,\n");
+    }
+
+    #[test]
+    fn rows_sort_by_a_column_numbers_as_numbers_nulls_last() {
+        let rows = vec![json!([10, "b"]), json!([9, null]), json!([100, "A"])];
+        assert_eq!(sorted(&rows, 0, false), vec![1, 0, 2]);
+        assert_eq!(sorted(&rows, 0, true), vec![2, 0, 1]);
+        assert_eq!(sorted(&rows, 1, false), vec![2, 0, 1], "case aside, null last");
+    }
+}

@@ -1,0 +1,52 @@
+{
+  "requirements": [
+    {
+      "tool": "rust",
+      "scripts": [
+        "PowerShell/Publish.ps1",
+        "PowerShell/RunNative.ps1",
+        "PowerShell/screenshots.ps1"
+      ]
+    },
+    {
+      "tool": "pwsh",
+      "scripts": [
+        "PowerShell/TestScripts.ps1"
+      ]
+    },
+    {
+      "tool": "node",
+      "scripts": [
+        "PowerShell/TestScripts.ps1"
+      ]
+    },
+    {
+      "name": "GTK 3 development files",
+      "command": "pkg-config",
+      "args": [
+        "--modversion",
+        "gtk+-3.0"
+      ],
+      "install": {
+        "linux": "https://www.gtk.org/docs/installations/linux/",
+        "macos": "https://www.gtk.org/docs/installations/macos/",
+        "windows": "https://www.gtk.org/docs/installations/windows/"
+      }
+    },
+    {
+      "name": "FFmpeg",
+      "command": "ffmpeg",
+      "args": [
+        "-version"
+      ],
+      "install": {
+        "linux": "https://ffmpeg.org/download.html",
+        "macos": "https://ffmpeg.org/download.html",
+        "windows": "https://ffmpeg.org/download.html"
+      },
+      "scripts": [
+        "PowerShell/Publish.ps1"
+      ]
+    }
+  ]
+}

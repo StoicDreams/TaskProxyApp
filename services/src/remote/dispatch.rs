@@ -197,6 +197,22 @@ pub(crate) fn require_script_file(
     script_file(app, project, path).map(|_| ())
 }
 
+/// Refuses a request that isn't one of the request blocks on the project's own pages: a browser sends only those.
+pub(crate) async fn require_request_block(app: &AppCtx, request: &str) -> Result<(), String> {
+    let root = PathBuf::from(lock(app.state::<CurrentProject>())?.path.clone());
+    let request = request.to_string();
+    let found = task::spawn_blocking(move || page_scripts::page_has_request_block(&root, &request)).await.map_err(|err| err.to_string())?;
+    if found { Ok(()) } else { Err(String::from("Only the requests on the project's own pages can be sent from here.")) }
+}
+
+/// Refuses a query that isn't one of the query blocks on the project's own pages: a browser runs only those.
+pub(crate) async fn require_query_block(app: &AppCtx, query: &str) -> Result<(), String> {
+    let root = PathBuf::from(lock(app.state::<CurrentProject>())?.path.clone());
+    let query = query.to_string();
+    let found = task::spawn_blocking(move || page_scripts::page_has_query_block(&root, &query)).await.map_err(|err| err.to_string())?;
+    if found { Ok(()) } else { Err(String::from("Only the queries on the project's own pages can be run from here.")) }
+}
+
 /// Refuses a script that isn't a block on one of the open project's pages.
 pub(crate) async fn require_page_block(app: &AppCtx, script: &str) -> Result<(), String> {
     let root = PathBuf::from(lock(app.state::<CurrentProject>())?.path.clone());
@@ -237,6 +253,11 @@ pub(crate) fn check_app_patch(app: &AppCtx, patch: &DataPatch) -> Result<(), Str
 }
 
 pub(crate) fn check_project_patch(app: &AppCtx, patch: &DataPatch) -> Result<(), String> {
+    // (The project's VPN is set up only on the desktop: where it connects and which ports it opens here)
+    let vpn = crate::services::vpn::SETTINGS_KEY;
+    if patch.set.contains_key(vpn) || patch.remove.iter().any(|removed| removed == vpn) {
+        return Err(String::from("Only the desktop can change the project's VPN."));
+    }
     if let Some(variables) = patch.fields.get("variables") {
         let after: Vec<String> =
             serde_json::from_value(variables.clone()).map_err(|err| err.to_string())?;
@@ -351,6 +372,8 @@ mod tests {
             "stop_process",
             "plugin_action",
             "ai_models_for_peers",
+            // It runs programs: each tool asked its version
+            "setup_check",
         ] {
             assert_eq!(level(name), Level::Work, "{}", name);
         }
@@ -430,10 +453,96 @@ mod tests {
         "logs_save_reports",
         "logs_index",
         "logs_find_file",
+        // The sizes of files in a repository's history.
+        "git_big_files",
+        // A project's agents and their jobs (steps have secrets masked), running, approving and stopping them.
+        "agents_list",
+        "agent_run",
+        "agent_approve",
+        "agent_stop",
+        // The tickets plugins list for linking a commit to: keys, titles and addresses, no values.
+        "tickets_list",
+        "ticket_log_time",
+        "ticket_moves",
+        // OpenAPI files' names, and request blocks made from one: the project's files, no values.
+        "openapi_files",
+        "openapi_import",
+        // Which of the project's pages name files changed since they were.
+        "docs_stale",
+        "docs_stale_changes",
+        "logs_plugin_sources",
+        // The header's Search (secret values masked before anything is searched).
+        "project_search",
+        // Agents saved and moved to the trash (files of the project).
+        "agents_save",
+        "agents_delete",
+        // A project's runbooks (its pages) and their records (files of the project).
+        "runbooks_list",
+        "runbook_record",
+        // A project's dependencies and their registries' versions, and updating one with its manager.
+        "dependencies_list",
+        "dependency_notes",
+        // A runbook step's message to the project's channel (secrets masked as it's sent; nothing returned).
+        "team_notify_send",
+        "dependency_update",
+        // A project's triggers (a file of the project), and running one as it would run on its own.
+        "triggers_status",
+        "triggers_save",
+        "trigger_run",
+        // A project's services (a file of the project), their states, starting and stopping them.
+        "project_services",
+        "project_services_save",
+        "project_services_start",
+        "project_services_stop",
+        // What a project needs (a file of the project), and whether this computer has it: no values, only "set".
+        "setup_list",
+        "setup_save",
+        "setup_check",
+        // Requirements AI proposes from the project's files: names, paths and reasons, secrets masked before sending.
+        "setup_suggest",
+        // The AI Guide: an answer, and proposals of names, paths, commands and reasons, secrets masked before sending.
+        "ai_guide_ask",
+        "project_services_guide",
+        "parts_guide",
+        "triggers_guide",
+        "agents_guide",
+        "logs_guide",
+        // A project's saved servers (a file of the project) and running their saved commands.
+        "servers_list",
+        "servers_save",
+        "server_run",
+        // A project's database connections (a file of the project: passwords only by their variables' names), a
+        // connection's tables, and what ran from a page.
+        "databases_list",
+        "databases_save",
+        "db_schema",
+        "db_query_log",
+        "database_files",
         // A project's parts (a file of the project) and the commits touching a part's code.
+        // The Tasks page's items: markdown kept in the project or on the computer, never a variable's value.
+        "tasks_list",
+        "tasks_get",
+        "tasks_save",
+        "tasks_new",
+        "tasks_delete",
+        "tasks_choose_solution",
+        "tasks_move",
+        "tasks_tag",
+        "tasks_quick_tags",
+        "tasks_set_quick_tags",
+        "tasks_story_preview",
+        "tasks_publish",
+        "tasks_stories",
+        "tasks_all_projects",
+        "tasks_import_preview",
+        "tasks_import",
         "parts_list",
         "parts_save",
         "parts_commits",
+        // What a code folder suggests for a part: paths and page titles only.
+        "parts_suggest",
+        // The project's files and folders, to choose from: paths only.
+        "project_paths",
         // Providers' names and models only.
         "ai_models_for_peers",
         "import_page_file",
@@ -460,10 +569,16 @@ mod tests {
         "logs_query_csv",
         "commit_jobs",
         "page_script_preview",
+        // A page's request: its preview masks secrets, and a browser's answer has every secret known masked.
+        "page_request_preview",
+        "page_request",
+        // A page's query: a browser's answer has every secret known masked.
+        "db_query",
         "get_git_changes",
         // Git Across Repos: statuses, branches, the files a project always leaves out, its Run Before Commit script and
         // the values chosen for its parameters (never a variable's), and each project's result.
         "repos_status",
+        "repos_branches",
         "repos_details",
         "repos_pull",
         "repos_push",
@@ -484,7 +599,7 @@ mod tests {
         "get_git_remote_status",
         "git_fetch",
         "list_processes",
-        "close_task_manager",
+        "close_processes",
         "plugin_list",
         "plugin_catalog",
         "plugin_render",
@@ -608,6 +723,29 @@ mod tests {
         // What runs while handling it knows where it came from.
         assert_eq!(with_origin(vec!["computer-a".into()], async { origin() }).await, vec![String::from("computer-a")]);
         assert!(origin().is_empty());
+    }
+
+    /// A preview of a script or request shows this computer a secret's ends; a browser sees none of it.
+    #[tokio::test]
+    async fn previews_show_a_browser_none_of_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        {
+            let mut project = app.state::<crate::datatypes::CurrentProject>().lock().unwrap();
+            project.id = String::from("p1");
+            project.path = dir.path().join("repo").to_string_lossy().into_owned();
+        }
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.insert(String::from("github_pat"), serde_json::json!("ghp_ABCDEFGHIJKLMNxy9"));
+        let caller = Caller { key: "browser".into(), name: "Firefox".into(), level: Level::View };
+        let script = dispatch(&app, &caller, "page_script_preview", serde_json::json!({ "script": "$github_pat = ''\nWrite-Host $github_pat" }), &[]).await.unwrap();
+        let request = dispatch(&app, &caller, "page_request_preview", serde_json::json!({ "request": "GET https://x.example/{github_pat}" }), &[]).await.unwrap();
+        for shown in [&script, &request] {
+            let text = shown.as_str().unwrap();
+            assert!(!text.contains("ghp") && !text.contains("xy9") && text.contains("***"), "{text}");
+        }
+        // This computer's own screen still sees the hint
+        let here = crate::commands::from_window(&app, "taskproxy", "page_request_preview", crate::commands::Args::new(serde_json::json!({ "request": "GET https://x.example/{github_pat}" })).unwrap()).await.unwrap();
+        assert!(here.as_str().unwrap().contains("ghp***xy9"), "{here}");
     }
 
     #[test]

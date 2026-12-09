@@ -41,6 +41,9 @@ pub struct LogSettings {
     pub sources: Vec<LogSource>,
     pub filters: Vec<SavedFilter>,
     pub watches: Vec<String>,
+    /// The runbook (a page's route) each watched pattern offers on the alert it raises.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub runbooks: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,6 +53,8 @@ pub enum SourceKind {
     File,
     Folder,
     Ssh,
+    /// A log a plugin reads from its service (spec 0.1.7's `logSources`): `plugin`'s log `path`.
+    Plugin,
 }
 
 /// Where a log is.
@@ -69,6 +74,8 @@ pub struct LogSource {
     /// The key file's path, `{VARIABLES}` filled from the project's and global values; empty for the user's agent
     /// and their own SSH settings.
     pub key: String,
+    /// The plugin reading it, for a plugin's log.
+    pub plugin: String,
     /// The log format its entries are read with (`log_reports`; empty: plain text).
     pub format: String,
     /// Read into the index for searches and reports while its project is open.
@@ -106,6 +113,8 @@ struct Follower {
     status: Mutex<String>,
     asked: Mutex<Option<Instant>>,
     stop: std::sync::atomic::AtomicBool,
+    /// The untrusted project's folder it was started to read only inside (`kept_within`), or None when trusted.
+    within: Option<PathBuf>,
 }
 
 impl Follower {
@@ -153,7 +162,7 @@ pub(crate) fn root(app: &AppCtx) -> Result<PathBuf, String> {
 }
 
 /// `text` with each `{NAME}` of `values` (their names any case) filled with its value.
-fn fill(text: &str, values: &[(String, Value)]) -> String {
+pub(crate) fn fill(text: &str, values: &[(String, Value)]) -> String {
     let mut out = text.to_string();
     for (name, value) in values {
         let value = match value {
@@ -161,9 +170,14 @@ fn fill(text: &str, values: &[(String, Value)]) -> String {
             Value::Null => continue,
             other => other.to_string(),
         };
+        // (Every place it's named, read on past each value put in, so a value naming it is left as it is)
         let token = format!("{{{name}}}");
-        if let Some(at) = out.to_lowercase().find(&token.to_lowercase()) {
+        let mut from = 0;
+        while let Some(at) = (from..=out.len().saturating_sub(token.len()))
+            .find(|&i| out.is_char_boundary(i) && out.len() >= i + token.len() && out.as_bytes()[i..i + token.len()].eq_ignore_ascii_case(token.as_bytes()))
+        {
             out.replace_range(at..at + token.len(), &value);
+            from = at + value.len();
         }
     }
     out
@@ -180,50 +194,85 @@ pub fn log_settings(app: &AppCtx) -> Result<LogSettings, String> {
 }
 
 /// Saves the open project's log settings: each source named and with somewhere to read, ids unique.
+/// From a browser, a source reading outside the project must be one already saved, unchanged: a browser reads only
+/// the project's files, and could otherwise point a source at any file of this computer's, or any server.
+pub fn save_log_settings_from(app: &AppCtx, settings: LogSettings, browser: bool) -> Result<(), String> {
+    if browser {
+        let root = root(app)?;
+        let home = crate::os::of(app).home();
+        let saved = log_settings(app)?;
+        if let Some(source) = settings.sources.iter().find(|s| reaches_outside(&root, home.as_deref(), s) && !saved.sources.contains(s)) {
+            return Err(format!("{} reads from outside the project: it can only be set up on the computer itself.", source.name));
+        }
+    }
+    save_log_settings(app, settings)
+}
+
 pub fn save_log_settings(app: &AppCtx, settings: LogSettings) -> Result<(), String> {
     let mut ids = std::collections::HashSet::new();
     for source in &settings.sources {
         if source.id.trim().is_empty() || !ids.insert(source.id.clone()) {
             return Err(String::from("Each log source needs an id of its own."));
         }
-        if source.name.trim().is_empty() {
-            return Err(String::from("Each log source needs a name."));
-        }
-        if source.path.trim().is_empty() {
-            return Err(format!("{} needs a path.", source.name));
-        }
-        if source.kind == SourceKind::Ssh && !valid_host(&source.host) {
-            return Err(format!("{} needs a server: a host name or address.", source.name));
-        }
-        if source.kind == SourceKind::Ssh && !source.user.is_empty() && !source.user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-            return Err(format!("{}'s user name can only have letters, digits, '.', '_' and '-'.", source.name));
-        }
+        check_source(source)?;
     }
     let file = root(app)?.join(SETTINGS_FILE);
     let text = serde_json::to_string_pretty(&settings).map_err(|err| err.to_string())? + "\n";
     crate::common::write_atomic(&file, text.as_bytes()).map_err(|err| format!("{SETTINGS_FILE} can't be saved: {err}"))
 }
 
+/// One source as saving checks it: named, with somewhere to read, its plugin, server and user name as they must be.
+pub(crate) fn check_source(source: &LogSource) -> Result<(), String> {
+    if source.name.trim().is_empty() {
+        return Err(String::from("Each log source needs a name."));
+    }
+    if source.path.trim().is_empty() {
+        return Err(format!("{} needs a path.", source.name));
+    }
+    if source.kind == SourceKind::Plugin && source.plugin.trim().is_empty() {
+        return Err(format!("{} needs the plugin reading it.", source.name));
+    }
+    if source.kind == SourceKind::Ssh && !valid_host(&source.host) {
+        return Err(format!("{} needs a server: a host name or address.", source.name));
+    }
+    if source.kind == SourceKind::Ssh && !source.user.is_empty() && !source.user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        return Err(format!("{}'s user name can only have letters, digits, '.', '_' and '-'.", source.name));
+    }
+    Ok(())
+}
+
 /// A server's name as ssh takes it: letters, digits, `.`, `-`, `:` (IPv6), never starting with `-` (an option).
-fn valid_host(host: &str) -> bool {
+pub(crate) fn valid_host(host: &str) -> bool {
     !host.is_empty() && !host.starts_with('-') && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c))
 }
 
-/// Starts following `source` of the open project, unless it's followed already.
+/// Starts following `source` of the open project, unless it's followed already as the project's trust says now: one
+/// followed before the project's trust changed starts again (an untrusted project's reads only inside it).
 pub fn logs_follow(app: &AppCtx, source: String) -> Result<(), String> {
     let root = root(app)?;
     let settings = log_settings(app)?;
     let source = settings.sources.into_iter().find(|s| s.id == source).ok_or_else(|| String::from("That log source isn't in this project's sources."))?;
+    let within = kept_within(app, &root);
     let key = (root.to_string_lossy().to_string(), source.id.clone());
     let state = app.state::<LogsState>();
     let mut followed = state.0.lock().map_err(|_| String::from("The logs are busy."))?;
+    if within.is_some() && reaches_outside(&root, crate::os::of(app).home().as_deref(), &source) {
+        // (Followed while the project was trusted: it stops now)
+        if let Some(follower) = followed.remove(&key) {
+            follower.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Err(String::from(OUTSIDE_UNTRUSTED));
+    }
     if let Some(follower) = followed.get(&key)
         && !follower.stopped()
     {
-        *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        return Ok(());
+        if follower.within == within {
+            *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            return Ok(());
+        }
+        follower.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let follower = Arc::new(Follower::default());
+    let follower = Arc::new(Follower { within: within.clone(), ..Default::default() });
     *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     follower.set_status("Starting…");
     followed.insert(key, follower.clone());
@@ -232,7 +281,11 @@ pub fn logs_follow(app: &AppCtx, source: String) -> Result<(), String> {
         SourceKind::File | SourceKind::Folder => {
             let home = crate::os::of(app).home();
             // (A thread of its own, never the runtime's: closing the app never waits for a log to stop)
-            spawn_named("log", move || follow_local(&follower, &root, home.as_deref(), &source));
+            spawn_named("log", move || follow_local(&follower, &root, home.as_deref(), &source, within.as_deref()));
+        }
+        SourceKind::Plugin => {
+            let app = app.clone();
+            spawn_named("log-plugin", move || follow_plugin(&follower, &app, &source));
         }
         SourceKind::Ssh => {
             let spec = ssh_spec(app, &source, &format!("tail -n 500 -F -- {}", quoted(source.path.trim())))?;
@@ -284,6 +337,27 @@ pub(crate) fn local_path(root: &Path, home: Option<&Path>, path: &str) -> PathBu
     if path.is_absolute() { path.to_path_buf() } else { root.join(path) }
 }
 
+/// Whether `source` reads from outside the project: a server over ssh, or a path out of its folder (absolute, `~/`,
+/// `..`, or through a link). An untrusted project's files may name such a source, so it's read only once the project
+/// is trusted, and a browser can't add one.
+pub(crate) fn reaches_outside(root: &Path, home: Option<&Path>, source: &LogSource) -> bool {
+    matches!(source.kind, SourceKind::Ssh | SourceKind::Plugin) || !stays_within(root, &local_path(root, home, &source.path))
+}
+
+/// Whether `path`, links followed as far as it exists, is in `root`'s folder.
+pub(crate) fn stays_within(root: &Path, path: &Path) -> bool {
+    crate::common::real_relative(root, path).is_some()
+}
+
+/// The open project's root, when its log sources may read only inside it (it isn't trusted).
+pub(crate) fn kept_within(app: &AppCtx, root: &Path) -> Option<PathBuf> {
+    let trusted = app.state::<crate::datatypes::SharedAppData>().lock().is_ok_and(|global| super::page_scripts::is_trusted(&global.data, &root.to_string_lossy()));
+    (!trusted).then(|| root.to_path_buf())
+}
+
+/// Why an untrusted project's `source` isn't read.
+pub(crate) const OUTSIDE_UNTRUSTED: &str = "This source reads from outside the project: trust the project to read it.";
+
 /// Whether `name` matches `pattern`, `*` and `?` as wildcards, case aside.
 pub fn matches(pattern: &str, name: &str) -> bool {
     fn go(p: &[char], n: &[char]) -> bool {
@@ -331,7 +405,8 @@ pub(crate) fn matching(dir: &Path, pattern: &str) -> Vec<PathBuf> {
 }
 
 /// Follows a file or a folder's newest file of this computer until stopped.
-fn follow_local(f: &Follower, root: &Path, home: Option<&Path>, source: &LogSource) {
+/// `within`: an untrusted project's folder, which every file read must be in, links followed.
+fn follow_local(f: &Follower, root: &Path, home: Option<&Path>, source: &LogSource, within: Option<&Path>) {
     let path = local_path(root, home, &source.path);
     // The file followed, how far it's been read, and a line not ended yet
     let mut current: Option<(PathBuf, u64)> = None;
@@ -341,7 +416,8 @@ fn follow_local(f: &Follower, root: &Path, home: Option<&Path>, source: &LogSour
         let target = match source.kind {
             SourceKind::Folder => newest(&path, &source.pattern),
             _ => path.is_file().then(|| path.clone()),
-        };
+        }
+        .filter(|file| within.is_none_or(|w| stays_within(w, file)));
         match target {
             None => {
                 let why = match source.kind {
@@ -438,6 +514,34 @@ pub(crate) fn ssh_spec(app: &AppCtx, source: &LogSource, command: &str) -> Resul
     Ok(spec.args(["--".to_string(), target, command.to_string()]).piped_out().piped_err().own_group().end_on_drop())
 }
 
+/// How often a plugin's log is asked for its new lines (it asks its service, over the network); quick in tests.
+#[cfg(not(test))]
+pub(crate) const PLUGIN_EVERY: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub(crate) const PLUGIN_EVERY: Duration = Duration::from_millis(20);
+
+/// Follows a plugin's log: its recent lines, then what's new every `PLUGIN_EVERY`, until stopped.
+fn follow_plugin(f: &Follower, app: &AppCtx, source: &LogSource) {
+    let mut cursor = String::new();
+    f.set_status(format!("Reading {} through {}.", source.path, source.plugin));
+    while !f.stopped() {
+        match crate::app::block_on(crate::plugins::commands::log_lines_in(app, &source.plugin, source.path.trim(), &cursor)) {
+            Ok((lines, next)) => {
+                for line in lines {
+                    f.push(&line, false);
+                }
+                cursor = next;
+                f.set_status(format!("Following {} through {}.", source.path, source.plugin));
+            }
+            Err(err) => f.set_status(format!("{} couldn't be read: {err}", source.path)),
+        }
+        let asked = Instant::now();
+        while !f.stopped() && asked.elapsed() < PLUGIN_EVERY {
+            std::thread::sleep(EVERY);
+        }
+    }
+}
+
 /// Follows a file on a server through ssh until stopped, or ssh ends.
 fn follow_ssh(f: &Follower, os: &dyn crate::os::Os, spec: &crate::os::Spec, source: &LogSource) {
     let mut started = match os.start_blocking(spec) {
@@ -482,8 +586,12 @@ fn follow_ssh(f: &Follower, os: &dyn crate::os::Os, spec: &crate::os::Spec, sour
     }
 }
 
+// The AI Guide: suggesting log sources
+pub mod guide;
+pub use guide::logs_guide;
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn project(dir: &Path) -> AppCtx {
@@ -492,6 +600,94 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
         app
+    }
+
+    /// Trusts the open project, as its own sources outside it need.
+    pub(crate) fn trust(app: &AppCtx) {
+        let root = root(app).unwrap().to_string_lossy().into_owned();
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), serde_json::json!([root]));
+    }
+
+    /// An untrusted project's sources never reach outside it: a server, a path out of its folder, or a link from in
+    /// it to a file outside; trusted, they do. A browser can't add such a source, or change one.
+    #[test]
+    fn an_untrusted_projects_sources_stay_in_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = root(&app).unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "the key\n").unwrap();
+        std::fs::write(root.join("app.log"), "fine\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("linked.log")).unwrap();
+        let source = |id: &str, kind: SourceKind, path: String| LogSource { id: id.to_string(), name: id.to_string(), kind, host: String::from("web1"), path, ..Default::default() };
+        let sources = vec![
+            source("ssh", SourceKind::Ssh, String::from("/var/log/a")),
+            source("abs", SourceKind::File, dir.path().join("secret.txt").to_string_lossy().into_owned()),
+            source("up", SourceKind::File, String::from("../secret.txt")),
+            source("linked", SourceKind::File, String::from("linked.log")),
+            source("in", SourceKind::File, String::from("app.log")),
+        ];
+        save_log_settings(&app, LogSettings { sources: sources.clone(), ..Default::default() }).unwrap();
+        for id in ["ssh", "abs", "up"] {
+            assert_eq!(logs_follow(&app, id.to_string()), Err(String::from(OUTSIDE_UNTRUSTED)), "{id}");
+        }
+        #[cfg(unix)]
+        assert_eq!(logs_follow(&app, String::from("linked")), Err(String::from(OUTSIDE_UNTRUSTED)));
+        logs_follow(&app, String::from("in")).unwrap();
+        assert_eq!(lines_until(&app, "in", |l| !l.is_empty()), vec![String::from("fine")]);
+        // A browser keeps what's saved, but adds or changes no source outside
+        save_log_settings_from(&app, LogSettings { sources: sources.clone(), ..Default::default() }, true).unwrap();
+        let mut changed = sources.clone();
+        changed[1].path = String::from("/etc/shadow");
+        assert!(save_log_settings_from(&app, LogSettings { sources: changed, ..Default::default() }, true).unwrap_err().contains("outside the project"));
+        trust(&app);
+        logs_follow(&app, String::from("up")).unwrap();
+        assert_eq!(lines_until(&app, "up", |l| !l.is_empty()), vec![String::from("the key")]);
+    }
+
+    /// A source followed before the project's trust changed is followed again as its trust says now: trusting lets
+    /// it read a link out of the project that appeared while it was kept inside, untrusting keeps it inside again
+    /// (and stops one reaching outside altogether).
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_source_starts_again_when_the_projects_trust_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = root(&app).unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "the key\n").unwrap();
+        let source = |id: &str, path: &str| LogSource { id: id.to_string(), name: id.to_string(), kind: SourceKind::File, path: path.to_string(), ..Default::default() };
+        let sources = vec![source("current", "current.log"), source("up", "../secret.txt")];
+        save_log_settings(&app, LogSettings { sources, ..Default::default() }).unwrap();
+        let follower_within = |id: &str| {
+            let key = (root.to_string_lossy().to_string(), id.to_string());
+            app.state::<LogsState>().0.lock().unwrap().get(&key).map(|f| f.within.clone())
+        };
+        // Untrusted, while the file isn't there yet: kept inside, so the link that then appears isn't read
+        logs_follow(&app, String::from("current")).unwrap();
+        assert_eq!(follower_within("current"), Some(Some(root.clone())));
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("current.log")).unwrap();
+        // Trusted: followed again, and the link is read
+        trust(&app);
+        logs_follow(&app, String::from("current")).unwrap();
+        assert_eq!(follower_within("current"), Some(None));
+        assert_eq!(lines_until(&app, "current", |l| !l.is_empty()), vec![String::from("the key")]);
+        logs_follow(&app, String::from("up")).unwrap();
+        assert_eq!(lines_until(&app, "up", |l| !l.is_empty()), vec![String::from("the key")]);
+        // Untrusted again: what reaches outside now stops
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.remove("app-trusted-projects");
+        assert_eq!(logs_follow(&app, String::from("current")), Err(String::from(OUTSIDE_UNTRUSTED)));
+        assert_eq!(logs_follow(&app, String::from("up")), Err(String::from(OUTSIDE_UNTRUSTED)));
+        for id in ["current", "up"] {
+            assert_eq!(logs_lines(&app, id.to_string(), 0).unwrap()["following"], serde_json::json!(false), "{id}");
+        }
+        // Trusted, then untrusted while the file isn't there: followed again kept inside
+        std::fs::remove_file(root.join("current.log")).unwrap();
+        trust(&app);
+        logs_follow(&app, String::from("current")).unwrap();
+        assert_eq!(follower_within("current"), Some(None));
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.remove("app-trusted-projects");
+        logs_follow(&app, String::from("current")).unwrap();
+        assert_eq!(follower_within("current"), Some(Some(root.clone())));
     }
 
     /// Lines of `source` after `since`, waited for until `done` says they're all there.
@@ -505,6 +701,59 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A plugin's log (spec 0.1.7's `logSources`): its sources listed, its recent lines then those after the cursor
+    /// it gave followed, once the project is trusted.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_plugins_log_is_followed_from_its_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/plugins/test/plugin.json")).unwrap();
+        manifest["id"] = serde_json::json!("cloud");
+        manifest["contributes"] = serde_json::json!(["logSources"]);
+        let asked = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let heard = asked.clone();
+        crate::plugins::commands::show_plugins(
+            &app,
+            vec![manifest],
+            Box::new(|_, _, _| serde_json::Value::Null),
+            Box::new(move |_, request| {
+                if request.get("logSources").is_some() {
+                    return serde_json::json!([{ "id": "web-prod", "name": "Web (production)" }]);
+                }
+                let input = request["logLines"].clone();
+                heard.lock().unwrap().push(input.clone());
+                match input["cursor"].as_str() {
+                    Some("") => serde_json::json!({ "lines": ["2026-12-08 ERROR first", "2026-12-08 INFO second"], "cursor": "c1" }),
+                    Some("c1") => serde_json::json!({ "lines": ["2026-12-08 INFO third"], "cursor": "c2" }),
+                    _ => serde_json::json!({ "lines": [], "cursor": "c2" }),
+                }
+            }),
+            Box::new(|_| Vec::new()),
+            serde_json::json!([]),
+        )
+        .unwrap();
+        let listed = crate::app::block_on(crate::plugins::commands::plugin_log_sources(app.clone())).unwrap();
+        assert_eq!(listed, vec![serde_json::json!({ "plugin": "cloud", "pluginName": "Test Plugin", "id": "web-prod", "name": "Web (production)" })]);
+        let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Plugin, plugin: String::from("cloud"), path: String::from("web-prod"), ..Default::default() };
+        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        assert_eq!(logs_follow(&app, String::from("web")), Err(String::from(OUTSIDE_UNTRUSTED)), "a service's log waits for trust");
+        trust(&app);
+        logs_follow(&app, String::from("web")).unwrap();
+        let lines = lines_until(&app, "web", |l| l.len() >= 3);
+        assert_eq!(lines, vec!["2026-12-08 ERROR first", "2026-12-08 INFO second", "2026-12-08 INFO third"]);
+        assert_eq!(asked.lock().unwrap()[1], serde_json::json!({ "source": "web-prod", "cursor": "c1" }));
+        logs_stop(&app, String::from("web")).unwrap();
+    }
+
+    #[test]
+    fn every_place_a_value_is_named_is_filled_any_case() {
+        let values = vec![(String::from("Env"), serde_json::json!("prod")), (String::from("loop"), serde_json::json!("{LOOP}"))];
+        assert_eq!(fill("~/.ssh/{env}/{ENV}.pem é {Env}", &values), "~/.ssh/prod/prod.pem é prod");
+        assert_eq!(fill("{loop}-{loop}", &values), "{LOOP}-{LOOP}");
+        assert_eq!(fill("{", &values), "{");
     }
 
     #[test]
@@ -521,7 +770,7 @@ mod tests {
         let app = project(dir.path());
         assert_eq!(log_settings(&app).unwrap(), LogSettings::default(), "none saved yet");
         let source = LogSource { id: String::from("api"), name: String::from("API"), path: String::from("logs/api.log"), ..Default::default() };
-        let settings = LogSettings { sources: vec![source.clone()], filters: vec![SavedFilter { name: String::from("Errors"), level: String::from("error"), ..Default::default() }], watches: vec![String::from("Exception")] };
+        let settings = LogSettings { sources: vec![source.clone()], filters: vec![SavedFilter { name: String::from("Errors"), level: String::from("error"), ..Default::default() }], watches: vec![String::from("Exception")], runbooks: [(String::from("Exception"), String::from("/runbook-page"))].into() };
         save_log_settings(&app, settings.clone()).unwrap();
         assert!(dir.path().join("repo").join(SETTINGS_FILE).is_file());
         assert_eq!(log_settings(&app).unwrap(), settings);
@@ -587,6 +836,7 @@ mod tests {
         });
         let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("web1.example.com"), user: String::from("deploy"), port: Some(2222), path: String::from("/var/log/app's.log"), key: String::from("~/.ssh/deploy"), ..Default::default() };
         save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        trust(&app);
         logs_follow(&app, String::from("web")).unwrap();
         let lines = lines_until(&app, "web", |l| l.len() >= 2);
         assert!(lines.contains(&String::from("from the server")) && lines.contains(&String::from("ssh: Warning: added host")), "{lines:?}");

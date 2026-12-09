@@ -192,24 +192,26 @@ pub fn save_accessibility(app: &AppCtx, key: &str, value: Value) {
 pub fn accessibility_ui(ui: &mut Ui, app: &AppCtx) {
     let saved = taskproxy::shell_view::app_value(app, "app-accessibility");
     let now = accessibility(&saved);
-    ui.heading("Text size");
+    crate::layout::screen_header(ui, "Accessibility", Some("Kept for you on this computer, for every project."), &[]);
+    // Text size, Reset at the right of its title while it's changed
+    let changed = (now.text_scale - 1.0).abs() > 0.001;
+    let reset: Vec<crate::widgets::Action> = if changed { vec![crate::widgets::Action::new("Reset", "")] } else { Vec::new() };
+    if crate::layout::section_header(ui, "Text Size", &reset).first().is_some_and(|r| r.clicked()) {
+        save_accessibility(app, "textSize", json!(100));
+    }
     ui.horizontal(|ui| {
         let mut size = now.text_scale * 100.0;
-        // (The slider fills the row, as large a target as there's room for, leaving the value and Reset theirs)
+        // (The slider fills the row, as large a target as there's room for, leaving the value its own)
         let theme = ui.theme().clone();
         let value_w = ui.layout_text("160%", theme.text_size, None).size.x;
-        let reset_w = ui.layout_text("Reset", theme.small_text_size, None).size.x + theme.button_padding.x * 1.25;
-        let width = ui.available_width() - value_w - reset_w - theme.item_spacing.x * 2.0 - 2.0;
+        let width = ui.available_width() - value_w - theme.item_spacing.x - 2.0;
         if ui.range_slider(&mut size, 80.0..=160.0, 5.0, width, "Text size").changed() {
             save_accessibility(app, "textSize", json!(size.round()));
         }
         ui.label(&format!("{}%", (now.text_scale * 100.0).round()));
-        if ui.small_button("Reset").clicked() {
-            save_accessibility(app, "textSize", json!(100));
-        }
     });
     ui.label("The quick brown fox jumps over the lazy dog.");
-    ui.heading("More");
+    crate::layout::section(ui, "More", None, |_| {});
     for (key, label, about, on) in [
         (
             "reduceMotion",
@@ -376,6 +378,7 @@ fn scheme_ui<'e>(ui: &mut Ui, label: &str, entries: &[&'e ThemeEntry], is_chosen
 pub fn theme_ui(ui: &mut Ui, app: &AppCtx, category: &mut usize, kept: &mut crate::kept_tab::KeptTab) {
     let chosen = taskproxy::shell_view::app_value(app, "session-theme").as_str().unwrap_or_default().to_string();
     let names: Vec<&str> = Category::ALL.iter().map(|c| c.name()).collect();
+    crate::layout::screen_header(ui, "Theme", Some("The app's colours, for every project. Choose one, then adjust its colours if you like."), &[]);
     kept.tabs(ui, app, category, &names);
     let Some(shown) = Category::ALL.get(*category).copied() else {
         return;
@@ -406,9 +409,11 @@ fn colors_ui(ui: &mut Ui, app: &AppCtx, chosen: &str) {
     let theme_now = ui.theme().clone();
     let em = theme_now.text_size;
     let between = (em * 0.75 - theme_now.item_spacing.y).max(0.0);
-    ui.add_space(em * 1.5 - theme_now.item_spacing.y);
-    bold(ui, "Adjust colors");
-    ui.add_space(between);
+    // Adjust Colors, with Reset at the right of its title while any are changed
+    let adjusted_now = taskproxy::shell_view::app_value(app, COLORS_KEY)[chosen].as_object().is_some_and(|o| !o.is_empty());
+    let reset_text = format!("Reset {name} colors");
+    let reset: Vec<crate::widgets::Action> = if adjusted_now { vec![crate::widgets::Action::icon(&reset_text, "refresh", "")] } else { Vec::new() };
+    let reset_clicked = crate::layout::section_header(ui, "Adjust Colors", &reset).first().is_some_and(|r| r.clicked());
     ui.wrapped_label(&format!("Changes apply to the {name} theme. Text on each color switches between white and black to stay readable."));
     let mut all = taskproxy::shell_view::app_value(app, COLORS_KEY);
     if !all.is_object() {
@@ -441,17 +446,11 @@ fn colors_ui(ui: &mut Ui, app: &AppCtx, chosen: &str) {
             changed = true;
         }
     }
-    if adjusted.as_object().is_some_and(|o| !o.is_empty()) {
-        ui.add_space(between);
-        // (Across the row, as Web UI's is)
-        let style = crate::widgets::button_style(ui, "secondary");
-        let w = ui.available_width();
-        if ui.button_with(&format!("Reset {name} colors"), &style, Some(w)).clicked() {
-            if let Some(o) = all.as_object_mut() {
-                o.remove(chosen);
-            }
-            changed = true;
+    if reset_clicked {
+        if let Some(o) = all.as_object_mut() {
+            o.remove(chosen);
         }
+        changed = true;
     }
     if changed {
         save(app, COLORS_KEY, all);

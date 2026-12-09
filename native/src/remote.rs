@@ -1,4 +1,4 @@
-//! Settings' Remote Connections tab, as the web one is (`remote-connections.js`): turning it on under this computer's
+//! Remote Connections, in the Account panel while signed in (`account.rs`), as the web Settings tab was (`remote-connections.js`): turning it on under this computer's
 //! name (and off), keeping the computer awake while it's on, the browsers waiting to be approved (approved only when
 //! their code matches the one on their screen), those refused, those approved (what each may do, Disconnect,
 //! Remove), and what browsers did. A notice the services send goes to the alerts.
@@ -52,6 +52,8 @@ pub struct Remote {
     log: Option<Vec<Value>>,
     pub note: Option<(String, &'static str)>,
     pub confirm_remove: Option<String>,
+    /// A computer of Your Computers being asked about before it's forgotten, by its id.
+    pub confirm_forget: Option<String>,
     /// Notices the services sent, for the shell's alerts.
     pub notices: Vec<(String, String)>,
     /// The account's other computers (`peer_list`), and whether they were asked for.
@@ -135,6 +137,7 @@ impl Remote {
             log: None,
             note: None,
             confirm_remove: None,
+            confirm_forget: None,
             notices: Vec::new(),
             peers: None,
             peers_asked: false,
@@ -213,7 +216,8 @@ impl Remote {
                 }
                 Incoming::PeerNote(text, variant) => self.peer_note = Some((text, variant)),
                 Incoming::Log(entries) => self.log = Some(entries),
-                Incoming::Note(text, variant) => self.note = Some((text, variant)),
+                Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
+                Incoming::Note(..) => {}
                 Incoming::Changed(notice) => {
                     if let Some(notice) = notice {
                         self.notices.push(notice);
@@ -303,7 +307,7 @@ impl Remote {
             self.apply("remote_settings", json!({ "settings": { "keepAwake": keep == 0 } }));
         }
         // Waiting
-        ui.heading("Waiting for Approval");
+        crate::layout::section_header(ui, "Waiting for Approval", &[]);
         let waiting = status["waiting"].as_array().cloned().unwrap_or_default();
         if waiting.is_empty() {
             ui.wrapped_label(if enabled { "No browser is waiting. A new browser shows here when it tries to connect from www.taskproxy.com." } else { "No browser is waiting." });
@@ -314,7 +318,7 @@ impl Remote {
                 ui.small(&format!("Asked {}.", when(browser["asked"].as_i64())));
                 let key = browser["key"].clone();
                 // (Refuse at the left edge, Approve at the right)
-                let (refuse, approve) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Refuse", "danger"), &[crate::widgets::Action::new("Approve", "success")]);
+                let (refuse, approve) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Refuse", ""), &[crate::widgets::Action::new("Approve", "success")]);
                 if approve[0].clicked() {
                     self.apply("remote_browser_approve", json!({ "key": key }));
                 }
@@ -326,21 +330,21 @@ impl Remote {
         // Refused
         let refused = status["refused"].as_array().cloned().unwrap_or_default();
         if !refused.is_empty() {
-            ui.heading("Refused");
+            crate::layout::section_header(ui, "Refused", &[]);
             ui.wrapped_label("A refused browser can't ask again for 10 minutes, unless you allow it to.");
             for browser in &refused {
                 self.title_ui(ui, browser, "");
                 ui.small(&format!("Refused {}.", when(browser["refused"].as_i64())));
-                if crate::widgets::button(ui, "Allow to Ask Again", "info").clicked() {
+                if ui.push_id(browser["key"].as_str().unwrap_or_default(), |ui| crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::new("Allow to Ask Again", "")]).1[0].clicked()) {
                     self.apply("remote_browser_allow", json!({ "key": browser["key"] }));
                 }
             }
         }
         // Approved
-        ui.heading("Approved Browsers");
+        crate::layout::section_header(ui, "Approved Browsers", &[]);
         let approved = status["approved"].as_array().cloned().unwrap_or_default();
         if approved.is_empty() {
-            ui.wrapped_label("No browser is approved.");
+            ui.wrapped_label("No browser is approved. A browser you approve above shows here, with what it may do.");
         }
         for browser in &approved {
             let key = browser["key"].as_str().unwrap_or_default().to_string();
@@ -361,32 +365,37 @@ impl Remote {
             if ui.push_id(&key, |ui| crate::widgets::select(ui, "What it may do", &mut level, &labels)).changed() {
                 self.apply("remote_browser_level", json!({ "key": key, "level": LEVELS[level].0 }));
             }
-            ui.horizontal(|ui| {
-                if connected && crate::widgets::button(ui, "Disconnect", "warning").clicked() {
-                    self.apply("remote_browser_disconnect", json!({ "key": key }));
-                }
-                if crate::widgets::button(ui, "Remove", "danger").clicked() {
-                    self.confirm_remove = Some(key.clone());
-                }
-            });
+            // Its actions at the right: Disconnect while connected, and Remove last, asking first
+            let mut actions = Vec::new();
+            if connected {
+                actions.push(crate::widgets::Action::icon("Disconnect", "power", ""));
+            }
+            actions.push(crate::widgets::Action::icon("Remove", "trash", ""));
+            let pressed = ui.push_id(("approved", &key), |ui| crate::widgets::action_row(ui, |_| {}, &actions).1);
+            if connected && pressed[0].clicked() {
+                self.apply("remote_browser_disconnect", json!({ "key": key }));
+            }
+            if pressed.last().is_some_and(|r| r.clicked()) {
+                self.confirm_remove = Some(key.clone());
+            }
             if self.confirm_remove.as_deref() == Some(key.as_str()) {
-                crate::widgets::alert(ui, &format!("Remove {} ({})? It is disconnected now. It can't connect again until it is approved again.", browser["name"].as_str().unwrap_or_default(), browser["code"].as_str().unwrap_or_default()), "danger", false);
-                let (cancel, remove) = crate::widgets::action_row(ui, |ui| ui.button("Cancel"), &[crate::widgets::Action::new("Remove", "danger")]);
-                if cancel.clicked() {
-                    self.confirm_remove = None;
-                }
-                if remove[0].clicked() {
-                    self.confirm_remove = None;
+                let mut open = true;
+                let message = format!("Remove {} ({})? It is disconnected now. It can't connect again until it is approved again.", browser["name"].as_str().unwrap_or_default(), browser["code"].as_str().unwrap_or_default());
+                let answer = ui.confirm_dialog(&mut open, "Remove Browser", &message, "Remove", "Cancel");
+                if answer == Some(true) {
                     self.apply("remote_browser_remove", json!({ "key": key }));
+                }
+                if answer.is_some() || !open {
+                    self.confirm_remove = None;
                 }
             }
         }
         self.your_computers_ui(ui, enabled);
         self.sync.settings_ui(ui);
         // Activity
-        ui.heading("Activity");
+        let show = crate::layout::section_header(ui, "Activity", &[crate::widgets::Action::icon("Show Activity", "list", "")]);
         ui.wrapped_label("Every command a browser sends is logged here, without what it sent.");
-        if crate::widgets::icon_button(ui, "list", "Show Activity", "info").clicked() {
+        if show[0].clicked() {
             self.call("remote_log", json!({}), |r| Some(match r {
                 Ok(v) => Incoming::Log(v.as_array().cloned().unwrap_or_default()),
                 Err(err) => Incoming::Note(err, "danger"),
@@ -414,7 +423,8 @@ impl Remote {
 
     /// Your Computers: the account's other computers, connected to from here.
     fn your_computers_ui(&mut self, ui: &mut Ui, enabled: bool) {
-        ui.heading("Your Computers");
+        let refresh: Vec<crate::widgets::Action> = if enabled { vec![crate::widgets::Action::icon("Refresh", "refresh", "")] } else { Vec::new() };
+        let refreshed = crate::layout::section_header(ui, "Your Computers", &refresh).first().is_some_and(|r| r.clicked());
         if !enabled {
             ui.wrapped_label("Turn on Remote Connections to connect to your other computers running Task Proxy, signed in to the same Stoic Dreams account.");
             return;
@@ -465,7 +475,23 @@ impl Remote {
                 let (left_clicked, right) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, left, "secondary"), &right);
                 if left_clicked.clicked() {
                     self.peer_note = None;
-                    self.peer_act(if left == "Forget" { "peer_forget" } else { "peer_disconnect" }, &id);
+                    // (Forgetting a computer asks first, as every removal does)
+                    if left == "Forget" {
+                        self.confirm_forget = Some(id.clone());
+                    } else {
+                        self.peer_act("peer_disconnect", &id);
+                    }
+                }
+                if self.confirm_forget.as_deref() == Some(id.as_str()) {
+                    let mut open = true;
+                    let message = format!("Forget {name}? This computer no longer remembers its key, and connecting to it again asks it to approve this one again.");
+                    let answer = ui.confirm_dialog(&mut open, "Forget Computer", &message, "Forget", "Cancel");
+                    if answer == Some(true) {
+                        self.peer_act("peer_forget", &id);
+                    }
+                    if answer.is_some() || !open {
+                        self.confirm_forget = None;
+                    }
                 }
                 if right.first().is_some_and(|r| r.clicked()) {
                     self.peer_note = None;
@@ -477,7 +503,7 @@ impl Remote {
                 }
             });
         }
-        if crate::widgets::icon_button(ui, "refresh", "Refresh", "info").clicked() {
+        if refreshed {
             self.peer_note = None;
             self.load_peers();
         }
@@ -532,6 +558,30 @@ mod tests {
         assert!(choice.width() < 500.0, "the choice beside its label: {choice:?}");
     }
 
+    /// An approved browser's Remove is the last of its actions, and asks in a dialog first.
+    #[test]
+    fn removing_an_approved_browser_asks_in_a_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let remote = std::rc::Rc::new(std::cell::RefCell::new(Remote::new(app, Arc::new(|| {}))));
+        {
+            let mut r = remote.borrow_mut();
+            r.asked = true;
+            r.status = Some(json!({ "enabled": true, "name": "Desk", "keepAwake": true, "waiting": [],
+                "approved": [{ "key": "k1", "name": "Phone", "code": "ABC-123", "connected": true, "level": "view" }] }));
+        }
+        let drawn = remote.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(fabric_ui::vec2(900.0, 2000.0)).step();
+        let (disconnect, remove) = (harness.get(fabric_ui::Role::Button, "Disconnect").rect, harness.get(fabric_ui::Role::Button, "Remove").rect);
+        assert!(remove.min.x > disconnect.max.x, "Remove last: {disconnect:?} {remove:?}");
+        harness.click(fabric_ui::Role::Button, "Remove").steps(2);
+        harness.get(fabric_ui::Role::AlertDialog, "Remove Browser");
+        harness.click(fabric_ui::Role::Button, "Cancel").steps(2);
+        assert!(harness.query(fabric_ui::Role::AlertDialog, "Remove Browser").is_none());
+        assert!(remote.borrow().confirm_remove.is_none());
+    }
+
     /// Steps the harness until `done`, as commands answer through the app's runtime.
     async fn until(harness: &mut fabric_ui::Harness<'_>, mut done: impl FnMut(&fabric_ui::Harness<'_>) -> bool) {
         for _ in 0..400 {
@@ -569,6 +619,17 @@ mod tests {
         harness.step();
         assert!(harness.query(fabric_ui::Role::Button, "Cancel").is_some());
         assert!(harness.get_label("Approve it on Studio only when the code it shows is this computer's: ABC-DEF").rect.width() > 0.0);
+        // Forgetting it asks first (it went at once): Cancel keeps it
+        remote.borrow_mut().peers = Some(json!({ "code": "ABC-DEF", "computers": [{ "desktopId": "d1", "name": "Studio", "active": true, "state": "off" }] }));
+        harness.step();
+        harness.click(fabric_ui::Role::Button, "Forget");
+        harness.pass_time(1.0).steps(2);
+        assert!(harness.get_label("Forget Studio? This computer no longer remembers its key, and connecting to it again asks it to approve this one again.").rect.width() > 0.0);
+        assert_eq!(remote.borrow().confirm_forget.as_deref(), Some("d1"));
+        harness.click(fabric_ui::Role::Button, "Cancel");
+        harness.pass_time(1.0).steps(2);
+        assert!(remote.borrow().confirm_forget.is_none());
+        assert!(harness.query(fabric_ui::Role::Button, "Forget").is_some(), "still remembered");
     }
 
     #[test]

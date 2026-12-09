@@ -137,8 +137,8 @@ const fn keyed(key: &'static str, title: &'static str, name: &'static str, about
 
 pub const PRESETS: &[Preset] = &[
     base("claude", "subscription", "Claude Code, with a Claude subscription", "Claude Code", "Uses the Claude Pro or Max plan you already have, through Claude Code on this computer. No API key, and nothing extra to pay.", "command", &[
-        run("Install Claude Code, the command-line tool your Claude plan works with. Run installs it, on any Linux, macOS, or Windows, and you can watch it in the Terminal Manager.", Cmd::Os("bash -c 'curl -fsSL https://claude.ai/install.sh | bash'", "irm https://claude.ai/install.ps1 | iex"), Some("https://code.claude.com/docs/en/setup"), "Install Claude Code"),
-        run("Sign in, and again whenever a draft says Claude Code's sign-in has ended. Run starts Claude Code in the Terminal Manager: answer what it asks there, and type /login if it says \"Not logged in\". Sign in with your Claude account in the browser it opens, then type /exit.", Cmd::Bin("claude"), None, "Sign in to Claude Code"),
+        run("Install Claude Code, the command-line tool your Claude plan works with. Run installs it, on any Linux, macOS, or Windows, and you can watch it in Terminals.", Cmd::Os("bash -c 'curl -fsSL https://claude.ai/install.sh | bash'", "irm https://claude.ai/install.ps1 | iex"), Some("https://code.claude.com/docs/en/setup"), "Install Claude Code"),
+        run("Sign in, and again whenever a draft says Claude Code's sign-in has ended. Run starts Claude Code in Terminals: answer what it asks there, and type /login if it says \"Not logged in\". Sign in with your Claude account in the browser it opens, then type /exit.", Cmd::Bin("claude"), None, "Sign in to Claude Code"),
         CHOOSE_MODELS,
     ]),
     Preset {
@@ -146,8 +146,8 @@ pub const PRESETS: &[Preset] = &[
         models: &[("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-6.2-astra", "GPT-6.2 Astra"), ("gpt-6.1-terra", "GPT-6.1 Terra")],
         models_help: Some("Sol is for everyday writing, Astra the most capable, and Terra the fastest. Add any model Codex offers."),
         ..base("codex", "subscription", "Codex, with a ChatGPT plan", "Codex", "Uses the ChatGPT Plus, Pro, Business, or Enterprise plan you already have, through OpenAI's Codex on this computer. No API key, and nothing extra to pay. It can read files in the project to understand what changed, and what it reads is sent to OpenAI, but it can never change them from here.", "command", &[
-            run("Install Codex. Run installs it, on Linux, macOS, or Windows, and you can watch it in the Terminal Manager.", Cmd::Os("$env:CODEX_NON_INTERACTIVE = '1'\ncurl -fsSL https://chatgpt.com/codex/install.sh | sh", "$env:CODEX_NON_INTERACTIVE = '1'\nirm https://chatgpt.com/codex/install.ps1 | iex"), Some("https://learn.chatgpt.com/docs/auth"), "Install Codex"),
-            run("Sign in once. Run starts Codex's sign-in in the Terminal Manager: choose Sign in with ChatGPT in the browser it opens.", Cmd::Bin("codex login"), None, "Sign in to Codex"),
+            run("Install Codex. Run installs it, on Linux, macOS, or Windows, and you can watch it in Terminals.", Cmd::Os("$env:CODEX_NON_INTERACTIVE = '1'\ncurl -fsSL https://chatgpt.com/codex/install.sh | sh", "$env:CODEX_NON_INTERACTIVE = '1'\nirm https://chatgpt.com/codex/install.ps1 | iex"), Some("https://learn.chatgpt.com/docs/auth"), "Install Codex"),
+            run("Sign in once. Run starts Codex's sign-in in Terminals: choose Sign in with ChatGPT in the browser it opens.", Cmd::Bin("codex login"), None, "Sign in to Codex"),
             CHOOSE_MODELS,
         ])
     },
@@ -156,8 +156,8 @@ pub const PRESETS: &[Preset] = &[
         models: &[("auto", "Copilot chooses"), ("claude-sonnet-4.5", "Claude Sonnet 4.5"), ("gpt-5.3-codex", "GPT-5.3 Codex")],
         models_help: Some("Copilot chooses picks a model for each request. Type /model in the Copilot CLI to see the others your plan has, and add them here."),
         ..base("copilot", "subscription", "GitHub Copilot, with a Copilot plan", "GitHub Copilot", "Uses the GitHub Copilot plan you already have, through the Copilot CLI on this computer. No API key, and each request counts toward your plan's requests. It can read files in the project, and what it reads is sent to GitHub, but it can only use its tools that read.", "command", &[
-            run("Install the Copilot CLI. Run installs it, on Linux, macOS, or Windows, and you can watch it in the Terminal Manager.", Cmd::Os("curl -fsSL https://gh.io/copilot-install | bash", "winget install GitHub.Copilot"), Some("https://docs.github.com/en/copilot/how-tos/copilot-cli"), "Install the Copilot CLI"),
-            run("Sign in once. Run starts the sign-in in the Terminal Manager: follow it in the browser it opens.", Cmd::Bin("copilot login"), None, "Sign in to GitHub Copilot"),
+            run("Install the Copilot CLI. Run installs it, on Linux, macOS, or Windows, and you can watch it in Terminals.", Cmd::Os("curl -fsSL https://gh.io/copilot-install | bash", "winget install GitHub.Copilot"), Some("https://docs.github.com/en/copilot/how-tos/copilot-cli"), "Install the Copilot CLI"),
+            run("Sign in once. Run starts the sign-in in Terminals: follow it in the browser it opens.", Cmd::Bin("copilot login"), None, "Sign in to GitHub Copilot"),
             CHOOSE_MODELS,
         ])
     },
@@ -167,8 +167,8 @@ pub const PRESETS: &[Preset] = &[
         models_help: Some("Add any model your Cursor plan has, by the name Cursor uses for it."),
         windows_max_chars: Some(28000),
         ..base("cursor", "subscription", "Cursor, with a Cursor plan", "Cursor", "Uses the Cursor plan you already have, through Cursor's command-line agent on this computer. It runs in Cursor's Ask mode, which reads the project without changing it, and what it reads is sent to Cursor. It does load the project's own Cursor rules.", "command", &[
-            run("Install Cursor's command line. Run installs it, on Linux, macOS, or Windows, and you can watch it in the Terminal Manager.", Cmd::Os("curl https://cursor.com/install -fsS | bash", "irm 'https://cursor.com/install?win32=true' | iex"), Some("https://cursor.com/docs/cli/overview"), "Install Cursor's command line"),
-            run("Sign in once. Run starts the sign-in in the Terminal Manager: follow it in the browser it opens.", Cmd::Bin("agent login"), None, "Sign in to Cursor"),
+            run("Install Cursor's command line. Run installs it, on Linux, macOS, or Windows, and you can watch it in Terminals.", Cmd::Os("curl https://cursor.com/install -fsS | bash", "irm 'https://cursor.com/install?win32=true' | iex"), Some("https://cursor.com/docs/cli/overview"), "Install Cursor's command line"),
+            run("Sign in once. Run starts the sign-in in Terminals: follow it in the browser it opens.", Cmd::Bin("agent login"), None, "Sign in to Cursor"),
             CHOOSE_MODELS,
         ])
     },
@@ -177,8 +177,8 @@ pub const PRESETS: &[Preset] = &[
         models: &[("qwen3-coder-plus", "Qwen3 Coder Plus"), ("qwen3.8-max", "Qwen3.8 Max")],
         models_help: Some("Add any model your Qwen plan has."),
         ..base("qwen", "subscription", "Qwen Code, with a Qwen plan", "Qwen Code", "Uses your Qwen account through Qwen Code on this computer. It runs in plan mode, which can read the project but never change it or run commands, and what it reads is sent to Qwen.", "command", &[
-            run("Install Qwen Code. Run installs it, on Linux, macOS, or Windows, and you can watch it in the Terminal Manager.", Cmd::Os("curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash", "irm https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1 | iex"), Some("https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/"), "Install Qwen Code"),
-            run("Sign in once. Run starts Qwen Code in the Terminal Manager: type /auth, choose your Qwen account, sign in in the browser it opens, then type /quit.", Cmd::Bin("qwen"), None, "Sign in to Qwen Code"),
+            run("Install Qwen Code. Run installs it, on Linux, macOS, or Windows, and you can watch it in Terminals.", Cmd::Os("curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash", "irm https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1 | iex"), Some("https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/"), "Install Qwen Code"),
+            run("Sign in once. Run starts Qwen Code in Terminals: type /auth, choose your Qwen account, sign in in the browser it opens, then type /quit.", Cmd::Bin("qwen"), None, "Sign in to Qwen Code"),
             CHOOSE_MODELS,
         ])
     },
@@ -186,7 +186,7 @@ pub const PRESETS: &[Preset] = &[
         port: Some(11434),
         ..base("ollama", "local", "Ollama, free models on your computer", "Ollama", "Runs open models such as Llama, Qwen, and Gemma on your own computer, so nothing you send leaves it. Free, but slower than the paid services unless you have a strong graphics card.", "openAi", &[
             site("Install Ollama.", "https://ollama.com/download"),
-            Step { text: "Download a model. qwen2.5-coder is good with code, or type the name of any model in Ollama's library. Run downloads it in the Terminal Manager.", cmd: Cmd::Pull, url: Some("https://ollama.com/library"), name: "Download an Ollama model", input: Some(("Model", "qwen2.5-coder")) },
+            Step { text: "Download a model. qwen2.5-coder is good with code, or type the name of any model in Ollama's library. Run downloads it in Terminals.", cmd: Cmd::Pull, url: Some("https://ollama.com/library"), name: "Download an Ollama model", input: Some(("Model", "qwen2.5-coder")) },
             say("Save, and the models you have downloaded are listed below. Then Test."),
         ])
     },
@@ -237,7 +237,7 @@ pub const PRESETS: &[Preset] = &[
         models_help: Some("Gemini models start with google/, and Claude models with claude-. Claude models must be turned on in Model Garden first."),
         ..base("vertex", "cloud", "Google Vertex AI", "Vertex AI", "Gemini and Claude models in your company's Google Cloud project, signed in with the Google Cloud CLI. What you send stays within your company's Google Cloud agreement.", "vertex", &[
             site("Install the Google Cloud CLI.", "https://cloud.google.com/sdk/docs/install"),
-            run("Sign in once. Run starts the sign-in in the Terminal Manager: follow it in the browser it opens. Task Proxy then gets a new access token from it each hour.", Cmd::Text("gcloud auth login"), None, "Sign in to Google Cloud"),
+            run("Sign in once. Run starts the sign-in in Terminals: follow it in the browser it opens. Task Proxy then gets a new access token from it each hour.", Cmd::Text("gcloud auth login"), None, "Sign in to Google Cloud"),
             say("Type the project ID and location below, choose the models you want, then Save and Test."),
         ])
     },
@@ -246,7 +246,7 @@ pub const PRESETS: &[Preset] = &[
         say("Save, and its models are listed below. Then Test."),
     ]),
     base("computer", "advanced", "A provider on another of your computers", "", "Writes with an AI provider set up on another of your computers running Task Proxy, such as its Ollama, through Remote Connections. What's sent goes to that computer, which asks its own provider; its keys never leave it.", "computer", &[
-        say("Connect to the computer in Settings, under Remote Connections, Your Computers. It must let this computer Work there."),
+        say("Connect to the computer in Tools, Account, under Remote Connections, Your Computers. It must let this computer Work there."),
         say("Choose the computer and its provider below, then Save. Its models are listed, and you can Test."),
     ]),
     base("command", "advanced", "Another command (advanced)", "", "Any program that reads a request and prints its answer, such as another AI tool's command line or your own script.", "command", &[

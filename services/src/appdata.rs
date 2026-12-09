@@ -368,6 +368,28 @@ pub(crate) async fn get_data_from_local_storage(
     result.map_err(|err| format!("Task failed: {}", err))?
 }
 
+/// Reads and decrypts an encrypted file now, on this thread (the computer's task items, `tasks::encrypted`): None when
+/// there's none yet. A file the key can't read is an error, and is never written over (`write_encrypted_now` moves it
+/// aside first).
+pub(crate) fn read_encrypted_now(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{:?} can't be read: {}", path, e)),
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let passphrase = get_passphrase()?;
+    decrypt_bytes(passphrase.expose_secret(), &bytes).map(Some).map_err(|err| format!("{} ({:?})", err, path))
+}
+
+/// Encrypts and writes a file now, on this thread, as the other `.enc` files are written.
+pub(crate) fn write_encrypted_now(path: &Path, plain: &[u8]) -> Result<(), String> {
+    let passphrase = get_passphrase()?;
+    store_encrypted(path, passphrase.expose_secret(), plain)
+}
+
 async fn get_app_data_path(app_handle: &AppCtx, file_name: &str) -> Result<PathBuf, String> {
     Ok(app_data_dir(app_handle)?.join(file_name))
 }

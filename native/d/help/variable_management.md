@@ -1,42 +1,44 @@
-## Variable Management Help
+---
+title: "Variable Management Help"
+subtitle: ""
+---
 
-<webui-tabs theme="info" transition-timing="200">
-    <webui-button slot="tabs">Variable Scopes</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        Variables in Task Proxy are prioritized by scope to allow local overrides of broader settings. When a variable is requested, Task Proxy checks in this order:
-        1. **Page Scope**: Variables defined only for the currently active page. Highest priority.
-        2. **Project Scope**: Variables defined for this project. Their names and defaults are saved in `.taskproxy`, and the values you enter stay encrypted on your computer.
-        3. **Global Scope**: Variables saved in the app's secure local storage, persisting across all projects. Useful for personal secrets (like API keys or PATs).
-        </webui-page-segment>
-    </webui-content>
-    
-    <webui-button slot="tabs">Environments</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        - **Switching**: Use the Environment dropdown in the Project tab to swap between different variable sets (e.g., `dev`, `prod`).
-        - **Managing**: Click **Manage** to rename existing environments, delete them, or create new ones.
-        - **Storage**: Each environment's values are encrypted and kept on your computer, so they are not committed. Variable names, types, and default values are saved to `.taskproxy/Variables.json`, which is committed with your project.
-        </webui-page-segment>
-    </webui-content>
+<!-- tabs -->
+<!-- tab: Variable Scopes -->
 
-    <webui-button slot="tabs">Sync</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        - **Your computers**: Global and project variables can sync with your other computers running Task Proxy, approved for sync in Settings, under **Remote Connections**. Values go only directly between your computers while they're connected, never through Stoic Dreams' servers, and browsers never get them.
-        - **Choosing what syncs**: Each variable's sync button (the arrows in its row) switches it on or off; it's off until you switch it on. **Sync every global variable** (or project variable) switches a whole scope on, and a variable switched off then is left out. Hover over the button to see whether it syncs, and when it last changed on another computer.
-        - **Projects**: A project is matched on your computers by its git remote, not its folder. A project with no remote, or one whose remote differs, can be linked by hand to the same project on another computer. Each environment's values sync to the same environment there.
-        - **Changes**: A change reaches your computers that are connected at once. One that was off catches up the next time it's connected to any of your computers that has the change. Clearing or deleting a variable syncs too.
-        - **Both changed**: When a variable changed on two computers before they synced, both values are kept, and each computer uses its own until you choose one with its **Keep** button. The value you keep reaches the others.
-        </webui-page-segment>
-    </webui-content>
+Variables in Task Proxy are prioritized by scope to allow local overrides of broader settings. When a variable is requested, Task Proxy checks in this order:
+1. **Page Scope**: Variables used by the page shown, with the values set for it. Highest priority.
+2. **Project Scope**: Variables defined for this project. Their names and defaults are saved in `.taskproxy`, and the values you enter stay encrypted on your computer.
+3. **Global Scope**: Variables saved in the app's secure local storage, persisting across all projects. Useful for personal secrets (like API keys or PATs).
 
-    <webui-button slot="tabs">Using Variables</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        - **In Scripts**: Task Proxy automatically injects your variable values into PowerShell scripts when executing them. Define them as standard PowerShell variables (e.g., `$MyVariable`).
-        - **In Pages**: Use all-caps snake case wrapped in curly braces (e.g., `{MY_VARIABLE}`) to inject a variable directly into your custom page markdown.
-        - **Variable Toggles**: Use the "Enabled" toggles at the top of the manager to quickly test scripts or pages without Page, Project, or Global variables interfering.
-        </webui-page-segment>
-    </webui-content>
-</webui-tabs>
+The Variable Manager has a tab for each scope: **Page**, **Project** and **Global**. The one you were on is kept for each project.
+
+<!-- tab: Environments -->
+
+- **Switching**: The active environment shows in the header, in its colour, while a project is open: choose another there, or with the **Environment:** dropdown on the Project tab, to swap between variable sets (e.g., `dev`, `prod`).
+- **Managing**: Click **Manage Environments** beside it. Its dialog renames environments (**Save …** each new name), deletes one (**Delete …**, asked first), and adds new ones (**New Environment Name**, then **Add Environment**). **Done** closes it.
+- **Colours**: Under **Manage Environments**, choose each environment's colour for the header. Until you do, one named for production (`prod`, `production`, `live`) is red, staging and testing amber, and the rest blue.
+- **Protected**: Tick **Protected** for an environment where mistakes matter. While it's active, a page's script or request, a favorite, and the project's own script files (from Terminals, Files or Parts) ask first, naming it, before they run; a browser or another computer is refused until it's confirmed there. The Git Controller's **Run Before Commit**, Git Across Repos' scripts and commits, starting the project's **Services**, a **Servers** command, and an agent's script (even one it may run alone) ask too, naming each project's protected environment. A page script, request or Git Across Repos command that looks like it deletes data (removing files, dropping or emptying tables, a `DELETE` request, `git reset --hard` or a force push, deleting cloud resources) asks for the environment's name to be typed before **Yes, in …** (naming it). Commands typed into a terminal, and Task Proxy's own setup steps, don't ask.
+- **Websites' data**: Under **Manage Environments**, choose whether websites in this project's pages keep their sign-ins and data **Apart for each environment** or **Shared by every environment**.
+- **.env files**: Under **Manage Environments**, choose one of the project's `.env` files and an environment (**Into environment**), and **Import** reads its values into it, defining any name the project doesn't have yet (secret when its name says so, as `API_TOKEN`). **Save … as .env** (named for the active environment) writes the active environment as a `.env` file where you choose, never into the project, so its secrets aren't committed.
+- **Comparing**: **Compare Environments** lists every project variable in each environment, secrets hidden, and warns when one is missing somewhere or a secret has the same value in two. **Hide Comparison** closes it.
+- **Storage**: Each environment's values are encrypted and kept on your computer, so they are not committed. Variable names, types, and default values are saved to `.taskproxy/Variables.json`, which is committed with your project.
+
+<!-- tab: Sync -->
+
+- **Your computers**: Global and project variables can sync with your other computers running Task Proxy, approved for sync in Tools, **Account**, under **Remote Connections**. Values go only directly between your computers while they're connected, never through Stoic Dreams' servers, and browsers never get them.
+- **Choosing what syncs**: Each variable's sync button (the arrows in its row) switches it on or off; it's off until you switch it on. **Sync every global variable with your computers** (or **Sync every project variable with your computers**) switches a whole scope on, and a variable switched off then is left out. Hover over the button to see whether it syncs, and when it last changed on another computer.
+- **Projects**: A project is matched on your computers by its git remote, not its folder. A project with no remote, or one whose remote differs, can be linked by hand: choose it in **Same project on another computer** and **Link** (**Unlink** undoes it). Each environment's values sync to the same environment there.
+- **Changes**: A change reaches your computers that are connected at once. One that was off catches up the next time it's connected to any of your computers that has the change. Clearing or deleting a variable syncs too.
+- **Both changed**: When a variable changed on two computers before they synced, both values are kept, and each computer uses its own until you choose one with its **Keep** button. The value you keep reaches the others.
+
+<!-- tab: Using Variables -->
+
+- **In Scripts**: Task Proxy automatically injects your variable values into PowerShell scripts when executing them. Define them as standard PowerShell variables (e.g., `$MyVariable`).
+- **In Pages**: Use all-caps snake case wrapped in curly braces (e.g., `{MY_VARIABLE}`) to inject a variable directly into your custom page markdown.
+- **Adding Variables**: Click **Add Variable** at the top right (on the Project and Global tabs) and type its key, or choose one of the names offered in the dialog, then **Add Variable**. **Add …** below the tabs adds one of those names at once: the names the open page uses and the other scope has (the Global tab's from the page and project, the Project tab's from the page and global) that this scope doesn't have yet.
+- **Values**: Values show masked until you click into one to edit it. Each row's buttons copy a page value to the **Project** or **Global** scope, or a project value to Global, **Clear Value**, **Copy Value to Clipboard**, and last **Delete Variable** (**Clear Value** and **Delete Variable** ask first).
+- **Favorites**: A favorite script's parameter read **From data** takes its value from a variable chosen in its list (the project's and global ones), or from a key typed; left on its own name, it reads the variable named as the parameter.
+- **Variable Toggles**: Use the **Enabled** chips (**Page**, **Project**, **Global**) under the title to quickly test scripts or pages without Page, Project, or Global variables interfering.
+
+<!-- /tabs -->

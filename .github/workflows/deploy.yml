@@ -6,7 +6,7 @@ on:
       - main
 
 env:
-  VERSION: 0.4.6
+  VERSION: 0.4.8
 
 jobs:
   test:
@@ -35,6 +35,9 @@ jobs:
         # The end-to-end tests (e2e/, taskproxy-e2e) check the real computer and run only on a developer's, from
         # PowerShell/Publish.ps1: every cargo command here names its package, so they never run here.
         run: cargo test -p taskproxy --lib
+      - name: run the task items' tests
+        # The built-in Tasks' store (items/, taskproxy-items): pure, files in temporary folders.
+        run: cargo test -p taskproxy-items
       - name: run the native app's tests
         # Unit tests only, without the isolated web views (`web-view`, off by default), so the test binary loads no
         # WebKit; the computer, PowerShell, git, decoders, the GPU and fonts are stand-ins. What they stand in for is

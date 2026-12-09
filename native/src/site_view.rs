@@ -93,7 +93,7 @@ pub fn block_settings(code: &str) -> HashMap<String, String> {
 /// The data folder a project's sites keep their data in: one per project, and per environment unless the project's
 /// `_siteDataShared` is on.
 pub fn data_name(app: &taskproxy::app::AppCtx) -> String {
-    let project = taskproxy::shell_view::open_project(app).map(|p| p.path).unwrap_or_default();
+    let project = taskproxy::shell_view::open_project_path(app).unwrap_or_default();
     let shared = taskproxy::shell_view::project_value(app, "_siteDataShared").is_some_and(|(_, v)| v == true);
     let environment = if shared { String::from("shared") } else { taskproxy::shell_view::project_value(app, "_activeEnvironment").and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_else(|| String::from("default")) };
     format!("{}/{}", folder_safe(&project), folder_safe(&environment))
@@ -120,6 +120,9 @@ pub fn data_folder(data_dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// The most events kept for web views no screen has taken yet.
+const MOST_WAITING: usize = 200;
+
 /// The sites a screen shows: their chrome's state, the web views wanted this frame, and what was asked of them.
 #[derive(Default)]
 pub struct Sites {
@@ -133,8 +136,21 @@ pub struct Sites {
 }
 
 impl Sites {
+    /// What this screen's web views did. Every page in the page area's panes tells its websites' events to one place
+    /// (the window gives each web view one when it's made), so each takes only its own, by key, leaving the others'
+    /// (at most `MOST_WAITING` of them) for theirs.
     fn take_events(&mut self) {
-        let events = self.events.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
+        let states = &self.states;
+        let events = self
+            .events
+            .lock()
+            .map(|mut e| {
+                let (mine, mut others): (Vec<_>, Vec<_>) = std::mem::take(&mut *e).into_iter().partition(|(key, _)| states.contains_key(key));
+                others.drain(..others.len().saturating_sub(MOST_WAITING));
+                *e = others;
+                mine
+            })
+            .unwrap_or_default();
         for (key, event) in events {
             let state = self.states.entry(key).or_default();
             match event {
@@ -292,7 +308,30 @@ pub fn builder<'a>(context: &'a mut wry::WebContext, key: &str, content: &Conten
     });
     match content {
         Content::Url(url) => builder.with_url(if allowed(url) { url.as_str() } else { "about:blank" }),
-        Content::Html(html) => builder.with_javascript_disabled().with_html(html.as_str()),
+        Content::Html(html) => builder.with_javascript_disabled().with_html(sealed_html(html)),
+    }
+}
+
+/// The rules an HTML preview is shown under: nothing loaded from anywhere but itself (`data:` pictures, fonts and
+/// styles), so previewing a project's file never asks the web, or this computer's own servers and the network's.
+#[cfg_attr(not(feature = "web-view"), allow(dead_code))]
+pub const PREVIEW_POLICY: &str = "default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline' data:; media-src data:";
+
+/// `html` with [`PREVIEW_POLICY`] before anything else in it but a leading doctype (a policy in a page's `<meta>`
+/// holds only from where it's read, so nothing that could load may come first: a `<head>` found by its text can sit
+/// in a comment or after the body's content). A `<meta>` first makes the parser start the head with it.
+#[cfg_attr(not(feature = "web-view"), allow(dead_code))]
+pub fn sealed_html(html: &str) -> String {
+    let meta = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{PREVIEW_POLICY}\">");
+    let lead = html.len() - html.trim_start().len();
+    let rest = &html[lead..];
+    let doctype = rest.get(..9).is_some_and(|start| start.eq_ignore_ascii_case("<!doctype"));
+    match rest.find('>').filter(|_| doctype) {
+        Some(end) => {
+            let at = lead + end + 1;
+            format!("{}{meta}{}", &html[..at], &html[at..])
+        }
+        None => format!("{meta}{html}"),
     }
 }
 
@@ -419,6 +458,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_html_preview_loads_nothing_from_elsewhere() {
+        let meta = "<meta http-equiv=\"Content-Security-Policy\"";
+        let sealed = sealed_html("<!DOCTYPE html><HTML><Head lang=\"en\"><title>x</title></head><body><img src=\"http://192.168.1.1/a.png\"></body></HTML>");
+        assert!(sealed.starts_with(&format!("<!DOCTYPE html>{meta}")), "after the doctype only: {sealed}");
+        assert!(sealed.contains("default-src 'none'"));
+        let bare = sealed_html("<header>x</header><p>hi</p><link rel=stylesheet href=https://example.com/a.css>");
+        assert!(bare.starts_with(meta), "{bare}");
+    }
+
+    /// A `<head>` in a comment, or after content that has already opened the body, never gets the policy put after
+    /// what could load: it always comes first.
+    #[test]
+    fn an_html_previews_policy_comes_before_anything_that_could_load() {
+        let meta = "<meta http-equiv=\"Content-Security-Policy\"";
+        let commented = sealed_html("<!--<head>--><img src=\"http://192.168.1.1/a.png\">");
+        assert!(commented.starts_with(meta), "{commented}");
+        let body_first = sealed_html("<img src=\"http://192.168.1.1/a.png\"><head><title>x</title></head>");
+        assert!(body_first.starts_with(meta), "{body_first}");
+        let doctype_then_comment = sealed_html("\n<!doctype html>\n<!--<head>--><img src=x>");
+        assert!(doctype_then_comment.starts_with(&format!("\n<!doctype html>{meta}")), "{doctype_then_comment}");
+    }
+
+    #[test]
     fn on_a_browsers_screen_a_website_is_a_note_and_no_web_view() {
         std::thread::spawn(|| {
             crate::remote_screens::testing_mark_remote();
@@ -500,5 +562,18 @@ mod tests {
         harness.step();
         assert!(sites.borrow_mut().take().0.is_empty());
     }
-}
 
+    /// Two pages in panes side by side tell their websites' events to one place: each takes only its own.
+    #[test]
+    fn sites_sharing_one_place_for_events_take_only_their_own() {
+        let (mut a, mut b) = (Sites::default(), Sites::default());
+        b.events = a.events.clone();
+        a.states.insert(String::from("a#0"), SiteState::default());
+        b.states.insert(String::from("b#0"), SiteState::default());
+        a.events.lock().unwrap().extend([(String::from("b#0"), SiteEvent::Title(String::from("B"))), (String::from("a#0"), SiteEvent::Title(String::from("A")))]);
+        a.take_events();
+        b.take_events();
+        assert_eq!((a.states["a#0"].title.as_str(), b.states["b#0"].title.as_str()), ("A", "B"));
+        assert!(a.events.lock().unwrap().is_empty());
+    }
+}

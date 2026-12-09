@@ -1,26 +1,35 @@
-<webui-tabs theme="info" transition-timing="200">
-    <webui-button slot="tabs">Nav Manager</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        - **Organizing Pages**: Click **Add Page** to create a new custom page layout, or **Add Folder** to organize your pages hierarchically. You can also right-click a page or folder in the navigation to add, rename, move or delete pages there, or use **New Page** at the bottom of the navigation.
-        - **Editing Navigation**: Select a page or folder in the preview list to rename it or change its icon using the integrated Icon Search component.
-        - **Reordering**: Drag and drop items in the navigation list to reorder them or nest pages inside folders. From the keyboard, select a page with Tab and press {key:list.moveUp} or {key:list.moveDown} to move it.
-        - **Deleting Pages**: **Delete** on a page asks whether to remove only its link, or to delete the page too. A page deleted has its file moved to the system's trash when you save.
-        - **Committing Changes**: Click **Save** or press {key:save} to apply the new navigation structure, or **Cancel** to revert any unsaved drag-and-drop operations.
-        </webui-page-segment>
-    </webui-content>
+---
+title: "Documentation & Navigation Help"
+subtitle: ""
+---
 
-    <webui-button slot="tabs">Page Editor</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        - **Segments**: Custom pages are made of segments. Click **Add** to add one.
-        - **Live Editing**: Click the pencil icon on a segment to enter edit mode. Choose its type at the top: **segment** for text, a heading from **h1** to **h6**, or **line break**. A segment can hold standard markdown and Web UI components.
-        - **Deleting**: Click **Delete** while editing a segment to remove it. **Undo Delete** above the page puts it back where it was, and **Revert** in the top bar brings it back until the page is saved.
-        - **Page Layout**: Content that is not a heading or line break is kept in a segment. When a page opens, any loose content is wrapped in a segment that runs until the next heading, line break, or segment.
-        - **Variables**: `{NAME}` placeholders show the values of your Page, Project or Global variables when the page is drawn, and scripts on the page get them too.
-        - **Writing Help**: Open the help bubble on any page for a guide to markdown, page scripts, variables, and the Web UI components a page can use.
-        - **Reordering & Saving**: Drag a segment by its pencil to reorder content, use **Move Up** and **Move Down** in a segment's editor, or focus a segment's edit button and press {key:list.moveUp} or {key:list.moveDown}. Press {key:save} or click **Save** in the top or bottom toolbar to commit the full page layout.
-        - **Pictures & Videos**: Paste a picture into a segment's editor, or drop files onto a segment. They are kept in `.taskproxy/media` and shown in the page.
-        </webui-page-segment>
-    </webui-content>
-</webui-tabs>
+<!-- tabs -->
+<!-- tab: Nav Manager -->
+
+- **Opening it**: Choose **Manage Navigation** from a page's **Page** menu, or from the right-click menu of any page or folder in the navigation.
+- **Organizing Pages**: Click **Add Page** at the top right to add a link to a new page, or **Add Folder** to add a folder to hold pages. Both go at the end of the list, chosen, ready to name at the right.
+- **From the navigation**: Right-click a page in the navigation for **Open**, **New Page After**, **Rename Page**, **Move Up**, **Move Down** and **Delete Page**, or a folder for **New Page in Folder** and **Rename Folder**. A page's **Page** menu, in its top bar, has **New Page**, **Rename Page** and **Delete Page** too. These are saved at once.
+- **Editing Navigation**: Click a page or folder in the list to change its **Name**, or its icon by searching the icons below it.
+- **Reordering**: Drag an item in the list to move it. While you drag, dashed boxes show where it can land: before or after a folder, at a folder's start or end, or at the end of the navigation. Dropped on the bottom half of a folder, it goes first in that folder. From the keyboard, select an item with Tab and press {key:list.moveUp} or {key:list.moveDown} to move it.
+- **Deleting**: Choose an item and click **Delete** at the bottom of its details. It asks first: a folder goes with everything in it (their pages' files are kept), and a page asks whether to **Remove Link Only**, or **Delete Page** too, which moves its file to the system's trash when you save.
+- **Saving Changes**: While there are changes, a warning says so. Click **Save** (top right) or press {key:save} to keep the new navigation, or **Revert** to undo every change since the last save.
+
+<!-- tab: Page Editor -->
+
+- **Segments**: Pages are made of segments. **Add** in the top bar adds one at the start of the page, and **Add** in the bottom bar one at the end.
+- **Editing**: Click the pencil beside a segment to edit it, and again to stop. Choose its type at the top: **Segment** for text, a heading from **H1** to **H6**, or **Line Break**. A segment holds markdown; see the page guide in the help bubble for what it can show.
+- **The editor's bar**: **Move Up**, **Move Down**, **Add Below**, **Duplicate**, **Split** (in two at the caret), **Merge Down** (joins the next segment into this one) and **Delete**. Right-click the pencil for the same, with **Add Above**, without opening the editor.
+- **Undoing**: While a segment is edited, the button under its pencil puts that segment back as it is saved. **Undo Delete** above the page brings back a deleted segment where it was. **Revert** in the top bar asks, then discards every unsaved change to the page.
+- **Page Layout**: Content that is not a heading or line break is kept in a segment. When a page opens, any loose content is wrapped in a segment that runs until the next heading, line break, or segment.
+- **Variables**: `{NAME}` placeholders show the values of your Page, Project or Global variables when the page is drawn, and scripts on the page get them too.
+- **Writing Help**: Open the help bubble on any page for a guide to markdown, page scripts, variables, and everything else a page can show.
+- **Reordering & Saving**: Drag a segment by its pencil to move it, use **Move Up** and **Move Down**, or focus a segment's pencil and press {key:list.moveUp} or {key:list.moveDown}. Press {key:save} or click **Save** in the top or bottom bar to save the page.
+- **Pictures & Videos**: Paste a picture into a segment's editor, or drop files onto a segment. They are kept in `.taskproxy/media` and shown in the page.
+
+<!-- tab: Pages Side by Side -->
+
+- **Splitting the page area**: Drag a page, a plugin's page or a screen from the navigation onto the page area: near a pane's edge it opens in a new pane on that side, in a pane's middle in a new tab there. A page's right-click menu in the navigation has **Open in a New Tab** and **Open to the Side** too.
+- **Tabs and focus**: Each pane shows its tabs while there's more than one pane or tab. The pane last clicked has focus: the window's title is its page's, and links in the navigation open in it: in a new tab once the page area is split, in place of its page while it isn't. A page already open in a tab is shown there rather than opened twice.
+- **Kept per project**: The panes and their tabs come back when the project opens again on this computer. See the page help for dragging tabs, sizing panes and closing them.
+
+<!-- /tabs -->

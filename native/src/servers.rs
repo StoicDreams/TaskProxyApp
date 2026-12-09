@@ -1,0 +1,639 @@
+//! A project's Servers page (`/servers`): the servers saved in `.taskproxy/servers.json`, each a card with Edit and its
+//! saved commands as buttons, run with ssh in Terminals (`server_run`), and adding, editing and deleting them (Delete
+//! asked first) in a dialog of choices: hosts and users the project already names (its other servers, its database connections), the port
+//! typed only when it isn't SSH's own, the key file picked from the project or this computer, and the commands as
+//! rows of a name and a command.
+
+use crate::pickers::{PathPicker, chip};
+use fabric_ui::Ui;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use taskproxy::app::AppCtx;
+use taskproxy::commands::Args;
+use taskproxy::services::servers::{SERVERS_FILE, Server, ServerAction, Servers};
+
+enum Incoming {
+    Servers(String, Result<Servers, String>),
+    /// Saved, in the project it was saved in.
+    Saved(Option<String>, Result<Servers, String>),
+    /// A command started, in this terminal.
+    Started(String),
+    /// A command refused until asked: the server's id, the action's name, and the protected environment.
+    Protected(String, String, String),
+    Note(String, &'static str),
+    /// The hosts the project's database connections are on.
+    Hosts(Vec<String>),
+    /// A key file chosen in the desktop's dialog.
+    KeyFile(String),
+}
+
+/// A server as the dialog edits it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Editing {
+    /// Which server it replaces; None for a new one.
+    pub at: Option<usize>,
+    pub server: Server,
+    /// A port other than SSH's own, as typed (only when `other_port`).
+    pub port: String,
+    pub other_port: bool,
+    /// The commands, a row each.
+    pub commands: Vec<ServerAction>,
+    /// Why the last save failed, shown above the dialog's buttons.
+    pub error: Option<String>,
+}
+
+impl Editing {
+    /// The dialog on `server`, at `at` in the list (None: a new one).
+    pub fn of(at: Option<usize>, server: &Server) -> Editing {
+        Editing { at, server: server.clone(), port: server.port.map(|p| p.to_string()).unwrap_or_default(), other_port: server.port.is_some_and(|p| p != 22), commands: server.actions.clone(), error: None }
+    }
+
+    /// The port typed, when one is: None when it's SSH's own; Err when it isn't a port.
+    pub fn port(&self) -> Result<Option<u16>, ()> {
+        let typed = self.port.trim();
+        if !self.other_port || typed.is_empty() {
+            return Ok(None);
+        }
+        typed.parse::<u16>().ok().filter(|p| *p > 0).map(Some).ok_or(())
+    }
+
+    /// The server saved: trimmed, its commands those with a command (a command without a name named by it).
+    pub fn server(&self) -> Server {
+        let mut server = self.server.clone();
+        server.port = self.port().ok().flatten();
+        server.host = server.host.trim().to_string();
+        server.user = server.user.trim().to_string();
+        server.key = server.key.trim().to_string();
+        server.actions = self
+            .commands
+            .iter()
+            .filter(|a| !a.command.trim().is_empty())
+            .map(|a| ServerAction { name: if a.name.trim().is_empty() { a.command.trim().to_string() } else { a.name.trim().to_string() }, command: a.command.trim().to_string() })
+            .collect();
+        server
+    }
+}
+
+/// What the dialog offers: hosts and users the project names, and a key file picker.
+struct Form {
+    key: PathPicker,
+    /// The database connections' hosts, once read.
+    db_hosts: Option<Vec<String>>,
+}
+
+/// The hosts offered for a server: the project's other servers' and its database connections', each once.
+pub fn hosts_offered(servers: &Servers, db_hosts: &[String], except: Option<usize>) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    let others = servers.servers.iter().enumerate().filter(|(i, _)| Some(*i) != except).map(|(_, s)| s.host.clone());
+    for host in others.chain(db_hosts.iter().cloned()) {
+        let host = host.trim().to_string();
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// The users the project's other servers sign in as, each once.
+pub fn users_offered(servers: &Servers, except: Option<usize>) -> Vec<String> {
+    let mut users: Vec<String> = Vec::new();
+    for (i, s) in servers.servers.iter().enumerate() {
+        let user = s.user.trim().to_string();
+        if Some(i) != except && !user.is_empty() && !users.contains(&user) {
+            users.push(user);
+        }
+    }
+    users
+}
+
+/// A path as a key file is written: from `~` when it's in `home`.
+pub fn key_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(inside) => format!("~/{}", inside.to_string_lossy().replace('\\', "/")),
+        None => path.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+pub struct ServersPage {
+    app: AppCtx,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    inbox: Arc<Mutex<Vec<Incoming>>>,
+    project: Option<String>,
+    pub servers: Option<Result<Servers, String>>,
+    /// The server edited in the dialog.
+    pub editing: Option<Editing>,
+    form: Option<Form>,
+    confirm_delete: Option<usize>,
+    pub note: Option<(String, &'static str)>,
+    /// A command started, for the shell to show in Terminals.
+    pub started: Option<String>,
+    /// A command waiting for the protected environment's question: the server's id and the action's name.
+    pub confirm: crate::protect::Confirm<(String, String)>,
+}
+
+/// An id for a new server named `name`, not one the project has.
+fn id_for(name: &str, servers: &Servers) -> String {
+    let base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() { String::from("server") } else { base };
+    (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|id| !servers.servers.iter().any(|s| s.id == *id)).unwrap_or(base)
+}
+
+/// Where a server is, as people write it: `user@host:port`.
+pub fn address(server: &Server) -> String {
+    let user = if server.user.is_empty() { String::new() } else { format!("{}@", server.user) };
+    let port = server.port.map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{user}{}{port}", server.host)
+}
+
+impl ServersPage {
+    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> ServersPage {
+        ServersPage { app, wake, inbox: Arc::default(), project: None, servers: None, editing: None, form: None, confirm_delete: None, note: None, started: None, confirm: crate::protect::Confirm::default() }
+    }
+
+    fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
+        let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
+        crate::ui::spawn_command(false, async move {
+            let result = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
+                Err(err) => Err(err),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(then(result));
+            }
+            wake();
+        });
+    }
+
+    fn load(&mut self) {
+        let project = taskproxy::shell_view::open_project_path(&self.app);
+        if project == self.project {
+            return;
+        }
+        self.project = project.clone();
+        self.servers = None;
+        self.editing = None;
+        self.form = None;
+        if let Some(project) = project {
+            self.call("servers_list", json!({}), move |r| Incoming::Servers(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
+        }
+    }
+
+    fn receive(&mut self) {
+        let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
+        for item in items {
+            match item {
+                Incoming::Servers(project, result) => {
+                    if self.project.as_deref() == Some(project.as_str()) {
+                        self.servers = Some(result);
+                    }
+                }
+                Incoming::Saved(project, _) if project != self.project => {}
+                Incoming::Saved(_, result) => match result {
+                    Ok(servers) => {
+                        self.servers = Some(Ok(servers));
+                        self.editing = None;
+                        self.form = None;
+                        self.note = Some((String::from("Servers saved."), "success"));
+                    }
+                    // (Said in the dialog, by Save Server, while it's open)
+                    Err(err) => match self.editing.as_mut() {
+                        Some(e) => e.error = Some(format!("The server couldn't be saved: {err}")),
+                        None => self.note = Some((format!("The servers couldn't be saved: {err}"), "danger")),
+                    },
+                },
+                Incoming::Started(terminal) => self.started = Some(terminal),
+                Incoming::Protected(server, action, env) => {
+                    // (A command that looks like it deletes data asks for the environment's name typed)
+                    let command = self.servers.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.servers.iter().find(|x| x.id == server)).and_then(|s| s.actions.iter().find(|a| a.name == action)).map(|a| a.command.clone()).unwrap_or_default();
+                    self.confirm.ask((server, action), env, crate::protect::deletes_data(&command));
+                }
+                Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
+                Incoming::Note(..) => {}
+                Incoming::Hosts(hosts) => {
+                    if let Some(form) = self.form.as_mut() {
+                        form.db_hosts = Some(hosts);
+                    }
+                }
+                Incoming::KeyFile(path) => {
+                    if let Some(e) = self.editing.as_mut() {
+                        e.server.key = path;
+                    }
+                }
+            }
+        }
+    }
+
+    fn save(&self, servers: Servers) {
+        let sent = servers.clone();
+        let project = self.project.clone();
+        self.call("servers_save", json!({ "servers": servers }), move |r| Incoming::Saved(project, r.map(|_| sent)));
+    }
+
+    fn run(&self, server: &Server, action: &ServerAction) {
+        let terminal = taskproxy::services::servers::terminal_of(server, action);
+        self.send(server.id.clone(), action.name.clone(), terminal, false);
+    }
+
+    fn send(&self, server: String, action: String, terminal: String, confirmed: bool) {
+        let asked = (server.clone(), action.clone());
+        self.call("server_run", json!({ "server": server, "action": action, "confirmed": confirmed }), move |r| match r {
+            Ok(_) => Incoming::Started(terminal),
+            Err(err) => match crate::protect::refused_env(&err) {
+                Some(env) => Incoming::Protected(asked.0, asked.1, env),
+                None => Incoming::Note(format!("{terminal} couldn't start: {err}"), "danger"),
+            },
+        });
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        self.load();
+        self.receive();
+        if let Some((server, action)) = self.confirm.ui(ui, "run this on the server") {
+            let found = self.servers.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.servers.iter().find(|x| x.id == server).cloned());
+            if let Some(found) = found
+                && let Some(a) = found.actions.iter().find(|a| a.name == action)
+            {
+                let terminal = taskproxy::services::servers::terminal_of(&found, a);
+                self.send(server, action, terminal, true);
+            }
+        }
+        let servers = match &self.servers {
+            Some(Ok(servers)) if self.project.is_some() => Some(servers.clone()),
+            _ => None,
+        };
+        let actions = if servers.is_some() { vec![crate::widgets::Action::icon("Add Server", "plus", "success")] } else { Vec::new() };
+        let pressed = crate::layout::screen_header(ui, "Servers", Some("The servers the project works on, each with the commands you run there often, run with ssh in Terminals."), &actions);
+        if pressed.first().is_some_and(|p| p.clicked()) {
+            self.open_editor(None, &Server::default());
+        }
+        if self.project.is_none() {
+            ui.wrapped_label("Open a project to see its servers.");
+            return;
+        }
+        if let Some((text, variant)) = self.note.clone()
+            && crate::widgets::alert(ui, &text, variant, true)
+        {
+            self.note = None;
+        }
+        let servers = match (&self.servers, servers) {
+            (_, Some(servers)) => servers,
+            (Some(Err(err)), _) => {
+                let err = err.clone();
+                crate::widgets::alert(ui, &err, "danger", false);
+                return;
+            }
+            _ => {
+                ui.weak("Reading the project's servers…");
+                return;
+            }
+        };
+        self.editor_ui(ui, &servers);
+        self.delete_ui(ui, &servers);
+        if servers.servers.is_empty() {
+            let what = format!("Save the servers you work on, each with the commands you run there often: restarting a service, clearing a cache, checking disk space. Each command is then a button, run with ssh in Terminals, where its output is kept. They're saved in {SERVERS_FILE}, so everyone working on the project has them.");
+            if crate::layout::empty_state(ui, "No servers yet", &what, Some(crate::widgets::Action::icon("Add Server", "plus", "success"))) {
+                self.open_editor(None, &Server::default());
+            }
+            return;
+        }
+        let mut edit = None;
+        let mut run = None;
+        ui.scroll_area("servers", f32::INFINITY, |ui| {
+            for (at, server) in servers.servers.iter().enumerate() {
+                if at > 0 {
+                    ui.add_space(crate::layout::ROW_GAP);
+                }
+                ui.push_id(("server", &server.id), |ui| {
+                    crate::widgets::bordered(ui, fabric_ui::Color::TRANSPARENT, None, |ui| {
+                        crate::widgets::strong(ui, &server.name);
+                        ui.weak(&address(server));
+                        if server.actions.is_empty() {
+                            ui.small("No commands yet: add them with Edit.");
+                        }
+                        // Edit, then its commands, each run with a click
+                        let mut actions = vec![crate::widgets::Action::icon("Edit", "pencil", "secondary")];
+                        actions.extend(server.actions.iter().map(|a| crate::widgets::Action::icon(&a.name, "terminal", "primary")));
+                        let (_, pressed) = crate::widgets::action_row(ui, |_| {}, &actions);
+                        ui.access(&pressed[0], fabric_ui::Role::Button, &format!("Edit {}", server.name));
+                        if pressed[0].clicked() {
+                            edit = Some(at);
+                        }
+                        for (i, (r, action)) in pressed[1..].iter().zip(&server.actions).enumerate() {
+                            ui.tooltip(r, &action.command);
+                            if r.clicked() {
+                                run = Some((at, i));
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(at) = edit {
+            self.open_editor(Some(at), &servers.servers[at]);
+        }
+        if let Some((at, i)) = run {
+            self.run(&servers.servers[at], &servers.servers[at].actions[i]);
+        }
+    }
+
+    /// Opens the dialog on `server` (at `at`; None for a new one), asking for the hosts the project's database
+    /// connections are on.
+    fn open_editor(&mut self, at: Option<usize>, server: &Server) {
+        self.editing = Some(Editing::of(at, server));
+        self.form = Some(Form { key: PathPicker::new(self.app.clone(), self.wake.clone()).files_only().with_ignored(), db_hosts: None });
+        self.call("databases_list", json!({}), |r| {
+            let listed = r.unwrap_or(Value::Null);
+            let mut hosts: Vec<String> = Vec::new();
+            for c in listed["connections"].as_array().into_iter().flatten() {
+                for place in c["environments"].as_object().into_iter().flat_map(|m| m.values()) {
+                    if let Some(host) = place["host"].as_str().map(str::trim).filter(|h| !h.is_empty() && !hosts.iter().any(|x| x == h)) {
+                        hosts.push(host.to_string());
+                    }
+                }
+            }
+            Incoming::Hosts(hosts)
+        });
+    }
+
+    /// Asks for a key file in the desktop's own dialog (any file: keys rarely have an extension).
+    fn pick_key(&self) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        crate::ui::spawn_command(false, async move {
+            let home = taskproxy::os::of(&app).home();
+            // (Opening in ~/.ssh, where keys are kept)
+            let start = home.as_ref().map(|h| h.join(".ssh"));
+            if let Some(path) = app.host().pick_file_from(String::from("Choose a key file"), (String::from("Key file"), Vec::new()), start).await {
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(Incoming::KeyFile(key_path(&path, home.as_deref())));
+                }
+                wake();
+            }
+        });
+    }
+
+    /// The dialog, while a server is added or edited: its name, where it is, how it signs in, and its commands, which
+    /// scroll; Cancel (and Delete Server, asked first, when editing) at the left and Save Server at the right.
+    fn editor_ui(&mut self, ui: &mut Ui, servers: &Servers) {
+        let Some(mut e) = self.editing.take() else { return };
+        let mut form = self.form.take().unwrap_or_else(|| Form { key: PathPicker::new(self.app.clone(), self.wake.clone()).files_only().with_ignored(), db_hosts: None });
+        let hosts = hosts_offered(servers, form.db_hosts.as_deref().unwrap_or_default(), e.at);
+        let users = users_offered(servers, e.at);
+        let remote = crate::remote_screens::is_remote();
+        let (mut open, mut pick) = (true, false);
+        let port = e.port();
+        let ready = !e.server.name.trim().is_empty() && !e.server.host.trim().is_empty() && port.is_ok();
+        let error = e.error.clone();
+        let title = if e.at.is_some() { "Edit Server" } else { "Add Server" };
+        let answer = crate::layout::DialogForm::new(title, &[crate::widgets::Action::icon("Save Server", "check", "success").enabled(ready)])
+            .width(720.0)
+            .danger(e.at.is_some().then(|| crate::widgets::Action::icon("Delete Server", "trash", "danger")))
+            .hint((!ready).then_some("Give it a name and a host to save it."))
+            .alert(error.as_deref().map(|err| (err, "danger")))
+            .show(ui, &mut open, |ui| {
+                crate::widgets::text_field(ui, "Name", &mut e.server.name, "Web 1", false);
+                crate::layout::section(ui, "Where it is", None, |_| {});
+                if !hosts.is_empty() {
+                    crate::pickers::choose(ui, "A host the project knows", "Another host", &hosts, &mut e.server.host);
+                }
+                crate::widgets::text_field(ui, "Host", &mut e.server.host, "web1.example.com", false);
+                if !users.is_empty() {
+                    crate::pickers::choose(ui, "A user the project's servers use", "Your SSH settings'", &users, &mut e.server.user);
+                }
+                crate::widgets::text_field(ui, "User", &mut e.server.user, "Your SSH settings'", false);
+                let mut which = usize::from(e.other_port);
+                ui.horizontal_wrapped(|ui| {
+                    crate::widgets::row_label(ui, "Port");
+                    if ui.segmented(&mut which, &["SSH's own (22, or your SSH settings')", "Another port"]).changed() {
+                        e.other_port = which == 1;
+                    }
+                });
+                if e.other_port {
+                    crate::widgets::text_field(ui, "Port number", &mut e.port, "2222", false);
+                    if port.is_err() {
+                        crate::widgets::alert(ui, "The port is a number from 1 to 65535.", "warning", false);
+                    }
+                }
+                crate::layout::section(ui, "Key file", None, |_| {});
+                if e.server.key.trim().is_empty() {
+                    ui.small("None chosen: your SSH agent or settings sign in.");
+                } else if chip(ui, "key", e.server.key.trim()) {
+                    e.server.key.clear();
+                }
+                // (A desktop's own dialog reaches ~/.ssh, which the project's picker can't; never on a remote screen)
+                if !remote && crate::widgets::icon_button(ui, "folder-open", "Choose a Key File on This Computer", "secondary").clicked() {
+                    pick = true;
+                }
+                ui.small("Or one kept in the project:");
+                if let Some(picked) = form.key.ui(ui, "Find a key file in the project", std::slice::from_ref(&e.server.key)) {
+                    e.server.key = picked.path;
+                }
+                crate::widgets::text_field(ui, "Key file path", &mut e.server.key, "~/.ssh/id_ed25519", false);
+                ui.small("{VARIABLES} in the key file's path are filled from the project's values.");
+                crate::layout::section(ui, "Commands", Some("Each is a button on the page, run by the server's shell as written."), |_| {});
+                let mut removed = None;
+                for (i, action) in e.commands.iter_mut().enumerate() {
+                    ui.push_id(("command", i), |ui| {
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 40.0).max(120.0);
+                            ui.vertical_sized(w, |ui| {
+                                crate::widgets::text_field(ui, &format!("Name of command {}", i + 1), &mut action.name, "Disk space", false);
+                                crate::widgets::text_field(ui, &format!("Command {}", i + 1), &mut action.command, "df -h", false);
+                            });
+                            if crate::widgets::icon_only_button(ui, "trash", &format!("Remove command {}", i + 1), "secondary").clicked() {
+                                removed = Some(i);
+                            }
+                        });
+                    });
+                    ui.add_space(crate::layout::ROW_GAP);
+                }
+                if let Some(i) = removed {
+                    e.commands.remove(i);
+                }
+                if crate::widgets::icon_button(ui, "plus", "Add Command", "secondary").clicked() {
+                    e.commands.push(ServerAction::default());
+                }
+            });
+        if pick {
+            self.pick_key();
+        }
+        if answer.alert_closed {
+            e.error = None;
+        }
+        // Delete: the dialog closes, and it's asked first
+        if answer.danger {
+            self.confirm_delete = e.at;
+            self.form = None;
+            return;
+        }
+        if answer.pressed == Some(0) && ready {
+            let mut next = servers.clone();
+            let mut server = e.server();
+            if server.id.is_empty() {
+                server.id = id_for(&server.name, servers);
+            }
+            match e.at {
+                Some(at) if at < next.servers.len() => next.servers[at] = server,
+                _ => next.servers.push(server),
+            }
+            e.error = None;
+            self.save(next);
+        }
+        if open && answer.stays_open() {
+            self.editing = Some(e);
+            self.form = Some(form);
+        } else {
+            self.form = None;
+        }
+    }
+
+    /// Asks before deleting the server asked to be.
+    fn delete_ui(&mut self, ui: &mut Ui, servers: &Servers) {
+        let Some(at) = self.confirm_delete else { return };
+        let mut open = true;
+        let name = servers.servers.get(at).map(|s| s.name.clone()).unwrap_or_default();
+        if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Server", &format!("Delete {name} and its commands from the project's servers? Nothing on the server changes."), "Delete", "Cancel") {
+            if yes {
+                let mut next = servers.clone();
+                if at < next.servers.len() {
+                    next.servers.remove(at);
+                }
+                self.save(next);
+            }
+            self.confirm_delete = None;
+        } else if !open {
+            self.confirm_delete = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_ui::{Harness, Role, vec2};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn servers_are_named_and_offer_what_the_project_knows() {
+        let servers = Servers { servers: vec![Server { id: String::from("web-1"), host: String::from("web1"), user: String::from("deploy"), ..Default::default() }, Server { id: String::from("db"), host: String::from("db1"), ..Default::default() }] };
+        assert_eq!(id_for("Web 1", &servers), "web-1-2");
+        assert_eq!(id_for("  ", &servers), "server");
+        let s = Server { host: String::from("web1"), user: String::from("deploy"), port: Some(2222), ..Default::default() };
+        assert_eq!(address(&s), "deploy@web1:2222");
+        assert_eq!(address(&Server { host: String::from("web1"), ..Default::default() }), "web1");
+        assert_eq!(hosts_offered(&servers, &[String::from("db1"), String::from("pg.example.com")], Some(0)), ["db1", "pg.example.com"], "its own host left out, each once");
+        assert_eq!(users_offered(&servers, None), ["deploy"]);
+        let home = std::path::Path::new("/home/me");
+        assert_eq!(key_path(&home.join(".ssh/id_ed25519"), Some(home)), "~/.ssh/id_ed25519");
+        assert_eq!(key_path(std::path::Path::new("/keys/web.pem"), Some(home)), "/keys/web.pem");
+        // A command with no name is named by itself; an empty row is left out; SSH's own port saves none
+        let e = Editing { server: Server { name: String::from("Web"), host: String::from(" web1 "), ..Default::default() }, port: String::from("2222"), other_port: false, commands: vec![ServerAction { name: String::new(), command: String::from("uptime") }, ServerAction::default()], at: None, error: None };
+        let saved = e.server();
+        assert_eq!((saved.host.as_str(), saved.port, saved.actions.len(), saved.actions[0].name.as_str()), ("web1", None, 1, "uptime"));
+        assert_eq!(Editing { other_port: true, port: String::from("70000"), ..e }.port(), Err(()));
+    }
+
+    /// A server is added in its dialog, its host chosen from those the project already names (a database
+    /// connection's) and its commands as rows, saved with the project, a command clicked runs in a trusted project, and
+    /// it's deleted from its Edit dialog after asking.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_is_added_and_its_command_run_from_a_button() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(".taskproxy/databases.json"), r#"{ "connections": [{ "id": "orders", "name": "Orders", "kind": "postgres", "environments": { "*": { "host": "web1.example.com", "database": "orders" } } }] }"#).unwrap();
+        let host = crate::host::TestHost::default();
+        let asked = host.asked.clone();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), host);
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path.clone() } })).unwrap()).await.unwrap();
+        let played = taskproxy::shell_view::testing::play_computer(&app);
+        played.set_home(dir.path().join("home"));
+        std::fs::create_dir_all(dir.path().join("home/.ssh")).unwrap();
+        let pwsh = crate::testing::play_pwsh_on(&played, |_, _| 0);
+        let page = std::rc::Rc::new(std::cell::RefCell::new(ServersPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1200.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&ServersPage) -> bool| {
+            let started = Instant::now();
+            while !done(&page.borrow()) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            h.step();
+        };
+        until(&mut h, "read", &|p| p.servers.is_some());
+        h.click(Role::Button, "Add Server").step();
+        h.pass_time(1.0).steps(2);
+        h.focus(Role::TextInput, "Name");
+        h.type_text("Web 1");
+        h.step();
+        until(&mut h, "the hosts the project knows", &|p| p.form.as_ref().is_some_and(|f| f.db_hosts.is_some()));
+        h.click(Role::ComboBox, "A host the project knows").steps(2);
+        h.click(Role::ListBoxOption, "web1.example.com").steps(2);
+        h.focus(Role::TextInput, "User");
+        h.type_text("deploy");
+        h.click(Role::RadioButton, "Another port").steps(2);
+        h.focus(Role::TextInput, "Port number");
+        h.type_text("2222");
+        h.step();
+        h.click(Role::Button, "Choose a Key File on This Computer").step();
+        let started = Instant::now();
+        while !asked.lock().unwrap().iter().any(|a| a == "pick file Choose a key file") {
+            assert!(started.elapsed() < Duration::from_secs(10), "the desktop's dialog asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ssh = format!("pick file in {}", dir.path().join("home/.ssh").display());
+        assert!(asked.lock().unwrap().contains(&ssh), "opened in ~/.ssh: {:?}", asked.lock().unwrap());
+        h.click(Role::Button, "Add Command").steps(2);
+        h.focus(Role::TextInput, "Name of command 1");
+        h.type_text("Disk");
+        h.focus(Role::TextInput, "Command 1");
+        h.type_text("df -h /");
+        h.step();
+        h.click(Role::Button, "Add Command").steps(2);
+        h.click(Role::Button, "Remove command 2").steps(2);
+        h.click(Role::Button, "Save Server").step();
+        until(&mut h, "saved", &|p| p.editing.is_none() && p.servers.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.servers.len() == 1)));
+        let saved = std::fs::read_to_string(root.join(SERVERS_FILE)).unwrap();
+        assert!(saved.contains("\"host\": \"web1.example.com\"") && saved.contains("\"command\": \"df -h /\""), "{saved}");
+        // Not trusted yet: refused, said by the button
+        h.click(Role::Button, "Disk").step();
+        until(&mut h, "refused", &|p| p.note.as_ref().is_some_and(|n| n.0.contains("Trust ")));
+        // Trusted: ssh runs in Terminals with the command as written
+        let patch = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(patch).unwrap()).await.unwrap();
+        h.click(Role::Button, "Disk").step();
+        until(&mut h, "started", &|p| p.started.is_some());
+        assert_eq!(page.borrow().started.as_deref(), Some("Web 1: Disk"));
+        let started = Instant::now();
+        let ran = || pwsh.lock().unwrap().iter().map(|r| r.script.clone()).collect::<Vec<_>>();
+        while !ran().iter().any(|s| s.contains("& ssh -o ConnectTimeout=15 -t -p 2222 -- 'deploy@web1.example.com' 'df -h /'")) {
+            assert!(started.elapsed() < Duration::from_secs(10), "{:?}", ran());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // In a protected environment: asked first, naming it, and run once confirmed
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        let protect = json!({ "id": id, "patch": { "set": { "_environments": [{ "name": "prod", "protected": true }] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", Args::new(protect).unwrap()).await.unwrap();
+        page.borrow_mut().started = None;
+        let before = ran().len();
+        h.click(Role::Button, "Disk").step();
+        until(&mut h, "asked", &|p| p.confirm.pending.is_some());
+        assert_eq!(ran().len(), before, "not run before it's confirmed");
+        h.steps(2);
+        h.click(Role::Button, "Yes, in prod").step();
+        until(&mut h, "started once confirmed", &|p| p.started.is_some());
+        // Deleted from its Edit dialog, asked first, leaving what servers are for
+        h.click(Role::Button, "Edit Web 1").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Delete Server").step();
+        h.pass_time(1.0).steps(2);
+        assert!(page.borrow().editing.is_none(), "the Edit dialog closed for the question");
+        h.click(Role::Button, "Delete").step();
+        until(&mut h, "deleted", &|p| p.servers.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.servers.is_empty())));
+        h.get_label("No servers yet");
+    }
+}

@@ -60,3 +60,12 @@ fn a_variable_a_login_shell_profile_sets_is_read() {
     assert_eq!(get(&fresh, "TASKPROXY_TEST_PROFILE"), Some("yes"));
     assert!(get(&fresh, "PATH").unwrap().starts_with("/opt/profile/bin:"), "{:?}", get(&fresh, "PATH"));
 }
+
+/// This Linux says what it is (`/etc/os-release`), so Setup offers its package manager's install steps.
+#[cfg(target_os = "linux")]
+#[test]
+fn this_linux_says_what_it_is() {
+    use taskproxy::os::Os;
+    let release = this_computer().os_release().expect("/etc/os-release isn't on this computer");
+    assert!(release.lines().any(|l| l.starts_with("ID=")), "{release}");
+}

@@ -155,7 +155,7 @@ impl PluginNav {
             self.links = links;
             self.text_pages = text_pages;
         }
-        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        let project = taskproxy::shell_view::open_project_path(&self.app);
         let stale = self.stale.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or(false);
         if stale || project != self.for_project {
             self.for_project = project.clone();
@@ -570,7 +570,7 @@ impl PluginPage {
     }
 
     fn cache_key(&self) -> String {
-        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+        let project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
         let mut params: Vec<(&String, &Value)> = self.params.iter().collect();
         params.sort_by(|a, b| a.0.cmp(b.0));
         json!([project, self.plugin, self.page, params]).to_string()
@@ -652,7 +652,7 @@ impl PluginPage {
     }
 
     fn side_key(&self) -> String {
-        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+        let project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
         format!("side:{project}:{}", self.page)
     }
 
@@ -951,6 +951,13 @@ impl PluginPage {
                 self.save_section(&key, json!(open));
             }
             Some("openSettings") => self.asks.open_settings = Some(self.plugin.clone()),
+            // (Spec 0.1.7: the header's timer on one of the plugin's tickets, logged to it through the plugin)
+            Some("timer.start") => {
+                let (key, title) = (host["key"].as_str().unwrap_or_default().trim(), host["title"].as_str().unwrap_or_default().trim());
+                if !key.is_empty() {
+                    crate::ticket_timer::start(&self.app, &self.plugin, key, title);
+                }
+            }
             Some("copy") => {
                 let text = host["text"].as_str().unwrap_or_default().to_string();
                 self.call("copy_text", json!({ "text": text }), move |r| Some(Incoming::Copied(trigger, r)));
@@ -1113,7 +1120,7 @@ impl PluginPage {
             let info = self.info.clone().unwrap_or(Value::Null);
             let name = info["manifest"]["name"].as_str().or(info["id"].as_str()).unwrap_or_default().to_string();
             let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.name).unwrap_or_else(|| String::from("this project"));
-            ui.heading(&format!("Set up {name} for {project}"));
+            crate::layout::screen_header(ui, &format!("Set up {name} for {project}"), None, &[]);
             let needs_settings = info["manifest"]["permissions"]["variables"].as_array().is_some_and(|v| !v.is_empty());
             ui.wrapped_label(&if !needs_settings {
                 format!("{name} is not turned on for this project.")
@@ -1133,7 +1140,7 @@ impl PluginPage {
             }
             Some(Err(err)) => {
                 crate::widgets::alert(ui, &err, "danger", false);
-                if crate::widgets::button(ui, "Try again", "secondary").clicked() {
+                if crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::icon("Try again", "refresh", "secondary")]).1[0].clicked() {
                     self.load_page(true);
                 }
             }
@@ -1156,17 +1163,10 @@ impl PluginPage {
         if let Some((question, _)) = &self.confirm {
             let question = question.clone();
             let mut open = true;
-            let mut answer = None;
-            ui.dialog(&mut open, "Confirm", |ui| {
+            let form = crate::layout::DialogForm::new("Confirm", &[crate::widgets::Action::new("Confirm", "primary")]).width(480.0).show(ui, &mut open, |ui| {
                 ui.wrapped_label(&question);
-                let (cancel, confirm) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Confirm", "primary")]);
-                if cancel {
-                    answer = Some(false);
-                }
-                if confirm[0].clicked() {
-                    answer = Some(true);
-                }
             });
+            let answer = if form.pressed == Some(0) { Some(true) } else { form.cancelled.then_some(false) };
             if !open || answer.is_some() {
                 let (_, run) = self.confirm.take().expect("asked");
                 if answer == Some(true) {
@@ -1179,21 +1179,24 @@ impl PluginPage {
         if let Some((uri, alt)) = self.large.clone() {
             let mut open = true;
             let title = if alt.is_empty() { String::from("Image") } else { alt };
-            ui.dialog(&mut open, &title, |ui| {
-                if let Some(Image::Shown { texture, width, height }) = self.images.get(&uri) {
-                    let scale = (900.0 / width).min(600.0 / height).min(1.0);
-                    ui.image_labeled(*texture, vec2(width * scale, height * scale), &title);
-                }
-                if crate::widgets::button(ui, "Copy image", "secondary").clicked() {
-                    self.copy_image(&uri);
-                }
-                if let Some((text, variant)) = self.notes.get("large-image").cloned() {
-                    crate::widgets::alert(ui, &text, variant, false);
-                }
-                if crate::widgets::button(ui, "Close", "primary").clicked() {
-                    ui.close_dialog();
-                }
-            });
+            // Close at the left, Copy Image at the right, what copying said above them
+            let said = self.notes.get("large-image").cloned();
+            let form = crate::layout::DialogForm::new(&title, &[crate::widgets::Action::icon("Copy image", "copy", "secondary")])
+                .width(940.0)
+                .cancel("Close")
+                .alert(said.as_ref().map(|(text, variant)| (text.as_str(), *variant)))
+                .show(ui, &mut open, |ui| {
+                    if let Some(Image::Shown { texture, width, height }) = self.images.get(&uri) {
+                        let scale = (900.0 / width).min(600.0 / height).min(1.0);
+                        ui.image_labeled(*texture, vec2(width * scale, height * scale), &title);
+                    }
+                });
+            if form.pressed == Some(0) {
+                self.copy_image(&uri);
+            }
+            if form.alert_closed {
+                self.notes.remove("large-image");
+            }
             if !open {
                 self.large = None;
             }
@@ -2286,6 +2289,34 @@ mod tests {
         assert!(page.dialog.is_none());
         page.apply(json!({ "ui": { "type": "empty", "text": "Nothing" } }), Ctx::Page, "p/3");
         assert_eq!(page.shown, Some(Ok(json!({ "type": "empty", "text": "Nothing" }))));
+    }
+
+    /// A plugin's Start Timer (spec 0.1.7's `timer.start` host action) starts the header's timer on its ticket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugins_start_timer_starts_the_headers_timer() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("jira");
+            page.page = String::from("issue");
+            page.shown = Some(Ok(json!({ "type": "button", "action": { "label": "Start Timer", "host": { "type": "timer.start", "key": "PROJ-1", "title": "Fix the login" } } })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| { drawn.borrow_mut().ui(ui, &mut plugins); });
+        harness.set_size(vec2(1200.0, 700.0)).step();
+        harness.click(Role::Button, "Start Timer").step();
+        let started = std::time::Instant::now();
+        while crate::ticket_timer::kept(&app).is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "never started");
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let timer = crate::ticket_timer::kept(&app).unwrap();
+        assert_eq!((timer.plugin.as_str(), timer.key.as_str(), timer.title.as_str()), ("jira", "PROJ-1", "Fix the login"));
     }
 
     /// A page beside another that goes to a third page shows that page beside, and Close closes it: both were lost,

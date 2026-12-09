@@ -1,11 +1,8 @@
 use crate::prelude::*;
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions, similarity::cosine_similarity};
-use std::time::Instant;
+use crate::services::embeddings::{self, Embedder};
 
 /// How many results a search returns.
 const MAX_RESULTS: usize = 30;
-/// How long to wait after a failed model load before a search tries loading it again.
-const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// An emoji that can be searched for.
 pub(crate) struct EmojiEntry {
@@ -17,18 +14,19 @@ pub(crate) struct EmojiEntry {
     pub description: String,
 }
 
+/// The embedding of each entry's description, in the same order, from one model.
+pub(crate) struct EmojiIndex {
+    pub model_id: String,
+    pub embeddings: Vec<Vec<f32>>,
+}
+
 #[derive(Default)]
 pub(crate) struct EmojiState {
-    pub is_initialized: bool,
-    pub is_initializing: bool,
-    pub model: Option<TextEmbedding>,
     /// Every supported emoji, available as soon as the list arrives, so searches work before the model loads.
     pub entries: Vec<EmojiEntry>,
-    /// The embedding of each entry, in the same order, once the model has loaded.
-    pub embeddings: Vec<Vec<f32>>,
-    /// Why the model last failed to load.
-    pub init_error: Option<String>,
-    pub last_attempt: Option<Instant>,
+    /// The entries' embeddings, made once the app's embedder (`embeddings::ready`) is ready, and again when its model
+    /// changes.
+    pub index: Option<EmojiIndex>,
 }
 
 pub(crate) type SharedEmojiState = Arc<Mutex<EmojiState>>;
@@ -50,27 +48,6 @@ fn emoji_entries(supported_emojis: &[String]) -> Vec<EmojiEntry> {
             }
         })
         .collect()
-}
-
-/// Load the model and embed every description. This is slow, so it runs without holding the state lock.
-fn build_emoji_index(
-    descriptions: Vec<String>,
-    cache_dir: PathBuf,
-) -> Result<(TextEmbedding, Vec<Vec<f32>>), String> {
-    println!(
-        "Initializing embedding model with {} supported emojis...",
-        descriptions.len()
-    );
-    let mut model = TextEmbedding::try_new(
-        TextInitOptions::new(EmbeddingModel::AllMiniLML6V2)
-            .with_cache_dir(cache_dir)
-            .with_show_download_progress(true),
-    )
-    .map_err(|e| format!("Failed to initialize model: {}", e))?;
-    let embeddings = model
-        .embed(descriptions, None)
-        .map_err(|e| format!("Failed to embed emojis: {}", e))?;
-    Ok((model, embeddings))
 }
 
 /// Match a search against the emoji names when the model is not available.
@@ -121,108 +98,73 @@ fn keyword_search(entries: &[EmojiEntry], query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Find the emojis closest to a search, using the model when it has loaded and the names otherwise.
-fn search(state: &mut EmojiState, query: &str) -> Result<Vec<usize>, String> {
-    let EmojiState {
-        model,
-        entries,
-        embeddings,
-        ..
-    } = state;
-    let Some(model) = model.as_mut().filter(|_| embeddings.len() == entries.len()) else {
-        return Ok(keyword_search(entries, query));
+/// Embeds every entry's description with `embedder` unless that model's are already kept.
+fn index_with(state: &mut EmojiState, embedder: &dyn Embedder) -> Result<(), String> {
+    if state.entries.is_empty() || state.index.as_ref().is_some_and(|index| index.model_id == embedder.model_id() && index.embeddings.len() == state.entries.len()) {
+        return Ok(());
+    }
+    state.index = None;
+    let descriptions: Vec<String> = state.entries.iter().map(|entry| entry.description.clone()).collect();
+    let embeddings = embedder.embed(&descriptions).map_err(|e| format!("Failed to embed emojis: {e}"))?;
+    if embeddings.len() != descriptions.len() {
+        return Err(String::from("Failed to embed emojis: the model returned too few embeddings."));
+    }
+    state.index = Some(EmojiIndex { model_id: embedder.model_id().to_string(), embeddings });
+    Ok(())
+}
+
+/// Find the emojis closest to a search, by meaning when the app's embedder is ready (indexing the descriptions
+/// first if they aren't yet), and by name otherwise.
+fn search(state: &mut EmojiState, embedder: Option<&dyn Embedder>, query: &str) -> Result<Vec<usize>, String> {
+    let Some(embedder) = embedder else {
+        return Ok(keyword_search(&state.entries, query));
     };
-    let query_embedding = model
-        .embed(vec![query.to_string()], None)
-        .map_err(|e| format!("Failed to embed query: {}", e))?
+    if let Err(err) = index_with(state, embedder) {
+        eprintln!("Emoji search is matching names only. {err}");
+        return Ok(keyword_search(&state.entries, query));
+    }
+    let Some(index) = state.index.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let query_embedding = embedder
+        .embed(&[query.to_string()])
+        .map_err(|e| format!("Failed to embed query: {e}"))?
         .pop()
         .ok_or("Model returned no embedding.")?;
-    let mut scored: Vec<(usize, f32)> = embeddings
+    let mut scored: Vec<(usize, f32)> = index
+        .embeddings
         .iter()
         .enumerate()
-        .map(|(index, emb)| (index, cosine_similarity(&query_embedding, emb)))
+        .map(|(at, emb)| (at, embeddings::cosine(&query_embedding, emb)))
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(scored
-        .into_iter()
-        .take(MAX_RESULTS)
-        .map(|(index, _)| index)
-        .collect())
+    Ok(scored.into_iter().take(MAX_RESULTS).map(|(at, _)| at).collect())
 }
 
-/// Load the model unless it is loaded or loading. Returns why it could not load.
-async fn load_model(app_handle: AppCtx, shared_state: SharedEmojiState) -> Result<(), String> {
-    let descriptions = {
-        let mut emoji_state = shared_state
-            .lock()
-            .map_err(|_| "Failed to lock emoji state")?;
-        if emoji_state.is_initialized || emoji_state.is_initializing {
-            return Ok(());
-        }
-        emoji_state.is_initializing = true;
-        emoji_state.last_attempt = Some(Instant::now());
-        emoji_state
-            .entries
-            .iter()
-            .map(|entry| entry.description.clone())
-            .collect::<Vec<_>>()
-    };
-    // The model is downloaded from Hugging Face the first time, which a test's computer can't reach: there, search
-    // matches names only.
-    let cache_dir = if crate::os::played_by_default() {
-        Err(String::from("A test's computer has no network to download the model from."))
-    } else {
-        app_handle
-            .data_dir()
-            .map_err(|e| e.to_string())
-            .map(|dir| dir.join("fastembed"))
-    };
-    let built = match cache_dir {
-        Ok(cache_dir) => task::spawn_blocking(move || build_emoji_index(descriptions, cache_dir))
-            .await
-            .map_err(|e| format!("Failed to initialize model: {}", e))
-            .and_then(|result| result),
-        Err(err) => Err(err),
-    };
-    let mut emoji_state = shared_state
-        .lock()
-        .map_err(|_| "Failed to lock emoji state")?;
-    emoji_state.is_initializing = false;
-    match built {
-        Ok((model, embeddings)) => {
-            emoji_state.model = Some(model);
-            emoji_state.embeddings = embeddings;
-            emoji_state.is_initialized = true;
-            emoji_state.init_error = None;
-            println!("Emoji embeddings initialized successfully!");
-            Ok(())
-        }
-        Err(err) => {
-            eprintln!("Emoji search is matching names only. {}", err);
-            emoji_state.init_error = Some(err.clone());
-            Err(err)
-        }
-    }
-}
-
+/// Keeps the emojis to search and indexes them if the app's embedder is ready; otherwise it starts loading (or is
+/// tried again after a failure) and searches match names until it's ready.
 pub(crate) async fn init_emoji_search(
     app_handle: AppCtx,
     supported_emojis: Vec<String>,
     state: &SharedEmojiState,
 ) -> Result<String, String> {
-    let shared_state = state.clone();
     {
-        let mut emoji_state = shared_state
-            .lock()
-            .map_err(|_| "Failed to lock emoji state")?;
-        if emoji_state.is_initialized || emoji_state.is_initializing {
-            return Ok("Already initialized".to_string());
+        let mut emoji_state = state.lock().map_err(|_| "Failed to lock emoji state")?;
+        let entries = emoji_entries(&supported_emojis);
+        let same = entries.len() == emoji_state.entries.len() && entries.iter().zip(&emoji_state.entries).all(|(a, b)| a.key == b.key);
+        if !same {
+            emoji_state.entries = entries;
+            emoji_state.index = None;
         }
-        emoji_state.entries = emoji_entries(&supported_emojis);
     }
-    load_model(app_handle, shared_state)
-        .await
-        .map_err(|err| format!("Emoji search will match names only. {}", err))?;
+    let embedder = embeddings::ready(&app_handle).map_err(|why| format!("Emoji search will match names only. {why}"))?;
+    let state = state.clone();
+    task::spawn_blocking(move || {
+        let mut emoji_state = state.lock().map_err(|_| "Failed to lock emoji state")?;
+        index_with(&mut emoji_state, embedder.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok("Initialized".to_string())
 }
 
@@ -231,37 +173,22 @@ pub(crate) async fn search_emojis(
     query: String,
     state: &SharedEmojiState,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let state_clone = state.clone();
-    let (results, retry) = task::spawn_blocking(move || -> Result<_, String> {
-        let mut emoji_state = state_clone
-            .lock()
-            .map_err(|_| "Failed to lock emoji state")?;
-        let indexes = search(&mut emoji_state, &query)?;
-        let results: Vec<serde_json::Value> = indexes
+    // Asking for the embedder starts its load, or tries a failed one again after a while.
+    let embedder = embeddings::ready(&app_handle).ok();
+    let state = state.clone();
+    task::spawn_blocking(move || -> Result<_, String> {
+        let mut emoji_state = state.lock().map_err(|_| "Failed to lock emoji state")?;
+        let indexes = search(&mut emoji_state, embedder.as_deref(), &query)?;
+        Ok(indexes
             .into_iter()
-            .map(|index| {
-                let entry = &emoji_state.entries[index];
+            .map(|at| {
+                let entry = &emoji_state.entries[at];
                 serde_json::json!({ "emoji": entry.key, "name": entry.name })
             })
-            .collect();
-        // A model that failed to load, from a download cut short for example, is tried again now and then.
-        let retry = !emoji_state.is_initialized
-            && !emoji_state.is_initializing
-            && !emoji_state.entries.is_empty()
-            && emoji_state
-                .last_attempt
-                .is_none_or(|at| at.elapsed() >= RETRY_AFTER);
-        Ok((results, retry))
+            .collect())
     })
     .await
-    .map_err(|e| e.to_string())??;
-    if retry {
-        let shared_state = state.clone();
-        crate::app::spawn(async move {
-            let _ = load_model(app_handle, shared_state).await;
-        });
-    }
-    Ok(results)
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -316,13 +243,75 @@ mod tests {
 
     #[test]
     fn search_without_a_model_falls_back_to_names() {
-        let mut state = EmojiState {
-            entries: entries(&["heart", "smile"]),
-            init_error: Some("Failed to initialize model: no network".to_string()),
-            ..Default::default()
-        };
-        let indexes = search(&mut state, "smile").expect("search works without the model");
+        let mut state = EmojiState { entries: entries(&["heart", "smile"]), ..Default::default() };
+        let indexes = search(&mut state, None, "smile").expect("search works without the model");
         assert_eq!(indexes, vec![1]);
+    }
+
+    /// A tiny embedder: words of a concept share its dimension, other words get one of their own by hash.
+    struct Concepts {
+        model: String,
+        asked: Mutex<Vec<Vec<String>>>,
+    }
+
+    const CONCEPTS: &[&[&str]] = &[&["love", "heart", "hearts"], &["happy", "smile", "grinning"], &["car", "drive"]];
+
+    impl Concepts {
+        fn new(model: &str) -> Arc<Concepts> {
+            Arc::new(Concepts { model: String::from(model), asked: Mutex::default() })
+        }
+
+        /// How many times it was asked to embed more than one text (the descriptions).
+        fn batches(&self) -> usize {
+            self.asked.lock().unwrap().iter().filter(|texts| texts.len() > 1).count()
+        }
+    }
+
+    impl Embedder for Concepts {
+        fn model_id(&self) -> &str {
+            &self.model
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            self.asked.lock().unwrap().push(texts.to_vec());
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    let mut v = vec![0.0f32; CONCEPTS.len() + 64];
+                    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase) {
+                        let at = CONCEPTS.iter().position(|c| c.contains(&word.as_str())).unwrap_or_else(|| {
+                            CONCEPTS.len() + word.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % 64
+                        });
+                        v[at] += 1.0;
+                    }
+                    v
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn search_ranks_by_meaning_through_the_apps_embedder_indexing_once_per_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let concepts = Concepts::new("concepts");
+        embeddings::testing::set(&app, concepts.clone());
+        let state: SharedEmojiState = Default::default();
+        let keys: Vec<String> = ["red_car", "smile", "heart"].iter().map(|k| k.to_string()).collect();
+        assert_eq!(keyword_search(&emoji_entries(&keys), "love").len(), 0, "no name holds the word");
+        assert_eq!(init_emoji_search(app.clone(), keys.clone(), &state).await.unwrap(), "Initialized");
+        let found = search_emojis(app.clone(), String::from("love"), &state).await.unwrap();
+        assert_eq!(found[0]["emoji"], "heart");
+        let found = search_emojis(app.clone(), String::from("happy"), &state).await.unwrap();
+        assert_eq!(found[0]["emoji"], "smile");
+        init_emoji_search(app.clone(), keys, &state).await.unwrap();
+        assert_eq!(concepts.batches(), 1, "the descriptions were embedded once");
+
+        let other = Concepts::new("other");
+        embeddings::testing::set(&app, other.clone());
+        let found = search_emojis(app, String::from("drive"), &state).await.unwrap();
+        assert_eq!(found[0]["emoji"], "red_car");
+        assert_eq!(other.batches(), 1, "a new model indexes the descriptions again");
+        assert_eq!(concepts.batches(), 1);
     }
 
     #[test]

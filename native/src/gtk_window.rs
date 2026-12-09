@@ -36,9 +36,19 @@ thread_local! {
 }
 
 /// The areas' places in the window's list of them (`[header, nav, favorites, Tools, page]`).
+const HEADER: usize = 0;
 const NAV: usize = 1;
+const FAVORITES: usize = 2;
 const TOOLS: usize = 3;
 const PAGE: usize = 4;
+
+/// Whether area `at` draws again after a frame of area `from` (None: asked from elsewhere): only after a frame with
+/// input (`changed`), never its own. What one area's input changes shows in the others at once: a nav link's new page
+/// and its title in the header (2026-12-08: the header kept the last page's title for seconds, until something else
+/// drew it). Tools and the nav draw again only while shown, which the caller checks.
+fn redraws_after(at: usize, from: Option<usize>, changed: bool) -> bool {
+    changed && from != Some(at)
+}
 
 pub fn run(
     app: AppCtx,
@@ -66,6 +76,9 @@ pub fn run(
     shell.borrow_mut().core.start();
     // (The tray icon shows the window and closes it through these)
     shell.borrow_mut().window = Some(ui.clone());
+    // (Help dragged past the window's edge opens in a window of its own: only where an app knows where its windows
+    // are, which Wayland doesn't tell)
+    shell.borrow_mut().help_drag_out_ok = !on_wayland();
     // The screen saver: shown when asked, and asked by its watcher when this computer is idle
     crate::screen_saver::attach(ui.clone());
     crate::screen_saver::watch(app.clone());
@@ -108,7 +121,7 @@ pub fn run(
     ) {
         (Ok(h), Ok(n), Ok(f), Ok(t)) => (h, n, f, t),
         (Err(err), ..) | (_, Err(err), ..) | (_, _, Err(err), _) | (.., Err(err)) => {
-            eprintln!("The native UI can't be drawn: {err}");
+            eprintln!("Task Proxy's window can't be drawn: {err}");
             return 1;
         }
     };
@@ -228,7 +241,7 @@ pub fn run(
     }) {
         Ok(area) => area,
         Err(err) => {
-            eprintln!("The native UI can't be drawn: {err}");
+            eprintln!("Task Proxy's window can't be drawn: {err}");
             return 1;
         }
     };
@@ -264,11 +277,17 @@ pub fn run(
     // Help detached into a borderless window of its own (`Shell::help_window_ui`), while the shell has it so
     let help_window: Rc<RefCell<Option<HelpWindow>>> = Rc::default();
     let sync_views = Rc::new({
-        let (native_page, sync_terminals, shell, help_window) = (native_page.clone(), sync_terminals.clone(), shell.clone(), help_window.clone());
+        let (native_page, header, favorites, sync_terminals, shell, help_window) = (native_page.clone(), header.clone(), favorites.clone(), sync_terminals.clone(), shell.clone(), help_window.clone());
         move |from: Option<usize>, changed: bool| {
             sync_terminals(from, changed);
-            if changed && from != Some(PAGE) {
+            if redraws_after(PAGE, from, changed) {
                 native_page.redraw();
+            }
+            if redraws_after(HEADER, from, changed) {
+                header.redraw();
+            }
+            if redraws_after(FAVORITES, from, changed) {
+                favorites.redraw();
             }
             sync_help(&shell, &help_window, &native_page, changed);
         }
@@ -316,10 +335,19 @@ pub fn run(
     }
     // Once a frame is done, the Terminals panel shows or hides as the header's button left it.
     for (at, area) in [&header, &nav, &favorites, &terminals, &native_page].into_iter().enumerate() {
-        let (sync_views, sync_sites, this) = (sync_views.clone(), sync_sites.clone(), area.downgrade());
+        let (sync_views, sync_sites, this, page, shell) = (sync_views.clone(), sync_sites.clone(), area.downgrade(), native_page.downgrade(), shell.clone());
         area.on_output(move |_| {
             let changed = this.upgrade().is_some_and(|a| a.last_frame_had_input());
             sync_views(Some(at), changed);
+            // A page dragged from the nav: the nav holds the pointer (GTK's grab), and its moves alone are no input
+            // that draws the other areas, so the page area is asked to draw where it would go after each of its frames
+            if at == NAV
+                && !changed
+                && shell.try_borrow().is_ok_and(|s| s.panes.follows_nav())
+                && let Some(page) = page.upgrade()
+            {
+                page.redraw();
+            }
             // (The native page's websites go where it drew them)
             if at == PAGE {
                 sync_sites();
@@ -393,6 +421,21 @@ pub fn run(
     0
 }
 
+/// Whether GTK runs on Wayland, where an app can't place its windows or know where they are.
+fn on_wayland() -> bool {
+    gtk::gdk::Display::default().is_some_and(|display| display.type_().name().contains("Wayland"))
+}
+
+/// The pointer: where it is on the desktop, and whether its first button is held.
+fn pointer_now() -> Option<(i32, i32, bool)> {
+    let display = gtk::gdk::Display::default()?;
+    let device = display.default_seat()?.pointer()?;
+    let (_, x, y) = device.position();
+    let root = display.default_screen().root_window()?;
+    let (_, _, _, mask) = root.device_position(&device);
+    Some((x, y, mask.contains(gtk::gdk::ModifierType::BUTTON1_MASK)))
+}
+
 /// The detached Help window and the area drawing it.
 struct HelpWindow {
     window: gtk::Window,
@@ -444,13 +487,40 @@ fn sync_help(shell: &Rc<RefCell<Shell>>, slot: &Rc<RefCell<Option<HelpWindow>>>,
                     glib::Propagation::Stop
                 }
             });
-            // Its size is kept with the app
+            // Its size is kept with the app; moved, it's watched until it's let go, and let go over the app's window
+            // it goes back into the page there (not on Wayland, where neither window's place is known)
+            let watching = Rc::new(std::cell::Cell::new(false));
+            let main = page.widget().toplevel().and_then(|w| w.downcast::<gtk::Window>().ok());
             window.connect_configure_event({
                 let shell = shell.clone();
                 move |window, _| {
                     let (w, h) = window.size();
                     if let Ok(mut shell) = shell.try_borrow_mut() {
                         shell.help_window_size = fabric_ui::vec2(w as f32, h as f32);
+                    }
+                    if !watching.get() && !on_wayland() && let Some(main) = main.clone() {
+                        watching.set(true);
+                        let (shell, watching, window) = (shell.clone(), watching.clone(), window.clone());
+                        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                            let Some((_, _, held)) = pointer_now() else {
+                                watching.set(false);
+                                return glib::ControlFlow::Break;
+                            };
+                            if held {
+                                return glib::ControlFlow::Continue;
+                            }
+                            watching.set(false);
+                            let ((hx, hy), (hw, hh)) = (window.position(), window.size());
+                            let ((mx, my), (mw, mh)) = (main.position(), main.size());
+                            let rect = |x: i32, y: i32, w: i32, h: i32| fabric_ui::Rect::from_min_size(fabric_ui::vec2(x as f32, y as f32), fabric_ui::vec2(w as f32, h as f32));
+                            if Shell::help_dropped_on(rect(hx, hy, hw, hh), rect(mx, my, mw, mh))
+                                && let Ok(mut shell) = shell.try_borrow_mut()
+                            {
+                                shell.attach_help_at(fabric_ui::vec2((hx - mx) as f32, (hy - my) as f32));
+                                main.queue_draw();
+                            }
+                            glib::ControlFlow::Break
+                        });
                     }
                     false
                 }
@@ -474,7 +544,16 @@ fn sync_help(shell: &Rc<RefCell<Shell>>, slot: &Rc<RefCell<Option<HelpWindow>>>,
                     }
                 }
             });
+            // Dragged out of the app's window: opened under the pointer, held where the panel was, and the drag
+            // carried on by the system
+            let drag = shell.try_borrow_mut().ok().and_then(|mut s| s.help_drag_out.take()).zip(pointer_now());
+            if let Some((g, (x, y, _))) = drag {
+                window.move_(x - g.x.round() as i32, y - g.y.round() as i32);
+            }
             window.show_all();
+            if let Some((_, (x, y, true))) = drag {
+                window.begin_move_drag(1, x, y, gtk::current_event_time());
+            }
             *open = Some(HelpWindow { window, area });
         }
         (false, true) => {
@@ -535,5 +614,22 @@ fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebCo
         if let Some((view, _)) = hosted.views.get(key) {
             crate::site_view::run(view, command);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame with input in one area draws every other again, the header included (a nav link's page title), and
+    /// never itself; a frame without input (an animation's) draws none, so areas never draw each other for ever.
+    #[test]
+    fn a_frame_with_input_draws_the_other_areas_again() {
+        for at in [HEADER, FAVORITES, PAGE] {
+            assert!(redraws_after(at, Some(NAV), true), "{at} after the nav's input");
+            assert!(!redraws_after(at, Some(NAV), false), "{at} after the nav's animation");
+            assert!(!redraws_after(at, Some(at), true), "{at} after its own");
+        }
+        assert!(redraws_after(HEADER, None, true));
     }
 }

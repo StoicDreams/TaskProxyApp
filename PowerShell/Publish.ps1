@@ -92,7 +92,9 @@ function Invoke-Step([string]$Name, [string]$Script, [hashtable]$Arguments = @{}
 function Invoke-Check([string]$Name, [scriptblock]$Command) {
     Write-Host "== $Name" -ForegroundColor Cyan
     $global:LASTEXITCODE = 0
-    & $Command
+    # (Its errors are read with its output, as text: a program's stderr run in a script block was written to the
+    # log twice, 2026-12-08)
+    & ([scriptblock]::Create("$Command 2>&1")) | ForEach-Object { "$_" } | Out-Host
     if ($LASTEXITCODE) { throw "$Name failed with exit code $LASTEXITCODE." }
 }
 
@@ -105,6 +107,10 @@ function Invoke-Tests {
     }
     elseif (Test-Path 'Cargo.toml') {
         Invoke-Check 'Run the Rust tests' { cargo test }
+    }
+    # The built-in Tasks' item store (items/), pure
+    if (Test-Path 'items/Cargo.toml') {
+        Invoke-Check "Run the task items' tests" { cargo test -p taskproxy-items }
     }
     # The native app's screens' tests, with the recorder's, built without the isolated web views as CI builds them
     if (Test-Path 'native/Cargo.toml') {

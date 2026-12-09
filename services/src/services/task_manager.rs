@@ -1,4 +1,4 @@
-//! The Task Manager: the user's own processes on Linux, macOS, and Windows, with which ones run from a terminal,
+//! Processes, in Tools: the user's own processes on Linux, macOS, and Windows, with which ones run from a terminal,
 //! which outlived what started them, the ports they listen on, and the project folder they run in, so a process
 //! left behind by a terminal or editor can be found and stopped.
 //!
@@ -499,8 +499,8 @@ pub(crate) fn show_processes(state: &TaskManagerState, list: serde_json::Value) 
     Ok(())
 }
 
-/// Lets go of the process list when the Task Manager closes, so it costs nothing while closed.
-pub(crate) fn close_task_manager(state: &TaskManagerState) -> Result<(), String> {
+/// Lets go of the process list when Processes closes, so it costs nothing while closed.
+pub(crate) fn close_processes(state: &TaskManagerState) -> Result<(), String> {
     state
         .0
         .lock()

@@ -224,12 +224,15 @@ impl Pages {
         });
         if self.ai.trust == Some(at) {
             let name = current.as_ref().map(|m| m.label.clone()).unwrap_or_default();
-            crate::widgets::alert(ui, &format!("{name} runs as a command in this project's folder, where the project's own files, such as its settings for that tool, can change what it does, with everything your user account can do. Only continue if you trust this project."), "warning", false);
-            let (cancel, trust) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary"), &[crate::widgets::Action::new("Trust Project & Continue", "primary")]);
-            if cancel.clicked() {
+            // Asked in a dialog: Cancel at the left, the action at the right
+            let mut open = true;
+            let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust Project & Continue", "primary")]).width(520.0).show(ui, &mut open, |ui| {
+                ui.wrapped_label(&format!("{name} runs as a command in this project's folder, where the project's own files, such as its settings for that tool, can change what it does, with everything your user account can do. Only continue if you trust this project."));
+            });
+            if answer.cancelled {
                 self.ai.trust = None;
             }
-            if trust[0].clicked() {
+            if answer.pressed == Some(0) {
                 self.trust_and_write(at);
             }
         }

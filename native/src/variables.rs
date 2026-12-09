@@ -5,6 +5,9 @@
 //! and deleted. Page variables are the page's own, which the webview reports (`UiMessage::PageVariables`) and sets.
 //! Project and global variables each have a Sync switch, and their scope one for all of them (`sync.rs`).
 
+#[path = "variables_env_files.rs"]
+mod env_files;
+
 use fabric_ui::{Ui, Variant};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
@@ -81,13 +84,20 @@ pub struct Variables {
     /// The variable being edited, shown as it is rather than hidden, and its text.
     pub editing: Option<(Scope, String, String)>,
     pub ask: Option<Ask>,
+    /// Manage Environments' dialog is open.
     pub managing: bool,
+    /// Add Variable's dialog is open.
+    pub adding: bool,
+    /// Deleting an environment, asked first.
+    pub confirm_env_delete: Option<String>,
     pub new_env: String,
     /// Environments being renamed: their new names, by their names now.
     pub renames: Map<String, Value>,
     pub note: Option<(String, Variant)>,
     /// Which variables sync with your other computers (`sync.rs`).
     pub sync: crate::sync::SyncView,
+    /// Manage's `.env` files and comparison.
+    pub env_files: env_files::EnvFiles,
 }
 
 impl Variables {
@@ -106,6 +116,9 @@ impl Variables {
             editing: None,
             ask: None,
             managing: false,
+            adding: false,
+            confirm_env_delete: None,
+            env_files: env_files::EnvFiles::default(),
             new_env: String::new(),
             renames: Map::new(),
             note: None,
@@ -483,6 +496,13 @@ impl Variables {
                 self.renames.remove(&from);
                 String::from("Environment renamed")
             }
+            EnvChange::Look(name, color, protected) => {
+                for env in environments.iter_mut().filter(|e| e["name"] == name.as_str()) {
+                    env["color"] = Value::String(color.clone());
+                    env["protected"] = Value::Bool(protected);
+                }
+                if protected { format!("{name} is protected: running there asks first") } else { format!("{name} saved") }
+            }
             EnvChange::Delete(name) => {
                 if environments.len() <= 1 {
                     return;
@@ -523,34 +543,8 @@ impl Variables {
                 Err(err) => self.note = Some((err, Variant::Error)),
             }
         }
-        ui.heading("Variable Manager");
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Enabled");
-            for (key, label) in [
-                ("app-env-page-enabled", "Page"),
-                ("app-env-project-enabled", "Project"),
-                ("app-env-global-enabled", "Global"),
-            ] {
-                let mut on = taskproxy::shell_view::app_value(&self.app, key)
-                    .as_bool()
-                    .unwrap_or(true);
-                if ui.toggle(&mut on, label).changed() {
-                    self.patch_app(json!({ "set": { key: on } }), None);
-                }
-            }
-        });
-        if let Some((note, variant)) = self.note.clone() {
-            let variant = match variant {
-                Variant::Success => "success",
-                Variant::Error => "danger",
-                Variant::Warning => "warning",
-                _ => "info",
-            };
-            if crate::widgets::alert(ui, &note, variant, true) {
-                self.note = None;
-            }
-        }
-        // The tab last shown in this project, read back when the project opens
+        // The tab last shown in this project, read back when the project opens (before the header, whose Add
+        // Variable is for the scope shown)
         let project = taskproxy::shell_view::project_variables(&self.app).map(|(id, _)| id).unwrap_or_default();
         if project != self.scope_for {
             self.scope_for = project;
@@ -558,6 +552,26 @@ impl Variables {
                 self.scope = SCOPES[at];
             }
         }
+        let can_add = match self.scope {
+            Scope::Page => false,
+            Scope::Project => taskproxy::shell_view::project_variables(&self.app).is_some(),
+            Scope::Global => true,
+        };
+        let actions: Vec<crate::widgets::Action> = if can_add { vec![crate::widgets::Action::icon("Add Variable", "plus", "success")] } else { Vec::new() };
+        let pressed = crate::layout::screen_header(ui, "Variables", Some("Values scripts and pages use: the page's, then the project's, then the global ones."), &actions);
+        if pressed.first().is_some_and(|r| r.clicked()) {
+            self.adding = true;
+        }
+        // Which scopes are used, as toggle chips under the header
+        let scopes = [("app-env-page-enabled", "Page"), ("app-env-project-enabled", "Project"), ("app-env-global-enabled", "Global")];
+        let on: Vec<bool> = scopes.iter().map(|(key, _)| taskproxy::shell_view::app_value(&self.app, key).as_bool().unwrap_or(true)).collect();
+        let access: Vec<String> = scopes.iter().map(|(_, label)| format!("Use {label} variables")).collect();
+        let chips: Vec<crate::layout::Chip> = scopes.iter().zip(&on).zip(&access).map(|(((_, label), on), access)| crate::layout::Chip::new(label, *on).named(access)).collect();
+        let (clicked, ()) = crate::layout::chip_toggles(ui, Some("Enabled"), &chips, |_| {});
+        if let Some(at) = clicked {
+            self.patch_app(json!({ "set": { scopes[at].0: !on[at] } }), None);
+        }
+        ui.add_space(crate::layout::ROW_GAP);
         let mut at = SCOPES.iter().position(|s| *s == self.scope).unwrap_or(1);
         if ui.tabs(&mut at, &["Page", "Project", "Global"]).changed() {
             self.scope = SCOPES[at];
@@ -565,6 +579,7 @@ impl Variables {
             self.patch_project(json!({ "set": { SCOPE_KEY: SCOPE_NAMES[at] } }), None);
         }
         self.ask_ui(ui);
+        self.add_ui(ui);
         match self.scope {
             Scope::Page => {
                 let rows = self.page.clone();
@@ -577,37 +592,107 @@ impl Variables {
                 }
                 self.environments_ui(ui);
                 self.sync.scope_ui(ui, true);
-                ui.horizontal(|ui| {
-                    // (The field, then Add to its right, as the web one's)
-                    key_field(ui, &mut self.new_project_key);
-                    let key = self.new_project_key.clone();
-                    let r = ui.add_enabled(!key.trim().is_empty(), |ui| crate::widgets::button(ui, "Add", "success"));
-                    ui.tooltip(&r, if key.trim().is_empty() { "Type a key to add" } else { "Add the variable" });
-                    if r.clicked() {
-                        self.add(Scope::Project, &key);
-                    }
-                });
+                self.suggested_ui(ui, Scope::Project);
                 let rows = self.project_rows();
                 self.rows_ui(ui, Scope::Project, &rows);
             }
             Scope::Global => {
                 self.sync.scope_ui(ui, false);
-                ui.horizontal(|ui| {
-                    // (The field, then Add to its right, as the web one's)
-                    key_field(ui, &mut self.new_global_key);
-                    let key = self.new_global_key.clone();
-                    let r = ui.add_enabled(!key.trim().is_empty(), |ui| crate::widgets::button(ui, "Add", "success"));
-                    ui.tooltip(&r, if key.trim().is_empty() { "Type a key to add" } else { "Add the variable" });
-                    if r.clicked() {
-                        self.add(Scope::Global, &key);
-                    }
-                });
+                self.suggested_ui(ui, Scope::Global);
                 let rows = self.global_rows();
                 self.rows_ui(ui, Scope::Global, &rows);
             }
         }
         ui.add_space(8.0);
-        ui.scroll_area("variables-help", f32::INFINITY, |ui| crate::webui_md::help(ui, "d/help/variable_management.md"));
+        let app = self.app.clone();
+        let mut link = None;
+        ui.scroll_area("variables-help", f32::INFINITY, |ui| link = crate::app_pages::help_ui(ui, &app, "d/help/variable_management.md", true));
+        if let Some(url) = link.filter(|url| !url.starts_with('/')) {
+            self.call("open_url", serde_json::json!({ "url": url }), None);
+        }
+    }
+
+    /// Add Variable's dialog: the key (typed, or one of those the page or another scope uses, chosen with a click),
+    /// added to the scope shown.
+    fn add_ui(&mut self, ui: &mut Ui) {
+        if !self.adding {
+            return;
+        }
+        let scope = self.scope;
+        if scope == Scope::Page {
+            self.adding = false;
+            return;
+        }
+        let offered = self.suggested(scope);
+        let mut key = if scope == Scope::Project { self.new_project_key.clone() } else { self.new_global_key.clone() };
+        let ready = !key.trim().is_empty();
+        let mut open = true;
+        let answer = crate::layout::DialogForm::new("Add Variable", &[crate::widgets::Action::icon("Add Variable", "plus", "success").enabled(ready)])
+            .width(480.0)
+            .hint((!ready).then_some("Type its key, or choose one used elsewhere, to add it."))
+            .show(ui, &mut open, |ui| {
+                ui.wrapped_label(if scope == Scope::Project { "A project variable, with a value for each of the project's environments." } else { "A global variable, used by every project unless a project has its own." });
+                crate::widgets::text_field(ui, "Key", &mut key, "Such as API_URL", false);
+                let mut chosen = None;
+                if !offered.is_empty() {
+                    let chips: Vec<crate::layout::Chip> = offered.iter().take(crate::pickers::SHOWN).map(|k| crate::layout::Chip::new(k, *k == key.trim())).collect();
+                    chosen = crate::layout::chip_toggles(ui, Some(if scope == Scope::Global { "Used by the page or project:" } else { "Used by the page or global:" }), &chips, |_| {}).0;
+                }
+                chosen
+            });
+        if let Some(Some(at)) = answer.fields {
+            key = offered[at].clone();
+        }
+        if scope == Scope::Project {
+            self.new_project_key = key.clone();
+        } else {
+            self.new_global_key = key.clone();
+        }
+        if answer.pressed == Some(0) {
+            self.adding = false;
+            self.add(scope, key.trim());
+        } else if answer.cancelled {
+            self.adding = false;
+        }
+    }
+
+    /// The keys a scope is offered to add with a click: those the open page uses and the other scope has, not yet
+    /// defined here.
+    pub fn suggested(&self, scope: Scope) -> Vec<String> {
+        let project: Vec<String> = taskproxy::shell_view::project_variables(&self.app).map(|(_, d)| d.iter().map(|d| key_of(d).to_string()).collect()).unwrap_or_default();
+        let global: Vec<String> = taskproxy::shell_view::app_variables(&self.app).iter().map(|d| key_of(d).to_string()).filter(|k| !hidden_global(k)).collect();
+        let page: Vec<String> = self.page.iter().map(|(k, _)| k.clone()).collect();
+        let (here, elsewhere): (&[String], Vec<String>) = match scope {
+            Scope::Global => (&global, page.into_iter().chain(project.iter().cloned()).collect()),
+            _ => (&project, page.into_iter().chain(global.iter().cloned()).collect()),
+        };
+        let mut out: Vec<String> = Vec::new();
+        for key in elsewhere {
+            if !key.trim().is_empty() && !key.starts_with('_') && !here.contains(&key) && !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// The keys offered to add with a click, below the Key field.
+    fn suggested_ui(&mut self, ui: &mut Ui, scope: Scope) {
+        let offered = self.suggested(scope);
+        if offered.is_empty() {
+            return;
+        }
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(if scope == Scope::Global { "Used by the page or project:" } else { "Used by the page or global:" });
+            for key in offered.iter().take(crate::pickers::SHOWN) {
+                if ui.push_id(("suggested", key.as_str()), |ui| crate::widgets::icon_button(ui, "plus", &format!("Add {key}"), "secondary")).clicked() {
+                    chosen = Some(key.clone());
+                }
+            }
+        });
+        if let Some(key) = chosen {
+            self.add(scope, &key);
+        }
     }
 
     fn environments_ui(&mut self, ui: &mut Ui) {
@@ -616,71 +701,96 @@ impl Variables {
             .iter()
             .filter_map(|e| e["name"].as_str().map(String::from))
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            let labels: Vec<&str> = names.iter().map(String::as_str).collect();
-            let mut at = names.iter().position(|n| *n == active).unwrap_or(0);
-            if crate::widgets::select(ui, "Environment:", &mut at, &labels).changed() {
-                let name = names[at].clone();
-                self.choose_environment(&name);
+        // The environment chosen at the left, Manage Environments at the right
+        let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut at = names.iter().position(|n| *n == active).unwrap_or(0);
+        let (chose, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::select(ui, "Environment:", &mut at, &labels).changed(), &[crate::widgets::Action::icon("Manage Environments", "sliders", "")]);
+        if chose {
+            let name = names[at].clone();
+            self.choose_environment(&name);
+        }
+        if pressed[0].clicked() {
+            self.managing = true;
+        }
+        // Deleting an environment asks first (in place of Manage's dialog, which comes back after)
+        if let Some(name) = self.confirm_env_delete.clone() {
+            let mut open = true;
+            let answer = ui.confirm_dialog(&mut open, "Delete Environment", &format!("Delete the environment {name}, with its values? The others keep theirs."), "Delete", "Cancel");
+            if answer == Some(true) {
+                self.manage(EnvChange::Delete(name));
             }
-            let r = crate::widgets::button(ui, if self.managing { "Done" } else { "Manage" }, "primary");
-            ui.tooltip(&r, "Manage Environments");
-            if r.clicked() {
-                self.managing = !self.managing;
+            if answer.is_some() || !open {
+                self.confirm_env_delete = None;
             }
-        });
+            return;
+        }
         if !self.managing {
             return;
         }
-        ui.heading("Manage Environments");
-        // Where the project's websites (in its pages) keep their data: apart for each environment, or shared
-        let mut shared = usize::from(self.data("_siteDataShared") == Value::Bool(true));
-        ui.label("Websites in this project's pages keep their sign-ins and data");
-        if ui.segmented(&mut shared, &["Apart for each environment", "Shared by every environment"]).changed() {
-            self.patch_project(json!({ "set": { "_siteDataShared": shared == 1 } }), None);
-        }
+        let mut open = true;
         let mut change = None;
-        for name in &names {
-            ui.horizontal_wrapped(|ui| {
-                let mut text = self
-                    .renames
-                    .get(name)
-                    .and_then(Value::as_str)
-                    .unwrap_or(name)
-                    .to_string();
-                if ui
-                    .text_edit(&mut text, &format!("Name of {name}"))
-                    .changed()
-                {
-                    self.renames
-                        .insert(name.clone(), Value::String(text.clone()));
-                }
-                let renamed = !text.trim().is_empty() && text != *name;
-                if ui
-                    .add_enabled(names.len() > 1, |ui| {
-                        ui.small_button(&format!("Delete {name}"))
-                    })
-                    .clicked()
-                {
-                    change = Some(EnvChange::Delete(name.clone()));
-                }
-                if ui
-                    .add_enabled(renamed, |ui| ui.small_button(&format!("Save {name}")))
-                    .clicked()
-                {
-                    change = Some(EnvChange::Rename(name.clone(), text.clone()));
-                }
+        let note = self.note.clone().map(|(text, variant)| (text, if variant == Variant::Error { "danger" } else if variant == Variant::Warning { "warning" } else { "success" }));
+        let answer = crate::layout::DialogForm::new("Manage Environments", &[])
+            .width(720.0)
+            .cancel("Done")
+            .alert(note.as_ref().map(|(t, v)| (t.as_str(), *v)))
+            .show(ui, &mut open, |ui| {
+                // Where the project's websites (in its pages) keep their data: apart for each environment, or shared
+                crate::layout::section(ui, "Websites' Data", Some("Websites in this project's pages keep their sign-ins and data"), |ui| {
+                    let mut shared = usize::from(self.data("_siteDataShared") == Value::Bool(true));
+                    if ui.segmented(&mut shared, &["Apart for each environment", "Shared by every environment"]).changed() {
+                        self.patch_project(json!({ "set": { "_siteDataShared": shared == 1 } }), None);
+                    }
+                });
+                crate::layout::section(ui, "Environments", Some("Each one's name, its colour in the header, and whether running there asks first."), |ui| {
+                    for name in &names {
+                        ui.push_id(("env", name), |ui| {
+                            let mut text = self.renames.get(name).and_then(Value::as_str).unwrap_or(name).to_string();
+                            if ui.text_edit(&mut text, &format!("Name of {name}")).changed() {
+                                self.renames.insert(name.clone(), Value::String(text.clone()));
+                            }
+                            let renamed = !text.trim().is_empty() && text != *name;
+                            // Its colour (shown in the header) and whether running there asks first
+                            let env = environments.iter().find(|e| e["name"] == name.as_str()).cloned().unwrap_or(Value::Null);
+                            let color = env_color(&env);
+                            let mut at = ENV_COLORS.iter().position(|(n, _)| *n == color).unwrap_or(0);
+                            let labels: Vec<&str> = ENV_COLORS.iter().map(|(_, l)| *l).collect();
+                            let mut protected = env["protected"] == true;
+                            let (recolored, pressed) = crate::widgets::action_row(
+                                ui,
+                                |ui| {
+                                    let recolored = ui.combo(&format!("Colour of {name}"), &mut at, &labels).changed();
+                                    let guarded = ui.checkbox(&mut protected, &format!("Protected (running in {name} asks first)")).changed();
+                                    recolored || guarded
+                                },
+                                &[crate::widgets::Action::icon(&format!("Save {name}"), "save", "primary").enabled(renamed), crate::widgets::Action::icon(&format!("Delete {name}"), "trash", "").enabled(names.len() > 1)],
+                            );
+                            if recolored {
+                                change = Some(EnvChange::Look(name.clone(), ENV_COLORS[at].0.to_string(), protected));
+                            }
+                            if pressed[0].clicked() && renamed {
+                                change = Some(EnvChange::Rename(name.clone(), text.clone()));
+                            }
+                            if pressed[1].clicked() && names.len() > 1 {
+                                self.confirm_env_delete = Some(name.clone());
+                            }
+                        });
+                        ui.add_space(crate::layout::ROW_GAP);
+                    }
+                    let ready = !self.new_env.trim().is_empty();
+                    let (_, add) = crate::widgets::action_row(ui, |ui| ui.text_edit(&mut self.new_env, "New Environment Name"), &[crate::widgets::Action::icon("Add Environment", "plus", "success").enabled(ready)]);
+                    if add[0].clicked() && ready {
+                        change = Some(EnvChange::Add(self.new_env.clone()));
+                    }
+                });
+                crate::layout::section(ui, ".env Files and Comparison", None, |ui| self.env_files_ui(ui));
             });
+        if answer.alert_closed {
+            self.note = None;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.text_edit(&mut self.new_env, "New Environment Name");
-            if ui
-                .add_enabled(!self.new_env.trim().is_empty(), |ui| ui.button("Add New"))
-                .clicked()
-            {
-                change = Some(EnvChange::Add(self.new_env.clone()));
-            }
-        });
+        if answer.cancelled {
+            self.managing = false;
+        }
         if let Some(change) = change {
             self.manage(change);
         }
@@ -721,12 +831,15 @@ impl Variables {
     /// A scope's variables: each key, its value hidden until edited, and what can be done with it.
     fn rows_ui(&mut self, ui: &mut Ui, scope: Scope, rows: &[(String, String)]) {
         if rows.is_empty() {
-            let name = match scope {
-                Scope::Page => "Page",
-                Scope::Project => "Project",
-                Scope::Global => "Global",
+            let (title, what) = match scope {
+                Scope::Page => ("No page variables", "The page shown sets none. A page's front matter, its scripts' $variables and its {PLACEHOLDERS} show here, to set for that page."),
+                Scope::Project => ("No project variables yet", "Project variables hold values for this project's scripts and pages, one for each of its environments, such as an API address."),
+                Scope::Global => ("No global variables yet", "Global variables hold values every project can use, such as a token, unless a project has its own."),
             };
-            ui.weak(&format!("No {name} variables defined."));
+            let action = (scope != Scope::Page).then(|| crate::widgets::Action::icon("Add Variable", "plus", "success"));
+            if crate::layout::empty_state(ui, title, what, action) {
+                self.adding = true;
+            }
             return;
         }
         let mut copy = None;
@@ -796,16 +909,15 @@ impl Variables {
                 if syncs && self.sync.row_button(&mut a, scope == Scope::Project, key, icon) {
                     a.add_space(4.0);
                 }
-                if scope != Scope::Page {
-                    if button(&mut a, "eraser", &format!("Clear {key}"), "Clear Value", "warning") {
-                        self.ask = Some(Ask::Clear(scope, key.clone()));
-                    }
-                    if button(&mut a, "trash", &format!("Delete {key}"), "Delete Variable", "danger") {
-                        self.ask = Some(Ask::Delete(scope, key.clone()));
-                    }
+                if scope != Scope::Page && button(&mut a, "eraser", &format!("Clear {key}"), "Clear Value", "warning") {
+                    self.ask = Some(Ask::Clear(scope, key.clone()));
                 }
                 if button(&mut a, "copy", &format!("Copy {key}"), "Copy Value to Clipboard", "info") {
                     copy = Some(value.clone());
+                }
+                // (Delete last of the row's buttons, never the most prominent, asking first)
+                if scope != Scope::Page && button(&mut a, "trash", &format!("Delete {key}"), "Delete Variable", "secondary") {
+                    self.ask = Some(Ask::Delete(scope, key.clone()));
                 }
             }
         });
@@ -825,6 +937,27 @@ pub enum EnvChange {
     Add(String),
     Rename(String, String),
     Delete(String),
+    /// An environment's colour (a theme's name) and whether it's protected.
+    Look(String, String, bool),
+}
+
+/// The colours an environment can be shown in: theme names, and what they're called.
+pub const ENV_COLORS: [(&str, &str); 6] = [("info", "Blue"), ("success", "Green"), ("warning", "Amber"), ("danger", "Red"), ("primary", "Primary"), ("secondary", "Grey")];
+
+/// An environment's colour (a theme's name): its own, else red for one named for production, amber for staging or
+/// testing, and blue for the rest.
+pub fn env_color(env: &Value) -> String {
+    if let Some(color) = env["color"].as_str().filter(|c| ENV_COLORS.iter().any(|(n, _)| n == c)) {
+        return color.to_string();
+    }
+    let name = env["name"].as_str().unwrap_or_default().to_lowercase();
+    if name.starts_with("prod") || name == "live" {
+        String::from("danger")
+    } else if ["stag", "test", "qa", "uat", "preprod"].iter().any(|w| name.starts_with(w)) {
+        String::from("warning")
+    } else {
+        String::from("info")
+    }
 }
 
 /// The scope tabs, in order, and their names as each project keeps the one last shown (`_varScope`).
@@ -833,16 +966,6 @@ const SCOPE_NAMES: [&str; 3] = ["page", "project", "global"];
 const SCOPE_KEY: &str = "_varScope";
 
 /// The new variable's Key field, leaving the Add button after it its room on the row.
-fn key_field(ui: &mut Ui, key: &mut String) {
-    let theme = ui.theme().clone();
-    let add_w = ui.layout_text("Add", theme.text_size, None).size.x + theme.button_padding.x * 2.0 + theme.item_spacing.x;
-    let rect = fabric_ui::Rect::from_min_size(ui.cursor(), fabric_ui::vec2((ui.available_width() - add_w).max(60.0), theme.row_height));
-    let mut field = ui.child_ui(rect, fabric_ui::Direction::Vertical);
-    field.text_edit(key, "Key");
-    drop(field);
-    ui.allocate(rect.size());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,6 +1035,21 @@ mod tests {
         })
         .await
         .expect("the services answered");
+    }
+
+    /// A project's .env file is read into an environment: its names defined (secrets by their names) and their values
+    /// set there, and now when it's the active one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dotenv_file_is_imported_into_an_environment() {
+        let (app, dir) = project().await;
+        let mut v = Variables::new(app.clone(), Arc::new(|| {}));
+        v.import_env(".env", "API_URL=https://dev.example.com\nAPI_TOKEN=\"t 1\"\n", "dev");
+        until(&mut v, |v| v.project_rows().len() == 2).await;
+        assert_eq!(v.project_rows(), vec![(String::from("API_TOKEN"), String::from("t 1")), (String::from("API_URL"), String::from("https://dev.example.com"))]);
+        let (_, definitions) = taskproxy::shell_view::project_variables(&app).unwrap();
+        assert!(definitions.contains(&String::from("API_TOKEN|secret|")) && definitions.contains(&String::from("API_URL|text|")), "{definitions:?}");
+        assert_eq!(v.environments().0[0]["variables"]["API_URL"], "https://dev.example.com");
+        assert!(!dir.path().join("repo/.env.dev").exists(), "nothing written into the project");
     }
 
     /// Deleting a variable asks in a dialog (2026-12-07: the question was a line in the panel), and Cancel keeps it.
@@ -986,20 +1124,49 @@ mod tests {
         .expect("synced");
     }
 
-    #[test]
-    fn the_add_button_sits_to_the_right_of_its_key_field() {
-        let mut harness = fabric_ui::Harness::new(|ui| {
-            ui.horizontal(|ui| {
-                let mut key = String::new();
-                key_field(ui, &mut key);
-                crate::widgets::button(ui, "Add", "success");
-            });
+    /// Add Variable is the header's primary action, asking for the key in a dialog with the keys used elsewhere
+    /// offered as choices; one chosen is added to the scope shown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn add_variable_asks_in_a_dialog_with_keys_used_elsewhere_offered() {
+        let (app, _dir) = project().await;
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Variables::new(app.clone(), Arc::new(|| {}))));
+        shown.lock().unwrap().set(Scope::Global, "API_URL", "https://example.com");
+        let drawn = shown.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let mut v = drawn.lock().unwrap();
+            v.scope = Scope::Project;
+            v.scope_for = taskproxy::shell_view::project_variables(&v.app).map(|(id, _)| id).unwrap_or_default();
+            v.ui(ui)
         });
-        harness.set_size(fabric_ui::vec2(500.0, 200.0)).step();
-        let field = harness.get(fabric_ui::Role::TextInput, "Key").rect;
-        let add = harness.get(fabric_ui::Role::Button, "Add").rect;
-        assert!(add.min.x >= field.max.x && (add.center().y - field.center().y).abs() < 4.0, "{field:?} {add:?}");
-        assert!(add.max.x <= 500.5 && field.width() > 300.0, "the field takes the rest of the row");
+        harness.set_size(fabric_ui::vec2(800.0, 800.0)).step();
+        let (title, add) = (harness.get(fabric_ui::Role::Heading, "Variables").rect, harness.get(fabric_ui::Role::Button, "Add Variable").rect);
+        assert!(add.min.x > title.max.x, "Add Variable at the header's right");
+        assert!(harness.query(fabric_ui::Role::TextInput, "Key").is_none(), "no form on the panel");
+        harness.click(fabric_ui::Role::Button, "Add Variable").steps(2);
+        harness.get(fabric_ui::Role::Dialog, "Add Variable");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while {
+                harness.step();
+                harness.query(fabric_ui::Role::ToggleButton, "API_URL").is_none()
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("offered in the dialog");
+        harness.click(fabric_ui::Role::ToggleButton, "API_URL").steps(2);
+        let buttons: Vec<_> = harness.all(fabric_ui::Role::Button).into_iter().filter(|b| b.label == "Add Variable").collect();
+        let primary = buttons.iter().max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y)).unwrap().rect;
+        harness.click_at(primary.center()).steps(2);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !taskproxy::shell_view::project_variables(&app).is_some_and(|(_, d)| d.iter().any(|d| key_of(d) == "API_URL")) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("added to the project");
+        assert!(!shown.lock().unwrap().adding, "the dialog closed");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1059,5 +1226,40 @@ mod tests {
                 .any(|(k, val)| k == "port" && val == "8080")
         })
         .await;
+    }
+
+    /// A key the global scope has is offered in the project's with a click, and added there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_used_elsewhere_is_added_with_a_click() {
+        let (app, _dir) = project().await;
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Variables::new(app.clone(), Arc::new(|| {}))));
+        shown.lock().unwrap().set(Scope::Global, "API_URL", "https://example.com");
+        let drawn = shown.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let mut v = drawn.lock().unwrap();
+            v.scope = Scope::Project;
+            v.scope_for = taskproxy::shell_view::project_variables(&v.app).map(|(id, _)| id).unwrap_or_default();
+            v.ui(ui)
+        });
+        harness.set_size(fabric_ui::vec2(800.0, 800.0)).step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while {
+                harness.step();
+                harness.query(fabric_ui::Role::Button, "Add API_URL").is_none()
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("offered");
+        harness.click(fabric_ui::Role::Button, "Add API_URL").step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !taskproxy::shell_view::project_variables(&app).is_some_and(|(_, d)| d.iter().any(|d| key_of(d) == "API_URL")) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("added to the project");
     }
 }

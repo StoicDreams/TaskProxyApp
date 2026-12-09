@@ -26,9 +26,14 @@ impl Ran {
 /// Installs PowerShell on `app`'s computer, playing each script with `play` (given what it was started with, and the
 /// run itself to print to; its exit code is what `play` returns). Every script started is kept, in order.
 pub fn play_pwsh(app: &AppCtx, play: impl Fn(&Ran, &mut Call) -> i32 + Send + Sync + 'static) -> Arc<Mutex<Vec<Ran>>> {
+    play_pwsh_on(&taskproxy::shell_view::testing::play_computer(app), play)
+}
+
+/// As `play_pwsh`, on a played computer the test scripts further (its home, its files).
+pub fn play_pwsh_on(played: &taskproxy::os::Played, play: impl Fn(&Ran, &mut Call) -> i32 + Send + Sync + 'static) -> Arc<Mutex<Vec<Ran>>> {
     let kept: Arc<Mutex<Vec<Ran>>> = Arc::default();
     let runs = kept.clone();
-    taskproxy::shell_view::testing::play_computer(app).pwsh(move |mut call| {
+    played.pwsh(move |mut call| {
         let file = call.arg_after("-File").map(String::from).unwrap_or_default();
         let after = call.args.iter().position(|a| a == "-File").map_or(Vec::new(), |at| call.args[at + 2..].to_vec());
         let ran = Ran { script: std::fs::read_to_string(&file).unwrap_or_default(), args: after, cwd: call.cwd.clone().unwrap_or_default() };

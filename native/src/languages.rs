@@ -48,11 +48,13 @@ pub struct Languages {
     pub note: Option<(String, &'static str)>,
     /// A step just started: its terminal, for Terminals to show.
     pub started: Option<String>,
+    /// Remove asking first: the pack's id and name.
+    pub confirm_remove: Option<(Value, String)>,
 }
 
 impl Languages {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Languages {
-        Languages { app, inbox: Arc::default(), wake, loaded: None, asked: false, note: None, started: None }
+        Languages { app, inbox: Arc::default(), wake, loaded: None, asked: false, note: None, started: None, confirm_remove: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
@@ -98,14 +100,15 @@ impl Languages {
         for item in items {
             match item {
                 Incoming::Loaded { installed, catalog } => self.loaded = Some((installed, catalog)),
-                Incoming::Note(text, variant) => self.note = Some((text, variant)),
+                Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
+                Incoming::Note(..) => {}
                 Incoming::Started(name) => self.started = Some(name),
             }
         }
         if !self.asked {
             self.load();
         }
-        ui.weak("Language packs give the Files editor completion, errors as you type, go to definition, rename and more, from each language's own language server. A server starts only in projects you trust, since it reads the project and can run its code.");
+        ui.wrapped_label("Language packs give the Files editor completion, errors as you type, go to definition, rename and more, from each language's own language server. A server starts only in projects you trust, since it reads the project and can run its code.");
         if let Some((text, variant)) = self.note.clone()
             && crate::widgets::alert(ui, &text, variant, true)
         {
@@ -116,15 +119,13 @@ impl Languages {
             return;
         };
         let installed_list = installed.clone().unwrap_or_default();
-        ui.add_space(PADDING);
-        ui.heading(&if installed_list.is_empty() { String::from("Installed") } else { format!("Installed ({})", installed_list.len()) });
-        ui.add_space(PADDING * 0.5);
+        crate::layout::section_header(ui, &if installed_list.is_empty() { String::from("Installed") } else { format!("Installed ({})", installed_list.len()) }, &[]);
         match &installed {
             Err(err) => {
                 ui.wrapped_label(err);
             }
             Ok(list) if list.is_empty() => {
-                ui.wrapped_label("No language packs are installed yet.");
+                crate::layout::empty_state(ui, "No language packs yet", "Install one from those available below, and the Files editor completes, checks and finds your code in that language.", None);
             }
             Ok(list) => {
                 for pack in list {
@@ -134,17 +135,14 @@ impl Languages {
                 }
             }
         }
-        ui.add_space(PADDING);
         match &catalog {
             Err(err) => {
-                ui.heading("Available");
-                ui.add_space(PADDING * 0.5);
+                crate::layout::section_header(ui, "Available", &[]);
                 crate::widgets::alert(ui, &format!("The language catalog couldn't be reached. {err}"), "warning", false);
             }
             Ok(list) => {
                 let left: Vec<&Value> = list.iter().filter(|e| !installed_list.iter().any(|p| p["id"] == e["id"])).collect();
-                ui.heading(&if left.is_empty() { String::from("Available") } else { format!("Available ({})", left.len()) });
-                ui.add_space(PADDING * 0.5);
+                crate::layout::section_header(ui, &if left.is_empty() { String::from("Available") } else { format!("Available ({})", left.len()) }, &[]);
                 if left.is_empty() {
                     ui.wrapped_label("Every pack in the catalog is installed.");
                 }
@@ -153,12 +151,9 @@ impl Languages {
                     ui.push_id(entry["id"].as_str().unwrap_or_default(), |ui| {
                         crate::widgets::bordered(ui, fabric_ui::Color::TRANSPARENT, Some(ui.theme().text.alpha(0.4)), |ui| {
                             card_head(ui, &entry, "Not installed", None);
-                            ui.horizontal_wrapped(|ui| {
-                                push_right(ui, &["Install"]);
-                                if crate::widgets::icon_button(ui, "download", "Install", "success").clicked() {
-                                    self.install(&entry["id"]);
-                                }
-                            });
+                            if crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::icon("Install", "download", "success")]).1[0].clicked() {
+                                self.install(&entry["id"]);
+                            }
                         });
                     });
                     ui.add_space(PADDING * 0.5);
@@ -216,24 +211,44 @@ impl Languages {
                 self.run_step(&format!("Update {name}"), &run);
             }
         }
-        // Remove, the one that takes something away, on the left; the primary action on the right
+        // Its actions at the right: Website, Check Again, Update Pack (the primary one), and Remove last, asking first
         let check = if found { "Check Again" } else { "Check for the Server" };
         let newer = listed
             .and_then(|l| l["version"].as_str())
             .filter(|v| crate::plugins::is_newer(v, pack["version"].as_str().unwrap_or_default()))
             .map(|v| format!("Update Pack to {v}"));
         let site = pack["homepage"].as_str().map(String::from);
-        let mut texts = vec!["Remove"];
+        let mut actions = Vec::new();
         if site.is_some() {
-            texts.push("Website");
+            actions.push(crate::widgets::Action::icon("Website", "globe", ""));
         }
-        texts.push(check);
+        actions.push(crate::widgets::Action::icon(check, "refresh", ""));
         if let Some(newer) = &newer {
-            texts.push(newer.as_str());
+            actions.push(crate::widgets::Action::icon(newer, "download", "primary"));
         }
-        ui.horizontal_wrapped(|ui| {
-            push_right(ui, &texts);
-            if crate::widgets::icon_button(ui, "trash", "Remove", "danger").clicked() {
+        actions.push(crate::widgets::Action::icon("Remove", "trash", ""));
+        let pressed = crate::widgets::action_row(ui, |_| {}, &actions).1;
+        let clicked = |text: &str| actions.iter().position(|a| a.text == text).is_some_and(|i| pressed[i].clicked());
+        if clicked("Remove") {
+            self.confirm_remove = Some((pack["id"].clone(), name.clone()));
+        }
+        if let Some(site) = site
+            && clicked("Website")
+        {
+            self.call("open_url", json!({ "url": site }), |_| None);
+        }
+        if clicked(check) {
+            self.load();
+        }
+        if let Some(newer) = &newer
+            && clicked(newer)
+        {
+            self.install(&pack["id"]);
+        }
+        if self.confirm_remove.as_ref().is_some_and(|(id, _)| *id == pack["id"]) {
+            let mut open = true;
+            let answer = ui.confirm_dialog(&mut open, "Remove Language Pack", &format!("Remove {name}? Its server stays installed on this computer, and you can install the pack again."), "Remove", "Cancel");
+            if answer == Some(true) {
                 let msg = format!("{name} was removed. Its server stays installed on this computer.");
                 self.call("language_remove", json!({ "id": pack["id"] }), move |r| Some(match r {
                     Ok(_) => Incoming::Note(msg, "success"),
@@ -241,20 +256,10 @@ impl Languages {
                 }));
                 self.load();
             }
-            if let Some(site) = site
-                && crate::widgets::icon_button(ui, "globe", "Website", "secondary").clicked()
-            {
-                self.call("open_url", json!({ "url": site }), |_| None);
+            if answer.is_some() || !open {
+                self.confirm_remove = None;
             }
-            if crate::widgets::icon_button(ui, "refresh", check, "info").clicked() {
-                self.load();
-            }
-            if let Some(newer) = &newer
-                && crate::widgets::icon_button(ui, "download", newer, "primary").clicked()
-            {
-                self.install(&pack["id"]);
-            }
-        });
+        }
     }
 
     fn install(&mut self, id: &Value) {
@@ -277,7 +282,7 @@ impl Languages {
     /// Runs a step's command in Terminals (named for the pack), in the open project.
     fn run_step(&mut self, name: &str, command: &str) {
         if taskproxy::shell_view::open_project(&self.app).is_none() {
-            self.note = Some((String::from("Open a project first. Its commands run in the Terminal Manager."), "warning"));
+            self.note = Some((String::from("Open a project first. Its commands run in Terminals."), "warning"));
             return;
         }
         let terminal = name.to_string();
@@ -286,13 +291,6 @@ impl Languages {
             Err(err) => Incoming::Note(err, "danger"),
         }));
     }
-}
-
-/// Moves a row's buttons (`texts`, with Web UI's icons) to its right end, as the web card's `.actions` row is.
-fn push_right(ui: &mut Ui, texts: &[&str]) {
-    let gap = ui.theme().item_spacing.x;
-    let w = crate::widgets::icon_buttons_width(ui, texts, gap);
-    ui.add_space((ui.available_width() - w - gap).max(0.0));
 }
 
 /// A pack's head (its name, the pack's version, and a word on its state at the right, in `state_color`), what it's for,

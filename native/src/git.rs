@@ -16,6 +16,10 @@ use taskproxy::commands::Args;
 
 #[path = "git_tabs.rs"]
 mod tabs;
+#[path = "git_maintenance.rs"]
+mod maintenance;
+#[path = "git_tickets.rs"]
+mod tickets;
 
 /// How long typing in the message pauses before it's kept in the project's data, as the web one waits.
 const MESSAGE_DELAY: Duration = Duration::from_millis(500);
@@ -29,6 +33,11 @@ const PAD: f32 = 8.0;
 /// The changed files' share of the commit panes (the web one's `minmax(320px, 2fr) 3fr`), and the least they take.
 const LIST_SHARE: f32 = 0.4;
 const LIST_MIN: f32 = 320.0;
+/// The least height the changed files are given, below the message, tickets and Commit.
+const FILES_MIN_H: f32 = 160.0;
+/// The repo picker's least width beside the toolbar's buttons (narrower, the buttons go under it), and its most.
+const REPO_MIN_W: f32 = 240.0;
+const REPO_MOST_W: f32 = 560.0;
 
 /// A changed file's lines added and removed, and its sizes, as `get_git_change_stats` gives them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,6 +58,7 @@ pub enum Tab {
     Ignore,
     Auth,
     Queue,
+    Maintenance,
 }
 
 impl Tab {
@@ -61,6 +71,7 @@ impl Tab {
             Tab::Ignore => "tab-ignore",
             Tab::Auth => "tab-remote",
             Tab::Queue => "tab-queue",
+            Tab::Maintenance => "tab-maintenance",
         }
     }
 
@@ -72,6 +83,7 @@ impl Tab {
             Tab::Ignore,
             Tab::Auth,
             Tab::Queue,
+            Tab::Maintenance,
         ]
         .into_iter()
         .find(|tab| tab.id() == id)
@@ -159,6 +171,10 @@ pub struct Git {
     pub project: Option<String>,
     pub repos: Option<Vec<String>>,
     pub repo: Option<String>,
+    /// The Maintenance tab.
+    maintenance: maintenance::Maintenance,
+    /// The tickets chosen for the next commit.
+    pub tickets: tickets::Tickets,
     /// Each repo's changes, ahead and behind, and CI, for the repo picker.
     pub repo_status: Value,
     pub changes: Vec<Change>,
@@ -170,6 +186,9 @@ pub struct Git {
     pub sides: Option<Result<Sides, String>>,
     /// `sides` lined up, and the rows shown of them, for Show Full File as it was when they were (None: not yet).
     diff: Option<(bool, std::rc::Rc<LinedUp>)>,
+    /// What a search result found in a pending change: its line scrolled to and the text marked on it, until Escape
+    /// or another result (`Shell::clear_found`).
+    pub found: Option<DiffFound>,
     pub remote: Option<Result<Value, String>>,
     pub message: String,
     message_changed: Option<Instant>,
@@ -178,6 +197,9 @@ pub struct Git {
     pub tab: Tab,
     /// The commit queue's jobs, as `commit_jobs` and `commit-jobs-changed` give them.
     pub jobs: Value,
+    /// A commit's Run Before Commit script just started in the repo shown: its terminal and project, for Terminals to
+    /// show, as the web Git Controller opened it.
+    pub started: Option<(String, String)>,
     pub note: Option<(String, Variant)>,
     pub confirm: Option<Confirm>,
     /// The name typed for a new branch.
@@ -188,6 +210,10 @@ pub struct Git {
     pub open_files: bool,
     /// Run Before Commit waits for the project to be trusted, which the user is asked to do.
     pub trust: bool,
+    /// Run Before Commit in a protected environment waits for the question; once answered, the commit is sent
+    /// `confirmed`.
+    pub confirm_env: crate::protect::Confirm<()>,
+    env_confirmed: bool,
     /// When CI is checked again, while a run is going.
     ci_again: Option<Instant>,
     /// Plugins' cards about the current branch (the Jira issue it's for), under the status, as the web one's; the
@@ -473,6 +499,8 @@ impl Git {
             project: None,
             repos: None,
             repo: None,
+            maintenance: maintenance::Maintenance::default(),
+            tickets: tickets::Tickets::default(),
             repo_status: Value::Null,
             changes: Vec::new(),
             changes_repo: None,
@@ -481,12 +509,14 @@ impl Git {
             selected: None,
             sides: None,
             diff: None,
+            found: None,
             remote: None,
             message: String::new(),
             message_changed: None,
             switches_w: 0.0,
             tab: Tab::Commit,
             jobs: Value::Null,
+            started: None,
             note: None,
             confirm: None,
             branch_name: String::new(),
@@ -494,6 +524,8 @@ impl Git {
             tabs: tabs::State::default(),
             open_files: false,
             trust: false,
+            confirm_env: crate::protect::Confirm::default(),
+            env_confirmed: false,
             ci_again: None,
             cards: Vec::new(),
             cards_load: 0,
@@ -937,8 +969,19 @@ impl Git {
             })
             .cloned()
             .collect();
+        let project_path = taskproxy::shell_view::open_project_path(&self.app);
+        // A job of the repo shown that just went on to its script: Terminals shows it
+        let was_script = |id: &Value| self.jobs["active"].as_array().is_some_and(|a| a.iter().any(|j| &j["id"] == id && j["state"] == "script"));
+        let scripted = jobs["active"].as_array().into_iter().flatten().find(|job| {
+            job["state"] == "script"
+                && !was_script(&job["id"])
+                && job["projectPath"].as_str() == project_path.as_deref()
+                && job["repo"].as_str() == self.repo.as_deref()
+        });
+        if let Some(job) = scripted {
+            self.started = Some((taskproxy::shell_view::BEFORE_COMMIT_TERMINAL.to_string(), job["projectId"].as_str().unwrap_or_default().to_string()));
+        }
         self.jobs = jobs;
-        let project_path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
         for job in ended {
             if job["projectPath"].as_str() != project_path.as_deref() {
                 continue;
@@ -1152,6 +1195,10 @@ impl Git {
         let Some(script) = self.before_commit_script() else {
             return;
         };
+        // Run Before Commit in a protected environment: asked first
+        if !script.is_null() && !self.env_confirmed && self.confirm_env.check(&self.app, ()).is_none() {
+            return;
+        }
         let files: Vec<&str> = self
             .changes
             .iter()
@@ -1173,8 +1220,12 @@ impl Git {
             "syncAfter": app_bool("app-git-autosync"),
             "script": script,
             "queue": app_bool("app-git-queue"),
+            "tickets": self.tickets.for_commit(),
+            "confirmed": self.env_confirmed,
         });
         self.note = None;
+        // (Sent with this commit: the next starts with none)
+        self.tickets.chosen.clear();
         self.call("commit_enqueue", args, Incoming::Enqueued);
     }
 
@@ -1286,16 +1337,14 @@ impl Git {
         {
             self.keep_message();
         }
+        self.header_ui(ui);
         if self.project.is_none() {
-            ui.heading("Git Controller");
-            ui.wrapped_label("Open a project to see its repos.");
-            self.across_link(ui);
+            crate::layout::empty_state(ui, "No project open", "Open a project to commit, sync, branch and review its repos here. Git Across Repos works on many projects at once.", None);
             return;
         }
         self.top_ui(ui);
         gap(ui);
         self.status_ui(ui);
-        self.across_link(ui);
         gap(ui);
         self.cards_ui(ui);
         if let Some((note, variant)) = self.note.clone() {
@@ -1329,9 +1378,25 @@ impl Git {
         let inner = Rect::from_min_max(start, vec2((edge.x - crate::widgets::PADDING).max(start.x), edge.y));
         let used = {
             let mut child = ui.child_ui(inner, Direction::Vertical);
-            match self.tab {
-                Tab::Queue => self.queue_ui(&mut child),
-                tab => self.tab_ui(&mut child, tab),
+            // (Scrolled when taller than the room under the tabs, so nothing is cut off at the window's bottom; Review
+            // scrolls its report itself)
+            let tab = self.tab;
+            let mut draw = |child: &mut Ui| match tab {
+                Tab::Queue => self.queue_ui(child),
+                Tab::Maintenance => {
+                    let repo = self.repo.clone().unwrap_or_default();
+                    let (app, wake) = (self.app.clone(), self.wake.clone());
+                    self.maintenance.ui(child, &app, &wake, &repo);
+                    if std::mem::take(&mut self.maintenance.rewritten) {
+                        self.refresh();
+                    }
+                }
+                tab => self.tab_ui(child, tab),
+            };
+            if tab == Tab::Review {
+                draw(&mut child);
+            } else {
+                child.scroll_area(("git-tab", tab.id()), f32::INFINITY, draw);
             }
             child.used_rect()
         };
@@ -1340,12 +1405,33 @@ impl Git {
         }
     }
 
-    /// Git Across Repos: the same pull, branch, commit, push or script in many projects at once.
-    fn across_link(&mut self, ui: &mut Ui) {
-        let r = crate::widgets::link(ui, "Git Across Repos");
-        ui.tooltip(&r, "Pull, branch, commit, push and run scripts in many projects at once");
-        if r.clicked() {
+    /// "Git Controller" with its links at the right: the repo chosen opened in GitKraken or the project in VS Code (for
+    /// a team that uses them, on this computer only), and Git Across Repos (the same pull, branch, commit, push or
+    /// script in many projects at once).
+    fn header_ui(&mut self, ui: &mut Ui) {
+        use crate::widgets::Action;
+        let tools = self.project.is_some() && !crate::remote_screens::is_remote();
+        let mut actions = Vec::new();
+        if tools {
+            actions.push(Action::icon("Open in GitKraken", "git", "secondary"));
+            actions.push(Action::icon("Open in VS Code", "code", "secondary"));
+        }
+        actions.push(Action::icon("Git Across Repos", "layers", "info"));
+        let pressed = crate::layout::screen_header(ui, "Git Controller", Some("Commit, sync, branch and review this project's repos."), &actions);
+        let across = pressed.last().expect("Git Across Repos");
+        ui.tooltip(across, "Pull, branch, commit, push and run scripts in many projects at once");
+        if across.clicked() {
             self.navigate = Some(String::from("/repos"));
+        }
+        if !tools {
+            return;
+        }
+        let repo = self.repo.clone().unwrap_or_default();
+        for (at, tool) in ["gitkraken", "vscode"].into_iter().enumerate() {
+            if pressed[at].clicked() {
+                let args = if tool == "gitkraken" { json!({ "tool": tool, "repo": repo }) } else { json!({ "tool": tool }) };
+                self.call("open_in_tool", args, |result| Incoming::Done { result: result.map(|_| String::new()), reload: Reload::Nothing });
+            }
         }
     }
 
@@ -1356,6 +1442,7 @@ impl Git {
             Tab::Branches => String::from("Branches"),
             Tab::Ignore => String::from("Ignore"),
             Tab::Auth => String::from("Auth"),
+            Tab::Maintenance => String::from("Maintenance"),
             Tab::Queue => match self.jobs["active"].as_array().map_or(0, Vec::len) {
                 0 => String::from("Queue"),
                 n => format!("Queue ({n})"),
@@ -1363,69 +1450,80 @@ impl Git {
         }
     }
 
-    /// Refresh, the repo picker, Revert All, Stash and Pop Stash, on one row as the web one's.
+    /// The toolbar: "Repo" and the repo picker at the left, Refresh, Stash, Pop Stash and Revert All at the right
+    /// (Revert All, which asks first, last); the buttons go under the picker, still at the right, when the row is too
+    /// narrow for both, so nothing runs past the page's edge.
     fn top_ui(&mut self, ui: &mut Ui) {
+        use crate::widgets::Action;
         let pending = !self.changes.is_empty();
-        // (As tall as the repo picker, a select field at least 2em tall)
-        let row_h = (ui.theme().row_height + 4.0).max(ui.theme().text_size * 2.0);
-        let row = ui.allocate(vec2(ui.available_width(), row_h));
-        // Refresh and "Repo" on the left, the three buttons at the right edge (the web row's `margin-left: auto`), the
-        // list between them
-        let right_w = (crate::widgets::buttons_width(ui, &["Revert All", "Stash", "Pop Stash"]) + 1.0).min(row.width() * 0.4);
-        let left = Rect::from_min_size(row.min, vec2(130.0, row_h));
-        let right = Rect::from_min_max(vec2(row.max.x - right_w, row.min.y), row.max);
-        let middle = Rect::from_min_max(vec2(left.max.x, row.min.y), vec2(right.min.x - 8.0, row.max.y));
-        {
-            // (The buttons centred on the row, as the web row's `align="center"`)
-            let drop_by = ((row_h - ui.theme().row_height) / 2.0).max(0.0);
-            let mut l = ui.child_ui(left.translate(vec2(0.0, drop_by)), Direction::Horizontal { wrap: false });
-            if crate::widgets::button(&mut l, "Refresh", "info").clicked() {
-                self.refresh();
-            }
-            // ("Repo" centred on the row, as the web select's label is)
-            let g = l.layout_text("Repo", l.theme().text_size, None);
-            let at = l.allocate(vec2(g.size.x, row_h - drop_by * 2.0));
-            let color = l.theme().text;
-            l.paint_galley(vec2(at.min.x, at.center().y - g.size.y / 2.0), &g, color);
+        let actions = [
+            Action::icon("Refresh", "refresh", "info"),
+            Action::new("Stash", "warning").enabled(pending),
+            Action::new("Pop Stash", "secondary"),
+            Action::icon("Revert All", "undo", "danger").enabled(pending),
+        ];
+        let gap = ui.theme().item_spacing.x;
+        let actions_w = actions.iter().map(|a| a.width(ui) + gap).sum::<f32>();
+        let ((), pressed) = crate::layout::toolbar(
+            ui,
+            |ui| {
+                crate::widgets::row_label(ui, "Repo");
+                // The picker takes what the buttons leave, or the whole row when that's too little
+                let room = ui.available_width();
+                let width = if room - actions_w >= REPO_MIN_W { room - actions_w - PAD } else { room };
+                let width = width.min(REPO_MOST_W);
+                let start = ui.cursor();
+                let used = {
+                    let mut m = ui.child_ui(Rect::from_min_size(start, vec2(width, 1e5)), Direction::Vertical);
+                    self.repo_picker_ui(&mut m);
+                    m.used_rect()
+                };
+                ui.allocate(vec2(width, used.height().max(ui.theme().row_height)));
+            },
+            &actions,
+        );
+        if pressed[0].clicked() {
+            self.refresh();
         }
-        {
-            let mut m = ui.child_ui(middle, Direction::Vertical);
-            if let Some(repos) = self.repos.clone().filter(|r| !r.is_empty()) {
-                // Each repo with its git status as badges, as the web picker's
-                let labels: Vec<String> = repos.iter().map(|repo| repo_name(repo)).collect();
-                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-                let titles: Vec<&str> = repos.iter().map(|repo| if repo.is_empty() { "The project folder" } else { repo.as_str() }).collect();
-                let mut at = self.repo.as_ref().and_then(|r| repos.iter().position(|x| x == r)).unwrap_or(0);
-                let status = self.repo_status.clone();
-                let look = fabric_ui::TileSelect { titles: Some(&titles), ..Default::default() };
-                let r = m.tile_select_with("", &mut at, &labels, look, |ui, i, part, row| match (part, repos.get(i)) {
-                    (fabric_ui::TilePart::Badge, Some(repo)) => crate::widgets::git_markers(ui, &status["status"][repo.as_str()], &status["ci"][repo.as_str()], row),
-                    _ => 0.0,
-                });
-                let said = repos.get(at).map(|repo| repo_markers(&status["status"][repo.as_str()], &status["ci"][repo.as_str()])).unwrap_or_default();
-                m.access(&r, fabric_ui::Role::ComboBox, "Repo").description = (!said.is_empty()).then_some(said);
-                m.tooltip(&r, "Repos");
-                if r.changed() {
-                    let repo = repos[at].clone();
-                    self.choose_repo(&repo);
-                }
-            } else if self.repos.is_some() {
-                m.weak("This project has no git repos.");
-            }
-        }
-        let drop_by = ((row_h - ui.theme().row_height) / 2.0).max(0.0);
-        let mut r = ui.child_ui(right.translate(vec2(0.0, drop_by)), Direction::Horizontal { wrap: false });
-        if r.add_enabled(pending, |ui| crate::widgets::button(ui, "Revert All", "danger")).clicked() {
-            self.confirm = Some(Confirm::RevertAll);
-        }
-        if r.add_enabled(pending, |ui| crate::widgets::button(ui, "Stash", "warning")).clicked() {
+        if pressed[1].clicked() {
             let message = self.message.trim().to_string();
             self.message.clear();
             self.keep_message();
             self.action("git_stash", json!({ "message": message }), Reload::Changes);
         }
-        if crate::widgets::button(&mut r, "Pop Stash", "secondary").clicked() {
+        if pressed[2].clicked() {
             self.action("git_stash_pop", json!({}), Reload::Changes);
+        }
+        ui.tooltip(&pressed[3], "Discard every uncommitted change in this repo (asked first)");
+        if pressed[3].clicked() {
+            self.confirm = Some(Confirm::RevertAll);
+        }
+    }
+
+    /// The project's repos, each with its git status as badges, as the web picker's.
+    fn repo_picker_ui(&mut self, m: &mut Ui) {
+        if let Some(repos) = self.repos.clone().filter(|r| !r.is_empty()) {
+            let labels: Vec<String> = repos.iter().map(|repo| repo_name(repo)).collect();
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let titles: Vec<&str> = repos.iter().map(|repo| if repo.is_empty() { "The project folder" } else { repo.as_str() }).collect();
+            let mut at = self.repo.as_ref().and_then(|r| repos.iter().position(|x| x == r)).unwrap_or(0);
+            let status = self.repo_status.clone();
+            let look = fabric_ui::TileSelect { titles: Some(&titles), ..Default::default() };
+            let r = m.tile_select_with("", &mut at, &labels, look, |ui, i, part, row| match (part, repos.get(i)) {
+                (fabric_ui::TilePart::Badge, Some(repo)) => crate::widgets::git_markers(ui, &status["status"][repo.as_str()], &status["ci"][repo.as_str()], row),
+                _ => 0.0,
+            });
+            let said = repos.get(at).map(|repo| repo_markers(&status["status"][repo.as_str()], &status["ci"][repo.as_str()])).unwrap_or_default();
+            m.access(&r, fabric_ui::Role::ComboBox, "Repo").description = (!said.is_empty()).then_some(said);
+            m.tooltip(&r, "Repos");
+            if r.changed() {
+                let repo = repos[at].clone();
+                self.choose_repo(&repo);
+            }
+        } else if self.repos.is_some() {
+            m.weak("This project has no git repos.");
+        } else {
+            m.weak("Reading the repos…");
         }
     }
 
@@ -1674,20 +1772,21 @@ impl Git {
             Confirm::NewBranch(_) => ("New Branch", "primary"),
             Confirm::DeleteToken => ("Delete Token?", "danger"),
         };
+        // A new branch needs its name before Create is pressable
+        let naming = matches!(what, Confirm::NewBranch(_));
+        let ready = !naming || !self.branch_name.trim().is_empty();
+        let hint = (!ready).then_some("Give the branch a name to create it.");
         let mut open = true;
-        let (mut cancel, mut act) = (false, false);
-        ui.dialog(&mut open, title, |ui| {
+        let answer = crate::layout::DialogForm::new(title, &[crate::widgets::Action::new(action, theme).enabled(ready)]).width(520.0).hint(hint).show(ui, &mut open, |ui| {
             ui.wrapped_label(&question);
             if !warning.is_empty() {
                 crate::widgets::alert(ui, warning, "danger", false);
             }
-            if matches!(what, Confirm::NewBranch(_)) {
-                ui.text_edit(&mut self.branch_name, "New Branch Name");
+            if naming {
+                crate::widgets::text_field_above(ui, "Branch name", &mut self.branch_name, "feature/my-change", false);
             }
-            let (cancelled, chosen) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new(action, theme)]);
-            cancel = cancelled;
-            act = chosen[0].clicked();
         });
+        let (cancel, act) = (answer.cancelled, answer.pressed == Some(0));
         if cancel || !open {
             self.confirm = None;
         }
@@ -1705,17 +1804,29 @@ impl Git {
         let list_w = ((area.width() - PAD) * LIST_SHARE).max(LIST_MIN).min(area.width());
         let list = Rect::from_min_max(area.min, vec2(area.min.x + list_w, area.max.y));
         let preview = Rect::from_min_max(vec2(list.max.x + PAD, area.min.y), area.max);
-        self.commit_side_ui(&mut ui.child_ui(list, Direction::Vertical));
+        // (Scrolled when the message, tickets and Commit leave the files less than `FILES_MIN_H`: 2026-12-08, Commit was
+        // cut off at the window's bottom with the Tickets panel open, out of reach)
+        let room = list.height();
+        ui.child_ui(list, Direction::Vertical).scroll_area("commit-side", room, |ui| self.commit_side_ui(ui, room));
         self.preview_ui(&mut ui.child_ui(preview, Direction::Vertical));
     }
 
-    fn commit_side_ui(&mut self, ui: &mut Ui) {
+    /// The message, tickets, Commit and the changed files, in a column `room` high: the files fill what's left of it,
+    /// at least `FILES_MIN_H`.
+    fn commit_side_ui(&mut self, ui: &mut Ui, room: f32) {
+        let top = ui.cursor().y;
         // As the web one (`webui-input-message theme="title"`): on paper under a bar in the title colour
         if crate::widgets::message_field(ui, &mut self.message, Some("Commit Message"), "Commit Message", 4, "title").changed() {
             self.message_changed = Some(Instant::now());
             self.wake_after(MESSAGE_DELAY);
         }
         self.ai_message_ui(ui);
+        // The tickets it's for, from ticket plugins: each named in the message, and noted once it's pushed
+        let (app, wake) = (self.app.clone(), self.wake.clone());
+        if self.tickets.ui(ui, &app, &wake, &mut self.message) {
+            self.message_changed = Some(Instant::now());
+            self.wake_after(MESSAGE_DELAY);
+        }
         self.before_commit_ui(ui);
         let job = self.job().cloned();
         // One row at the right: the switches, then Commit, or while a commit is made what it's doing and its Cancel in
@@ -1783,16 +1894,23 @@ impl Git {
             }
         }
         if self.trust {
-            ui.wrapped_label("Run Before Commit runs a script from this project, which can do anything your user account can. Only trust a project you know.");
-            // Cancel at the left edge, the action at the right
-            let (cancel, trust) = crate::widgets::action_row(ui, |ui| ui.small_button("Cancel"), &[crate::widgets::Action::plain("Trust Project and Commit")]);
-            if cancel.clicked() {
+            // Asked in a dialog: Cancel at the left, the action at the right
+            let mut open = true;
+            let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust Project and Commit", "primary")]).width(520.0).show(ui, &mut open, |ui| {
+                ui.wrapped_label("Run Before Commit runs a script from this project, which can do anything your user account can. Only trust a project you know.");
+            });
+            if answer.cancelled {
                 self.trust = false;
             }
-            if trust[0].clicked() {
+            if answer.pressed == Some(0) {
                 self.trust = false;
                 self.trust_project();
             }
+        }
+        if self.confirm_env.ui(ui, "run Run Before Commit and commit").is_some() {
+            self.env_confirmed = true;
+            self.commit();
+            self.env_confirmed = false;
         }
         let shown = self.shown();
         ui.horizontal_wrapped(|ui| {
@@ -1817,7 +1935,13 @@ impl Git {
         // Up and down move through the files shown, from the one with focus, as the web one's
         let mut step: Option<usize> = None;
         let mut focus_to = self.step_to.as_ref().map(|(path, _)| path.clone());
-        let mut options = fabric_ui::widgets::ListOptions::new("Changed files", shown.len()).not_selectable();
+        // (The Include choice as wide as its longest choice, in small text)
+        let include_w = crate::widgets::small(ui, |ui| ui.layout_text("Exclude", ui.theme().text_size, None).size.x) + 34.0;
+        let files_h = (room - (ui.cursor().y - top)).max(FILES_MIN_H);
+        // (The list's rows as tall as what's drawn in them and the list's padding round it, 2 above and below: given the
+        // theme's height, the rows' last pixels were cut off, the chosen row's outline and Revert's with them)
+        let file_row_h = ui.theme().row_height + 2.0;
+        let mut options = fabric_ui::widgets::ListOptions::new("Changed files", shown.len()).not_selectable().height(files_h).row_height(file_row_h + 4.0);
         if let Some((_, row)) = &self.step_to {
             options = options.reveal(*row);
         }
@@ -1828,12 +1952,11 @@ impl Git {
             |ui, row| {
                 let change = &changes[shown[row.index]];
                 ui.push_id(&change.path, |ui| {
-                    // Include, Exclude or Ignore; the change and the file, in the change's colour; then Revert or
-                    // Delete, as the web one's row
-                    let row_h = ui.theme().row_height + 2.0;
+                    // Include, Exclude or Ignore, small; the change as a small badge in its colour, the file's name in
+                    // bold, its folder and size, on a plain row (the chosen one marked); then Revert or Delete, last
+                    let row_h = file_row_h;
                     let rect = ui.allocate(vec2(ui.available_width(), row_h));
-                    let include_w = 86.0;
-                    let revert_w = row_h + 8.0;
+                    let revert_w = row_h;
                     let mut state = match change.include {
                         Inclusion::Exclude => 0,
                         Inclusion::Include => 1,
@@ -1842,46 +1965,55 @@ impl Git {
                     let theme = ["info", "success", "warning"][state];
                     {
                         let mut c = ui.child_ui(Rect::from_min_size(rect.min, vec2(include_w, row_h)), Direction::Vertical);
-                        let r = crate::widgets::themed_combo(&mut c, &format!("Include {}", change.path), theme, include_w, &mut state, &["Exclude", "Include", "Ignore"]);
+                        let r = crate::widgets::small(&mut c, |c| crate::widgets::themed_combo(c, &format!("Include {}", change.path), theme, include_w, &mut state, &["Exclude", "Include", "Ignore"]));
                         c.tooltip(&r, "Include: commit this file. Exclude: leave it out of this commit. Ignore: always leave it out.");
                         if r.changed() {
                             include = Some((change.path.clone(), [Inclusion::Exclude, Inclusion::Include, Inclusion::Ignore][state]));
                         }
                     }
-                    let file = Rect::from_min_max(vec2(rect.min.x + include_w + 2.0, rect.min.y), vec2(rect.max.x - revert_w - 2.0, rect.max.y));
+                    let file = Rect::from_min_max(vec2(rect.min.x + include_w + 4.0, rect.min.y), vec2(rect.max.x - revert_w - 4.0, rect.max.y));
                     let kind_theme = match change.kind {
                         ChangeKind::Add => "success",
                         ChangeKind::Delete => "danger",
                         ChangeKind::Conflict => "warning",
                         ChangeKind::Modify => "info",
                     };
-                    let (bg, ink) = crate::widgets::filled(ui, kind_theme).unwrap_or((ui.theme().accent, Color::WHITE));
+                    let (badge_bg, badge_ink) = crate::widgets::filled(ui, kind_theme).unwrap_or((ui.theme().accent, Color::WHITE));
                     let fid = ui.make_id(("file", &change.path));
                     let fr = ui.interact(file, fid, fabric_ui::Sense::CLICK);
-                    ui.paint_rect(file, bg, ui.theme().radius);
                     let is_selected = selected.as_deref() == Some(change.path.as_str());
+                    let t = ui.theme().clone();
                     if is_selected {
-                        ui.paint_stroke(file.expand(-2.0), ink, ui.theme().radius, 2.0);
+                        ui.paint_rect(file, t.selection, t.radius);
+                        ui.paint_stroke(file, t.accent, t.radius, 1.0);
+                    } else if fr.hovered {
+                        ui.paint_rect(file, t.field_bg_hovered, t.radius);
                     }
                     let size = stats.as_ref().and_then(|s| s.get(&change.path)).map(|s| git_model::size_text(s.size, s.saved_size)).unwrap_or_default();
-                    let text_size = ui.theme().text_size;
-                    let small = ui.theme().small_text_size;
-                    let mut x = file.min.x + 8.0;
+                    let (text_size, small) = (t.text_size, t.small_text_size);
+                    let mut x = file.min.x + 6.0;
                     let end = file.max.x - 6.0;
-                    let mut text_ui = ui.child_ui_clipped(file.expand(-2.0), Direction::Vertical);
-                    // The change, the name, its folder and its size, each ended with "…" where the row has no more room
-                    // (the size kept whole while there's room for it after the name)
+                    let mut text_ui = ui.child_ui_clipped(file, Direction::Vertical);
+                    // The change in its badge
+                    let (g, _) = text_ui.layout_text_fitted(change.kind.label(), small, (end - x).max(0.0));
+                    let badge = Rect::from_min_size(vec2(x, file.center().y - g.size.y / 2.0 - 1.0), vec2(g.size.x + 8.0, g.size.y + 2.0));
+                    text_ui.paint_rect(badge, badge_bg, t.radius);
+                    text_ui.paint_galley(badge.min + vec2(4.0, 1.0), &g, badge_ink);
+                    x = badge.max.x + 8.0;
+                    // The name, its folder and its size, each ended with "…" where the row has no more room (the size
+                    // kept whole while there's room for it after the name)
                     let size_w = if size.is_empty() { 0.0 } else { text_ui.layout_text(&size, small, None).size.x + 8.0 };
-                    let parts = [(change.kind.label().to_string(), text_size, false), (change.name.clone(), text_size, true), (change.folder.clone(), small, false), (size, small, false)];
+                    let parts = [(change.name.clone(), text_size, true), (change.folder.clone(), small, false), (size, small, false)];
                     for (i, (text, size, bold)) in parts.iter().enumerate() {
                         if text.is_empty() || x >= end - 4.0 {
                             continue;
                         }
                         // (The name and folder leave the size its room)
-                        let keep = if i == 1 || i == 2 { size_w } else { 0.0 };
+                        let keep = if i < 2 { size_w } else { 0.0 };
                         let room = (end - x - keep).max(40.0).min(end - x);
                         let (g, _) = text_ui.layout_text_fitted(text, *size, room);
                         let at = vec2(x, file.center().y - g.size.y / 2.0);
+                        let ink = if *bold { t.strong_text } else { t.weak_text };
                         text_ui.paint_galley(at, &g, ink);
                         if *bold {
                             text_ui.paint_galley(at + vec2(0.6, 0.0), &g, ink);
@@ -1917,9 +2049,15 @@ impl Git {
                     let rid = ui.make_id(("revert", &change.path));
                     let rr = ui.interact(revert, rid, fabric_ui::Sense::CLICK);
                     let danger = crate::widgets::color(ui, "danger").unwrap_or(ui.theme().accent);
-                    ui.paint_rect(revert, if rr.hovered { fabric_ui::widgets::mix(danger, Color::WHITE, 0.85) } else { danger }, ui.theme().radius);
-                    let side = row_h * 0.7;
-                    crate::icons::paint(ui, icon, Rect::from_min_size(revert.center() - vec2(side, side) * 0.5, vec2(side, side)), Color::WHITE);
+                    let ink = if rr.hovered {
+                        ui.paint_rect(revert, danger, ui.theme().radius);
+                        crate::widgets::text_on(danger)
+                    } else {
+                        ui.paint_stroke(revert, danger, ui.theme().radius, 1.0);
+                        ui.theme().text
+                    };
+                    let side = row_h * 0.6;
+                    crate::icons::paint(ui, icon, Rect::from_min_size(revert.center() - vec2(side, side) * 0.5, vec2(side, side)), ink);
                     ui.access(&rr, fabric_ui::Role::Button, &format!("{what} {}", change.name));
                     ui.tooltip(&rr, tip);
                     if rr.clicked() {
@@ -2028,7 +2166,14 @@ impl Git {
             self.diff = Some((full_file, std::rc::Rc::new((pairs, rows))));
         }
         let Some((_, diff)) = self.diff.clone() else { return };
-        diff_ui(ui, &diff.0, &diff.1);
+        let found = self.found.as_mut().filter(|f| self.selected.as_deref() == Some(f.path.as_str()));
+        diff_ui(ui, &diff.0, &diff.1, found);
+    }
+
+    /// Opens search's result in a changed file: the line (from 0, in the file now) its diff is scrolled to, and what
+    /// it `found` marked there. Call after `select`.
+    pub fn show_found(&mut self, path: &str, line: usize, found: fabric_ui::widgets::Found) {
+        self.found = Some(DiffFound { path: path.to_string(), line, found, revealed: false, marked: 0 });
     }
 
     /// Previews a changed file that isn't text, at `full` in the project: an image read and drawn, sound or video played
@@ -2237,6 +2382,19 @@ fn job_title(job: &Value) -> String {
 /// and the new, each with its number in a gutter, removed lines on a soft red and added ones on a soft green (with the
 /// empty side of a change faintly tinted), long lines wrapped, and rows left out shown as "...". A file only added or
 /// only removed shows its one side across the width.
+/// What a search result found in a changed file, shown in its diff.
+#[derive(Clone, Debug)]
+pub struct DiffFound {
+    /// The file, as `selected` names it, and the line (from 0) in the file now.
+    pub path: String,
+    pub line: usize,
+    pub found: fabric_ui::widgets::Found,
+    /// Its row was scrolled to.
+    revealed: bool,
+    /// How many places on its line were marked when last drawn, for tests.
+    pub marked: usize,
+}
+
 /// The sync buttons' labels.
 const SYNC_LABELS: [&str; 5] = ["Fetch", "Pull", "Force Pull", "Push", "Sync"];
 
@@ -2255,8 +2413,13 @@ fn gap(ui: &mut Ui) {
     ui.add_space((PAD - spacing).max(0.0));
 }
 
-fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>]) {
+fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>], mut found: Option<&mut DiffFound>) {
     let theme = ui.theme().clone();
+    // A search result's line: its row scrolled to once, the text found marked on it (the file as it is now)
+    let found_number = found.as_ref().map(|f| f.line + 1);
+    let reveal = found.as_ref().filter(|f| !f.revealed).and_then(|_| rows.iter().position(|r| r.is_some_and(|at| pairs[at].new.as_ref().is_some_and(|(n, _)| Some(*n) == found_number))));
+    let marking = found.as_ref().map(|f| f.found.clone());
+    let mut marked = 0;
     // (The web compare's colours, which suit every theme)
     let removed = fabric_ui::Color::rgba(248.0 / 255.0, 81.0 / 255.0, 73.0 / 255.0, 0.15);
     let added = fabric_ui::Color::rgba(46.0 / 255.0, 160.0 / 255.0, 67.0 / 255.0, 0.15);
@@ -2277,9 +2440,13 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>]) {
     let full = Rect::from_min_max(vec2(full.min.x, ui.cursor().y.max(full.min.y)), full.max);
     ui.paint_rect(full, shade, 0.0);
     let mut selection = fabric_ui::widgets::Selection::default();
+    let mut options = fabric_ui::widgets::ListOptions::new("Changes", rows.len()).not_selectable().measured();
+    if let Some(row) = reveal {
+        options = options.reveal(row);
+    }
     ui.virtual_list(
         "diff",
-        fabric_ui::widgets::ListOptions::new("Changes", rows.len()).not_selectable().measured(),
+        options,
         &mut selection,
         |ui, row| {
             let top = row.rect.min.y;
@@ -2327,7 +2494,17 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>]) {
                 ui.paint_galley(vec2(cell.min.x + gutter - 8.0 - n.size.x, top + 2.0), &n, numbers);
                 ui.paint_rect(Rect::from_min_size(vec2(cell.min.x + gutter, top), vec2(1.0, height)), if pair.changed { numbers } else { theme.text.alpha(0.12) }, 0.0);
                 if let Some(g) = galley {
-                    ui.paint_galley(vec2(cell.min.x + gutter + 8.0, top + 2.0), &g, theme.text);
+                    let at = vec2(cell.min.x + gutter + 8.0, top + 2.0);
+                    // (What a search found, on its line as it is now, on the found tint under the text)
+                    if let Some(found) = marking.as_ref().filter(|_| *said == "Added: " && Some(*number) == found_number) {
+                        for r in found.char_ranges_in(text) {
+                            for rect in g.selection_rects(r.start, r.end) {
+                                ui.paint_rect(rect.translate(at), theme.found, 2.0);
+                            }
+                            marked += 1;
+                        }
+                    }
+                    ui.paint_galley(at, &g, theme.text);
                 }
                 // (Colour alone shows what changed, which a screen reader can't see: it's said)
                 let id = ui.make_id(("diff-cell", row.index, k));
@@ -2337,6 +2514,10 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>]) {
             ui.reserve(Rect::from_min_size(vec2(row.rect.min.x, top), vec2(1.0, height + 2.0)));
         },
     );
+    if let Some(f) = found.as_mut() {
+        f.revealed |= reveal.is_some();
+        f.marked = marked;
+    }
 }
 
 #[cfg(test)]
@@ -2548,6 +2729,40 @@ mod tests {
         assert_eq!(crate::git_model::ALIGNED.with(|n| n.get()), lined + 1, "lined up again for the whole file");
     }
 
+    /// A search result in a pending change scrolls the diff to its line, far down a long file, and marks the text
+    /// found on it, in any case as the search was; it stays marked frame after frame.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_result_scrolls_the_diff_to_its_line_and_marks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::repo_setup::TEST.init(&root).unwrap();
+        let mut lines: Vec<String> = (0..400).map(|n| format!("line {n}")).collect();
+        std::fs::write(root.join("big.txt"), lines.join("\n")).unwrap();
+        crate::repo_setup::TEST.commit_all(&root, "First").unwrap();
+        lines[349] = String::from("the Rollout is here");
+        std::fs::write(root.join("big.txt"), lines.join("\n")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        let args = Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes.iter().any(|c| c.path == "big.txt")).await;
+        {
+            let mut git = git.borrow_mut();
+            git.full_file = true;
+            git.select("big.txt");
+            git.show_found("big.txt", 349, fabric_ui::widgets::Found::new("rollout", false));
+        }
+        until(&git, &mut harness, |g| matches!(g.sides, Some(Ok(_))) && g.found.as_ref().is_some_and(|f| f.revealed)).await;
+        for _ in 0..5 {
+            harness.step();
+        }
+        assert_eq!(git.borrow().found.as_ref().map(|f| f.marked), Some(1), "the text found marked on its line");
+        let line = harness.get(fabric_ui::Role::Label, "Added: the Rollout is here").rect;
+        assert!(line.min.y >= 0.0 && line.max.y <= 800.0, "scrolled to its line: {line:?}");
+    }
+
     /// Plugins' cards about the branch show under the status, as the web one's; an answer to an older load is left.
     #[tokio::test(flavor = "multi_thread")]
     async fn plugins_branch_cards_show_under_the_status() {
@@ -2627,6 +2842,26 @@ mod tests {
         .expect("the services answered");
     }
 
+    /// Steps until the screen has read all it reads on opening (the repos, the changes, their line counts, the
+    /// remote's status) and drawn it: what's read later moves what's below it, so a test that points at a widget or
+    /// compares places waits for this first (2026-12-09: the remote's status line, read late, moved the commit column
+    /// down between a click's pointer arriving and its press).
+    async fn loaded(git: &Rc<RefCell<Git>>, harness: &mut Harness<'_>) {
+        until(git, harness, |g| g.repos.is_some() && g.changes_repo.is_some() && g.stats.is_some() && g.remote.is_some()).await;
+        harness.steps(2);
+    }
+
+    /// Steps until the widget `role` `label` shows: what a plugin answers (its tickets, the format read) arrives off the
+    /// window's thread (2026-12-09: clicked before it came, the click found nothing).
+    async fn shown(harness: &mut Harness<'_>, role: Role, label: &str) {
+        let started = std::time::Instant::now();
+        while harness.query(role, label).is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "no {role:?} {label:?}: {}", harness.tree().dump());
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     fn screen(app: &AppCtx) -> (Rc<RefCell<Git>>, Harness<'static>) {
         let git = Rc::new(RefCell::new(Git::new(app.clone(), Arc::new(|| {}))));
         let drawn = git.clone();
@@ -2676,9 +2911,11 @@ mod tests {
         let files = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Files to Commit:")).expect("the files' line").rect;
         let fetch = harness.get(Role::Button, "Fetch").rect;
         assert!(fetch.min.x > remote.max.x && fetch.center().y > remote.min.y && fetch.center().y < files.max.y, "beside the lines: {fetch:?} {remote:?} {files:?}");
-        // The commit panes are the web one's 2 to 3: the files take 40% of the page
+        // The commit panes are the web one's 2 to 3: the files take 40% of the page (less the bar of the scroll area
+        // they're in)
         let message = harness.get_label("Commit Message").rect;
-        assert!((message.width() - (1200.0 - 8.0) * 0.4).abs() < 2.0, "{message:?}");
+        let share = (1200.0 - 8.0) * 0.4;
+        assert!(message.width() <= share + 1.0 && message.width() > share - 16.0, "{message:?}");
         harness.set_size(vec2(600.0, 800.0)).step();
         harness.step();
         let files = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Files to Commit:")).expect("the files' line").rect;
@@ -2725,6 +2962,50 @@ mod tests {
         assert_eq!(git.borrow().selected.as_deref(), Some("new.txt"));
         harness.press(fabric_ui::Key::Up).step();
         assert_eq!(git.borrow().selected.as_deref(), Some("a.txt"));
+    }
+
+    /// Commit is reached by scrolling the commit column when what's above it is taller than the window (2026-12-08: the
+    /// column didn't scroll, so with the Tickets panel open Commit was cut off at the window's bottom).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commit_scrolls_into_reach_when_the_column_is_taller_than_the_window() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        // (The column starts under the status and tabs, a little over 250 down: room for the message, not Commit, which
+        // is drawn about 380 to 405 down. 2026-12-09: a window of 400 left Commit only 5 out of sight, and in sight
+        // when a status line came late)
+        const H: f32 = 360.0;
+        harness.set_size(vec2(1200.0, H));
+        until(&git, &mut harness, |g| g.changes.len() == 2 && g.remote.is_some()).await;
+        git.borrow_mut().message = String::from("Change a");
+        harness.step();
+        let below = |harness: &Harness| harness.get(Role::Button, "Commit").rect.max.y > H;
+        assert!(below(&harness), "Commit starts out of sight");
+        for _ in 0..20 {
+            if !below(&harness) {
+                break;
+            }
+            let x = harness.get(Role::Button, "Commit").rect.center().x;
+            harness.scroll_at(vec2(x, H - 20.0), vec2(0.0, -120.0));
+        }
+        assert!(!below(&harness), "scrolled into sight");
+        harness.click(Role::Button, "Commit").step();
+        until(&git, &mut harness, |g| g.changes.is_empty() && g.job().is_none()).await;
+    }
+
+    /// Each changed file's row is whole: its Revert or Delete ends above the next row's Include (2026-12-08: the list
+    /// gave rows the theme's height, shorter than what's drawn in them, so each row's last pixels were cut off).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_changed_files_row_is_drawn_whole() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        harness.set_size(vec2(1200.0, 1000.0));
+        until(&git, &mut harness, |g| g.changes.len() == 2).await;
+        harness.step();
+        let changes: Vec<(String, String, bool)> = git.borrow().changes.iter().map(|c| (c.path.clone(), c.name.clone(), c.kind == ChangeKind::Add)).collect();
+        let button = |harness: &Harness, (_, name, added): &(String, String, bool)| harness.get(Role::Button, &format!("{} {name}", if *added { "Delete" } else { "Revert" })).rect;
+        let include = |harness: &Harness, (path, _, _): &(String, String, bool)| harness.get(Role::ComboBox, &format!("Include {path}")).rect;
+        let (first, second) = (button(&harness, &changes[0]), include(&harness, &changes[1]));
+        assert!(first.max.y <= second.min.y, "the first row's button ends above the next row: {first:?} {second:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2805,6 +3086,7 @@ mod tests {
         // (Wide enough for the switches, what it's doing and Cancel on one row, as a desktop window is)
         harness.set_size(vec2(2400.0, 900.0));
         until(&git, &mut harness, |g| g.changes.len() == 2).await;
+        loaded(&git, &mut harness).await;
         git.borrow_mut().message = String::from("Change a");
         harness.steps(3);
         let commit = harness.get(Role::Button, "Commit").rect;
@@ -2860,6 +3142,8 @@ mod tests {
         harness.step();
         harness.get_label(&said.map(|s| s.1).unwrap_or_default());
         git.borrow_mut().tabs.check_path = String::from("new.txt");
+        // (Room for the whole tab, Check at its end)
+        harness.set_size(vec2(1200.0, 1200.0)).step();
         harness.step();
         harness.click(Role::Button, "Check").step();
         until(&git, &mut harness, |g| g.tabs.checked.is_some()).await;
@@ -2892,6 +3176,7 @@ mod tests {
         assert!(git.borrow().open_files);
     }
 
+    /// Run Before Commit asks to trust the project, runs the script with its values, and has Terminals show its run.
     #[tokio::test(flavor = "multi_thread")]
     async fn run_before_commit_asks_to_trust_the_project_then_runs_the_script_with_its_values() {
         let (app, dir) = project().await;
@@ -2949,7 +3234,40 @@ mod tests {
         .await;
         let ran = runs.lock().unwrap().first().cloned().expect("the script ran before the commit");
         assert!(ran.script.contains("& './check.ps1' -Name 'Erik'"), "{ran:?}");
+        // Its run, for Terminals to show, as the web Git Controller opened it (2026-12-08: the native one didn't)
+        let open = taskproxy::shell_view::open_project(&app).unwrap().id;
+        assert_eq!(git.borrow().started, Some((taskproxy::shell_view::BEFORE_COMMIT_TERMINAL.to_string(), open)));
         assert_eq!(ran.cwd, root);
+        assert_eq!(crate::repo_setup::subjects(&root).first().map(String::as_str), Some("Checked"));
+    }
+
+    /// In a protected environment, Run Before Commit is asked about first, naming it; Yes runs it and commits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_before_commit_in_a_protected_environment_asks_first() {
+        let (app, dir) = project().await;
+        let runs = crate::testing::play_pwsh(&app, |_, _| 0);
+        let root = dir.path().join("repo");
+        std::fs::write(root.join("check.ps1"), "Write-Host checked\n").unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("patch_app_data", json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" })).await;
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        call("patch_project_data", json!({ "id": id, "patch": { "set": { "_environments": [{ "name": "prod", "protected": true }] } }, "screen": "test" })).await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes.len() == 3 && !g.tabs.scripts.is_empty()).await;
+        git.borrow_mut().choose_script(Some(String::from("check.ps1")));
+        until(&git, &mut harness, |g| g.tabs.script.as_ref().is_some_and(|(_, p)| p.is_some())).await;
+        git.borrow_mut().message = String::from("Checked");
+        harness.step();
+        harness.click(Role::Button, "Commit").steps(2);
+        harness.get(Role::AlertDialog, "Use prod?");
+        assert!(git.borrow().job().is_none() && runs.lock().unwrap().is_empty(), "nothing sent until asked");
+        harness.click(Role::Button, "Yes, in prod").step();
+        until(&git, &mut harness, |g| g.job().is_none() && g.message.is_empty()).await;
+        assert!(!runs.lock().unwrap().is_empty(), "the script ran once confirmed");
         assert_eq!(crate::repo_setup::subjects(&root).first().map(String::as_str), Some("Checked"));
     }
 
@@ -2993,6 +3311,7 @@ mod tests {
             g.changes_repo.is_some() && g.tabs.branches.is_some()
         })
         .await;
+        loaded(&git_screen, &mut harness).await;
         git_screen.borrow_mut().tab = Tab::Branches;
         harness.step();
         harness.click(Role::Button, "New from main").step();
@@ -3053,7 +3372,6 @@ mod tests {
         .await;
     }
 
-    /// The Git Controller leads to Git Across Repos, with a project open or not.
     /// The Queue lists the jobs going and those ended in tables, each going one with its Cancel, named by its message,
     /// and Finished only once one has.
     #[tokio::test(flavor = "multi_thread")]
@@ -3081,14 +3399,198 @@ mod tests {
         harness.get_label("No commits are queued or running. Turn on Queue beside Commit to queue them.");
     }
 
+    /// The Git Controller leads to Git Across Repos, with a project open or not.
     #[tokio::test(flavor = "multi_thread")]
     async fn git_across_repos_is_a_click_away() {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let (git, mut harness) = screen(&app);
         harness.step();
-        harness.click(Role::Link, "Git Across Repos").step();
+        harness.click(Role::Button, "Git Across Repos").step();
         assert_eq!(git.borrow_mut().navigate.take().as_deref(), Some("/repos"));
+    }
+
+    /// The header holds the Git Controller's links as buttons at the right of its title, and the toolbar's buttons
+    /// stay within the page however narrow it is: beside the repo picker with room, under it at the right without
+    /// (2026-12-08: the Repo row ran past the page's right edge, and the links were a row of their own).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_header_holds_the_links_and_the_toolbar_stays_within_the_page() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.repos.is_some() && g.changes.len() == 2).await;
+        harness.step();
+        let title = harness.get(Role::Heading, "Git Controller").rect;
+        for link in ["Open in GitKraken", "Open in VS Code", "Git Across Repos"] {
+            let r = harness.get(Role::Button, link).rect;
+            assert!(r.min.x > title.max.x && r.min.y < title.max.y, "{link} on the title's row at its right: {r:?} {title:?}");
+        }
+        assert!(harness.query(Role::Link, "Git Across Repos").is_none(), "no row of links");
+        for width in [1200.0, 700.0, 420.0] {
+            harness.set_size(vec2(width, 800.0)).step();
+            harness.step();
+            let repo = harness.get(Role::ComboBox, "Repo").rect;
+            let order: Vec<Rect> = ["Refresh", "Stash", "Pop Stash", "Revert All"].iter().map(|b| harness.get(Role::Button, b).rect).collect();
+            for (b, r) in ["Repo"].iter().zip([repo]).chain(["Refresh", "Stash", "Pop Stash", "Revert All"].iter().zip(order.iter().copied())) {
+                assert!(r.max.x <= width + 0.5, "{b} within the page at {width}: {r:?}");
+            }
+            assert!(order.windows(2).all(|w| w[0].min.x < w[1].min.x || w[0].min.y < w[1].min.y), "Revert All last at {width}");
+        }
+    }
+
+    /// A Run Before Commit script's switches each stay whole on a row: one that doesn't fit what's left of the row
+    /// starts the next (2026-12-08: "SkipScreenshots" broke mid-word at the row's end).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_before_commit_switches_stay_whole_on_their_rows() {
+        let (app, dir) = project().await;
+        let root = dir.path().join("repo");
+        std::fs::write(root.join("publish.ps1"), "param([string]$Version = 'patch', [switch]$SkipTests, [switch]$SkipScreenshots, [switch]$WaitForScreenshots, [switch]$NoCommit)\n").unwrap();
+        let (git, mut harness) = screen(&app);
+        harness.set_size(vec2(1000.0, 800.0));
+        until(&git, &mut harness, |g| !g.tabs.scripts.is_empty()).await;
+        git.borrow_mut().choose_script(Some(String::from("publish.ps1")));
+        until(&git, &mut harness, |g| g.tabs.script.as_ref().is_some_and(|(_, p)| p.is_some())).await;
+        harness.step();
+        let line = harness.get(Role::CheckBox, "SkipTests").rect.height();
+        for name in ["SkipTests", "SkipScreenshots", "WaitForScreenshots", "NoCommit"] {
+            let r = harness.get(Role::CheckBox, name).rect;
+            assert!((r.height() - line).abs() < 1.0, "{name} on one line: {r:?}");
+            assert!(r.max.x <= harness.get_label("Commit Message").rect.max.x + 0.5, "{name} within the files' pane: {r:?}");
+        }
+        // The choice right after its label, and the parameters sharing rows (2026-12-08: the choice sat half the row
+        // away from its label, and Version took a row of its own)
+        harness.set_size(vec2(2200.0, 800.0));
+        harness.steps(2);
+        let pane = harness.get_label("Commit Message").rect;
+        let choice = harness.get(Role::ComboBox, "Run Before Commit").rect;
+        assert!(choice.min.x - pane.min.x < 200.0, "right after its label, not a column across the pane: {choice:?} in {pane:?}");
+        let version = harness.get(Role::TextInput, "Version").rect;
+        assert!(version.min.y < choice.max.y && version.max.y > choice.min.y, "Version beside the choice: {version:?} {choice:?}");
+        let first = harness.get(Role::CheckBox, "SkipTests").rect;
+        assert!(first.min.y < version.max.y && first.max.y > version.min.y, "Version and the switches on one row: {version:?} {first:?}");
+    }
+
+    /// New Branch at the right of the Branches title asks for a name in a dialog, Create pressable only once it has one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_branch_asks_for_its_name_in_a_dialog() {
+        let (app, dir) = project().await;
+        let root = dir.path().join("repo");
+        crate::repo_setup::TEST.restore(&root).unwrap();
+        std::fs::remove_file(root.join("new.txt")).unwrap();
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes_repo.is_some() && g.tabs.branches.is_some()).await;
+        git.borrow_mut().tab = Tab::Branches;
+        harness.step();
+        harness.click(Role::Button, "New Branch").steps(2);
+        harness.get(Role::Dialog, "New Branch");
+        assert!(harness.get(Role::Button, "Create").disabled, "nothing to create yet");
+        harness.get_label("Give the branch a name to create it.");
+        harness.click(Role::Button, "Cancel").steps(2);
+        assert_eq!(git.borrow().confirm, None);
+    }
+
+    /// A ticket plugin's tickets are offered beside the commit message: one chosen goes at the message's start and
+    /// is sent with the commit, for its note once pushed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ticket_chosen_names_itself_in_the_message_and_goes_with_the_commit() {
+        let (app, _dir) = project().await;
+        let manifest = json!({ "id": "tracker", "name": "Tracker", "version": "2.3.0", "apiVersion": 1, "description": "", "category": "issue-tracking", "icon": "ticket", "permissions": {}, "pages": [], "contributes": ["tickets"] });
+        taskproxy::shell_view::testing::show_plugins(
+            &app,
+            vec![manifest],
+            |_, _, _| Value::Null,
+            |_, request| {
+                if request.get("tickets").is_some() {
+                    json!([{ "key": "PROJ-1", "title": "Fix the login", "url": "https://example.com/PROJ-1" }])
+                } else if request.get("ticketMoves").is_some() {
+                    json!([{ "id": "31", "name": "In Review" }])
+                } else {
+                    json!({})
+                }
+            },
+            |_| Vec::new(),
+            json!([]),
+        )
+        .unwrap();
+        let (git, mut harness) = screen(&app);
+        // (Tall enough that the tickets listed under the message are never below the window, whatever loads above)
+        harness.set_size(vec2(1200.0, 2400.0));
+        loaded(&git, &mut harness).await;
+        git.borrow_mut().message = String::from("Fix the login");
+        let started = std::time::Instant::now();
+        while harness.query(Role::Button, "Tickets").is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        harness.click(Role::Button, "Tickets").step();
+        shown(&mut harness, Role::Button, "PROJ-1 Fix the login").await;
+        harness.click(Role::Button, "PROJ-1 Fix the login").step();
+        assert_eq!(git.borrow().message, "PROJ-1 Fix the login");
+        assert_eq!(git.borrow().tickets.for_commit(), json!([{ "plugin": "tracker", "key": "PROJ-1" }]));
+        harness.get(Role::Button, "Tickets (1)");
+        // Where it moves once pushed, as its plugin offers
+        until(&git, &mut harness, |g| !g.tickets.moves.is_empty()).await;
+        harness.step();
+        harness.click(Role::ComboBox, "Once pushed, move PROJ-1 to").steps(2);
+        harness.click(Role::ListBoxOption, "In Review").step();
+        assert_eq!(git.borrow().tickets.for_commit(), json!([{ "plugin": "tracker", "key": "PROJ-1", "moveTo": "31" }]));
+    }
+
+    /// The team's format is chosen beside the tickets and saved with the project: a ticket chosen then goes where it
+    /// says, here as a trailer line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_teams_ticket_format_is_saved_with_the_project_and_used() {
+        let (app, dir) = project().await;
+        let manifest = json!({ "id": "tracker", "name": "Tracker", "version": "2.3.0", "apiVersion": 1, "description": "", "category": "issue-tracking", "icon": "ticket", "permissions": {}, "pages": [], "contributes": ["tickets"] });
+        taskproxy::shell_view::testing::show_plugins(
+            &app,
+            vec![manifest],
+            |_, _, _| Value::Null,
+            |_, request| if request.get("tickets").is_some() { json!([{ "key": "PROJ-1", "title": "Fix the login", "url": "https://example.com/PROJ-1" }]) } else { json!({}) },
+            |_| Vec::new(),
+            json!([]),
+        )
+        .unwrap();
+        let (git, mut harness) = screen(&app);
+        harness.set_size(vec2(1200.0, 2400.0));
+        loaded(&git, &mut harness).await;
+        git.borrow_mut().message = String::from("Fix the login");
+        let started = std::time::Instant::now();
+        while harness.query(Role::Button, "Tickets").is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        harness.click(Role::Button, "Tickets").step();
+        shown(&mut harness, Role::RadioButton, "Trailer Line").await;
+        harness.click(Role::RadioButton, "Trailer Line").step();
+        harness.click(Role::Button, "Save Format").step();
+        let file = dir.path().join("repo").join(tickets::FORMAT_FILE);
+        until(&git, &mut harness, |g| g.tickets.format_read.place == "trailer").await;
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"trailer\""));
+        shown(&mut harness, Role::Button, "PROJ-1 Fix the login").await;
+        harness.click(Role::Button, "PROJ-1 Fix the login").step();
+        assert_eq!(git.borrow().message, "Fix the login\n\nRefs: PROJ-1");
+    }
+
+    /// The repo chosen opens in GitKraken, and the project in VS Code, started as the user would start them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_repo_opens_in_gitkraken_and_the_project_in_vs_code() {
+        let (app, _dir) = project().await;
+        let played = taskproxy::os::play(&app);
+        played.program("gitkraken", |_| 0).program("code", |_| 0);
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes_repo.is_some()).await;
+        harness.click(Role::Button, "Open in GitKraken").step();
+        harness.click(Role::Button, "Open in VS Code").step();
+        let started = std::time::Instant::now();
+        while played.calls_of("gitkraken").is_empty() || played.calls_of("code").is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "started: {:?}", played.calls());
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(played.calls_of("gitkraken")[0].args[0], "--path");
+        assert_eq!(played.calls_of("code")[0].args.len(), 1, "the project's folder");
     }
 
     #[test]

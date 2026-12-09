@@ -56,9 +56,10 @@ pub fn variables_of(language: &str, code: &str) -> Option<String> {
     (language == "taskproxy-input").then(|| read(code).map(|i| i.variable)).flatten()
 }
 
-/// The project's files each file input lists, by its filter: None while they're read.
+/// The project's files each file input lists, by its filter (None while they're read), and the words typed to find
+/// one, by its label.
 #[derive(Default)]
-pub struct Files(pub HashMap<String, Option<Vec<String>>>);
+pub struct Files(pub HashMap<String, Option<Vec<String>>>, pub HashMap<String, String>);
 
 impl Pages {
     /// An input block: its label and field, set to the page variable it names.
@@ -119,14 +120,36 @@ impl Pages {
             ui.weak(&format!("No files of the project match {filter}."));
             return;
         }
-        let labels: Vec<&str> = files.iter().map(String::as_str).collect();
-        let mut at = files.iter().position(|f| f == value).unwrap_or(usize::MAX);
-        if ui.combo(label, &mut at, &labels).changed()
-            && let Some(chosen) = files.get(at)
-        {
-            *value = chosen.clone();
+        let search = self.input_files.1.entry(label.to_string()).or_default();
+        if let Some(chosen) = choose_file(ui, label, &files, search, value) {
+            *value = chosen;
         }
     }
+}
+
+/// A file input's choices: the file chosen as a removable chip, a field narrowing the files, and the files it finds
+/// (each a button); the file chosen this frame ("" when the chip's removed).
+pub fn choose_file(ui: &mut Ui, label: &str, files: &[String], search: &mut String, value: &str) -> Option<String> {
+    let mut chosen = None;
+    if !value.is_empty() && crate::pickers::chip(ui, "file", value) {
+        chosen = Some(String::new());
+    }
+    if files.len() > crate::pickers::SHOWN {
+        crate::widgets::text_field(ui, &format!("Find {label}"), search, "Part of its path", false);
+    }
+    let shown: Vec<&String> = files.iter().filter(|f| f.as_str() != value && crate::pickers::matches(f, search)).collect();
+    if shown.is_empty() {
+        ui.small("No other files match.");
+    }
+    for file in shown.iter().take(crate::pickers::SHOWN) {
+        if ui.push_id(("input-file", file.as_str()), |ui| crate::widgets::icon_button(ui, "file", file, "secondary")).clicked() {
+            chosen = Some(file.to_string());
+        }
+    }
+    if shown.len() > crate::pickers::SHOWN {
+        ui.small(&format!("{} more: type to narrow them.", shown.len() - crate::pickers::SHOWN));
+    }
+    chosen
 }
 
 #[cfg(test)]
@@ -141,5 +164,29 @@ mod tests {
         assert_eq!(read("variable: Script\nkind: file\nfilter: *.ps1").map(|i| i.kind), Some(Kind::File("*.ps1".into())));
         assert_eq!(read("label: No variable"), None);
         assert_eq!(read("variable: $(rm)"), None);
+    }
+
+    #[test]
+    fn a_file_is_chosen_from_those_found_and_narrowed_by_words() {
+        let files: Vec<String> = (0..20).map(|i| format!("scripts/Task{i}.ps1")).collect();
+        let value = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let kept = value.clone();
+        let mut search = String::new();
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            let now = kept.borrow().clone();
+            if let Some(chosen) = choose_file(ui, "Script", &files, &mut search, &now) {
+                *kept.borrow_mut() = chosen;
+            }
+        });
+        h.set_size(fabric_ui::vec2(800.0, 1200.0)).step();
+        assert!(h.query(fabric_ui::Role::Button, "scripts/Task19.ps1").is_none(), "more than a screen's worth wait for words");
+        h.focus(fabric_ui::Role::TextInput, "Find Script");
+        h.type_text("task19");
+        h.step();
+        h.click(fabric_ui::Role::Button, "scripts/Task19.ps1").step();
+        assert_eq!(*value.borrow(), "scripts/Task19.ps1");
+        h.step();
+        h.click(fabric_ui::Role::Button, "Remove scripts/Task19.ps1").step();
+        assert_eq!(*value.borrow(), "");
     }
 }

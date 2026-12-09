@@ -7,6 +7,9 @@ use fabric_ui::{Color, Direction, Rect, Role, Sense, Ui, Vec2, vec2};
 use taskproxy::app::AppCtx;
 use taskproxy::shell_view::{self, NavLink};
 
+#[path = "page_panes.rs"]
+mod page_panes;
+
 /// The nav's width, the header's height and the favorites bar's, in points, as the web app has them. The webview
 /// fills the rest of the window.
 pub const NAV_W: f32 = 330.0;
@@ -22,6 +25,13 @@ const HELP_KEY: &str = "app-page-help-position";
 const TOOL_KEY: &str = "_toolsTab";
 /// Plugins' tab last shown (Plugins or Languages), in each project's data.
 const PLUGINS_TAB_KEY: &str = "_toolsPluginsTab";
+/// The nav's folders left open, the project's own and plugins', by their place (`parent/name`), kept per project on
+/// this computer.
+const NAV_OPEN_KEY: &str = "_navOpen";
+/// The header's room for the environment's choice.
+const ENV_CHIP_W: f32 = 150.0;
+/// The header's room for a ticket's timer.
+const TIMER_W: f32 = 210.0;
 /// The narrowest and widest the Tools drawer is sized to.
 pub const TOOLS_MIN_W: f32 = 280.0;
 pub const TOOLS_MAX_W: f32 = 1200.0;
@@ -37,10 +47,14 @@ const UPDATE_ICON: &str = "refresh|theme:info|fill|backing|bordered";
 /// The Updates icon when updates were found.
 const UPDATES_FOUND_ICON: &str = "download|theme:success|fill|backing|bordered";
 const SAVE_ICON: &str = "save|theme:success|fill|backing|bordered";
+/// The header's button that starts the screen saver, beside Save.
+const SAVER_ICON: &str = "moon|theme:info|fill|backing|bordered";
+const SAVER_BUTTON: &str = "Start Screen Saver";
+/// Even Out Panes, left of Search while the page area is split (`page_panes`).
+const EVEN_OUT_ICON: &str = "table-columns|theme:info|fill|backing|bordered";
+pub const EVEN_OUT: &str = "Even Out Panes";
 const FEEDBACK_ICON: &str = "feedback|fill";
 const TOOLS_ICON: &str = "circle_toolbox|theme:info|fill|backing|bordered";
-/// The nav's New Page button.
-const NEW_PAGE_ICON: &str = "circle_plus|fill|bordered|theme:success|backing";
 /// What a favorite without an icon of its own shows.
 pub const FAVORITE_ICON: &str = "play|theme:success|fill|backing";
 /// The detached Help window's size until it's sized, its header's height, the room its header's buttons take at its
@@ -48,6 +62,15 @@ pub const FAVORITE_ICON: &str = "play|theme:success|fill|backing";
 pub const HELP_WINDOW_SIZE: Vec2 = Vec2 { x: 480.0, y: 640.0 };
 const HELP_HEADER_H: f32 = 44.0;
 const HELP_BUTTONS_W: f32 = 84.0;
+
+/// The space between the page's edges and what it shows: across, and above and below.
+const PAGE_PAD: (f32, f32) = (16.0, 10.0);
+
+/// Where a page's content goes in the page's area: `PAGE_PAD` in from each edge.
+pub fn page_inner(page: Rect) -> Rect {
+    let (x, y) = PAGE_PAD;
+    Rect::from_min_max(page.min + vec2(x, y), vec2((page.max.x - x).max(page.min.x + x), (page.max.y - y).max(page.min.y + y)))
+}
 const HELP_CORNER: f32 = 18.0;
 
 /// What a press in the detached Help window at `at` (its size `size`) takes hold of: its header moves the window and
@@ -75,19 +98,79 @@ pub const PROJECT_LINKS: &[(&str, &str, &str)] = &[
     ("Files", "/files", "circle_folder-tree|fill|bordered|theme:success|backing"),
     ("Logs", "/logs", "circle_scroll|fill|bordered|theme:success|backing"),
     ("Parts", "/parts", "circle_cube|fill|bordered|theme:success|backing"),
+    ("Servers", "/servers", "server|fill|bordered|theme:info|backing"),
+    ("Databases", "/databases", "database|fill|bordered|theme:info|backing"),
+    ("VPN", "/vpn", "shield|fill|bordered|theme:info|backing"),
+    ("Setup", "/setup", "list-check|fill|bordered|theme:success|backing"),
+    ("Services", "/services", "layers|fill|bordered|theme:success|backing"),
+    ("Triggers", "/triggers", "clock|fill|bordered|theme:info|backing"),
+    ("Dependencies", "/dependencies", "cube|fill|bordered|theme:warning|backing"),
+    ("Runbooks", "/runbooks", "list-check|fill|bordered|theme:danger|backing"),
+    ("Agents", "/agents", "robot|fill|bordered|theme:primary|backing"),
+    ("Tasks", "/tasks", "kanban|fill|bordered|theme:primary|backing"),
 ];
+
+/// The room each of the project's screens' icons takes at the bottom of the nav, a side: the icon itself, with no
+/// gap between them (Erik, 2026-12-08, with fifteen of them).
+const LINK_CELL: f32 = 44.0;
+
+/// The logo's side at the bottom of the nav: two rows of buttons high.
+const LOGO_SIDE: f32 = LINK_CELL * 2.0;
+
+/// The bottom of the nav laid out across `width`: `count` buttons (Settings', then the project's screens) filling
+/// rows from the top, the full width above the logo and to its right beside it, and the logo at the bottom left.
+/// Each button's place and the logo's, from the area's top left, and the area's height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BottomLayout {
+    pub buttons: Vec<Vec2>,
+    pub logo: Vec2,
+    pub height: f32,
+}
+
+pub fn bottom_layout(width: f32, count: usize) -> BottomLayout {
+    let fits = |room: f32| ((room - 8.0) / LINK_CELL).floor().max(1.0) as usize;
+    let (full, side) = (fits(width), fits(width - LOGO_SIDE - 4.0));
+    // (The rows beside the logo take what they can; the rest go in rows above it)
+    let beside = count.min(side * 2);
+    let above = count - beside;
+    let full_rows = above.div_ceil(full);
+    let mut buttons = Vec::with_capacity(count);
+    for i in 0..above {
+        let (row, col) = (i / full, i % full);
+        let in_row = (above - row * full).min(full);
+        // (Each full row centred)
+        let left = ((width - in_row as f32 * LINK_CELL) / 2.0).max(4.0);
+        buttons.push(vec2(left + col as f32 * LINK_CELL, row as f32 * LINK_CELL));
+    }
+    let top = full_rows as f32 * LINK_CELL;
+    for i in 0..beside {
+        let (row, col) = (i / side, i % side);
+        buttons.push(vec2(4.0 + LOGO_SIDE + 4.0 + col as f32 * LINK_CELL, top + row as f32 * LINK_CELL));
+    }
+    BottomLayout { buttons, logo: vec2(4.0, top), height: top + LOGO_SIDE }
+}
 
 /// The Tools drawer's tabs: id, label, icon, and the native screen (None: drawn by the page's Tools for now).
 pub const TOOLS: &[(&str, &str, &str, Option<Panel>)] = &[
     ("terminals", "Terminals", "terminal", Some(Panel::Terminals)),
-    ("tasks", "Task Manager", "gauge", Some(Panel::TaskManager)),
+    ("processes", "Processes", "gauge", Some(Panel::Processes)),
     ("variables", "Variables", "dollar", Some(Panel::Variables)),
     ("alerts", "Alerts", "bell", Some(Panel::Alerts)),
+    ("ai-guide", "AI Guide", "sparkles", Some(Panel::AiGuide)),
     ("plugins", "Plugins", "cloud_puzzle-piece", Some(Panel::Plugins)),
     ("theme", "Theme", "palette", Some(Panel::Theme)),
     ("accessibility", "Accessibility", "universal-access", Some(Panel::Accessibility)),
     ("account", "Account", "user", Some(Panel::Account)),
 ];
+
+/// A Tools id as it is now, from one kept or asked for before a tool was renamed: `tasks` was the Task Manager, now
+/// Processes.
+pub fn tool_id(id: &str) -> &str {
+    match id {
+        "tasks" => "processes",
+        id => id,
+    }
+}
 
 /// Which page is shown, for its change to be seen (`Ui::page_transition`): the native page and its route (a project's
 /// page, a plugin's, a document).
@@ -113,7 +196,7 @@ pub enum NativePage {
     Page,
     /// The app's home: Settings, once it has a key and a project (`home`).
     Home,
-    /// One of the app's own pages of text (About, Privacy, ...), `webui_md::app_page`, its route in `Shell::doc`.
+    /// One of the app's own pages of text (About, Privacy, ...), `app_pages::doc_title`, its route in `Shell::doc`.
     Doc,
     /// The Navigation Manager.
     Nav,
@@ -125,11 +208,45 @@ pub enum NativePage {
     Logs,
     /// The project's parts, one view each (`parts`).
     Parts,
+    Servers,
+    /// The project's database connections, for query blocks (`databases`).
+    Databases,
+    /// The project's VPN, which only Task Proxy's own connections use (`vpn`).
+    Vpn,
+    Setup,
+    Services,
+    Triggers,
+    Dependencies,
+    Runbooks,
+    Agents,
+    /// The project's Features, Problems, Solutions, Tasks and Stories (`tasks`).
+    Tasks,
     /// Another of the account's computers' screens (`peer_screen`), its route `/computer/{desktopId}`.
     Peer,
     /// A route the app has no page for.
     NotFound,
 }
+
+/// The screens the app has one of, each at its own route.
+pub const SCREENS: &[NativePage] = &[
+    NativePage::Files,
+    NativePage::Git,
+    NativePage::Nav,
+    NativePage::Favorites,
+    NativePage::Repos,
+    NativePage::Logs,
+    NativePage::Parts,
+    NativePage::Servers,
+    NativePage::Databases,
+    NativePage::Vpn,
+    NativePage::Setup,
+    NativePage::Services,
+    NativePage::Triggers,
+    NativePage::Dependencies,
+    NativePage::Runbooks,
+    NativePage::Agents,
+    NativePage::Tasks,
+];
 
 /// Whether `path` is a project page's route: `/` and the page's id, a UUID, as the web app reads unknown routes.
 pub fn is_page_path(path: &str) -> bool {
@@ -154,6 +271,16 @@ impl NativePage {
             NativePage::Repos => "/repos",
             NativePage::Logs => "/logs",
             NativePage::Parts => "/parts",
+            NativePage::Servers => "/servers",
+            NativePage::Databases => "/databases",
+            NativePage::Vpn => "/vpn",
+            NativePage::Setup => "/setup",
+            NativePage::Services => "/services",
+            NativePage::Triggers => "/triggers",
+            NativePage::Dependencies => "/dependencies",
+            NativePage::Runbooks => "/runbooks",
+            NativePage::Agents => "/agents",
+            NativePage::Tasks => "/tasks",
             NativePage::Peer => "/computer",
             NativePage::NotFound => "/not-found",
         }
@@ -172,6 +299,16 @@ impl NativePage {
             NativePage::Repos => "Git Across Repos",
             NativePage::Logs => "Logs",
             NativePage::Parts => "Parts",
+            NativePage::Servers => "Servers",
+            NativePage::Databases => "Databases",
+            NativePage::Vpn => "VPN",
+            NativePage::Setup => "Setup",
+            NativePage::Services => "Services",
+            NativePage::Triggers => "Triggers",
+            NativePage::Dependencies => "Dependencies",
+            NativePage::Runbooks => "Runbooks",
+            NativePage::Agents => "Agents",
+            NativePage::Tasks => "Tasks",
             NativePage::Peer => "Another Computer",
             NativePage::NotFound => "Page Not Found",
         }
@@ -192,6 +329,8 @@ pub struct SiteFrame {
     pub requests: Vec<crate::site_view::Request>,
     pub commands: Vec<(String, crate::site_view::Command)>,
     pub open: Vec<String>,
+    /// (Read only where there are web views)
+    #[cfg_attr(not(feature = "web-view"), allow(dead_code))]
     pub events: std::sync::Arc<std::sync::Mutex<Vec<(String, crate::site_view::SiteEvent)>>>,
 }
 
@@ -202,13 +341,14 @@ const MOST_ALERTS: usize = 100;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Panel {
     Terminals,
-    TaskManager,
+    Processes,
     Variables,
     Theme,
     Accessibility,
     Alerts,
     Account,
     Plugins,
+    AiGuide,
 }
 
 pub struct Shell {
@@ -224,7 +364,7 @@ pub struct Shell {
     /// Scripts for the window to run in the page, after the frame that asked for them.
     /// The native screens, and which one the side panel shows beside the page.
     pub terminals: crate::terminals::Terminals,
-    pub task_manager: crate::task_manager::TaskManager,
+    pub processes: crate::processes::Processes,
     pub panel: Option<Panel>,
     pub files: crate::files::Files,
     pub git: crate::git::Git,
@@ -234,6 +374,23 @@ pub struct Shell {
     pub logs: crate::logs::Logs,
     /// The project's parts.
     pub parts: crate::parts::PartsPage,
+    /// The project's tasks.
+    pub tasks: crate::tasks::TasksPage,
+    pub servers: crate::servers::ServersPage,
+    pub databases: crate::databases::DatabasesPage,
+    pub vpn: crate::vpn::VpnPage,
+    pub setup: crate::setup::SetupPage,
+    pub services: crate::project_services::ServicesPage,
+    pub triggers: crate::triggers::TriggersPage,
+    pub dependencies: crate::dependencies::DependenciesPage,
+    /// The timer on a ticket, in the header.
+    pub timer: crate::ticket_timer::TimerView,
+    /// The header's Search, a floating panel over the page.
+    pub search: crate::search::SearchPanel,
+    /// The header's AI Guide, a floating panel over the page beside Search's.
+    pub ai_guide: crate::ai_guide::GuidePanel,
+    pub runbooks: crate::runbooks::RunbooksPage,
+    pub agents: crate::agents::AgentsPage,
     after_open: Option<String>,
     pub variables: crate::variables::Variables,
     /// The theme category the Theme tool shows.
@@ -242,6 +399,8 @@ pub struct Shell {
     theme_kept: crate::kept_tab::KeptTab,
     /// The page's alerts, newest first: their text and variant.
     pub alerts: Vec<(String, String)>,
+    /// What an alert offers (its text, the button's words, the route it opens), such as a log pattern's runbook.
+    pub alert_actions: Vec<(String, String, String)>,
     pub favorites: crate::favorites::Favorites,
     /// The favorite waiting for trust that Favorites was gone to for (`route_favorite_trust`).
     trust_routed: Option<String>,
@@ -281,6 +440,13 @@ pub struct Shell {
     pub help_detached: bool,
     /// That window's size, kept with the app.
     pub help_window_size: Vec2,
+    /// The window around the app can open help's window under the pointer and hand it a drag going on (X11, Windows,
+    /// macOS; never Wayland, where an app can't place a window): dragging the bubble or panel past the window's edge
+    /// then detaches it.
+    pub help_drag_out_ok: bool,
+    /// Help detached by a drag out of the window: where its window is held, from its corner, for the window around
+    /// the app to open it under the pointer and carry on the drag (taken when it does).
+    pub help_drag_out: Option<Vec2>,
     /// The Help bubble's place, as its distance from the window's right and bottom (Web UI's from the page's), once
     /// moved.
     pub help_at: Option<Vec2>,
@@ -297,8 +463,10 @@ pub struct Shell {
     pub feedback: Option<(String, Option<(String, &'static str)>)>,
     feedback_inbox: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
-    /// The page drawn natively in the webview's place, when one is shown.
+    /// The page drawn natively in the webview's place, when one is shown: the focused pane's (`page_panes`).
     pub native_page: Option<NativePage>,
+    /// The page area's panes, and every tab's page but the focused one's.
+    pub panes: page_panes::PagePanes,
     /// Whether the nav shows (its close button hides it, the header's menu button shows it again), and on which
     /// side the nav and the Tools drawer are.
     pub nav_open: bool,
@@ -306,6 +474,13 @@ pub struct Shell {
     pub nav_w: f32,
     /// The widest nav link drawn this frame.
     nav_want: f32,
+    /// Where the header's Tools button was last drawn: a press there toggles the drawer itself, never closing it first.
+    tools_button: Option<Rect>,
+    /// The nav's pages' height and the project picker's, as last drawn, for laying the nav out from the bottom up.
+    nav_list_h: f32,
+    nav_picker_h: f32,
+    /// The project whose pages the nav last scrolled to the bottom of (those nearest the picker show first).
+    nav_scrolled_for: Option<String>,
     pub nav_right: bool,
     pub tools_left: bool,
     /// Whether each drawer is docked beside the page or floats over it, as Web UI's drawers are (`docked` in their
@@ -337,6 +512,8 @@ pub struct Shell {
     pub project_picker: crate::project_picker::ProjectPicker,
     /// The nav's folders that are open, by name.
     pub open_groups: std::collections::HashSet<String>,
+    /// The project whose folders `open_groups` was read from (`NAV_OPEN_KEY`).
+    open_groups_for: Option<String>,
     /// The page (and how many links) the nav last opened folders for.
     nav_opened_for: (String, usize),
     /// The nav's logo, once given to the nav's context (None until then, or when it can't be).
@@ -357,17 +534,31 @@ impl Shell {
             tray: None,
             tray_runs: std::sync::Arc::default(),
             terminals: crate::terminals::Terminals::new(app.clone(), wake.clone()),
-            task_manager: crate::task_manager::TaskManager::new(app.clone(), wake.clone()),
+            processes: crate::processes::Processes::new(app.clone(), wake.clone()),
             files: crate::files::Files::new(app.clone(), wake.clone()),
             git: crate::git::Git::new(app.clone(), wake.clone()),
             repos: crate::repos::Repos::new(app.clone(), wake.clone()),
             logs: crate::logs::Logs::new(app.clone(), wake.clone()),
             parts: crate::parts::PartsPage::new(app.clone(), wake.clone()),
+            tasks: crate::tasks::TasksPage::new(app.clone(), wake.clone()),
+            servers: crate::servers::ServersPage::new(app.clone(), wake.clone()),
+            databases: crate::databases::DatabasesPage::new(app.clone(), wake.clone()),
+            vpn: crate::vpn::VpnPage::new(app.clone(), wake.clone()),
+            setup: crate::setup::SetupPage::new(app.clone(), wake.clone()),
+            services: crate::project_services::ServicesPage::new(app.clone(), wake.clone()),
+            triggers: crate::triggers::TriggersPage::new(app.clone(), wake.clone()),
+            dependencies: crate::dependencies::DependenciesPage::new(app.clone(), wake.clone()),
+            timer: crate::ticket_timer::TimerView::default(),
+            search: crate::search::SearchPanel::new(app.clone(), wake.clone()),
+            ai_guide: crate::ai_guide::GuidePanel::new(app.clone(), wake.clone()),
+            runbooks: crate::runbooks::RunbooksPage::new(app.clone(), wake.clone()),
+            agents: crate::agents::AgentsPage::new(app.clone(), wake.clone()),
             after_open: None,
             variables: crate::variables::Variables::new(app.clone(), wake.clone()),
             theme_category: 0,
             theme_kept: crate::kept_tab::KeptTab::new("_themeTab"),
             alerts: Vec::new(),
+            alert_actions: Vec::new(),
             favorites: crate::favorites::Favorites::new(app.clone(), wake.clone()),
             trust_routed: None,
             pages: crate::pages::Pages::new(app.clone(), wake.clone()),
@@ -389,6 +580,8 @@ impl Shell {
             help_open: false,
             window_size: None,
             help_detached: false,
+            help_drag_out_ok: false,
+            help_drag_out: None,
             help_window_size: HELP_WINDOW_SIZE,
             help_at: None,
             help_panel: None,
@@ -400,9 +593,14 @@ impl Shell {
             feedback_inbox: std::sync::Arc::default(),
             wake: wake.clone(),
             native_page: Some(NativePage::Home),
+            panes: page_panes::PagePanes::default(),
             nav_open: true,
             nav_w: NAV_W,
             nav_want: 0.0,
+            tools_button: None,
+            nav_list_h: 0.0,
+            nav_picker_h: 44.0,
+            nav_scrolled_for: None,
             nav_right: false,
             tools_left: false,
             nav_docked: true,
@@ -417,6 +615,7 @@ impl Shell {
             whole: false,
             drawers_restored: false,
             open_groups: std::collections::HashSet::new(),
+            open_groups_for: None,
             nav_opened_for: (String::new(), 0),
             project_picker: crate::project_picker::ProjectPicker::new(app.clone(), wake.clone()),
             logo: None,
@@ -435,10 +634,30 @@ impl Shell {
         self.go(&page);
     }
 
-    /// Shows a page, as a link to it in the app does.
+    /// Shows a page, as a link to it in the app does: in the tab holding it when one does (`page_panes`), else in a new
+    /// tab of the focused pane once the page area is split, or in place of the focused pane's page while it isn't.
     pub fn go(&mut self, path: &str) {
+        if !self.panes_follow_project() && !self.panes.drawing {
+            self.sync_held();
+        }
+        if self.go_to_tab(path) || self.open_tab_here(path) {
+            return;
+        }
+        self.go_here(path);
+        if !self.panes.drawing {
+            self.sync_held();
+        }
+    }
+
+    /// Shows a page in the tab the shell holds.
+    fn go_here(&mut self, path: &str) {
         // Leaving a project's page with unsaved changes asks first (the page's Unsaved Changes), which goes on from there
         if self.native_page == Some(NativePage::Page) && path != self.page.path && self.pages.ask_to_leave(path) {
+            return;
+        }
+        // Its tab closing, once its Unsaved Changes are answered
+        if path == page_panes::CLOSE_TAB {
+            self.close_held();
             return;
         }
         // Home: Settings, or the security key and first project before them, drawn natively
@@ -449,7 +668,7 @@ impl Shell {
             return;
         }
         // The app's pages of text are drawn natively
-        if path != "/" && crate::webui_md::app_page(path).is_some() {
+        if path != "/" && crate::app_pages::doc_title(path).is_some() {
             self.native_page = Some(NativePage::Doc);
             self.doc = path.to_string();
             self.page.path = path.to_string();
@@ -473,14 +692,17 @@ impl Shell {
         if let Some(desktop_id) = crate::peer_screen::PeerScreen::parse(path) {
             self.native_page = Some(NativePage::Peer);
             self.page.path = path.to_string();
-            let name = self.home.remote.peer_name(desktop_id);
+            let name = self.account.remote.peer_name(desktop_id);
             self.peer_screen.open(desktop_id, &name);
             return;
         }
-        if let Some(page) = [NativePage::Files, NativePage::Git, NativePage::Nav, NativePage::Favorites, NativePage::Repos, NativePage::Logs, NativePage::Parts]
-            .into_iter()
-            .find(|page| page.path() == path)
-        {
+        // A link to log lines: the Logs page at them
+        if let Some((source, line, count)) = crate::logs::parse_link(path) {
+            self.native_page = Some(NativePage::Logs);
+            self.logs.open_link(&source, &line, count);
+            return;
+        }
+        if let Some(page) = SCREENS.iter().copied().find(|page| page.path() == path) {
             self.native_page = Some(page);
             return;
         }
@@ -548,6 +770,9 @@ impl Shell {
     /// closes, before everything is saved.
     pub fn flush_for_close(&mut self) {
         self.pages.keep_draft();
+        for pages in self.other_pages() {
+            pages.keep_draft();
+        }
         self.files.flush();
         self.git.keep_message();
         self.home.ai.flush_instructions(true);
@@ -558,14 +783,22 @@ impl Shell {
 
     pub fn take_sites(&mut self) -> SiteFrame {
         // (Each screen's sites; only the one shown wants its web views)
+        // (Every pane's page shares one place for what its websites did)
         let mut frame = SiteFrame { requests: Vec::new(), commands: Vec::new(), open: Vec::new(), events: self.pages.sites.events.clone() };
-        for (page, sites) in [(NativePage::Page, &mut self.pages.sites), (NativePage::Files, &mut self.files.sites), (NativePage::Git, &mut self.git.sites)] {
-            let (requests, commands) = sites.take();
+        let (files, git) = (self.pane_shows(NativePage::Files), self.pane_shows(NativePage::Git));
+        let held = self.native_page;
+        let mut all: Vec<(bool, &mut crate::site_view::Sites)> = vec![(held == Some(NativePage::Page), &mut self.pages.sites), (files, &mut self.files.sites), (git, &mut self.git.sites)];
+        let mut kept: Vec<(bool, &mut crate::site_view::Sites)> = Vec::new();
+        for (page, pages) in self.panes.shown_pages() {
+            kept.push((page == Some(NativePage::Page), &mut pages.sites));
+        }
+        all.append(&mut kept);
+        for (shown, sites) in all {
+            let (mut requests, commands) = sites.take();
             frame.open.append(&mut sites.open);
             frame.commands.extend(commands);
-            if self.native_page == Some(page) {
-                frame.requests = requests;
-                frame.events = sites.events.clone();
+            if shown {
+                frame.requests.append(&mut requests);
             }
         }
         frame
@@ -724,9 +957,9 @@ impl Shell {
     }
 
     fn set_panel(&mut self, panel: Option<Panel>) {
-        // The Task Manager reads processes only while it shows.
-        if self.panel == Some(Panel::TaskManager) && panel != Some(Panel::TaskManager) {
-            self.task_manager.close();
+        // Processes reads the computer's processes only while it shows.
+        if self.panel == Some(Panel::Processes) && panel != Some(Panel::Processes) {
+            self.processes.close();
         }
         // As Web UI's drawer: a docked drawer is always shown, so closing it undocks it, marked to dock again when it
         // next opens (kept with the app, so that holds after a restart too)
@@ -791,7 +1024,7 @@ impl Shell {
     /// The tool last shown in the open project, when one was.
     fn kept_tool(&self) -> Option<Panel> {
         let (_, kept) = shell_view::project_value(&self.app, TOOL_KEY)?;
-        TOOLS.iter().find(|t| kept == t.0).and_then(|t| t.3)
+        TOOLS.iter().find(|t| kept.as_str().map(tool_id) == Some(t.0)).and_then(|t| t.3)
     }
 
     /// The native page's Help, as the web page has it: its heading, and its parts (a heading and an app file each).
@@ -802,9 +1035,19 @@ impl Shell {
             NativePage::Repos => ("Git Across Repos Help", vec![("", "d/help/git_across_repos.md")]),
             NativePage::Logs => ("Logs Help", vec![("", "d/help/logs.md")]),
             NativePage::Parts => ("Parts Help", vec![("", "d/help/parts.md")]),
+            NativePage::Tasks => ("Tasks Help", vec![("", "d/help/tasks.md")]),
+            NativePage::Servers => ("Servers Help", vec![("", "d/help/servers.md")]),
+            NativePage::Databases => ("Databases Help", vec![("", "d/help/databases.md")]),
+            NativePage::Vpn => ("VPN Help", vec![("", "d/help/vpn.md")]),
+            NativePage::Setup => ("Setup Help", vec![("", "d/help/setup.md")]),
+            NativePage::Services => ("Services Help", vec![("", "d/help/services.md")]),
+            NativePage::Triggers => ("Triggers Help", vec![("", "d/help/triggers.md")]),
+            NativePage::Dependencies => ("Dependencies Help", vec![("", "d/help/dependencies.md")]),
+            NativePage::Runbooks => ("Runbooks Help", vec![("", "d/help/runbooks.md")]),
+            NativePage::Agents => ("Agents Help", vec![("", "d/help/agents.md")]),
             NativePage::Page => ("Page Help", vec![("", "d/help/page_guide.md")]),
             NativePage::Nav => ("Documentation & Navigation Help", vec![("", "d/help/docs_nav.md")]),
-            NativePage::Home => ("Settings Help", vec![("Project Management", "d/help/project_management.md"), ("Utilities & Settings", "d/help/utilities_settings.md")]),
+            NativePage::Home => ("Settings Help", vec![("Project Management", "d/help/project_management.md"), ("Utilities & Settings", "d/help/utilities_settings.md"), ("AI Guide", "d/help/ai_guide.md")]),
             _ => return None,
         })
     }
@@ -865,7 +1108,14 @@ impl Shell {
                 && let (Some(p), Some((grab, was))) = (pointer, self.help_grab)
             {
                 let to = p - grab;
-                if was || (to - pill.min).length() >= 4.0 {
+                if self.help_drag_out_ok && !area.contains(p) && !crate::remote_screens::is_remote() {
+                    // (Past the window's edge: help opens in a window of its own, held by its header)
+                    self.help_open = true;
+                    self.help_detached = true;
+                    self.help_drag_out = Some(vec2(48.0, 22.0));
+                    self.help_grab = None;
+                    self.save_help();
+                } else if was || (to - pill.min).length() >= 4.0 {
                     self.help_grab = Some((grab, true));
                     let to = vec2(to.x.clamp(area.min.x, area.max.x - w), to.y.clamp(area.min.y, area.max.y - h));
                     self.help_at = Some(vec2(area.max.x - w - to.x, area.max.y - h - to.y));
@@ -982,6 +1232,11 @@ impl Shell {
             {
                 place = Some(Rect::from_min_size(p - g, rect.size()));
                 new_grab = Some((g, true));
+                // (Past the window's edge, where the system can carry the drag on: a window of its own)
+                if self.help_drag_out_ok && hr.is_pointer_down && !area.contains(p) && detachable {
+                    detach = true;
+                    self.help_drag_out = Some(g);
+                }
             }
             if hr.hovered {
                 ui.set_cursor_icon(if hr.is_pointer_down { fabric_ui::CursorIcon::Grabbing } else { fabric_ui::CursorIcon::Grab });
@@ -1005,15 +1260,19 @@ impl Shell {
             // The help, scrolling in the rest of the panel
             let body = Rect::from_min_max(vec2(rect.min.x + 16.0, header.max.y), vec2(rect.max.x - 16.0, rect.max.y - 16.0));
             let mut content = ui.child_ui_clipped(body, fabric_ui::Direction::Vertical);
+            let app = self.app.clone();
+            let mut link = None;
             content.scroll_area(("help", heading), body.height(), |ui| {
                 for (part, file) in parts {
-                    if !part.is_empty() {
-                        ui.heading(part);
+                    if let Some(url) = crate::app_pages::help_ui(ui, &app, file, !part.is_empty()) {
+                        link = Some(url);
                     }
-                    crate::webui_md::help(ui, file);
                 }
             });
             drop(content);
+            if let Some(url) = link {
+                self.follow_link(&url);
+            }
             // Its corner sizes it
             let corner = Rect::from_min_size(rect.max - vec2(16.0, 16.0), vec2(16.0, 16.0));
             let cid = ui.make_id("page-help-size");
@@ -1152,13 +1411,14 @@ impl Shell {
         drop(row);
         let body = Rect::from_min_max(vec2(rect.min.x + 16.0, header.max.y), vec2(rect.max.x - 16.0, rect.max.y - 16.0));
         let mut content = ui.child_ui_clipped(body, fabric_ui::Direction::Vertical);
+        let app = self.app.clone();
+        let mut link = None;
         content.scroll_area(("help-window", heading), body.height(), |ui| match &help {
             Some((_, parts)) => {
                 for (part, file) in parts {
-                    if !part.is_empty() {
-                        ui.heading(part);
+                    if let Some(url) = crate::app_pages::help_ui(ui, &app, file, !part.is_empty()) {
+                        link = Some(url);
                     }
-                    crate::webui_md::help(ui, file);
                 }
             }
             None => {
@@ -1166,6 +1426,9 @@ impl Shell {
             }
         });
         drop(content);
+        if let Some(url) = link {
+            self.follow_link(&url);
+        }
         let corner = Rect::from_min_size(rect.max - vec2(HELP_CORNER, HELP_CORNER), vec2(HELP_CORNER, HELP_CORNER));
         for i in 0..3 {
             let d = 4.0 + i as f32 * 4.0;
@@ -1181,6 +1444,25 @@ impl Shell {
             self.help_open = attach;
             self.save_help();
         }
+    }
+
+    /// The detached Help window dropped over the app's window, its corner at `at` from the window's: help back in the
+    /// page, open where it was dropped, at its window's size.
+    pub fn attach_help_at(&mut self, at: Vec2) {
+        if !self.help_detached {
+            return;
+        }
+        self.help_detached = false;
+        self.help_open = true;
+        self.help_drag_out = None;
+        self.help_panel = Some(Rect::from_min_size(at, self.help_window_size));
+        self.save_help();
+    }
+
+    /// Whether help's window, at `rect` on the desktop, was dropped on the app's window at `window`: its middle over
+    /// it.
+    pub fn help_dropped_on(rect: Rect, window: Rect) -> bool {
+        window.contains(rect.center())
     }
 
     /// The detached Help window closed by the system (its window menu, Alt+F4): help closes, kept so.
@@ -1229,43 +1511,35 @@ impl Shell {
         }
         let Some((mut text, note)) = self.feedback.clone() else { return };
         let mut open = true;
-        let mut send = false;
+        let ready = !text.trim().is_empty();
         let width = (ui.max_rect().width() * 0.8).max(320.0);
-        fabric_ui::widgets::Dialog::new("Give us your Feedback!").width(width).show(ui, &mut open, |ui| {
-            let link = "https://discord.com/channels/972856291909332993/1025781071608037466";
-            let rich = fabric_ui::widgets::markdown(&format!("You can also come [chat with us on the Stoic Dreams discord server.]({link})"));
-            if ui.rich_label(&rich).clicked_link.is_some() {
-                self.open_url(link);
-            }
-            ui.text_edit_multiline(&mut text, "Enter your feedback here!", 6);
-            if let Some((note, variant)) = &note {
-                crate::widgets::alert(ui, note, variant, false);
-            }
-            let (cancel, sent) = crate::widgets::action_row(ui, |ui| ui.button("Cancel"), &[crate::widgets::Action::new("Send Feedback", "primary")]);
-            if cancel.clicked() {
-                self.feedback = None;
-            }
-            if sent[0].clicked() {
-                send = true;
-            }
-        });
-        if !open {
+        let answer = crate::layout::DialogForm::new("Give us your Feedback!", &[crate::widgets::Action::icon("Send Feedback", "envelope", "primary").enabled(ready)])
+            .width(width)
+            .hint((!ready).then_some("Write a message to send it."))
+            .alert(note.as_ref().map(|(text, variant)| (text.as_str(), *variant)))
+            .show(ui, &mut open, |ui| {
+                let link = "https://discord.com/channels/972856291909332993/1025781071608037466";
+                let rich = fabric_ui::widgets::markdown(&format!("You can also come [chat with us on the Stoic Dreams discord server.]({link})"));
+                if ui.rich_label(&rich).clicked_link.is_some() {
+                    self.open_url(link);
+                }
+                ui.text_edit_multiline(&mut text, "Enter your feedback here!", 6);
+            });
+        if answer.cancelled {
             self.feedback = None;
             return;
         }
-        if let Some((kept, _)) = self.feedback.as_mut() {
+        if let Some((kept, kept_note)) = self.feedback.as_mut() {
             *kept = text.clone();
-        }
-        if send {
-            if text.trim().is_empty() {
-                self.feedback = Some((text, Some((String::from("Please provide a message."), "info"))));
-            } else {
-                self.send_feedback(text);
+            if answer.alert_closed {
+                *kept_note = None;
             }
+        }
+        if answer.pressed == Some(0) && ready {
+            self.send_feedback(text);
         }
     }
 
-    /// The page drawn in the webview's place.
     /// The page, with alerts popping up over it in its corner as they come.
     pub fn native_page_ui(&mut self, ui: &mut Ui) {
         self.close_floating_on_press(ui, None);
@@ -1282,13 +1556,19 @@ impl Shell {
         crate::look::apply(ui, &self.app);
         let page = ui.max_rect();
         ui.paint_background(page);
-        // A page shown fades out and the next fades in, as Web UI's do, so a change to a page much like the last is seen
-        let key = page_key(self.native_page, &self.page.path);
-        ui.page_transition("page change", key, |ui| self.page_ui(ui));
+        // The panes, each page in its own, padded on every side as Tools' panel is, so no button or text sits on the
+        // page's edge; a page shown fades out and the next fades in, as Web UI's do, so a change to a page much like the
+        // last is seen (`page_panes`)
+        let mut area = ui.child_ui(page, Direction::Vertical);
+        self.panes_ui(&mut area);
+        // What shows over the page, for the focused pane's
+        let mut padded = ui.child_ui(page_inner(page), Direction::Vertical);
+        self.over_page_ui(&mut padded);
         ui.show_toasts();
     }
 
-    fn page_ui(&mut self, ui: &mut Ui) {
+    /// The page the shell holds (a pane's), drawn.
+    fn screen_ui(&mut self, ui: &mut Ui) {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
         match self.native_page {
@@ -1306,12 +1586,18 @@ impl Shell {
             }
             Some(NativePage::Git) => {
                 self.git.ui(ui);
+                // A commit's Run Before Commit script shows in Terminals, as the web Git Controller opened it
+                if let Some((run, project)) = self.git.started.take() {
+                    self.open_screen("terminals", Some(&run), Some(&project));
+                }
                 // Open in Files: Files opens the file `_explorer` names
                 if std::mem::take(&mut self.git.open_files) {
-                    self.native_page = Some(NativePage::Files);
+                    self.go(NativePage::Files.path());
                 }
                 // What a plugin's branch card asked for
-                self.alerts.extend(std::mem::take(&mut self.git.alerts));
+                for (text, variant) in std::mem::take(&mut self.git.alerts) {
+                    self.alert(text, variant);
+                }
                 if let Some(url) = self.git.navigate.take() {
                     self.go(&url);
                 }
@@ -1321,9 +1607,74 @@ impl Shell {
                 for (text, variant) in std::mem::take(&mut self.logs.alerts) {
                     self.alert(text, variant);
                 }
+                self.alert_actions.append(&mut self.logs.alert_actions);
+                // (Kept only while their alerts are)
+                let alerts = &self.alerts;
+                self.alert_actions.retain(|(text, _, _)| alerts.iter().any(|(t, _)| t == text));
                 // A file an entry named, or the formats file: Files opens the file `_explorer` names
                 if self.logs.open_file.take().is_some() {
                     self.go("/files");
+                }
+                if let Some(to) = self.logs.follow.take() {
+                    self.go(&to);
+                }
+                if let Some(id) = self.logs.open_part.take() {
+                    self.parts.show(&id);
+                    self.go("/parts");
+                }
+            }
+            Some(NativePage::Agents) => {
+                self.agents.ui(ui);
+                if self.agents.open_file.take().is_some() {
+                    self.go("/files");
+                }
+            }
+            Some(NativePage::Runbooks) => {
+                self.runbooks.ui(ui);
+                if let Some(to) = self.runbooks.follow.take() {
+                    self.go(&to);
+                }
+            }
+            Some(NativePage::Dependencies) => {
+                self.dependencies.ui(ui);
+                if let Some(terminal) = self.dependencies.started.take() {
+                    self.open_screen("terminals", Some(&terminal), None);
+                }
+            }
+            Some(NativePage::Triggers) => {
+                self.triggers.ui(ui);
+                if let Some(terminal) = self.triggers.show.take() {
+                    self.open_screen("terminals", Some(&terminal), None);
+                }
+                if self.triggers.open_file.take().is_some() {
+                    self.go("/files");
+                }
+            }
+            Some(NativePage::Services) => {
+                self.services.ui(ui);
+                if let Some(terminal) = self.services.show.take() {
+                    self.open_screen("terminals", Some(&terminal), None);
+                }
+                if self.services.open_file.take().is_some() {
+                    self.go("/files");
+                }
+            }
+            Some(NativePage::Setup) => {
+                self.setup.ui(ui);
+                if let Some(run) = self.setup.started.take() {
+                    self.open_screen("terminals", Some(&run), None);
+                }
+                if self.setup.open_file.take().is_some() {
+                    self.go("/files");
+                }
+            }
+            Some(NativePage::Databases) => self.databases.ui(ui),
+            Some(NativePage::Tasks) => self.tasks.ui(ui),
+            Some(NativePage::Vpn) => self.vpn.ui(ui),
+            Some(NativePage::Servers) => {
+                self.servers.ui(ui);
+                if let Some(run) = self.servers.started.take() {
+                    self.open_screen("terminals", Some(&run), None);
                 }
             }
             Some(NativePage::Parts) => {
@@ -1335,7 +1686,7 @@ impl Shell {
                             self.logs.show_search(&search);
                             self.go("/logs");
                         }
-                        crate::parts::Asked::Started => self.open_screen("terminals", None, None),
+                        crate::parts::Asked::Started(terminal) => self.open_screen("terminals", Some(&terminal), None),
                     }
                 }
             }
@@ -1352,8 +1703,9 @@ impl Shell {
                 let page = self.variables.page.clone();
                 let path = self.page.path.clone();
                 self.favorites.panel_ui(ui, &path, &page);
+                // (Back to the page it was opened over)
                 if ui.button("Close").clicked() {
-                    self.native_page = None;
+                    self.go(&path);
                 }
             }
             Some(NativePage::Home) => {
@@ -1361,20 +1713,19 @@ impl Shell {
                 if let Some(path) = self.home.follow.take() {
                     self.go(&path);
                 }
+                if let Some(tool) = self.home.open_tool.take() {
+                    self.open_screen(tool, None, None);
+                }
                 if let Some(run) = self.home.ai.started.take() {
                     self.open_screen("terminals", Some(&run), None);
                 }
                 if let Some(run) = self.home.local_models.started.take() {
                     self.open_screen("terminals", Some(&run), None);
                 }
-                self.alerts.append(&mut self.home.remote.notices);
-                if let Some(desktop_id) = self.home.remote.open_screen.take() {
-                    self.go(&crate::peer_screen::PeerScreen::path(&desktop_id));
-                }
             }
             Some(NativePage::Peer) => {
                 self.peer_screen.ui(ui);
-                // Closed, back to Settings, where it was opened
+                // Closed, back to Settings
                 if self.peer_screen.desktop_id.is_empty() {
                     self.go("/");
                 }
@@ -1382,7 +1733,9 @@ impl Shell {
             Some(NativePage::Nav) => self.nav_manager.ui(ui),
             Some(NativePage::Plugin) => {
                 let asks = self.plugin_page.ui(ui, &mut self.plugins);
-                self.alerts.extend(asks.alerts);
+                for (text, variant) in asks.alerts {
+                    self.alert(text, variant);
+                }
                 if let Some(id) = asks.open_settings {
                     self.open_screen("plugins", Some(&id), None);
                 }
@@ -1403,14 +1756,10 @@ impl Shell {
                 let mut link = None;
                 ui.scroll_area(("doc", &route), f32::INFINITY, |ui| {
                     ui.add_space(8.0);
-                    link = crate::webui_md::page_ui(ui, &route);
+                    link = crate::app_pages::doc_ui(ui, &self.app, &route);
                 });
                 if let Some(url) = link {
-                    if url.starts_with('/') {
-                        self.go(&url);
-                    } else {
-                        self.open_url(&url);
-                    }
+                    self.follow_link(&url);
                 }
             }
             Some(NativePage::Page) => {
@@ -1430,12 +1779,135 @@ impl Shell {
             }
             None => {}
         }
+    }
+
+    /// What shows over the page: page management's questions, Search, the AI Guide, Help, Feedback and updates.
+    fn over_page_ui(&mut self, ui: &mut Ui) {
+        crate::look::apply(ui, &self.app);
         self.page_manage_ui(ui);
+        self.search_ui(ui);
         self.help_ui(ui);
         self.feedback_ui(ui);
         if let Some(url) = self.home.settings.update_dialog_ui(ui) {
             self.open_url(&url);
         }
+    }
+
+    /// The header's Search over the page (Files' Search Every File opening it too), and the place a result opens.
+    fn search_ui(&mut self, ui: &mut Ui) {
+        if let Some(text) = self.files.open_search.take() {
+            self.search.toggle(Some(text), Some("files"));
+        }
+        if shell_view::open_project(&self.app).is_none() {
+            self.search.open = false;
+            return;
+        }
+        let here = crate::search::Here {
+            page: (self.native_page == Some(NativePage::Page)).then(|| self.pages.loaded_id()).flatten(),
+            file: (self.native_page == Some(NativePage::Files)).then(|| self.files.shown_file()).flatten(),
+        };
+        let page = ui.max_rect();
+        let area = match (self.window_size, ui.ctx().host_window_rect()) {
+            (_, Some(window)) => window,
+            (Some(size), None) => Rect::from_min_size(vec2(0.0, 0.0), size),
+            (None, None) => page,
+        };
+        let go = self.search.ui(ui, area, &here);
+        // Escape, with Search closed, takes away what a result marked in the screen shown (an editor's own Escape
+        // takes its marks first)
+        if go.is_none() && !self.search.open && self.has_found() && ui.consume_plain_key(fabric_ui::Key::Escape) {
+            self.clear_found();
+        }
+        let Some(go) = go else { return };
+        // (One result's marks at a time)
+        self.clear_found();
+        match go {
+            crate::search::Go::Page { id, segment, found } => {
+                // (In the tab showing it, once gone to)
+                self.go(&format!("/{id}"));
+                self.pages.show_found(&id, segment, found);
+            }
+            crate::search::Go::File { path, line, ch, end_ch, found } => {
+                self.go("/files");
+                self.files.go_to_found(crate::files::Place { text: String::new(), path, line, ch, end_line: line, end_ch }, found);
+            }
+            crate::search::Go::Change { path, line, found } => {
+                self.go("/git-controller");
+                self.git.select(&path);
+                self.git.show_found(&path, line, found);
+            }
+        }
+    }
+
+    /// The AI Guide in Tools, given where you are: the screen's route, title, help and guided actions; and what it
+    /// asks: a guided action run, a link followed, or Settings' AI tab.
+    fn ai_guide_ui(&mut self, ui: &mut Ui) {
+        let route = match self.native_page {
+            Some(NativePage::Page | NativePage::Plugin | NativePage::Doc | NativePage::Peer | NativePage::NotFound) | None => self.page.path.clone(),
+            Some(page) => page.path().to_string(),
+        };
+        let title = match self.native_page {
+            Some(NativePage::Page) => self.pages.title().map(|(t, _)| t).unwrap_or_default(),
+            Some(NativePage::Plugin) => self.plugin_page.title().0,
+            Some(NativePage::Doc) => crate::app_pages::doc_title(&self.doc).map(|(t, _)| t).unwrap_or_default(),
+            Some(NativePage::Home) => String::from("Settings"),
+            Some(page) => page.title().to_string(),
+            None => self.page.title.clone(),
+        };
+        let help = self.help_of().map(|(_, parts)| parts.into_iter().map(|(_, path)| path).collect()).unwrap_or_default();
+        let here = crate::ai_guide::Here { route, title, help, actions: self.guide_actions() };
+        match self.ai_guide.tool_ui(ui, &here) {
+            Some(crate::ai_guide::Asked::Run(id)) => self.guide_run(&id),
+            Some(crate::ai_guide::Asked::Go(link)) => self.follow_link(&link),
+            Some(crate::ai_guide::Asked::Settings) => {
+                self.home.show_tab("AI");
+                self.go("/");
+            }
+            None => {}
+        }
+    }
+
+    /// The guided actions of the screen shown, for the AI Guide (none on a screen that has none).
+    pub fn guide_actions(&self) -> Vec<crate::ai_guide::GuideAction> {
+        match self.native_page {
+            Some(NativePage::Setup) => self.setup.guide_actions(),
+            Some(NativePage::Services) => self.services.guide_actions(),
+            Some(NativePage::Parts) => self.parts.guide_actions(),
+            Some(NativePage::Triggers) => self.triggers.guide_actions(),
+            Some(NativePage::Runbooks) => self.runbooks.guide_actions(),
+            Some(NativePage::Agents) => self.agents.guide_actions(),
+            Some(NativePage::Logs) => self.logs.guide_actions(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Runs the screen's guided action `id`.
+    pub fn guide_run(&mut self, id: &str) {
+        match self.native_page {
+            Some(NativePage::Setup) => self.setup.guide_run(id),
+            Some(NativePage::Services) => self.services.guide_run(id),
+            Some(NativePage::Parts) => self.parts.guide_run(id),
+            Some(NativePage::Triggers) => self.triggers.guide_run(id),
+            Some(NativePage::Runbooks) => self.runbooks.guide_run(id),
+            Some(NativePage::Agents) => self.agents.guide_run(id),
+            Some(NativePage::Logs) => self.logs.guide_run(id),
+            _ => {}
+        }
+    }
+
+    /// Whether a screen marks what a search result found.
+    fn has_found(&mut self) -> bool {
+        self.pages.found.is_some() || self.other_pages().any(|p| p.found.is_some()) || self.files.has_found() || self.git.found.is_some()
+    }
+
+    /// Takes away what search results marked, in every screen.
+    fn clear_found(&mut self) {
+        self.pages.found = None;
+        for pages in self.other_pages() {
+            pages.found = None;
+        }
+        self.files.clear_found();
+        self.git.found = None;
     }
 
     /// What the page bar's Page menu chose, for the page shown.
@@ -1460,11 +1932,22 @@ impl Shell {
         }
         if let Some((id, title, text)) = self.page_manage.renamed.take() {
             self.pages.renamed(&id, &title, &text);
+            for pages in self.other_pages() {
+                pages.renamed(&id, &title, &text);
+            }
         }
         if let Some(url) = self.page_manage.deleted.take() {
-            self.pages.discard(url.trim_start_matches('/'));
+            let id = url.trim_start_matches('/').to_string();
+            self.pages.discard(&id);
+            for pages in self.other_pages() {
+                pages.discard(&id);
+            }
             if self.native_page == Some(NativePage::Page) && self.page.path.split('?').next() == Some(url.as_str()) {
                 self.go("/");
+            }
+            // (Its tabs in other panes close)
+            if self.panes.tree.find(&url).is_some() {
+                self.forget_route(&url);
             }
         }
         if let Some(url) = self.page_manage.follow.take() {
@@ -1474,6 +1957,15 @@ impl Shell {
     }
 
     /// Opens a website (a link in one of the app's pages) in the browser.
+    /// Follows a link clicked in one of the app's pages or its help: an app route here, anything else in the browser.
+    fn follow_link(&mut self, url: &str) {
+        if url.starts_with('/') {
+            self.go(url);
+        } else {
+            self.open_url(url);
+        }
+    }
+
     fn open_url(&self, url: &str) {
         if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) {
             return;
@@ -1498,18 +1990,16 @@ impl Shell {
 
     /// The Alerts tool, as the web one is: Clear All above the page's alerts, newest first, each closed on its own.
     fn alerts_ui(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let w = crate::widgets::buttons_width(ui, &["Clear All"]);
-            ui.add_space((ui.available_width() - w).max(0.0));
-            let r = ui.add_enabled(!self.alerts.is_empty() || !self.notifications.shown.is_empty(), |ui| crate::widgets::button(ui, "Clear All", "secondary"));
-            ui.tooltip(&r, "Close every alert");
-            if r.clicked() {
-                self.alerts.clear();
-                self.notifications.clear();
-            }
-        });
-        if self.alerts.is_empty() && self.notifications.shown.is_empty() {
-            crate::widgets::alert(ui, "You have no alerts at this time.", "info", false);
+        // The header: Clear All at the right
+        let any = !self.alerts.is_empty() || !self.notifications.shown.is_empty();
+        let pressed = crate::layout::screen_header(ui, "Alerts", None, &[crate::widgets::Action::icon("Clear All", "xmark", "").enabled(any)]);
+        ui.tooltip(&pressed[0], "Close every alert");
+        if pressed[0].clicked() && any {
+            self.alerts.clear();
+            self.notifications.clear();
+        }
+        if !any {
+            crate::layout::empty_state(ui, "No alerts", "What Task Proxy's screens and your plugins say shows here, newest first, until you close it.", None);
             return;
         }
         let mut closed = None;
@@ -1560,6 +2050,11 @@ impl Shell {
                 if ui.push_id(at, |ui| crate::widgets::alert(ui, text, variant, true)) {
                     closed = Some(at);
                 }
+                for (k, (_, label, route)) in self.alert_actions.iter().enumerate().filter(|(_, (t, _, _))| t == text) {
+                    if ui.push_id(("alert-action", at, k), |ui| crate::widgets::button(ui, label, "primary")).clicked() {
+                        follow = Some(route.clone());
+                    }
+                }
             }
         });
         if let Some(at) = closed {
@@ -1569,7 +2064,10 @@ impl Shell {
             self.notifications.close(&key);
         }
         if let Some(url) = follow {
-            self.set_panel(None);
+            // (A floating drawer moves out of the page's way; a docked one stays as it is, 2026-12-08)
+            if !self.tools_docked {
+                self.set_panel(None);
+            }
             self.go(&url);
         }
     }
@@ -1742,7 +2240,7 @@ impl Shell {
         ui.add_space(6.0);
         match self.panel {
             Some(Panel::Terminals) => self.terminals_ui(ui),
-            Some(Panel::TaskManager) => self.task_manager.ui(ui),
+            Some(Panel::Processes) => self.processes.ui(ui),
             Some(Panel::Variables) => {
                 // A native page's variables are its own; the webview's page reports its own
                 let native = self.native_page == Some(NativePage::Page);
@@ -1757,9 +2255,15 @@ impl Shell {
                 }
             }
             Some(Panel::Alerts) => self.alerts_ui(ui),
+            Some(Panel::AiGuide) => self.ai_guide_ui(ui),
             Some(Panel::Theme) => crate::look::theme_ui(ui, &self.app, &mut self.theme_category, &mut self.theme_kept),
             Some(Panel::Accessibility) => crate::look::accessibility_ui(ui, &self.app),
-            Some(Panel::Account) => self.account.ui(ui),
+            Some(Panel::Account) => {
+                self.account.ui(ui);
+                if let Some(desktop_id) = self.account.remote.open_screen.take() {
+                    self.go(&crate::peer_screen::PeerScreen::path(&desktop_id));
+                }
+            }
             Some(Panel::Plugins) => {
                 // Plugins and Languages, as the web tool's two tabs
                 // (The tab last shown in this project, kept with it)
@@ -1812,16 +2316,17 @@ impl Shell {
     /// Opens the native screen the page asked for by its Tools id: Terminals on the terminal `id` of `project`
     /// when one is named, as a script just started.
     pub fn open_screen(&mut self, screen: &str, id: Option<&str>, project: Option<&str>) {
-        match screen {
+        match tool_id(screen) {
             "terminals" => {
                 self.set_panel(Some(Panel::Terminals));
                 self.terminals.show(id, project);
             }
-            "tasks" => self.set_panel(Some(Panel::TaskManager)),
+            "processes" => self.set_panel(Some(Panel::Processes)),
             "theme" => self.set_panel(Some(Panel::Theme)),
             "alerts" => self.set_panel(Some(Panel::Alerts)),
             "accessibility" => self.set_panel(Some(Panel::Accessibility)),
             "account" => self.set_panel(Some(Panel::Account)),
+            "ai-guide" => self.set_panel(Some(Panel::AiGuide)),
             "plugins" => {
                 self.plugins_tab = 0;
                 // A plugin named: its settings shown
@@ -1910,9 +2415,28 @@ impl Shell {
     pub fn header_ui(&mut self, ui: &mut Ui) {
         self.watch_drawers();
         self.sync_tray();
+        // A project opened is checked for what it needs, and what's missing said (not on another's screen)
+        if !crate::remote_screens::is_remote() {
+            self.services.watch();
+            self.triggers.watch();
+            self.setup.watch();
+            self.dependencies.watch();
+            // (Through `alert`: newest first, a toast, and the most kept)
+            let said: Vec<(String, String)> = self.triggers.alerts.drain(..).chain(self.setup.alerts.drain(..)).chain(self.dependencies.alerts.drain(..)).collect();
+            for (text, variant) in said {
+                self.alert(text, variant);
+            }
+        }
+        // Agents' jobs waiting for an answer count on Tools on a remote screen too, where they can be approved
+        self.agents.watch();
+        // Remote Connections' notices (a browser asking to connect) reach the alerts whether or not Account shows
+        self.account.remote.take_incoming();
+        for (text, variant) in std::mem::take(&mut self.account.remote.notices) {
+            self.alert(text, variant);
+        }
         self.tick();
         // (Not the Tools button at the header's end, which opens and closes the drawer itself)
-        let tools_button = { let full = ui.max_rect(); Rect::from_min_max(vec2(full.max.x - 56.0, full.min.y), full.max) };
+        let tools_button = self.tools_button.unwrap_or_else(|| { let full = ui.max_rect(); Rect::from_min_max(vec2(full.max.x - 56.0, full.min.y), full.max) });
         self.close_floating_on_press_except(ui, None, Some(tools_button));
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
@@ -1928,7 +2452,7 @@ impl Shell {
         ui.add_space(4.0);
         let (title, subtitle) = match self.native_page {
             Some(NativePage::Page) => self.pages.title().unwrap_or_default(),
-            Some(NativePage::Doc) => crate::webui_md::app_page(&self.doc).unwrap_or_default(),
+            Some(NativePage::Doc) => crate::app_pages::doc_title(&self.doc).unwrap_or_default(),
             Some(NativePage::Nav) => (String::from("Project Navigation"), String::from("Manage pages for this project")),
             Some(NativePage::Home) => self.home.title(),
             Some(NativePage::Plugin) => self.plugin_page.title(),
@@ -1940,7 +2464,16 @@ impl Shell {
         let shown = if subtitle.is_empty() { title.clone() } else { format!("{title} : {subtitle}") };
         let size = ui.theme().heading_size;
         let galley = ui.layout_text(&shown, size, None);
-        let right_w = 4.0 * 44.0;
+        // (The active environment's choice beside the icons, while a project is open)
+        let env_w = if shell_view::open_project(&self.app).is_some() { ENV_CHIP_W } else { 0.0 };
+        // (And a ticket's timer, while one is going)
+        let timer_w = if crate::ticket_timer::kept(&self.app).is_some() || !crate::ticket_timer::entries(&self.app).is_empty() { TIMER_W } else { 0.0 };
+        // (And the AI Guide beside Search, while a project is open)
+        // (Search and the AI Guide say their names beside their icons)
+        let named_w = if env_w > 0.0 { crate::icons::labeled_width(ui, "Search", 38.0) + ui.theme().item_spacing.x - 44.0 } else { 0.0 };
+        // (And Even Out Panes, while the page area is split)
+        let split = env_w > 0.0 && self.panes.tree.panes().len() > 1;
+        let right_w = 6.0 * 44.0 + env_w + named_w + timer_w + if split { 44.0 } else { 0.0 };
         let room = (ui.available_width() - right_w).max(0.0);
         let rect = ui.allocate(vec2(room, 38.0));
         ui.paint_galley(vec2(rect.min.x, rect.center().y - galley.size.y / 2.0), &galley, ink);
@@ -1955,6 +2488,28 @@ impl Shell {
             ui.tooltip(&r, "Edit Title");
             if r.clicked() && self.native_page == Some(NativePage::Page) {
                 self.pages.editing_title = true;
+            }
+        }
+        if timer_w > 0.0 {
+            let app = self.app.clone();
+            self.timer.header_ui(ui, &app);
+        }
+        if let Some((text, variant)) = self.timer.said.take() {
+            self.alert(text, variant);
+        }
+        // Search, to the left of the environment's choice, while a project is open
+        if split && crate::icons::button_tip(ui, EVEN_OUT_ICON, 38.0, EVEN_OUT, "Even out the widths and heights of the page's panes").clicked() {
+            self.panes.tree.even_out();
+        }
+        if env_w > 0.0 {
+            let tip = crate::keys::tip(ui, "Search the project", "search.open");
+            if crate::icons::labeled_button(ui, "magnifying-glass|theme:info|fill|backing|bordered", 38.0, "Search", &tip).clicked() {
+                self.search.toggle(None, None);
+            }
+            self.environment_ui(ui);
+            // The project's VPN, while it's connected or connecting
+            if self.vpn.header_ui(ui) {
+                self.go("/vpn");
             }
         }
         // (Only the computer updates Task Proxy: a remote browser's screen shows it, off)
@@ -1983,6 +2538,28 @@ impl Shell {
         if crate::icons::button_tip(ui, SAVE_ICON, 38.0, "Save", &save_tip).clicked() {
             self.core.save();
         }
+        // The screen saver chosen in Settings, started now (on this computer, from a remote screen too)
+        let saver = crate::screen_saver::Config::read(&shell_view::app_value(&self.app, crate::screen_saver::KEY)).saver;
+        if crate::icons::button_tip(ui, SAVER_ICON, 38.0, SAVER_BUTTON, &format!("Start the screen saver ({}) now", saver.label())).clicked() && !crate::screen_saver::start_now() {
+            self.alert(String::from("The screen saver can't show from here."), String::from("danger"));
+        }
+        // Search, wherever focus is, by the keymap: the editor's selection searched in Files
+        if ui.action("search.open") && shell_view::open_project(&self.app).is_some() {
+            let selection = (self.native_page == Some(NativePage::Files)).then(|| self.files.selection_text()).flatten();
+            self.search.toggle(selection, None);
+        }
+        // The AI Guide's Tools tab, wherever focus is, by the keymap: opened, or closed when it shows
+        if ui.action("ai.guide") {
+            if self.panel == Some(Panel::AiGuide) {
+                self.set_panel(None);
+            } else {
+                self.open_screen("ai-guide", None, None);
+            }
+        }
+        // (Its conversation is read again for the screen shown each time its tab shows)
+        if self.panel != Some(Panel::AiGuide) && self.ai_guide.open {
+            self.ai_guide.hidden();
+        }
         // Open or Close Tools, and Open Terminals, wherever focus is, by the keymap
         if ui.action("tools.terminals") {
             self.open_screen("terminals", None, None);
@@ -1996,9 +2573,11 @@ impl Shell {
         if crate::icons::button(ui, FEEDBACK_ICON, 38.0, "Provide us your feedback").clicked() {
             self.feedback = Some((String::new(), None));
         }
-        let count = self.running() + self.alerts.len() + self.notifications.shown.len();
+        let count = self.running() + self.alerts.len() + self.notifications.shown.len() + self.services.failing() + self.agents.waiting() + self.dependencies.vulnerable();
         let tools = if count > 0 { format!("{TOOLS_ICON}|count:{count}") } else { TOOLS_ICON.to_string() };
-        if crate::icons::button(ui, &tools, 38.0, "Tools").clicked() {
+        let r = crate::icons::button(ui, &tools, 38.0, "Tools");
+        self.tools_button = Some(r.rect);
+        if r.clicked() {
             if self.panel.is_some() {
                 self.set_panel(None);
             } else {
@@ -2008,6 +2587,34 @@ impl Shell {
                     None => self.open_screen("terminals", None, None),
                 }
             }
+        }
+    }
+
+    /// The open project's environment, chosen in the header: each in its colour (Variables, Manage), a protected one
+    /// saying so.
+    fn environment_ui(&mut self, ui: &mut Ui) {
+        let (environments, active) = self.variables.environments();
+        let names: Vec<String> = environments.iter().filter_map(|e| e["name"].as_str().map(String::from)).collect();
+        let icons: Vec<String> = environments.iter().map(|e| format!("circle|fill|theme:{}", crate::variables::env_color(e))).collect();
+        let titles: Vec<String> = environments
+            .iter()
+            .map(|e| {
+                let name = e["name"].as_str().unwrap_or_default();
+                if e["protected"] == true { format!("{name} (protected: running there asks first)") } else { name.to_string() }
+            })
+            .collect();
+        let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+        let icons: Vec<&str> = icons.iter().map(String::as_str).collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let mut at = names.iter().position(|n| *n == active).unwrap_or(0);
+        let look = fabric_ui::TileSelect { item_size: Some(ui.theme().text_size * 6.0), titles: Some(&titles), width_chars: Some(8.0), ..Default::default() };
+        let r = ui.push_id("environment", |ui| crate::widgets::select_with(ui, "", &mut at, &labels, &icons, look));
+        ui.access(&r, Role::ComboBox, "Environment");
+        ui.tooltip(&r, &format!("Environment: {}", titles.get(at).copied().unwrap_or(active.as_str())));
+        if r.changed()
+            && let Some(name) = names.get(at)
+        {
+            self.variables.choose_environment(name);
         }
     }
 
@@ -2050,7 +2657,8 @@ impl Shell {
         let mut row = ui.child_ui(full.expand(-4.0), Direction::Horizontal { wrap: false });
         if self.favorites.bar_ui(&mut row) {
             if self.native_page == Some(NativePage::Favorites) {
-                self.native_page = None;
+                let back = self.page.path.clone();
+                self.go(&back);
             } else {
                 self.go(NativePage::Favorites.path());
             }
@@ -2070,42 +2678,63 @@ impl Shell {
 
     fn nav_body(&mut self, ui: &mut Ui) {
         self.close_floating_on_press(ui, Some("nav"));
+        // (A link dragged says so again below, while it's dragged; one let go of waits for the page area to take it)
+        if self.panes.nav_drag.as_ref().is_some_and(|d| !d.dropped) {
+            self.panes.nav_drag = None;
+        }
         let full = ui.max_rect();
         let bg = ui.theme().panel_bg;
         ui.paint_rect(full, bg, 0.0);
         let open = shell_view::open_project(&self.app);
         let projects = shell_view::projects(&self.app);
-        let bottom_h = if open.is_some() { 96.0 } else { 40.0 };
+        // (Settings, and the project's screens while one is open, above the controls, beside and over the logo)
+        let screens: &[(&str, &str, &str)] = if open.is_some() { PROJECT_LINKS } else { &[] };
+        let laid = bottom_layout(full.width(), screens.len() + 1);
+        let bottom_h = 4.0 + laid.height + 4.0 + 36.0;
         // (Its links and project picker end Web UI's padding short of its edge, so none looks cut off by it)
-        let top = Rect::from_min_max(full.min, vec2(full.max.x - NAV_PAD, full.max.y - bottom_h));
+        // (and start as far in from the other side, so both sides match)
+        let top = Rect::from_min_max(full.min + vec2(NAV_PAD, 0.0), vec2(full.max.x - NAV_PAD, full.max.y - bottom_h));
         let mut top_ui = ui.child_ui(top, Direction::Vertical);
         let t = &mut top_ui;
-        // The logo and Dashboard: the home page
+        // (The logo and Settings, the home page, are at the bottom, with the project's screens)
         let home = self.page.path == "/" && matches!(self.native_page, None | Some(NativePage::Home));
         let logo = *self.logo.get_or_insert_with(|| {
             fabric_ui::images::decode(LOGO).ok().and_then(|image| t.ctx().load_image(image.width, image.height, image.rgba))
         });
-        // Named as the web nav names it: what home shows now
-        // (Settings once there are projects, as home is then; what the page's home says before)
-        let label = self.home.nav_name().to_string();
-        if crate::widgets::home_link(t, logo, &label, home).clicked() {
-            self.go("/");
-        }
-        // The project picker, with each project's icon and git status
+        // From the bottom up: the project picker right above the project's screens, and its pages above that, kept
+        // to the bottom while they're fewer than there's room for, in the Navigation Manager's order
+        let picker_h = if projects.is_empty() { 0.0 } else { self.nav_picker_h };
+        let list = Rect::from_min_max(top.min, vec2(top.max.x, (top.max.y - picker_h).max(top.min.y)));
+        let picker = Rect::from_min_max(vec2(top.min.x, list.max.y), top.max);
         if !projects.is_empty() {
-            t.add_space(2.0);
+            let mut p = t.child_ui(picker, Direction::Vertical);
+            let start = p.cursor().y;
+            p.add_space(2.0);
             // (An icon chosen in Settings shows here too)
             if std::mem::take(&mut self.home.icons_changed) {
                 self.project_picker.read_icons();
             }
-            if let Some(project) = self.project_picker.ui(t, &projects, open.as_ref().map(|o| o.path.as_str())).and_then(|at| projects.get(at)) {
+            if let Some(project) = self.project_picker.ui(&mut p, &projects, open.as_ref().map(|o| o.path.as_str())).and_then(|at| projects.get(at)) {
                 let (name, path) = (project.name.clone(), project.path.clone());
                 self.core.open_project(&name, &path);
             }
-            t.add_space(2.0);
+            p.add_space(2.0);
+            let used = (p.cursor().y - start).ceil();
+            if (used - self.nav_picker_h).abs() >= 1.0 {
+                self.nav_picker_h = used;
+                p.request_repaint();
+            }
         }
         if let Some(open) = &open {
             let links = open.navigation.clone();
+            // The folders left open in this project, as it was last left (2026-12-08: the Jira folder closed again
+            // every time the project opened)
+            if self.open_groups_for.as_deref() != Some(open.path.as_str()) {
+                self.open_groups_for = Some(open.path.clone());
+                self.open_groups = shell_view::project_value(&self.app, NAV_OPEN_KEY)
+                    .and_then(|(_, v)| v.as_array().map(|keys| keys.iter().filter_map(|k| k.as_str().map(String::from)).collect()))
+                    .unwrap_or_default();
+            }
             // The plugins' pages, below the project's own, as the web nav's second part
             if std::mem::take(&mut self.plugins.changed) {
                 self.plugin_nav.refresh();
@@ -2122,7 +2751,14 @@ impl Shell {
                 }
             }
             self.nav_want = 0.0;
-            t.scroll_area("nav", f32::INFINITY, |t| {
+            let room = list.height();
+            let mut l = t.child_ui(list, Direction::Vertical);
+            let scroll_down = self.nav_scrolled_for.as_deref() != Some(open.path.as_str());
+            let mut measured = 0.0;
+            l.scroll_area("nav", room, |t| {
+                // (Fewer than there's room for: pushed down against the picker)
+                t.add_space((room - self.nav_list_h).max(0.0));
+                let start = t.cursor().y;
                 for (index, link) in links.iter().enumerate() {
                     self.link_ui(t, link, 0.0, "", Some(vec![index]));
                 }
@@ -2132,12 +2768,25 @@ impl Shell {
                         self.link_ui(t, link, 0.0, "", None);
                     }
                 }
+                measured = t.cursor().y - start;
+                // (More than there's room for: opened at the bottom, nearest the picker)
+                if scroll_down && measured > room {
+                    let end = t.cursor();
+                    t.scroll_to_rect(Rect::from_min_size(end - vec2(0.0, 1.0), vec2(1.0, 1.0)));
+                }
             });
+            if scroll_down && self.nav_list_h > 0.0 {
+                self.nav_scrolled_for = Some(open.path.clone());
+            }
+            if (measured - self.nav_list_h).abs() >= 1.0 {
+                self.nav_list_h = measured;
+                t.request_repaint();
+            }
             // As wide as its widest link (and room for the scroll bar), at least 36 characters (half again Web UI's 24, so
             // the project's name in the picker isn't cut short);
             // the window's layout keeps it to two thirds of the window
             let least = nav_least(t);
-            let want = (self.nav_want + NAV_PAD + 12.0).max(least).ceil();
+            let want = (self.nav_want + NAV_PAD * 2.0 + 12.0).max(least).ceil();
             if (want - self.nav_w).abs() >= 1.0 {
                 self.nav_w = want;
                 t.request_repaint();
@@ -2146,30 +2795,47 @@ impl Shell {
         drop(top_ui);
         let bottom = Rect::from_min_max(vec2(full.min.x, full.max.y - bottom_h), full.max);
         let mut b = ui.child_ui(bottom, Direction::Vertical);
-        if open.is_some() {
-            let mut row = b.child_ui(Rect::from_min_size(bottom.min + vec2(0.0, 6.0), vec2(bottom.width(), 48.0)), Direction::Horizontal { wrap: false });
-            row.add_space((bottom.width() - 4.0 * 48.0 - 3.0 * 8.0).max(0.0) / 2.0);
-            // New Page, at the end of the project's navigation
-            if crate::icons::button(&mut row, NEW_PAGE_ICON, 44.0, "New Page").clicked() {
-                self.page_manage.ask_new(None, None);
+        let origin = bottom.min + vec2(0.0, 4.0);
+        // The logo, at the bottom left: home too
+        if let Some(logo) = logo {
+            let at = Rect::from_min_size(origin + laid.logo, vec2(LOGO_SIDE, LOGO_SIDE));
+            let id = b.make_id("nav-logo");
+            let r = b.interact(at, id, Sense::CLICK);
+            b.paint_image(logo, at.expand(-4.0), Color::WHITE);
+            if r.hovered {
+                b.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
             }
-            row.add_space(4.0);
-            for (name, path, icon) in PROJECT_LINKS {
-                // (The page shown has its icon marked, as the web nav's current link is)
-                let shown = match self.native_page {
-                    Some(page) => page.path() == *path,
-                    None => self.page.path == *path,
-                };
-                if shown {
-                    let at = Rect::from_min_size(row.cursor(), vec2(44.0, 44.0));
-                    let (bg, _) = crate::widgets::active(&row);
-                    row.paint_rect(at, bg.alpha(0.6), 2.0);
-                }
-                if crate::icons::button(&mut row, icon, 44.0, name).clicked() {
-                    self.go(path);
-                }
-                row.add_space(4.0);
+            b.access(&r, Role::Button, "Task Proxy");
+            if r.clicked() {
+                self.go("/");
             }
+        }
+        // Settings (named as home is now: Security Key or First Project before there are projects), then the
+        // project's screens
+        let label = self.home.nav_name();
+        let buttons = std::iter::once((label, "/", "gear|fill|bordered|theme:secondary|backing")).chain(screens.iter().copied());
+        for ((name, path, icon), at) in buttons.zip(laid.buttons.iter()) {
+            let place = Rect::from_min_size(origin + *at, vec2(LINK_CELL, LINK_CELL));
+            // (The page shown has its icon marked, as the web nav's current link is)
+            let shown = if path == "/" {
+                home
+            } else {
+                match self.native_page {
+                    Some(page) => page.path() == path,
+                    None => self.page.path == path,
+                }
+            };
+            if shown {
+                let (bg, _) = crate::widgets::active(&b);
+                b.paint_rect(place, bg.alpha(0.6), 2.0);
+            }
+            let mut cell = b.child_ui(place, Direction::Horizontal { wrap: false });
+            let r = crate::icons::button(&mut cell, icon, LINK_CELL, name);
+            if r.clicked() {
+                self.go(path);
+            }
+            // (Dragged onto the page, it opens in a pane of its own there)
+            self.nav_drag_source(&mut cell, &r, path);
         }
         let controls = Rect::from_min_max(vec2(bottom.min.x, bottom.max.y - 36.0), bottom.max);
         let theme_bg = b.theme().header_bg;
@@ -2212,6 +2878,10 @@ impl Shell {
             {
                 self.go(url);
             }
+            // (Dragged onto the page, it opens in a pane of its own there, or a tab of one)
+            if let Some(url) = &link.url {
+                self.nav_drag_source(ui, &r, url);
+            }
             if let Some(at) = at {
                 self.nav_menu_ui(ui, &r, link, &at);
             }
@@ -2226,12 +2896,20 @@ impl Shell {
         }
         if open {
             self.open_groups.insert(key.clone());
+        } else {
+            self.open_groups.remove(&key);
+        }
+        // (Opened or closed by hand: kept with the project)
+        if r.clicked() {
+            let mut kept: Vec<&String> = self.open_groups.iter().collect();
+            kept.sort();
+            self.keep_project_value(NAV_OPEN_KEY, serde_json::json!(kept));
+        }
+        if open {
             for (index, child) in link.children.iter().enumerate() {
                 let inner = at.as_ref().map(|at| [at.as_slice(), &[index]].concat());
                 self.link_ui(ui, child, indent + 16.0, &key, inner);
             }
-        } else {
-            self.open_groups.remove(&key);
         }
     }
 }
@@ -2249,8 +2927,10 @@ impl Shell {
         let folder = link.url.is_none();
         let chosen = ui.context_menu(r, |ui| {
             let mut chosen = None;
-            let items: [(&str, u8, bool); 7] = [
+            let items: [(&str, u8, bool); 9] = [
                 ("Open", 0, !folder),
+                ("Open in a New Tab", 7, !folder),
+                ("Open to the Side", 8, !folder),
                 (if folder { "New Page in Folder" } else { "New Page After" }, 1, true),
                 (if folder { "Rename Folder" } else { "Rename Page" }, 2, true),
                 ("Move Up", 3, index > 0),
@@ -2259,7 +2939,7 @@ impl Shell {
                 ("Manage Navigation", 6, true),
             ];
             for (label, what, on) in items {
-                if label == "Open" && folder || label == "Delete Page" && folder {
+                if folder && (label.starts_with("Open") || label == "Delete Page") {
                     continue;
                 }
                 if ui.add_enabled(on, |ui| ui.menu_item(label)).clicked() {
@@ -2279,6 +2959,8 @@ impl Shell {
             Some(4) => self.page_manage.shift(at, false),
             Some(5) => self.page_manage.ask_delete(&url),
             Some(6) => self.go(NativePage::Nav.path()),
+            Some(7) => self.open_in_pane(&url, crate::panes::Zone::Center),
+            Some(8) => self.open_in_pane(&url, crate::panes::Zone::Right),
             _ => {}
         }
     }
@@ -2429,6 +3111,39 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    /// The header shows the open project's environment, chosen there, which switches the project's values to it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_header_shows_and_switches_the_environment() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        let call = |name: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, taskproxy::commands::Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("get_project_data", serde_json::json!({ "project": { "name": "Repo", "path": path } })).await;
+        let id = shell_view::open_project(&app).unwrap().id;
+        let envs = serde_json::json!([{ "name": "dev", "variables": {} }, { "name": "prod", "variables": {}, "protected": true }]);
+        call("patch_project_data", serde_json::json!({ "id": id, "patch": { "set": { "_environments": envs, "_activeEnvironment": "dev" } }, "screen": "test" })).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let header = shell.clone();
+        let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
+        harness.set_size(vec2(1200.0, 600.0)).step();
+        harness.get(Role::ComboBox, "Environment");
+        harness.click(Role::ComboBox, "Environment").steps(2);
+        harness.click(Role::ListBoxOption, "prod").steps(2);
+        tokio_free_wait(|| {
+            harness.step();
+            shell_view::project_value(&app, "_activeEnvironment").is_some_and(|(_, v)| v == "prod")
+        });
+        assert_eq!(shell_view::protected_environment(&app).as_deref(), Some("prod"));
+        assert_eq!(crate::variables::env_color(&serde_json::json!({ "name": "Production" })), "danger");
+        assert_eq!(crate::variables::env_color(&serde_json::json!({ "name": "staging" })), "warning");
+        assert_eq!(crate::variables::env_color(&serde_json::json!({ "name": "dev" })), "info");
+        assert_eq!(crate::variables::env_color(&serde_json::json!({ "name": "prod", "color": "success" })), "success");
+    }
+
     fn app() -> (AppCtx, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
@@ -2436,6 +3151,58 @@ mod tests {
             crate::host::TestHost::default(),
         );
         (app, dir)
+    }
+
+    /// The header's AI Guide, beside Search while a project is open, opens its panel, which offers the guided actions
+    /// of the screen shown: Setup's, Services', Parts', Triggers', Runbooks', Agents' and Logs', and none elsewhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ai_guide_is_a_tools_tab_with_each_screens_actions() {
+        let (app, dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let header = shell.clone();
+        let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
+        harness.set_size(vec2(1400.0, 600.0)).steps(2);
+        // Search says its name beside its icon; the AI Guide is no longer in the header
+        let search = harness.get(Role::Button, "Search").rect;
+        assert!(search.width() > search.height() * 2.0, "{search:?}");
+        assert!(harness.query(Role::Button, crate::ai_guide::BUTTON).is_none());
+        // It's a Tools tab, which its keys open and close
+        assert!(TOOLS.iter().any(|(id, name, _, panel)| *id == "ai-guide" && *name == crate::ai_guide::BUTTON && *panel == Some(Panel::AiGuide)));
+        shell.borrow_mut().open_screen("ai-guide", None, None);
+        assert_eq!(shell.borrow().panel, Some(Panel::AiGuide));
+        let tools = shell.clone();
+        let mut panel = Harness::new(move |ui| tools.borrow_mut().panel_ui(ui));
+        panel.set_size(vec2(600.0, 900.0)).steps(2);
+        panel.get(Role::TextInput, crate::ai_guide::ASK_HINT);
+        assert!(shell.borrow().ai_guide.open);
+        let ids = |route: &str| {
+            shell.borrow_mut().go(route);
+            shell.borrow().guide_actions().into_iter().map(|a| a.0).collect::<Vec<_>>()
+        };
+        assert_eq!(ids("/services"), vec![crate::ai_guide::SERVICES.id]);
+        assert_eq!(ids("/parts"), vec![crate::ai_guide::PARTS.id]);
+        assert_eq!(ids("/triggers"), vec![crate::ai_guide::TRIGGERS.id]);
+        assert_eq!(ids("/agents"), vec![crate::ai_guide::AGENTS.id]);
+        assert_eq!(ids("/logs"), vec![crate::ai_guide::LOGS.id]);
+        assert_eq!(ids("/runbooks"), vec![crate::runbooks::GUIDE_DRAFT]);
+        assert!(!ids("/setup").is_empty());
+        assert!(ids("/files").is_empty() && ids("/").is_empty(), "a plain screen has none");
+        // Every screen the AI Guide may link to is one of the app's
+        for (route, _, _) in taskproxy::services::ai_guide::SCREENS {
+            shell.borrow_mut().go(route);
+            assert_ne!(shell.borrow().native_page, Some(NativePage::NotFound), "{route}");
+        }
+        shell.borrow_mut().set_panel(None);
+        harness.step();
+        assert!(!shell.borrow().ai_guide.open, "its tab closed");
+        // Its help is with Settings', which covers the header's tools
+        shell.borrow_mut().go("/");
+        assert!(shell.borrow().help_of().is_some_and(|(_, parts)| parts.contains(&("AI Guide", "d/help/ai_guide.md"))));
+        assert!(crate::assets::page("d/help/ai_guide.md").is_some());
     }
 
     /// Parts is one of the project's screens, at its own route with its help.
@@ -2447,6 +3214,50 @@ mod tests {
         shell.go("/parts");
         assert_eq!(shell.native_page, Some(NativePage::Parts));
         assert_eq!(shell.help_of().map(|h| h.0), Some("Parts Help"));
+    }
+
+    /// Servers is one of the project's screens, at its own route with its help, and a link to log lines opens Logs.
+    #[test]
+    fn servers_is_a_projects_screen_and_a_log_link_opens_logs() {
+        let (app, _dir) = app();
+        assert!(PROJECT_LINKS.iter().any(|(name, path, _)| *name == "Servers" && *path == "/servers"));
+        let mut shell = Shell::new(app, std::sync::Arc::new(|| {}));
+        shell.go("/servers");
+        assert_eq!(shell.native_page, Some(NativePage::Servers));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Servers Help"));
+        assert!(crate::assets::page("d/help/servers.md").is_some());
+        assert!(PROJECT_LINKS.iter().any(|(name, path, _)| *name == "Databases" && *path == "/databases"));
+        shell.go("/databases");
+        assert_eq!(shell.native_page, Some(NativePage::Databases));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Databases Help"));
+        assert!(crate::assets::page("d/help/databases.md").is_some());
+        shell.go("/services");
+        assert_eq!(shell.native_page, Some(NativePage::Services));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Services Help"));
+        assert!(crate::assets::page("d/help/services.md").is_some());
+        shell.go("/triggers");
+        assert_eq!(shell.native_page, Some(NativePage::Triggers));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Triggers Help"));
+        assert!(crate::assets::page("d/help/triggers.md").is_some());
+        shell.go("/dependencies");
+        assert_eq!(shell.native_page, Some(NativePage::Dependencies));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Dependencies Help"));
+        assert!(crate::assets::page("d/help/dependencies.md").is_some());
+        shell.go("/runbooks");
+        assert_eq!(shell.native_page, Some(NativePage::Runbooks));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Runbooks Help"));
+        assert!(crate::assets::page("d/help/runbooks.md").is_some());
+        shell.go("/agents");
+        assert_eq!(shell.native_page, Some(NativePage::Agents));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Agents Help"));
+        assert!(crate::assets::page("d/help/agents.md").is_some());
+        shell.go("/setup");
+        assert_eq!(shell.native_page, Some(NativePage::Setup));
+        assert_eq!(shell.help_of().map(|h| h.0), Some("Setup Help"));
+        assert!(crate::assets::page("d/help/setup.md").is_some());
+        shell.go(&crate::logs::link_to("app", "ERROR x", 2));
+        assert_eq!(shell.native_page, Some(NativePage::Logs));
+        assert_eq!(shell.logs.finding, Some((String::from("ERROR x"), 2)));
     }
 
     /// Logs is one of the project's screens, at its own route with its help.
@@ -2566,9 +3377,25 @@ mod tests {
         assert!(shell.borrow().alerts.is_empty());
         assert!(
             harness
-                .query(Role::Label, "You have no alerts at this time.")
+                .query(Role::Label, "No alerts")
                 .is_some()
         );
+    }
+
+    /// An alert offering a runbook opens it, and the panel closes.
+    #[test]
+    fn an_alerts_runbook_opens_from_it() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().alert("App: ERROR deadlock".into(), "warning".into());
+        shell.borrow_mut().alert_actions.push(("App: ERROR deadlock".into(), "Open Runbook".into(), "/logs".into()));
+        shell.borrow_mut().open_screen("alerts", None, None);
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().panel_ui(ui));
+        harness.step();
+        harness.click(Role::Button, "Open Runbook").step();
+        assert_eq!(shell.borrow().native_page, Some(NativePage::Logs));
+        assert!(shell.borrow().panel.is_none());
     }
 
     /// Waits (up to 10 s, on this thread) until `done` says so.
@@ -2585,7 +3412,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
         std::fs::write(
             root.join(".taskproxy/Navigation.json"),
-            r#"[{"name":"Start","icon":"page","url":"/start"},{"name":"Docs","icon":"folder","children":[{"name":"Setup","icon":"page","url":"/setup"}]}]"#,
+            r#"[{"name":"Start","icon":"page","url":"/start"},{"name":"Docs","icon":"folder","children":[{"name":"Install","icon":"page","url":"/install"}]}]"#,
         )
         .unwrap();
         let path = root.to_string_lossy().replace('\\', "/");
@@ -2606,6 +3433,59 @@ mod tests {
         h
     }
 
+    /// Beside Save, a button starts the screen saver chosen in Settings, its name in the tooltip, by asking the
+    /// window to show it.
+    #[test]
+    fn the_header_starts_the_screen_saver_beside_save() {
+        struct Heard(std::sync::Mutex<Vec<crate::ui::UiMessage>>);
+        impl crate::ui::UiSender for Heard {
+            fn send(&self, message: crate::ui::UiMessage) {
+                self.0.lock().unwrap().push(message);
+            }
+        }
+        let heard = std::sync::Arc::new(Heard(std::sync::Mutex::new(Vec::new())));
+        crate::screen_saver::attach_here(heard.clone());
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let header = shell.clone();
+        let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
+        harness.set_size(vec2(1400.0, 600.0)).step();
+        let (save, saver) = (harness.get(Role::Button, "Save").rect, harness.get(Role::Button, SAVER_BUTTON).rect);
+        assert!(saver.min.x >= save.max.x && saver.min.x - save.max.x < 20.0, "beside Save: {save:?} {saver:?}");
+        harness.click(Role::Button, SAVER_BUTTON).step();
+        assert!(heard.0.lock().unwrap().iter().any(|m| matches!(m, crate::ui::UiMessage::ScreenSaver(true))));
+    }
+
+    /// A folder opened in the nav stays open when the project is opened again (2026-12-08: the Jira plugin's folder
+    /// closed every time): kept with the project, and read by a new window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nav_folders_stay_as_left_when_the_project_opens_again() {
+        let (app, dir) = app();
+        open(&app, dir.path()).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let mut first = nav(shell.clone());
+        first.steps(2);
+        assert!(first.query(Role::ToggleButton, "Install").is_none(), "closed at first");
+        first.click(Role::Button, "Docs").step();
+        first.get(Role::ToggleButton, "Install");
+        let started = std::time::Instant::now();
+        while shell_view::project_value(&app, NAV_OPEN_KEY).is_none_or(|(_, v)| v != serde_json::json!(["/Docs"])) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // A new window of the app (as after a restart) opens it as left
+        let again = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let mut second = nav(again.clone());
+        second.steps(2);
+        second.get(Role::ToggleButton, "Install");
+        // Closed, it's kept closed
+        second.click(Role::Button, "Docs").step();
+        while shell_view::project_value(&app, NAV_OPEN_KEY).is_none_or(|(_, v)| v != serde_json::json!([])) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept closed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn with_no_project_open_the_nav_has_the_dashboard_and_no_projects_screens() {
         let (app, _dir) = app();
@@ -2615,7 +3495,8 @@ mod tests {
         )));
         let mut nav = nav(shell.clone());
         nav.step();
-        assert!(nav.get(Role::ToggleButton, "First Project").selected == Some(true));
+        nav.get(Role::Button, "First Project");
+        nav.get(Role::Button, "Task Proxy");
         assert!(nav.query(Role::Button, "Git Controller").is_none());
     }
 
@@ -2628,18 +3509,19 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
         let mut nav = nav(shell.clone());
         nav.step();
-        assert!(nav.query(Role::ToggleButton, "Setup").is_none());
-        shell.borrow_mut().go("/setup");
+        assert!(nav.query(Role::ToggleButton, "Install").is_none());
+        shell.borrow_mut().go("/install");
         nav.step();
         nav.step();
         assert_eq!(nav.get(Role::Button, "Docs").expanded, Some(true));
-        assert!(nav.query(Role::ToggleButton, "Setup").is_some());
+        assert!(nav.query(Role::ToggleButton, "Install").is_some());
         nav.click(Role::Button, "Docs").step();
         nav.step();
-        assert!(nav.query(Role::ToggleButton, "Setup").is_none(), "closed again by the user");
+        assert!(nav.query(Role::ToggleButton, "Install").is_none(), "closed again by the user");
     }
 
-    /// The nav's links, folders and project picker end Web UI's padding short of its edge, so none looks cut off.
+    /// The nav's links, folders and project picker end Web UI's padding short of its edge, so none looks cut off, and
+    /// start as far in from the other edge.
     #[tokio::test]
     async fn the_navs_links_and_project_picker_end_short_of_its_edge() {
         let (app, dir) = app();
@@ -2652,13 +3534,50 @@ mod tests {
         let shown = [nav.get(Role::ComboBox, "Project"), nav.get(Role::ToggleButton, "Start"), nav.get(Role::Button, "Docs")];
         for node in shown {
             assert!(node.rect.max.x <= NAV_W - NAV_PAD, "{} reaches {} of {NAV_W}", node.label, node.rect.max.x);
+            assert!(node.rect.min.x >= NAV_PAD, "{} starts at {}, as far in as it ends", node.label, node.rect.min.x);
         }
     }
 
-    /// A nav link's menu asks to make a page after it, rename it, or delete it; a folder's to make a page in it or
-    /// rename it; and the nav's New Page button asks for one at the end.
+    /// Every one of the project's screens shows at the bottom of the nav, in as many rows as its width needs, inside
+    /// the nav and above its controls (2026-12-08: one row fitted five, and Agents, Tasks and the other ten were cut
+    /// off).
     #[tokio::test]
-    async fn the_navs_menus_and_new_page_button_ask_to_make_rename_and_delete_pages() {
+    async fn every_projects_screen_shows_at_the_bottom_of_the_nav() {
+        // Across a wide nav they all sit beside the logo; across a narrow one the rest go above it
+        let wide = bottom_layout(2000.0, 16);
+        assert!(wide.buttons.iter().all(|b| b.y == wide.logo.y && b.x > wide.logo.x), "{wide:?}");
+        let narrow = bottom_layout(300.0, 16);
+        assert_eq!(narrow.buttons.len(), 16);
+        let beside: Vec<_> = narrow.buttons.iter().filter(|b| b.y >= narrow.logo.y).collect();
+        assert!(!beside.is_empty() && beside.iter().all(|b| b.x >= narrow.logo.x + LOGO_SIDE), "beside the logo, to its right: {narrow:?}");
+        assert!(narrow.buttons.iter().any(|b| b.y < narrow.logo.y), "the rest above it");
+        assert!(narrow.buttons.iter().all(|b| b.x + LINK_CELL <= 300.0 && b.y + LINK_CELL <= narrow.height), "{narrow:?}");
+        let (app, dir) = app();
+        open(&app, dir.path()).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let mut nav = nav(shell.clone());
+        nav.step();
+        nav.step();
+        let close = nav.get(Role::Button, "Close navigation").rect;
+        for (name, _, _) in PROJECT_LINKS {
+            let link = nav.get(Role::Button, name).rect;
+            assert!(link.min.x >= 0.0 && link.max.x <= NAV_W, "{name} is across the nav: {link:?}");
+            assert!(link.max.y <= close.min.y, "{name} is above the nav's controls: {link:?}");
+        }
+        let logo = nav.get(Role::Button, "Task Proxy").rect;
+        let home_name = shell.borrow().home.nav_name();
+        let settings = nav.get(Role::Button, home_name).rect;
+        assert!(logo.max.y <= close.min.y && settings.max.y <= logo.max.y, "the logo at the bottom, Settings with the screens");
+        nav.click(Role::Button, "Agents").step();
+        assert_eq!(shell.borrow().native_page, Some(NativePage::Agents));
+        nav.click(Role::Button, home_name).step();
+        assert!(shell.borrow().page.path == "/" && matches!(shell.borrow().native_page, None | Some(NativePage::Home)));
+    }
+
+    /// A nav link's menu asks to make a page after it, rename it, or delete it; a folder's to make a page in it or
+    /// rename it.
+    #[tokio::test]
+    async fn the_navs_menus_ask_to_make_rename_and_delete_pages() {
         use crate::page_manage::{Ask, Target};
         let (app, dir) = app();
         open(&app, dir.path()).await;
@@ -2676,8 +3595,7 @@ mod tests {
         assert_eq!(choose(&mut nav, Role::ToggleButton, "Start", "Delete Page"), Some(Ask::Delete { url: String::from("/start"), name: String::from("Start") }));
         assert_eq!(choose(&mut nav, Role::Button, "Docs", "New Page in Folder"), Some(Ask::New { name: String::new(), after: None, into: Some(vec![1]) }));
         assert_eq!(choose(&mut nav, Role::Button, "Docs", "Rename Folder"), Some(Ask::Rename { target: Target::Folder(vec![1]), name: String::from("Docs") }));
-        nav.click(Role::Button, "New Page").step();
-        assert_eq!(shell.borrow_mut().page_manage.ask.take(), Some(Ask::New { name: String::new(), after: None, into: None }));
+        assert!(nav.query(Role::Button, "New Page").is_none(), "no button of its own: the Page menu, these menus and the Navigation Manager make pages");
     }
 
     /// The nav is as wide as its content, as Web UI's: a long link's whole name shows (not cut off), short ones leave
@@ -2768,18 +3686,37 @@ mod tests {
         let mut nav = nav(shell.clone());
         nav.step();
         nav.click(Role::ToggleButton, "Start").step();
-        // (Setup is in a folder, closed until it's opened)
-        assert!(nav.query(Role::ToggleButton, "Setup").is_none());
+        // (Install is in a folder, closed until it's opened)
+        assert!(nav.query(Role::ToggleButton, "Install").is_none());
         nav.click(Role::Button, "Docs").step();
-        nav.click(Role::ToggleButton, "Setup").step();
+        nav.click(Role::ToggleButton, "Install").step();
         // (Routes the app has no page for say so)
-        assert_eq!((shell.borrow().native_page, shell.borrow().page.path.as_str()), (Some(NativePage::NotFound), "/setup"));
+        assert_eq!((shell.borrow().native_page, shell.borrow().page.path.as_str()), (Some(NativePage::NotFound), "/install"));
         nav.click(Role::Button, "Git Controller").step();
         assert_eq!(shell.borrow().native_page, Some(NativePage::Git));
         nav.click(Role::Button, "Files").step();
         assert_eq!(shell.borrow().native_page, Some(NativePage::Files));
         nav.click(Role::ToggleButton, "Start").step();
         assert_eq!((shell.borrow().native_page, shell.borrow().page.path.as_str()), (Some(NativePage::NotFound), "/start"));
+    }
+
+    /// Every page's content is padded from the page's edges: a screen's heading and its buttons never sit on them
+    /// (2026-12-08: Setup's Add Requirement sat on the right edge).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pages_content_is_padded_from_its_edges() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().go("/setup");
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        harness.set_size(vec2(1200.0, 700.0)).steps(4);
+        let all: Vec<Rect> = harness.all(Role::Button).iter().chain(harness.all(Role::Heading).iter()).map(|n| n.rect).filter(|r| r.width() > 0.0).collect();
+        assert!(!all.is_empty());
+        assert!(all.iter().all(|r| r.min.x >= PAGE_PAD.0 && r.max.x <= 1200.0 - PAGE_PAD.0 && r.min.y >= PAGE_PAD.1), "{all:?}");
     }
 
     #[test]
@@ -2862,7 +3799,7 @@ mod tests {
         // (It starts on home, titled as home is)
         let title = shell.borrow().home.title().0;
         assert!(window.query(Role::Heading, &title).is_some(), "{title}");
-        assert!(window.query(Role::ToggleButton, "First Project").is_some());
+        assert!(window.query(Role::Button, "First Project").is_some(), "{}", window.tree().dump());
         assert!(window.query(Role::Button, "Manage favorite scripts").is_some());
         let l = layout(size, true, false, false, false);
         assert_eq!(l.page, Rect::from_min_max(vec2(NAV_W, HEADER_H), vec2(1000.0, 700.0 - FAVORITES_H)));
@@ -3094,6 +4031,53 @@ mod tests {
         assert!(!shell.borrow().help_detached && !shell.borrow().help_open);
     }
 
+    /// Where the window around the app can carry a drag on (not Wayland), dragging the Help panel by its header past
+    /// the window's edge detaches it, held where it was taken; dropped back over the app, it's in the page again,
+    /// where it was dropped. Where it can't, the panel stays in the window.
+    #[test]
+    fn help_dragged_out_of_the_window_detaches_and_dropped_back_attaches() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().native_page = Some(NativePage::Logs);
+        let drawn = shell.clone();
+        let mut page = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        page.set_size(vec2(900.0, 700.0)).step();
+        page.click(Role::Button, "Help").steps(30);
+        // (Not where the system can't carry it on)
+        let held = page.get(Role::Button, "Move help").rect;
+        page.drag(Role::Button, "Move help", vec2(1200.0, 0.0)).steps(2);
+        assert!(!shell.borrow().help_detached, "kept in the window");
+        assert!(shell.borrow().help_drag_out.is_none());
+        shell.borrow_mut().help_drag_out_ok = true;
+        let from = page.get(Role::Button, "Move help").rect.center();
+        page.drag_hold(from, from + vec2(1200.0, 0.0)).steps(2);
+        assert!(shell.borrow().help_detached && shell.borrow().help_open, "detached");
+        let g = shell.borrow().help_drag_out.expect("held where it was taken");
+        assert!(g.x > 0.0 && g.y > 0.0 && g.y < 44.0, "on its header: {g:?} ({held:?})");
+        // Dropped back over the app
+        assert!(Shell::help_dropped_on(Rect::from_min_size(vec2(300.0, 200.0), vec2(400.0, 300.0)), Rect::from_min_size(vec2(100.0, 100.0), vec2(900.0, 700.0))));
+        assert!(!Shell::help_dropped_on(Rect::from_min_size(vec2(900.0, 200.0), vec2(400.0, 300.0)), Rect::from_min_size(vec2(100.0, 100.0), vec2(900.0, 700.0))));
+        shell.borrow_mut().attach_help_at(vec2(120.0, 80.0));
+        assert!(!shell.borrow().help_detached && shell.borrow().help_open);
+        assert_eq!(shell.borrow().help_panel.map(|r| r.min), Some(vec2(120.0, 80.0)));
+    }
+
+    /// Dragging the Help bubble past the window's edge, where the system can carry the drag on, opens help detached.
+    #[test]
+    fn the_help_bubble_dragged_out_of_the_window_opens_detached() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().native_page = Some(NativePage::Logs);
+        shell.borrow_mut().help_drag_out_ok = true;
+        let drawn = shell.clone();
+        let mut page = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        page.set_size(vec2(900.0, 700.0)).step();
+        let from = page.get(Role::Button, "Help").rect.center();
+        page.drag_hold(from, from + vec2(0.0, 600.0)).steps(2);
+        assert!(shell.borrow().help_detached && shell.borrow().help_open);
+        assert!(shell.borrow().help_drag_out.is_some());
+    }
+
     /// Dragged by its header in many small moves, the Help panel stays under the pointer where it was taken, even
     /// after a drag of its corner whose release it never saw (closed with Escape while held). Before, a grab left
     /// from that drag was used for the next, and the panel jumped away from the pointer.
@@ -3166,9 +4150,14 @@ mod tests {
         let drawn = shell.clone();
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
         harness.set_size(vec2(900.0, 700.0)).step();
-        harness.click(Role::Button, "Send Feedback").step();
-        assert_eq!(shell.borrow().feedback.as_ref().and_then(|f| f.1.clone()).map(|n| n.0).as_deref(), Some("Please provide a message."));
         harness.step();
+        // Send Feedback waits for a message, saying so above the buttons
+        assert!(harness.get(Role::Button, "Send Feedback").disabled);
+        harness.get_label("Write a message to send it.");
+        harness.focus(Role::MultilineTextInput, "Enter your feedback here!");
+        harness.type_text("It works.");
+        harness.step();
+        assert!(!harness.get(Role::Button, "Send Feedback").disabled);
         harness.click(Role::Button, "Cancel").step();
         assert!(shell.borrow().feedback.is_none());
     }
@@ -3187,7 +4176,7 @@ mod tests {
         // (Its content inset by the dialog's padding, as its title is)
         let (left, right) = (title.min.x, dialog.max.x - (title.min.x - dialog.min.x));
         let field = harness.get(Role::MultilineTextInput, "Enter your feedback here!").rect;
-        assert!((field.min.x - left).abs() < 0.5 && (field.max.x - right).abs() < 0.5, "the field spans the dialog: {field:?} in {dialog:?}");
+        assert!((field.min.x - left).abs() < 0.5 && field.width() > (right - left) * 0.9, "the field spans the dialog: {field:?} in {dialog:?}");
         let cancel = harness.get(Role::Button, "Cancel").rect;
         let send = harness.get(Role::Button, "Send Feedback").rect;
         assert!((cancel.min.x - left).abs() < 0.5, "Cancel at the left: {cancel:?} in {dialog:?}");
@@ -3246,9 +4235,9 @@ mod tests {
         window.step();
         assert_eq!(shell.borrow().panel, Some(Panel::Terminals));
         // A press inside it keeps it; one on the page closes it
-        window.click(Role::ToggleButton, "Task Manager").step();
+        window.click(Role::ToggleButton, "Processes").step();
         window.step();
-        assert_eq!(shell.borrow().panel, Some(Panel::TaskManager));
+        assert_eq!(shell.borrow().panel, Some(Panel::Processes));
         window.click_at(vec2(NAV_W + 100.0, HEADER_H + 400.0)).step();
         assert_eq!(shell.borrow().panel, None);
         // Docked, it stays open past a press elsewhere
@@ -3305,17 +4294,17 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().panel_ui(ui));
         harness.set_size(vec2(PANEL_W, 700.0)).step();
         assert_eq!(harness.get(Role::ToggleButton, "Terminals").selected, Some(true));
-        harness.click(Role::ToggleButton, "Task Manager").step();
-        assert_eq!(shell.borrow().panel, Some(Panel::TaskManager));
+        harness.click(Role::ToggleButton, "Processes").step();
+        assert_eq!(shell.borrow().panel, Some(Panel::Processes));
         harness.click(Role::ToggleButton, "Variables").step();
         assert_eq!(shell.borrow().panel, Some(Panel::Variables));
         harness.click(Role::ToggleButton, "Plugins").step();
         assert_eq!(shell.borrow().panel, Some(Panel::Plugins));
         // The page asks for a screen by its Tools id; an unknown one changes nothing
-        shell.borrow_mut().open_screen("tasks", None, None);
-        assert_eq!(shell.borrow().panel, Some(Panel::TaskManager));
+        shell.borrow_mut().open_screen("processes", None, None);
+        assert_eq!(shell.borrow().panel, Some(Panel::Processes));
         shell.borrow_mut().open_screen("unknown", None, None);
-        assert_eq!(shell.borrow().panel, Some(Panel::TaskManager));
+        assert_eq!(shell.borrow().panel, Some(Panel::Processes));
         harness.step();
         harness.click(Role::Button, "Set Tools to left").step();
         assert!(shell.borrow().tools_left);
@@ -3366,6 +4355,25 @@ mod tests {
         assert_eq!(shell_view::project_value(&app, TOOL_KEY).map(|(_, v)| v), Some(serde_json::json!("theme")));
         shell.set_panel(None);
         assert_eq!(shell.kept_tool(), Some(Panel::Theme), "Tools opens on it again");
+    }
+
+    /// The Task Manager is Processes now: a Tools tab kept as `tasks` (its old id), or asked for by it, opens Processes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tools_tab_kept_as_the_task_managers_old_id_opens_processes() {
+        let (app, dir) = app();
+        let path = dir.path().to_string_lossy().replace('\\', "/");
+        let call = |name: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, taskproxy::commands::Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("get_project_data", serde_json::json!({ "project": { "name": "Repo", "path": path } })).await;
+        let id = shell_view::open_project(&app).unwrap().id;
+        call("patch_project_data", serde_json::json!({ "id": id, "patch": { "set": { TOOL_KEY: "tasks" } }, "screen": "test" })).await;
+        assert_eq!(shell_view::project_value(&app, TOOL_KEY).map(|(_, v)| v), Some(serde_json::json!("tasks")));
+        let mut shell = Shell::new(app.clone(), std::sync::Arc::new(|| {}));
+        assert_eq!(shell.kept_tool(), Some(Panel::Processes), "the kept tab opens Processes");
+        shell.open_screen("tasks", None, None);
+        assert_eq!(shell.panel, Some(Panel::Processes), "asked for by the old id");
     }
 
     /// Closing a docked drawer undocks it and marks it to dock again when it next opens, kept with the app, as Web
@@ -3575,5 +4583,109 @@ mod tests {
         assert_eq!(dock_toggle(true, false, "Tools").0, "arrow-side-from-square|rotate:180");
         assert_eq!(dock_toggle(true, true, "Tools").0, "arrow-side-from-square", "turned round on the right");
         assert_eq!(dock_toggle(false, true, "Tools").1, "Dock Tools");
+    }
+
+    /// A project open with a page holding a PowerShell block, trusted to run it, and PowerShell played: the page's id,
+    /// and what PowerShell ran.
+    async fn page_with_a_script(app: &AppCtx, root: &std::path::Path) -> (String, std::sync::Arc<std::sync::Mutex<Vec<crate::testing::Ran>>>) {
+        let id = "3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e40";
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join(".taskproxy/Navigation.json"), format!(r#"[{{"name":"Dev","icon":"page","url":"/{id}"}}]"#)).unwrap();
+        std::fs::write(root.join(format!(".taskproxy/pages/{id}.md")), "---\ntitle: \"Dev\"\nsubtitle: \"\"\n---\n\nRun it:\n\n```pwsh\nWrite-Host hi\n```\n").unwrap();
+        let runs = crate::testing::play_pwsh(app, |_, _| 0);
+        let path = root.to_string_lossy().replace('\\', "/");
+        let call = |name: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, taskproxy::commands::Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("get_project_data", serde_json::json!({ "project": { "name": "Repo", "path": path } })).await;
+        call("patch_app_data", serde_json::json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" })).await;
+        (format!("/{id}"), runs)
+    }
+
+    /// A page's script run (a click on its Run) opens Terminals on that run, its terminal and its script, as the web
+    /// app did, also when Terminals was open on another script (and closed by the press on the page).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_script_run_opens_terminals_on_its_run() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        let (route, runs) = page_with_a_script(&app, &root).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().go(&route);
+        let size = vec2(1400.0, 900.0);
+        let drawn = shell.clone();
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        window.set_size(size).steps(3);
+        tokio_free_wait(|| {
+            window.step();
+            window.query(Role::Button, "Run script: Run it:").is_some()
+        });
+        // (Terminals open already, floating over the page, on the Live Command: the press on the page closes it)
+        shell.borrow_mut().open_screen("terminals", None, None);
+        tokio_free_wait(|| {
+            window.step();
+            shell.borrow().terminals.selected.as_ref().is_some_and(|(_, t)| t == "live")
+        });
+        window.click(Role::Button, "Run script: Run it:").step();
+        tokio_free_wait(|| {
+            window.step();
+            shell.borrow().terminals.selected.as_ref().is_some_and(|(_, t)| t != "live")
+        });
+        // (Until it ends, and a while after: it stays chosen)
+        tokio_free_wait(|| {
+            window.step();
+            shell.borrow().terminals.runs.iter().any(|r| !r.running)
+        });
+        window.steps(10);
+        let shell = shell.borrow();
+        assert_eq!(shell.panel, Some(Panel::Terminals));
+        let (project, terminal) = shell.terminals.selected.clone().unwrap();
+        assert_eq!(project, shell_view::open_project(&app).unwrap().id);
+        assert!(terminal.ends_with("Run it:") || terminal.contains("Dev"), "{terminal}");
+        assert_eq!(shell.terminals.runner.key, shell.terminals.selected, "its script shown beside its terminal");
+        assert!(runs.lock().unwrap().iter().any(|r| r.script.contains("Write-Host hi")));
+    }
+
+    /// Draws the whole window on `route` until `shown` finds the button to press, presses it, and waits for Terminals
+    /// to show a run: the run shown.
+    fn press_and_wait_for_a_run(shell: &Rc<RefCell<Shell>>, route: &str, button: &str) -> (String, String) {
+        shell.borrow_mut().go(route);
+        let size = vec2(1400.0, 900.0);
+        let drawn = shell.clone();
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        window.set_size(size).steps(3);
+        let found = std::cell::Cell::new(false);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !found.get() {
+            assert!(std::time::Instant::now() < until, "no {button}: {}", window.tree().dump());
+            window.step();
+            found.set(window.query(Role::Button, button).is_some());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window.request(Role::Button, button, fabric_ui::AccessAction::ScrollIntoView).step();
+        window.click(Role::Button, button).step();
+        tokio_free_wait(|| {
+            window.step();
+            shell.borrow().terminals.selected.as_ref().is_some_and(|(_, t)| t != "live")
+        });
+        window.steps(5);
+        assert_eq!(shell.borrow().panel, Some(Panel::Terminals));
+        shell.borrow().terminals.selected.clone().unwrap()
+    }
+
+    /// A Part's script run opens Terminals on its run (2026-12-08: Terminals opened on whatever it showed before).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parts_script_run_opens_terminals_on_its_run() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        let _ = page_with_a_script(&app, &root).await;
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/Deploy.ps1"), "Write-Host deployed\n").unwrap();
+        std::fs::write(root.join(".taskproxy/parts.json"), serde_json::json!({ "parts": [{ "id": "contact", "name": "Contact form", "scripts": ["scripts/Deploy.ps1"] }] }).to_string()).unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().parts.show("contact");
+        let (project, terminal) = press_and_wait_for_a_run(&shell, "/parts", "Deploy");
+        assert_eq!((project, terminal.as_str()), (shell_view::open_project(&app).unwrap().id, "scripts/Deploy.ps1"));
+        assert_eq!(shell.borrow().terminals.runner.key.as_ref().map(|k| k.1.as_str()), Some("scripts/Deploy.ps1"), "its script shown");
     }
 }

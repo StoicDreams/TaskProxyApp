@@ -1,4 +1,5 @@
-//! The result of the CI runs for each repo's last pushed commit, from GitHub Actions or GitLab CI/CD, shown as
+//! The result of the CI runs for each repo's last pushed commit, from GitHub Actions, GitLab CI/CD or Azure
+//! Pipelines, shown as
 //! an icon beside the repo in the project and repo dropdowns.
 //!
 //! Finding the pushed commit, caching, and the icon are shared. Only asking the server is not, since every
@@ -60,6 +61,14 @@ enum CiServer {
         host: String,
         path: String,
     },
+    /// A repository in Azure Repos: `host` is dev.azure.com or the organization's own `{org}.visualstudio.com`,
+    /// whose API is asked under the same name (so a token for that host is the one sent).
+    AzureDevOps {
+        host: String,
+        org: String,
+        project: String,
+        repo: String,
+    },
 }
 
 impl CiServer {
@@ -68,10 +77,14 @@ impl CiServer {
         match self {
             CiServer::GitHub { .. } => "github.com",
             CiServer::GitLab { host, .. } => host,
+            CiServer::AzureDevOps { host, .. } => host,
         }
     }
 
     fn from_remote_url(url: &str) -> Option<Self> {
+        if let Some(azure) = azure_repo(url) {
+            return Some(azure);
+        }
         let (host, path) = host_and_path(url)?;
         let host = host.to_ascii_lowercase();
         let path = path.trim_matches('/');
@@ -97,6 +110,7 @@ impl CiServer {
         match self {
             CiServer::GitHub { owner, repo } => format!("github:{}/{}", owner, repo),
             CiServer::GitLab { host, path } => format!("gitlab:{}/{}", host, path),
+            CiServer::AzureDevOps { host, org, project, repo } => format!("azure:{host}/{org}/{project}/{repo}"),
         }
     }
 
@@ -112,7 +126,7 @@ impl CiServer {
                     ("Accept", "application/vnd.github+json"),
                     ("X-GitHub-Api-Version", "2022-11-28"),
                 ];
-                let body = get_json(os, &url, &headers, token).await?;
+                let body = get_json(os, &url, &headers, token.map(|t| format!("Bearer {t}"))).await?;
                 summarize_github_runs(&body)
             }
             CiServer::GitLab { host, path } => {
@@ -123,8 +137,86 @@ impl CiServer {
                     path.replace('/', "%2F"),
                     sha
                 );
-                let body = get_json(os, &url, &[("Accept", "application/json")], token).await?;
+                let body = get_json(os, &url, &[("Accept", "application/json")], token.map(|t| format!("Bearer {t}"))).await?;
                 summarize_gitlab_pipelines(&body)
+            }
+            CiServer::AzureDevOps { host, org, project, repo } => {
+                // The builds list can't be asked by commit, so the newest builds are read and those of this
+                // repository and commit kept. dev.azure.com names the organization in the path; its own
+                // visualstudio.com host does not.
+                let base = if host == "dev.azure.com" { format!("https://{host}/{}", encode_segment(org)) } else { format!("https://{host}") };
+                let url = format!("{base}/{}/_apis/build/builds?api-version=7.1&queryOrder=queueTimeDescending&$top=100", encode_segment(project));
+                // Azure DevOps takes a personal access token as Basic with no user name.
+                let auth = token.map(|t| format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!(":{t}"))));
+                let body = get_json(os, &url, &[("Accept", "application/json")], auth).await?;
+                summarize_azure_builds(&body, repo, sha)
+            }
+        }
+    }
+}
+
+/// A path segment as a URL holds it: project names in Azure DevOps may have spaces and other characters.
+fn encode_segment(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A path segment as a remote URL writes it, decoded (`My%20Project` is `My Project`).
+fn decode_segment(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = text.get(i + 1..i + 3)
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// An Azure Repos remote, in each form Azure DevOps gives: `https://dev.azure.com/{org}/{project}/_git/{repo}`,
+/// `https://{org}.visualstudio.com/[DefaultCollection/]{project}/_git/{repo}`, and over SSH
+/// `git@ssh.dev.azure.com:v3/{org}/{project}/{repo}` or `{org}@vs-ssh.visualstudio.com:v3/{org}/{project}/{repo}`.
+fn azure_repo(url: &str) -> Option<CiServer> {
+    let (host, path) = host_and_path(url)?;
+    let host = host.to_ascii_lowercase();
+    let parts: Vec<String> = path.trim_matches('/').split('/').map(decode_segment).collect();
+    if parts.iter().any(String::is_empty) {
+        return None;
+    }
+    let azure = |host: &str, org: &str, project: &str, repo: &str| {
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        Some(CiServer::AzureDevOps { host: host.to_string(), org: org.to_string(), project: project.to_string(), repo: repo.to_string() })
+    };
+    match host.as_str() {
+        "dev.azure.com" => match parts.as_slice() {
+            [org, project, git, repo] if git == "_git" => azure(&host, org, project, repo),
+            _ => None,
+        },
+        "ssh.dev.azure.com" | "vs-ssh.visualstudio.com" => match parts.as_slice() {
+            [v3, org, project, repo] if v3 == "v3" => {
+                let api = if host == "ssh.dev.azure.com" { String::from("dev.azure.com") } else { format!("{}.visualstudio.com", org.to_ascii_lowercase()) };
+                azure(&api, org, project, repo)
+            }
+            _ => None,
+        },
+        _ => {
+            let org = host.strip_suffix(".visualstudio.com").filter(|org| !org.is_empty() && !org.contains('.'))?;
+            match parts.as_slice() {
+                [collection, project, git, repo] if collection.eq_ignore_ascii_case("DefaultCollection") && git == "_git" => azure(&host, org, project, repo),
+                [project, git, repo] if git == "_git" => azure(&host, org, project, repo),
+                _ => None,
             }
         }
     }
@@ -184,6 +276,36 @@ fn summarize_github_runs(body: &Value) -> Option<CiStatus> {
         .map(|run| status(CiState::Success, run))
 }
 
+/// Azure Pipelines builds of one repository's commit, combined as GitHub's runs are. Only the newest build of each
+/// pipeline counts, since a build queued again replaces the old one, and canceled builds neither pass nor fail.
+fn summarize_azure_builds(body: &Value, repo: &str, sha: &str) -> Option<CiStatus> {
+    let text = |build: &Value, path: &str| build.pointer(path).and_then(Value::as_str).unwrap_or("").to_string();
+    let mut seen = Vec::new();
+    // Builds come newest first (queueTimeDescending).
+    let builds: Vec<&Value> = body
+        .get("value")?
+        .as_array()?
+        .iter()
+        .filter(|build| text(build, "/sourceVersion").eq_ignore_ascii_case(sha) && text(build, "/repository/name").eq_ignore_ascii_case(repo))
+        .filter(|build| {
+            let definition = build.pointer("/definition/id").map(Value::to_string).unwrap_or_default();
+            if seen.contains(&definition) {
+                return false;
+            }
+            seen.push(definition);
+            true
+        })
+        .collect();
+    let status = |state: CiState, build: &Value| CiStatus { state, service: String::from("Azure Pipelines"), url: text(build, "/_links/web/href") };
+    if let Some(build) = builds.iter().find(|build| !matches!(text(build, "/status").as_str(), "completed" | "cancelling")) {
+        return Some(status(CiState::Running, build));
+    }
+    if let Some(build) = builds.iter().find(|build| text(build, "/result") == "failed") {
+        return Some(status(CiState::Failure, build));
+    }
+    builds.iter().find(|build| matches!(text(build, "/result").as_str(), "succeeded" | "partiallySucceeded")).map(|build| status(CiState::Success, build))
+}
+
 /// GitLab pipelines for one commit, combined the same way as GitHub's runs. Only the newest pipeline for each
 /// ref counts, since a pipeline that is run again replaces the old one, as on GitLab's own commit page.
 /// Pipelines GitLab Duo runs for itself, on refs under refs/workloads/, are not about the push and are left out.
@@ -236,8 +358,8 @@ fn summarize_gitlab_pipelines(body: &Value) -> Option<CiStatus> {
     find(&["success"]).map(|pipeline| status(CiState::Success, pipeline))
 }
 
-/// Reads a JSON response through `os`. A token the server refuses is dropped and the request made again, since the
-/// token may be for another server and a public repo needs none.
+/// Reads a JSON response through `os`. A token (`authorization`, the header's whole value) the server refuses is
+/// dropped and the request made again, since the token may be for another server and a public repo needs none.
 async fn get_json(
     os: &dyn Os,
     url: &str,
@@ -250,7 +372,7 @@ async fn get_json(
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         if let Some(token) = token {
-            headers.push((String::from("Authorization"), format!("Bearer {}", token)));
+            headers.push((String::from("Authorization"), token.to_string()));
         }
         os.http_get(crate::os::HttpGet {
             url: url.to_string(),
@@ -348,7 +470,7 @@ async fn repo_ci_status(
 /// What GitHub says of the commit the repo at `root` last pushed, for the end-to-end tests (`crate::e2e`).
 #[cfg(feature = "e2e")]
 pub(crate) async fn pushed_ci_for_e2e(root: &Path) -> Result<(String, Option<String>), String> {
-    let (server, sha) = pushed_commit(root).ok_or("The repo doesn't track a branch on GitHub or GitLab.")?;
+    let (server, sha) = pushed_commit(root).ok_or("The repo doesn't track a branch on GitHub, GitLab or Azure DevOps.")?;
     let status = server.fetch(crate::os::process().as_ref(), &sha, None).await;
     Ok((format!("{} @ {}", server.key(), sha), status.map(|status| format!("{:?}", status.state))))
 }
@@ -574,6 +696,42 @@ mod tests {
         }
     }
 
+    fn azure(host: &str, org: &str, project: &str, repo: &str) -> Option<CiServer> {
+        Some(CiServer::AzureDevOps { host: host.into(), org: org.into(), project: project.into(), repo: repo.into() })
+    }
+
+    #[test]
+    fn azure_repos_remotes_are_found_in_every_form_azure_devops_gives() {
+        for (url, expected) in [
+            ("https://dev.azure.com/acme/Shop/_git/web", azure("dev.azure.com", "acme", "Shop", "web")),
+            ("https://acme@dev.azure.com/acme/My%20Project/_git/web.git", azure("dev.azure.com", "acme", "My Project", "web")),
+            ("git@ssh.dev.azure.com:v3/acme/Shop/web", azure("dev.azure.com", "acme", "Shop", "web")),
+            ("https://acme.visualstudio.com/Shop/_git/web", azure("acme.visualstudio.com", "acme", "Shop", "web")),
+            ("https://acme.visualstudio.com/DefaultCollection/Shop/_git/web", azure("acme.visualstudio.com", "acme", "Shop", "web")),
+            ("acme@vs-ssh.visualstudio.com:v3/acme/Shop/web", azure("acme.visualstudio.com", "acme", "Shop", "web")),
+            ("https://dev.azure.com/acme/Shop", None),
+            ("https://dev.azure.com/acme/Shop/_git/", None),
+            ("https://visualstudio.com/Shop/_git/web", None),
+            ("https://evil.example.com.visualstudio.com/Shop/_git/web", None),
+        ] {
+            assert_eq!(CiServer::from_remote_url(url), expected, "{}", url);
+        }
+    }
+
+    #[test]
+    fn azure_builds_of_the_commit_combine_with_the_newest_of_each_pipeline() {
+        let build = |definition: u64, repo: &str, sha: &str, status: &str, result: &str| {
+            json!({ "definition": { "id": definition }, "repository": { "name": repo }, "sourceVersion": sha, "status": status, "result": result, "_links": { "web": { "href": format!("build/{definition}/{status}/{result}") } } })
+        };
+        let state = |builds: Vec<Value>| summarize_azure_builds(&json!({ "value": builds }), "web", "abc").map(|s| (s.state, s.url));
+        // Newest first: pipeline 1 failed, then passed when queued again; only the newer one counts.
+        assert_eq!(state(vec![build(1, "web", "abc", "completed", "succeeded"), build(1, "web", "abc", "completed", "failed")]), Some((CiState::Success, String::from("build/1/completed/succeeded"))));
+        assert_eq!(state(vec![build(2, "web", "abc", "inProgress", "none"), build(1, "web", "abc", "completed", "failed")]).unwrap().0, CiState::Running);
+        assert_eq!(state(vec![build(2, "web", "abc", "completed", "partiallySucceeded"), build(1, "web", "abc", "completed", "failed")]).unwrap().0, CiState::Failure);
+        // Another repository's or commit's builds, and canceled ones, say nothing.
+        assert_eq!(state(vec![build(1, "api", "abc", "completed", "failed"), build(2, "web", "def", "completed", "failed"), build(3, "web", "abc", "completed", "canceled")]), None);
+    }
+
     #[test]
     fn other_servers_and_odd_paths_have_no_ci_server() {
         for url in [
@@ -770,5 +928,24 @@ mod played_server_tests {
         let status = server.fetch(&played, "abc123", None).await.unwrap();
         assert_eq!(status.state, CiState::Failure);
         assert_eq!(played.asked()[0].url, url);
+    }
+
+    #[tokio::test]
+    async fn azure_builds_are_asked_with_the_token_as_basic_of_the_organizations_own_host() {
+        let played = crate::os::Played::new();
+        let server = CiServer::from_remote_url("https://dev.azure.com/acme/My%20Project/_git/web").unwrap();
+        let url = "https://dev.azure.com/acme/My%20Project/_apis/build/builds?api-version=7.1&queryOrder=queueTimeDescending&$top=100";
+        let builds = serde_json::json!({ "value": [{ "definition": { "id": 4 }, "repository": { "name": "web" }, "sourceVersion": "abc123", "status": "completed", "result": "failed", "_links": { "web": { "href": "https://dev.azure.com/acme/b/4" } } }] });
+        played.answer(url, 200, builds.to_string());
+        let status = server.fetch(&played, "abc123", Some(String::from("secret"))).await.unwrap();
+        assert_eq!((status.state, status.service.as_str()), (CiState::Failure, "Azure Pipelines"));
+        // ":secret" in base64
+        assert!(played.asked()[0].headers.contains(&(String::from("Authorization"), String::from("Basic OnNlY3JldA=="))));
+        assert_eq!(server.host(), "dev.azure.com", "a token is sent only when it is for this host");
+        let own = CiServer::from_remote_url("https://acme.visualstudio.com/Shop/_git/web").unwrap();
+        let url = "https://acme.visualstudio.com/Shop/_apis/build/builds?api-version=7.1&queryOrder=queueTimeDescending&$top=100";
+        played.answer(url, 200, r#"{"value":[]}"#);
+        assert_eq!(own.fetch(&played, "abc123", None).await, None);
+        assert_eq!(played.asked().last().unwrap().url, url);
     }
 }

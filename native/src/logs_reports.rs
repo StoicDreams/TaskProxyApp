@@ -1,7 +1,7 @@
 //! Logs' Search and Reports tab (a child of `logs.rs`): the project's indexed sources (`taskproxy::services::log_reports`)
 //! searched by words and `field:value`, counted by a field and over time (a bar chart; a bar narrows the search to
-//! it), the newest entries listed, every one exported as CSV, and a search saved as a report in
-//! `.taskproxy/logs/reports.json`. An entry naming a file of the project (`file`) opens it in Files.
+//! it), the newest entries listed, every one exported as CSV, and a search saved as a report (a chip; named, renamed
+//! and deleted in a dialog) in `.taskproxy/logs/reports.json`. An entry naming a file of the project (`file`) opens it in Files.
 
 use super::{Incoming, Level, Logs, SINCE};
 use fabric_ui::widgets::{ChartBar, ListOptions, Selection};
@@ -40,7 +40,8 @@ pub struct Search {
     indexing: bool,
     index_at: Option<Instant>,
     pub saved: Option<Result<Reports, String>>,
-    pub report_name: String,
+    /// The report dialog, while open: the report edited (None: the search saved as a new one) and the name typed.
+    pub report_form: Option<(Option<String>, String)>,
     /// The bar the search is narrowed to, by name.
     pub narrowed: Option<String>,
     selection: Selection,
@@ -88,7 +89,7 @@ pub fn term(field: &str, value: &str) -> String {
 
 impl Logs {
     /// Starts again for the project open now.
-    fn search_for_project(&mut self) {
+    pub(super) fn search_for_project(&mut self) {
         if self.search.project == self.project {
             return;
         }
@@ -213,7 +214,14 @@ impl Logs {
         ui.ctx().request_repaint_after(TYPING.as_secs_f64());
         let indexed = self.settings.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.sources.iter().any(|s| s.index));
         if !indexed {
-            ui.wrapped_label("Searches and reports read sources marked Index for searches and reports (Edit Source). Their entries are read from the start into an index on this computer, then as they're written while the project is open, so a search over months takes a moment and reads nothing from the server again.");
+            let what = "Searches and reports read sources marked Index for searches and reports in their Edit Source dialog. Their entries are read from the start into an index on this computer, then as they're written while the project is open, so a search over months takes a moment and reads nothing from the server again.";
+            let chosen = self.settings.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| self.chosen.as_ref().and_then(|c| s.sources.iter().position(|x| x.id == *c)).map(|at| (at, s.sources[at].clone())));
+            let action = chosen.as_ref().map(|_| crate::widgets::Action::icon("Edit Source", "pencil", "success"));
+            if crate::layout::empty_state(ui, "No sources indexed yet", what, action)
+                && let Some((at, source)) = chosen
+            {
+                self.start_source(Some(at), source);
+            }
             return;
         }
         for status in self.search.status.clone() {
@@ -234,22 +242,27 @@ impl Logs {
             Some(Ok(answer)) => answer.clone(),
         };
         if let Some(name) = self.search.narrowed.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(&format!("Only {name}"));
-                if crate::widgets::button(ui, "Every Time", "secondary").clicked() {
-                    self.search.query.from = None;
-                    self.search.query.to = None;
-                    self.search.narrowed = None;
-                    self.changed();
-                }
-            });
+            let only = format!("Only {name}");
+            let (_, pressed) = crate::layout::toolbar(
+                ui,
+                |ui| {
+                    crate::widgets::row_label(ui, &only);
+                },
+                &[crate::widgets::Action::new("Every Time", "secondary")],
+            );
+            if pressed[0].clicked() {
+                self.search.query.from = None;
+                self.search.query.to = None;
+                self.search.narrowed = None;
+                self.changed();
+            }
         }
         self.chart_ui(ui, &answer);
         self.groups_ui(ui, &answer);
         self.entries_ui(ui, &answer);
     }
 
-    /// The saved reports as buttons, and saving this search as one.
+    /// The saved reports as toggle chips, then Edit Report (the one shown) and Save as Report; their dialog.
     fn reports_row(&mut self, ui: &mut Ui) {
         let saved = match &self.search.saved {
             Some(Ok(saved)) => saved.clone(),
@@ -261,38 +274,32 @@ impl Logs {
             None => Reports::default(),
         };
         let current = saved.reports.iter().find(|r| r.query == self.search.query).map(|r| r.name.clone());
-        ui.horizontal_wrapped(|ui| {
-            for report in &saved.reports {
-                let on = current.as_deref() == Some(report.name.as_str());
-                if crate::widgets::button(ui, &report.name, if on { "primary" } else { "info" }).clicked() {
-                    self.search.query = report.query.clone();
-                    self.search.narrowed = None;
-                    self.changed();
-                }
-            }
-            ui.text_edit(&mut self.search.report_name, "Name this report");
-            let name = self.search.report_name.trim().to_string();
-            if ui.add_enabled(!name.is_empty(), |ui| crate::widgets::button(ui, "Save Report", "success")).clicked() {
-                let mut next = saved.clone();
-                let query = Query { from: None, to: None, ..self.search.query.clone() };
-                next.reports.retain(|r| r.name != name);
-                next.reports.push(Report { name: name.clone(), query });
-                self.search.report_name.clear();
-                self.save_reports(next, format!("Saved the report {name}."));
-            }
-            if let Some(name) = &current
-                && crate::widgets::button(ui, "Remove Report", "secondary").clicked()
-            {
-                self.search.confirm_remove = Some(name.clone());
-            }
+        let chips: Vec<crate::layout::Chip> = saved.reports.iter().map(|r| crate::layout::Chip::new(&r.name, current.as_deref() == Some(r.name.as_str()))).collect();
+        let (clicked, (edit, save)) = crate::layout::chip_toggles(ui, Some("Reports"), &chips, |ui| {
+            ui.push_id("report-actions", |ui| {
+                let edit = current.is_some() && crate::widgets::button(ui, "Edit Report", "secondary").clicked();
+                (edit, crate::widgets::button(ui, "Save as Report", "secondary").clicked())
+            })
         });
+        if let Some(at) = clicked {
+            self.search.query = if chips[at].on { Query::default() } else { saved.reports[at].query.clone() };
+            self.search.narrowed = None;
+            self.changed();
+        }
+        if edit {
+            self.search.report_form = current.clone().map(|name| (Some(name.clone()), name));
+        }
+        if save {
+            self.search.report_form = Some((None, String::new()));
+        }
+        self.report_form_ui(ui, &saved);
         if let Some(name) = self.search.confirm_remove.clone() {
             let mut open = true;
-            if let Some(yes) = ui.confirm_dialog(&mut open, "Remove Report", &format!("Remove the report {name} from the project? Its entries are kept."), "Remove", "Cancel") {
+            if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Report", &format!("Delete the report {name} from the project? The log entries it found are kept."), "Delete", "Cancel") {
                 if yes {
                     let mut next = saved.clone();
                     next.reports.retain(|r| r.name != name);
-                    self.save_reports(next, format!("Removed the report {name}."));
+                    self.save_reports(next, format!("Deleted the report {name}."));
                 }
                 self.search.confirm_remove = None;
             } else if !open {
@@ -301,10 +308,58 @@ impl Logs {
         }
     }
 
+    /// The report dialog: the search shown saved as a report by name, or a report renamed (Delete Report in it, asked
+    /// first).
+    fn report_form_ui(&mut self, ui: &mut Ui, saved: &Reports) {
+        let Some((editing, mut name)) = self.search.report_form.take() else { return };
+        let trimmed = name.trim().to_string();
+        let taken = saved.reports.iter().any(|r| r.name == trimmed) && editing.as_deref() != Some(trimmed.as_str());
+        let hint = if trimmed.is_empty() {
+            Some(String::from("Give it a name to save it."))
+        } else if taken {
+            Some(format!("Replaces the report {trimmed}."))
+        } else {
+            None
+        };
+        let title = if editing.is_some() { "Edit Report" } else { "Save as Report" };
+        let mut open = true;
+        let answer = crate::layout::DialogForm::new(title, &[crate::widgets::Action::icon("Save Report", "check", "success").enabled(!trimmed.is_empty())])
+            .width(480.0)
+            .danger(editing.is_some().then(|| crate::widgets::Action::icon("Delete Report", "trash", "danger")))
+            .hint(hint.as_deref())
+            .show(ui, &mut open, |ui| {
+                if editing.is_none() {
+                    ui.small("The search shown (its words, time, count and bars) as a chip above it, saved in .taskproxy/logs/reports.json for everyone working on the project.");
+                }
+                crate::widgets::text_field(ui, "Report name", &mut name, "Failed mail", false);
+            });
+        if answer.danger {
+            self.search.confirm_remove = editing;
+            return;
+        }
+        if answer.pressed == Some(0) {
+            let mut next = saved.clone();
+            let query = match &editing {
+                Some(was) => saved.reports.iter().find(|r| r.name == *was).map(|r| r.query.clone()).unwrap_or_default(),
+                None => Query { from: None, to: None, ..self.search.query.clone() },
+            };
+            next.reports.retain(|r| r.name != trimmed && Some(&r.name) != editing.as_ref());
+            next.reports.push(Report { name: trimmed.clone(), query: query.clone() });
+            if editing.is_some() {
+                self.search.query = query;
+            }
+            self.save_reports(next, format!("Saved the report {trimmed}."));
+            return;
+        }
+        if answer.stays_open() && open {
+            self.search.report_form = Some((editing, name));
+        }
+    }
+
     /// What's searched for, over how long, counted by what.
     fn query_row(&mut self, ui: &mut Ui) {
         let fields: Vec<String> = self.search.answer.as_ref().and_then(|a| a.as_ref().ok()).map(|a| a["fields"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect()).unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
+        crate::layout::toolbar(ui, |ui| {
             if ui.text_edit(&mut self.search.query.search, "Search: words, field:value, field=value, -word").changed() {
                 self.changed();
             }
@@ -332,7 +387,7 @@ impl Logs {
                 self.search.query.bucket = BUCKETS[bucket].1.to_string();
                 self.changed();
             }
-        });
+        }, &[]);
     }
 
     /// Counts over time as bars; a bar clicked narrows the search to its time.
@@ -388,23 +443,60 @@ impl Logs {
         let total = answer["total"].as_u64().unwrap_or(0);
         let chosen: Vec<usize> = self.search.selection.selected().filter(|i| *i < entries.len()).collect();
         let file = chosen.first().and_then(|i| fields(&entries[*i]).into_iter().find(|(k, _)| k == "file").map(|(_, v)| v));
-        ui.horizontal_wrapped(|ui| {
-            let found = fabric_ui::widgets::chart_number(total as f64);
-            ui.weak(&if total as usize > entries.len() { format!("{found} entries, the newest {} listed", entries.len()) } else { format!("{found} entries") });
-            if ui.add_enabled(!chosen.is_empty(), |ui| crate::widgets::button(ui, "Copy Selected", "secondary")).clicked() {
-                let text = chosen.iter().map(|i| entries[*i]["text"].as_str().unwrap_or_default()).collect::<Vec<_>>().join("\n");
-                ui.copy_text(text);
-                self.note = Some((super::copied(chosen.len(), "entry").replace("entrys", "entries"), "success"));
-            }
-            if ui.add_enabled(total > 0, |ui| crate::widgets::button(ui, "Export CSV", "secondary")).clicked() {
-                self.export_csv();
-            }
-            if let Some(file) = &file
-                && crate::widgets::button(ui, "Open File", "info").clicked()
-            {
+        // The parts the entry chosen is of: a new ticket in each one's tracker, and the part opened in Parts
+        let parts = chosen.first().and_then(|i| entries[*i]["parts"].as_array()).cloned().unwrap_or_default();
+        let tickets: Vec<(String, String)> = parts
+            .iter()
+            .flat_map(|p| p["newTickets"].as_array().cloned().unwrap_or_default())
+            .map(|t| (t["to"].as_str().unwrap_or_default().to_string(), format!("New Ticket in {}", t["name"].as_str().unwrap_or_default())))
+            .collect();
+        let opens: Vec<(String, String)> = parts.iter().map(|p| (p["id"].as_str().unwrap_or_default().to_string(), format!("Open {}", p["name"].as_str().unwrap_or_default()))).collect();
+        let mut actions = vec![crate::widgets::Action::new("Export CSV", "secondary").enabled(total > 0), crate::widgets::Action::new("Copy Selected", "secondary").enabled(!chosen.is_empty())];
+        if file.is_some() {
+            actions.push(crate::widgets::Action::new("Open File", "info"));
+        }
+        actions.extend(tickets.iter().map(|(_, label)| crate::widgets::Action::new(label, "info")));
+        actions.extend(opens.iter().map(|(_, label)| crate::widgets::Action::new(label, "info")));
+        let found = fabric_ui::widgets::chart_number(total as f64);
+        let count = if total as usize > entries.len() { format!("{found} entries, the newest {} listed", entries.len()) } else { format!("{found} entries") };
+        let (_, pressed) = crate::layout::toolbar(
+            ui,
+            |ui| {
+                crate::widgets::row_label(ui, &count);
+            },
+            &actions,
+        );
+        if pressed[0].clicked() {
+            self.export_csv();
+        }
+        if pressed[1].clicked() && !chosen.is_empty() {
+            let text = chosen.iter().map(|i| entries[*i]["text"].as_str().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+            ui.copy_text(text);
+            self.row_note = Some((super::copied(chosen.len(), "entry").replace("entrys", "entries"), "success"));
+        }
+        let mut at = 2;
+        if let Some(file) = &file {
+            if pressed[at].clicked() {
                 self.open_named_file(file.clone());
             }
-        });
+            at += 1;
+        }
+        for (to, _) in &tickets {
+            ui.tooltip(&pressed[at], "A new ticket for its part, filled with the entries chosen");
+            if pressed[at].clicked() {
+                let texts: Vec<&str> = chosen.iter().map(|i| entries[*i]["text"].as_str().unwrap_or_default()).collect();
+                self.follow = Some(super::new_ticket(to, &texts));
+            }
+            at += 1;
+        }
+        for (id, _) in &opens {
+            ui.tooltip(&pressed[at], "Its part: its code, docs, tickets, scripts and recent commits");
+            if pressed[at].clicked() {
+                self.open_part = Some(id.clone());
+            }
+            at += 1;
+        }
+        self.row_note_ui(ui);
         let options = ListOptions::new("Log entries", entries.len()).multi_select().version(self.search.version);
         ui.virtual_list("log-entries", options, &mut self.search.selection, |ui, row| {
             let entry = &entries[row.index];
@@ -435,7 +527,8 @@ mod tests {
     use taskproxy::commands::Args;
 
     /// Searches and reports: an indexed ColdFusion folder searched, counted by recipient and by day, a count clicked
-    /// narrowing the search, a bar narrowing it to its day, the search saved as a report, and an entry's file opened.
+    /// narrowing the search, a bar narrowing it to its day, the search saved as a report, and an entry's file and part
+    /// opened.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_indexed_source_is_searched_counted_and_saved_as_a_report() {
         let dir = tempfile::tempdir().unwrap();
@@ -443,6 +536,8 @@ mod tests {
         std::fs::create_dir_all(root.join("logs")).unwrap();
         std::fs::create_dir_all(root.join("site/forms")).unwrap();
         std::fs::write(root.join("site/forms/contact.cfm"), "").unwrap();
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(".taskproxy/parts.json"), r#"{ "parts": [{ "id": "contact", "name": "Contact form", "logs": "level:error", "tickets": [{ "name": "Jira", "to": "/plugin/jira/create?project=WEB" }] }] }"#).unwrap();
         let mail = |day: u32, to: &str| format!("\"Information\",\"s\",\"12/{day:02}/26\",\"09:00:00\",,\"Mail: 'Hi' From:'site@example.com' To:'{to}' was successfully sent\"\n");
         let failed = "\"Error\",\"t\",\"12/02/26\",\"10:00:00\",\"shop\",\"The error occurred in /var/www/site/forms/contact.cfm: line 3\"\n";
         std::fs::write(root.join("logs/cf.log"), format!("{}{}{}{failed}", mail(1, "pat@example.com"), mail(2, "pat@example.com"), mail(2, "sam@example.com"))).unwrap();
@@ -491,13 +586,34 @@ mod tests {
         until(&mut h, "Dec 1's", &|l, _| total(l) == Some(1));
         h.click(Role::Button, "Every Time").step();
         until(&mut h, "Pat's every time", &|l, _| total(l) == Some(2));
-        // Saved as a report, in the project
-        h.focus(Role::TextInput, "Name this report");
+        // Saved as a report by name in a dialog, in the project, shown as a chip that's on
+        h.click(Role::Button, "Save as Report").step();
+        h.pass_time(1.0).steps(2);
+        h.focus(Role::TextInput, "Report name");
         h.type_text("Pat's mail");
+        h.step();
         h.click(Role::Button, "Save Report").step();
-        until(&mut h, "report saved", &|_, h| h.query(Role::Button, "Pat's mail").is_some());
+        until(&mut h, "report saved", &|_, h| h.query(Role::ToggleButton, "Pat's mail").is_some_and(|c| c.selected == Some(true)));
         let saved = std::fs::read_to_string(root.join(".taskproxy/logs/reports.json")).unwrap();
         assert!(saved.contains("to=pat@example.com") && saved.contains("\"bucket\": \"day\""), "{saved}");
+        // Renamed in its Edit dialog
+        h.click(Role::Button, "Edit Report").step();
+        h.pass_time(1.0).steps(2);
+        h.focus(Role::TextInput, "Report name");
+        h.press(fabric_ui::Key::End);
+        h.type_text(" sent");
+        h.step();
+        h.click(Role::Button, "Save Report").step();
+        until(&mut h, "renamed", &|_, h| h.query(Role::ToggleButton, "Pat's mail sent").is_some() && h.query(Role::ToggleButton, "Pat's mail").is_none());
+        // Deleted from the same dialog, only once asked
+        h.click(Role::Button, "Edit Report").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Delete Report").step();
+        h.pass_time(1.0).steps(2);
+        assert!(std::fs::read_to_string(root.join(".taskproxy/logs/reports.json")).unwrap().contains("Pat's mail sent"), "not before it's asked");
+        h.click(Role::Button, "Delete").step();
+        until(&mut h, "deleted", &|_, h| h.query(Role::ToggleButton, "Pat's mail sent").is_none());
+        assert!(!std::fs::read_to_string(root.join(".taskproxy/logs/reports.json")).unwrap().contains("Pat's mail"));
         // The failure's file opens in Files
         logs.borrow_mut().search.query = Query { search: String::from("level:error"), ..Default::default() };
         until(&mut h, "the failure", &|l, _| total(l) == Some(1) && l.search.answer.as_ref().is_some_and(|a| a.as_ref().is_ok_and(|a| a["entries"][0]["text"].as_str().is_some_and(|t| t.contains("error occurred")))));
@@ -506,6 +622,14 @@ mod tests {
         h.click(Role::Button, "Open File").step();
         until(&mut h, "file opened", &|l, _| l.open_file.is_some());
         assert_eq!(logs.borrow().open_file.as_deref(), Some("site/forms/contact.cfm"));
+        // And its part, whose logs search finds it, opens in Parts
+        h.click(Role::Button, "Open Contact form").step();
+        assert_eq!(logs.borrow().open_part.as_deref(), Some("contact"));
+        // And a new ticket in its tracker, filled with it
+        h.click(Role::Button, "New Ticket in Jira").step();
+        let follow = logs.borrow().follow.clone().unwrap();
+        assert!(follow.starts_with("/plugin/jira/create?project=WEB&summary="), "{follow}");
+        assert!(crate::plugin_page::parse_url(&follow).unwrap().2["description"].as_str().unwrap().contains("error occurred"), "{follow}");
     }
 
     #[test]

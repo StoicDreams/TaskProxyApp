@@ -2,7 +2,7 @@
 
 <img src="https://www.taskproxy.com/ms-icon-310x310.png" alt="Stoic Dreams Task Proxy Logo" title="Stoic Dreams Task Proxy Logo" style="float:right;margin-top:-50px;height:60px;width:60px">
 
-[Version: 0.4.6](https://github.com/StoicDreams/TaskProxyApp)
+[Version: 0.4.8](https://github.com/StoicDreams/TaskProxyApp)
 
 [![Task Proxy GitHub Actions][gh-image]][gh-checks]
 
@@ -11,7 +11,7 @@
 
 **Supercharge Your Developer Workflow**
 
-Task Proxy is a lightweight, cross-platform developer tool designed to manage documentation, scripts, and productivity features. It helps organize, simplify, and automate your workflows without adding friction. Built in [Rust](https://www.rust-lang.org/), its window drawn with [Fabric UI](https://github.com/Wyrdloom/FabricUI), Task Proxy delivers native speed and reliability across Windows, Mac, and Linux.
+Task Proxy is a lightweight, cross-platform developer tool designed to manage documentation, scripts, and productivity features. It helps organize, simplify, and automate your workflows without adding friction. Built in [Rust](https://www.rust-lang.org/), its window drawn with [Fabric UI](https://github.com/Wyrdloom/FabricUI), Task Proxy is fast and reliable on Windows, Mac, and Linux.
 
 ## Why Choose Task Proxy?
 

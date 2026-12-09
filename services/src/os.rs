@@ -273,6 +273,29 @@ pub struct HttpGet {
     pub timeout: Duration,
 }
 
+/// A request to send as written (a page's request block): its method, address, headers and body, as much of the
+/// answer as may be read, and how long it may take.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpSend {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub most: usize,
+    pub timeout: Duration,
+    /// Where the address's host is reached instead (a project VPN's port forward on this computer), its name still
+    /// the one TLS checks and the request names.
+    pub via: Option<std::net::SocketAddr>,
+}
+
+/// A server's whole answer: its status, headers and body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 /// A server's answer: its status and body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HttpAnswer {
@@ -374,6 +397,21 @@ pub enum Pasted {
 /// Held while the computer is kept from sleeping (`Os::keep_awake`); dropping it lets it sleep.
 pub type AwakeHold = Box<dyn std::any::Any + Send>;
 
+/// What changed in a watched folder since last asked (`FileWatch::take`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileChanges {
+    /// These files or folders were made, changed or removed (none: nothing changed).
+    Paths(Vec<PathBuf>),
+    /// Too much to say (the system's queue overflowed, or watching failed): look at everything again.
+    Rescan,
+}
+
+/// A folder watched through the system's file events (`Os::watch_files`), until dropped.
+pub trait FileWatch: Send {
+    /// What changed since this was last asked.
+    fn take(&mut self) -> FileChanges;
+}
+
 /// What Task Proxy asks of the computer (see the module's notes).
 pub trait Os: Send + Sync + 'static {
     /// What a program started now needs over Task Proxy's own environment: each variable to set, or to remove (None).
@@ -391,6 +429,8 @@ pub trait Os: Send + Sync + 'static {
     fn host_env(&self) -> Vec<(String, Option<String>)>;
     /// The computer's network name.
     fn host_name(&self) -> Option<String>;
+    /// What Linux this is (`/etc/os-release`), for install steps by distribution; None elsewhere.
+    fn os_release(&self) -> Option<String>;
 
     /// Starts a program, its pipes read and written asynchronously.
     fn start(&self, spec: &Spec) -> io::Result<Started>;
@@ -411,6 +451,12 @@ pub trait Os: Send + Sync + 'static {
 
     /// Reads a web address.
     fn http_get(&self, request: HttpGet) -> BoxFuture<'static, Result<HttpAnswer, String>>;
+    /// Sends a request as written and reads the whole answer, headers too.
+    fn http_send(&self, request: HttpSend) -> BoxFuture<'static, Result<HttpReply, String>>;
+    /// Opens a TCP connection to `host`'s `port` (a database's), giving up after `timeout`.
+    fn tcp_connect(&self, host: &str, port: u16, timeout: std::time::Duration) -> BoxFuture<'static, Result<tokio::net::TcpStream, String>>;
+    /// A UDP socket connected to `host`'s `port` (a VPN server's), the name looked up by the computer.
+    fn udp_connect(&self, host: &str, port: u16) -> BoxFuture<'static, Result<tokio::net::UdpSocket, String>>;
     /// Opens a web or mail address (checked already) in the computer's own browser. Waits while the browser starts.
     fn open_in_browser(&self, url: &str) -> Result<(), String>;
 
@@ -422,6 +468,9 @@ pub trait Os: Send + Sync + 'static {
     fn clipboard_media(&self) -> Result<Pasted, String>;
     /// Moves a file or folder to the system's trash; where there is none, an error rather than removing it for good.
     fn trash(&self, path: &Path) -> Result<(), String>;
+    /// Watches `folder` and everything in it through the system's file events; None where it can't (too many folders
+    /// for the system's limit, say), and the caller looks for itself.
+    fn watch_files(&self, folder: &Path) -> Option<Box<dyn FileWatch>>;
     /// Keeps the computer from sleeping until what this returns is dropped.
     fn keep_awake(&self) -> Result<AwakeHold, String>;
     /// A secret kept in the OS keychain under `service` and `name`.

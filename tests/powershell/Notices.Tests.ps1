@@ -68,6 +68,30 @@ Describe 'Notices.ps1' {
         $text | Should -Not -MatchExactly (Text '2.3.4')
     }
 
+    It 'lists two versions of one crate, and their texts, in version order whatever order they are depended on' {
+        $dir = New-Project
+        foreach ($v in '1', '2') {
+            Write-File $dir "deps/h$v/Cargo.toml" (Get-Crate 'h' 'MIT').Replace('version = "2.3.4"', "version = `"$v.0.0`"")
+            Write-File $dir "deps/h$v/LICENSE" "h $v licence text`n"
+            Write-File $dir "deps/h$v/src/lib.rs" ''
+        }
+        # (The newer named first)
+        $native = (Read-File $dir 'native/Cargo.toml').Replace("[dependencies]`n", "[dependencies]`nh2 = { package = `"h`", path = `"../deps/h2`" }`nh1 = { package = `"h`", path = `"../deps/h1`" }`n")
+        Write-File $dir 'native/Cargo.toml' $native
+        # (Kept out of the workspace, which can't hold two crates of one name)
+        Write-File $dir 'Cargo.toml' ((Read-File $dir 'Cargo.toml') + "exclude = [`"deps/h1`", `"deps/h2`"]`n")
+        $lock = Invoke-Program 'cargo' @('generate-lockfile', '--offline') $dir
+        $lock.Code | Should -Be 0 -Because $lock.Output
+        $result = Invoke-Notices $dir
+        $result.Code | Should -Be 0 -Because $result.Output
+        $text = Read-File $dir 'native/THIRD-PARTY-NOTICES.txt'
+        $found = [regex]::Match($text, '\nh\n {2}Licence: MIT\n {2}By: h author\n {2}Texts: \[(\d+)\] LICENSE, \[(\d+)\] LICENSE\n')
+        $found.Success | Should -BeTrue -Because $text
+        $one = [regex]::Match($text, "---- \[(\d+)\] ----\n\nh 1 licence text").Groups[1].Value
+        $two = [regex]::Match($text, "---- \[(\d+)\] ----\n\nh 2 licence text").Groups[1].Value
+        @($found.Groups[1].Value, $found.Groups[2].Value) | Should -Be @($one, $two)
+    }
+
     It '-Check passes on the file it writes, and fails on one that differs, writing nothing' {
         $dir = New-Project
         (Invoke-Notices $dir).Code | Should -Be 0

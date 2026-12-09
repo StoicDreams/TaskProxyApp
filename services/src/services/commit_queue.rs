@@ -55,6 +55,91 @@ pub(crate) struct JobOutcome {
     pub theme: String,
 }
 
+/// A ticket a commit is for: the plugin it's in, its key, and where to move it once the commit is pushed (one of
+/// the plugin's `ticket_moves` ids), if anywhere.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TicketRef {
+    pub plugin: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_to: Option<String>,
+}
+
+/// A commit's web address from its repository's remote (`git@github.com:o/r.git`, `https://gitlab.com/o/r`, Azure
+/// DevOps' `/_git/` addresses), where the service's address for a commit is known.
+pub(crate) fn commit_url(remote: &str, sha: &str) -> Option<String> {
+    let remote = remote.trim();
+    let web = match url::Url::parse(remote) {
+        Ok(url) if url.has_host() => {
+            let host = url.host_str()?;
+            // (Without a user name or token, and without an ssh port, which isn't the web's; an https one is)
+            let (scheme, port) = match url.scheme() {
+                "https" | "http" => (url.scheme(), url.port().map(|p| format!(":{p}")).unwrap_or_default()),
+                "ssh" | "git+ssh" | "ssh+git" => ("https", String::new()),
+                _ => return None,
+            };
+            format!("{scheme}://{host}{port}{}", url.path())
+        }
+        // scp's form, `user@host:path`
+        _ => {
+            let (authority, path) = remote.split_once(':')?;
+            let (_, host) = authority.rsplit_once('@')?;
+            if host.is_empty() || host.contains('/') || path.starts_with("//") {
+                return None;
+            }
+            format!("https://{host}/{}", path.trim_start_matches('/'))
+        }
+    };
+    let web = web.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/');
+    if web.contains("dev.azure.com") || web.contains("visualstudio.com") {
+        Some(format!("{web}/commit/{sha}"))
+    } else if web.contains("gitlab") {
+        Some(format!("{web}/-/commit/{sha}"))
+    } else if web.contains("bitbucket.org") {
+        Some(format!("{web}/commits/{sha}"))
+    } else if web.contains("github") {
+        Some(format!("{web}/commit/{sha}"))
+    } else {
+        None
+    }
+}
+
+/// The repo's branch, HEAD's commit and its `origin`'s web address for it, after a push.
+fn pushed_commit(root: &Path, repo: &str) -> Option<(String, String, Option<String>)> {
+    let repo = git2::Repository::open(root.join(repo)).ok()?;
+    let head = repo.head().ok()?;
+    let branch = head.shorthand().unwrap_or_default().to_string();
+    let sha = head.peel_to_commit().ok()?.id().to_string();
+    let remote = repo.find_remote("origin").ok().and_then(|r| r.url().map(String::from));
+    let url = remote.and_then(|r| commit_url(&r, &sha));
+    Some((branch, sha, url))
+}
+
+/// Notes about the pushed commit added to the job's tickets, in the open project only: what went wrong, if anything.
+async fn note_tickets(app: &AppCtx, job: &CommitJob) -> Vec<String> {
+    if job.tickets.is_empty() {
+        return Vec::new();
+    }
+    let open = app.state::<CurrentProject>().lock().map(|p| p.path.clone()).unwrap_or_default();
+    if open.replace('\\', "/") != job.project_path.replace('\\', "/") {
+        return vec![String::from("Its tickets get notes only from the open project's commits.")];
+    }
+    let root = PathBuf::from(&job.project_path);
+    let repo = job.repo.clone();
+    let Ok(Some((branch, sha, url))) = crate::app::spawn_blocking(move || pushed_commit(&root, &repo)).await else {
+        return vec![String::from("The commit couldn't be read for its tickets' notes.")];
+    };
+    let mut problems = Vec::new();
+    for ticket in &job.tickets {
+        let input = serde_json::json!({ "key": ticket.key, "repo": job.repo, "branch": branch, "commit": sha, "message": job.message, "url": url, "moveTo": ticket.move_to });
+        if let Err(err) = crate::plugins::commands::ticket_commit_in(app, &ticket.plugin, input).await {
+            problems.push(format!("{}'s note couldn't be added: {err}", ticket.key));
+        }
+    }
+    problems
+}
+
 #[derive(Clone, Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommitJob {
@@ -75,6 +160,8 @@ pub(crate) struct CommitJob {
     pub ignored: Vec<String>,
     pub sync_after: bool,
     pub script: Option<JobScript>,
+    /// The tickets the commit is for: once it's pushed, each gets a note about it through its plugin.
+    pub tickets: Vec<TicketRef>,
     pub state: JobState,
     /// Whether it waited in the queue, rather than starting straight away.
     pub queued: bool,
@@ -449,7 +536,8 @@ async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
         Err(err) => return (outcome("Failed", &err, "danger"), false),
     };
     if !job.sync_after {
-        return (outcome("Committed", &result, "success"), true);
+        let later = if job.tickets.is_empty() { String::new() } else { String::from(" Its tickets get notes once it's committed with Sync.") };
+        return (outcome("Committed", &format!("{result}{later}"), "success"), true);
     }
     update(app, |store| {
         store.set_note(
@@ -466,10 +554,24 @@ async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
     )
     .await
     {
-        Ok(_) => (
-            outcome("Committed", "Commit and Sync successful!", "success"),
-            true,
-        ),
+        Ok(_) => {
+            // Pushed: its tickets get their notes, and the team's told where the project's set to
+            let problems = note_tickets(app, job).await;
+            let root = PathBuf::from(&job.project_path);
+            let repo = job.repo.clone();
+            if let Ok(Some((branch, _, url))) = crate::app::spawn_blocking(move || pushed_commit(&root, &repo)).await
+                && app.state::<CurrentProject>().lock().is_ok_and(|p| p.path.replace('\\', "/") == job.project_path.replace('\\', "/"))
+            {
+                let keys: Vec<String> = job.tickets.iter().map(|t| t.key.clone()).collect();
+                crate::services::team_notify::commit_pushed(app, &branch, &job.message, &keys, url.as_deref()).await;
+            }
+            if problems.is_empty() {
+                let said = if job.tickets.is_empty() { String::from("Commit and Sync successful!") } else { format!("Commit and Sync successful! Noted on {}.", job.tickets.iter().map(|t| t.key.as_str()).collect::<Vec<_>>().join(", ")) };
+                (outcome("Committed", &said, "success"), true)
+            } else {
+                (outcome("Committed", &format!("Commit and Sync successful, but {}", problems.join(" ")), "warning"), true)
+            }
+        }
         Err(err) => {
             let text = format!(
                 "{} Syncing failed, so sync it from the Git Controller: {}",
@@ -490,7 +592,45 @@ async fn process(app: AppCtx, id: String) {
         return;
     };
     let (ended, committed) = run_job(&app, &job).await;
+    if committed {
+        clear_committed_message(&app, &job).await;
+    }
     update(&app, |store| store.finish(&id, ended, committed, now_ms()));
+}
+
+/// The project's kept messages (`_gitCommitMessages`) without `repo`'s, when it's still the message committed (one
+/// changed since is kept). None when nothing changes.
+fn without_committed(messages: Option<&Value>, repo: &str, committed: &str) -> Option<Value> {
+    let mut messages = messages?.as_object()?.clone();
+    if messages.get(repo).and_then(Value::as_str).map(str::trim) != Some(committed.trim()) {
+        return None;
+    }
+    messages.remove(repo);
+    Some(Value::Object(messages))
+}
+
+/// Clears the message a commit used from its project, whichever project is open now: the open one's through a patch
+/// every screen hears, another's in its saved values, so it isn't there when that project is opened again (it stayed
+/// when the window cleared it only for the open project, and the project had changed while the commit ran).
+async fn clear_committed_message(app: &AppCtx, job: &CommitJob) {
+    const KEY: &str = "_gitCommitMessages";
+    let normal = |p: &str| p.replace('\\', "/");
+    let open = app.state::<CurrentProject>().lock().map(|p| p.path.clone()).unwrap_or_default();
+    if normal(&open) == normal(&job.project_path) {
+        let now = app.state::<CurrentProject>().lock().ok().and_then(|p| p.data.get(KEY).cloned());
+        if let Some(cleared) = without_committed(now.as_ref(), &job.repo, &job.message) {
+            let _ = crate::services::shared_data::change_project_value(app, KEY, "commit-queue", |_| Some(cleared));
+        }
+        return;
+    }
+    // (A file that can't be read is left alone, never written over)
+    let Ok(values) = git_controller::read_saved_project_values(app, &job.project_path).await else { return };
+    let Some(cleared) = without_committed(values.get(KEY), &job.repo, &job.message) else { return };
+    let mut values = (*values).clone();
+    values.insert(String::from(KEY), cleared);
+    let Ok(text) = serde_json::to_string(&values) else { return };
+    let file = format!("{}.enc", crate::common::get_hash_code(&job.project_path));
+    let _ = crate::appdata::save_json_to_local_storage("Project secrets", app, text, &file).await;
 }
 
 /// Runs queued jobs one at a time, until the queue is empty.
@@ -555,6 +695,7 @@ pub(crate) fn commit_enqueue(
     sync_after: bool,
     script: Option<JobScript>,
     queue: bool,
+    tickets: Vec<TicketRef>,
 ) -> Result<CommitJob, String> {
     let message = message.trim().to_string();
     if message.is_empty() {
@@ -586,6 +727,7 @@ pub(crate) fn commit_enqueue(
         ignored,
         sync_after,
         script,
+        tickets,
         state: JobState::Queued,
         queued: queue,
         place: None,
@@ -644,6 +786,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_message_committed_is_cleared() {
+        let kept = serde_json::json!({ "": "Fix the cart", "web": "Other" });
+        assert_eq!(without_committed(Some(&kept), "", " Fix the cart\n"), Some(serde_json::json!({ "web": "Other" })));
+        assert_eq!(without_committed(Some(&kept), "", "Something else"), None, "changed since: kept");
+        assert_eq!(without_committed(None, "", "Fix the cart"), None);
+    }
+
+    /// A commit's message is cleared from its own project when it ends, even once another project is open (it stayed,
+    /// and was there again when that project was opened).
+    #[tokio::test]
+    async fn a_commits_message_is_cleared_in_its_project_even_when_another_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let job = |path: &str| CommitJob { message: String::from("Fix the cart"), ..job("j1", path, "") };
+        // The commit's project, no longer open: its saved values
+        let file = format!("{}.enc", crate::common::get_hash_code("/work/shop"));
+        let saved = serde_json::json!({ "_gitCommitMessages": { "": "Fix the cart" }, "apiUrl": "https://x" }).to_string();
+        crate::appdata::save_json_to_local_storage("Project secrets", &app, saved, &file).await.unwrap();
+        {
+            let mut open = app.state::<CurrentProject>().lock().unwrap();
+            open.id = String::from("other");
+            open.path = String::from("/work/blog");
+            open.data.insert(String::from("_gitCommitMessages"), serde_json::json!({ "": "Fix the cart" }));
+        }
+        clear_committed_message(&app, &job("/work/shop")).await;
+        let values = git_controller::read_saved_project_values(&app, "/work/shop").await.unwrap();
+        assert_eq!(values.get("_gitCommitMessages"), Some(&serde_json::json!({})));
+        assert_eq!(values.get("apiUrl"), Some(&serde_json::json!("https://x")), "the rest kept");
+        let open = app.state::<CurrentProject>().lock().unwrap().data.get("_gitCommitMessages").cloned();
+        assert_eq!(open, Some(serde_json::json!({ "": "Fix the cart" })), "the open project's own message untouched");
+        // The commit's project open: cleared there
+        clear_committed_message(&app, &job("/work/blog")).await;
+        let open = app.state::<CurrentProject>().lock().unwrap().data.get("_gitCommitMessages").cloned();
+        assert_eq!(open, Some(serde_json::json!({})));
+    }
+
+    #[test]
     fn only_the_git_controllers_call_of_the_script_is_a_script_call() {
         let call = |line: &str| {
             format!(
@@ -674,6 +853,22 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_commits_web_address_comes_from_its_remote() {
+        assert_eq!(commit_url("git@github.com:acme/shop.git", "abc").as_deref(), Some("https://github.com/acme/shop/commit/abc"));
+        assert_eq!(commit_url("https://token@github.com/acme/shop.git", "abc").as_deref(), Some("https://github.com/acme/shop/commit/abc"));
+        assert_eq!(commit_url("https://gitlab.com/acme/shop", "abc").as_deref(), Some("https://gitlab.com/acme/shop/-/commit/abc"));
+        assert_eq!(commit_url("https://dev.azure.com/acme/Shop/_git/shop", "abc").as_deref(), Some("https://dev.azure.com/acme/Shop/_git/shop/commit/abc"));
+        assert_eq!(commit_url("git@bitbucket.org:acme/shop.git", "abc").as_deref(), Some("https://bitbucket.org/acme/shop/commits/abc"));
+        assert_eq!(commit_url("/srv/git/shop.git", "abc"), None);
+        // An ssh port isn't the web's; an https one is; `@` in a path stays, only the user name and token go
+        assert_eq!(commit_url("ssh://git@gitlab.example.com:2222/acme/shop.git", "abc").as_deref(), Some("https://gitlab.example.com/acme/shop/-/commit/abc"));
+        assert_eq!(commit_url("https://gitlab.example.com:8443/acme/shop.git", "abc").as_deref(), Some("https://gitlab.example.com:8443/acme/shop/-/commit/abc"));
+        assert_eq!(commit_url("https://user:tok@github.com/acme/shop@2.git", "abc").as_deref(), Some("https://github.com/acme/shop@2/commit/abc"));
+        assert_eq!(commit_url("git@github.com:team/app.git", "abc").as_deref(), Some("https://github.com/team/app/commit/abc"));
+        assert_eq!(commit_url("C:/git/github/shop.git", "abc"), None);
+    }
+
     fn job(id: &str, path: &str, repo: &str) -> CommitJob {
         CommitJob {
             id: id.into(),
@@ -687,6 +882,7 @@ mod tests {
             ignored: Vec::new(),
             sync_after: false,
             script: None,
+            tickets: Vec::new(),
             state: JobState::Queued,
             queued: false,
             place: None,

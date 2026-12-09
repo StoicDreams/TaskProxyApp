@@ -92,6 +92,10 @@ impl Os for ThisComputer {
         sysinfo::System::host_name().ok()
     }
 
+    fn os_release(&self) -> Option<String> {
+        if cfg!(target_os = "linux") { std::fs::read_to_string("/etc/os-release").ok() } else { None }
+    }
+
     fn start(&self, spec: &Spec) -> io::Result<Started> {
         let mut command = tokio::process::Command::from(command(spec));
         command.kill_on_drop(spec.end_on_drop && !spec.tree);
@@ -145,6 +149,44 @@ impl Os for ThisComputer {
         Box::pin(http_get(request))
     }
 
+    fn http_send(&self, request: HttpSend) -> BoxFuture<'static, Result<HttpReply, String>> {
+        Box::pin(http_send(request))
+    }
+
+    fn tcp_connect(&self, host: &str, port: u16, timeout: std::time::Duration) -> BoxFuture<'static, Result<tokio::net::TcpStream, String>> {
+        let host = host.to_string();
+        Box::pin(async move {
+            match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host.as_str(), port))).await {
+                Ok(Ok(stream)) => Ok(stream),
+                Ok(Err(err)) => Err(format!("{host}:{port} can't be reached: {err}")),
+                Err(_) => Err(format!("{host}:{port} didn't answer in {} s.", timeout.as_secs())),
+            }
+        })
+    }
+
+    fn udp_connect(&self, host: &str, port: u16) -> BoxFuture<'static, Result<tokio::net::UdpSocket, String>> {
+        let host = host.trim_matches(['[', ']']).to_string();
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|err| format!("{host} can't be found: {err}"))?;
+            let mut last = format!("{host} has no address.");
+            for address in found {
+                let local: std::net::SocketAddr = if address.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
+                let socket = match tokio::net::UdpSocket::bind(local).await {
+                    Ok(socket) => socket,
+                    Err(err) => {
+                        last = err.to_string();
+                        continue;
+                    }
+                };
+                match socket.connect(address).await {
+                    Ok(()) => return Ok(socket),
+                    Err(err) => last = format!("{host}:{port} can't be reached: {err}"),
+                }
+            }
+            Err(last)
+        })
+    }
+
     fn open_in_browser(&self, url: &str) -> Result<(), String> {
         crate::services::browser::open_here(url)
     }
@@ -163,6 +205,17 @@ impl Os for ThisComputer {
 
     fn trash(&self, path: &Path) -> Result<(), String> {
         trash::delete(path).map_err(|err| format!("Couldn't move it to the trash: {}", err))
+    }
+
+    fn watch_files(&self, folder: &Path) -> Option<Box<dyn super::FileWatch>> {
+        use notify::Watcher;
+        let (send, events) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = send.send(event);
+        })
+        .ok()?;
+        watcher.watch(folder, notify::RecursiveMode::Recursive).ok()?;
+        Some(Box::new(SystemWatch { _watcher: watcher, events }))
     }
 
     fn keep_awake(&self) -> Result<AwakeHold, String> {
@@ -245,6 +298,40 @@ async fn http_get(request: HttpGet) -> Result<HttpAnswer, String> {
         body.extend_from_slice(&chunk);
     }
     Ok(HttpAnswer { status, body })
+}
+
+async fn http_send(request: HttpSend) -> Result<HttpReply, String> {
+    // (Through a VPN's forward: a client of its own that reaches the host there)
+    let routed = match (request.via, url::Url::parse(&request.url).ok().and_then(|u| u.host_str().map(String::from))) {
+        (Some(via), Some(host)) => {
+            crate::common::use_tls();
+            Some(reqwest::Client::builder().user_agent("TaskProxy").resolve(&host, via).build().map_err(|err| err.to_string())?)
+        }
+        _ => None,
+    };
+    let client = match &routed {
+        Some(client) => client,
+        None => CLIENT.as_ref().ok_or_else(|| String::from("HTTP is not available."))?,
+    };
+    let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| format!("{} isn't an HTTP method.", request.method))?;
+    let mut asked = client.request(method, &request.url).timeout(request.timeout);
+    for (name, value) in &request.headers {
+        asked = asked.header(name, value);
+    }
+    if !request.body.is_empty() {
+        asked = asked.body(request.body.clone());
+    }
+    let mut response = asked.send().await.map_err(|err| format!("Could not reach {}: {}", request.url, err))?;
+    let status = response.status().as_u16();
+    let headers = response.headers().iter().map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).to_string())).collect();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+        if body.len() + chunk.len() > request.most {
+            return Err(format!("The answer is larger than {} KB.", request.most / 1024));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpReply { status, headers, body })
 }
 
 /// A program started to wait for on a thread.
@@ -570,5 +657,24 @@ impl PtyProcess for PtyChild {
         Some(Exit {
             code: status.signal().is_none().then(|| status.exit_code() as i32),
         })
+    }
+}
+
+/// A folder watched through the system's file events (notify's watcher for this system).
+struct SystemWatch {
+    _watcher: notify::RecommendedWatcher,
+    events: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+}
+
+impl super::FileWatch for SystemWatch {
+    fn take(&mut self) -> super::FileChanges {
+        let mut paths = Vec::new();
+        for event in self.events.try_iter() {
+            match event {
+                Ok(event) if !event.need_rescan() => paths.extend(event.paths),
+                _ => return super::FileChanges::Rescan,
+            }
+        }
+        super::FileChanges::Paths(paths)
     }
 }

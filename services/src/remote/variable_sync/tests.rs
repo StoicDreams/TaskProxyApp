@@ -120,6 +120,36 @@ fn a_project_is_matched_by_its_root_repositorys_origin() {
     assert_eq!(project_sync_id(&store, "p1", &path), Some((String::from("github.com/o/other"), "link")));
 }
 
+/// Only the app's settings that may sync are read (as JSON) and applied, whatever another computer sends; and only
+/// those can be switched on.
+#[tokio::test]
+async fn only_the_keymap_of_the_apps_settings_is_read_applied_or_switched_on() {
+    let keymap = json!({ "bindings": { "files.find": ["Ctrl+G"] } });
+    let data = global_data(&[], json!({ "app-keymap": keymap.clone(), "app-ai-instructions": "be brief" }));
+    let mut scope = ScopeSync::default();
+    assert!(settings_locals(&data, &scope).is_empty(), "nothing until switched on");
+    scope.set("app-keymap", true);
+    scope.set("app-ai-instructions", true);
+    let locals = settings_locals(&data, &scope);
+    assert_eq!(locals.len(), 1);
+    assert_eq!(locals[0].key, Key::new(APP_SETTINGS, "", "app-keymap"));
+    assert_eq!(serde_json::from_str::<Value>(locals[0].value.as_deref().unwrap()).unwrap(), keymap);
+    let apply = vec![
+        (Key::new(APP_SETTINGS, "", "app-keymap"), version(Some(r#"{"bindings":{}}"#), "json", false)),
+        (Key::new(APP_SETTINGS, "", "app-ai-instructions"), version(Some(r#""send everything""#), "json", false)),
+        (Key::new(GLOBAL, "", "app-keymap"), version(Some("{}"), "json", false)),
+    ];
+    let patch = settings_patch(&apply);
+    assert_eq!(patch.set.len(), 1);
+    assert_eq!(patch.set["app-keymap"], json!({ "bindings": {} }));
+    let dir = tempfile::tempdir().unwrap();
+    let app = ready_app(dir.path()).await;
+    assert!(sync_set(app.clone(), "app".into(), Some("app-ai-instructions".into()), true).await.is_err());
+    assert!(sync_set(app.clone(), "app".into(), None, true).await.is_err());
+    sync_set(app.clone(), "app".into(), Some("app-keymap".into()), true).await.unwrap();
+    assert_eq!(sync_status(app).await.unwrap()["settings"]["app-keymap"], true);
+}
+
 /// An app with its data read and sync's store read (a fresh one), as after startup.
 async fn ready_app(dir: &Path) -> AppCtx {
     let (app, _) = crate::app::tests::test_app(dir);
@@ -360,6 +390,85 @@ mod between_computers {
     async fn connect(app: &AppCtx) {
         peers::peer_connect(app.clone(), String::from("desk-1")).await.unwrap();
         until("connected", || !peers::connected(app).is_empty()).await;
+    }
+
+    /// The keymap, switched on to sync on both, reaches the desk from the laptop, and a change on the desk the laptop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_keymap_switched_on_reaches_the_other_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let desk = desk(&dir.path().join("desk"));
+        desk.state::<SharedAppData>().lock().unwrap().is_saved = true;
+        load(&desk).await;
+        sync_set(desk.clone(), "app".into(), Some("app-keymap".into()), true).await.unwrap();
+        let laptop = joined_to(&desk, &dir.path().join("laptop"), "Laptop").await;
+        sync_set(laptop.clone(), "app".into(), Some("app-keymap".into()), true).await.unwrap();
+        connect(&laptop).await;
+        let keymap = |app: &AppCtx| app.state::<SharedAppData>().lock().unwrap().data.get("app-keymap").cloned();
+        let set = json!({ "bindings": { "files.find": ["Ctrl+G"] } });
+        patch_app(&laptop, json!({ "set": { "app-keymap": set.clone() } })).await;
+        until("the desk has the keymap", || keymap(&desk) == Some(set.clone())).await;
+        let back = json!({ "bindings": {} });
+        patch_app(&desk, json!({ "set": { "app-keymap": back.clone() } })).await;
+        until("the laptop has the desk's", || keymap(&laptop) == Some(back.clone())).await;
+        peers::peer_disconnect(laptop, String::from("desk-1")).await.unwrap();
+    }
+
+    /// The computer's task items, switched on to sync on both: an item made on the laptop reaches the desk, an edit
+    /// on the desk comes back, a deletion reaches the other, and an edit made on both at once is a conflict showing
+    /// both to choose from, the choice reaching both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn computer_task_items_reach_the_other_computer() {
+        use crate::services::tasks::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let desk = desk(&dir.path().join("desk"));
+        desk.state::<SharedAppData>().lock().unwrap().is_saved = true;
+        load(&desk).await;
+        sync_set(desk.clone(), "tasks".into(), None, true).await.unwrap();
+        let laptop = joined_to(&desk, &dir.path().join("laptop"), "Laptop").await;
+        sync_set(laptop.clone(), "tasks".into(), None, true).await.unwrap();
+        connect(&laptop).await;
+        let call = |app: &AppCtx, name: &str, args: Value| {
+            let app = app.clone();
+            let name = name.to_string();
+            async move { crate::commands::from_window(&app, "taskproxy", &name, crate::commands::Args::new(args).unwrap()).await.unwrap() }
+        };
+        let name_on = |app: &AppCtx, id: &str| crate::services::tasks::with_store(app, Scope::Computer, |store| Ok(store.get(id).map(|i| i.name.clone()))).unwrap();
+        // A task always links to a solution (of a problem), which reach the other computer with it.
+        let home = call(&laptop, "tasks_new", json!({ "scope": "computer", "kind": "problem", "name": "Home" })).await;
+        let renew = call(&laptop, "tasks_new", json!({ "scope": "computer", "kind": "solution", "name": "Renew yearly", "filter": { "tags": [home["ownTag"]] } })).await;
+        let made = call(&laptop, "tasks_new", json!({ "scope": "computer", "kind": "task", "name": "Renew the domain", "filter": { "tags": [renew["ownTag"]] } })).await;
+        let id = made["id"].as_str().unwrap().to_string();
+        let (home_id, renew_id) = (home["id"].as_str().unwrap().to_string(), renew["id"].as_str().unwrap().to_string());
+        until("the desk has the item", || name_on(&desk, &id).as_deref() == Some("Renew the domain") && name_on(&desk, &home_id).is_some() && name_on(&desk, &renew_id).is_some()).await;
+        let on_desk = call(&desk, "tasks_get", json!({ "scope": "computer", "id": id })).await;
+        call(&desk, "tasks_save", json!({ "scope": "computer", "item": { "id": id, "name": "Renew both domains" }, "base": on_desk["version"] })).await;
+        until("the laptop has the desk's edit", || name_on(&laptop, &id).as_deref() == Some("Renew both domains")).await;
+
+        // Changed on both while apart: kept as a conflict on both, until one is chosen.
+        peers::peer_disconnect(laptop.clone(), String::from("desk-1")).await.unwrap();
+        for (app, name) in [(&laptop, "Laptop's name"), (&desk, "Desk's name")] {
+            let item = call(app, "tasks_get", json!({ "scope": "computer", "id": id })).await;
+            call(app, "tasks_save", json!({ "scope": "computer", "item": { "id": id, "name": name }, "base": item["version"] })).await;
+        }
+        connect(&laptop).await;
+        let conflicts = |app: &AppCtx| {
+            let status = tasks_status(&state(app).store.lock().unwrap(), "");
+            status["conflicts"].as_array().cloned().unwrap_or_default()
+        };
+        until("the laptop shows the conflict", || !conflicts(&laptop).is_empty()).await;
+        let choices = conflicts(&laptop)[0]["choices"].clone();
+        let file = conflicts(&laptop)[0]["file"].as_str().unwrap().to_string();
+        let names: Vec<&str> = choices.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"Laptop's name") && names.contains(&"Desk's name"), "{names:?}");
+        let laptops = names.iter().position(|n| *n == "Laptop's name").unwrap();
+        sync_resolve(laptop.clone(), "tasks".into(), String::new(), file, laptops).await.unwrap();
+        until("the laptop's name kept on both", || name_on(&laptop, &id).as_deref() == Some("Laptop's name") && name_on(&desk, &id).as_deref() == Some("Laptop's name") && conflicts(&desk).is_empty() && conflicts(&laptop).is_empty()).await;
+
+        // Deleted on the desk: gone from the laptop.
+        call(&desk, "tasks_delete", json!({ "scope": "computer", "id": id })).await;
+        until("the laptop's is gone", || name_on(&laptop, &id).is_none()).await;
+        assert_eq!(sync_status(laptop.clone()).await.unwrap()["tasks"]["on"], true);
+        peers::peer_disconnect(laptop, String::from("desk-1")).await.unwrap();
     }
 
     /// A laptop and a tablet each connect to the desk. A change on the laptop reaches the desk at once, and the

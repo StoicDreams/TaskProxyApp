@@ -22,6 +22,12 @@ mod ai_write;
 pub(crate) mod bar;
 #[path = "page_inputs.rs"]
 mod inputs;
+#[path = "page_queries.rs"]
+mod queries;
+#[path = "page_requests.rs"]
+mod requests;
+#[path = "page_runbook.rs"]
+mod runbook;
 
 /// How long typing pauses before the draft is kept.
 const DRAFT_DELAY: Duration = Duration::from_millis(400);
@@ -84,11 +90,15 @@ pub fn from_web_segment(md: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
     Prose(String),
-    Code { language: String, code: String, before: String },
+    /// A fenced block: its language, its code, its name (its title, else the last line of prose before it) and its
+    /// title as written (```` ```pwsh:Title ````, empty when it has none).
+    Code { language: String, code: String, before: String, title: String },
     Media(crate::page_media::Media),
     Gallery(Vec<crate::page_media::Media>),
     /// Tabs (`<!-- tabs -->`, `<!-- tab: Name -->`, `<!-- /tabs -->`): across the top, or down the side.
     Tabs { side: bool, tabs: Vec<PageTab> },
+    /// A layout component (`page_layouts`: a split, columns, details or a card) and its panes.
+    Layout { layout: crate::page_layouts::Layout, panes: Vec<PageTab> },
 }
 
 /// A tab of a page's tabs: its name, the system it opens on (`windows`, `macos` or `linux`), and its parts.
@@ -104,13 +114,32 @@ pub fn every_part(parts: &[Part]) -> Vec<&Part> {
     let mut out = Vec::new();
     for part in parts {
         out.push(part);
-        if let Part::Tabs { tabs, .. } = part {
-            for tab in tabs {
+        if let Part::Tabs { tabs: panes, .. } | Part::Layout { panes, .. } = part {
+            for tab in panes {
                 out.extend(every_part(&tab.parts));
             }
         }
     }
     out
+}
+
+/// How many code blocks, and tab sets, `parts` holds, those in tabs and components included.
+pub fn counts(parts: &[Part]) -> (usize, usize) {
+    let all = every_part(parts);
+    (all.iter().filter(|p| matches!(p, Part::Code { .. })).count(), all.iter().filter(|p| matches!(p, Part::Tabs { .. })).count())
+}
+
+/// Whether a line starts tabs or a layout component: what it starts.
+enum Container {
+    Tabs(bool),
+    Layout(crate::page_layouts::Layout),
+}
+
+fn container_start(line: &str) -> Option<Container> {
+    if let Some(side) = tabs_start(line) {
+        return Some(Container::Tabs(side));
+    }
+    crate::page_layouts::Layout::start(comment_of(line)?).map(Container::Layout)
 }
 
 /// What an HTML comment on a line of its own says, trimmed (`<!-- tabs: side -->` is `tabs: side`).
@@ -169,6 +198,42 @@ const PAGE_TABS: &str = "_pageTabs";
 /// How far out of sight (points above and below) a page's segments are still drawn.
 const SIGHT_MARGIN: f32 = 400.0;
 
+/// How long the outline round a search result's segment takes to fade, in seconds.
+const FOUND_OUTLINE_FADE: f64 = 2.0;
+
+/// How many frames a search result's marks are scrolled toward before they're left where they are (the heights of
+/// the segments above, estimated until drawn, move them as they're learnt).
+const FOUND_TRIES: u32 = 120;
+
+/// What a search result found on a page: marked in its segment, scrolled into sight once, the segment outlined
+/// briefly.
+#[derive(Clone, Debug)]
+pub struct PageFound {
+    /// The page's id, and the segment.
+    pub id: String,
+    pub segment: usize,
+    pub found: fabric_ui::widgets::Found,
+    /// When the segment was first drawn with it (the frames' clock), for the outline's fade.
+    shown_at: Option<f64>,
+    /// Scrolled to (or given up on), and how many frames it was scrolled toward.
+    revealed: bool,
+    tries: u32,
+    /// Where the first place found was drawn last, for tests.
+    pub drawn_at: Option<Rect>,
+}
+
+impl PageFound {
+    /// How strong the segment's outline is at `now` (1 when first shown, fading to 0 over `FOUND_OUTLINE_FADE`; 1
+    /// while it shows with motion reduced).
+    fn outline(&self, now: f64, reduce_motion: bool) -> f32 {
+        if reduce_motion {
+            return 1.0;
+        }
+        let shown_at = self.shown_at.unwrap_or(now);
+        (1.0 - ((now - shown_at) / FOUND_OUTLINE_FADE).clamp(0.0, 1.0)) as f32
+    }
+}
+
 /// How many segments not drawn yet are drawn out of sight each frame, to learn their heights.
 const MEASURED_A_FRAME: usize = 2;
 
@@ -212,14 +277,14 @@ pub fn parts(segment: &str) -> Vec<Part> {
                 }
                 code.push(inner);
             }
-            let before = if title.is_empty() { last_text(&since_code.join("\n")) } else { title };
+            let before = if title.is_empty() { last_text(&since_code.join("\n")) } else { title.clone() };
             let text = prose.join("\n");
             if !text.trim().is_empty() {
                 out.push(Part::Prose(text.trim().to_string()));
             }
             prose.clear();
             since_code.clear();
-            out.push(Part::Code { language, code: code.join("\n"), before });
+            out.push(Part::Code { language, code: code.join("\n"), before, title });
             since_media = false;
         } else if let Some(media) = crate::page_media::media_line(line) {
             let text = prose.join("\n");
@@ -239,40 +304,55 @@ pub fn parts(segment: &str) -> Vec<Part> {
             }
             since_media = true;
             continue;
-        } else if let Some(side) = tabs_start(line) {
-            // Tabs: their lines to the `<!-- /tabs -->` that ends them (tabs in them, and code, kept whole)
+        } else if let Some(container) = container_start(line) {
+            // Tabs or a component: their lines to the end line that closes them (tabs and components in them, and
+            // code, kept whole), split where a tab or pane starts
             let text = prose.join("\n");
             if !text.trim().is_empty() {
                 out.push(Part::Prose(text.trim().to_string()));
             }
             prose.clear();
-            let mut tabs: Vec<(String, Option<String>, Vec<&str>)> = Vec::new();
+            let mut panes: Vec<(String, Option<String>, Vec<&str>)> = Vec::new();
             let (mut depth, mut fence): (usize, Option<String>) = (1, None);
             for inner in lines.by_ref() {
                 let t = inner.trim_start();
                 let mark: String = t.chars().take_while(|c| *c == '`' || *c == '~').collect();
+                let said = comment_of(inner);
                 match &fence {
                     Some(open) if t.starts_with(open.as_str()) && t.trim().chars().all(|c| open.starts_with(c)) => fence = None,
                     Some(_) => {}
                     None if mark.len() >= 3 => fence = Some(mark),
-                    None if tabs_start(inner).is_some() => depth += 1,
-                    None if comment_of(inner) == Some("/tabs") => {
+                    None if container_start(inner).is_some() => depth += 1,
+                    None if said.is_some_and(crate::page_layouts::is_end) => {
                         depth -= 1;
                         if depth == 0 {
                             break;
                         }
                     }
-                    None if depth == 1 && let Some((name, os)) = tab_line(inner) => {
-                        tabs.push((name, os, Vec::new()));
-                        continue;
+                    None if depth == 1 => {
+                        let started = match &container {
+                            Container::Tabs(_) => tab_line(inner),
+                            Container::Layout(layout) => said.and_then(|said| layout.pane(said)).map(|name| (name, None)),
+                        };
+                        if let Some((name, os)) = started {
+                            panes.push((name, os, Vec::new()));
+                            continue;
+                        }
                     }
                     None => {}
                 }
-                if let Some((_, _, lines)) = tabs.last_mut() {
-                    lines.push(inner);
+                match (panes.last_mut(), &container) {
+                    (Some((_, _, lines)), _) => lines.push(inner),
+                    // (A component's lines before its first pane are a pane of their own; a tab set's are dropped)
+                    (None, Container::Layout(_)) => panes.push((String::new(), None, vec![inner])),
+                    (None, Container::Tabs(_)) => {}
                 }
             }
-            out.push(Part::Tabs { side, tabs: tabs.into_iter().map(|(name, os, lines)| PageTab { name, os, parts: parts(&lines.join("\n")) }).collect() });
+            let panes: Vec<PageTab> = panes.into_iter().map(|(name, os, lines)| PageTab { name, os, parts: parts(&lines.join("\n")) }).collect();
+            out.push(match container {
+                Container::Tabs(side) => Part::Tabs { side, tabs: panes },
+                Container::Layout(layout) => Part::Layout { layout, panes },
+            });
             since_code.clear();
             since_media = false;
         } else {
@@ -463,6 +543,14 @@ struct Loaded {
     segment_saved: Vec<String>,
 }
 
+/// The pages' unsaved changes last sent to each project (by its id) that haven't landed yet, and which sending each
+/// was: pages in two panes each keep theirs in one value (`_pageDrafts`), so each builds on the other's.
+static SENT_DRAFTS: std::sync::LazyLock<Mutex<HashMap<String, (u64, Value)>>> = std::sync::LazyLock::new(Mutex::default);
+static SENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What Suggest an Edit asks AI for a page whose named files changed.
+pub const STALE_ASK: &str = "The files this page names changed since it was last updated. Update what the page says where those changes make it wrong or out of date, and nothing else.";
+
 enum Incoming {
     Read { id: String, file: String, text: Result<String, String> },
     /// Files of the project's `.taskproxy/` changed on disk (`project-files-changed`), as through git or an editor.
@@ -470,6 +558,10 @@ enum Incoming {
     /// The page shown, read again after its file changed on disk.
     Reread { id: String, text: String },
     Saved { text: String },
+    /// What changed in a stale page's named files since it last did, for Suggest an Edit.
+    StaleChanges { id: String, result: Result<String, String> },
+    /// A `taskproxy-tell` block's message went (or why not): the block, who, how.
+    Told { index: usize, who: String, how: String, result: Result<(), String> },
     SaveFailed(String),
     Preview { script: String, masked: String },
     Started { id: String, project: String },
@@ -478,7 +570,8 @@ enum Incoming {
     AiModels(Result<Vec<crate::ai::AiModel>, String>),
     Written { id: String, result: Result<String, String> },
     Trusted(usize),
-    Imported { body: String, before: bool, name: String },
+    /// What was read to import, for the page (by id) it was chosen on.
+    Imported { body: String, before: bool, name: String, page: String },
     ImportSaved { text: String, name: String },
     PageWritten { id: String, result: Result<String, String> },
     /// Pictures or files put into the project for the segment at `at` (pasted or dropped): their markdown, typed at
@@ -486,6 +579,25 @@ enum Incoming {
     Placed { at: usize, field: Option<fabric_ui::Id>, markdown: Vec<String> },
     /// The project's files a file input's filter found.
     InputFiles { filter: String, files: Vec<String> },
+    /// The project's API descriptions, for Import.
+    ApiFiles(Result<Vec<String>, String>),
+    /// A request block's answer, by the page and the block's place on it.
+    /// With the project it was sent in.
+    Answered { key: String, project: Option<String>, result: Result<Value, String> },
+    /// A request's answer that's a picture, decoded off the window's thread.
+    AnswerPicture { key: String, result: Result<fabric_ui::images::DecodedImage, String> },
+    /// A run ended: its terminal and exit code (a runbook's step says how).
+    RunEnded(String, i64),
+    /// The project's pages naming files changed since they were.
+    Stale(String, Value),
+}
+
+/// What waits for a protected environment's question: a page script (with the trust it's sent with), or a request
+/// (its text and its answer's key).
+#[derive(Clone, Debug, PartialEq)]
+pub enum EnvAsk {
+    Script { script: String, before: String, index: usize, trust: Option<Value> },
+    Request { code: String, key: String },
 }
 
 /// What the page bar's Page menu asks the shell for: the page's own place in the project.
@@ -499,6 +611,9 @@ pub enum PageAction {
 
 pub struct Pages {
     app: AppCtx,
+    /// Tabs chosen here, by project folder and tab set, shown at once while their patch of `_pageTabs` is on its way
+    /// (2026-12-09: a tab clicked showed only once that patch had landed, so a click seemed to do nothing).
+    tabs_chosen: HashMap<(String, String), String>,
     /// What hears its project's files change on disk.
     listener: u64,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -513,10 +628,25 @@ pub struct Pages {
     /// A script waiting for the project to be trusted, which the user is asked first (its text, the line before it,
     /// and its place), as the web page asks before running a script from a project not trusted yet.
     pub ask_trust: Option<(String, String, usize)>,
+    /// A run or request waiting to be confirmed in a protected environment, and the environment's name.
+    pub confirm_env: crate::protect::Confirm<EnvAsk>,
     draft_changed: Option<Instant>,
     /// Scripts filled with their values and masked, by the script.
     previews: HashMap<String, String>,
     asked_previews: BTreeSet<String>,
+    /// Request blocks' answers.
+    requests: requests::Answers,
+    /// Query blocks' results, and a change waiting to be asked about.
+    queries: queries::Queries,
+    /// A runbook's run going on.
+    pub runbook: Option<runbook::Running>,
+    /// `taskproxy-tell` blocks' messages as drafted or edited, by page and block.
+    tells: HashMap<String, String>,
+    /// The project's pages naming files changed since they were (`docs_stale`), for the project it was read for, and
+    /// the pages whose note was closed.
+    pub stale: Option<(String, Value)>,
+    stale_closed: BTreeSet<String>,
+    asking_stale: bool,
     /// Code blocks' tokens, by their language and text.
     highlights: crate::code_block::Highlights,
     /// What this frame fills `{PLACEHOLDERS}` with (read once a frame, not once a segment), and each segment's parts
@@ -539,6 +669,11 @@ pub struct Pages {
     pub editing_title: bool,
     /// A page of the app a link in the page went to, for the shell to show.
     pub follow: Option<String>,
+    /// A page's segment to scroll to once it shows (Search's result): the page's id, and the segment.
+    pub reveal: Option<(String, usize)>,
+    /// What a search result found on a page, marked in its segment until the page is edited, another result opens, or
+    /// Escape (`Shell::clear_found`).
+    pub found: Option<PageFound>,
     /// A segment just moved by the keys, whose Edit button keeps focus.
     focus_segment: Option<usize>,
     /// The page's own variables' values, set in Variables' Page scope (or by the page's front matter), for its
@@ -577,6 +712,8 @@ pub struct Pages {
     pub page_action: Option<PageAction>,
     /// A page just made, opening next: it starts with a segment to type in.
     pub start_writing: Option<String>,
+    /// The page's pane has focus, so the keymap's own keys (Ctrl+S) are its: another pane's page leaves them.
+    pub keys: bool,
 }
 
 impl Drop for Pages {
@@ -594,6 +731,16 @@ impl Pages {
         let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
+                if event == "run-changed"
+                    && payload["run"]["status"] == "Finished"
+                    && let (Some(terminal), Some(exit)) = (payload["terminalId"].as_str(), payload["run"]["exitCode"].as_i64())
+                {
+                    if let Ok(mut inbox) = inbox.lock() {
+                        inbox.push(Incoming::RunEnded(terminal.to_string(), exit));
+                    }
+                    wake();
+                    return;
+                }
                 if event != "project-files-changed" {
                     return;
                 }
@@ -605,7 +752,9 @@ impl Pages {
             })
         };
         Pages {
+            tabs_chosen: HashMap::new(),
             ask_trust: None,
+            confirm_env: crate::protect::Confirm::default(),
             app,
             listener,
             inbox,
@@ -617,6 +766,13 @@ impl Pages {
             draft_changed: None,
             previews: HashMap::new(),
             asked_previews: BTreeSet::new(),
+            requests: requests::Answers::default(),
+            queries: queries::Queries::default(),
+            runbook: None,
+            stale: None,
+            stale_closed: BTreeSet::new(),
+            tells: HashMap::new(),
+            asking_stale: false,
             highlights: crate::code_block::Highlights::new(wake.clone()),
             values_now: Vec::new(),
             parts_of: HashMap::new(),
@@ -628,6 +784,8 @@ impl Pages {
             run_on: crate::run_on::RunOn::new(run_on_app, wake.clone()),
             editing_title: false,
             follow: None,
+            reveal: None,
+            found: None,
             focus_segment: None,
             values: BTreeMap::new(),
             input_files: inputs::Files::default(),
@@ -646,6 +804,7 @@ impl Pages {
             focus_editor: None,
             page_action: None,
             start_writing: None,
+            keys: true,
         }
     }
 
@@ -728,6 +887,12 @@ impl Pages {
                         scripts.extend(script_vars(code));
                     }
                     scripts.extend(inputs::variables_of(language, code));
+                    // (What a request keeps from its answer is the page's too)
+                    if language == "taskproxy-request"
+                        && let Ok(request) = taskproxy::services::page_requests::read(code)
+                    {
+                        scripts.extend(request.saves.into_iter().map(|(name, _)| name));
+                    }
                 }
             }
         }
@@ -824,6 +989,11 @@ impl Pages {
         self.filled.entry(prose.to_string()).or_insert_with(|| fill(prose, values).into()).clone()
     }
 
+    /// The page shown's id, once read.
+    pub fn loaded_id(&self) -> Option<String> {
+        self.loaded.as_ref().map(|l| l.id.clone())
+    }
+
     /// The page shown: its title and subtitle.
     pub fn title(&self) -> Option<(String, String)> {
         self.loaded.as_ref().map(|l| (l.now.title.clone(), l.now.subtitle.clone()))
@@ -834,13 +1004,18 @@ impl Pages {
         self.loaded.as_ref().is_some_and(|l| l.now != l.saved)
     }
 
+    /// Every page's unsaved changes kept with the project: as last sent, while that's on its way (another page in
+    /// another pane may have sent its own a moment ago, which this one's mustn't undo).
     fn drafts(&self) -> Value {
-        taskproxy::shell_view::project_value(&self.app, "_pageDrafts").map(|(_, v)| v).unwrap_or(Value::Null)
+        let sent = self.open_project_id().and_then(|project| SENT_DRAFTS.lock().ok().and_then(|sent| sent.get(&project).map(|(_, d)| d.clone())));
+        sent.unwrap_or_else(|| taskproxy::shell_view::project_value(&self.app, "_pageDrafts").map(|(_, v)| v).unwrap_or(Value::Null))
     }
 
     fn receive(&mut self, item: Incoming) {
         match item {
             Incoming::FilesChanged(files) => {
+                // (Pages may have changed: which are stale is read again)
+                self.stale = None;
                 let Some(l) = &self.loaded else { return };
                 if files.contains(&l.file) {
                     let (id, file) = (l.id.clone(), l.file.clone());
@@ -925,16 +1100,39 @@ impl Pages {
             Incoming::InputFiles { filter, files } => {
                 self.input_files.0.insert(filter, Some(files));
             }
+            Incoming::Answered { key, project, result } => self.answered(key, project, result),
+            Incoming::AnswerPicture { key, result } => self.answer_picture(key, result),
+            Incoming::RunEnded(terminal, exit) => self.runbook_ended(&terminal, exit),
+            Incoming::Stale(project, found) => {
+                self.asking_stale = false;
+                self.stale = Some((project, found));
+            }
             Incoming::Preview { script, masked } => {
                 self.previews.insert(script, masked);
             }
             Incoming::Started { id, project } => self.started = Some((id, project)),
             Incoming::StartedThere(run) => self.started_remote = Some(run),
             Incoming::Note(note, variant) => self.note = Some((note, variant)),
+            Incoming::Told { index, who, how, result } => self.told(index, &who, &how, result),
+            Incoming::StaleChanges { id, result } => {
+                if self.loaded.as_ref().is_some_and(|l| l.id == id) {
+                    match result {
+                        Ok(changes) if changes.trim().is_empty() => self.note = Some((String::from("The files it names show no change to read."), "info")),
+                        Ok(changes) => self.write_page_with_ai_about(STALE_ASK, &format!("What changed in the files the page names, since the page last changed (a diff):\n\n{changes}")),
+                        Err(err) => self.note = Some((err, "danger")),
+                    }
+                }
+            }
             Incoming::AiModels(result) => self.ai_models_read(result),
             Incoming::Written { id, result } => self.written(id, result),
             Incoming::Trusted(at) => self.trusted_then_write(at),
-            Incoming::Imported { body, before, name } => self.imported(&body, before, &name),
+            // (Into the page it was chosen on, only while that's the page shown)
+            Incoming::Imported { body, before, name, page } => {
+                if self.loaded.as_ref().is_some_and(|l| l.id == page) {
+                    self.imported(&body, before, &name);
+                }
+            }
+            Incoming::ApiFiles(result) => self.bar.api_files = Some(result),
             Incoming::ImportSaved { text, name } => {
                 self.receive(Incoming::Saved { text });
                 self.note = Some((format!("Imported {name} into this page."), "success"));
@@ -987,17 +1185,29 @@ impl Pages {
 
     fn patch(&self, fields: Value) {
         let Some(project) = self.drafts_project() else { return };
+        // (What's sent is what the next page's drafts build on, until it lands)
+        let seq = SENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut sent) = SENT_DRAFTS.lock() {
+            sent.insert(project.clone(), (seq, fields["_pageDrafts"].clone()));
+        }
         let app = self.app.clone();
         taskproxy::app::spawn_ordered(async move {
             let patch = json!({ "id": project, "patch": { "set": fields }, "screen": "native-pages" });
             if let Ok(args) = Args::new(patch) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }
+            if let Ok(mut sent) = SENT_DRAFTS.lock()
+                && sent.get(&project).is_some_and(|(at, _)| *at == seq)
+            {
+                sent.remove(&project);
+            }
         });
     }
 
     fn changed_now(&mut self) {
         self.draft_changed = Some(Instant::now());
+        // (Edited: what a search found was in the page as it was)
+        self.found = None;
         let wake = self.wake.clone();
         taskproxy::app::spawn(async move {
             tokio::time::sleep(DRAFT_DELAY).await;
@@ -1224,16 +1434,31 @@ impl Pages {
             self.ask_trust = Some((script.to_string(), before.to_string(), index));
             return;
         }
-        self.start_run(script, before, index, None);
+        self.start_run(script, before, index, None, false);
+    }
+
+    /// The open project's active environment when it's protected (running there asks first).
+    pub fn protected_now(&self) -> Option<String> {
+        taskproxy::shell_view::protected_environment(&self.app)
     }
 
     /// Runs a page script; with `trust`, the project trusted first (that patch sent before the run, which Rust checks).
-    fn start_run(&mut self, script: &str, before: &str, index: usize, trust: Option<Value>) {
+    fn start_run(&mut self, script: &str, before: &str, index: usize, trust: Option<Value>, confirmed: bool) {
+        // In a protected environment, asked first (another computer asks its own)
+        if !confirmed
+            && self.run_on.target().is_none()
+            && let Some(env) = self.protected_now()
+        {
+            let deletes = crate::protect::deletes_data(script);
+            self.confirm_env.ask(EnvAsk::Script { script: script.to_string(), before: before.to_string(), index, trust }, env, deletes);
+            return;
+        }
         let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.name).unwrap_or_else(|| String::from("Project"));
         let page = self.loaded.as_ref().map(|l| l.now.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| String::from("Page"));
         let last = if before.is_empty() { format!("#{index}") } else { before.to_string() };
         let name = run_name(&project, &page, &last);
-        let args = json!({ "terminalId": name, "script": script, "pageValues": self.page_values(script) });
+        self.runbook_ran(index, &name);
+        let args = json!({ "terminalId": name, "script": script, "pageValues": self.page_values(script), "confirmed": confirmed });
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         // On another computer that has the project open too, the block saved on its page runs there
         if let Some(target) = self.run_on.target() {
@@ -1282,7 +1507,7 @@ impl Pages {
     /// The question before running a script from a project not trusted yet, as the web page's.
     fn trust_ui(&mut self, ui: &mut Ui) {
         let Some((script, before, index)) = self.ask_trust.clone() else { return };
-        let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+        let path = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
         let mut open = true;
         let mut run = false;
         ui.dialog(&mut open, "Run Script From This Project?", |ui| {
@@ -1306,7 +1531,70 @@ impl Pages {
             self.ask_trust = None;
             let mut trusted = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects").as_array().cloned().unwrap_or_default();
             trusted.push(Value::String(path));
-            self.start_run(&script, &before, index, Some(Value::Array(trusted)));
+            self.start_run(&script, &before, index, Some(Value::Array(trusted)), false);
+        }
+    }
+
+    /// A note over a page naming files changed since it was: which, and when, to check it's still right. The
+    /// project's stale pages are read once it's open, and again when its files change.
+    fn stale_ui(&mut self, ui: &mut Ui) {
+        let Some(project) = taskproxy::shell_view::open_project_path(&self.app) else { return };
+        if self.stale.as_ref().is_none_or(|(p, _)| *p != project) && !self.asking_stale {
+            self.asking_stale = true;
+            let asked = project.clone();
+            self.call("docs_stale", json!({}), move |r| Some(Incoming::Stale(asked, r.unwrap_or(Value::Array(Vec::new())))));
+        }
+        let Some(id) = self.loaded.as_ref().map(|l| l.id.clone()) else { return };
+        if self.stale_closed.contains(&id) {
+            return;
+        }
+        let Some(page) = self.stale.as_ref().and_then(|(_, list)| list.as_array()?.iter().find(|p| p["id"] == id.as_str()).cloned()) else { return };
+        let named: Vec<String> = page["changed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                let at = c["at"].as_i64().and_then(|s| chrono::DateTime::from_timestamp(s, 0)).map(|t| crate::clock::local(&t).format("%Y-%m-%d").to_string()).unwrap_or_default();
+                format!("{} ({at})", c["path"].as_str().unwrap_or_default())
+            })
+            .collect();
+        let said = format!("This page names files changed since it last changed: {}. Check it's still right: edit and save what isn't, or say it's still right.", named.join(", "));
+        if crate::widgets::alert(ui, &said, "warning", true) {
+            self.stale_closed.insert(id.clone());
+        }
+        // (AI reads what changed in them and drafts the page's update, to review and save, or revert)
+        if crate::widgets::button(ui, "Suggest an Edit", "secondary").clicked() {
+            let page = id.clone();
+            self.call("docs_stale_changes", json!({ "page": page.clone() }), move |result| Some(Incoming::StaleChanges { id: page, result: result.map(|v| v.as_str().unwrap_or_default().to_string()) }));
+        }
+        // (Nothing to change: the page notes the day it was checked, a change of its own, which git carries to the team.
+        // Only without unsaved changes, which it would save with it)
+        if !self.changed() && crate::widgets::button(ui, "It's Still Right", "secondary").clicked() {
+            self.mark_checked(&crate::clock::now().format("%Y-%m-%d").to_string());
+            self.stale_closed.insert(id);
+        }
+    }
+
+    /// Notes in the page's front matter that it was checked on `day` (`checked`), and saves it: the page has changed
+    /// since the files it names, so it isn't stale until they change again.
+    pub fn mark_checked(&mut self, day: &str) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        l.now.fields.retain(|(name, _)| name != "checked");
+        l.now.fields.push((String::from("checked"), day.to_string()));
+        self.save();
+    }
+
+    /// The question before running a script or sending a request in a protected environment, naming it.
+    fn env_ui(&mut self, ui: &mut Ui) {
+        let what = match self.confirm_env.pending.as_ref() {
+            None => return,
+            Some((EnvAsk::Script { .. }, _)) => "run this script",
+            Some((EnvAsk::Request { .. }, _)) => "send this request",
+        };
+        match self.confirm_env.ui(ui, what) {
+            Some(EnvAsk::Script { script, before, index, trust }) => self.start_run(&script, &before, index, trust, true),
+            Some(EnvAsk::Request { code, key }) => self.send_request(&code, &key, true),
+            None => {}
         }
     }
 
@@ -1345,7 +1633,7 @@ impl Pages {
             return;
         }
         // Ctrl+S (Cmd+S on macOS) saves, as Save does
-        if ui.action("save") {
+        if self.keys && ui.action("save") {
             if self.changed() {
                 self.save();
             } else {
@@ -1355,8 +1643,10 @@ impl Pages {
         let page_rect = ui.max_rect();
         // The page's top bar: Add and the page's tools at the left, Revert and Save at the right, as the web page's
         self.page_bar_ui(ui, true);
+        self.stale_ui(ui);
         self.bar_dialogs_ui(ui);
         self.trust_ui(ui);
+        self.env_ui(ui);
         self.revert_ui(ui);
         self.leave_ui(ui);
         if crate::ai::is_on(&self.app, "pages") && self.ai.models.is_none() {
@@ -1436,6 +1726,7 @@ impl Pages {
                 if top {
                     self.bar_tools_ui(ui);
                     self.run_on.ui(ui, "Run scripts on");
+                    self.runbook_bar_ui(ui);
                 }
             },
             &actions,
@@ -1526,6 +1817,49 @@ impl Pages {
         }
     }
 
+    /// Opens search's result on page `id`: its segment scrolled to, what it `found` marked there.
+    pub fn show_found(&mut self, id: &str, segment: usize, found: fabric_ui::widgets::Found) {
+        self.reveal = Some((id.to_string(), segment));
+        self.found = Some(PageFound { id: id.to_string(), segment, found, shown_at: None, revealed: false, tries: 0, drawn_at: None });
+    }
+
+    /// What's found in segment `at` of the page shown, to mark there.
+    fn found_in(&self, at: usize) -> Option<fabric_ui::widgets::Found> {
+        let id = &self.loaded.as_ref()?.id;
+        self.found.as_ref().filter(|f| f.id == *id && f.segment == at).map(|f| f.found.clone())
+    }
+
+    /// After segment `at` (drawn in `rect`) showed what was found (`first`, where the first place was): scrolled to
+    /// until it's in sight, and the segment outlined in the accent colour, fading over `FOUND_OUTLINE_FADE` (shown
+    /// as it is while motion is reduced).
+    fn found_drawn(&mut self, ui: &mut Ui, rect: Rect, first: Option<Rect>) {
+        let now = ui.ctx().input().time;
+        let theme = ui.theme().clone();
+        let seen = ui.clip_rect();
+        let Some(f) = self.found.as_mut() else { return };
+        f.drawn_at = first;
+        if !f.revealed {
+            match first {
+                Some(place) if seen.contains(place.min) && seen.contains(place.max) => f.revealed = true,
+                Some(place) if f.tries < FOUND_TRIES => {
+                    f.tries += 1;
+                    ui.scroll_to_rect(place.expand(theme.text_size * 2.0));
+                    ui.ctx().request_repaint_after(0.0);
+                }
+                // (Not shown as text: the segment was scrolled to)
+                _ => f.revealed = true,
+            }
+        }
+        f.shown_at.get_or_insert(now);
+        let left = f.outline(now, theme.reduce_motion);
+        if left > 0.0 {
+            ui.paint_stroke(rect.expand(3.0), theme.accent.alpha(left), theme.radius, 2.0);
+            if !theme.reduce_motion {
+                ui.ctx().request_repaint_after(1.0 / 60.0);
+            }
+        }
+    }
+
     /// A segment: its tools down its left, and its markdown shown, or edited beside what it shows.
     fn segment_ui(&mut self, ui: &mut Ui, at: usize) {
         let Some(l) = self.loaded.as_ref() else { return };
@@ -1544,14 +1878,21 @@ impl Pages {
         let key = hash_of(&segment);
         let known = self.heights.get(&key).copied();
         let height_now = known.map(|(_, h)| h).unwrap_or_else(|| estimate(&segment, ui.theme().text_size));
+        // (Search's result: scrolled to, drawn or not)
+        if self.reveal.as_ref().is_some_and(|(id, segment)| *id == l.id && *segment == at) {
+            ui.scroll_to_rect(Rect::from_min_size(start, vec2(width, height_now)));
+            self.reveal = None;
+        }
         let near = Rect::from_min_size(start, vec2(width, height_now)).intersect(&ui.clip_rect().expand(SIGHT_MARGIN)).is_positive();
         let measure = known.is_none_or(|(w, _)| w != width) && self.measured_now < MEASURED_A_FRAME;
-        let keep = editing || dragged == Some(at) || self.focus_segment == Some(at);
+        let found = self.found_in(at);
+        let keep = editing || dragged == Some(at) || self.focus_segment == Some(at) || found.is_some();
         let skip = !near && !keep && !measure;
         if !near && !keep && measure {
             self.measured_now += 1;
         }
         let mut b = ui.child_ui(body, Direction::Vertical);
+        let mut first_found = None;
         if skip {
             // (Its text still there for a screen reader, which can ask to see it)
             let rect = Rect::from_min_size(body.min, vec2(body.width(), height_now));
@@ -1569,16 +1910,20 @@ impl Pages {
             drop(e);
             let shown_rect = Rect::from_min_max(vec2(body.min.x + half + 8.0, body.min.y), body.max);
             let mut s = b.child_ui(shown_rect, Direction::Vertical);
-            self.shown_ui(&mut s, at);
+            first_found = crate::webui_md::with_found(found.as_ref(), || self.shown_ui(&mut s, at)).1;
             let used2 = s.used_rect();
             drop(s);
             b.reserve(Rect::from_min_max(body.min, vec2(body.max.x, used.max.y.max(used2.max.y))));
         } else {
-            self.shown_ui(&mut b, at);
+            first_found = crate::webui_md::with_found(found.as_ref(), || self.shown_ui(&mut b, at)).1;
+            self.step_ui(&mut b, at);
         }
         let used = b.used_rect();
         drop(b);
         let height = (used.max.y - start.y).max(tools_w);
+        if found.is_some() {
+            self.found_drawn(ui, Rect::from_min_size(start, vec2(width, height)), first_found);
+        }
         if !skip {
             self.heights.insert(key, (width, height));
             if self.heights.len() > MOST_KEPT {
@@ -1731,14 +2076,23 @@ impl Pages {
             1..=6 => edited |= ui.text_edit(&mut text, "Heading text").changed(),
             7 => {}
             _ => {
+                // The markdown beside its preview, drawn as the page draws the segment
                 let rows = text.lines().count().clamp(6, 30);
-                let r = crate::widgets::message_field(ui, &mut text, None, "Segment content", rows, "");
-                edited |= r.changed();
-                self.field_ids.insert(at, r.id);
-                ui.tooltip(&r, "Paste a picture, or drop pictures and videos here, to put them into the page");
-                if self.focus_editor == Some(at) {
-                    self.focus_editor = None;
-                    ui.ctx().request_focus(r.id);
+                let page_key = format!("page:{}#{at}", self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default());
+                let app = self.app.clone();
+                let edit = crate::layout::markdown_editor_with(ui, &app, ("segment", at), &mut text, crate::layout::MarkdownEditor::new("Segment content", rows), |ui, shown| {
+                    let found = self.parts(shown);
+                    let (mut index, mut tab_sets) = (0, 0);
+                    ui.segment(12.0, |ui| self.parts_ui(ui, &found, &page_key, &mut index, &mut tab_sets));
+                });
+                edited |= edit.changed;
+                if let Some(r) = edit.field {
+                    self.field_ids.insert(at, r.id);
+                    ui.tooltip(&r, "Paste a picture, or drop pictures and videos here, to put them into the page");
+                    if self.focus_editor == Some(at) {
+                        self.focus_editor = None;
+                        ui.ctx().request_focus(r.id);
+                    }
                 }
             }
         }
@@ -1800,7 +2154,7 @@ impl Pages {
                         self.link(&url);
                     }
                 }
-                Part::Code { language, code, before } => {
+                Part::Code { language, code, before, .. } => {
                     *index += 1;
                     let at = *index;
                     ui.push_id(("code", at), |ui| self.code_ui(ui, language, code, before, at));
@@ -1811,6 +2165,23 @@ impl Pages {
                     *tab_sets += 1;
                     let key = format!("{page_key}#tabs{tab_sets}");
                     ui.push_id(("tabs", *tab_sets), |ui| self.tabs_ui(ui, &key, *side, tabs, index, tab_sets));
+                }
+                Part::Layout { layout, panes } => {
+                    // (Each pane numbers its code and tabs from where it is in the page, drawn or not)
+                    let mut starts = Vec::with_capacity(panes.len());
+                    let (mut at, mut sets) = (*index, *tab_sets);
+                    for pane in panes {
+                        starts.push((at, sets));
+                        let (code, tabs) = counts(&pane.parts);
+                        (at, sets) = (at + code, sets + tabs);
+                    }
+                    ui.push_id(("layout", *index, *tab_sets), |ui| {
+                        crate::page_layouts::ui(ui, layout, panes, &mut |ui, k| {
+                            let (mut at, mut sets) = starts[k];
+                            ui.push_id(("pane", k), |ui| self.parts_ui(ui, &panes[k].parts, page_key, &mut at, &mut sets));
+                        })
+                    });
+                    (*index, *tab_sets) = (at, sets);
                 }
             }
         }
@@ -1823,7 +2194,8 @@ impl Pages {
             return;
         }
         let names: Vec<&str> = tabs.iter().map(|t| t.name.as_str()).collect();
-        let kept = taskproxy::shell_view::project_value(&self.app, PAGE_TABS).and_then(|(_, v)| v[key].as_str().map(String::from));
+        let here = (taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default(), key.to_string());
+        let kept = self.tabs_chosen.get(&here).cloned().or_else(|| taskproxy::shell_view::project_value(&self.app, PAGE_TABS).and_then(|(_, v)| v[key].as_str().map(String::from)));
         let mut chosen = kept
             .and_then(|name| names.iter().position(|n| *n == name))
             .or_else(|| tabs.iter().position(|t| t.os.as_deref() == Some(this_os())))
@@ -1858,7 +2230,8 @@ impl Pages {
     }
 
     /// Keeps the tab chosen in a page's tabs with the open project.
-    fn keep_tab(&self, key: &str, name: &str) {
+    fn keep_tab(&mut self, key: &str, name: &str) {
+        self.tabs_chosen.insert((taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default(), key.to_string()), name.to_string());
         let Some((id, mut kept)) = taskproxy::shell_view::project_value(&self.app, PAGE_TABS) else { return };
         if !kept.is_object() {
             kept = json!({});
@@ -1870,6 +2243,21 @@ impl Pages {
     /// A code block, as the web page draws one: a bar with Copy (and Run for PowerShell) and its language, over the
     /// code, highlighted. A PowerShell block shows its values filled in and masked, as they'll run.
     fn code_ui(&mut self, ui: &mut Ui, language: &str, code: &str, before: &str, index: usize) {
+        // An HTTP request, sent from this computer
+        if language == "taskproxy-request" {
+            self.request_ui(ui, code, before, index);
+            return;
+        }
+        // A database query, run on one of the project's connections
+        if language == "taskproxy-query" {
+            self.query_ui(ui, code, before, index);
+            return;
+        }
+        // Who to tell, how, and the message drafted (a runbook's step, say)
+        if language == "taskproxy-tell" {
+            self.tell_ui(ui, code, index);
+            return;
+        }
         // A field for a page variable
         if language == "taskproxy-input" {
             self.input_ui(ui, code);
@@ -1889,7 +2277,16 @@ impl Pages {
             let url = settings.get("url").cloned().unwrap_or_default();
             let height = settings.get("height").and_then(|h| h.trim_end_matches("px").parse::<f32>().ok()).unwrap_or(480.0).clamp(160.0, 2000.0);
             let page = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
-            if crate::site_view::allowed(&url) {
+            if crate::site_view::allowed(&url) && !self.media.web_allowed() {
+                // (Not until the project shows what's on the web: loading it tells the site this computer's address,
+                // and its scripts could reach this computer's own servers and the network's)
+                ui.weak(&url);
+                let r = crate::widgets::button(ui, "Load Website", "secondary");
+                ui.tooltip(&r, "Show this project's websites, pictures and videos from the web. Loading one tells its server this computer's address.");
+                if r.clicked() {
+                    self.media.allow_web(true);
+                }
+            } else if crate::site_view::allowed(&url) {
                 let data = crate::site_view::data_name(&self.app);
                 self.sites.ui(ui, &format!("{page}#{index}#{url}"), &url, height, &data);
             } else {
@@ -1998,6 +2395,47 @@ mod tests {
         }
         let last = harness.get(Role::Paragraph, "Segment 79 of the long page.");
         assert!(last.rect.min.y >= 0.0 && last.rect.max.y <= 800.0, "scrolled to the last segment: {:?}", last.rect);
+    }
+
+    /// A search result on a long page scrolls its segment's words found into sight and marks them there, the segment
+    /// outlined for a moment (fading on the frames' clock, or kept while motion is reduced); an edit takes the marks
+    /// away.
+    #[test]
+    fn a_search_result_marks_what_it_found_in_sight_and_an_edit_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let pages = Rc::new(RefCell::new(Pages::new(app, Arc::new(|| {}))));
+        let mut segments: Vec<String> = (0..80).map(|n| format!("Segment {n} of the long page.\n\nWith a second line of words.")).collect();
+        segments[60] = String::from("Before the plan.\n\nThen the **rollout** starts here.");
+        pages.borrow_mut().show_for_test(segments.clone(), segments);
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 800.0));
+        harness.step();
+        pages.borrow_mut().show_found("p", 60, fabric_ui::widgets::Found::new("ROLLOUT", false));
+        for _ in 0..200 {
+            if pages.borrow().found.as_ref().is_some_and(|f| f.revealed) {
+                break;
+            }
+            harness.step();
+        }
+        let found = pages.borrow().found.clone().expect("still marked");
+        assert!(found.revealed, "scrolled to");
+        let at = found.drawn_at.expect("the words found are marked");
+        assert!(at.min.y >= 0.0 && at.max.y <= 800.0, "in sight: {at:?}");
+        let words = harness.get(Role::Paragraph, "Then the rollout starts here.").rect;
+        assert!(words.contains(at.center()), "{at:?} on {words:?}");
+        // Marked on, frame after frame, until an edit
+        harness.step();
+        assert!(pages.borrow().found.as_ref().is_some_and(|f| f.drawn_at.is_some()));
+        // The outline fades over its time, or stays while motion is reduced
+        let shown = found.shown_at.expect("shown");
+        assert_eq!(found.outline(shown, false), 1.0);
+        assert!((found.outline(shown + FOUND_OUTLINE_FADE / 2.0, false) - 0.5).abs() < 0.01);
+        assert_eq!(found.outline(shown + FOUND_OUTLINE_FADE + 1.0, false), 0.0);
+        assert_eq!(found.outline(shown + FOUND_OUTLINE_FADE + 1.0, true), 1.0);
+        pages.borrow_mut().changed_now();
+        assert!(pages.borrow().found.is_none(), "an edit takes the marks away");
     }
 
     /// A page draws its text and code at once, reading each segment's markdown once however often it's drawn, and
@@ -2260,13 +2698,13 @@ mod tests {
         let found = parts("Install the tools\n\n```pwsh\nnpm install\n```\nAfter.");
         assert_eq!(found, vec![
             Part::Prose(String::from("Install the tools")),
-            Part::Code { language: String::from("pwsh"), code: String::from("npm install"), before: String::from("Install the tools") },
+            Part::Code { language: String::from("pwsh"), code: String::from("npm install"), before: String::from("Install the tools"), title: String::new() },
             Part::Prose(String::from("After.")),
         ]);
         assert!(runs("pwsh") && runs("powershell") && !runs("rust"));
         // Web UI's titled block: its language before the colon, its title its name (it had no Run button before)
         let titled = parts("Words\n\n```pwsh:Deploy the site\nnpm run deploy\n```");
-        assert!(titled.iter().any(|p| matches!(p, Part::Code { language, before, .. } if language == "pwsh" && before == "Deploy the site")), "{titled:?}");
+        assert!(titled.iter().any(|p| matches!(p, Part::Code { language, before, title, .. } if language == "pwsh" && before == "Deploy the site" && title == "Deploy the site")), "{titled:?}");
         // Named as the web app names it: markdown and tags taken out
         let found = parts("### Start the **storefront**\n<b>now</b>\n\n```pwsh\nnpm run dev\n```");
         assert!(matches!(&found[1], Part::Code { before, .. } if before == "now"));
@@ -2534,6 +2972,36 @@ mod tests {
         assert!(harness.get(Role::Heading, "Run").rect.min.x <= text, "Run is its text alone");
     }
 
+    /// Two pages (in two panes) keeping their unsaved changes at once both keep them: each builds on what the other
+    /// sent, not on the project's value before it landed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_pages_keeping_drafts_at_once_keep_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let (mut a, mut b) = (Pages::new(app.clone(), Arc::new(|| {})), Pages::new(app.clone(), Arc::new(|| {})));
+        for (pages, id) in [(&mut a, "a"), (&mut b, "b")] {
+            pages.show_for_test(vec![String::from("Saved.")], vec![String::from("Changed.")]);
+            pages.loaded.as_mut().unwrap().id = id.to_string();
+        }
+        a.keep_draft();
+        b.keep_draft();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let kept = taskproxy::shell_view::project_value(&app, "_pageDrafts").map(|(_, v)| v).unwrap_or_default();
+                if kept["a"].is_object() && kept["b"].is_object() && SENT_DRAFTS.lock().unwrap().get(&a.open_project_id().unwrap()).is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both kept");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_is_read_edited_kept_as_a_draft_and_saved_in_the_page_format() {
         let dir = tempfile::tempdir().unwrap();
@@ -2633,7 +3101,7 @@ mod tests {
         assert_eq!(found, vec![
             Part::Prose(String::from("Look:")),
             Part::Media(crate::page_media::Media { alt: String::from("Shot"), path: String::from(".taskproxy/media/shot.png"), ..Default::default() }),
-            Part::Code { language: String::from("pwsh"), code: String::from("npm test"), before: String::from("Look:") },
+            Part::Code { language: String::from("pwsh"), code: String::from("npm test"), before: String::from("Look:"), title: String::new() },
         ]);
     }
 
@@ -2815,6 +3283,367 @@ mod tests {
         assert!(listed.contains(&String::from("Episode")) && listed.contains(&String::from("Stage")), "{listed:?}");
     }
 
+    /// A website block in a project not showing what's on the web asks for no web view, only its address and Load
+    /// Website; once that's clicked, the project's choice is on and the web view is asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_website_block_loads_only_once_the_project_shows_the_web() {
+        let segment = "```taskproxy-website\nurl: http://127.0.0.1:8080/admin\n```";
+        let (_dir, _root, app, pages, mut harness) = page_in_project(&[segment], &[segment]).await;
+        harness.step();
+        harness.get(Role::Button, "Load Website");
+        assert!(pages.borrow_mut().sites.take().0.is_empty(), "no web view before it's allowed");
+        harness.click(Role::Button, "Load Website").step();
+        until(&mut harness, || taskproxy::services::web_media::allowed(&app)).await;
+        until(&mut harness, || !pages.borrow_mut().sites.take().0.is_empty()).await;
+        assert!(harness.query(Role::Button, "Load Website").is_none());
+    }
+
+    /// A request block is sent from this computer, filled with the page's values, in a trusted project; its answer
+    /// shows under it, and a value it keeps becomes the page's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_block_is_sent_and_its_answer_shown_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path.clone() } })).unwrap()).await.unwrap();
+        let trust = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(trust).unwrap()).await.unwrap();
+        let played = taskproxy::os::play(&app);
+        let reply = taskproxy::os::HttpReply { status: 200, headers: vec![(String::from("content-type"), String::from("application/json"))], body: br#"{"name":"Widget"}"#.to_vec() };
+        played.reply("https://api.example.com/items/7", reply);
+        let segment = "```taskproxy-input\nvariable: Item\n```\n```taskproxy-request:Get item\n@save ItemName = name\nGET https://api.example.com/items/{Item}\n```";
+        let (pages, mut harness) = drawn_page(app.clone(), &[segment], &[segment]);
+        harness.focus(Role::TextInput, "Item");
+        harness.type_text("7");
+        harness.steps(2);
+        harness.click(Role::Button, "Send request: Get item").step();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !pages.borrow().values.contains_key("ItemName") {
+                harness.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("answered: {}", harness.tree().dump()));
+        harness.step();
+        assert_eq!(pages.borrow().values.get("ItemName").map(String::as_str), Some("Widget"));
+        assert!(harness.tree().dump().contains("200 OK · "), "{}", harness.tree().dump());
+        assert_eq!(played.sent()[0].url, "https://api.example.com/items/7");
+        let listed: Vec<String> = pages.borrow_mut().variables().into_iter().map(|(name, _)| name).collect();
+        assert!(listed.contains(&String::from("ItemName")), "{listed:?}");
+        // The JSON body as a tree, and Raw as it came
+        harness.get_label("name: \"Widget\"");
+        harness.click(Role::RadioButton, "Raw").steps(2);
+        assert!(harness.query(Role::Label, "name: \"Widget\"").is_none());
+        // Kept with the project: another page view (as after a restart) shows it without sending again
+        let started = std::time::Instant::now();
+        while taskproxy::shell_view::project_value(&app, requests::ANSWERS_KEY).is_none_or(|(_, v)| v.as_object().is_none_or(|m| m.is_empty())) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (_, mut again) = drawn_page(app.clone(), &[segment], &[segment]);
+        again.steps(2);
+        assert!(again.tree().dump().contains("200 OK · "), "{}", again.tree().dump());
+        assert_eq!(played.sent().len(), 1, "not sent again");
+    }
+
+    /// Import reads an API description in the project: each operation becomes a segment with a request block, saved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_api_description_is_imported_as_request_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join("api.yaml"), "openapi: 3.0.0\ninfo: { title: Shop, version: 2.0.0 }\nservers: [{ url: 'https://shop.example.com' }]\npaths:\n  /orders:\n    get: { summary: List orders }\n").unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let (pages, mut harness) = drawn_page(app, &["Intro."], &["Intro."]);
+        harness.click(Role::Button, "Import").steps(2);
+        harness.click(Role::RadioButton, "API Description").step();
+        let started = std::time::Instant::now();
+        while pages.borrow().bar.api_files.is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "listed");
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        harness.steps(2);
+        let import = harness.all(Role::Button).into_iter().rfind(|b| b.label == "Import").unwrap();
+        harness.click_at(import.rect.center()).step();
+        while !segments(&pages).iter().any(|s| s.contains("```taskproxy-request:List orders\nGET https://shop.example.com/orders")) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", segments(&pages));
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(segments(&pages)[0], "Intro.", "after what's there");
+        assert!(std::fs::read_to_string(root.join(".taskproxy/pages/p.md")).unwrap().contains("taskproxy-request:List orders"), "saved");
+    }
+
+    /// A request answered with a picture shows it, decoded off the window's thread.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_answered_with_a_picture_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path.clone() } })).unwrap()).await.unwrap();
+        let trust = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(trust).unwrap()).await.unwrap();
+        let played = taskproxy::os::play(&app);
+        let reply = taskproxy::os::HttpReply { status: 200, headers: vec![(String::from("content-type"), String::from("image/png"))], body: crate::shell::LOGO.to_vec() };
+        played.reply("https://api.example.com/logo", reply);
+        let segment = "```taskproxy-request:Logo\nGET https://api.example.com/logo\n```";
+        let (_pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        harness.click(Role::Button, "Send request: Logo").step();
+        let started = std::time::Instant::now();
+        while harness.query(Role::Image, "The answer's picture").is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A runbook page runs step by step: Start Runbook, a step done by hand and one by its script finishing, with
+    /// notes, and Finish Runbook keeps the run as a record with the project.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runbook_is_run_step_by_step_and_kept_as_a_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let steps = ["## Check the gateway\n\nLook at its status page.", "## Restart it\n\n```pwsh\nRestart-Service gateway\n```"];
+        let (pages, mut harness) = drawn_page(app, &steps, &steps);
+        pages.borrow_mut().loaded.as_mut().unwrap().now.fields.push((String::from("runbook"), String::from("true")));
+        pages.borrow_mut().loaded.as_mut().unwrap().now.title = String::from("Gateway down");
+        harness.step();
+        harness.click(Role::Button, "Start Runbook").step();
+        harness.click(Role::CheckBox, "Step 1 done").step();
+        harness.focus(Role::MultilineTextInput, "Notes for step 1");
+        harness.type_text("Status page was red.");
+        harness.step();
+        // The second step's script (the page's first code block, numbered from 1 as drawn) ran and finished
+        pages.borrow_mut().runbook_ran(1, "Repo: Gateway down: Restart");
+        pages.borrow_mut().receive(Incoming::RunEnded(String::from("Repo: Gateway down: Restart"), 0));
+        harness.step();
+        harness.get_label("2 of 2 steps done");
+        harness.click(Role::Button, "Finish Runbook").step();
+        let started = std::time::Instant::now();
+        let record = loop {
+            let found = std::fs::read_dir(root.join(".taskproxy/runbooks")).ok().and_then(|mut d| d.next()).and_then(|e| e.ok()).map(|e| std::fs::read_to_string(e.path()).unwrap());
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept");
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert!(record.contains("# Gateway down") && record.contains("2 of 2 steps done."), "{record}");
+        assert!(record.contains("Status page was red.") && record.contains("- Ran Repo: Gateway down: Restart: finished."), "{record}");
+        assert!(pages.borrow().runbook.is_none());
+    }
+
+    /// A runbook step's tell block drafts its message from the page's values, copies it as edited, and its step notes
+    /// who was told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tell_block_drafts_its_message_and_its_step_notes_who_was_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let played = taskproxy::os::play(&app);
+        let steps = ["## Tell the team\n\n```taskproxy-tell\nwho: Support\nhow: copy\nmessage: Version {VERSION} is out.\n```"];
+        let (pages, mut harness) = drawn_page(app, &steps, &steps);
+        {
+            let mut p = pages.borrow_mut();
+            let l = p.loaded.as_mut().unwrap();
+            l.now.fields.push((String::from("runbook"), String::from("true")));
+            l.now.fields.push((String::from("version"), String::from("2.3.0")));
+        }
+        harness.step();
+        harness.click(Role::Button, "Start Runbook").step();
+        harness.get(Role::MultilineTextInput, "Message to Support");
+        assert!(harness.tree().dump().contains("Version 2.3.0 is out."), "drafted: {}", harness.tree().dump());
+        // (Focusing selects the whole message: typed over, as edited)
+        harness.focus(Role::MultilineTextInput, "Message to Support");
+        harness.type_text("Version 2.3.0 is out. Thanks!");
+        harness.click(Role::Button, "Copy the Message").step();
+        let started = std::time::Instant::now();
+        while !pages.borrow().runbook.as_ref().is_some_and(|r| r.0.steps[0].notes.contains("Told Support (copy)")) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "noted: {:?}", pages.borrow().note);
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(played.clipboard(), Some(taskproxy::os::Clip::Text(String::from("Version 2.3.0 is out. Thanks!"))));
+    }
+
+    /// A page naming a file changed in git since the page was says so over the page, until closed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_naming_a_file_changed_since_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let commit = |time: i64| {
+            let sig = git2::Signature::new("Test", "test@example.com", &git2::Time::new(time, 0)).unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
+            index.write().unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            let parents: Vec<git2::Commit> = repo.head().ok().and_then(|h| h.peel_to_commit().ok()).into_iter().collect();
+            let parents: Vec<&git2::Commit> = parents.iter().collect();
+            repo.commit(Some("HEAD"), &sig, &sig, "x", &tree, &parents).unwrap();
+        };
+        std::fs::write(root.join("scripts/deploy.ps1"), "v1").unwrap();
+        std::fs::write(root.join(".taskproxy/pages/p.md"), "---\ntitle: \"Deploying\"\n---\n\nRun `scripts/deploy.ps1`.\n").unwrap();
+        commit(1_000);
+        std::fs::write(root.join("scripts/deploy.ps1"), "v2").unwrap();
+        commit(2_000);
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let (pages, mut harness) = drawn_page(app, &["Run `scripts/deploy.ps1`."], &["Run `scripts/deploy.ps1`."]);
+        let started = std::time::Instant::now();
+        while !harness.tree().dump().contains("This page names files changed since it last changed: scripts/deploy.ps1") {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(pages.borrow().stale_closed.is_empty());
+        // Suggest an Edit: what changed in it read, and Write with AI asked (here with no AI set up, which it says)
+        harness.click(Role::Button, "Suggest an Edit").step();
+        while pages.borrow().note.as_ref().is_none_or(|n| !n.0.contains("Set up an AI provider")) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", pages.borrow().note);
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(pages.borrow().bar.asking, None, "not kept: it would go without what changed");
+        // Still right: the page notes the day it was checked, a change of its own, so it isn't stale any more
+        harness.click(Role::Button, "It's Still Right").step();
+        let page_file = root.join(".taskproxy/pages/p.md");
+        while !std::fs::read_to_string(&page_file).unwrap_or_default().contains("checked:") {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "never saved");
+            harness.step();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(std::fs::read_to_string(&page_file).unwrap().contains("Run `scripts/deploy.ps1`."), "the page kept");
+        assert!(harness.query(Role::Button, "It's Still Right").is_none());
+        let stale = taskproxy::services::doc_staleness::stale_pages(&root);
+        assert!(stale.is_empty(), "{stale:?}");
+    }
+
+    /// In a protected environment, a request (as a script) asks first, naming it, and goes only once confirmed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_in_a_protected_environment_asks_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path.clone() } })).unwrap()).await.unwrap();
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        let patch = json!({ "id": id, "patch": { "set": { "_environments": [{ "name": "prod", "protected": true }], "_activeEnvironment": "prod" } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", Args::new(patch).unwrap()).await.unwrap();
+        let trust = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(trust).unwrap()).await.unwrap();
+        let played = taskproxy::os::play(&app);
+        played.reply("https://api.example.com/health", taskproxy::os::HttpReply { status: 204, ..Default::default() });
+        let segment = "```taskproxy-request:Health\nGET https://api.example.com/health\n```";
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        harness.click(Role::Button, "Send request: Health").steps(2);
+        harness.get(Role::AlertDialog, "Use prod?");
+        assert!(played.sent().is_empty(), "nothing sent before it's confirmed");
+        harness.click(Role::Button, "Yes, in prod").step();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while pages.borrow().requests.sent.values().all(|s| s.busy || s.answer.is_none()) {
+                harness.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("answered: {}", harness.tree().dump()));
+        assert_eq!(played.sent().len(), 1);
+        assert!(pages.borrow().requests.sent.values().any(|s| matches!(&s.answer, Some(Ok(a)) if a["status"] == 204)));
+    }
+
+    /// A project with a SQLite database and a connection to it, trusted, its environment `env` (protected or not).
+    async fn query_project(dir: &std::path::Path, protected: bool) -> (AppCtx, std::path::PathBuf) {
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.join("data")), crate::host::TestHost::default());
+        let root = dir.join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        rusqlite::Connection::open(root.join("shop.db")).unwrap().execute_batch("CREATE TABLE orders (id INTEGER, customer TEXT); INSERT INTO orders VALUES (1, 'sam'), (2, 'ana'), (3, 'sam');").unwrap();
+        std::fs::write(root.join(".taskproxy/databases.json"), json!({ "connections": [{ "id": "shop", "name": "Shop", "kind": "sqlite", "environments": { "*": { "file": "shop.db" } } }] }).to_string()).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path.clone() } })).unwrap()).await.unwrap();
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        let patch = json!({ "id": id, "patch": { "set": { "_environments": [{ "name": "prod", "protected": protected }], "_activeEnvironment": "prod" } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", Args::new(patch).unwrap()).await.unwrap();
+        let trust = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(trust).unwrap()).await.unwrap();
+        (app, root)
+    }
+
+    /// Steps the page until `done`.
+    async fn step_until(harness: &mut Harness<'static>, pages: &Rc<RefCell<Pages>>, what: &str, done: impl Fn(&Harness<'static>, &Pages) -> bool) {
+        let ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !done(harness, &pages.borrow()) {
+                harness.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(ok.is_ok(), "{what}: {}", harness.tree().dump());
+    }
+
+    /// A query block runs on its connection with the page's value as a parameter, its rows shown in a table that
+    /// sorts by a column, and the connection's tables listed beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_block_runs_and_shows_its_rows_in_a_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let segment = "```taskproxy-query:Sam's orders\nSELECT id, customer FROM orders WHERE customer = {CUSTOMER}\n```";
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        pages.borrow_mut().values.insert(String::from("CUSTOMER"), String::from("sam"));
+        harness.click(Role::Button, "Run query: Sam's orders").steps(2);
+        step_until(&mut harness, &pages, "ran", |h, _| h.query(Role::ColumnHeader, "customer").is_some()).await;
+        let tree = harness.tree().dump();
+        assert!(tree.contains("2 rows") && !tree.contains("ana"), "{tree}");
+        // Sorted down by id: 3 first
+        harness.click(Role::ColumnHeader, "id").step();
+        harness.click(Role::ColumnHeader, "id").steps(2);
+        let cells: Vec<String> = harness.all(Role::Cell).into_iter().map(|c| c.label).collect();
+        assert_eq!(cells.first().map(String::as_str), Some("3"), "{cells:?}");
+        harness.click(Role::Button, "Tables for Sam's orders").steps(2);
+        step_until(&mut harness, &pages, "tables", |h, _| h.tree().dump().contains("orders")  && h.query(Role::Button, "orders").is_some()).await;
+    }
+
+    /// A query that changes data asks first, and in a protected environment runs only once the environment's name is
+    /// typed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_asks_first_and_a_protected_environments_name_is_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, root) = query_project(dir.path(), true).await;
+        let segment = "```taskproxy-query:Clear\nDELETE FROM orders WHERE customer = 'ana'\n```";
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        harness.get_label("Changes data");
+        harness.click(Role::Button, "Run query: Clear").steps(2);
+        harness.pass_time(1.0).steps(2);
+        assert!(harness.get(Role::Button, "Run Change").disabled, "not until prod is typed");
+        harness.focus(Role::TextInput, "prod");
+        harness.type_text("prod");
+        harness.step();
+        harness.click(Role::Button, "Run Change").steps(2);
+        step_until(&mut harness, &pages, "changed", |h, _| h.tree().dump().contains("1 row changed")).await;
+        let left: i64 = rusqlite::Connection::open(root.join("shop.db")).unwrap().query_row("SELECT count(*) FROM orders", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 2);
+    }
+
     /// A file input lists the project's files its filter finds, and the one chosen is the page variable's value.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_input_offers_the_projects_files_its_filter_finds() {
@@ -2829,18 +3658,42 @@ mod tests {
         let segment = "```taskproxy-input\nvariable: Script\nkind: file\nfilter: *.ps1\n```";
         let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while harness.query(Role::ComboBox, "Script").is_none() {
+            while harness.query(Role::Button, "scripts/build.ps1").is_none() {
                 harness.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap_or_else(|_| panic!("the files listed: {}", harness.tree().dump()));
-        harness.click(Role::ComboBox, "Script").step();
-        harness.step();
-        assert!(harness.query(Role::ListBoxOption, "notes.md").is_none());
-        harness.click(Role::ListBoxOption, "scripts/build.ps1").step();
+        assert!(harness.query(Role::Button, "notes.md").is_none(), "only what the filter finds");
+        harness.click(Role::Button, "scripts/build.ps1").step();
         assert_eq!(pages.borrow().values.get("Script").map(String::as_str), Some("scripts/build.ps1"));
+    }
+
+    /// A tab clicked shows at once, before its choice is saved with the project (2026-12-09: it showed only once that
+    /// save had landed, so a click seemed to do nothing until then).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tab_clicked_shows_before_its_choice_is_saved() {
+        let segment = "<!-- tabs -->\n<!-- tab: First -->\nIn the first.\n<!-- tab: Second -->\nIn the second.\n<!-- /tabs -->";
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let (_pages, mut harness) = drawn_page(app.clone(), &[segment], &[segment]);
+        let shown = |h: &Harness<'static>, text: &str| h.tree().dump().contains(text);
+        assert!(shown(&harness, "In the first.") && !shown(&harness, "In the second."));
+        // (The saves wait behind this one until it's let go)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        harness.click(Role::Tab, "Second").step();
+        let at_once = shown(&harness, "In the second.") && !shown(&harness, "In the first.");
+        assert!(taskproxy::shell_view::project_value(&app, PAGE_TABS).is_none_or(|(_, v)| v.as_object().is_none_or(|o| o.is_empty())), "not saved yet");
+        release.send(()).unwrap();
+        assert!(at_once, "{}", harness.tree().dump());
     }
 
     /// Tabs in a page (`<!-- tabs -->` … `<!-- /tabs -->`): one shown at a time, opened on this computer's system,

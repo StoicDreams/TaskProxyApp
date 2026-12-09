@@ -223,6 +223,9 @@ fn is_input(event: &WindowEvent) -> bool {
     matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::Touch(_))
 }
 
+/// How long help's window rests after a move before, over the main window, it goes back into the page.
+const HELP_REST: std::time::Duration = std::time::Duration::from_millis(400);
+
 struct App {
     app: AppCtx,
     ui: Arc<dyn UiSender>,
@@ -238,6 +241,10 @@ struct App {
     help: Option<Surface>,
     help_next: Option<Instant>,
     help_pointer: Vec2,
+    /// Where the pointer was last seen over the main window (pixels), for help dragged out of it to open under it.
+    main_pointer: Option<winit::dpi::PhysicalPosition<f64>>,
+    /// When help's window last moved: once it rests over the main window, it goes back into the page there.
+    help_moved: Option<Instant>,
     start: Instant,
     closing: bool,
     /// The isolated web views native pages show (websites in pages, HTML previews), and what asks for a frame.
@@ -298,6 +305,20 @@ impl App {
         }
     }
 
+    /// Puts help back in the page when its window rests over the main window, at the place it rests (points from
+    /// the main window's corner).
+    fn attach_dropped_help(&mut self) {
+        let (Some(help), Some(main)) = (&self.help, &self.main) else { return };
+        let (Ok(h), Ok(m)) = (help.window.outer_position(), main.window.inner_position()) else { return };
+        let (hs, ms) = (help.window.outer_size(), main.window.inner_size());
+        let rect = |x: i32, y: i32, w: u32, h: u32| Rect::from_min_size(vec2(x as f32, y as f32), vec2(w as f32, h as f32));
+        if crate::shell::Shell::help_dropped_on(rect(h.x, h.y, hs.width, hs.height), rect(m.x, m.y, ms.width, ms.height)) {
+            let k = main.window.scale_factor() as f32;
+            self.shell.attach_help_at(vec2((h.x - m.x) as f32 / k, (h.y - m.y) as f32 / k));
+            main.window.request_redraw();
+        }
+    }
+
     /// Opens the detached Help window when the shell has help detached, and closes it when not: borderless, kept
     /// above other windows, sized as it was left.
     fn sync_help(&mut self, event_loop: &ActiveEventLoop) {
@@ -305,6 +326,15 @@ impl App {
             (true, false) => {
                 let (Some(gpu), Some(instance)) = (&self.gpu, &self.instance) else { return };
                 let size = self.shell.help_window_size;
+                // Dragged out of the main window: opened under the pointer, held where the panel was
+                let drag = self.shell.help_drag_out.take();
+                let under = match (drag, &self.main, self.main_pointer) {
+                    (Some(g), Some(main), Some(p)) => main.window.inner_position().ok().map(|at| {
+                        let k = main.window.scale_factor();
+                        winit::dpi::PhysicalPosition::new(at.x as f64 + p.x - g.x as f64 * k, at.y as f64 + p.y - g.y as f64 * k)
+                    }),
+                    _ => None,
+                };
                 let attributes = with_app_icon(
                     Window::default_attributes()
                         .with_title("Task Proxy Help")
@@ -312,7 +342,15 @@ impl App {
                         .with_window_level(WindowLevel::AlwaysOnTop)
                         .with_inner_size(LogicalSize::new(size.x as f64, size.y as f64)),
                 );
+                let attributes = match under {
+                    Some(at) => attributes.with_position(at),
+                    None => attributes,
+                };
                 let Ok(window) = event_loop.create_window(attributes).map(Arc::new) else { return };
+                // (The drag carried on by the system, the button still held)
+                if under.is_some() {
+                    let _ = window.drag_window();
+                }
                 let Ok(surface) = instance.create_surface(window.clone()) else { return };
                 window.request_redraw();
                 self.help = Some(Surface::new(gpu, window, surface));
@@ -369,6 +407,10 @@ impl App {
             }
             WindowEvent::CloseRequested => {
                 self.shell.close_help_window();
+                return;
+            }
+            WindowEvent::Moved(_) => {
+                self.help_moved = Some(Instant::now());
                 return;
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -623,6 +665,9 @@ impl ApplicationHandler<UiMessage> for App {
         if self.help.as_ref().is_some_and(|h| h.window.id() == id) {
             return self.help_event(event);
         }
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            self.main_pointer = Some(*position);
+        }
         // This computer is in use while its window has input, for the screen saver where the system can't say
         match &event {
             WindowEvent::Focused(focused) => {
@@ -704,6 +749,16 @@ impl ApplicationHandler<UiMessage> for App {
                 soonest = Some(soonest.map_or(due, |at| at.min(due)));
             }
         }
+        // Help's window resting over the main window after a move: back in the page, where it was let go
+        if let Some(moved) = self.help_moved {
+            let due = moved + HELP_REST;
+            if due <= now {
+                self.help_moved = None;
+                self.attach_dropped_help();
+            } else {
+                soonest = Some(soonest.map_or(due, |at| at.min(due)));
+            }
+        }
         for s in self.saver.iter_mut().flat_map(|s| s.surfaces.iter_mut()) {
             match s.next {
                 Some(due) if due <= now => {
@@ -780,6 +835,9 @@ pub fn run(
     shell.core.start();
     // (The tray icon shows the window and closes it through these)
     shell.window = Some(ui.clone());
+    // (Help dragged past the window's edge opens in a window of its own, where the system carries the drag on: this
+    // window runs on X11, Windows and macOS, never Wayland)
+    shell.help_drag_out_ok = true;
     // The screen saver: shown when asked, and asked by its watcher when this computer is idle
     crate::screen_saver::attach(ui.clone());
     crate::screen_saver::watch(app.clone());
@@ -798,6 +856,8 @@ pub fn run(
         help: None,
         help_next: None,
         help_pointer: vec2(0.0, 0.0),
+        main_pointer: None,
+        help_moved: None,
         start: Instant::now(),
         closing: false,
     };

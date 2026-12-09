@@ -250,8 +250,8 @@ pub const AI_REPLIES: &[(&str, &str)] = &[
 ];
 
 /// AI set up for the loops that show it: providers named as the web demo's (Ollama, Claude Code) whose command only
-/// prints the answer kept in `answers` for the model asked, after a moment as a model takes (nothing reaches a real
-/// provider); every integration on, each with its model.
+/// prints the answer for the model asked, after a moment as a model takes, run by the PowerShell `play_ai` plays
+/// (nothing reaches a real provider); every integration on, each with its model.
 pub fn ai_settings(answers: &str) -> (serde_json::Value, serde_json::Value) {
     let command = format!("Start-Sleep -Milliseconds 1800; Get-Content -Raw -LiteralPath (Join-Path '{answers}' ($env:TASKPROXY_AI_MODEL + '.md'))");
     let providers = serde_json::json!({ "providers": [
@@ -268,6 +268,26 @@ pub fn ai_settings(answers: &str) -> (serde_json::Value, serde_json::Value) {
         },
     });
     (providers, app_data)
+}
+
+/// Plays the PowerShell `ai_settings`' command runs in, for `app`: after a moment, as a model takes, it prints
+/// `AI_REPLIES`' answer for the model asked (`TASKPROXY_AI_MODEL`), so nothing runs or reaches a real provider.
+pub fn play_ai(app: &taskproxy::app::AppCtx) {
+    taskproxy::os::play(app).pwsh(|mut call| {
+        let model = call.var("TASKPROXY_AI_MODEL").unwrap_or_default().to_string();
+        let Some((_, answer)) = AI_REPLIES.iter().find(|(asked, _)| *asked == model) else {
+            call.eprint(&format!("No answer for {model}"));
+            return 1;
+        };
+        for _ in 0..36 {
+            if call.killed() {
+                return 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        call.print(answer);
+        0
+    });
 }
 
 /// The navigation, as `.taskproxy/Navigation.json` holds it.
@@ -510,7 +530,7 @@ fn plugin_screens(id: &str, names: &[&'static str]) -> Result<std::collections::
 
 /// The branch checked out in the open project.
 fn open_branch(app: &taskproxy::app::AppCtx) -> String {
-    let path = taskproxy::shell_view::open_project(app).map(|p| p.path).unwrap_or_default();
+    let path = taskproxy::shell_view::open_project_path(app).unwrap_or_default();
     crate::repo_setup::current_branch(Path::new(&path)).unwrap_or_default()
 }
 
@@ -662,6 +682,184 @@ pub fn show_github(app: &taskproxy::app::AppCtx) -> Result<(), String> {
     show_plugin(app, manifest, render, action, cards)
 }
 
+/// The TeamDynamix tickets the `commit-ticket` loop lists: `(id, title)`, referenced as `TDX#id` (made up).
+pub const TDX_TICKETS: [(u64, &str); 3] = [
+    (48213, "Cart total leaves out item quantities"),
+    (48190, "A large discount code makes the cart total negative"),
+    (48177, "Add a Deals link to the storefront's menu"),
+];
+
+/// The TeamDynamix plugin shown in `app` (its manifest from TaskProxyPlugins), answering in place of running it:
+/// `TDX_TICKETS` as the user's open tickets, the statuses a ticket can move to, and a commit's note or time logged
+/// taken as done. Nothing reaches a TeamDynamix server.
+pub fn show_teamdynamix(app: &taskproxy::app::AppCtx) -> Result<(), String> {
+    let manifest = plugin_file("teamdynamix", "plugin.json")?;
+    let render = |_: &str, _: &str, _: &serde_json::Value| serde_json::Value::Null;
+    let action = |_: &str, request: &serde_json::Value| {
+        if let Some(input) = request.get("tickets") {
+            let search = input["search"].as_str().unwrap_or_default().to_lowercase();
+            let listed: Vec<serde_json::Value> = TDX_TICKETS
+                .iter()
+                .filter(|(id, title)| search.is_empty() || title.to_lowercase().contains(&search) || id.to_string().contains(&search))
+                .map(|(id, title)| serde_json::json!({ "key": id.to_string(), "title": title, "url": format!("https://acme.teamdynamix.test/TDNext/Apps/42/Tickets/TicketDet?TicketID={id}"), "reference": format!("TDX#{id}") }))
+                .collect();
+            return serde_json::Value::Array(listed);
+        }
+        if request.get("ticketMoves").is_some() {
+            return serde_json::json!([{ "id": "in-process", "name": "In Process" }, { "id": "resolved", "name": "Resolved" }, { "id": "closed", "name": "Closed" }]);
+        }
+        serde_json::json!({})
+    };
+    show_plugin(app, manifest, render, action, |_| Vec::new())
+}
+
+/// Where the demo's ColdFusion server keeps its logs, as the `logs-*` loops' sources name them.
+pub const CF_LOGS: &str = "/opt/coldfusion/cfusion/logs";
+
+/// ColdFusion's application and mailsent logs for the last week up to `now` (local time), as the server writes
+/// them: `(application.log, mailsent.log)`. Made up, the same each time for the same `now`.
+pub fn coldfusion_logs(now: chrono::NaiveDateTime) -> (String, String) {
+    const HEADER: &str = "\"Severity\",\"ThreadID\",\"Date\",\"Time\",\"Application\",\"Message\"\n";
+    let line = |level: &str, thread: &str, at: chrono::NaiveDateTime, app: &str, message: &str| {
+        format!("\"{level}\",\"{thread}\",\"{}\",\"{}\",\"{app}\",\"{message}\"\n", at.format("%m/%d/%y"), at.format("%H:%M:%S"))
+    };
+    let people = ["dana.ortiz@acme.test", "lee.park@acme.test", "sam.rivera@acme.test", "pat.nguyen@acme.test", "jo.kim@acme.test"];
+    let subjects = ["Your request was received", "Scholarship application received", "Event sign-up confirmed", "Password reset"];
+    let (mut application, mut mail) = (String::from(HEADER), String::from(HEADER));
+    // Every 47 minutes for a week, oldest first: forms submitted and mailed, with a contact form failing on
+    // uploads now and then (more in the last day), and a slow query or two
+    let steps = 7 * 24 * 60 / 47;
+    for i in 0..steps {
+        let at = now - chrono::Duration::minutes(47 * (steps - i) as i64);
+        let thread = format!("ajp-nio-8016-exec-{}", i % 9 + 1);
+        let who = people[i % people.len()];
+        match i % 11 {
+            0 | 5 => application.push_str(&line("Error", &thread, at, "FORMS", "Element FILEUPLOAD is undefined in FORM. The specific sequence of files included or processed is: /var/www/forms/contact.cfm, line: 42 ")),
+            3 => application.push_str(&line("Warning", &thread, at, "FORMS", "Query getSubmissions took 4210 ms. The specific sequence of files included or processed is: /var/www/admin/reports.cfm, line: 88 ")),
+            _ => application.push_str(&line("Information", &thread, at, "FORMS", &format!("Form submitted: contact by {who}"))),
+        }
+        if i % 3 == 0 {
+            let subject = subjects[i % subjects.len()];
+            mail.push_str(&line("Information", "scheduler-2", at + chrono::Duration::seconds(4), "", &format!("Mail: '{subject}' From:'forms@acme.test' To:'{who}' was successfully sent using mail.acme.test")));
+        }
+    }
+    (application, mail)
+}
+
+/// The log sources the `logs-*` loops read: the server's application and mailsent logs over SSH, indexed with
+/// ColdFusion's format, as `.taskproxy/logs/sources.json` keeps them.
+pub fn log_sources() -> serde_json::Value {
+    let source = |id: &str, name: &str, file: &str| serde_json::json!({ "id": id, "name": name, "kind": "ssh", "path": format!("{CF_LOGS}/{file}"), "host": "forms1.acme.test", "user": "deploy", "format": "coldfusion", "index": true });
+    serde_json::json!({
+        "sources": [source("application", "forms1: application.log", "application.log"), source("mailsent", "forms1: mailsent.log", "mailsent.log")],
+        "filters": [{ "name": "Upload errors", "text": "FILEUPLOAD", "level": "error" }],
+    })
+}
+
+/// Plays the demo's ColdFusion server for `app`'s `ssh`, so nothing reaches a server: `tail -n` gives a log's last
+/// lines then a new entry now and then while it's followed, and `tail -c +N` its whole file from byte N, as the
+/// index reads it.
+pub fn play_log_server(app: &taskproxy::app::AppCtx) {
+    let now = crate::clock::now().naive_local();
+    let (application, mail) = coldfusion_logs(now);
+    let played = taskproxy::os::play(app);
+    played.program("ssh", move |mut call| {
+        let command = call.args.last().cloned().unwrap_or_default();
+        let text = if command.contains("mailsent.log") { mail.clone() } else { application.clone() };
+        if let Some(from) = command.strip_prefix("tail -c +").and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse::<usize>().ok()) {
+            call.print(text.get(from.saturating_sub(1)..).unwrap_or_default());
+            // (Following on, as `tail -F` does, until the index stops)
+            call.wait_until_ended();
+        } else {
+            let lines: Vec<&str> = text.lines().collect();
+            call.print(&lines[lines.len().saturating_sub(60)..].join("\n"));
+            call.print("\n");
+            // (New entries as the server writes them, while it's followed)
+            let mut n = 0;
+            while !call.killed() && n < 40 {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let at = crate::clock::now().naive_local();
+                let entry = if n % 4 == 2 {
+                    format!("\"Error\",\"ajp-nio-8016-exec-3\",\"{}\",\"{}\",\"FORMS\",\"Element FILEUPLOAD is undefined in FORM. The specific sequence of files included or processed is: /var/www/forms/contact.cfm, line: 42 \"\n", at.format("%m/%d/%y"), at.format("%H:%M:%S"))
+                } else {
+                    format!("\"Information\",\"ajp-nio-8016-exec-{}\",\"{}\",\"{}\",\"FORMS\",\"Form submitted: contact by jo.kim@acme.test\"\n", n % 9 + 1, at.format("%m/%d/%y"), at.format("%H:%M:%S"))
+                };
+                call.print(&entry);
+                n += 1;
+            }
+            call.wait_until_ended();
+        }
+        0
+    });
+}
+
+/// A runbook the team follows when the forms server's mail stops, as the `runbook` loop starts it.
+pub const RUNBOOK: &str = "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f05";
+
+pub const RUNBOOK_PAGE: &str = r#"---
+title: "Mail Stopped Sending"
+subtitle: "When form emails stop going out"
+runbook: true
+---
+
+## Check the mail log
+
+Open **Logs**, choose **forms1: mailsent.log**, and look for the last mail sent.
+
+<!-- segment -->
+
+## Restart the mail spool
+
+Restart ColdFusion's mail spool on the server, which sends what was waiting:
+
+```pwsh
+ssh deploy@forms1.acme.test 'sudo systemctl restart cf-mail-spool'
+```
+
+<!-- segment -->
+
+## Tell the help desk
+
+Note the time in the ticket, and tell the help desk mail is going out again.
+"#;
+
+/// The demo project's Tasks: a feature, problems with their solutions (one problem's all done, ready to publish as a
+/// story), and a task, made with the item store into the project's `.taskproxy/data/`, as Task Proxy keeps them.
+pub fn make_tasks(root: &Path) -> Result<(), String> {
+    use taskproxy::services::tasks::items::{Kind, Status, Store};
+    const NOW: &str = "2026-12-08T09:00:00Z";
+    let mut store = Store::open(root.join(taskproxy::services::tasks::DATA_DIR)).map_err(|err| err.to_string())?;
+    let mut add = |kind: Kind, name: &str, tags: &[String], status: Option<Status>, fields: &[(&str, &str)]| -> Result<String, String> {
+        let mut item = store.new_item(kind, name, tags, NOW);
+        item.set_status(status);
+        for (field, text) in fields {
+            item.set_field(field, text);
+        }
+        let tag = item.own_tag();
+        store.save(item).map_err(|err| err.to_string())?;
+        Ok(tag)
+    };
+    // As the flow has it: a problem (no status), solutions proposed for it, one chosen and the rest cancelled, and
+    // tasks for the work on the one chosen
+    let rounding = add(Kind::Problem, "Cart total rounds the wrong way", &[], None, &[
+        ("Summary", "A cart of three items at $0.10 each shows a total of $0.31."),
+        ("Who", "Customers buying several cheap items, mostly on the sale page."),
+        ("How", "1. Add three $0.10 stickers to the cart.\n2. Open the cart: the total reads $0.31."),
+    ])?;
+    add(Kind::Solution, "Add up the cart in cents", std::slice::from_ref(&rounding), Some(Status::Done), &[("Summary", "Prices are kept and added as whole cents, and shown as dollars only at the end."), ("Testing", "A cart of three $0.10 items totals $0.30.")])?;
+    add(Kind::Solution, "Round each line before adding", &[rounding], Some(Status::Cancelled), &[("Summary", "Rounding each line still drifts with quantities; adding in cents replaced it.")])?;
+    let discounts = add(Kind::Problem, "Discount codes can't be stacked", &[], None, &[("Summary", "A customer with a sale code and a loyalty code can only use one.")])?;
+    let in_order = add(Kind::Solution, "Apply codes in order, never below zero", std::slice::from_ref(&discounts), Some(Status::InProgress), &[("Summary", "Each code applies to what the one before left.")])?;
+    add(Kind::Task, "Sort codes by when they apply", std::slice::from_ref(&in_order), Some(Status::Done), &[("Summary", "Sale codes first, then loyalty codes.")])?;
+    add(Kind::Task, "Stop the total at zero", &[in_order], Some(Status::Planned), &[("Summary", "A code worth more than what's left takes it to zero, never below.")])?;
+    let search = add(Kind::Problem, "Search misses product codes", &[String::from("bug")], None, &[("Summary", "Searching SKU-1042 finds nothing, though the product exists.")])?;
+    add(Kind::Solution, "Index product codes as words", &[search], Some(Status::Concept), &[("Summary", "Codes are split at their dashes and kept whole, so SKU-1042 and 1042 both find it.")])?;
+    let certificate = add(Kind::Problem, "Staging goes down when its certificate runs out", &[], None, &[("Summary", "Testers see a certificate warning, then nothing, once a year.")])?;
+    let renew = add(Kind::Solution, "Renew it a month before it runs out", std::slice::from_ref(&certificate), Some(Status::Planned), &[("Summary", "A reminder a month ahead, and the renewal scripted.")])?;
+    add(Kind::Task, "Renew the staging certificate", &[String::from("blocked"), renew], Some(Status::Planned), &[("Summary", "It runs out on the 20th.")])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,6 +874,19 @@ mod tests {
         assert_eq!(list["rows"][1]["cells"][0], pill("18", &["docs"]));
         toggle_label(&mut list, "12", "bug");
         assert_eq!(list["rows"][0]["cells"][0], pill("12", &["enhancement"]));
+    }
+
+    #[test]
+    fn the_demo_tasks_have_a_problem_ready_to_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        make_tasks(dir.path()).unwrap();
+        let store = taskproxy::services::tasks::items::Store::open(dir.path().join(taskproxy::services::tasks::DATA_DIR)).unwrap();
+        assert_eq!(store.len(), 12);
+        // As the flow has it: no problem carries a status, and every task is work on a solution or a feature
+        assert!(store.of_kind(taskproxy::services::tasks::items::Kind::Problem).iter().all(|p| p.status().is_none()));
+        let problem = store.items().into_iter().find(|i| i.name == "Cart total rounds the wrong way").unwrap().id.clone();
+        assert!(store.publishable(&problem));
+        assert_eq!(store.solutions_of(&problem).len(), 2);
     }
 
     #[test]
@@ -703,3 +914,4 @@ mod tests {
         assert!(config.contains("url = https://github.com/acme/storefront.git"), "{config}");
     }
 }
+

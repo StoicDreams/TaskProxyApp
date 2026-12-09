@@ -272,8 +272,8 @@ impl PageMedia {
         wake();
     }
 
-    /// Whether the open project shows pictures and videos from the web.
-    fn web_allowed(&self) -> bool {
+    /// Whether the open project shows pictures, videos and websites from the web.
+    pub fn web_allowed(&self) -> bool {
         web_media::allowed(&self.app)
     }
 

@@ -4,10 +4,9 @@
 //! (changes not saved: `{text, saved, hash}` by path), so the two apps hand a project's files between them.
 
 use fabric_ui::widgets::code_editor::{CodeEditor, EditorEvent, Selection as Caret};
-use fabric_ui::widgets::TabBarOptions;
 use fabric_ui::{Direction, Rect, Ui, vec2};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use taskproxy::app::AppCtx;
@@ -19,6 +18,8 @@ mod ai_write;
 mod assist;
 #[path = "files_find.rs"]
 mod find;
+#[path = "files_panes.rs"]
+mod panes;
 #[path = "files_markdown.rs"]
 pub mod markdown;
 #[path = "files_media.rs"]
@@ -33,9 +34,7 @@ use ai_write::AiModel;
 
 /// How long typing pauses before drafts are kept in the project's data, as the web Files waits.
 const DRAFT_DELAY: Duration = Duration::from_millis(400);
-/// How long typing in Search pauses before it searches.
-const SEARCH_DELAY: Duration = Duration::from_millis(300);
-/// The side pane's width: the tree or the search.
+/// The side pane's width: the tree.
 const SIDE_W: f32 = 280.0;
 /// Text this large or larger is shown read-only, as the web editor does.
 const READ_ONLY_AT: usize = 5 * 1024 * 1024;
@@ -74,18 +73,6 @@ pub struct Tab {
     drawing: Option<preview::Drawing>,
 }
 
-/// A match the search found.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Found {
-    pub path: String,
-    pub line: usize,
-    pub ch: usize,
-    pub end_ch: usize,
-    pub before: String,
-    pub text: String,
-    pub after: String,
-}
-
 /// A range in a file, in UTF-16 units as the services count, as a match, a definition or a diagnostic has.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
@@ -113,6 +100,26 @@ impl Place {
             text: value["message"].as_str().unwrap_or_default().to_string(),
         }
     }
+}
+
+/// The most places a search result marks in its file.
+const MOST_FOUND_MARKS: usize = 2000;
+
+/// Where `found` is in `lines`, the match `chosen` first (so it's the one scrolled to), at most `MOST_FOUND_MARKS`.
+pub fn found_marks(lines: &[String], found: &fabric_ui::widgets::Found, chosen: (fabric_ui::widgets::code_editor::Pos, fabric_ui::widgets::code_editor::Pos)) -> Vec<(fabric_ui::widgets::code_editor::Pos, fabric_ui::widgets::code_editor::Pos)> {
+    let mut marks = vec![chosen];
+    for (n, line) in lines.iter().enumerate() {
+        for r in found.ranges_in(line) {
+            if marks.len() >= MOST_FOUND_MARKS {
+                return marks;
+            }
+            let place = (fabric_ui::widgets::code_editor::Pos { line: n, ch: r.start }, fabric_ui::widgets::code_editor::Pos { line: n, ch: r.end });
+            if place != chosen {
+                marks.push(place);
+            }
+        }
+    }
+    marks
 }
 
 /// A file or folder being dragged to another folder in the tree.
@@ -156,11 +163,6 @@ enum Incoming {
         from: usize,
         lines: Vec<Vec<(u32, u16)>>,
     },
-    Searched {
-        query: String,
-        found: Vec<Found>,
-        truncated: bool,
-    },
     /// A file action went through: the folders whose listing changed.
     Changed {
         note: String,
@@ -197,6 +199,8 @@ enum Incoming {
         path: String,
         reason: String,
     },
+    /// A script refused in a protected environment: its `run_script` request, asked about, then sent confirmed.
+    Protected(Value, String),
     /// A file's language server: running with its features, or why not.
     Lsp {
         path: String,
@@ -287,7 +291,6 @@ enum Highlight {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side {
     Tree,
-    Search,
     /// The language servers' errors and warnings, in every file.
     Problems,
     /// Where a symbol is used, as Find References found.
@@ -371,6 +374,13 @@ pub struct Files {
     tree_focus: Option<usize>,
     /// The editor's find, go to line and symbols bar, and its shortcuts' state.
     pub find: find::Find,
+    /// The file panel's panes (split views), and the route of the one with focus.
+    pub panes: panes::Node,
+    pub focus: Vec<u8>,
+    /// A file shown in two panes has one editor and a view of it for each (its carets and scrolling): the views put
+    /// aside by pane route and path, and the pane whose view each file's editor shows now.
+    views: HashMap<(Vec<u8>, String), fabric_ui::widgets::EditorView>,
+    view_holder: HashMap<String, Vec<u8>>,
     /// The window's focus count last seen (`FOCUSED`; MAX before the first look).
     focus_seen: u64,
     pub hide_ignored: bool,
@@ -386,14 +396,9 @@ pub struct Files {
     pub chosen: Option<String>,
     pub action: Option<Action>,
     pub name: String,
-    pub query: String,
-    pub case_sensitive: bool,
-    pub whole_word: bool,
-    pub regex: bool,
-    pub found: Vec<Found>,
-    pub truncated: bool,
-    searched: String,
-    query_changed: Option<Instant>,
+    /// Search asked for from here (its button, or the editor's selection with the shortcut): the text to search, for
+    /// the shell's Search to open with All Files.
+    pub open_search: Option<String>,
     /// Drafts of files not open, kept as the project has them.
     drafts: Map<String, Value>,
     /// When the drafts and open tabs last changed, to keep them once typing pauses.
@@ -401,6 +406,8 @@ pub struct Files {
     pub note: Option<String>,
     /// A search match to choose in its file once the file is open.
     pending_place: Option<Place>,
+    /// What that search match found, marked in its file (the match first, every other place it is too).
+    pending_found: Option<fabric_ui::widgets::Found>,
     /// The file `_explorer` last named as shown, to tell when another screen chose one, as the Git Controller's
     /// Open in Files does.
     seen_active: String,
@@ -414,6 +421,8 @@ pub struct Files {
     pub started: Option<String>,
     /// A script that can't run until the project is trusted, which the user is asked to do.
     pub trust: Option<String>,
+    /// A script run waiting for the protected environment's question.
+    pub confirm: crate::protect::Confirm<Value>,
     /// A script to run once the project is trusted.
     run_after_trust: Option<String>,
     /// The open project's files' errors and warnings, by path, as the language servers said them, each with its
@@ -454,6 +463,28 @@ fn join(dir: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{dir}/{name}")
+    }
+}
+
+#[cfg(test)]
+impl Files {
+    /// A tab with `text` in its editor, as an opened file has, for tests.
+    pub(crate) fn open_tab_for_test(&mut self, path: &str, text: &str) {
+        self.tabs.push(Tab {
+            path: path.to_string(),
+            editor: Some(CodeEditor::new(text)),
+            saved: text.to_string(),
+            hash: String::new(),
+            eol: String::from("lf"),
+            dirty: false,
+            not_text: None,
+            conflict: false,
+            lsp: None,
+            highlighting: false,
+            image: None,
+            previewing: false,
+            drawing: None,
+        });
     }
 }
 
@@ -601,6 +632,10 @@ impl Files {
             tree_rows: Vec::new(),
             tree_focus: None,
             find: find::Find::default(),
+            panes: panes::Node::default(),
+            focus: Vec::new(),
+            views: HashMap::new(),
+            view_holder: HashMap::new(),
             focus_seen: u64::MAX,
             hide_ignored: false,
             filter: String::new(),
@@ -613,24 +648,19 @@ impl Files {
             chosen: None,
             action: None,
             name: String::new(),
-            query: String::new(),
-            case_sensitive: false,
-            whole_word: false,
-            regex: false,
-            found: Vec::new(),
-            truncated: false,
-            searched: String::new(),
-            query_changed: None,
+            open_search: None,
             drafts: Map::new(),
             unsynced: None,
             note: None,
             pending_place: None,
+            pending_found: None,
             seen_active: String::new(),
             params: Map::new(),
             full_path: false,
             run_after_save: None,
             started: None,
             trust: None,
+            confirm: crate::protect::Confirm::default(),
             run_after_trust: None,
             problems: BTreeMap::new(),
             references: Vec::new(),
@@ -738,7 +768,7 @@ impl Files {
     pub fn terminal_here(&mut self, folder: &str) {
         let name = format!("Terminal: {}", if folder.is_empty() { "." } else { folder });
         let folder = if folder.is_empty() { "." } else { folder };
-        let script = format!("$ErrorActionPreference = 'Stop'\nSet-Location -LiteralPath '{}'\n$Host.EnterNestedPrompt()", folder.replace('\'', "''"));
+        let script = format!("$ErrorActionPreference = 'Stop'\nSet-Location -LiteralPath {}\n$Host.EnterNestedPrompt()", taskproxy::common::powershell_quoted(folder));
         let request = json!({ "terminalId": name, "scriptContent": script, "args": [], "inSeparateWindow": false, "queue": false, "isPageScript": false });
         let path = name.clone();
         self.call("run_script", request, move |result| match result {
@@ -788,6 +818,14 @@ impl Files {
         }
         if ui.menu_item("Open Terminal Here").clicked() {
             self.terminal_here(&folder);
+        }
+        // (For a team that works in VS Code: the project there, at this file)
+        if !crate::remote_screens::is_remote() && ui.menu_item("Open in VS Code").clicked() {
+            let args = if dir { json!({ "tool": "vscode" }) } else { json!({ "tool": "vscode", "file": path }) };
+            self.call("open_in_tool", args, |result| match result {
+                Ok(_) => Incoming::Wake,
+                Err(err) => Incoming::Failed(err),
+            });
         }
     }
 
@@ -878,6 +916,7 @@ impl Files {
         self.read_marks();
         let active = explorer["active"].as_str().unwrap_or_default().to_string();
         self.seen_active = active.clone();
+        self.restore_panes(&explorer["panes"]);
         for path in explorer["open"]
             .as_array()
             .into_iter()
@@ -1002,7 +1041,7 @@ impl Files {
         })
     }
 
-    /// Switches word wrap for every editor (Alt+Z), in the web Files too.
+    /// Switches word wrap for every editor (`files.wordWrap`, Alt+Z unless rebound), in the web Files too.
     pub fn toggle_wrap(&mut self) {
         let on = !self.wrap();
         self.wrap_switched = Some(on);
@@ -1135,16 +1174,6 @@ impl Files {
                     }
                 }
             }
-            Incoming::Searched {
-                query,
-                found,
-                truncated,
-            } => {
-                if query == self.query {
-                    self.found = found;
-                    self.truncated = truncated;
-                }
-            }
             Incoming::Changed { note, dirs } => {
                 self.note = Some(note);
                 if let Some(path) = self.run_after_trust.take() {
@@ -1266,6 +1295,7 @@ impl Files {
                 self.note = Some(reason);
                 self.trust = Some(path);
             }
+            Incoming::Protected(request, env) => self.confirm.pending = Some((request, env)),
             Incoming::AiModels(result) => self.ai_models_read(result),
             Incoming::WrapSaved => self.wrap_switched = None,
             Incoming::Help { path, at, help } => self.show_help(&path, at, help),
@@ -1364,6 +1394,13 @@ impl Files {
         let args = crate::script::args(&crate::script::params(&tab.saved), &values);
         let path = path.to_string();
         let request = json!({ "terminalId": path, "scriptContent": tab.saved, "args": args, "inSeparateWindow": crate::terminals::switch_on(&self.app, "app-script-separate-window"), "queue": crate::terminals::switch_on(&self.app, "app-script-queue"), "isPageScript": false });
+        self.send_run(request);
+    }
+
+    /// Sends a script's run; one refused in a protected environment is asked about, then sent confirmed.
+    fn send_run(&mut self, request: Value) {
+        let path = request["terminalId"].as_str().unwrap_or_default().to_string();
+        let (sent, app) = (request.clone(), self.app.clone());
         self.call("run_script", request, move |result| match result {
             Ok(started) => Incoming::Started {
                 queued: started["result"].as_str() == Some("Queued"),
@@ -1371,6 +1408,9 @@ impl Files {
             },
             Err(err) if err.contains("before running its scripts") => {
                 Incoming::NeedsTrust { path, reason: err }
+            }
+            Err(err) if err.starts_with(taskproxy::shell_view::PROTECTED) => {
+                Incoming::Protected(sent, taskproxy::shell_view::protected_environment(&app).unwrap_or_default())
             }
             Err(err) => Incoming::Failed(err),
         });
@@ -1490,6 +1530,7 @@ impl Files {
             "active": active,
             "expanded": self.expanded.iter().cloned().collect::<Vec<_>>(),
             "params": self.params,
+            "panes": self.panes,
         });
         let patch = json!({ "set": { "_explorer": explorer, "_fileDrafts": drafts } });
         self.call(
@@ -1499,70 +1540,31 @@ impl Files {
         );
     }
 
-    fn search(&mut self) {
-        let Some(changed) = self.query_changed else {
-            return;
-        };
-        if changed.elapsed() < SEARCH_DELAY {
-            return;
-        }
-        self.query_changed = None;
-        let query = self.query.clone();
-        let key = format!(
-            "{query}|{}|{}|{}",
-            self.case_sensitive, self.whole_word, self.regex
-        );
-        if query.trim().is_empty() {
-            self.found.clear();
-            self.searched = key;
-            return;
-        }
-        if key == self.searched {
-            return;
-        }
-        self.searched = key;
-        let args = json!({ "query": query, "caseSensitive": self.case_sensitive, "regex": self.regex, "wholeWord": self.whole_word });
-        self.call("explorer_search", args, move |result| match result {
-            Ok(value) => Incoming::Searched {
-                query,
-                truncated: value["truncated"].as_bool().unwrap_or(false),
-                found: value["matches"]
-                    .as_array()
-                    .map(|list| {
-                        list.iter()
-                            .map(|found| Found {
-                                path: found["path"].as_str().unwrap_or_default().into(),
-                                line: found["line"].as_u64().unwrap_or(0) as usize,
-                                ch: found["ch"].as_u64().unwrap_or(0) as usize,
-                                end_ch: found["endCh"].as_u64().unwrap_or(0) as usize,
-                                before: found["before"].as_str().unwrap_or_default().into(),
-                                text: found["text"].as_str().unwrap_or_default().into(),
-                                after: found["after"].as_str().unwrap_or_default().into(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            },
-            Err(err) => Incoming::Failed(err),
-        });
-    }
-
-    /// Opens a match's file with the match chosen.
-    pub fn go_to(&mut self, found: &Found) {
-        self.go_to_place(Place {
-            path: found.path.clone(),
-            line: found.line,
-            ch: found.ch,
-            end_line: found.line,
-            end_ch: found.end_ch,
-            text: found.text.clone(),
-        });
-    }
-
     /// Opens a place's file with the place chosen.
     pub fn go_to_place(&mut self, place: Place) {
         self.open(&place.path);
+        self.pending_found = None;
         self.pending_place = Some(place);
+    }
+
+    /// Opens a search result: `place` chosen in its file, as `go_to_place` does, and what it `found` marked there (the
+    /// match first, scrolled to, and every other place in the file it is), until the file is edited, Escape, or
+    /// another result.
+    pub fn go_to_found(&mut self, place: Place, found: fabric_ui::widgets::Found) {
+        self.go_to_place(place);
+        self.pending_found = Some(found);
+    }
+
+    /// Whether an open file marks what a search result found.
+    pub fn has_found(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.editor.as_ref().is_some_and(|e| !e.marks().is_empty()))
+    }
+
+    /// Takes away every open file's search marks.
+    pub fn clear_found(&mut self) {
+        for editor in self.tabs.iter_mut().filter_map(|tab| tab.editor.as_mut()) {
+            editor.clear_marks();
+        }
     }
 
     /// Where the caret is in the file shown, as a place to come back to.
@@ -1875,6 +1877,10 @@ impl Files {
             ui.ctx().free_image(texture);
         }
         self.media.free_unused(ui);
+        if let Some(mut request) = self.confirm.ui(ui, "run this script") {
+            request["confirmed"] = Value::Bool(true);
+            self.send_run(request);
+        }
         let incoming = self
             .inbox
             .lock()
@@ -1883,13 +1889,12 @@ impl Files {
         for item in incoming {
             self.receive(item);
         }
-        self.search();
         self.sync();
         self.complete_when_due();
         self.fix_when_open();
         if self.project.is_none() {
-            ui.heading("Files");
-            ui.wrapped_label("Open a project to see its files.");
+            crate::layout::screen_header(ui, "Files", None, &[]);
+            crate::layout::empty_state(ui, "No project open", "Open a project to browse, edit and search its files here.", None);
             return;
         }
         // Go to Definition, Find References, back and forward, the editor tools, Word Wrap, Save and Search Every
@@ -1917,22 +1922,6 @@ impl Files {
         {
             self.save(at, false);
         }
-        // Search Every File, for the editor's selection when there is one.
-        if ui.action("files.searchAll") {
-            self.side = Side::Search;
-            if let Some(editor) = self
-                .active
-                .and_then(|at| self.tabs.get(at))
-                .and_then(|tab| tab.editor.as_ref())
-            {
-                let chosen = editor.primary_selection();
-                let text = editor.text_between(chosen.anchor, chosen.head);
-                if !text.is_empty() && !text.contains('\n') {
-                    self.query = text;
-                    self.query_changed = Some(Instant::now() - SEARCH_DELAY);
-                }
-            }
-        }
         self.filter_when_due();
         if self.filter_changed.is_some() {
             self.wake_after(FILTER_DELAY);
@@ -1953,15 +1942,23 @@ impl Files {
     }
 
     fn side_ui(&mut self, ui: &mut Ui) {
-        // Files or Search, as the web one's two buttons (Problems and References show under the file)
-        let mut side = usize::from(self.side == Side::Search);
-        if ui.segmented(&mut side, &["Files", "Search"]).changed() {
-            self.side = if side == 1 { Side::Search } else { Side::Tree };
+        // (Search is the header's: this opens it on All Files, with the editor's selection)
+        if crate::widgets::icon_button(ui, "magnifying-glass", "Search Every File", "secondary").clicked() {
+            self.open_search = Some(self.selection_text().unwrap_or_default());
         }
-        match self.side {
-            Side::Search => self.search_ui(ui),
-            _ => self.tree_ui(ui),
-        }
+        self.tree_ui(ui);
+    }
+
+    /// The file shown, when there is one.
+    pub fn shown_file(&self) -> Option<String> {
+        self.active.and_then(|at| self.tabs.get(at)).map(|tab| tab.path.clone())
+    }
+
+    /// The editor's selection, when it's one line.
+    pub fn selection_text(&self) -> Option<String> {
+        let editor = self.active.and_then(|at| self.tabs.get(at)).and_then(|tab| tab.editor.as_ref())?;
+        let chosen = editor.primary_selection();
+        Some(editor.text_between(chosen.anchor, chosen.head)).filter(|t| !t.is_empty() && !t.contains('\n'))
     }
 
     fn tree_ui(&mut self, ui: &mut Ui) {
@@ -1974,25 +1971,32 @@ impl Files {
             if is_dir { path.clone() } else { parent_of(path) }
         });
         let dir = dir.unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            let r = ui.button("New File");
-            ui.tooltip(&r, "Make a new file in the selected folder");
-            if r.clicked() {
-                self.action = Some(Action::NewFile(dir.clone()));
-                self.name.clear();
-            }
-            let r = ui.button("New Folder");
-            ui.tooltip(&r, "Make a new folder in the selected folder");
-            if r.clicked() {
-                self.action = Some(Action::NewFolder(dir.clone()));
-                self.name.clear();
-            }
-            let r = ui.button("Refresh");
-            ui.tooltip(&r, "List the folders again, for changes made outside Task Proxy");
-            if r.clicked() {
-                self.refresh();
-            }
+        // New File, New Folder and Refresh, small, at the right of the pane
+        let ((), pressed) = crate::widgets::small(ui, |ui| {
+            crate::layout::toolbar(
+                ui,
+                |_| {},
+                &[
+                    crate::widgets::Action::icon("Refresh", "refresh", "secondary"),
+                    crate::widgets::Action::icon("New Folder", "folder-plus", "secondary"),
+                    crate::widgets::Action::icon("New File", "plus", "success"),
+                ],
+            )
         });
+        ui.tooltip(&pressed[0], "List the folders again, for changes made outside Task Proxy");
+        ui.tooltip(&pressed[1], "Make a new folder in the selected folder");
+        ui.tooltip(&pressed[2], "Make a new file in the selected folder");
+        if pressed[0].clicked() {
+            self.refresh();
+        }
+        if pressed[1].clicked() {
+            self.action = Some(Action::NewFolder(dir.clone()));
+            self.name.clear();
+        }
+        if pressed[2].clicked() {
+            self.action = Some(Action::NewFile(dir.clone()));
+            self.name.clear();
+        }
         // The filter and Hide ignored on one row, as the web one's (a field takes the width it's given)
         let row_h = ui.theme().row_height;
         let row = ui.allocate(vec2(ui.available_width(), row_h));
@@ -2003,34 +2007,11 @@ impl Files {
         }
         let check = Rect::from_min_max(vec2(row.max.x - check_w, row.min.y), row.max);
         ui.child_ui(check, Direction::Vertical).checkbox(&mut self.hide_ignored, "Hide ignored");
-        if let Some(action) = self.action.clone() {
-            let (prompt, confirm) = match &action {
-                Action::NewFile(dir) => (format!("New file in {}", if dir.is_empty() { "the project" } else { dir }), "Create"),
-                Action::NewFolder(dir) => (format!("New folder in {}", if dir.is_empty() { "the project" } else { dir }), "Create"),
-                Action::Rename(path) => (format!("New name for {path}"), "Rename"),
-                Action::Delete(path) => (format!("Move {path} to the trash?"), "Delete"),
-            };
-            ui.wrapped_label(&prompt);
-            if !matches!(action, Action::Delete(_)) {
-                ui.text_edit(&mut self.name, "Name");
-            }
-            // Cancel at the left edge, the action at the right
-            let theme = if matches!(action, Action::Delete(_)) { "danger" } else { "primary" };
-            let (cancel, act) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary"), &[crate::widgets::Action::new(confirm, theme)]);
-            if cancel.clicked() {
-                self.action = None;
-            }
-            if act[0].clicked() {
-                self.run_action();
-            }
-        }
-        if let Some(note) = self.note.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.wrapped_label(&note);
-                if crate::widgets::button(ui, "Dismiss", "secondary").clicked() {
-                    self.note = None;
-                }
-            });
+        self.action_ui(ui);
+        if let Some(note) = self.note.clone()
+            && crate::widgets::alert(ui, &note, "info", true)
+        {
+            self.note = None;
         }
         // While an entry is dragged, a row below the tree (so nothing in it moves) takes it to the project's top
         // folder.
@@ -2057,6 +2038,43 @@ impl Files {
                 let to = from.rsplit('/').next().unwrap_or(&from).to_string();
                 self.move_entry(&from, &to);
             }
+        }
+    }
+
+    /// New File, New Folder, Rename or Delete, in a dialog: the name (none for Delete), Cancel at the left and the
+    /// action at the right, pressable once there's a name; Delete says where the entry goes.
+    fn action_ui(&mut self, ui: &mut Ui) {
+        let Some(action) = self.action.clone() else {
+            return;
+        };
+        let place = |dir: &str| if dir.is_empty() { String::from("the project's top folder") } else { dir.to_string() };
+        let (title, prompt, confirm) = match &action {
+            Action::NewFile(dir) => ("New File", format!("A new file in {}.", place(dir)), "Create"),
+            Action::NewFolder(dir) => ("New Folder", format!("A new folder in {}.", place(dir)), "Create"),
+            Action::Rename(path) => ("Rename", format!("A new name for {path}."), "Rename"),
+            Action::Delete(path) => ("Delete?", format!("Move {path} to the system's trash? It can be put back from there."), "Delete"),
+        };
+        let deleting = matches!(action, Action::Delete(_));
+        let named = deleting || !self.name.trim().is_empty();
+        let theme = if deleting { "danger" } else { "primary" };
+        let mut open = true;
+        let answer = crate::layout::DialogForm::new(title, &[crate::widgets::Action::new(confirm, theme).enabled(named)])
+            .width(480.0)
+            .hint((!named).then_some("Give it a name."))
+            .show(ui, &mut open, |ui| {
+                ui.wrapped_label(&prompt);
+                if !deleting {
+                    let r = crate::widgets::text_field_above(ui, "Name", &mut self.name, "Name", false);
+                    // (Enter in the name does the action)
+                    r.has_focus && ui.consume_plain_key(fabric_ui::Key::Enter)
+                } else {
+                    false
+                }
+            });
+        if answer.cancelled {
+            self.action = None;
+        } else if answer.pressed == Some(0) || (answer.fields == Some(true) && named) {
+            self.run_action();
         }
     }
 
@@ -2252,75 +2270,6 @@ impl Files {
         }
     }
 
-    fn search_ui(&mut self, ui: &mut Ui) {
-        if ui.text_edit(&mut self.query, "Search every file").changed() {
-            self.query_changed = Some(Instant::now());
-            self.wake_after(SEARCH_DELAY);
-        }
-        ui.horizontal(|ui| {
-            let mut options = [
-                (&mut self.case_sensitive, "Match Case"),
-                (&mut self.whole_word, "Whole Word"),
-                (&mut self.regex, "Pattern"),
-            ];
-            let mut changed = false;
-            for (value, label) in options.iter_mut() {
-                if ui.selectable(**value, label).clicked() {
-                    **value = !**value;
-                    changed = true;
-                }
-            }
-            if changed {
-                self.query_changed = Some(Instant::now() - SEARCH_DELAY);
-            }
-        });
-        if !self.query.trim().is_empty() {
-            let files: BTreeSet<&str> =
-                self.found.iter().map(|found| found.path.as_str()).collect();
-            ui.weak(&format!(
-                "{} {} in {} {}{}",
-                self.found.len(),
-                if self.found.len() == 1 {
-                    "match"
-                } else {
-                    "matches"
-                },
-                files.len(),
-                if files.len() == 1 { "file" } else { "files" },
-                if self.truncated {
-                    ", stopped at the most it shows"
-                } else {
-                    ""
-                }
-            ));
-        }
-        let found = self.found.clone();
-        let mut chosen = None;
-        ui.scroll_area("search", f32::INFINITY, |ui| {
-            let mut last = "";
-            for (index, place) in found.iter().enumerate() {
-                if place.path != last {
-                    ui.label(&place.path);
-                    last = &place.path;
-                }
-                let text = format!(
-                    "{}:{}  {}{}{}",
-                    place.line + 1,
-                    place.ch + 1,
-                    place.before.trim_start(),
-                    place.text,
-                    place.after.trim_end()
-                );
-                if ui.selectable(false, &text).clicked() {
-                    chosen = Some(index);
-                }
-            }
-        });
-        if let Some(index) = chosen {
-            self.go_to(&found[index]);
-        }
-    }
-
     fn main_ui(&mut self, ui: &mut Ui) {
         // Problems and References show under the file while there are any, as the web Files' panel does
         let panel = !self.problems.is_empty() || !self.references.is_empty();
@@ -2353,72 +2302,14 @@ impl Files {
         if at == 1 { self.references_ui(ui) } else { self.problems_ui(ui) }
     }
 
-    /// The open files' tabs and the one shown.
+    /// The file panel: its panes (`files_panes.rs`), each with its tabs and the file it shows.
     fn file_ui(&mut self, ui: &mut Ui) {
-        if self.tabs.is_empty() {
-            ui.add_space(8.0);
-            ui.wrapped_label("Choose a file to open it.");
-            return;
-        }
-        let mut show = None;
-        let mut close_many: Option<Vec<usize>> = None;
-        let count = self.tabs.len();
-        // The open files as tabs, each closed by the × inside it (or Delete while it has focus), the one shown chosen,
-        // those with unsaved changes marked, wrapping onto more rows when they don't fit
-        let names: Vec<&str> = self
-            .tabs
-            .iter()
-            .map(|tab| tab.path.rsplit('/').next().unwrap_or(&tab.path))
-            .collect();
-        let marked: Vec<bool> = self.tabs.iter().map(|tab| tab.dirty).collect();
-        let mut chosen = self.active.filter(|at| *at < count).unwrap_or(0);
-        let bar = ui.tab_bar_marked(
-            "files-tabs",
-            &mut chosen,
-            &names,
-            &marked,
-            TabBarOptions { closable: true, ..Default::default() },
-        );
-        if bar.changed {
-            show = Some(chosen);
-        }
-        let mut close = bar.closed;
-        for (at, response) in bar.tabs.iter().enumerate() {
-            // The tab's menu (right-click, Shift+F10, the menu key), as in the web Files.
-            ui.context_menu(response, |ui| {
-                if ui.menu_item("Close").clicked() {
-                    close = Some(at);
-                }
-                if count > 1 && ui.menu_item("Close Others").clicked() {
-                    close_many = Some((0..count).filter(|other| *other != at).collect());
-                }
-                if at > 0 && ui.menu_item("Close to the Left").clicked() {
-                    close_many = Some((0..at).collect());
-                }
-                if at + 1 < count && ui.menu_item("Close to the Right").clicked() {
-                    close_many = Some((at + 1..count).collect());
-                }
-                if ui.menu_item("Close All").clicked() {
-                    close_many = Some((0..count).collect());
-                }
-            });
-        }
-        if let Some(which) = close_many {
-            self.close_tabs(which);
-            return;
-        }
-        if let Some(at) = show {
-            self.active = Some(at);
-            let path = self.tabs[at].path.clone();
-            self.reveal(&path);
-            self.unsynced = Some(Instant::now());
-        }
-        if let Some(at) = close {
-            self.close(at);
-        }
-        let Some(at) = self.active.filter(|at| *at < self.tabs.len()) else {
-            return;
-        };
+        self.panes_ui(ui);
+    }
+
+    /// Tab `at`'s file: its bar (path, Word Wrap, Revert, Save), and the file. `focused`: its pane has focus, so the
+    /// find bar and the editor's tools are its.
+    fn tab_ui(&mut self, ui: &mut Ui, at: usize, focused: bool) {
         let (path, dirty, conflict) = {
             let tab = &self.tabs[at];
             (tab.path.clone(), tab.dirty, tab.conflict)
@@ -2430,7 +2321,9 @@ impl Files {
             ui,
             |ui| {
                 crate::widgets::row_label(ui, &path);
-                let wrapped = crate::widgets::row_checkbox(ui, &mut wrap, "Word Wrap (Alt+Z)").changed();
+                // (Named with its keys as they're bound now: 2026-12-08, it always said Alt+Z)
+                let label = crate::keys::tip(ui, "Word Wrap", "files.wordWrap");
+                let wrapped = crate::widgets::row_checkbox(ui, &mut wrap, &label).changed();
                 (wrapped, ui.add_enabled(dirty, |ui| crate::widgets::button(ui, "Revert", "secondary")).clicked())
             },
             &[crate::widgets::Action::new(save, "primary").enabled(dirty)],
@@ -2445,7 +2338,7 @@ impl Files {
             self.save(at, false);
         }
         if conflict {
-            ui.wrapped_label("This file changed on disk since it was opened. Saving replaces those changes.");
+            crate::widgets::alert(ui, "This file changed on disk since it was opened. Saving replaces those changes.", "warning", false);
             // Reload at the left edge, Overwrite at the right
             let (reload, overwrite) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Reload", "secondary"), &[crate::widgets::Action::new("Overwrite", "danger")]);
             if reload.clicked() {
@@ -2454,10 +2347,6 @@ impl Files {
             if overwrite[0].clicked() {
                 self.save(at, true);
             }
-        }
-        // (A sound or video plays only while its file shows)
-        if !self.media.shows(&path) {
-            self.media.stop();
         }
         if let Some(reason) = self.tabs[at].not_text.clone() {
             // Sound Fabric Media decodes, and video whose picture it decodes, play here; others in the isolated web
@@ -2516,9 +2405,14 @@ impl Files {
             let from = editor.pos_from_utf16(place.line, place.ch);
             let to = editor.pos_from_utf16(place.end_line, place.end_ch);
             editor.set_selections(vec![Caret::range(from, to)], None, true);
+            if let Some(found) = self.pending_found.take() {
+                editor.set_marks(found_marks(editor.lines(), &found, (from, to)));
+            }
             self.pending_place = None;
         }
-        self.find_bar_ui(ui, at);
+        if focused {
+            self.find_bar_ui(ui, at);
+        }
         let features: Vec<String> = self.tabs[at].lsp.as_ref().filter(|s| s["state"] == "running").and_then(|s| s["features"].as_array().cloned()).unwrap_or_default().iter().filter_map(|f| f.as_str().map(String::from)).collect();
         let Some(editor) = self.tabs[at].editor.as_mut() else {
             ui.weak("Reading…");
@@ -2530,10 +2424,13 @@ impl Files {
         // Its right-click menu, done once the editor's frame is
         let feature_names: Vec<&str> = features.iter().map(String::as_str).collect();
         let menu_ask = ui.context_menu(&response.response, |ui| Files::editor_menu(ui, &feature_names)).flatten();
-        self.find.editor_id = Some(response.response.id);
+        if focused {
+            self.find.editor_id = Some(response.response.id);
+        }
         let mut save = false;
         let mut changed = false;
         let mut asked = Vec::new();
+        let mut links = Vec::new();
         for event in &response.events {
             match *event {
                 EditorEvent::Changed {
@@ -2560,8 +2457,16 @@ impl Files {
                 EditorEvent::Save => save = true,
                 EditorEvent::CompletionAsked { id, at } => asked.push(("completion", at, Some(id))),
                 EditorEvent::HoverAsked { id, at } => asked.push(("hover", at, Some(id))),
+                // (A link in a language server's help: web addresses only, never a file or a scheme of its own)
+                EditorEvent::LinkClicked(ref url) if url.starts_with("https://") || url.starts_with("http://") => links.push(url.clone()),
                 _ => {}
             }
+        }
+        for url in links {
+            self.call("open_url", serde_json::json!({ "url": url }), |result| match result {
+                Ok(_) => Incoming::Wake,
+                Err(err) => Incoming::Failed(err),
+            });
         }
         if let Some(lines) = response.wants_tokens {
             let _ = self.highlight.send(Highlight::Lines {
@@ -2717,13 +2622,15 @@ impl Files {
             .clone()
             .filter(|path| *path == self.tabs[at].path)
         {
-            ui.wrapped_label(&format!("A language server reads the project and can run its code, such as build scripts. Trust this project to start {language}'s in it, and to run its scripts."));
-            // Cancel at the left edge, the action at the right
-            let (cancel, trust) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary"), &[crate::widgets::Action::new("Trust", "primary")]);
-            if cancel.clicked() {
+            // Asked in a dialog: Cancel at the left, the action at the right
+            let mut open = true;
+            let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust", "primary")]).width(520.0).show(ui, &mut open, |ui| {
+                ui.wrapped_label(&format!("A language server reads the project and can run its code, such as build scripts. Trust this project to start {language}'s in it, and to run its scripts."));
+            });
+            if answer.cancelled {
                 self.lsp_trust = None;
             }
-            if trust[0].clicked() {
+            if answer.pressed == Some(0) {
                 self.lsp_trust = None;
                 self.lsp_after_trust = Some(path);
                 self.trust_project();
@@ -2731,16 +2638,19 @@ impl Files {
         }
         if let Some(mut name) = self.renaming.take() {
             let mut keep = true;
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Rename the symbol at the caret to");
-                ui.text_edit(&mut name, "New name");
-            });
-            // Cancel at the left edge, the action at the right
-            let (cancel, rename) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary"), &[crate::widgets::Action::new("Rename", "primary")]);
-            if cancel.clicked() {
+            let named = !name.trim().is_empty();
+            let mut open = true;
+            let answer = crate::layout::DialogForm::new("Rename Symbol", &[crate::widgets::Action::new("Rename", "primary").enabled(named)])
+                .width(480.0)
+                .hint((!named).then_some("Give it a new name."))
+                .show(ui, &mut open, |ui| {
+                    ui.wrapped_label("Rename the symbol at the caret, everywhere the language server finds it.");
+                    crate::widgets::text_field_above(ui, "New name", &mut name, "New name", false);
+                });
+            if answer.cancelled {
                 keep = false;
             }
-            if rename[0].clicked() && !name.trim().is_empty() {
+            if answer.pressed == Some(0) && named {
                 self.rename_symbol(name.trim());
                 keep = false;
             }
@@ -2825,13 +2735,15 @@ impl Files {
             }
         });
         if let Some(waiting) = self.trust.clone().filter(|waiting| *waiting == path) {
-            ui.wrapped_label("This project isn't trusted to run its scripts yet. A project's scripts can do anything your user account can, so only trust one you know.");
-            // Cancel at the left edge, the action at the right
-            let (cancel, trust) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary"), &[crate::widgets::Action::new("Trust Project and Run", "primary")]);
-            if cancel.clicked() {
+            // Asked in a dialog: Cancel at the left, the action at the right
+            let mut open = true;
+            let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust Project and Run", "primary")]).width(520.0).show(ui, &mut open, |ui| {
+                ui.wrapped_label("This project isn't trusted to run its scripts yet. A project's scripts can do anything your user account can, so only trust one you know.");
+            });
+            if answer.cancelled {
                 self.trust = None;
             }
-            if trust[0].clicked() {
+            if answer.pressed == Some(0) {
                 self.trust = Some(waiting);
                 self.trust_and_run();
             }
@@ -2956,9 +2868,43 @@ mod tests {
         assert!(matches!(&files.borrow().action, Some(Action::Rename(p)) if p == "target"));
         assert_eq!(files.borrow().name, "target");
         files.borrow_mut().action = None;
+        // (A frame for the dialog to close and give focus back, as a person's next key would come after)
+        harness.step();
         harness.focus(Role::TreeItem, "target").step();
         harness.press(Key::Delete).step();
         assert!(matches!(&files.borrow().action, Some(Action::Delete(p)) if p == "target"));
+    }
+
+    /// A tab dragged to a pane's right edge splits the file panel, each pane showing its file; the edge between them
+    /// sizes them; a pane closes with its last tab; and the panes are kept with the project.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tab_dragged_to_an_edge_splits_the_panel_and_a_pane_closes_with_its_last_tab() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        files.borrow_mut().open("src/main.rs");
+        files.borrow_mut().open("README.md");
+        until(&files, &mut harness, |files| files.tabs.len() == 2 && files.tabs.iter().all(|t| t.editor.is_some())).await;
+        harness.steps(2);
+        // README.md's tab to the panel's right edge
+        let tab = harness.get(Role::Tab, "README.md").rect.center();
+        let panel = harness.get(Role::Code, "Contents of README.md").rect;
+        harness.drag_at(tab, fabric_ui::vec2(panel.max.x - 10.0, panel.center().y), 10).steps(2);
+        assert!(matches!(&files.borrow().panes, panes::Node::Split { across: true, .. }), "{:?}", files.borrow().panes);
+        assert!(harness.query(Role::Code, "Contents of src/main.rs").is_some() && harness.query(Role::Code, "Contents of README.md").is_some(), "both show: {}", harness.tree().dump());
+        assert_eq!(files.borrow().focus, vec![1], "the new pane has focus");
+        harness.get(Role::Splitter, "Size the panes side by side");
+        // Kept with the project
+        files.borrow_mut().flush();
+        let started = Instant::now();
+        while taskproxy::shell_view::project_value(&app, "_explorer").is_none_or(|(_, e)| e["panes"]["kind"] != "split") {
+            assert!(started.elapsed() < Duration::from_secs(10), "panes kept");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // README.md's pane closes with its last tab, main.rs's taking its room
+        harness.click(Role::Button, "Close README.md").steps(2);
+        assert!(matches!(&files.borrow().panes, panes::Node::Pane { .. }), "{:?}", files.borrow().panes);
+        assert_eq!(files.borrow().tabs.len(), 1);
     }
 
     /// The editor's find, replace, go to line and symbols, from their shortcuts, and its right-click menu, as the web
@@ -3228,13 +3174,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn new_files_are_made_in_the_folder_chosen_and_search_opens_a_match() {
+    async fn new_files_are_made_in_the_folder_chosen_and_a_search_match_opens_at_its_place() {
         let (app, dir) = project().await;
         let (files, mut harness) = screen(&app);
         until(&files, &mut harness, |files| files.folders.contains_key("")).await;
         files.borrow_mut().chosen = Some(String::from("src"));
         harness.step();
-        harness.click(Role::Button, "New File").step();
+        harness.click(Role::Button, "New File").steps(2);
+        // Asked in a dialog, Create pressable once it has a name
+        harness.get(Role::Dialog, "New File");
+        assert!(harness.get(Role::Button, "Create").disabled, "nothing named yet");
+        harness.get_label("Give it a name.");
         files.borrow_mut().name = String::from("lib.rs");
         harness.step();
         harness.click(Role::Button, "Create").step();
@@ -3243,18 +3193,10 @@ mod tests {
         })
         .await;
         assert!(dir.path().join("repo/src/lib.rs").is_file());
-        // Search every file, and open a match at its place.
-        files.borrow_mut().side = Side::Search;
-        files.borrow_mut().query = String::from("println");
-        files.borrow_mut().query_changed = Some(Instant::now() - SEARCH_DELAY);
-        until(&files, &mut harness, |files| !files.found.is_empty()).await;
-        harness.step();
-        let found = files.borrow().found[0].clone();
-        assert_eq!(
-            (found.path.as_str(), found.line, found.ch),
-            ("src/main.rs", 1, 4)
-        );
-        files.borrow_mut().go_to(&found);
+        // Search Every File asks for the header's Search; a match it found opens at its place
+        harness.click(Role::Button, "Search Every File").step();
+        assert_eq!(files.borrow_mut().open_search.take(), Some(String::new()));
+        files.borrow_mut().go_to_place(Place { path: String::from("src/main.rs"), line: 1, ch: 4, end_line: 1, end_ch: 11, text: String::from("println") });
         until(&files, &mut harness, |files| {
             files.pending_place.is_none() && files.tabs.iter().any(|tab| tab.editor.is_some())
         })
@@ -3268,6 +3210,39 @@ mod tests {
         let editor = tab.editor.as_ref().unwrap();
         let chosen = editor.primary_selection();
         assert_eq!(editor.text_between(chosen.anchor, chosen.head), "println");
+    }
+
+    /// A search result opens its file with its match chosen and marked first (the one scrolled to), every other
+    /// place the text is in the file marked too, in any case as the search was; Escape in the editor takes the marks
+    /// away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_result_marks_its_match_and_the_files_other_places_until_escape() {
+        let (app, dir) = project().await;
+        let lines: Vec<String> = (0..300).map(|n| match n {
+            3 => String::from("the Rollout begins"),
+            150 => String::from("    rollout(now);"),
+            280 => String::from("ROLLOUT done"),
+            _ => format!("line {n}"),
+        }).collect();
+        std::fs::write(dir.path().join("repo/src/notes.txt"), lines.join("\n")).unwrap();
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        let place = Place { path: String::from("src/notes.txt"), line: 150, ch: 4, end_line: 150, end_ch: 11, text: String::new() };
+        files.borrow_mut().go_to_found(place, fabric_ui::widgets::Found::new("rollout", false));
+        until(&files, &mut harness, |files| files.pending_place.is_none() && files.tabs.iter().any(|tab| tab.path == "src/notes.txt" && tab.editor.is_some())).await;
+        harness.step();
+        {
+            let files = files.borrow();
+            let editor = files.tabs.iter().find(|tab| tab.path == "src/notes.txt").and_then(|tab| tab.editor.as_ref()).unwrap();
+            let chosen = editor.primary_selection();
+            assert_eq!(editor.text_between(chosen.anchor, chosen.head), "rollout");
+            let marked: Vec<(usize, String)> = editor.marks().iter().map(|(a, b)| (a.line, editor.text_between(*a, *b))).collect();
+            assert_eq!(marked, vec![(3, String::from("Rollout")), (150, String::from("rollout")), (280, String::from("ROLLOUT"))]);
+            assert!(files.has_found());
+        }
+        harness.click(Role::Code, "Contents of src/notes.txt").step();
+        harness.press(fabric_ui::Key::Escape).step();
+        assert!(!files.borrow().has_found(), "Escape takes the marks away");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3844,6 +3819,13 @@ mod tests {
             taskproxy::shell_view::app_value(&app, "app-editor-wrap"),
             json!(true)
         );
+        // Rebound, the switch names its keys as they're bound now (2026-12-08: it always said Alt+Z)
+        let args = taskproxy::commands::Args::new(json!({ "patch": { "set": { "app-keymap": { "bindings": { "files.wordWrap": ["Ctrl+Shift+W"] } } } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.unwrap();
+        harness.step();
+        harness.step();
+        let label = harness.all(Role::CheckBox).iter().map(|n| n.label.clone()).find(|l| l.starts_with("Word Wrap")).unwrap_or_default();
+        assert!(label.contains('W') && label.contains("Shift") && !label.contains("Alt+Z"), "{label}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4015,24 +3997,28 @@ mod tests {
                 .any(|tab| tab.path == "clip.mp4" && tab.not_text.is_some())
         })
         .await;
-        harness.step();
-        harness.step();
-        // A video plays in the isolated web view, from the file server, once it's started
-        let requests = files.borrow_mut().sites.take().0;
-        assert!(
-            requests.iter().any(|r| r.key == "files:clip.mp4"
-                && matches!(&r.content, crate::site_view::Content::Html(html) if html.contains(&preview::file_url(&base, "clip.mp4")))),
-            "{requests:?}"
-        );
+        // A video plays in the isolated web view, from the file server, once it's started (what it plays in is worked
+        // out off the window's thread, so frames are drawn until it's asked for: 2026-12-09, two weren't always enough)
+        asked_until(&files, &mut harness, |r| r.key == "files:clip.mp4"
+            && matches!(&r.content, crate::site_view::Content::Html(html) if html.contains(&preview::file_url(&base, "clip.mp4")))).await;
         // A PDF shows in the isolated web view's own viewer, from the file server (2026-12-07: it said it wasn't text)
         files.borrow_mut().open("guide.pdf");
         until(&files, &mut harness, |files| files.tabs.iter().any(|tab| tab.path == "guide.pdf" && tab.not_text.is_some())).await;
-        harness.steps(2);
-        let requests = files.borrow_mut().sites.take().0;
-        assert!(
-            requests.iter().any(|r| r.key == "files:guide.pdf" && r.content == crate::site_view::Content::Url(preview::file_url(&base, "guide.pdf"))),
-            "{requests:?}"
-        );
+        asked_until(&files, &mut harness, |r| r.key == "files:guide.pdf" && r.content == crate::site_view::Content::Url(preview::file_url(&base, "guide.pdf"))).await;
+    }
+
+    /// Draws frames until a web view `wanted` is asked for, failing with what was asked after 10 seconds.
+    async fn asked_until(files: &std::rc::Rc<std::cell::RefCell<Files>>, harness: &mut Harness<'_>, wanted: impl Fn(&crate::site_view::Request) -> bool) {
+        let started = std::time::Instant::now();
+        loop {
+            harness.step();
+            let requests = files.borrow_mut().sites.take().0;
+            if requests.iter().any(&wanted) {
+                return;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{requests:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

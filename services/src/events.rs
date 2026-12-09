@@ -22,6 +22,8 @@ pub(crate) const BROWSER_EVENTS: &[&str] = &[
     "ai-settings-changed",
     crate::remote::service::CHANGED,
     crate::services::project_watch::CHANGED,
+    // (Which items changed, by id: no text)
+    crate::services::tasks::CHANGED,
 ];
 
 /// A native listener: called with each event's name and payload, on the thread that sent it.

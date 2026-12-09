@@ -1,7 +1,11 @@
 //! Parts (`/parts`): one view per app or form. A project lists its parts in `.taskproxy/parts.json`
 //! (`taskproxy::services::parts`), and choosing one shows everything about it together: its recent errors from the
 //! log index (a count by day), its recent commits, its docs pages, its tickets, buttons for its scripts, and its code
-//! to open in Files. Parts are added and edited here, or written by a script of the project's own.
+//! to open in Files. The page lists them as cards by group (Open, Edit, Delete); they're added and edited in a dialog
+//! (`parts_edit.rs`) choosing from the project's own data, or written by a script of the project's own.
+
+#[path = "parts_edit.rs"]
+mod edit;
 
 use fabric_ui::widgets::ChartBar;
 use fabric_ui::Ui;
@@ -11,7 +15,7 @@ use std::time::{Duration, Instant};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 use taskproxy::services::log_reports::Query;
-use taskproxy::services::parts::{PARTS_FILE, Part, PartLink, Parts};
+use taskproxy::services::parts::{PARTS_FILE, Part, Parts};
 
 /// How long the errors shown cover.
 const ERROR_DAYS: u64 = 14;
@@ -21,9 +25,13 @@ const ERRORS_EVERY: Duration = Duration::from_secs(3);
 enum Incoming {
     Parts(String, Result<Parts, String>),
     Saved(Result<Parts, String>),
-    Commits(String, Result<Value, String>),
-    Errors(String, Result<Value, String>),
+    Commits(Option<String>, String, Result<Value, String>),
+    Errors(Option<String>, String, Result<Value, String>),
+    /// A part's open tickets, from the ticket plugins.
+    Tickets(Option<String>, String, Result<Value, String>),
     Note(String, &'static str),
+    /// An answer for the dialog with this serial.
+    Edit(u64, edit::Reply),
 }
 
 /// What the shell does for the page.
@@ -32,11 +40,13 @@ pub enum Asked {
     Go(String),
     /// Shows the Logs page's search for a part's entries.
     Logs(String),
-    /// A script started: Terminals opens.
-    Started,
+    /// A script started: Terminals opens on its run (its terminal, the script's path).
+    Started(String),
 }
 
 pub struct PartsPage {
+    /// The AI Guide's proposal, reviewed before it's saved.
+    pub guide: crate::ai_guide::Review,
     app: AppCtx,
     wake: Arc<dyn Fn() + Send + Sync>,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -47,41 +57,27 @@ pub struct PartsPage {
     pub filter: String,
     pub commits: Option<(String, Result<Value, String>)>,
     pub errors: Option<(String, Result<Value, String>)>,
+    /// The part's open tickets (by part id and its search), once asked.
+    pub open_tickets: Option<(String, Result<Value, String>)>,
     errors_at: Option<Instant>,
     asking_errors: bool,
-    /// The part edited and which it replaces, with its lists as typed (a line each).
-    pub editing: Option<(Option<usize>, Part, [String; 3])>,
-    confirm_delete: Option<usize>,
+    /// The part in the dialog, while one's added or edited.
+    pub editing: Option<edit::Editing>,
+    /// How many dialogs have opened, to know an answer for one closed since.
+    edit_serial: u64,
+    /// A part asked to be deleted, by id.
+    confirm_delete: Option<String>,
     pub note: Option<(String, &'static str)>,
     pub asked: Vec<Asked>,
-}
-
-/// Lines typed into a list: each trimmed, empty ones left out.
-fn lines(text: &str) -> Vec<String> {
-    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
-}
-
-/// Ticket links typed a line each as `Name | where`.
-fn links(text: &str) -> Vec<PartLink> {
-    lines(text)
-        .into_iter()
-        .map(|l| match l.split_once('|') {
-            Some((name, to)) => PartLink { name: name.trim().to_string(), to: to.trim().to_string() },
-            None => PartLink { name: l.clone(), to: l },
-        })
-        .collect()
+    /// A script waiting for the protected environment's question.
+    confirm: crate::protect::Confirm<String>,
+    /// The pane to show while only one fits, once a part is chosen or let go.
+    reveal: Option<fabric_ui::widgets::SplitPane>,
 }
 
 /// The open project's pages from its navigation: name and route, folders' pages included.
 pub fn nav_pages(nav: &Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for entry in nav.as_array().into_iter().flatten() {
-        if let Some(url) = entry["url"].as_str().filter(|u| !u.is_empty()) {
-            out.push((entry["name"].as_str().unwrap_or(url).to_string(), url.to_string()));
-        }
-        out.extend(nav_pages(&entry["children"]));
-    }
-    out
+    crate::pickers::pages_in(nav, "").into_iter().map(|p| (p.title, p.route)).collect()
 }
 
 /// An id for a part named `name` that no other part has.
@@ -93,7 +89,8 @@ fn id_for(name: &str, parts: &Parts) -> String {
 
 impl PartsPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PartsPage {
-        PartsPage { app, wake, inbox: Arc::default(), project: None, parts: None, chosen: None, filter: String::new(), commits: None, errors: None, errors_at: None, asking_errors: false, editing: None, confirm_delete: None, note: None, asked: Vec::new() }
+        let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
+        PartsPage { guide, app, wake, inbox: Arc::default(), project: None, parts: None, chosen: None, filter: String::new(), commits: None, errors: None, open_tickets: None, errors_at: None, asking_errors: false, editing: None, edit_serial: 0, confirm_delete: None, note: None, asked: Vec::new(), confirm: crate::protect::Confirm::default(), reveal: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -111,8 +108,14 @@ impl PartsPage {
         });
     }
 
+    /// Shows part `id` (from a log entry of its), the project's parts read first so it's kept.
+    pub fn show(&mut self, id: &str) {
+        self.load();
+        self.choose(Some(id.to_string()));
+    }
+
     fn load(&mut self) {
-        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        let project = taskproxy::shell_view::open_project_path(&self.app);
         if project == self.project {
             return;
         }
@@ -121,6 +124,8 @@ impl PartsPage {
         self.chosen = None;
         self.commits = None;
         self.errors = None;
+        self.open_tickets = None;
+        self.asking_errors = false;
         self.editing = None;
         if let Some(project) = project {
             self.call("parts_list", json!({}), move |r| Incoming::Parts(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
@@ -133,34 +138,48 @@ impl PartsPage {
             match item {
                 Incoming::Parts(project, result) => {
                     if self.project.as_deref() == Some(project.as_str()) {
-                        if self.chosen.is_none()
-                            && let Ok(parts) = &result
-                            && let Some(first) = parts.parts.first()
-                        {
-                            self.chosen = Some(first.id.clone());
-                        }
                         self.parts = Some(result);
                     }
                 }
                 Incoming::Saved(result) => match result {
                     Ok(parts) => {
-                        if self.chosen.as_ref().is_none_or(|c| !parts.parts.iter().any(|p| p.id == *c)) {
-                            self.chosen = parts.parts.first().map(|p| p.id.clone());
+                        if self.chosen.as_ref().is_some_and(|c| !parts.parts.iter().any(|p| p.id == *c)) {
+                            self.chosen = None;
                         }
                         self.parts = Some(Ok(parts));
                         self.editing = None;
                         self.commits = None;
                         self.errors = None;
+                        self.open_tickets = None;
                         self.note = Some((String::from("Parts saved."), "success"));
                     }
-                    Err(err) => self.note = Some((format!("The parts couldn't be saved: {err}"), "danger")),
+                    Err(err) => match self.editing.as_mut() {
+                        Some(e) => {
+                            e.saving = false;
+                            e.error = Some(format!("The part couldn't be saved: {err}"));
+                        }
+                        None => self.note = Some((format!("The parts couldn't be saved: {err}"), "danger")),
+                    },
                 },
-                Incoming::Commits(id, result) => self.commits = Some((id, result)),
-                Incoming::Errors(id, result) => {
+                Incoming::Edit(serial, reply) => {
+                    if let Some(e) = self.editing.as_mut().filter(|e| e.serial == serial) {
+                        e.receive(reply);
+                    }
+                }
+                // (Each only for the project it was asked in: part ids can be the same in another)
+                Incoming::Commits(project, ..) | Incoming::Tickets(project, ..) | Incoming::Errors(project, ..) if project != self.project => {}
+                Incoming::Commits(_, id, result) => self.commits = Some((id, result)),
+                Incoming::Tickets(_, id, result) => self.open_tickets = Some((id, result)),
+                Incoming::Errors(_, id, result) => {
                     self.asking_errors = false;
                     self.errors = Some((id, result));
                 }
-                Incoming::Note(text, variant) => self.note = Some((text, variant)),
+                // (A link opened says nothing: an empty note would show an empty alert)
+                Incoming::Note(text, variant) => {
+                    if !text.is_empty() {
+                        self.note = Some((text, variant));
+                    }
+                }
             }
         }
     }
@@ -180,7 +199,16 @@ impl PartsPage {
         if self.commits.as_ref().is_none_or(|(id, _)| *id != part.id) {
             let id = part.id.clone();
             self.commits = Some((id.clone(), Ok(Value::Null)));
-            self.call("parts_commits", json!({ "id": id.clone(), "limit": 15 }), move |r| Incoming::Commits(id, r));
+            let project = self.project.clone();
+            self.call("parts_commits", json!({ "id": id.clone(), "limit": 15 }), move |r| Incoming::Commits(project, id, r));
+        }
+        // Its open tickets, once for each part shown
+        let search = part.ticket_search.trim().to_string();
+        let asked_for = format!("{}|{search}", part.id);
+        if !search.is_empty() && self.open_tickets.as_ref().is_none_or(|(id, _)| *id != asked_for) {
+            self.open_tickets = Some((asked_for.clone(), Ok(Value::Null)));
+            let project = self.project.clone();
+            self.call("tickets_list", json!({ "search": search, "everyone": true }), move |r| Incoming::Tickets(project, asked_for, r));
         }
         if part.logs.trim().is_empty() {
             return;
@@ -191,94 +219,230 @@ impl PartsPage {
             self.errors_at = Some(Instant::now());
             let id = part.id.clone();
             let query = Query { search: format!("{} level=error", part.logs.trim()), minutes: Some(ERROR_DAYS * 24 * 60), bucket: String::from("day"), limit: Some(5), ..Default::default() };
-            self.call("logs_query", json!({ "query": query }), move |r| Incoming::Errors(id, r));
+            let project = self.project.clone();
+            self.call("logs_query", json!({ "query": query }), move |r| Incoming::Errors(project, id, r));
         }
         ui.ctx().request_repaint_after(ERRORS_EVERY.as_secs_f64());
     }
 
     fn run_script(&mut self, path: &str) {
-        let path = path.to_string();
-        self.call("run_script", json!({ "terminalId": path.clone(), "args": [], "queue": crate::terminals::switch_on(&self.app, "app-script-queue"), "inSeparateWindow": crate::terminals::switch_on(&self.app, "app-script-separate-window") }), move |r| match r {
-            Ok(_) => Incoming::Note(format!("Started {path}."), "success"),
-            Err(err) => Incoming::Note(format!("{path} couldn't start: {err}"), "danger"),
+        // (In a protected environment, asked first)
+        if let Some(path) = self.confirm.check(&self.app, path.to_string()) {
+            self.send_script(&path, false);
+        }
+    }
+
+    fn send_script(&mut self, path: &str, confirmed: bool) {
+        let (path, said) = (path.to_string(), path.to_string());
+        self.call("run_script", json!({ "terminalId": path.clone(), "args": [], "queue": crate::terminals::switch_on(&self.app, "app-script-queue"), "inSeparateWindow": crate::terminals::switch_on(&self.app, "app-script-separate-window"), "confirmed": confirmed }), move |r| match r {
+            Ok(_) => Incoming::Note(format!("Started {said}."), "success"),
+            Err(err) => Incoming::Note(format!("{said} couldn't start: {err}"), "danger"),
         });
-        self.asked.push(Asked::Started);
+        self.asked.push(Asked::Started(path));
+    }
+
+    /// The AI Guide's guided actions here, while a project is open.
+    pub fn guide_actions(&self) -> Vec<crate::ai_guide::GuideAction> {
+        crate::ai_guide::actions_of(&self.app, &[&crate::ai_guide::PARTS])
+    }
+
+    /// Runs one of `guide_actions` by its id.
+    pub fn guide_run(&mut self, id: &str) {
+        if id == crate::ai_guide::PARTS.id {
+            self.guide.start(&crate::ai_guide::PARTS);
+        }
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load();
         self.receive();
+        if let Some(path) = self.confirm.ui(ui, "run this script") {
+            self.send_script(&path, true);
+        }
+        let parts = match &self.parts {
+            Some(Ok(parts)) if self.project.is_some() => Some(parts.clone()),
+            _ => None,
+        };
+        let actions = if parts.is_some() { vec![crate::widgets::Action::icon("Add Part", "plus", "success")] } else { Vec::new() };
+        let pressed = crate::layout::screen_header(ui, "Parts", Some("One view per app, form or service: its errors, commits, docs, tickets, scripts and code together."), &actions);
+        if pressed.first().is_some_and(|p| p.clicked()) {
+            self.start_editing(None, Part::default());
+        }
         if self.project.is_none() {
-            ui.heading("Parts");
             ui.wrapped_label("Open a project to see its parts.");
             return;
         }
-        let parts = match &self.parts {
-            None => {
-                ui.weak("Reading the project's parts…");
-                return;
-            }
-            Some(Err(err)) => {
-                let err = err.clone();
-                crate::widgets::alert(ui, &err, "danger", false);
-                return;
-            }
-            Some(Ok(parts)) => parts.clone(),
-        };
         if let Some((text, variant)) = self.note.clone()
             && crate::widgets::alert(ui, &text, variant, true)
         {
             self.note = None;
         }
-        if self.editing.is_some() {
-            self.editor_ui(ui, &parts);
-            return;
+        // The AI Guide's proposal, and the list read again once what was chosen is saved
+        if self.guide.ui(ui) {
+            self.project = None;
+            self.load();
         }
-        ui.horizontal_wrapped(|ui| {
-            if !parts.parts.is_empty() {
-                let shown: Vec<&Part> = parts.parts.iter().filter(|p| self.filter.trim().is_empty() || p.name.to_lowercase().contains(&self.filter.trim().to_lowercase()) || p.group.to_lowercase().contains(&self.filter.trim().to_lowercase())).collect();
-                let names: Vec<String> = shown.iter().map(|p| if p.group.is_empty() { p.name.clone() } else { format!("{}: {}", p.group, p.name) }).collect();
-                let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                let mut at = self.chosen.as_ref().and_then(|c| shown.iter().position(|p| p.id == *c)).unwrap_or(usize::MAX);
-                if ui.combo("Part", &mut at, &names).changed()
-                    && let Some(p) = shown.get(at)
-                {
-                    self.chosen = Some(p.id.clone());
-                }
-                if parts.parts.len() > 12 {
-                    ui.text_edit(&mut self.filter, "Find a part");
-                }
+        let parts = match (&self.parts, parts) {
+            (_, Some(parts)) => parts,
+            (Some(Err(err)), _) => {
+                let err = err.clone();
+                crate::widgets::alert(ui, &err, "danger", false);
+                return;
             }
-            if crate::widgets::button(ui, "Add Part", "success").clicked() {
-                self.editing = Some((None, Part::default(), Default::default()));
+            _ => {
+                ui.weak("Reading the project's parts…");
+                return;
             }
-            if let Some(at) = self.chosen.as_ref().and_then(|c| parts.parts.iter().position(|p| p.id == *c))
-                && crate::widgets::button(ui, "Edit Part", "secondary").clicked()
-            {
-                let p = parts.parts[at].clone();
-                let typed = [p.code.join("\n"), p.scripts.join("\n"), p.tickets.iter().map(|l| format!("{} | {}", l.name, l.to)).collect::<Vec<_>>().join("\n")];
-                self.editing = Some((Some(at), p, typed));
-            }
-        });
-        let Some(part) = self.part() else {
-            ui.wrapped_label(&format!("A part is an app, a form, a service: anything you look into as one. Add one with its code, its tag in the logs, its docs pages, its tickets and its scripts, and it shows them all together here. Parts are saved in {PARTS_FILE}, so a script of the project's can write a long list of them."));
-            return;
         };
-        self.ask(&part, ui);
-        ui.heading(&part.name);
-        if !part.description.is_empty() {
-            ui.wrapped_label(&part.description);
+        self.editor_ui(ui, &parts);
+        self.delete_ui(ui, &parts);
+        if parts.parts.is_empty() {
+            let what = format!("A part is an app, a form, a service: anything you look into as one. Give it its code, its entries in the logs, its docs pages, its tickets and its scripts, chosen from the project's own, and its view shows them all together: its recent errors and commits, its pages and tickets, and buttons for its scripts. Parts are saved in {PARTS_FILE}, committed with the project.");
+            if crate::layout::empty_state(ui, "No parts yet", &what, Some(crate::widgets::Action::icon("Add Part", "plus", "success"))) {
+                self.start_editing(None, Part::default());
+            }
+            return;
         }
-        self.errors_ui(ui, &part);
-        self.commits_ui(ui);
-        self.links_ui(ui, &part);
+        // With many, a search narrows them
+        if parts.parts.len() > 6 {
+            crate::layout::toolbar(ui, |ui| crate::widgets::text_field(ui, "Find a part", &mut self.filter, "A name or group", false), &[]);
+        }
+        // The parts beside the one chosen; one at a time when narrow, the part once one is chosen
+        let reveal = self.reveal.take();
+        let me = std::cell::RefCell::new(&mut *self);
+        crate::layout::list_detail(
+            ui,
+            "parts-split",
+            crate::layout::ListDetail::new("Parts and the part chosen", ("Parts", "Part")),
+            reveal,
+            |ui| ui.scroll_area("parts-list", f32::INFINITY, |ui| me.borrow_mut().list_ui(ui, &parts)),
+            |ui| ui.scroll_area("parts-part", f32::INFINITY, |ui| me.borrow_mut().chosen_ui(ui, &parts)),
+        );
     }
 
-    /// Its recent errors in the log index, by day, and the newest.
+    /// Chooses part `id` (None: none), showing it when only one pane fits.
+    fn choose(&mut self, id: Option<String>) {
+        self.reveal = Some(if id.is_some() { fabric_ui::widgets::SplitPane::Second } else { fabric_ui::widgets::SplitPane::First });
+        self.chosen = id;
+    }
+
+    /// Every part, as a card under its group, with Edit (where Delete is) and Open.
+    fn list_ui(&mut self, ui: &mut Ui, parts: &Parts) {
+        let filter = self.filter.trim().to_lowercase();
+        let shown: Vec<(usize, &Part)> = parts.parts.iter().enumerate().filter(|(_, p)| filter.is_empty() || crate::pickers::matches(&format!("{} {} {}", p.name, p.group, p.description), &filter)).collect();
+        if shown.is_empty() {
+            ui.weak("No parts match.");
+        }
+        // By group, A to Z, the parts in none last
+        let mut groups: Vec<String> = shown.iter().map(|(_, p)| p.group.trim().to_string()).collect();
+        groups.sort_by_key(|g| (g.is_empty(), g.to_lowercase()));
+        groups.dedup();
+        let titled = groups.iter().any(|g| !g.is_empty());
+        let mut open = None;
+        let mut edit = None;
+        let accent = crate::widgets::color(ui, "info");
+        for (g, group) in groups.iter().enumerate() {
+            if titled {
+                if g > 0 {
+                    ui.add_space(crate::layout::SECTION_GAP);
+                }
+                crate::widgets::strong(ui, if group.is_empty() { "Other parts" } else { group });
+            }
+            for (at, part) in shown.iter().filter(|(_, p)| p.group.trim() == group) {
+                ui.add_space(crate::layout::ROW_GAP);
+                let chosen = self.chosen.as_deref() == Some(part.id.as_str());
+                ui.push_id(("part", part.id.as_str()), |ui| {
+                    crate::widgets::bordered(ui, fabric_ui::Color::TRANSPARENT, if chosen { accent } else { None }, |ui| {
+                        crate::widgets::strong(ui, &part.name);
+                        if !part.description.is_empty() {
+                            ui.weak(&part.description);
+                        }
+                        ui.small(&summary(part));
+                        let (_, pressed) = crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::icon("Edit", "pencil", "secondary"), crate::widgets::Action::icon("Open", "eye", "primary")]);
+                        ui.access(&pressed[0], fabric_ui::Role::Button, &format!("Edit {}", part.name));
+                        ui.access(&pressed[1], fabric_ui::Role::Button, &format!("Open {}", part.name));
+                        if pressed[0].clicked() {
+                            edit = Some(*at);
+                        }
+                        if pressed[1].clicked() {
+                            open = Some(part.id.clone());
+                        }
+                    });
+                });
+            }
+        }
+        if let Some(id) = open {
+            self.choose(Some(id));
+        }
+        if let Some(at) = edit {
+            self.start_editing(Some(at), parts.parts[at].clone());
+        }
+    }
+
+    /// The part chosen, or what to do to see one.
+    fn chosen_ui(&mut self, ui: &mut Ui, parts: &Parts) {
+        match self.part() {
+            Some(part) => self.part_ui(ui, &part, parts),
+            None => {
+                ui.weak("Choose a part to see it here.");
+            }
+        }
+    }
+
+    /// One part's view: its name with Edit (where Delete is), then its errors, commits, docs, tickets, scripts and code.
+    fn part_ui(&mut self, ui: &mut Ui, part: &Part, parts: &Parts) {
+        let (_, pressed) = crate::widgets::action_row(
+            ui,
+            |ui| {
+                ui.heading(&part.name);
+            },
+            &[crate::widgets::Action::icon("Edit", "pencil", "secondary")],
+        );
+        if pressed[0].clicked()
+            && let Some(at) = parts.parts.iter().position(|p| p.id == part.id)
+        {
+            self.start_editing(Some(at), part.clone());
+        }
+        self.ask(part, ui);
+        if !part.group.is_empty() {
+            ui.small(&part.group);
+        }
+        if !part.description.is_empty()
+            && let Some(url) = crate::webui_md::markdown_ui(ui, &part.description)
+        {
+            crate::layout::open_link(&self.app, &url);
+        }
+        self.errors_ui(ui, part);
+        self.commits_ui(ui);
+        self.links_ui(ui, part);
+    }
+
+    /// Asks before deleting the part asked to be (from its Edit dialog).
+    fn delete_ui(&mut self, ui: &mut Ui, parts: &Parts) {
+        let Some(id) = self.confirm_delete.clone() else { return };
+        let mut open = true;
+        let name = parts.parts.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+        if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Part", &format!("Delete {name} from the project's parts? Its code, logs and pages are left as they are."), "Delete", "Cancel") {
+            if yes {
+                let mut next = parts.clone();
+                next.parts.retain(|p| p.id != id);
+                self.save(next);
+            }
+            self.confirm_delete = None;
+        } else if !open {
+            self.confirm_delete = None;
+        }
+    }
+
+    /// Its recent errors in the log index, by day, and the newest, with Open in Logs at the right of its title.
     fn errors_ui(&mut self, ui: &mut Ui, part: &Part) {
-        ui.label(&format!("Errors in the last {ERROR_DAYS} days"));
-        if part.logs.trim().is_empty() {
-            ui.weak("Give the part its search in the logs (Edit Part) to see its errors.");
+        let search = !part.logs.trim().is_empty();
+        let actions = if search { vec![crate::widgets::Action::icon("Open in Logs", "list", "secondary")] } else { Vec::new() };
+        if crate::layout::section_header(ui, &format!("Errors in the last {ERROR_DAYS} days"), &actions).first().is_some_and(|r| r.clicked()) {
+            self.asked.push(Asked::Logs(part.logs.trim().to_string()));
+        }
+        if !search {
+            ui.weak("Give the part its search in the logs (Edit) to see its errors.");
             return;
         }
         match self.errors.as_ref().filter(|(id, _)| *id == part.id).map(|(_, r)| r.clone()) {
@@ -301,15 +465,11 @@ impl PartsPage {
                 }
             }
         };
-        if crate::widgets::button(ui, "Open in Logs", "secondary").clicked() {
-            self.asked.push(Asked::Logs(part.logs.trim().to_string()));
-        }
     }
 
     /// The recent commits that touched its code.
     fn commits_ui(&mut self, ui: &mut Ui) {
-        ui.add_space(8.0);
-        ui.label("Recent commits to its code");
+        crate::layout::section(ui, "Recent commits to its code", None, |_| {});
         match self.commits.as_ref().map(|(_, r)| r.clone()) {
             None | Some(Ok(Value::Null)) => {
                 ui.weak("Reading…");
@@ -333,8 +493,7 @@ impl PartsPage {
     /// Its docs, tickets, scripts and code.
     fn links_ui(&mut self, ui: &mut Ui, part: &Part) {
         let pages = nav_pages(&taskproxy::shell_view::navigation_value(&self.app));
-        ui.add_space(8.0);
-        ui.label("Docs");
+        crate::layout::section(ui, "Docs", None, |_| {});
         if part.docs.is_empty() {
             ui.weak("None yet.");
         }
@@ -346,9 +505,12 @@ impl PartsPage {
                 }
             }
         });
-        ui.label("Tickets");
-        if part.tickets.is_empty() {
+        crate::layout::section(ui, "Tickets", None, |_| {});
+        if part.tickets.is_empty() && part.ticket_search.trim().is_empty() {
             ui.weak("None yet.");
+        }
+        if !part.ticket_search.trim().is_empty() {
+            self.open_tickets_ui(ui, part);
         }
         ui.horizontal_wrapped(|ui| {
             for (i, link) in part.tickets.iter().enumerate() {
@@ -365,7 +527,7 @@ impl PartsPage {
                 }
             }
         });
-        ui.label("Scripts");
+        crate::layout::section(ui, "Scripts", None, |_| {});
         if part.scripts.is_empty() {
             ui.weak("None yet.");
         }
@@ -377,7 +539,7 @@ impl PartsPage {
                 }
             }
         });
-        ui.label("Code");
+        crate::layout::section(ui, "Code", None, |_| {});
         if part.code.is_empty() {
             ui.weak("None yet.");
         }
@@ -392,80 +554,52 @@ impl PartsPage {
         }
     }
 
-    /// The part edited: its name, group, description, code, log search, docs, tickets and scripts; Save, Cancel and
-    /// Delete.
-    fn editor_ui(&mut self, ui: &mut Ui, parts: &Parts) {
-        let Some((at, mut part, mut typed)) = self.editing.clone() else { return };
-        ui.heading(if at.is_some() { "Edit Part" } else { "Add Part" });
-        ui.label("Name");
-        ui.text_edit(&mut part.name, "Name");
-        ui.label("Group (Apps, Forms…)");
-        ui.text_edit(&mut part.group, "Group");
-        ui.label("Description");
-        ui.text_edit(&mut part.description, "Description");
-        ui.label("Code: files, folders or patterns from the project's folder, a line each");
-        ui.text_edit_multiline(&mut typed[0], "Code", 3);
-        ui.label("Its entries in the logs: a search, such as form=contact or app:shop");
-        ui.text_edit(&mut part.logs, "Log search");
-        ui.label("Docs: the project's pages about it");
-        let pages = nav_pages(&taskproxy::shell_view::navigation_value(&self.app));
-        ui.horizontal_wrapped(|ui| {
-            for (name, url) in &pages {
-                let mut on = part.docs.contains(url);
-                if ui.push_id(("doc-pick", url), |ui| ui.checkbox(&mut on, name)).changed() {
-                    if on {
-                        part.docs.push(url.clone());
-                    } else {
-                        part.docs.retain(|d| d != url);
+    /// Its open tickets, as the ticket plugins find them by its search, each opening in the browser.
+    fn open_tickets_ui(&mut self, ui: &mut Ui, part: &Part) {
+        let asked_for = format!("{}|{}", part.id, part.ticket_search.trim());
+        match self.open_tickets.as_ref().filter(|(id, _)| *id == asked_for).map(|(_, r)| r.clone()) {
+            None | Some(Ok(Value::Null)) => {
+                ui.weak("Asking the ticket plugins…");
+            }
+            Some(Err(err)) => {
+                ui.weak(&err);
+            }
+            Some(Ok(list)) => {
+                let list = list.as_array().cloned().unwrap_or_default();
+                if list.is_empty() {
+                    ui.weak("No open tickets match its search, or no ticket plugin is set up here.");
+                }
+                for (i, t) in list.iter().enumerate() {
+                    if let Some(err) = t["error"].as_str() {
+                        ui.weak(&format!("{}: {err}", t["name"].as_str().unwrap_or_default()));
+                        continue;
+                    }
+                    let label = format!("{} {}", t["reference"].as_str().unwrap_or_default(), t["title"].as_str().unwrap_or_default());
+                    let url = t["url"].as_str().unwrap_or_default().to_string();
+                    let r = ui.push_id(("open-ticket", i), |ui| ui.add_enabled(url.starts_with("https://") || url.starts_with("http://"), |ui| crate::widgets::link(ui, &label)));
+                    if r.clicked() {
+                        self.call("open_url", json!({ "url": url }), |r| match r {
+                            Ok(_) => Incoming::Note(String::new(), "info"),
+                            Err(err) => Incoming::Note(err, "danger"),
+                        });
                     }
                 }
-            }
-        });
-        ui.label("Tickets: a line each as Name | where (an app route such as a plugin's search, or a web address)");
-        ui.text_edit_multiline(&mut typed[2], "Tickets", 2);
-        ui.label("Scripts: the project's .ps1 files, a line each");
-        ui.text_edit_multiline(&mut typed[1], "Scripts", 2);
-        self.editing = Some((at, part.clone(), typed.clone()));
-        let (cancel, chosen) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Save Part", "success")]);
-        if cancel {
-            self.editing = None;
-            return;
-        }
-        if at.is_some() && crate::widgets::button(ui, "Delete Part", "danger").clicked() {
-            self.confirm_delete = at;
-        }
-        if chosen[0].clicked() {
-            let mut next = parts.clone();
-            part.code = lines(&typed[0]);
-            part.scripts = lines(&typed[1]);
-            part.tickets = links(&typed[2]);
-            if part.id.is_empty() {
-                part.id = id_for(&part.name, parts);
-            }
-            self.chosen = Some(part.id.clone());
-            match at {
-                Some(at) if at < next.parts.len() => next.parts[at] = part,
-                _ => next.parts.push(part),
-            }
-            self.save(next);
-        }
-        if let Some(at) = self.confirm_delete {
-            let mut open = true;
-            let name = parts.parts.get(at).map(|p| p.name.clone()).unwrap_or_default();
-            if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Part", &format!("Delete {name} from the project's parts? Its code, logs and pages are left as they are."), "Delete", "Cancel") {
-                if yes {
-                    let mut next = parts.clone();
-                    if at < next.parts.len() {
-                        next.parts.remove(at);
-                    }
-                    self.save(next);
-                }
-                self.confirm_delete = None;
-            } else if !open {
-                self.confirm_delete = None;
             }
         }
     }
+}
+
+/// What a part has, in a line: how many code paths, pages and scripts, and its searches.
+fn summary(part: &Part) -> String {
+    let count = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+    let mut bits: Vec<String> = [count(part.code.len(), "code path", "code paths"), count(part.docs.len(), "page", "pages"), count(part.scripts.len(), "script", "scripts"), count(part.tickets.len(), "ticket link", "ticket links")].into_iter().flatten().collect();
+    if !part.logs.trim().is_empty() {
+        bits.push(format!("logs: {}", part.logs.trim()));
+    }
+    if !part.ticket_search.trim().is_empty() {
+        bits.push(format!("tickets: {}", part.ticket_search.trim()));
+    }
+    if bits.is_empty() { String::from("Nothing added yet: Edit it to add its code, pages and scripts.") } else { bits.join(" · ") }
 }
 
 #[cfg(test)]
@@ -474,63 +608,91 @@ mod tests {
     use fabric_ui::{Role, vec2};
 
     #[test]
-    fn typed_lists_and_links_are_read_a_line_each() {
-        assert_eq!(lines(" a \n\n b"), ["a", "b"]);
-        assert_eq!(links("Open | /plugin/jira/search?q=x\nhttps://example.com"), [PartLink { name: String::from("Open"), to: String::from("/plugin/jira/search?q=x") }, PartLink { name: String::from("https://example.com"), to: String::from("https://example.com") }]);
+    fn a_new_parts_id_is_its_own_and_pages_keep_their_names() {
         let parts = Parts { parts: vec![Part { id: String::from("contact-form"), ..Default::default() }] };
         assert_eq!(id_for("Contact Form", &parts), "contact-form-2");
         let nav = json!([{ "name": "Guide", "url": "/a", "children": [{ "name": "Forms", "url": "/b", "children": null }] }, { "name": "Folder", "url": "", "children": null }]);
         assert_eq!(nav_pages(&nav), [(String::from("Guide"), String::from("/a")), (String::from("Forms"), String::from("/b"))]);
+        let full = Part { code: vec![String::from("a")], docs: vec![String::from("/a"), String::from("/b")], logs: String::from("form=contact"), ..Default::default() };
+        assert_eq!(summary(&full), "1 code path · 2 pages · logs: form=contact");
     }
 
-    /// A part is added, then shows its commits, its errors from the log index, its docs and its scripts, each a
-    /// button that asks the shell for what it opens.
+    /// Steps `h` until `done`, a frame at a time.
+    fn until(h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&fabric_ui::Harness<'_>) -> bool) {
+        let started = Instant::now();
+        loop {
+            h.step();
+            if done(h) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Clicks a widget once it's shown, brought into view in the dialog's scrolling form first.
+    fn click_shown(h: &mut fabric_ui::Harness<'_>, role: Role, label: &str) {
+        until(h, label, &|h| h.query(role, label).is_some());
+        h.request(role, label, fabric_ui::AccessAction::ScrollIntoView).step();
+        h.click(role, label).step();
+    }
+
+    /// Opens `root` as the project, its log sources indexed, and Parts drawn on it.
+    async fn parts_on(dir: &std::path::Path, root: &std::path::Path) -> std::rc::Rc<std::cell::RefCell<PartsPage>> {
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "logs_index", Args::new(json!({ "offset": 0 })).unwrap()).await.unwrap();
+        std::rc::Rc::new(std::cell::RefCell::new(PartsPage::new(app, Arc::new(|| {}))))
+    }
+
+    /// A part is added in the dialog choosing its file, its log search's value, its page and its script from the
+    /// project's own, then shows its commits, its errors from the log index, its docs and its scripts, each a button
+    /// that asks the shell for what it opens.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_part_is_added_and_shows_its_commits_errors_docs_and_scripts() {
+    async fn a_part_is_added_from_choices_and_shows_its_commits_errors_docs_and_scripts() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join("site/forms")).unwrap();
         std::fs::write(root.join("site/forms/contact.cfm"), "1").unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/Deploy.ps1"), "1").unwrap();
         crate::repo_setup::TEST.init(&root).unwrap();
         crate::repo_setup::TEST.commit_all(&root, "Add the contact form").unwrap();
         std::fs::create_dir_all(root.join("logs")).unwrap();
         std::fs::write(root.join("logs/app.log"), "2026-12-07 10:00:00 ERROR form=contact failed\n2026-12-07 10:01:00 ERROR form=order failed\n").unwrap();
         std::fs::create_dir_all(root.join(".taskproxy/logs")).unwrap();
         std::fs::write(root.join(".taskproxy/logs/sources.json"), json!({ "sources": [{ "id": "app", "name": "App", "path": "logs/app.log", "index": true }] }).to_string()).unwrap();
-        std::fs::write(root.join(".taskproxy/Navigation.json"), json!([{ "name": "Contact Guide", "icon": "book", "url": "/guide", "children": null }]).to_string()).unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
-        let path = root.to_string_lossy().replace('\\', "/");
-        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
-        taskproxy::commands::from_window(&app, "taskproxy", "logs_index", Args::new(json!({ "offset": 0 })).unwrap()).await.unwrap();
-        let page = std::rc::Rc::new(std::cell::RefCell::new(PartsPage::new(app, Arc::new(|| {}))));
+        std::fs::write(root.join(".taskproxy/Navigation.json"), json!([{ "name": "Guides", "icon": "folder", "url": "", "children": [{ "name": "Contact Guide", "icon": "book", "url": "/guide", "children": null }] }]).to_string()).unwrap();
+        let page = parts_on(dir.path(), &root).await;
         let drawn = page.clone();
         let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         h.set_size(vec2(1200.0, 1400.0)).step();
-        let until = |h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&fabric_ui::Harness<'_>) -> bool| {
-            let started = Instant::now();
-            loop {
-                h.step();
-                if done(h) {
-                    break;
-                }
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        until(&mut h, "parts read", &|h| h.query(Role::Button, "Add Part").is_some());
-        h.click(Role::Button, "Add Part").step();
+        click_shown(&mut h, Role::Button, "Add Part");
         h.focus(Role::TextInput, "Name");
         h.type_text("Contact form");
-        h.focus(Role::MultilineTextInput, "Code");
-        h.type_text("site/forms/contact*");
-        h.focus(Role::TextInput, "Log search");
-        h.type_text("form=contact");
-        h.click(Role::CheckBox, "Contact Guide").step();
-        h.focus(Role::MultilineTextInput, "Scripts");
-        h.type_text("scripts/Deploy.ps1");
+        // Its code, found by a word of its path
+        h.focus(Role::TextInput, "Find files and folders");
+        h.type_text("contact");
+        click_shown(&mut h, Role::Button, "site/forms/contact.cfm");
+        h.get(Role::Label, "site/forms/contact.cfm");
+        // Its log search, from a field's values the index knows, with its count
+        click_shown(&mut h, Role::ComboBox, "Field");
+        h.step();
+        h.click(Role::ListBoxOption, "form").step();
+        click_shown(&mut h, Role::Button, "form=contact (1)");
+        until(&mut h, "its count", &|h| h.query(Role::Label, "1 indexed entry matches").is_some());
+        // Its page, by its nav folder, and its script
+        h.request(Role::TextInput, "Find pages", fabric_ui::AccessAction::ScrollIntoView).step();
+        h.focus(Role::TextInput, "Find pages");
+        h.type_text("guides");
+        click_shown(&mut h, Role::Button, "Guides / Contact Guide");
+        click_shown(&mut h, Role::Button, "scripts/Deploy.ps1");
         h.click(Role::Button, "Save Part").step();
         until(&mut h, "saved and shown", &|h| h.query(Role::Heading, "Contact form").is_some());
-        assert!(root.join(PARTS_FILE).is_file());
+        let saved: Parts = serde_json::from_str(&std::fs::read_to_string(root.join(PARTS_FILE)).unwrap()).unwrap();
+        let part = &saved.parts[0];
+        assert_eq!((part.code.as_slice(), part.logs.as_str(), part.docs.as_slice(), part.scripts.as_slice()), (&[String::from("site/forms/contact.cfm")][..], "form=contact", &[String::from("/guide")][..], &[String::from("scripts/Deploy.ps1")][..]));
         until(&mut h, "its commit", &|h| h.all(Role::Label).iter().any(|n| n.label.contains("Add the contact form")));
         until(&mut h, "its error, not the order form's", &|h| h.query(Role::Label, "1 error").is_some());
         h.click(Role::Button, "Contact Guide").step();
@@ -539,8 +701,137 @@ mod tests {
         let asked: Vec<String> = page.borrow_mut().asked.drain(..).map(|a| match a {
             Asked::Go(to) => format!("go {to}"),
             Asked::Logs(search) => format!("logs {search}"),
-            Asked::Started => String::from("started"),
+            Asked::Started(terminal) => format!("started {terminal}"),
         }).collect();
-        assert_eq!(asked, ["go /guide", "started", "logs form=contact"]);
+        assert_eq!(asked, ["go /guide", "started scripts/Deploy.ps1", "logs form=contact"]);
+        // Listed beside it, with Edit and Open
+        h.get(Role::Button, "Open Contact form");
+        h.get(Role::Button, "Edit Contact form");
+    }
+
+    /// Editing a part: a code folder chosen offers its scripts and the pages naming it, each added with a click; the
+    /// part is then deleted from its Edit dialog only once that's confirmed, leaving the empty page that explains parts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_is_edited_with_a_folders_suggestions_and_deleted_after_confirming() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("site/shop/tools")).unwrap();
+        std::fs::write(root.join("site/shop/tools/Reset.ps1"), "1").unwrap();
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join(".taskproxy/pages/p1.md"), "---\ntitle: \"Shop Guide\"\n---\n\nHow the shop takes orders.\n").unwrap();
+        std::fs::write(root.join(".taskproxy/Navigation.json"), json!([{ "name": "Shop Guide", "icon": "book", "url": "/p1", "children": null }]).to_string()).unwrap();
+        std::fs::write(root.join(PARTS_FILE), json!({ "parts": [{ "id": "shop", "name": "Shop", "group": "Apps" }] }).to_string()).unwrap();
+        let page = parts_on(dir.path(), &root).await;
+        let drawn = page.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 1400.0)).step();
+        click_shown(&mut h, Role::Button, "Edit Shop");
+        h.focus(Role::TextInput, "Find files and folders");
+        h.type_text("shop");
+        click_shown(&mut h, Role::Button, "Choose site/shop");
+        click_shown(&mut h, Role::Button, "Add script site/shop/tools/Reset.ps1");
+        click_shown(&mut h, Role::Button, "Add page Shop Guide");
+        assert!(h.query(Role::Button, "Add page Shop Guide").is_none(), "added once");
+        h.click(Role::Button, "Save Part").step();
+        until(&mut h, "saved", &|_| std::fs::read_to_string(root.join(PARTS_FILE)).is_ok_and(|t| t.contains("Reset.ps1")));
+        let saved: Parts = serde_json::from_str(&std::fs::read_to_string(root.join(PARTS_FILE)).unwrap()).unwrap();
+        assert_eq!((saved.parts[0].code.clone(), saved.parts[0].docs.clone(), saved.parts[0].group.as_str()), (vec![String::from("site/shop")], vec![String::from("/p1")], "Apps"));
+        until(&mut h, "the dialog closed", &|_| page.borrow().editing.is_none());
+        // Deleted from its Edit dialog, only once confirmed
+        click_shown(&mut h, Role::Button, "Edit Shop");
+        click_shown(&mut h, Role::Button, "Delete Part");
+        until(&mut h, "asked", &|h| h.query(Role::AlertDialog, "Delete Part").is_some());
+        assert!(page.borrow().editing.is_none(), "the Edit dialog closed for the question");
+        h.press(fabric_ui::Key::Escape).step();
+        h.step();
+        assert_eq!(serde_json::from_str::<Parts>(&std::fs::read_to_string(root.join(PARTS_FILE)).unwrap()).unwrap().parts.len(), 1);
+        click_shown(&mut h, Role::Button, "Edit Shop");
+        click_shown(&mut h, Role::Button, "Delete Part");
+        until(&mut h, "asked again", &|h| h.query(Role::AlertDialog, "Delete Part").is_some());
+        h.click(Role::Button, "Delete").step();
+        until(&mut h, "deleted, and parts explained", &|h| h.query(Role::Label, "No parts yet").is_some());
+        assert!(serde_json::from_str::<Parts>(&std::fs::read_to_string(root.join(PARTS_FILE)).unwrap()).unwrap().parts.is_empty());
+    }
+
+    /// An answer asked in another project (part ids can be the same there) is left out.
+    #[test]
+    fn another_projects_answers_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = PartsPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/b"));
+        page.inbox.lock().unwrap().push(Incoming::Commits(Some(String::from("/a")), String::from("web"), Ok(json!([{ "short": "abc" }]))));
+        page.receive();
+        assert!(page.commits.is_none());
+        page.inbox.lock().unwrap().push(Incoming::Commits(Some(String::from("/b")), String::from("web"), Ok(json!([]))));
+        page.receive();
+        assert!(page.commits.is_some());
+    }
+
+    /// A part's open tickets are the ticket plugins' answer to its search, everyone's, each opening in the browser.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parts_open_tickets_are_listed_from_its_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(PARTS_FILE), json!({ "parts": [{ "id": "checkout", "name": "Checkout", "ticketSearch": "checkout" }] }).to_string()).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let manifest = json!({ "id": "tracker", "name": "Tracker", "version": "2.3.0", "apiVersion": 1, "description": "", "category": "issue-tracking", "icon": "ticket", "permissions": {}, "pages": [], "contributes": ["tickets"] });
+        taskproxy::shell_view::testing::show_plugins(&app, vec![manifest], |_, _, _| Value::Null, |_, request| {
+            match request.get("tickets") {
+                Some(asked) if asked["everyone"] == true && asked["search"] == "checkout" => json!([{ "key": "SHOP-9", "title": "Card declined twice", "url": "https://tracker.example.com/SHOP-9" }]),
+                Some(_) => json!([]),
+                None => json!({}),
+            }
+        }, |_| Vec::new(), json!([]))
+        .unwrap();
+        let played = taskproxy::os::play(&app);
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PartsPage::new(app, Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 1400.0)).step();
+        click_shown(&mut h, Role::Button, "Open Checkout");
+        let started = Instant::now();
+        while h.query(Role::Link, "SHOP-9 Card declined twice").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.click(Role::Link, "SHOP-9 Card declined twice").step();
+        let started = Instant::now();
+        while played.opened().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "opened");
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(played.opened(), ["https://tracker.example.com/SHOP-9"]);
+        assert!(page.borrow().note.is_none(), "opening says nothing");
+    }
+
+    /// The AI Guide's Suggest the project's parts: the project's files go to the played model, its proposal shows in a dialog with what's
+    /// new checked; one unchecked, Apply saves only the rest, and the screen reads its list again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ai_guide_proposes_parts_and_saves_only_those_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        for folder in ["site/checkout", "site/admin"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("index.cfm"), "x").unwrap();
+        }
+        let (app, sent) = crate::ai_guide::tests::played(dir.path(), &root, r#"[{ "name": "Checkout", "group": "Apps", "code": ["site/checkout"], "reason": "its own folder" }, { "name": "Admin", "code": ["site/admin"] }]"#).await;
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PartsPage::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(fabric_ui::vec2(1100.0, 1200.0)).step();
+        assert_eq!(page.borrow().guide_actions().iter().map(|a| a.0).collect::<Vec<_>>(), vec![crate::ai_guide::PARTS.id]);
+        page.borrow_mut().guide_run(crate::ai_guide::PARTS.id);
+        h.step();
+        let saved = crate::ai_guide::tests::review_flow(&mut h, &crate::ai_guide::PARTS, "Admin", &root.join(PARTS_FILE), &|v| v["parts"].as_array().is_some_and(|l| !l.is_empty()));
+        let parts: Parts = serde_json::from_value(saved).unwrap();
+        assert_eq!(parts.parts, vec![Part { id: String::from("checkout"), name: String::from("Checkout"), group: String::from("Apps"), code: vec![String::from("site/checkout")], ..Default::default() }]);
+        assert!(sent.lock().unwrap().contains("- site/checkout (1)"), "{}", sent.lock().unwrap());
+        crate::ai_guide::tests::until(&mut h, "said and read again", &|h| h.query(fabric_ui::Role::Label, crate::ai_guide::PARTS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::PARTS.title).is_none());
     }
 }

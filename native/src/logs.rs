@@ -1,15 +1,18 @@
 //! Logs (`/logs`): a project's logs without a terminal. Its sources are saved once (`.taskproxy/logs/sources.json`,
 //! through `taskproxy::services::logs`) and a click away: a file or folder of this computer, or a file on a server
 //! over SSH. Lines arrive live (asked for a batch at a time, after the last one had), errors and warnings marked by
-//! their level, JSON lines shown as their fields. Filters by text, level and time, saved as buttons; lines chosen
-//! (Ctrl and Shift for more) or shown are copied; a watched pattern found in a new line raises an alert. Its Search
+//! their level, JSON lines shown as their fields. Filters by text, and by level and time as chip rows, saved as chips
+//! (named in a dialog); lines chosen (Ctrl and Shift for more) or shown are copied; a watched pattern found in a new
+//! line raises an alert (patterns added and edited in a dialog). Its Search
 //! and Reports tab (`logs_reports.rs`) searches and counts the sources read into the index.
 
 #[path = "logs_reports.rs"]
 mod reports;
+#[path = "logs_source.rs"]
+mod source_form;
 
 use fabric_ui::widgets::{ListOptions, Selection};
-use fabric_ui::{Color, Rect, Role, Sense, Ui, vec2};
+use fabric_ui::{Rect, Role, Sense, Ui, vec2};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,7 +20,7 @@ use std::time::{Duration, Instant};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 use taskproxy::services::log_reports::{FORMATS_FILE, LogFormat, Query, Reports};
-use taskproxy::services::logs::{LogSettings, LogSource, SavedFilter, SourceKind};
+use taskproxy::services::logs::{LogSettings, LogSource, SavedFilter};
 
 /// How often a source followed is asked for its new lines.
 const EVERY: Duration = Duration::from_millis(400);
@@ -67,8 +70,8 @@ impl Level {
     }
 }
 
-/// A line's level: a JSON line's `level`/`severity`, else a level word written as logs write them (`ERROR`,
-/// `[warn]`, `level=info`, `Exception`).
+/// A line's level: a JSON line's `level`/`severity`, else as its text says it (`log_reports::level_in`, which the
+/// index reads levels with too).
 pub fn level_of(text: &str, fields: Option<&[(String, String)]>) -> Option<Level> {
     let word = |w: &str| -> Option<Level> {
         match w.to_lowercase().as_str() {
@@ -84,19 +87,12 @@ pub fn level_of(text: &str, fields: Option<&[(String, String)]>) -> Option<Level
     {
         return Some(level);
     }
-    // A level word on its own, upper case or bracketed or after `level=`: "error" in a sentence isn't one
-    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '=' || c == '[' || c == ']' || c == '"' || c == ':')) {
-        let bare = token.trim_matches(|c: char| c == '[' || c == ']' || c == '"' || c == ':');
-        let bare = bare.strip_prefix("level=").or_else(|| bare.strip_prefix("severity=")).unwrap_or(bare);
-        let marked = token.starts_with('[') || token.contains("level=") || token.contains("severity=") || (bare.len() > 2 && bare.chars().all(|c| c.is_ascii_uppercase()));
-        if marked && let Some(level) = word(bare) {
-            return Some(level);
-        }
+    match taskproxy::services::log_reports::level_in(text)? {
+        "error" => Some(Level::Error),
+        "warning" => Some(Level::Warning),
+        "info" => Some(Level::Info),
+        _ => Some(Level::Debug),
     }
-    if text.contains("Exception") || text.contains("Traceback") || text.contains("panicked at") {
-        return Some(Level::Error);
-    }
-    None
 }
 
 /// A JSON object's fields, as `name: value`, its message first.
@@ -208,7 +204,8 @@ pub(crate) const SINCE: [(&str, Option<u64>); 5] = [("Any time", None), ("Last 1
 
 enum Incoming {
     Settings(String, Result<LogSettings, String>),
-    Lines { source: String, result: Result<Value, String> },
+    /// A source's lines, for the project they were asked in (source ids are the same in every project).
+    Lines { project: Option<String>, source: String, result: Result<Value, String> },
     Saved(Result<LogSettings, String>),
     Failed(String),
     Note(String, &'static str),
@@ -219,6 +216,19 @@ enum Incoming {
     Index(Result<Value, String>),
     Answer(Query, Result<Value, String>),
     OpenFile(String),
+    /// The logs set-up plugins read from their services (`logs_plugin_sources`).
+    PluginSources(Result<Value, String>),
+    /// An answer for the Add Log Source dialog.
+    Source(source_form::Reply),
+}
+
+/// A watched pattern in its dialog: which it replaces (None: a new one), the pattern, and the runbook chosen (0: none,
+/// else the navigation's page at that place less one).
+#[derive(Clone, Debug, Default)]
+struct WatchForm {
+    at: Option<usize>,
+    pattern: String,
+    runbook: usize,
 }
 
 /// The page's tabs, kept per project (`_logsTab`).
@@ -236,6 +246,8 @@ pub struct Logs {
     pub lines: Vec<Shown>,
     since: u64,
     pub status: String,
+    /// The logs set-up plugins read, once asked for (a source from a plugin being edited).
+    pub plugin_sources: Option<Result<Vec<Value>, String>>,
     /// Asked for lines and not answered yet, and when last asked.
     asking: bool,
     asked_at: Option<Instant>,
@@ -244,10 +256,19 @@ pub struct Logs {
     pub note: Option<(String, &'static str)>,
     /// The source edited (Sources), and which it replaces.
     pub editing: Option<(Option<usize>, LogSource)>,
-    pub new_watch: String,
-    pub filter_name: String,
+    /// What the source's dialog has found to choose from, while it's open.
+    form: Option<source_form::Form>,
+    /// The watched pattern being added or edited (its dialog open), and one asked to stop being watched.
+    watch_form: Option<WatchForm>,
+    confirm_watch: Option<usize>,
+    /// The name the filter shown is being saved as (its dialog open).
+    pub filter_form: Option<String>,
+    /// What copying said, shown by the buttons that copy.
+    pub row_note: Option<(String, &'static str)>,
     /// Alerts raised by watched patterns, for the shell.
     pub alerts: Vec<(String, String)>,
+    /// What an alert raised offers: its text, the button's words, and the route it opens (a watched pattern's runbook).
+    pub alert_actions: Vec<(String, String, String)>,
     watch_last: HashMap<String, Instant>,
     /// A source asked to be deleted.
     confirm_delete: Option<usize>,
@@ -260,13 +281,57 @@ pub struct Logs {
     pub formats: Option<Result<Value, String>>,
     /// A project file an entry named, for the shell to open in Files.
     pub open_file: Option<String>,
+    /// A part an entry is of (its id), for the shell to show in Parts.
+    pub open_part: Option<String>,
+    /// A route for the shell to open (a plugin's new ticket filled with entries).
+    pub follow: Option<String>,
+    /// A link's lines being looked for: the first line's text (as cut in links) and how many.
+    pub finding: Option<(String, usize)>,
+    /// The row to bring into sight once (the newest when lines arrive, or a link's).
+    reveal: Option<usize>,
+    /// Lines were read and an answer since brought no more: what the source had is here.
+    caught_up: bool,
+    /// The AI Guide's Suggest Log Sources, reviewed here.
+    pub guide: crate::ai_guide::Review,
+}
+
+/// A new ticket's address `to` (a plugin's Create page), filled with entries' text: the first line as its summary,
+/// and every entry in a code block as its description.
+pub fn new_ticket(to: &str, texts: &[&str]) -> String {
+    let first = texts.first().and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty())).unwrap_or_default();
+    let summary: String = first.chars().take(120).collect();
+    let description = format!("From the logs:\n\n```\n{}\n```", texts.join("\n"));
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("summary", &summary).append_pair("description", &description).finish();
+    format!("{to}{}{query}", if to.contains('?') { "&" } else { "?" })
+}
+
+/// How much of a line's text a link carries.
+const LINK_TEXT: usize = 160;
+
+/// A link to `count` lines of the source `source`, from the line `first`: `/logs?source=…&line=…&count=…`, which the
+/// app opens at those lines (in a page, a commit or a ticket shown in Task Proxy).
+pub fn link_to(source: &str, first: &str, count: usize) -> String {
+    let line: String = first.chars().take(LINK_TEXT).collect();
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("source", source).append_pair("line", &line).append_pair("count", &count.to_string()).finish();
+    format!("/logs?{query}")
+}
+
+/// A link to lines read back: the source, the first line's text, and how many.
+pub fn parse_link(path: &str) -> Option<(String, String, usize)> {
+    let url = url::Url::parse(&format!("http://local{path}")).ok()?;
+    if url.path() != "/logs" {
+        return None;
+    }
+    let get = |name: &str| url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+    let source = get("source").filter(|s| !s.is_empty())?;
+    let line = get("line").filter(|l| !l.is_empty())?;
+    let count = get("count").and_then(|c| c.parse().ok()).unwrap_or(1usize).clamp(1, MOST);
+    Some((source, line, count))
 }
 
 impl Logs {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Logs {
         Logs {
-            app,
-            wake,
             inbox: Arc::default(),
             project: None,
             settings: None,
@@ -274,15 +339,20 @@ impl Logs {
             lines: Vec::new(),
             since: 0,
             status: String::new(),
+            plugin_sources: None,
             asking: false,
             asked_at: None,
             filter: Filter::default(),
             selection: Selection::new(),
             note: None,
             editing: None,
-            new_watch: String::new(),
-            filter_name: String::new(),
+            form: None,
+            watch_form: None,
+            confirm_watch: None,
+            filter_form: None,
+            row_note: None,
             alerts: Vec::new(),
+            alert_actions: Vec::new(),
             watch_last: HashMap::new(),
             confirm_delete: None,
             version: 0,
@@ -291,6 +361,64 @@ impl Logs {
             search: reports::Search::default(),
             formats: None,
             open_file: None,
+            open_part: None,
+            follow: None,
+            finding: None,
+            reveal: None,
+            caught_up: false,
+            guide: crate::ai_guide::Review::new(app.clone(), wake.clone()),
+            app,
+            wake,
+        }
+    }
+
+    /// The AI Guide's guided actions here, while a project is open.
+    pub fn guide_actions(&self) -> Vec<crate::ai_guide::GuideAction> {
+        crate::ai_guide::actions_of(&self.app, &[&crate::ai_guide::LOGS])
+    }
+
+    /// Runs one of `guide_actions` by its id.
+    pub fn guide_run(&mut self, id: &str) {
+        if id == crate::ai_guide::LOGS.id {
+            self.guide.start(&crate::ai_guide::LOGS);
+        }
+    }
+
+    /// Opens the Live tab at a link's lines (`parse_link`): its source chosen, the filter cleared, and the lines chosen
+    /// once they're read. Lines no longer kept are searched for in Search and Reports instead.
+    pub fn open_link(&mut self, source: &str, line: &str, count: usize) {
+        self.tab = 0;
+        self.kept.keep(&self.app, TABS[0]);
+        self.filter = Filter::default();
+        self.finding = Some((line.to_string(), count));
+        if self.chosen.as_deref() == Some(source) {
+            self.find_linked();
+        } else {
+            self.chosen = Some(source.to_string());
+            self.clear_lines();
+            self.follow();
+        }
+    }
+
+    /// Chooses a link's lines when they're here; once lines were read and it isn't, searches for it.
+    fn find_linked(&mut self) {
+        let Some((text, count)) = self.finding.clone() else { return };
+        let found = self.lines.iter().rposition(|l| !l.note && l.text.chars().take(LINK_TEXT).eq(text.chars()));
+        match found {
+            Some(at) => {
+                self.finding = None;
+                let last = (at + count - 1).min(self.lines.len() - 1);
+                self.selection = Selection::new();
+                self.selection.select_only(at);
+                self.selection.select_range_to(last);
+                self.reveal = Some(at);
+            }
+            None if self.caught_up => {
+                self.finding = None;
+                self.note = Some((String::from("Those lines aren't in the live view any more, so they're searched for here."), "info"));
+                self.show_search(&text);
+            }
+            None => {}
         }
     }
 
@@ -315,7 +443,7 @@ impl Logs {
 
     /// Reads the open project's settings again when another project opens.
     fn load(&mut self) {
-        let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.path);
+        let project = taskproxy::shell_view::open_project_path(&self.app);
         if project == self.project {
             return;
         }
@@ -331,6 +459,7 @@ impl Logs {
     }
 
     fn clear_lines(&mut self) {
+        self.caught_up = false;
         self.lines.clear();
         self.since = 0;
         self.selection = Selection::new();
@@ -368,7 +497,8 @@ impl Logs {
                     Err(err) => self.note = Some((format!("The log sources couldn't be saved: {err}"), "danger")),
                 },
                 Incoming::Failed(err) => self.note = Some((err, "danger")),
-                Incoming::Note(text, variant) => self.note = Some((text, variant)),
+                Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
+                Incoming::Note(..) => {}
                 Incoming::Formats(result) => self.formats = Some(result),
                 Incoming::FormatsSaved(result) => match result {
                     Ok(()) => {
@@ -388,19 +518,34 @@ impl Logs {
                 },
                 Incoming::Index(result) => self.take_index(result),
                 Incoming::Answer(query, result) => self.take_answer(query, result),
+                Incoming::PluginSources(result) => self.plugin_sources = Some(result.map(|v| v.as_array().cloned().unwrap_or_default())),
+                Incoming::Source(reply) => {
+                    if let Some(form) = self.form.as_mut() {
+                        form.receive(reply);
+                    }
+                }
                 Incoming::OpenFile(path) => {
                     crate::files::open_in_files(&self.app, &path);
                     self.open_file = Some(path);
                 }
-                Incoming::Lines { source, result } => {
-                    self.asking = false;
-                    if self.chosen.as_deref() != Some(source.as_str()) {
+                Incoming::Lines { project, source, result } => {
+                    if project != self.project || self.chosen.as_deref() != Some(source.as_str()) {
                         continue;
                     }
+                    self.asking = false;
+                    let (before, since) = (self.lines.len(), self.since);
                     match result {
-                        Ok(got) => self.take_lines(&got),
+                        Ok(got) => {
+                            self.take_lines(&got);
+                            self.caught_up |= since > 0 && self.since == since;
+                        }
                         Err(err) => self.status = err,
                     }
+                    // The newest brought into sight as lines arrive, unless lines are chosen (being read)
+                    if self.lines.len() != before && self.selection.is_empty() {
+                        self.reveal = self.lines.len().checked_sub(1);
+                    }
+                    self.find_linked();
                 }
             }
         }
@@ -413,7 +558,10 @@ impl Logs {
             self.lines.push(Shown::read(0, String::from("Lines were let go here: more arrived than are kept."), chrono::Utc::now().timestamp_millis(), true));
         }
         let watches: Vec<String> = self.settings.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.watches.clone()).unwrap_or_default();
+        let runbooks = self.settings.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.runbooks.clone()).unwrap_or_default();
         let name = self.source().map(|s| s.name).unwrap_or_default();
+        // (The first batch after following starts is the log's backlog: what's watched is only what's new since)
+        let backlog = self.since == 0;
         for line in got["lines"].as_array().into_iter().flatten() {
             let seq = line["seq"].as_u64().unwrap_or(0);
             if seq <= self.since {
@@ -422,7 +570,7 @@ impl Logs {
             self.since = seq;
             let text = line["text"].as_str().unwrap_or_default().to_string();
             let note = line["note"] == true;
-            if !note {
+            if !note && !backlog {
                 for watch in &watches {
                     if !watch.trim().is_empty()
                         && text.to_lowercase().contains(&watch.trim().to_lowercase())
@@ -430,6 +578,17 @@ impl Logs {
                     {
                         self.watch_last.insert(watch.clone(), Instant::now());
                         self.alerts.push((format!("{name}: {text}"), String::from("warning")));
+                        // (Its runbook offered on the alert)
+                        if let Some(route) = runbooks.get(watch).filter(|r| !r.is_empty()) {
+                            self.alert_actions.push((format!("{name}: {text}"), String::from("Open Runbook"), route.clone()));
+                        }
+                        // (And the team, where the project's set to)
+                        let (app, said) = (self.app.clone(), format!("{name}: {text}"));
+                        crate::ui::spawn_command(false, async move {
+                            if let Ok(args) = taskproxy::commands::Args::new(serde_json::json!({ "text": said })) {
+                                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "team_notify_log_alert", args).await;
+                            }
+                        });
                     }
                 }
             }
@@ -474,8 +633,8 @@ impl Logs {
             self.asking = true;
             self.asked_at = Some(Instant::now());
             let since = self.since;
-            let source = id.clone();
-            self.call("logs_lines", json!({ "source": id, "since": since }), move |result| Incoming::Lines { source, result });
+            let (source, project) = (id.clone(), self.project.clone());
+            self.call("logs_lines", json!({ "source": id, "since": since }), move |result| Incoming::Lines { project, source, result });
         }
         ui.ctx().request_repaint_after(EVERY.as_secs_f64());
     }
@@ -491,30 +650,50 @@ impl Logs {
         if self.note.as_ref().is_some_and(|(n, _)| n.is_empty()) {
             self.note = None;
         }
+        const WHAT: &str = "The project's logs, followed live, and searched and counted once indexed.";
         if self.project.is_none() {
-            ui.heading("Logs");
+            crate::layout::screen_header(ui, "Logs", Some(WHAT), &[]);
             ui.wrapped_label("Open a project to read its logs.");
             return;
         }
         let settings = match &self.settings {
             None => {
+                crate::layout::screen_header(ui, "Logs", Some(WHAT), &[]);
                 ui.weak("Reading the project's log sources…");
                 return;
             }
             Some(Err(err)) => {
                 let err = err.clone();
+                crate::layout::screen_header(ui, "Logs", Some(WHAT), &[]);
                 crate::widgets::alert(ui, &err, "danger", false);
                 return;
             }
             Some(Ok(settings)) => settings.clone(),
         };
+        let add = crate::widgets::Action::icon("Add Log Source", "plus", "success");
+        if crate::layout::screen_header(ui, "Logs", Some(WHAT), &[add])[0].clicked() {
+            self.start_source(None, LogSource { id: new_id(&settings), ..Default::default() });
+        }
+        // (What saving sources, filters and patterns said, under the header's actions)
         if let Some((text, variant)) = self.note.clone()
             && crate::widgets::alert(ui, &text, variant, true)
         {
             self.note = None;
         }
-        if self.editing.is_some() {
-            self.editor_ui(ui, &settings);
+        // The AI Guide's proposal, and the sources read again once what was chosen is saved
+        if self.guide.ui(ui)
+            && let Some(project) = self.project.clone()
+        {
+            self.call("logs_settings", json!({}), move |r| Incoming::Settings(project, Logs::read_settings(r)));
+        }
+        self.editor_ui(ui, &settings);
+        self.watch_form_ui(ui, &settings);
+        self.filter_form_ui(ui, &settings);
+        if settings.sources.is_empty() {
+            let what = "A log source is a file or folder of this computer, a file on a server over SSH, or a log a plugin reads. Sources are saved in .taskproxy/logs/sources.json, so everyone working on the project has them.";
+            if crate::layout::empty_state(ui, "No log sources yet", what, Some(add)) {
+                self.start_source(None, LogSource { id: new_id(&settings), ..Default::default() });
+            }
             return;
         }
         self.kept.tabs(ui, &self.app, &mut self.tab, &TABS);
@@ -526,8 +705,7 @@ impl Logs {
         self.poll(ui);
         self.sources_row(ui, &settings);
         if self.chosen.is_none() {
-            ui.wrapped_label("Add a log source: a file or folder of this computer, or a file on a server over SSH. Sources are saved in .taskproxy/logs/sources.json, so everyone working on the project has them.");
-            self.watches_ui(ui, &settings);
+            ui.weak("Choose a log source to follow its lines.");
             return;
         }
         if !self.status.is_empty() {
@@ -538,106 +716,166 @@ impl Logs {
         self.lines_part(ui);
     }
 
-    /// The source shown, and adding and editing sources.
+    /// The source shown, chosen from the project's, with Edit Source at the right.
     fn sources_row(&mut self, ui: &mut Ui, settings: &LogSettings) {
-        ui.horizontal_wrapped(|ui| {
-            if settings.sources.is_empty() {
-                ui.weak("No log sources yet.");
-            } else {
+        let chosen = self.chosen.as_ref().and_then(|c| settings.sources.iter().position(|s| s.id == *c));
+        let actions: Vec<crate::widgets::Action> = chosen.iter().map(|_| crate::widgets::Action::icon("Edit Source", "pencil", "secondary")).collect();
+        let (picked, pressed) = crate::layout::toolbar(
+            ui,
+            |ui| {
                 let names: Vec<&str> = settings.sources.iter().map(|s| s.name.as_str()).collect();
-                let mut at = self.chosen.as_ref().and_then(|c| settings.sources.iter().position(|s| s.id == *c)).unwrap_or(usize::MAX);
-                if ui.combo("Log source", &mut at, &names).changed()
-                    && let Some(source) = settings.sources.get(at)
-                {
-                    self.choose(&source.id.clone());
-                }
-            }
-            if crate::widgets::button(ui, "Add Source", "success").clicked() {
-                self.editing = Some((None, LogSource { id: new_id(settings), ..Default::default() }));
-            }
-            if let Some(at) = self.chosen.as_ref().and_then(|c| settings.sources.iter().position(|s| s.id == *c))
-                && crate::widgets::button(ui, "Edit Source", "secondary").clicked()
-            {
-                self.editing = Some((Some(at), settings.sources[at].clone()));
-            }
-        });
+                let mut at = chosen.unwrap_or(usize::MAX);
+                if ui.combo("Log source", &mut at, &names).changed() { settings.sources.get(at).map(|s| s.id.clone()) } else { None }
+            },
+            &actions,
+        );
+        if let Some(id) = picked {
+            self.choose(&id);
+        }
+        if let (Some(at), Some(edit)) = (chosen, pressed.first())
+            && edit.clicked()
+        {
+            self.start_source(Some(at), settings.sources[at].clone());
+        }
     }
 
     /// The lines shown, how many, and copying them.
     fn lines_part(&mut self, ui: &mut Ui) {
         let now = chrono::Utc::now().timestamp_millis();
         let shown: Vec<usize> = (0..self.lines.len()).filter(|i| self.filter.shows(&self.lines[*i], now)).collect();
-        ui.horizontal_wrapped(|ui| {
-            ui.weak(&format!("{} of {} lines", shown.len(), self.lines.len()));
-            let chosen: Vec<usize> = self.selection.selected().filter(|i| *i < shown.len()).collect();
-            if ui.add_enabled(!chosen.is_empty(), |ui| crate::widgets::button(ui, "Copy Selected", "secondary")).clicked() {
-                let text = chosen.iter().map(|i| self.lines[shown[*i]].text.as_str()).collect::<Vec<_>>().join("\n");
-                ui.copy_text(text);
-                self.note = Some((copied(chosen.len(), "line"), "success"));
-            }
-            if ui.add_enabled(!shown.is_empty(), |ui| crate::widgets::button(ui, "Copy Shown", "secondary")).clicked() {
-                let text = shown.iter().map(|i| self.lines[*i].text.as_str()).collect::<Vec<_>>().join("\n");
-                ui.copy_text(text);
-                self.note = Some((copied(shown.len(), "line"), "success"));
-            }
-            if crate::widgets::button(ui, "Clear", "secondary").clicked() {
-                let since = self.since;
-                self.clear_lines();
-                self.since = since;
-            }
-        });
+        let chosen: Vec<usize> = self.selection.selected().filter(|i| *i < shown.len()).collect();
+        let actions = [
+            crate::widgets::Action::new("Clear", "secondary"),
+            crate::widgets::Action::new("Copy Link", "secondary").enabled(!chosen.is_empty()),
+            crate::widgets::Action::new("Copy Selected", "secondary").enabled(!chosen.is_empty()),
+            crate::widgets::Action::new("Copy Shown", "secondary").enabled(!shown.is_empty()),
+        ];
+        let count = format!("{} of {} lines", shown.len(), self.lines.len());
+        let (_, pressed) = crate::layout::toolbar(
+            ui,
+            |ui| {
+                crate::widgets::row_label(ui, &count);
+            },
+            &actions,
+        );
+        ui.tooltip(&pressed[1], "A link that opens the Logs page at the lines chosen, for a page, a commit or a ticket");
+        if pressed[0].clicked() {
+            let since = self.since;
+            self.clear_lines();
+            self.since = since;
+        }
+        if pressed[1].clicked()
+            && let (Some(first), Some(source)) = (chosen.iter().min(), self.chosen.clone())
+        {
+            let count = chosen.iter().max().map(|last| shown[*last] - shown[*first] + 1).unwrap_or(1);
+            ui.copy_text(link_to(&source, &self.lines[shown[*first]].text, count));
+            self.row_note = Some((String::from("Copied a link to the lines chosen."), "success"));
+        }
+        if pressed[2].clicked() && !chosen.is_empty() {
+            let text = chosen.iter().map(|i| self.lines[shown[*i]].text.as_str()).collect::<Vec<_>>().join("\n");
+            ui.copy_text(text);
+            self.row_note = Some((copied(chosen.len(), "line"), "success"));
+        }
+        if pressed[3].clicked() && !shown.is_empty() {
+            let text = shown.iter().map(|i| self.lines[*i].text.as_str()).collect::<Vec<_>>().join("\n");
+            ui.copy_text(text);
+            self.row_note = Some((copied(shown.len(), "line"), "success"));
+        }
+        self.row_note_ui(ui);
         self.lines_ui(ui, &shown);
     }
 
-    /// The filter: text, level and time, and the saved filters as buttons.
+    /// What copying said, under the buttons that copy.
+    fn row_note_ui(&mut self, ui: &mut Ui) {
+        if let Some((text, variant)) = self.row_note.clone()
+            && crate::widgets::alert(ui, &text, variant, true)
+        {
+            self.row_note = None;
+        }
+    }
+
+    /// The filter: text, then the level, the time and the saved filters as rows of toggle chips, the filter shown
+    /// saved by name.
     fn filter_ui(&mut self, ui: &mut Ui, settings: &LogSettings) {
-        ui.horizontal_wrapped(|ui| {
-            let r = ui.text_edit(&mut self.filter.text, "Filter lines");
-            if r.changed() {
-                self.selection = Selection::new();
-            }
-            let mut level = LEVELS.iter().position(|(_, l)| *l == self.filter.level).unwrap_or(0);
-            let names: Vec<&str> = LEVELS.iter().map(|(n, _)| *n).collect();
-            if ui.combo("Level", &mut level, &names).changed() {
-                self.filter.level = LEVELS[level].1;
-                self.selection = Selection::new();
-            }
-            let mut since = SINCE.iter().position(|(_, m)| *m == self.filter.minutes).unwrap_or(0);
-            let names: Vec<&str> = SINCE.iter().map(|(n, _)| *n).collect();
-            if ui.combo("Since", &mut since, &names).changed() {
-                self.filter.minutes = SINCE[since].1;
-                self.selection = Selection::new();
-            }
+        if ui.text_edit(&mut self.filter.text, "Filter lines").changed() {
+            self.selection = Selection::new();
+        }
+        let level = LEVELS.iter().position(|(_, l)| *l == self.filter.level).unwrap_or(0);
+        let chips: Vec<crate::layout::Chip> = LEVELS.iter().enumerate().map(|(i, (n, _))| crate::layout::Chip::new(n, i == level)).collect();
+        if let (Some(at), _) = crate::layout::chip_toggles(ui, Some("Level"), &chips, |_| {}) {
+            self.filter.level = LEVELS[at].1;
+            self.selection = Selection::new();
+        }
+        let since = SINCE.iter().position(|(_, m)| *m == self.filter.minutes).unwrap_or(0);
+        let chips: Vec<crate::layout::Chip> = SINCE.iter().enumerate().map(|(i, (n, _))| crate::layout::Chip::new(n, i == since)).collect();
+        if let (Some(at), _) = crate::layout::chip_toggles(ui, Some("Since"), &chips, |_| {}) {
+            self.filter.minutes = SINCE[at].1;
+            self.selection = Selection::new();
+        }
+        let chips: Vec<crate::layout::Chip> = settings.filters.iter().map(|f| crate::layout::Chip::new(&f.name, Filter::of(f) == self.filter)).collect();
+        let (clicked, save) = crate::layout::chip_toggles(ui, Some("Saved"), &chips, |ui| ui.push_id("save-filter", |ui| crate::widgets::button(ui, "Save as Filter", "secondary")).clicked());
+        if let Some(at) = clicked {
+            // (A saved filter on is turned off: every line again)
+            self.filter = if chips[at].on { Filter::default() } else { Filter::of(&settings.filters[at]) };
+            self.selection = Selection::new();
+        }
+        if save {
+            let current = settings.filters.iter().find(|f| Filter::of(f) == self.filter).map(|f| f.name.clone());
+            self.filter_form = Some(current.unwrap_or_default());
+        }
+    }
+
+    /// The dialog saving the filter shown by name, while it's open.
+    fn filter_form_ui(&mut self, ui: &mut Ui, settings: &LogSettings) {
+        let Some(mut name) = self.filter_form.take() else { return };
+        let trimmed = name.trim().to_string();
+        let replaces = settings.filters.iter().any(|f| f.name == trimmed);
+        let hint = if trimmed.is_empty() {
+            Some(String::from("Give it a name to save it."))
+        } else if replaces {
+            Some(format!("Replaces the saved filter {trimmed}."))
+        } else {
+            None
+        };
+        let mut open = true;
+        let answer = crate::layout::DialogForm::new("Save Filter", &[crate::widgets::Action::icon("Save Filter", "check", "success").enabled(!trimmed.is_empty())]).width(480.0).hint(hint.as_deref()).show(ui, &mut open, |ui| {
+            ui.small("The filter shown (its text, level and time) as a chip under the filter, for everyone working on the project.");
+            crate::widgets::text_field(ui, "Filter name", &mut name, "Upload errors", false);
         });
-        ui.horizontal_wrapped(|ui| {
-            for saved in &settings.filters {
-                let on = Filter::of(saved) == self.filter;
-                if crate::widgets::button(ui, &saved.name, if on { "primary" } else { "info" }).clicked() {
-                    self.filter = Filter::of(saved);
-                    self.selection = Selection::new();
-                }
-            }
-            ui.text_edit(&mut self.filter_name, "Name this filter");
-            let name = self.filter_name.trim().to_string();
-            if ui.add_enabled(!name.is_empty(), |ui| crate::widgets::button(ui, "Save Filter", "success")).clicked() {
-                let mut settings = settings.clone();
-                settings.filters.retain(|f| f.name != name);
-                settings.filters.push(SavedFilter { name, text: self.filter.text.clone(), level: self.filter.level.map(|l| l.name().to_string()).unwrap_or_default(), minutes: self.filter.minutes });
-                self.filter_name.clear();
-                self.save(settings);
-            }
-        });
+        if answer.pressed == Some(0) {
+            let mut next = settings.clone();
+            next.filters.retain(|f| f.name != trimmed);
+            next.filters.push(SavedFilter { name: trimmed, text: self.filter.text.clone(), level: self.filter.level.map(|l| l.name().to_string()).unwrap_or_default(), minutes: self.filter.minutes });
+            self.save(next);
+        } else if answer.stays_open() && open {
+            self.filter_form = Some(name);
+        }
     }
 
     /// The lines shown, newest at the bottom, chosen by click (Ctrl and Shift for more).
     fn lines_ui(&mut self, ui: &mut Ui, shown: &[usize]) {
         let lines = &self.lines;
-        let options = ListOptions::new("Log lines", shown.len()).multi_select().version(self.version).reveal(shown.len().saturating_sub(1));
+        let mut options = ListOptions::new("Log lines", shown.len()).multi_select().version(self.version);
+        if let Some(at) = self.reveal.take().and_then(|at| shown.iter().position(|i| *i >= at)) {
+            options = options.reveal(at);
+        }
         ui.virtual_list("log-lines", options, &mut self.selection, |ui, row| {
             let line = &lines[shown[row.index]];
             let rect = row.rect;
             let theme = ui.theme().clone();
-            if let Some(color) = line.level.and_then(Level::theme).and_then(|t| theme.named_color(t)) {
+            let level_color = line.level.and_then(Level::theme).and_then(|t| theme.named_color(t));
+            // Every other line a shade apart, so a long line is followed across; errors and warnings tinted in their
+            // colour (a line chosen keeps the list's own highlight)
+            if !row.selected {
+                let back = match (line.level, level_color) {
+                    (Some(Level::Error | Level::Warning), Some(color)) => Some(color.alpha(if row.index % 2 == 1 { 0.16 } else { 0.11 })),
+                    _ => (row.index % 2 == 1).then(|| theme.text.alpha(0.05)),
+                };
+                if let Some(back) = back {
+                    ui.paint_rect(rect, back, 0.0);
+                }
+            }
+            if let Some(color) = level_color {
                 ui.paint_rect(Rect::from_min_size(rect.min, vec2(4.0, rect.height())), color, 0.0);
             }
             let text = line.line();
@@ -655,85 +893,6 @@ impl Logs {
                 ui.tooltip(&r, &line.text);
             }
         });
-        let _ = Color::WHITE;
-    }
-
-    /// The source edited: its kind, where it is, and for SSH its server; Save, Cancel and Delete.
-    fn editor_ui(&mut self, ui: &mut Ui, settings: &LogSettings) {
-        let Some((at, mut source)) = self.editing.clone() else { return };
-        ui.heading(if at.is_some() { "Edit Log Source" } else { "Add Log Source" });
-        ui.label("Name");
-        ui.text_edit(&mut source.name, "Name");
-        let mut kind = match source.kind {
-            SourceKind::File => 0,
-            SourceKind::Folder => 1,
-            SourceKind::Ssh => 2,
-        };
-        if ui.segmented(&mut kind, &["A file", "A folder's newest file", "A file on a server (SSH)"]).changed() {
-            source.kind = [SourceKind::File, SourceKind::Folder, SourceKind::Ssh][kind];
-        }
-        match source.kind {
-            SourceKind::File => {
-                ui.label("Path: from the project's folder, from ~, or whole");
-                ui.text_edit(&mut source.path, "Path");
-            }
-            SourceKind::Folder => {
-                ui.label("Folder: from the project's folder, from ~, or whole");
-                ui.text_edit(&mut source.path, "Folder");
-                ui.label("Files followed, by name");
-                ui.text_edit(&mut source.pattern, "*.log");
-            }
-            SourceKind::Ssh => {
-                ui.label("Server");
-                ui.text_edit(&mut source.host, "Server");
-                ui.label("User (empty: your SSH settings')");
-                ui.text_edit(&mut source.user, "User");
-                let mut port = source.port.map(|p| p.to_string()).unwrap_or_default();
-                ui.label("Port (empty: 22)");
-                if ui.text_edit(&mut port, "Port").changed() {
-                    source.port = port.trim().parse().ok();
-                }
-                ui.label("Path on the server");
-                ui.text_edit(&mut source.path, "Path on the server");
-                ui.label("Key file (empty: your SSH agent and settings). {VARIABLES} are filled from the project's values.");
-                ui.text_edit(&mut source.key, "Key file");
-                ui.weak("SSH signs in with a key or your agent: it never asks for a password here.");
-            }
-        }
-        self.format_ui(ui, &mut source);
-        self.editing = Some((at, source.clone()));
-        let (cancel, chosen) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Save Source", "success")]);
-        if cancel {
-            self.editing = None;
-            return;
-        }
-        if at.is_some() && crate::widgets::button(ui, "Delete Source", "danger").clicked() {
-            self.confirm_delete = at;
-        }
-        if chosen[0].clicked() {
-            let mut next = settings.clone();
-            match at {
-                Some(at) if at < next.sources.len() => next.sources[at] = source,
-                _ => next.sources.push(source),
-            }
-            self.save(next);
-        }
-        if let Some(at) = self.confirm_delete {
-            let mut open = true;
-            let name = settings.sources.get(at).map(|s| s.name.clone()).unwrap_or_default();
-            if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Log Source", &format!("Delete {name} from the project's log sources? Its log itself is left as it is."), "Delete", "Cancel") {
-                if yes {
-                    let mut next = settings.clone();
-                    if at < next.sources.len() {
-                        next.sources.remove(at);
-                    }
-                    self.save(next);
-                }
-                self.confirm_delete = None;
-            } else if !open {
-                self.confirm_delete = None;
-            }
-        }
     }
 
     /// How a source's entries are read (its format), and whether it's indexed for searches and reports.
@@ -750,7 +909,8 @@ impl Logs {
         // (A project's own format replaces a built-in one of the same id)
         let mut seen = std::collections::HashSet::new();
         let formats: Vec<LogFormat> = formats.into_iter().filter(|f| seen.insert(f.id.clone())).collect();
-        ui.label("Format: how its entries are read into fields");
+        crate::widgets::strong(ui, "Format");
+        ui.small("How its entries are read into fields.");
         ui.horizontal_wrapped(|ui| {
             let names: Vec<String> = formats.iter().map(|f| if f.name.is_empty() { f.id.clone() } else { f.name.clone() }).collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -771,6 +931,9 @@ impl Logs {
 
     /// Shows the Search and Reports tab searching for `search` (a part's entries, from Parts).
     pub fn show_search(&mut self, search: &str) {
+        // (The project's search made first: made on the tab's first draw, it would replace this one)
+        self.load();
+        self.search_for_project();
         self.tab = 1;
         self.kept.keep(&self.app, TABS[1]);
         self.search.query = Query { search: search.to_string(), ..Default::default() };
@@ -796,35 +959,112 @@ impl Logs {
         self.call("logs_save_formats", json!({ "formats": [example] }), |r| Incoming::FormatsSaved(r.map(|_| ())));
     }
 
-    /// The patterns that raise an alert when a new line has them.
+    /// The patterns that raise an alert when a new line has them: each with its runbook and Edit at its right, and
+    /// Watch a Pattern.
     fn watches_ui(&mut self, ui: &mut Ui, settings: &LogSettings) {
-        ui.label("Watched patterns: a new line with one raises an alert");
-        let mut removed = None;
+        ui.small("A new line with one raises an alert, offering its runbook when it has one.");
+        let pages = crate::parts::nav_pages(&taskproxy::shell_view::navigation_value(&self.app));
+        if settings.watches.is_empty() {
+            ui.weak("No patterns watched yet.");
+        }
         for (k, watch) in settings.watches.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(watch);
-                if ui.push_id(("watch", k), |ui| crate::widgets::button(ui, "Remove", "secondary")).clicked() {
-                    removed = Some(k);
-                }
+            let runbook = settings.runbooks.get(watch).and_then(|route| pages.iter().find(|(_, r)| r == route)).map(|(name, _)| format!("Runbook: {name}"));
+            let edit = format!("Edit {watch}");
+            let (_, pressed) = ui.push_id(("watch", k), |ui| {
+                crate::widgets::action_row(
+                    ui,
+                    |ui| {
+                        crate::widgets::row_strong(ui, watch);
+                        if let Some(runbook) = &runbook {
+                            crate::widgets::row_label(ui, runbook);
+                        }
+                    },
+                    &[crate::widgets::Action::icon(&edit, "pencil", "secondary")],
+                )
             });
-        }
-        if let Some(k) = removed {
-            let mut next = settings.clone();
-            next.watches.remove(k);
-            self.save(next);
-        }
-        ui.horizontal(|ui| {
-            ui.text_edit(&mut self.new_watch, "Pattern, as Exception");
-            let watch = self.new_watch.trim().to_string();
-            if ui.add_enabled(!watch.is_empty(), |ui| crate::widgets::button(ui, "Watch", "success")).clicked() {
-                let mut next = settings.clone();
-                if !next.watches.contains(&watch) {
-                    next.watches.push(watch);
-                }
-                self.new_watch.clear();
-                self.save(next);
+            if pressed[0].clicked() {
+                let runbook = settings.runbooks.get(watch).and_then(|route| pages.iter().position(|(_, r)| r == route)).map_or(0, |p| p + 1);
+                self.watch_form = Some(WatchForm { at: Some(k), pattern: watch.clone(), runbook });
             }
-        });
+        }
+        let (_, pressed) = crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::icon("Watch a Pattern", "plus", "success")]);
+        if pressed[0].clicked() {
+            self.watch_form = Some(WatchForm::default());
+        }
+    }
+
+    /// The dialog adding or editing a watched pattern (Stop Watching in it, asked first), while it's open.
+    fn watch_form_ui(&mut self, ui: &mut Ui, settings: &LogSettings) {
+        if let Some(k) = self.confirm_watch {
+            let mut open = true;
+            let watch = settings.watches.get(k).cloned().unwrap_or_default();
+            if let Some(yes) = ui.confirm_dialog(&mut open, "Stop Watching", &format!("Stop watching {watch}? New lines with it no longer raise alerts; the lines already read are kept."), "Stop Watching", "Cancel") {
+                if yes && k < settings.watches.len() {
+                    let mut next = settings.clone();
+                    let gone = next.watches.remove(k);
+                    next.runbooks.remove(&gone);
+                    self.save(next);
+                }
+                self.confirm_watch = None;
+            } else if !open {
+                self.confirm_watch = None;
+            }
+        }
+        let Some(mut form) = self.watch_form.take() else { return };
+        let pages = crate::parts::nav_pages(&taskproxy::shell_view::navigation_value(&self.app));
+        let mut names: Vec<&str> = vec!["No runbook"];
+        names.extend(pages.iter().map(|(name, _)| name.as_str()));
+        let pattern = form.pattern.trim().to_string();
+        let taken = settings.watches.iter().enumerate().any(|(i, w)| *w == pattern && Some(i) != form.at);
+        let hint = if pattern.is_empty() {
+            Some("Give it a pattern to watch for.")
+        } else if taken {
+            Some("That pattern is watched already.")
+        } else {
+            None
+        };
+        let ready = hint.is_none();
+        let editing = form.at.is_some();
+        let title = if editing { "Edit Watched Pattern" } else { "Watch a Pattern" };
+        let save = crate::widgets::Action::icon(if editing { "Save Pattern" } else { "Watch" }, "check", "success").enabled(ready);
+        let mut open = true;
+        let answer = crate::layout::DialogForm::new(title, &[save])
+            .width(520.0)
+            .danger(editing.then(|| crate::widgets::Action::icon("Stop Watching", "trash", "danger")))
+            .hint(hint)
+            .show(ui, &mut open, |ui| {
+                crate::widgets::text_field(ui, "Pattern", &mut form.pattern, "Exception", false);
+                ui.small("Found in a new line, in any case.");
+                ui.add_space(crate::layout::ROW_GAP);
+                crate::widgets::select(ui, "Runbook", &mut form.runbook, &names);
+                ui.small("A page the alert offers to open, with the steps for handling it.");
+            });
+        if answer.danger {
+            self.confirm_watch = form.at;
+            return;
+        }
+        if answer.pressed == Some(0) {
+            let mut next = settings.clone();
+            if let Some(at) = form.at.filter(|at| *at < next.watches.len()) {
+                let was = std::mem::replace(&mut next.watches[at], pattern.clone());
+                next.runbooks.remove(&was);
+            } else {
+                next.watches.push(pattern.clone());
+            }
+            match pages.get(form.runbook.wrapping_sub(1)) {
+                Some((_, route)) if form.runbook > 0 => {
+                    next.runbooks.insert(pattern, route.clone());
+                }
+                _ => {
+                    next.runbooks.remove(&pattern);
+                }
+            }
+            self.save(next);
+            return;
+        }
+        if answer.stays_open() && open {
+            self.watch_form = Some(form);
+        }
     }
 }
 
@@ -846,6 +1086,7 @@ fn new_id(settings: &LogSettings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taskproxy::services::logs::SourceKind;
 
     #[test]
     fn levels_are_read_from_level_words_and_json_and_not_from_sentences() {
@@ -854,6 +1095,29 @@ mod tests {
         assert_eq!(level_of("ts=1 level=info msg=started", None), Some(Level::Info));
         assert_eq!(level_of("System.NullReferenceException: Object reference", None), Some(Level::Error));
         assert_eq!(level_of("no error here, all fine", None), None, "a word in a sentence isn't a level");
+        // A publish's log, as cargo, the test runner and PowerShell write it (2026-12-08: only its last line read as
+        // an error)
+        for line in [
+            "error: test failed, to rerun pass `-p taskproxy --lib`",
+            "error[E0599]: no method named `ui` found",
+            "fatal runtime error: stack overflow, aborting",
+            "thread 'tests::a_test' (1794698) has overflowed its stack",
+            "thread 'main' panicked at src/main.rs:3:5:",
+            "test result: FAILED. 0 passed; 1 failed",
+            "  process didn't exit successfully: `target/debug/app` (signal: 6, SIGABRT: process abort signal)",
+            r#">> TerminatingError(): "Program "cargo" ended with non-zero exit code: 101 (0x65).""#,
+        ] {
+            assert_eq!(level_of(line, None), Some(Level::Error), "{line}");
+        }
+        assert_eq!(level_of("warning: unused import: `Rect`", None), Some(Level::Warning));
+        assert_eq!(level_of("test services::tasks::tests::a_test ... ok", None), None);
+        assert_eq!(level_of("Caused by:", None), None);
+        assert_eq!(level_of("errors: none found today", None), None, "only a level word starts one");
+        // ColdFusion's logs: the severity is a CSV line's quoted first field
+        assert_eq!(level_of(r#""Error","ajp-nio-8016-exec-3","12/08/26","10:38:22","FORMS","Element FILEUPLOAD is undefined in FORM.""#, None), Some(Level::Error));
+        assert_eq!(level_of(r#""Information","scheduler-2","12/08/26","09:30:01",,"Mail: 'Welcome' was sent""#, None), Some(Level::Info));
+        assert_eq!(level_of(r#""Warning","t","12/08/26","10:00:00","FORMS","slow""#, None), Some(Level::Warning));
+        assert_eq!(level_of(r#"said "error", then went on"#, None), None, "a quoted word inside a line isn't a level");
         let fields = json_fields(r#"{"level":"warning","msg":"slow","ms":812}"#).unwrap();
         assert_eq!(fields[0], (String::from("msg"), String::from("slow")), "the message first");
         assert_eq!(level_of("", Some(&fields)), Some(Level::Warning));
@@ -883,6 +1147,42 @@ mod tests {
         assert!(recent.shows(&error, now) && !recent.shows(&old, now));
     }
 
+    /// A source from a plugin: the logs set-up plugins read are offered, the first chosen, and saved as the plugin's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_from_a_plugin_is_chosen_from_its_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let manifest = json!({ "id": "cloud", "name": "Cloud", "version": "2.3.0", "apiVersion": 1, "description": "", "category": "logs", "icon": "cloud", "permissions": {}, "pages": [], "contributes": ["logSources"] });
+        taskproxy::shell_view::testing::show_plugins(&app, vec![manifest], |_, _, _| Value::Null, |_, r| if r.get("logSources").is_some() { json!([{ "id": "web-prod", "name": "Web (production)" }, { "id": "api-prod", "name": "API (production)" }]) } else { json!({}) }, |_| Vec::new(), json!([])).unwrap();
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app, Arc::new(|| {}))));
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 900.0)).step();
+        let until = |h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&fabric_ui::Harness<'_>, &Logs) -> bool| {
+            let started = Instant::now();
+            while !done(h, &logs.borrow()) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            h.step();
+        };
+        until(&mut h, "settings read", &|_, l| l.settings.is_some());
+        h.click(Role::Button, "Add Log Source").step();
+        h.focus(Role::TextInput, "Name");
+        h.type_text("Web");
+        h.click(Role::RadioButton, "From a plugin").step();
+        until(&mut h, "its logs listed", &|h, _| h.tree().dump().contains("Cloud: Web (production)"));
+        h.click(Role::Button, "Save Source").step();
+        until(&mut h, "saved", &|_, l| l.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 1)));
+        let saved = logs.borrow().settings.clone().unwrap().unwrap().sources[0].clone();
+        assert_eq!((saved.kind, saved.plugin.as_str(), saved.path.as_str()), (SourceKind::Plugin, "cloud", "web-prod"));
+    }
+
     /// The Logs page: a source added and saved in the project, its lines followed and shown with their level, a
     /// filter applied and saved as a button, lines copied, and a watched pattern raising an alert.
     #[tokio::test(flavor = "multi_thread")]
@@ -908,11 +1208,24 @@ mod tests {
             h.step();
         };
         until(&mut h, "settings read", &|l| l.settings.is_some());
-        h.click(Role::Button, "Add Source").step();
+        h.click(Role::Button, "Add Log Source").step();
         h.focus(Role::TextInput, "Name");
         h.type_text("App");
-        h.focus(Role::TextInput, "Path");
-        h.type_text("logs/app.log");
+        // The file chosen from the project's folders
+        let started = Instant::now();
+        while h.query(Role::Button, "logs").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.click(Role::Button, "logs").step();
+        while h.query(Role::Button, "app.log").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.click(Role::Button, "app.log").step();
+        h.get(Role::Label, "logs/app.log");
         h.click(Role::Button, "Save Source").step();
         until(&mut h, "saved", &|l| l.editing.is_none() && l.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 1)));
         assert!(root.join(".taskproxy/logs/sources.json").is_file());
@@ -920,19 +1233,27 @@ mod tests {
         logs.borrow_mut().choose("log-1");
         until(&mut h, "lines shown", &|l| l.lines.len() >= 2);
         assert!(h.query(Role::Label, "error: ERROR Payment failed").is_some(), "{}", h.tree().dump());
-        // Filtered to errors, and saved as a button
-        h.click(Role::ComboBox, "Level").step();
+        // Filtered to errors by its chip, and saved by name in a dialog as a chip of its own
+        h.click(Role::ToggleButton, "Errors").step();
         h.step();
-        h.click(Role::ListBoxOption, "Errors").step();
-        h.step();
+        assert_eq!(h.get(Role::ToggleButton, "Errors").selected, Some(true));
         assert!(h.query(Role::Label, "info: INFO started").is_none());
-        h.focus(Role::TextInput, "Name this filter");
+        h.click(Role::Button, "Save as Filter").step();
+        h.pass_time(1.0).steps(2);
+        assert!(h.get(Role::Button, "Save Filter").disabled, "not without a name");
+        h.focus(Role::TextInput, "Filter name");
         h.type_text("Errors only");
+        h.step();
         h.click(Role::Button, "Save Filter").step();
         until(&mut h, "filter saved", &|l| l.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.filters.len() == 1)));
-        h.get(Role::Button, "Errors only");
+        assert_eq!(h.get(Role::ToggleButton, "Errors only").selected, Some(true), "the filter shown is the one saved");
+        // Turned off, every line shows again; on again, only errors
+        h.click(Role::ToggleButton, "Errors only").step();
+        assert_eq!(logs.borrow().filter, Filter::default());
+        h.click(Role::ToggleButton, "Errors only").step();
+        h.step();
         h.click(Role::Button, "Copy Shown").step();
-        assert_eq!(logs.borrow().note.as_ref().map(|n| n.0.as_str()), Some("Copied 1 line."));
+        assert_eq!(logs.borrow().row_note.as_ref().map(|n| n.0.as_str()), Some("Copied 1 line."), "said by the button");
         // A watched pattern raises an alert for a new line with it
         let mut settings = logs.borrow().settings.clone().unwrap().unwrap();
         settings.watches.push(String::from("timeout"));
@@ -942,5 +1263,289 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(root.join("logs/app.log")).unwrap().write_all(b"WARN gateway timeout\n").unwrap();
         until(&mut h, "alert raised", &|l| !l.alerts.is_empty());
         assert_eq!(logs.borrow().alerts[0], (String::from("App: WARN gateway timeout"), String::from("warning")));
+        assert!(logs.borrow().alert_actions.is_empty(), "no runbook linked");
+        // Linked to a runbook: its alert offers it
+        let mut settings = logs.borrow().settings.clone().unwrap().unwrap();
+        settings.watches.push(String::from("deadlock"));
+        settings.runbooks.insert(String::from("deadlock"), String::from("/db-deadlock"));
+        logs.borrow().save(settings);
+        until(&mut h, "runbook saved", &|l| l.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| !s.runbooks.is_empty())));
+        std::fs::OpenOptions::new().append(true).open(root.join("logs/app.log")).unwrap().write_all(b"ERROR deadlock found\n").unwrap();
+        until(&mut h, "runbook offered", &|l| !l.alert_actions.is_empty());
+        assert_eq!(logs.borrow().alert_actions[0], (String::from("App: ERROR deadlock found"), String::from("Open Runbook"), String::from("/db-deadlock")));
+    }
+
+    /// Waits (a frame at a time) for `done`.
+    fn wait_for(h: &mut fabric_ui::Harness<'_>, what: &str, done: impl Fn(&fabric_ui::Harness<'_>) -> bool) {
+        let started = Instant::now();
+        while !done(h) {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A folder source: the folder chosen from the project's folders (ignored by git, as logs are), its files
+    /// followed chosen from its files' patterns, and both saved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_source_is_chosen_with_the_picker_and_its_files_by_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("var/logs")).unwrap();
+        std::fs::write(root.join("var/logs/web-1.log"), "x\n").unwrap();
+        std::fs::write(root.join("var/logs/web-2.log"), "x\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "var/\n").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app, Arc::new(|| {}))));
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 1400.0)).step();
+        wait_for(&mut h, "settings read", |h| h.query(Role::Button, "Add Log Source").is_some());
+        h.click(Role::Button, "Add Log Source").step();
+        h.click(Role::RadioButton, "A folder's newest file").step();
+        wait_for(&mut h, "the project's folders", |h| h.query(Role::Button, "var").is_some());
+        h.click(Role::Button, "var").step();
+        wait_for(&mut h, "var's folders", |h| h.query(Role::Button, "Choose var/logs").is_some());
+        h.click(Role::Button, "Choose var/logs").step();
+        assert_eq!(logs.borrow().editing.as_ref().map(|(_, s)| (s.path.clone(), s.name.clone())), Some((String::from("var/logs"), String::from("logs"))), "named after it while unnamed");
+        wait_for(&mut h, "its files' patterns", |h| h.query(Role::ToggleButton, "*.log").is_some());
+        assert!(h.query(Role::ToggleButton, "web-2.log").is_some());
+        h.click(Role::ToggleButton, "*.log").step();
+        h.click(Role::Button, "Save Source").step();
+        wait_for(&mut h, "saved", |_| logs.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 1)));
+        let saved = logs.borrow().settings.clone().unwrap().unwrap().sources[0].clone();
+        assert_eq!((saved.kind, saved.path.as_str(), saved.pattern.as_str(), saved.name.as_str()), (SourceKind::Folder, "var/logs", "*.log", "logs"));
+        assert!(logs.borrow().editing.is_none(), "the dialog closes once saved");
+    }
+
+    /// A server over SSH is one of the project's saved servers; deleting a source asks first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ssh_source_takes_a_saved_server_and_is_deleted_after_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(".taskproxy/servers.json"), json!({ "servers": [{ "id": "web", "name": "Web", "host": "web.example.com", "user": "deploy", "port": 2222, "key": "~/.ssh/web", "actions": [] }] }).to_string()).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app, Arc::new(|| {}))));
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 1400.0)).step();
+        wait_for(&mut h, "settings read", |h| h.query(Role::Button, "Add Log Source").is_some());
+        h.click(Role::Button, "Add Log Source").step();
+        h.focus(Role::TextInput, "Name");
+        h.type_text("Web");
+        h.click(Role::RadioButton, "A file on a server (SSH)").step();
+        wait_for(&mut h, "its servers", |h| h.query(Role::ComboBox, "Saved server").is_some());
+        h.click(Role::ComboBox, "Saved server").step();
+        h.step();
+        h.click(Role::ListBoxOption, "Web (web.example.com)").step();
+        h.focus(Role::TextInput, "Path on the server");
+        h.type_text("/var/log/web.log");
+        h.click(Role::Button, "Save Source").step();
+        wait_for(&mut h, "saved", |_| logs.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 1)));
+        let saved = logs.borrow().settings.clone().unwrap().unwrap().sources[0].clone();
+        assert_eq!((saved.host.as_str(), saved.user.as_str(), saved.port, saved.key.as_str(), saved.path.as_str()), ("web.example.com", "deploy", Some(2222), "~/.ssh/web", "/var/log/web.log"));
+        // Deleted only once asked
+        logs.borrow_mut().choose(&saved.id);
+        wait_for(&mut h, "its edit button", |h| h.query(Role::Button, "Edit Source").is_some());
+        h.click(Role::Button, "Edit Source").step();
+        h.click(Role::Button, "Delete Source").step();
+        h.get(Role::Button, "Delete");
+        h.press(fabric_ui::Key::Escape).step();
+        assert_eq!(logs.borrow().settings.clone().unwrap().unwrap().sources.len(), 1);
+        h.click(Role::Button, "Delete Source").step();
+        h.click(Role::Button, "Delete").step();
+        wait_for(&mut h, "deleted", |_| logs.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.is_empty())));
+    }
+
+    /// The page with no sources says what one is and offers the first; a watched pattern is added in a dialog with
+    /// its runbook chosen from the project's pages, edited, and stopped only once asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watched_pattern_is_added_and_edited_in_a_dialog_and_stopped_after_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/app.log"), "INFO started\n").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app.clone(), Arc::new(|| {}))));
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 1000.0)).step();
+        wait_for(&mut h, "the empty state", |h| h.query(Role::Label, "No log sources yet").is_some());
+        let source = LogSource { id: String::from("app"), name: String::from("App"), path: String::from("logs/app.log"), ..Default::default() };
+        taskproxy::services::logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs.borrow_mut().project = None;
+        // (Once its lines are read, so nothing moves the rows under the pointer)
+        wait_for(&mut h, "the source followed", |h| h.query(Role::Label, "1 of 1 lines").is_some());
+        h.steps(2);
+        h.click(Role::Button, "Watched patterns").step();
+        h.pass_time(1.0).steps(2);
+        h.get_label("No patterns watched yet.");
+        h.click(Role::Button, "Watch a Pattern").step();
+        h.pass_time(1.0).steps(2);
+        assert!(h.get(Role::Button, "Watch").disabled, "not without a pattern");
+        h.focus(Role::TextInput, "Pattern");
+        h.type_text("timeout");
+        h.step();
+        h.click(Role::Button, "Watch").step();
+        wait_for(&mut h, "watched", |_| logs.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches == ["timeout"])));
+        // Edited: the pattern changed in its dialog
+        wait_for(&mut h, "its row", |h| h.query(Role::Button, "Edit timeout").is_some());
+        h.click(Role::Button, "Edit timeout").step();
+        h.pass_time(1.0).steps(2);
+        h.focus(Role::TextInput, "Pattern");
+        h.press(fabric_ui::Key::End);
+        h.type_text(" expired");
+        h.step();
+        h.click(Role::Button, "Save Pattern").step();
+        wait_for(&mut h, "edited", |_| logs.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches == ["timeout expired"])));
+        // Stopped from its dialog, only once asked
+        wait_for(&mut h, "its row", |h| h.query(Role::Button, "Edit timeout expired").is_some());
+        h.click(Role::Button, "Edit timeout expired").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Stop Watching").step();
+        h.pass_time(1.0).steps(2);
+        assert_eq!(logs.borrow().settings.clone().unwrap().unwrap().watches.len(), 1, "asked first");
+        h.get_label("Stop watching timeout expired? New lines with it no longer raise alerts; the lines already read are kept.");
+        h.click(Role::Button, "Stop Watching").step();
+        wait_for(&mut h, "stopped", |_| logs.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches.is_empty())));
+    }
+
+    /// A watched pattern in the backlog shown when following starts raises nothing (it did, again each time a source
+    /// was chosen); one in a line that's new does.
+    #[test]
+    fn a_watch_raises_alerts_for_new_lines_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.settings = Some(Ok(LogSettings { watches: vec![String::from("boom")], ..Default::default() }));
+        logs.take_lines(&json!({ "lines": [{ "seq": 1, "text": "old boom", "at": 0 }] }));
+        assert!(logs.alerts.is_empty(), "the backlog");
+        logs.take_lines(&json!({ "lines": [{ "seq": 2, "text": "new boom", "at": 0 }] }));
+        assert_eq!(logs.alerts.len(), 1);
+    }
+
+    /// The newest line is brought into sight as lines arrive, not every frame, so the list can be scrolled up to read.
+    #[test]
+    fn the_lines_can_be_scrolled_up_between_arrivals() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app, Arc::new(|| {}))));
+        for i in 0..200 {
+            logs.borrow_mut().lines.push(Shown::read(i + 1, format!("line {i}"), 0, false));
+        }
+        logs.borrow_mut().reveal = Some(199);
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().lines_part(ui));
+        h.set_size(vec2(800.0, 300.0)).steps(3);
+        assert!(h.query(Role::Label, "line 0").is_none(), "the newest in sight, the oldest not: {}", h.tree().dump());
+        for _ in 0..20 {
+            h.scroll(Role::ListBox, "Log lines", vec2(0.0, 2000.0)).step();
+        }
+        h.steps(3);
+        assert!(h.query(Role::Label, "line 0").is_some(), "scrolled to the top and left there: {}", h.tree().dump());
+    }
+
+    #[test]
+    fn a_new_ticket_is_filled_with_the_entries() {
+        let url = new_ticket("/plugin/jira/create?project=SHOP", &["  ERROR Payment failed\n  at Shop.pay", "WARN retry"]);
+        let (plugin, page, params) = crate::plugin_page::parse_url(&url).unwrap();
+        assert_eq!((plugin.as_str(), page.as_str()), ("jira", "create"));
+        assert_eq!(params["project"], "SHOP");
+        assert_eq!(params["summary"], "ERROR Payment failed");
+        assert_eq!(params["description"], "From the logs:\n\n```\n  ERROR Payment failed\n  at Shop.pay\nWARN retry\n```");
+        assert!(new_ticket("/plugin/jira/create", &["x"]).starts_with("/plugin/jira/create?summary=x&"));
+    }
+
+    #[test]
+    fn a_link_to_lines_is_read_back() {
+        let link = link_to("app", "ERROR Payment failed for order #12 & more", 3);
+        assert!(link.starts_with("/logs?source=app&"), "{link}");
+        assert_eq!(parse_link(&link), Some((String::from("app"), String::from("ERROR Payment failed for order #12 & more"), 3)));
+        let long = "x".repeat(500);
+        assert_eq!(parse_link(&link_to("app", &long, 1)).unwrap().1.len(), LINK_TEXT);
+        assert_eq!(parse_link("/logs"), None);
+        assert_eq!(parse_link("/logsx?source=a&line=b"), None);
+        assert_eq!(parse_link("/logs?source=a&line=b").map(|l| l.2), Some(1));
+    }
+
+    /// A link opens the Live tab at its lines (filter cleared, lines chosen), and one to lines no longer kept
+    /// searches for them instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_opens_at_its_lines_or_searches_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/app.log"), "INFO started\nERROR Payment failed\nINFO retried\nINFO done\n").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let source = LogSource { id: String::from("app"), name: String::from("App"), path: String::from("logs/app.log"), ..Default::default() };
+        taskproxy::services::logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app, Arc::new(|| {}))));
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 900.0)).step();
+        let until = |h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&Logs) -> bool| {
+            let started = Instant::now();
+            while !done(&logs.borrow()) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            h.step();
+        };
+        until(&mut h, "settings read", &|l| l.settings.is_some());
+        logs.borrow_mut().filter.text = String::from("started");
+        let (source, line, count) = parse_link(&link_to("app", "ERROR Payment failed", 2)).unwrap();
+        logs.borrow_mut().open_link(&source, &line, count);
+        until(&mut h, "the linked lines chosen", &|l| l.finding.is_none());
+        let chosen: Vec<usize> = logs.borrow().selection.selected().collect();
+        assert_eq!(chosen, vec![1, 2]);
+        assert_eq!(logs.borrow().filter, Filter::default());
+        assert_eq!(logs.borrow().tab, 0);
+        // Lines no longer kept: searched for
+        logs.borrow_mut().open_link("app", "ERROR Gone long ago", 1);
+        until(&mut h, "searched for", &|l| l.finding.is_none());
+        assert_eq!(logs.borrow().tab, 1);
+        assert_eq!(logs.borrow().search.query.search, "ERROR Gone long ago");
+    }
+
+    /// The AI Guide's Suggest Log Sources: where the project writes logs goes to the played model, its proposal shows in
+    /// a dialog with what's new checked; one unchecked, Apply saves only the rest beside the watched patterns, and the
+    /// page reads its sources again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ai_guide_proposes_log_sources_and_saves_only_those_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/api.log"), "started\n").unwrap();
+        let file = root.join(taskproxy::services::logs::SETTINGS_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"{ "sources": [{ "id": "web", "name": "Web", "kind": "file", "path": "web.log" }], "watches": ["Exception"] }"#).unwrap();
+        let (app, sent) = crate::ai_guide::tests::played(dir.path(), &root, r#"[{ "name": "API", "kind": "folder", "path": "logs", "pattern": "api*.log", "reason": "Its logs are there" }, { "name": "Worker", "kind": "file", "path": "worker.log" }]"#).await;
+        let page = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(fabric_ui::vec2(1100.0, 1200.0)).step();
+        assert_eq!(page.borrow().guide_actions().iter().map(|a| a.0).collect::<Vec<_>>(), vec![crate::ai_guide::LOGS.id]);
+        crate::ai_guide::tests::until(&mut h, "the sources read", &|_| page.borrow().settings.is_some());
+        page.borrow_mut().guide_run(crate::ai_guide::LOGS.id);
+        h.step();
+        let saved = crate::ai_guide::tests::review_flow(&mut h, &crate::ai_guide::LOGS, "Worker", &file, &|v| v["sources"].as_array().is_some_and(|l| l.len() > 1));
+        let ids: Vec<&str> = saved["sources"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+        assert_eq!(ids, vec!["web", "api"], "only the one left checked is added");
+        assert_eq!((saved["sources"][1]["kind"].as_str(), saved["sources"][1]["pattern"].as_str()), (Some("folder"), Some("api*.log")));
+        assert_eq!(saved["watches"], json!(["Exception"]), "the other settings kept");
+        assert!(sent.lock().unwrap().contains("- logs/api.log"), "{}", sent.lock().unwrap());
+        crate::ai_guide::tests::until(&mut h, "said and read again", &|h| {
+            h.query(fabric_ui::Role::Label, crate::ai_guide::LOGS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::LOGS.title).is_none() && page.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 2))
+        });
     }
 }

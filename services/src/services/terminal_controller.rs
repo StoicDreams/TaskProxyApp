@@ -10,7 +10,7 @@ const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const OUTPUT_BATCH_LIMIT: usize = 256;
 const OUTPUT_READ_SIZE: usize = 16 * 1024;
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Used until the Terminal Manager reports the size of its view.
+/// Used until Terminals reports the size of its view.
 const DEFAULT_COLUMNS: u16 = 120;
 const DEFAULT_ROWS: u16 = 30;
 /// Piped output has no colors of its own, so error lines are colored the way a terminal shows them.
@@ -188,7 +188,7 @@ pub(crate) async fn auto_install_powershell(app: &AppCtx) -> Result<String, Stri
     .await
     .map_err(|e| e.to_string())??;
     if result.success() {
-        Ok("PowerShell installed successfully. Please refresh the Terminal Manager.".to_string())
+        Ok("PowerShell installed successfully. Please refresh Terminals.".to_string())
     } else {
         Err(format!(
             "Installation failed:\n{}",

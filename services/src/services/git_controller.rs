@@ -43,6 +43,13 @@ fn project_root(current: &str, known: &[Project], wanted: Option<&str>) -> Resul
     Err(format!("{} is not one of your projects.", wanted))
 }
 
+/// The open project's repo `repo` (from its folder; "" is its root), for a command.
+pub(crate) fn repo_path_of(app: &AppCtx, repo: &str) -> Result<PathBuf, String> {
+    let state = app.state::<CurrentProject>();
+    let projects = app.state::<SharedProjects>();
+    get_project_repo_path(&state, &projects, None, repo)
+}
+
 fn get_project_repo_path(
     state: &&CurrentProject,
     projects: &&SharedProjects,
@@ -143,23 +150,36 @@ fn get_git_credentials(app_handle: &AppCtx) -> Option<Pat> {
         .or_else(|| global_git_credentials(app_handle))
 }
 
-/// Saved values of projects that aren't open, by path, with the file's modified time and size they were read at.
+/// Saved values of projects that aren't open, by path, with the file's modified time and size they were read at, or
+/// why they couldn't be read.
 type SavedValues = (
     Option<std::time::SystemTime>,
     u64,
-    Arc<HashMap<String, Value>>,
+    Result<Arc<HashMap<String, Value>>, String>,
 );
 static SAVED_VALUES: std::sync::LazyLock<Mutex<HashMap<String, SavedValues>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// A saved project's values, as last saved. Read and decrypted again only once its file has changed: the project
-/// list asks for every project's every 30 seconds, and decrypting each one each time was slow with many projects.
+/// A saved project's values, as last saved, or none when they can't be read. Read and decrypted again only once its
+/// file has changed: the project list asks for every project's every 30 seconds, and decrypting each one each time
+/// was slow with many projects.
 pub(crate) async fn saved_project_values(
     app_handle: &AppCtx,
     path: &str,
 ) -> Option<Arc<HashMap<String, Value>>> {
+    app_data_dir(app_handle).ok()?;
+    Some(read_saved_project_values(app_handle, path).await.unwrap_or_default())
+}
+
+/// A saved project's values, as last saved: none when it has no saved file yet, and an error when its file can't be
+/// read, decrypted or parsed (which a check that guards something, such as a protected environment, must not take
+/// for "none").
+pub(crate) async fn read_saved_project_values(
+    app_handle: &AppCtx,
+    path: &str,
+) -> Result<Arc<HashMap<String, Value>>, String> {
     let file_name = format!("{}.enc", get_hash_code(path));
-    let file = app_data_dir(app_handle).ok()?.join(&file_name);
+    let file = app_data_dir(app_handle)?.join(&file_name);
     let metadata = fs::metadata(&file).ok();
     let stamp = (
         metadata
@@ -175,19 +195,21 @@ pub(crate) async fn saved_project_values(
         && (*modified, *len) == stamp
         && stamp.0.is_some()
     {
-        return Some(values.clone());
+        return values.clone();
     }
-    let values = Arc::new(
-        get_data_from_local_storage(app_handle, &file_name)
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HashMap<String, Value>>(&bytes).ok())
-            .unwrap_or_default(),
-    );
+    let values = get_data_from_local_storage(app_handle, &file_name)
+        .await
+        .and_then(|bytes| {
+            if bytes.is_empty() {
+                return Ok(HashMap::new());
+            }
+            serde_json::from_slice::<HashMap<String, Value>>(&bytes).map_err(|err| err.to_string())
+        })
+        .map(Arc::new);
     if let Ok(mut cache) = SAVED_VALUES.lock() {
         cache.insert(path.to_string(), (stamp.0, stamp.1, values.clone()));
     }
-    Some(values)
+    values
 }
 
 /// The saved variable values of the project a command names, when that is not the open project.
@@ -608,7 +630,7 @@ pub(crate) fn file_diff(repository: &Repository, file: &str) -> Result<String, S
 
 /// Push and confirm the server accepted it. A server rejection is only reported per
 /// reference through a callback, the push call itself still succeeds.
-fn push_refspec(
+pub(crate) fn push_refspec(
     remote: &mut git2::Remote,
     refspec: &str,
     token: impl Fn() -> Option<Pat>,

@@ -72,9 +72,21 @@ struct BudgetState {
     waited: Duration,
     waiting_since: Option<Instant>,
     done: bool,
+    /// When the call started, once watched.
+    started: Option<Instant>,
 }
 
+/// The most a call may take in all, waits included: HTTP waits don't count toward its 30 seconds, so a plugin asking
+/// one address after another could otherwise run for ever, holding its thread and compiled copy (notifications are
+/// asked every two minutes, and each busy copy has another compiled).
+pub(crate) const MOST_CALL: Duration = Duration::from_secs(300);
+
 impl BudgetState {
+    /// Whether a call started at `started` is over its time by `now`: `limit` of its own, or `MOST_CALL` in all.
+    fn over(&self, started: Instant, now: Instant, limit: Duration) -> bool {
+        self.used(started, now) >= limit || now.saturating_duration_since(started) >= MOST_CALL
+    }
+
     /// The WebAssembly time used by `now` of a call started at `started`.
     fn used(&self, started: Instant, now: Instant) -> Duration {
         let waiting = self.waiting_since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
@@ -83,6 +95,11 @@ impl BudgetState {
 }
 
 impl Budget {
+    /// Whether the call has used all `MOST_CALL`: then it asks nothing more (it's stopped once back in WebAssembly).
+    fn out_of_time(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.started.is_some_and(|started| started.elapsed() >= MOST_CALL))
+    }
+
     /// Runs `wait`, something the plugin waits on, without counting its time.
     fn waiting<T>(&self, wait: impl FnOnce() -> T) -> T {
         if let Ok(mut state) = self.state.lock() {
@@ -102,26 +119,31 @@ impl Budget {
     fn watch(self: &Arc<Self>, limit: Duration, cancel: extism::CancelHandle) -> std::thread::JoinHandle<()> {
         let budget = self.clone();
         let started = Instant::now();
+        if let Ok(mut state) = self.state.lock() {
+            state.started = Some(started);
+        }
         std::thread::spawn(move || {
             let Ok(mut state) = budget.state.lock() else { return };
             loop {
                 if state.done {
                     return;
                 }
+                let now = Instant::now();
+                if state.over(started, now, limit) {
+                    let _ = cancel.cancel();
+                    return;
+                }
+                let whole_left = MOST_CALL.saturating_sub(now.saturating_duration_since(started));
                 if state.waiting_since.is_some() {
-                    // (Nothing counts until the wait ends)
-                    state = match budget.changed.wait(state) {
-                        Ok(state) => state,
+                    // (Its own time doesn't count until the wait ends; the whole call's does)
+                    state = match budget.changed.wait_timeout(state, whole_left) {
+                        Ok((state, _)) => state,
                         Err(_) => return,
                     };
                     continue;
                 }
-                let used = state.used(started, Instant::now());
-                if used >= limit {
-                    let _ = cancel.cancel();
-                    return;
-                }
-                state = match budget.changed.wait_timeout(state, limit - used) {
+                let used = state.used(started, now);
+                state = match budget.changed.wait_timeout(state, (limit - used).min(whole_left)) {
                     Ok((state, _)) => state,
                     Err(_) => return,
                 };
@@ -293,6 +315,9 @@ impl CallContext {
             })),
             HostRequest::Http { request } => {
                 self.check_url(&request.url)?;
+                if self.budget.out_of_time() {
+                    return Err(String::from("The call has taken too long."));
+                }
                 let response = self
                     .budget
                     .waiting(|| send_following(&*self.http, request))?;
@@ -313,6 +338,9 @@ impl CallContext {
                     .map_err(|err| err.to_string())
             }
             HostRequest::AiWrite { instructions, text } => {
+                if self.budget.out_of_time() {
+                    return Err(String::from("The call has taken too long."));
+                }
                 if !self.manifest.allows_ai("write") {
                     return Err(format!(
                         "{} did not ask to write with AI.",
@@ -374,11 +402,21 @@ impl CallContext {
                 "Send credentials in a header, not in the address.",
             ));
         }
+        // (A server the user named in a server variable, on the port it names; else a declared host, on 443)
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let own_server = self.manifest.permissions.variables.iter().filter(|v| v.server).filter_map(|v| self.variables.get(&v.key)).filter_map(|value| super::manifest::server_of(value)).any(|(server, server_port)| server == host.to_ascii_lowercase() && server_port == port);
+        if own_server {
+            return Ok(());
+        }
         if !self.manifest.allows_host(host) {
             return Err(format!(
                 "{} is not allowed to reach {}.",
                 self.manifest.name, host
             ));
+        }
+        // (The host on https's own port: a host's other ports are other services, which the manifest didn't name)
+        if parsed.port().is_some_and(|port| port != 443) {
+            return Err(format!("{} may reach {} only on https's port, 443.", self.manifest.name, host));
         }
         Ok(())
     }
@@ -409,6 +447,9 @@ pub(crate) fn send_following(http: &dyn HttpSend, request: HttpRequest) -> Resul
         if !next.username().is_empty() || next.password().is_some() {
             return Err(String::from("The server sent the request on to an address with a user name or password."));
         }
+        if !public_address(&next) {
+            return Err(format!("The server sent the request on to {}, which is this computer or its network.", next.host_str().unwrap_or_default()));
+        }
         let same_host = next.host_str() == first.host_str() && next.port_or_known_default() == first.port_or_known_default();
         let hop = HttpRequest {
             method: String::from("GET"),
@@ -425,6 +466,35 @@ pub(crate) fn send_following(http: &dyn HttpSend, request: HttpRequest) -> Resul
         return Err(format!("The server sent the request on more than {} times.", MAX_REDIRECTS));
     }
     Ok(response)
+}
+
+/// Whether `url` is on the internet, not this computer or its network: a redirect a plugin follows goes only to such
+/// a host, or a server the plugin may reach could send it on to the user's router, a local dev server or the company's
+/// intranet and hand it what came back. (A public name can still resolve to a private address; this stops what the
+/// address itself says.)
+pub(crate) fn public_address(url: &reqwest::Url) -> bool {
+    use std::net::IpAddr;
+    let private_v4 = |ip: std::net::Ipv4Addr| {
+        let [a, b, ..] = ip.octets();
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_documentation() || a == 0 || (a == 100 && (64..128).contains(&b)) || (a == 198 && (18..20).contains(&b)) || a >= 224
+    };
+    let private = |ip: IpAddr| match ip {
+        IpAddr::V4(v4) => private_v4(v4),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || v6.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 || (first & 0xff00) == 0xff00 || v6.to_ipv4_mapped().is_some_and(private_v4)
+        }
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => !private(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => !private(IpAddr::V6(ip)),
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            const LOCAL: [&str; 9] = [".localhost", ".local", ".internal", ".lan", ".home", ".corp", ".intranet", ".home.arpa", ".localdomain"];
+            name.contains('.') && name != "localhost" && !LOCAL.iter().any(|end| name.ends_with(end))
+        }
+        None => false,
+    }
 }
 
 /// One of the open project's repos, as `gitRemotes` answers (spec 0.1.4).
@@ -597,6 +667,15 @@ static PLUGIN_CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
             .ok()
     });
 
+/// Headers the connection itself sets, never a plugin: its `Host` would send the request to another site behind an
+/// allowed host's address.
+const MANAGED_HEADERS: [&str; 7] = ["host", "connection", "transfer-encoding", "content-length", "upgrade", "te", "trailer"];
+
+/// The headers of a plugin's request that are sent: all but [`MANAGED_HEADERS`].
+fn sent_headers(headers: &HashMap<String, String>) -> impl Iterator<Item = (&String, &String)> {
+    headers.iter().filter(|(name, _)| !MANAGED_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)))
+}
+
 impl HttpSend for NetworkHttp {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
         let client = PLUGIN_CLIENT
@@ -605,7 +684,7 @@ impl HttpSend for NetworkHttp {
         let method = reqwest::Method::from_bytes(request.method.to_ascii_uppercase().as_bytes())
             .map_err(|_| format!("Unknown HTTP method {}", request.method))?;
         let mut builder = client.request(method, &request.url);
-        for (name, value) in &request.headers {
+        for (name, value) in sent_headers(&request.headers) {
             builder = builder.header(name, value);
         }
         if let Some(body) = &request.body {
@@ -734,6 +813,23 @@ pub(crate) mod tests {
             context,
             http,
             _dir: dir,
+        }
+    }
+
+    impl CallContext {
+        /// A copy of this context to change, for tests.
+        fn clone_for_test(&self) -> CallContext {
+            CallContext {
+                manifest: self.manifest.clone(),
+                variables: self.variables.clone(),
+                store: self.store.clone(),
+                project_root: self.project_root.clone(),
+                repo_path: self.repo_path.clone(),
+                selected_repo: self.selected_repo.clone(),
+                http: self.http.clone(),
+                ai: self.ai.clone(),
+                budget: Arc::default(),
+            }
         }
     }
 
@@ -919,6 +1015,7 @@ pub(crate) mod tests {
             ),
             ("https://a.example.com.evil.net/", "not allowed to reach"),
             ("https://user:pw@a.example.com/", "in a header"),
+            ("https://a.example.com:8443/", "port, 443"),
             ("not a url", "Invalid address"),
         ] {
             let answer = host_call(&setup, json!({ "op": "http", "key": url }));
@@ -1020,6 +1117,11 @@ pub(crate) mod tests {
         state.waiting_since = None;
         state.waited = Duration::from_secs(60);
         assert_eq!(state.used(started, at(75)), Duration::from_secs(15));
+        // But a call can't wait for ever: waits count toward the whole call's most
+        assert!(!state.over(started, at(75), Duration::from_secs(30)));
+        state.waiting_since = Some(at(75));
+        assert!(!state.over(started, at(75) + MOST_CALL - Duration::from_secs(76), Duration::from_secs(30)));
+        assert!(state.over(started, at(0) + MOST_CALL, Duration::from_secs(30)), "five minutes in all, waits included");
     }
 
     #[test]
@@ -1143,6 +1245,48 @@ pub(crate) mod tests {
         let mut post = get("https://api.example.com/logs", true);
         post.method = String::from("POST");
         assert_eq!(send_following(&http, post).unwrap().status, 302);
+    }
+
+    /// A server variable (spec 0.1.7) lets a plugin reach the server the user named there, on the port named, and
+    /// nothing else; a server is never a secret.
+    #[test]
+    fn a_server_the_user_names_is_reached_and_only_it() {
+        let mut manifest: Value = serde_json::from_str(TEST_MANIFEST).unwrap();
+        manifest["permissions"]["variables"] = json!([{ "key": "git_server", "label": "Server", "server": true }]);
+        let mut context = (*setup().context).clone_for_test();
+        context.manifest = PluginManifest::parse(&manifest.to_string()).unwrap();
+        context.variables = HashMap::from([(String::from("git_server"), String::from("https://git.corp.internal:8443/"))]);
+        assert!(context.check_url("https://git.corp.internal:8443/api/v4/projects").is_ok());
+        assert!(context.check_url("https://git.corp.internal/api").unwrap_err().contains("not allowed"), "another port");
+        assert!(context.check_url("https://other.corp.internal:8443/").unwrap_err().contains("not allowed"));
+        assert!(context.check_url("https://a.example.com/").is_ok(), "its declared hosts still");
+        context.variables.clear();
+        assert!(context.check_url("https://git.corp.internal:8443/").is_err(), "nothing named: nothing reached");
+        assert_eq!(super::super::manifest::server_of("git.corp.internal"), Some((String::from("git.corp.internal"), 443)));
+        assert_eq!(super::super::manifest::server_of("http://git.corp.internal"), None);
+        assert_eq!(super::super::manifest::server_of("https://me:pw@git.corp.internal"), None);
+        manifest["permissions"]["variables"] = json!([{ "key": "git_server", "server": true, "secret": true }]);
+        assert!(PluginManifest::parse(&manifest.to_string()).unwrap_err().contains("never a secret"));
+    }
+
+    #[test]
+    fn a_plugin_never_sets_the_connections_own_headers() {
+        let headers = HashMap::from([(String::from("HOST"), String::from("intranet.corp")), (String::from("Transfer-Encoding"), String::from("chunked")), (String::from("Authorization"), String::from("Bearer t"))]);
+        let sent: Vec<&str> = sent_headers(&headers).map(|(name, _)| name.as_str()).collect();
+        assert_eq!(sent, vec!["Authorization"]);
+    }
+
+    #[test]
+    fn redirects_never_lead_to_this_computer_or_its_network() {
+        for local in ["https://localhost:8443/x", "https://127.0.0.1/x", "https://192.168.1.1/", "https://10.0.0.5/", "https://169.254.169.254/latest", "https://[::1]/", "https://[fd00::1]/", "https://[::ffff:192.168.1.1]/", "https://intranet/x", "https://nas.local/", "https://db.corp/", "https://100.64.0.1/"] {
+            let http = Redirects(HashMap::from([("https://api.example.com/x", local)]), Mutex::new(Vec::new()));
+            let err = send_following(&http, get("https://api.example.com/x", true)).unwrap_err();
+            assert!(err.contains("this computer or its network"), "{local}: {err}");
+            assert_eq!(http.1.lock().unwrap().len(), 1, "{local}: never sent on");
+        }
+        for public in ["https://blobs.other.net/a", "https://8.8.8.8/", "https://[2606:4700::1111]/"] {
+            assert!(public_address(&reqwest::Url::parse(public).unwrap()), "{public}");
+        }
     }
 
     #[test]

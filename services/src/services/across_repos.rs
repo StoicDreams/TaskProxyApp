@@ -310,6 +310,38 @@ pub(crate) async fn repos_status(app: AppCtx, projects: Vec<String>) -> Result<H
     .await)
 }
 
+/// The branches the projects' repositories have, local and on their remotes (`origin/x` as `x`), each with how many of
+/// the projects have it, most first then by name: for choosing a branch to check out or merge into in each.
+pub(crate) async fn repos_branches(app: AppCtx, projects: Vec<String>) -> Result<Vec<Value>, String> {
+    let targets: Vec<Target> = targets(&app, &projects).await?.into_iter().flatten().collect();
+    crate::app::spawn_blocking(move || {
+        let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for target in &targets {
+            let Some(repo) = target.repo_path().ok().and_then(|p| Repository::open(p).ok()) else { continue };
+            let mut names: HashSet<String> = HashSet::new();
+            for (branch, kind) in repo.branches(None).into_iter().flatten().flatten() {
+                let Some(name) = branch.name().ok().flatten().map(String::from) else { continue };
+                let name = match kind {
+                    git2::BranchType::Local => name,
+                    git2::BranchType::Remote => match name.split_once('/') {
+                        Some((_, rest)) if rest != "HEAD" => rest.to_string(),
+                        _ => continue,
+                    },
+                };
+                names.insert(name);
+            }
+            for name in names {
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list.into_iter().map(|(name, projects)| serde_json::json!({ "name": name, "projects": projects })).collect()
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
 fn status_of(target: &Target) -> Option<RepoStatus> {
     let repo = target.repo().ok()?;
     let counted = git_controller::repo_git_status(&target.root, &repo, &target.ignored)?;
@@ -462,6 +494,7 @@ pub(crate) async fn repos_commit(
                 false,
                 item.script,
                 false,
+                Vec::new(),
             )?;
             if let Ok(mut commits) = batch.commits.lock() {
                 commits.push(job.id.clone());
@@ -802,6 +835,23 @@ mod tests {
         assert!(repos_branch(app, String::from("b5"), paths, String::new()).await.is_err());
     }
 
+    /// The branches offered are the projects' own and their remotes', each with how many projects have it.
+    #[tokio::test]
+    async fn the_branches_the_projects_have_are_listed_with_how_many_have_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(&dir.path().join("data"));
+        let paths = projects(dir.path(), &["one", "two"]);
+        save(&app, &paths);
+        let seed = Repository::open(dir.path().join("seed")).unwrap();
+        checkout_new(&seed, "feature");
+        push(&seed, "feature");
+        fetch(&Repository::open(&paths[1]).unwrap());
+        checkout_new(&Repository::open(&paths[0]).unwrap(), "mine");
+        let branches = repos_branches(app, paths).await.unwrap();
+        let named: Vec<(String, u64)> = branches.iter().map(|b| (b["name"].as_str().unwrap().to_string(), b["projects"].as_u64().unwrap())).collect();
+        assert_eq!(named, vec![(String::from("main"), 2), (String::from("feature"), 1), (String::from("mine"), 1)]);
+    }
+
     #[tokio::test]
     async fn a_commit_goes_through_the_queue_in_each_project_with_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -938,6 +988,68 @@ mod tests {
             assert_eq!((late.ok, late.text.as_str()), (false, "Cancelled before it started."), "{results:?}");
         }
         assert!(BATCHES.lock().unwrap().get("x1").is_none(), "an ended batch is forgotten");
+    }
+
+    /// A commit made for a ticket and synced gets a note on the ticket through its plugin (spec 0.1.6's `tickets`),
+    /// with the commit pushed; the plugins' tickets are listed with how a message names them.
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn a_synced_commit_notes_its_tickets_through_their_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = test_app(&dir.path().join("data"));
+        let paths = projects(dir.path(), &["one"]);
+        save(&app, &paths);
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.path = paths[0].clone();
+            project.id = String::from("one");
+        }
+        let mut manifest: Value = serde_json::from_str(include_str!("../../tests/fixtures/plugins/test/plugin.json")).unwrap();
+        manifest["id"] = serde_json::json!("tracker");
+        manifest["contributes"] = serde_json::json!(["tickets"]);
+        let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let kept = asked.clone();
+        crate::plugins::commands::show_plugins(
+            &app,
+            vec![manifest],
+            Box::new(|_, _, _| Value::Null),
+            Box::new(move |_, request| {
+                kept.lock().unwrap().push(request.clone());
+                if request.get("tickets").is_some() {
+                    serde_json::json!([{ "key": "PROJ-1", "title": "Fix the login", "url": "https://example.com/PROJ-1" }, { "key": "", "title": "no key" }])
+                } else if request.get("ticketMoves").is_some() {
+                    serde_json::json!([{ "id": "31", "name": "In Review" }, { "id": "", "name": "no id" }])
+                } else {
+                    serde_json::json!({})
+                }
+            }),
+            Box::new(|_| Vec::new()),
+            serde_json::json!([]),
+        )
+        .unwrap();
+        let tickets = crate::plugins::commands::plugin_tickets(app.clone(), String::from("login"), false).await.unwrap();
+        // Everyone's, as a part asks
+        crate::plugins::commands::plugin_tickets(app.clone(), String::from("checkout"), true).await.unwrap();
+        assert!(asked.lock().unwrap().iter().any(|r| r["tickets"] == serde_json::json!({ "search": "checkout", "everyone": true })));
+        assert_eq!(tickets.len(), 1);
+        assert_eq!((tickets[0]["reference"].as_str(), tickets[0]["plugin"].as_str()), (Some("PROJ-1"), Some("tracker")));
+        std::fs::write(Path::new(&paths[0]).join("a.txt"), "two\n").unwrap();
+        let ticket = commit_queue::TicketRef { plugin: String::from("tracker"), key: String::from("PROJ-1"), move_to: Some(String::from("31")) };
+        let job = commit_queue::commit_enqueue(app.clone(), app.state(), app.state(), app.state(), None, String::new(), String::from("PROJ-1 Fix the login"), vec![String::from("a.txt")], Vec::new(), Vec::new(), true, None, false, vec![ticket]).unwrap();
+        let ended = commit_queue::wait_for(&app, &job.id).await.unwrap();
+        let outcome = ended.outcome.unwrap();
+        assert!(outcome.text.contains("Noted on PROJ-1"), "{outcome:?}");
+        let head = Repository::open(&paths[0]).unwrap().head().unwrap().peel_to_commit().unwrap().id().to_string();
+        let noted = asked.lock().unwrap().iter().find_map(|r| r.get("ticketCommit").cloned()).unwrap();
+        assert_eq!((noted["key"].as_str(), noted["commit"].as_str(), noted["message"].as_str(), noted["branch"].as_str()), (Some("PROJ-1"), Some(head.as_str()), Some("PROJ-1 Fix the login"), Some("main")));
+        assert_eq!(noted["moveTo"], "31", "moved where it was chosen to go");
+        // Where a ticket can move, as the plugin says
+        let moves = crate::plugins::commands::ticket_moves_in(&app, "tracker", "PROJ-1").await.unwrap();
+        assert_eq!(moves, serde_json::json!([{ "id": "31", "name": "In Review" }]));
+        // Time logged through it too, a minute or more
+        assert!(crate::plugins::commands::ticket_time_in(&app, "tracker", serde_json::json!({ "key": "PROJ-1", "seconds": 30, "started": 0 })).await.is_err());
+        crate::plugins::commands::ticket_time_in(&app, "tracker", serde_json::json!({ "key": "PROJ-1", "seconds": 600, "started": 0, "comment": "" })).await.unwrap();
+        assert!(asked.lock().unwrap().iter().any(|r| r["ticketTime"]["seconds"] == 600));
     }
 
     /// Pull requests open through the plugin chosen, from each project's checked-out branch, in its own project; one

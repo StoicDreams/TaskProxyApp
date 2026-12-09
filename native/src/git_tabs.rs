@@ -73,6 +73,9 @@ pub(crate) struct State {
     pub ignore_saved: Option<String>,
     pub new_ignore_folder: Option<String>,
     pub check_path: String,
+    /// The pickers choosing a new .gitignore's folder and a path to check, from the repo's folders.
+    ignore_picker: Option<crate::pickers::PathPicker>,
+    check_picker: Option<crate::pickers::PathPicker>,
     pub checked: Option<String>,
     pub token: String,
     pub token_host: String,
@@ -97,6 +100,19 @@ pub(crate) struct State {
     pub instructions: crate::ai_instructions::Instructions,
     /// What a tab's action last did, shown in that tab by its buttons until closed or said again.
     pub said: Option<(Tab, String, Variant)>,
+}
+
+/// A path of the project's (from its folder) as its repo `repo` names it ("" the project's own folder): None when it's
+/// outside the repo.
+pub fn in_repo(repo: &str, path: &str) -> Option<String> {
+    let repo = repo.trim_matches('/');
+    if repo.is_empty() {
+        return Some(path.to_string());
+    }
+    if path == repo {
+        return Some(String::new());
+    }
+    path.strip_prefix(&format!("{repo}/")).map(String::from)
 }
 
 /// A token shown hidden: its first and last three characters.
@@ -172,6 +188,7 @@ impl Git {
             Tab::Ignore,
             Tab::Auth,
             Tab::Queue,
+            Tab::Maintenance,
         ]
         .into_iter()
         .filter(|tab| *tab != Tab::Review || review)
@@ -538,7 +555,7 @@ impl Git {
                 return;
             }
             Some(Err(err)) => {
-                ui.wrapped_label(err);
+                crate::widgets::alert(ui, err, "danger", false);
                 return;
             }
             Some(Ok(b)) => b.clone(),
@@ -546,6 +563,14 @@ impl Git {
         let pending = !self.changes.is_empty();
         let mut chosen: Option<Confirm> = None;
         let mut switch = None;
+        // New Branch (from the one checked out) at the right of the section's title
+        let current = branches["currentBranch"].as_str().unwrap_or_default().to_string();
+        let pressed = crate::layout::section_header(ui, "Branches", &[crate::widgets::Action::icon("New Branch", "plus", "success").enabled(!current.is_empty())]);
+        ui.tooltip(&pressed[0], "A new branch from the one checked out, checked out once made");
+        if pressed[0].clicked() {
+            chosen = Some(Confirm::NewBranch(current));
+        }
+        self.said_ui(ui, Tab::Branches);
         // As the web Branches tab: a bordered table, Branch and Updated sortable, each row's actions at its right
         let mut rows: Vec<(String, String, bool)> = branches["branches"]
             .as_array()
@@ -713,61 +738,30 @@ impl Git {
             .as_ref()
             .and_then(|f| files.iter().position(|x| x == f))
             .unwrap_or(0);
-        // The file chosen and New .gitignore
-        ui.horizontal_wrapped(|ui| {
-            if !files.is_empty() {
-                let r = crate::widgets::select(ui, ".gitignore file", &mut at, &labels);
-                ui.tooltip(&r, "The .gitignore files in this repo");
-                if r.changed() {
-                    if unsaved {
-                        self.say(Tab::Ignore, "Save or revert your changes before choosing another file.", Variant::Warning);
-                    } else {
-                        let file = files[at].clone();
-                        self.read_ignore(&file);
+        // The file chosen at the left, New .gitignore at the right
+        let (_, pressed) = crate::layout::toolbar(
+            ui,
+            |ui| {
+                if !files.is_empty() {
+                    let r = crate::widgets::select(ui, ".gitignore file", &mut at, &labels);
+                    ui.tooltip(&r, "The .gitignore files in this repo");
+                    if r.changed() {
+                        if unsaved {
+                            self.say(Tab::Ignore, "Save or revert your changes before choosing another file.", Variant::Warning);
+                        } else {
+                            let file = files[at].clone();
+                            self.read_ignore(&file);
+                        }
                     }
                 }
-            }
-            let r = crate::widgets::button(ui, "New .gitignore", "");
-            ui.tooltip(&r, "Make a .gitignore for a folder that has none");
-            if r.clicked() {
-                self.tabs.new_ignore_folder = match self.tabs.new_ignore_folder {
-                    Some(_) => None,
-                    None => Some(String::new()),
-                };
-            }
-        });
-        // A folder for a new one, and Create at its end
-        if let Some(mut folder) = self.tabs.new_ignore_folder.take() {
-            let mut keep = true;
-            let create = field_and_button(ui, "Create", "success", |ui| {
-                let r = ui.text_edit(&mut folder, "Folder, such as src. Leave empty for the top level");
-                if let Some(node) = ui.access_get(r.id) {
-                    node.label = String::from("Folder for the new .gitignore");
-                }
-            });
-            if create.clicked() {
-                keep = false;
-                let folder = folder.trim().trim_matches('/').replace('\\', "/");
-                if unsaved {
-                    self.say(Tab::Ignore, "Save or revert your changes before making another .gitignore.", Variant::Warning);
-                } else if folder.split('/').any(|part| part == "..") {
-                    self.say(Tab::Ignore, "A folder cannot be outside the repo.", Variant::Error);
-                } else {
-                    let file = if folder.is_empty() {
-                        String::from(".gitignore")
-                    } else {
-                        format!("{folder}/.gitignore")
-                    };
-                    // (Written only when it's saved)
-                    self.tabs.ignore_file = Some(file);
-                    self.tabs.ignore_text.clear();
-                    self.tabs.ignore_saved = Some(String::new());
-                }
-            }
-            if keep {
-                self.tabs.new_ignore_folder = Some(folder);
-            }
+            },
+            &[crate::widgets::Action::icon("New .gitignore", "plus", "success")],
+        );
+        ui.tooltip(&pressed[0], "Make a .gitignore for a folder that has none");
+        if pressed[0].clicked() {
+            self.tabs.new_ignore_folder = Some(String::new());
         }
+        self.new_ignore_ui(ui, unsaved);
         if self.tabs.ignore_saved.as_deref() == Some("") && self.tabs.ignore_text.is_empty() {
             ui.weak("This file is empty or not made yet. Save to write it.");
         }
@@ -810,8 +804,18 @@ impl Git {
         }
         self.said_ui(ui, Tab::Ignore);
         // Checking a path: the path, Check at its end, then what git says of it
-        ui.add_space(PAD);
-        ui.heading("Check a path");
+        crate::layout::section(ui, "Check a path", Some("Whether git leaves a file or folder out, and which pattern says so."), |_| {});
+        {
+            let repo = self.repo.clone().unwrap_or_default();
+            let picker = self.tabs.check_picker.get_or_insert_with(|| {
+                let mut p = crate::pickers::PathPicker::new(self.app.clone(), self.wake.clone()).with_ignored();
+                p.go(&repo);
+                p
+            });
+            if let Some(picked) = picker.ui(ui, "Find a file or folder to check", &[]).and_then(|p| in_repo(&repo, &p.path)) {
+                self.tabs.check_path = picked;
+            }
+        }
         let check = field_and_button(ui, "Check", "", |ui| {
             let r = ui.text_edit(&mut self.tabs.check_path, "A file or folder, such as build/app.log");
             if let Some(node) = ui.access_get(r.id) {
@@ -835,10 +839,55 @@ impl Git {
         ui.weak("Patterns apply to the folder their .gitignore is in, and to the folders below it. A file that git already tracks stays in the repo, whatever the patterns say.");
     }
 
+    /// New .gitignore's dialog: the folder chosen from the repo's (or typed), Create at the right once it's one in
+    /// the repo. The file is written only once saved.
+    fn new_ignore_ui(&mut self, ui: &mut Ui, unsaved: bool) {
+        let Some(mut folder) = self.tabs.new_ignore_folder.take() else {
+            return;
+        };
+        let repo = self.repo.clone().unwrap_or_default();
+        let clean = folder.trim().trim_matches('/').replace('\\', "/");
+        let outside = clean.split('/').any(|part| part == "..");
+        let mut open = true;
+        let answer = crate::layout::DialogForm::new("New .gitignore", &[crate::widgets::Action::new("Create", "success").enabled(!outside)])
+            .width(560.0)
+            .hint(outside.then_some("A folder cannot be outside the repo."))
+            .show(ui, &mut open, |ui| {
+                let picker = self.tabs.ignore_picker.get_or_insert_with(|| {
+                    let mut p = crate::pickers::PathPicker::new(self.app.clone(), self.wake.clone()).folders_only();
+                    p.go(&repo);
+                    p
+                });
+                if let Some(picked) = picker.ui(ui, "Find a folder for the new .gitignore", &[]).and_then(|p| in_repo(&repo, &p.path)) {
+                    folder = picked;
+                }
+                let r = crate::widgets::text_field_above(ui, "Folder", &mut folder, "Such as src. Leave empty for the top level", false);
+                if let Some(node) = ui.access_get(r.id) {
+                    node.label = String::from("Folder for the new .gitignore");
+                }
+            });
+        if answer.cancelled {
+            return;
+        }
+        if answer.pressed != Some(0) {
+            self.tabs.new_ignore_folder = Some(folder);
+            return;
+        }
+        let folder = folder.trim().trim_matches('/').replace('\\', "/");
+        if unsaved {
+            self.say(Tab::Ignore, "Save or revert your changes before making another .gitignore.", Variant::Warning);
+            return;
+        }
+        let file = if folder.is_empty() { String::from(".gitignore") } else { format!("{folder}/.gitignore") };
+        self.tabs.ignore_file = Some(file);
+        self.tabs.ignore_text.clear();
+        self.tabs.ignore_saved = Some(String::new());
+    }
+
     fn auth_ui(&mut self, ui: &mut Ui) {
-        ui.add_space(PAD);
-        ui.heading("Authentication Settings");
-        ui.wrapped_label("Set your Personal Access Token (PAT) for remote Git operations. It is only sent to the server named here, over https: github.com when none is given.");
+        crate::layout::section(ui, "Authentication Settings", None, |ui| {
+            ui.wrapped_label("Set your Personal Access Token (PAT) for remote Git operations. It is only sent to the server named here, over https: github.com when none is given.");
+        });
         let saved = if self.tabs.token_global {
             taskproxy::shell_view::app_value(&self.app, "git_pat")
         } else {
@@ -1317,51 +1366,86 @@ impl Git {
         };
         let mut values = self.before_commit_values();
         let mut changed = false;
-        let mut picked = false;
-        ui.horizontal_wrapped(|ui| {
-            let look = fabric_ui::TileSelect { titles: Some(&titles), width_chars: Some(20.0), ..Default::default() };
-            picked = crate::widgets::select_with(ui, "Run Before Commit", &mut at, &labels, &["xmark"], look).changed();
-            for param in params.iter().flatten() {
-                let label = if param.mandatory {
-                    format!("{} (required)", param.name)
-                } else {
-                    param.name.clone()
-                };
-                let mut value = git_model::starting_value(param, &values);
-                let r = match param.kind {
-                    ParamKind::Switch | ParamKind::Bool => {
-                        let mut on = value.as_bool().unwrap_or(false);
-                        let r = ui.checkbox(&mut on, &label);
-                        value = Value::Bool(on);
-                        r
-                    }
-                    ParamKind::Choice => {
-                        let choices: Vec<&str> = param.choices.iter().map(String::as_str).collect();
-                        let mut at = param
-                            .choices
-                            .iter()
-                            .position(|c| Some(c.as_str()) == value.as_str())
-                            .unwrap_or(0);
-                        let r = crate::widgets::select(ui, &label, &mut at, &choices);
-                        value = Value::String(param.choices.get(at).cloned().unwrap_or_default());
-                        r
-                    }
-                    _ => {
-                        let mut text = value.as_str().unwrap_or_default().to_string();
-                        let r = ui.text_edit(&mut text, &label);
-                        value = Value::String(text);
-                        r
-                    }
-                };
-                if !param.help.is_empty() {
-                    ui.tooltip(&r, &param.help);
-                }
-                if r.changed() {
-                    values.insert(param.name.clone(), value);
-                    changed = true;
-                }
+        let look = fabric_ui::TileSelect { titles: Some(&titles), width_chars: Some(20.0), ..Default::default() };
+        // The choice right after its label, then its parameters after it on the same rows: each item placed whole
+        // (a switch's name never breaks mid-word), a new row only when the next item doesn't fit (2026-12-08: the
+        // choice sat half the row away from its label, and Version took a row of its own)
+        let params: Vec<ScriptParam> = params.unwrap_or_default();
+        let t = ui.theme().clone();
+        let width = ui.available_width();
+        let gap = t.item_spacing.x * 2.0;
+        let mut text_w = |text: &str| ui.layout_text(text, t.text_size, None).size.x;
+        let char_w = t.text_size * 0.6;
+        let choice_need = text_w("Run Before Commit") + 20.0 * char_w + t.row_height * 2.0 + gap;
+        let needs: Vec<f32> = params
+            .iter()
+            .map(|param| match param.kind {
+                ParamKind::Switch | ParamKind::Bool => t.row_height * 0.72 + gap + text_w(&param_label(param)),
+                ParamKind::Choice => text_w(&param_label(param)) + 12.0 * char_w + t.row_height * 2.0 + gap,
+                _ => text_w(&param_label(param)) + 14.0 * char_w + crate::widgets::PADDING * 3.0 + gap,
+            })
+            .collect();
+        // (Rows of items: None is the script's choice, Some(i) its parameter i)
+        let mut rows: Vec<Vec<Option<usize>>> = vec![vec![None]];
+        let mut used = choice_need;
+        for (i, need) in needs.iter().enumerate() {
+            if used + need > width {
+                rows.push(Vec::new());
+                used = 0.0;
             }
-        });
+            if let Some(row) = rows.last_mut() {
+                row.push(Some(i));
+            }
+            used += need;
+        }
+        let mut picked = false;
+        for (n, row) in rows.iter().enumerate() {
+            ui.push_id(("before-commit-params", n), |ui| {
+                ui.horizontal(|ui| {
+                    for item in row {
+                        let Some(i) = *item else {
+                            picked = crate::widgets::select_with(ui, "Run Before Commit", &mut at, &labels, &["xmark"], look).changed();
+                            continue;
+                        };
+                        let param = &params[i];
+                        let label = param_label(param);
+                        let mut value = git_model::starting_value(param, &values);
+                        let r = match param.kind {
+                            ParamKind::Switch | ParamKind::Bool => {
+                                let mut on = value.as_bool().unwrap_or(false);
+                                let r = ui.checkbox(&mut on, &label);
+                                value = Value::Bool(on);
+                                r
+                            }
+                            ParamKind::Choice => {
+                                let choices: Vec<&str> = param.choices.iter().map(String::as_str).collect();
+                                let mut at = param.choices.iter().position(|c| Some(c.as_str()) == value.as_str()).unwrap_or(0);
+                                let r = crate::widgets::select(ui, &label, &mut at, &choices);
+                                value = Value::String(param.choices.get(at).cloned().unwrap_or_default());
+                                r
+                            }
+                            _ => {
+                                // (Its label beside it, as wide as it needs, not the whole row)
+                                let mut text = value.as_str().unwrap_or_default().to_string();
+                                let w = (needs[i] - gap).min(ui.available_width());
+                                let rect = fabric_ui::Rect::from_min_size(ui.cursor(), fabric_ui::vec2(w, t.row_height));
+                                let r = crate::widgets::text_field(&mut ui.child_ui(rect, fabric_ui::Direction::Vertical), &label, &mut text, &label, false);
+                                ui.allocate(fabric_ui::vec2(w, t.row_height));
+                                value = Value::String(text);
+                                r
+                            }
+                        };
+                        if !param.help.is_empty() {
+                            ui.tooltip(&r, &param.help);
+                        }
+                        if r.changed() {
+                            values.insert(param.name.clone(), value);
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        }
         if picked {
             let script = if at == 0 {
                 String::new()
@@ -1469,6 +1553,11 @@ fn field_and_button(ui: &mut Ui, text: &str, theme: &str, field: impl FnOnce(&mu
 }
 
 /// How tall a select is: Web UI's field, at least 2em.
+/// A script parameter's name as its field shows it, "(required)" after a mandatory one's.
+fn param_label(param: &ScriptParam) -> String {
+    if param.mandatory { format!("{} (required)", param.name) } else { param.name.clone() }
+}
+
 fn select_height(ui: &Ui) -> f32 {
     ui.theme().row_height.max(ui.theme().text_size * 2.0)
 }
@@ -1503,6 +1592,10 @@ mod tests {
     #[test]
     fn tokens_hosts_and_checks_read_as_the_web_one_says_them() {
         assert_eq!(masked("ghp_abcdef123456"), "ghp***456");
+        assert_eq!(in_repo("", "build/app.log").as_deref(), Some("build/app.log"));
+        assert_eq!(in_repo("site", "site/build/app.log").as_deref(), Some("build/app.log"));
+        assert_eq!(in_repo("site", "site").as_deref(), Some(""));
+        assert_eq!(in_repo("site", "sites/x"), None, "outside the repo");
         assert_eq!(masked("abc"), "***");
         assert_eq!(
             pat_host(" HTTPS://GitLab.Example.com./group "),

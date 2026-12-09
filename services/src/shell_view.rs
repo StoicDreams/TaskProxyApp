@@ -92,6 +92,13 @@ fn links(items: &[ProjectNavItem]) -> Vec<NavLink> {
 }
 
 /// The open project, or None when none is.
+/// The open project's folder, as `open_project` gives it, without reading its navigation or the saved projects: for
+/// what looks every frame.
+pub fn open_project_path(app: &AppCtx) -> Option<String> {
+    let project = app.try_state::<CurrentProject>()?.lock().ok()?;
+    (!project.id.is_empty() && !project.path.is_empty()).then(|| project.path.clone())
+}
+
 pub fn open_project(app: &AppCtx) -> Option<OpenProject> {
     let (id, path, navigation) = {
         let project = app.try_state::<CurrentProject>()?.lock().ok()?;
@@ -176,6 +183,28 @@ pub fn navigation_value(app: &AppCtx) -> Value {
         .and_then(|p| p.lock().ok().map(|p| serde_json::to_value(&p.navigation).unwrap_or(Value::Null)))
         .unwrap_or(Value::Null)
 }
+
+/// What a refusal to run in a protected environment starts with: a screen asks, then sends it again confirmed.
+pub const PROTECTED: &str = crate::services::page_scripts::PROTECTED;
+
+/// The open project's active environment when it's marked protected (running a script or request there asks
+/// first): its name.
+pub fn protected_environment(app: &AppCtx) -> Option<String> {
+    let project = app.try_state::<CurrentProject>()?.lock().ok()?;
+    crate::services::page_scripts::protected_environment(&project.data)
+}
+
+/// The open project's folder and the branch checked out in its selected repo (else its first). Reads git: call it
+/// off the window's thread.
+pub fn checked_out_branch(app: &AppCtx) -> Option<(String, String)> {
+    crate::plugins::commands::checked_out_branch(app)
+}
+
+/// The terminal a commit's Run Before Commit script runs in.
+pub const BEFORE_COMMIT_TERMINAL: &str = crate::services::commit_queue::BEFORE_COMMIT_TERMINAL;
+
+/// App data saying whether time logged to a ticket lowers its remaining estimate (true when not set).
+pub const LOWER_REMAINING_KEY: &str = crate::plugins::commands::LOWER_REMAINING_KEY;
 
 /// Whether the open project is trusted to run its own scripts (in `app-trusted-projects`).
 pub fn open_project_trusted(app: &AppCtx) -> bool {

@@ -70,6 +70,9 @@ enum Incoming {
     Inspected { folder: String, manifest: Value },
     Note(&'static str, String, &'static str),
     Reload,
+    /// A change made (an install, a switch): its note, then the plugins read again, only once it's done (read at the
+    /// same time, the list came back before an install had finished, without the plugin just installed).
+    Changed(&'static str, String, &'static str),
 }
 
 /// An install waiting for its confirmation: what it is, and from where.
@@ -196,10 +199,17 @@ impl Plugins {
             }
             Incoming::Inspected { folder, manifest } => self.pending = Some(Pending::Folder(folder, manifest)),
             Incoming::Note(part, text, variant) => {
-                self.changed |= part == "settings" && variant == "success";
+                // (Settings saved or cleared may set the project up for the plugin, or no longer)
+                self.changed |= matches!(part, "settings" | "save") && variant == "success";
                 self.note(part, text, variant);
             }
             Incoming::Reload => self.load(),
+            Incoming::Changed(part, text, variant) => {
+                // (The nav's plugin pages read again too)
+                self.changed |= variant == "success";
+                self.note(part, text, variant);
+                self.load();
+            }
         }
     }
 
@@ -209,7 +219,7 @@ impl Plugins {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         let mut saved = false;
         for item in items {
-            saved |= matches!(item, Incoming::Note("settings", _, "success"));
+            saved |= matches!(item, Incoming::Note("settings" | "save", _, "success"));
             self.receive(item);
         }
         if self.chosen_installed.as_deref() != Some(id) {
@@ -251,7 +261,6 @@ impl Plugins {
         }
         if let Some(pending) = self.pending.clone() {
             self.confirm_ui(ui, &pending);
-            return;
         }
         let updates = self.updates();
         self.kept_tab.restore(&self.app, &TAB_IDS, &mut self.tab);
@@ -315,10 +324,13 @@ impl Plugins {
             return;
         }
         if self.plugins.is_empty() {
-            crate::widgets::inset(ui, PADDING, PADDING, |ui| {
-                ui.weak("No plugins are installed yet.");
-                ui.wrapped_label("Plugins add integrations to Task Proxy, such as Jira. Install one from the Available tab.");
+            let browse = crate::widgets::inset(ui, PADDING, PADDING, |ui| {
+                crate::layout::empty_state(ui, "No plugins yet", "Plugins add integrations to Task Proxy, such as Jira. Install one from those available.", Some(crate::widgets::Action::icon("Browse Available", "download", "success")))
             });
+            if browse {
+                self.tab = 1;
+                self.kept_tab.keep(&self.app, TAB_IDS[1]);
+            }
             return;
         }
         let updates = updates.to_vec();
@@ -374,8 +386,22 @@ impl Plugins {
         let id = plugin["id"].as_str().unwrap_or_default().to_string();
         let name = name_of(plugin);
         let enabled = plugin["enabled"].as_bool().unwrap_or(false);
+        // Its name, and its actions at the right: Turn on or off, Update (when there is one), and Remove last
+        let update = updates.iter().find(|u| u["id"] == plugin["id"]).cloned();
+        let update_text = update.as_ref().map(|u| format!("Update to v{}", u["version"].as_str().unwrap_or_default()));
+        let mut actions = vec![crate::widgets::Action::icon(if enabled { "Turn off" } else { "Turn on" }, if enabled { "pause" } else { "play" }, "")];
+        if let Some(text) = &update_text {
+            actions.push(crate::widgets::Action::icon(text, "refresh", "primary"));
+        }
+        actions.push(crate::widgets::Action::icon("Remove", "trash", ""));
+        let (_, pressed) = crate::widgets::action_row(
+            ui,
+            |ui| {
+                ui.heading(&name);
+            },
+            &actions,
+        );
         ui.horizontal_wrapped(|ui| {
-            ui.heading(&name);
             ui.weak(&format!("v{}", plugin["version"].as_str().unwrap_or_default()));
             let signed = plugin["signed"].as_bool().unwrap_or(false);
             crate::widgets::badge(ui, if signed { "Signed" } else { "From a folder" }, if signed { "success" } else { "warning" });
@@ -390,35 +416,28 @@ impl Plugins {
         } else if let Some(about) = manifest["description"].as_str() {
             ui.wrapped_label(about);
         }
-        ui.add_space(GAP);
-        ui.horizontal_wrapped(|ui| {
-            if let Some(update) = updates.iter().find(|u| u["id"] == plugin["id"]).cloned()
-                && crate::widgets::icon_button(ui, "refresh", &format!("Update to v{}", update["version"].as_str().unwrap_or_default()), "primary").clicked()
-            {
-                self.pending = Some(Pending::Catalog(update));
-            }
-            if crate::widgets::icon_button(ui, if enabled { "pause" } else { "play" }, if enabled { "Turn off" } else { "Turn on" }, "secondary").clicked() {
-                let msg = format!("{name} is turned {}.", if enabled { "off" } else { "on" });
-                self.call("plugin_set_enabled", json!({ "id": id, "enabled": !enabled }), move |r| {
-                    Some(match r {
-                        Ok(_) => Incoming::Note("manager", msg, "success"),
-                        Err(err) => Incoming::Note("manager", err, "danger"),
-                    })
-                });
-                self.call("plugin_list", json!({}), |_| Some(Incoming::Reload));
-            }
-            if crate::widgets::icon_button(ui, "trash", "Remove", "danger").clicked() {
-                self.confirm_remove = Some(id.clone());
-            }
-        });
+        if pressed[0].clicked() {
+            let msg = format!("{name} is turned {}.", if enabled { "off" } else { "on" });
+            self.call("plugin_set_enabled", json!({ "id": id, "enabled": !enabled }), move |r| {
+                Some(match r {
+                    Ok(_) => Incoming::Changed("manager", msg, "success"),
+                    Err(err) => Incoming::Changed("manager", err, "danger"),
+                })
+            });
+        }
+        if let Some(update) = update
+            && pressed.len() == 3
+            && pressed[1].clicked()
+        {
+            self.pending = Some(Pending::Catalog(update));
+        }
+        if pressed.last().is_some_and(|r| r.clicked()) {
+            self.confirm_remove = Some(id.clone());
+        }
         if self.confirm_remove.as_deref() == Some(id.as_str()) {
-            crate::widgets::alert(ui, &format!("Remove {name}, with its settings and saved data?"), "danger", false);
-            let (cancel, remove) = crate::widgets::action_row(ui, |ui| crate::widgets::icon_button(ui, "xmark", "Cancel", "secondary"), &[crate::widgets::Action::icon("Remove", "trash", "danger")]);
-            if cancel.clicked() {
-                self.confirm_remove = None;
-            }
-            if remove[0].clicked() {
-                self.confirm_remove = None;
+            let mut open = true;
+            let answer = ui.confirm_dialog(&mut open, "Remove Plugin", &format!("Remove {name}, with its settings and saved data? You can install it again, but its settings are gone."), "Remove", "Cancel");
+            if answer == Some(true) {
                 let msg = format!("{name} was removed.");
                 self.call("plugin_remove", json!({ "id": id }), move |r| {
                     Some(match r {
@@ -428,24 +447,17 @@ impl Plugins {
                 });
                 self.note("manager", msg, "success");
             }
+            if answer.is_some() || !open {
+                self.confirm_remove = None;
+            }
         }
         if manifest.is_null() {
             return;
         }
         // Each project is set up for a plugin on its own (`.plugin-project`: a line above it)
-        ui.add_space(GAP);
-        ui.separator();
         let has_settings = manifest["permissions"]["variables"].as_array().is_some_and(|v| !v.is_empty());
-        ui.horizontal_wrapped(|ui| {
-            crate::widgets::strong(ui, if has_settings { "Settings for this project" } else { "Use in this project" });
-            ui.add_space(PADDING);
-            ui.weak(if plugin["configured"].as_bool().unwrap_or(false) { "Set up" } else { "Not set up" });
-        });
-        ui.add_space(GAP * 0.5);
-        self.settings_ui(ui, &id);
-        ui.add_space(GAP);
-        crate::widgets::strong(ui, "It can");
-        permissions_ui(ui, manifest);
+        crate::layout::section(ui, if has_settings { "Settings for This Project" } else { "Use in This Project" }, Some(if plugin["configured"].as_bool().unwrap_or(false) { "Set up" } else { "Not set up" }), |ui| self.settings_ui(ui, &id));
+        crate::layout::section(ui, "It Can", None, |ui| permissions_ui(ui, manifest));
     }
 
     /// The plugin's settings for the open project, as `plugin-settings.js` draws them.
@@ -558,37 +570,43 @@ impl Plugins {
                 None => false,
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            let r = ui.add_enabled(changed, |ui| crate::widgets::icon_button(ui, "save", save_label, "primary"));
-            ui.tooltip(&r, if changed { "Save these settings" } else { "Change a setting to save it" });
+        // Clear for each secret saved, then Save (the primary action) at the right
+        let clears: Vec<(String, String)> = settings
+            .iter()
+            .filter(|s| s["secret"].as_bool().unwrap_or(false) && s["isSet"].as_bool().unwrap_or(false))
+            .map(|s| (s["key"].as_str().unwrap_or_default().to_string(), s["label"].as_str().unwrap_or_default().to_string()))
+            .collect();
+        let clear_texts: Vec<String> = clears.iter().map(|(_, label)| format!("Clear {label}")).collect();
+        let mut actions: Vec<crate::widgets::Action> = clear_texts.iter().map(|t| crate::widgets::Action::icon(t, "eraser", "")).collect();
+        actions.push(crate::widgets::Action::icon(save_label, "save", "primary").enabled(changed));
+        let pressed = crate::widgets::action_row(ui, |_| {}, &actions).1;
+        let save = &pressed[pressed.len() - 1];
+        ui.tooltip(save, if changed { "Save these settings" } else { "Change a setting to save it" });
+        if save.clicked() && changed {
+            // (A secret left empty keeps what's saved)
+            let is_secret = |k: &str| settings.iter().any(|s| s["key"] == k && s["secret"].as_bool().unwrap_or(false));
+            let values: Map<String, Value> = self
+                .typed
+                .iter()
+                .filter(|(k, v)| !(is_secret(k) && v.as_str() == Some("")))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.call("plugin_save_settings", json!({ "id": id, "values": values }), |r| Some(match r {
+                Ok(_) => Incoming::Note("save", String::from("Settings saved."), "success"),
+                Err(err) => Incoming::Note("save", format!("Settings weren't saved: {err}"), "danger"),
+            }));
+            self.typed.clear();
+            self.read_settings(id);
+        }
+        for ((key, label), r) in clears.into_iter().zip(&pressed) {
             if r.clicked() {
-                // (A secret left empty keeps what's saved)
-                let is_secret = |k: &str| settings.iter().any(|s| s["key"] == k && s["secret"].as_bool().unwrap_or(false));
-                let values: Map<String, Value> = self
-                    .typed
-                    .iter()
-                    .filter(|(k, v)| !(is_secret(k) && v.as_str() == Some("")))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                self.call("plugin_save_settings", json!({ "id": id, "values": values }), |r| Some(match r {
-                    Ok(_) => Incoming::Note("save", String::from("Settings saved."), "success"),
-                    Err(err) => Incoming::Note("save", format!("Settings weren't saved: {err}"), "danger"),
+                self.call("plugin_save_settings", json!({ "id": id, "values": { key: "" } }), move |r| Some(match r {
+                    Ok(_) => Incoming::Note("save", format!("Cleared the saved {label}."), "success"),
+                    Err(err) => Incoming::Note("save", format!("{label} wasn't cleared: {err}"), "danger"),
                 }));
-                self.typed.clear();
                 self.read_settings(id);
             }
-            for setting in settings.iter().filter(|s| s["secret"].as_bool().unwrap_or(false) && s["isSet"].as_bool().unwrap_or(false)) {
-                let label = setting["label"].as_str().unwrap_or_default().to_string();
-                if crate::widgets::icon_button(ui, "eraser", &format!("Clear {label}"), "secondary").clicked() {
-                    let key = setting["key"].as_str().unwrap_or_default().to_string();
-                    self.call("plugin_save_settings", json!({ "id": id, "values": { key: "" } }), move |r| Some(match r {
-                        Ok(_) => Incoming::Note("save", format!("Cleared the saved {label}."), "success"),
-                        Err(err) => Incoming::Note("save", format!("{label} wasn't cleared: {err}"), "danger"),
-                    }));
-                    self.read_settings(id);
-                }
-            }
-        });
+        }
         // (What saving did, after the row of the button that did it)
         if let Some((text, variant)) = self.notes.get("save").cloned()
             && crate::widgets::alert(ui, &text, variant, true)
@@ -623,7 +641,7 @@ impl Plugins {
                     let installed = me.plugins.iter().any(|p| p["id"] == entry["id"]);
                     let update = updates.iter().any(|u| u["id"] == entry["id"]);
                     let states: Vec<(&str, &str)> = if entry["incompatible"].as_str().is_some() {
-                        vec![("Needs an update", "warning")]
+                        vec![("Needs a newer Task Proxy", "warning")]
                     } else if update {
                         vec![("Update", "primary")]
                     } else if installed {
@@ -652,25 +670,31 @@ impl Plugins {
     /// A catalog plugin, with what it would reach, and its Install or Update button.
     fn entry_ui(&mut self, ui: &mut Ui, entry: &Value) {
         let installed = self.plugins.iter().find(|p| p["id"] == entry["id"]).cloned();
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(entry["name"].as_str().unwrap_or_default());
-            ui.weak(&format!("v{}", entry["version"].as_str().unwrap_or_default()));
-        });
+        let update = installed.as_ref().is_some_and(|p| is_newer(entry["version"].as_str().unwrap_or_default(), p["version"].as_str().unwrap_or_default()));
+        // Its name, with Install or Update at the right when it can be
+        let offer = entry["incompatible"].is_null() && (installed.is_none() || update);
+        let text = if update { format!("Update to v{}", entry["version"].as_str().unwrap_or_default()) } else { String::from("Install") };
+        let actions: Vec<crate::widgets::Action> = if offer { vec![crate::widgets::Action::icon(&text, if update { "refresh" } else { "download" }, "primary")] } else { Vec::new() };
+        let (_, pressed) = crate::widgets::action_row(
+            ui,
+            |ui| {
+                ui.heading(entry["name"].as_str().unwrap_or_default());
+            },
+            &actions,
+        );
+        if pressed.first().is_some_and(|r| r.clicked()) {
+            self.pending = Some(Pending::Catalog(entry.clone()));
+        }
+        ui.weak(&format!("v{}", entry["version"].as_str().unwrap_or_default()));
         ui.add_space(GAP);
         if let Some(about) = entry["description"].as_str() {
             ui.wrapped_label(about);
             ui.add_space(GAP);
         }
-        let update = installed.as_ref().is_some_and(|p| is_newer(entry["version"].as_str().unwrap_or_default(), p["version"].as_str().unwrap_or_default()));
         if let Some(why) = entry["incompatible"].as_str() {
             ui.weak(why);
         } else if let (Some(p), false) = (&installed, update) {
             crate::widgets::badge(ui, &format!("Installed (v{})", p["version"].as_str().unwrap_or_default()), "success");
-        } else {
-            let (icon, text) = if update { ("refresh", format!("Update to v{}", entry["version"].as_str().unwrap_or_default())) } else { ("download", String::from("Install")) };
-            if crate::widgets::icon_button(ui, icon, &text, "primary").clicked() {
-                self.pending = Some(Pending::Catalog(entry.clone()));
-            }
         }
         if !entry["permissions"].is_null() {
             ui.add_space(GAP);
@@ -682,12 +706,13 @@ impl Plugins {
     /// From a folder: a plugin built by hand, inspected before it's installed.
     fn folder_ui(&mut self, ui: &mut Ui) {
         ui.wrapped_label("For plugins you build yourself: choose the folder with plugin.json and plugin.wasm. A plugin installed from a folder is not signed by Stoic Dreams, so only install plugins you trust.");
-        ui.add_space(PADDING * 0.5);
-        if crate::widgets::icon_button(ui, "folder-open", "Install from folder", "primary").clicked() {
+        // (Install from folder at the right, as the tab's primary action)
+        if !crate::remote_screens::is_remote() && crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::icon("Install from folder", "folder-open", "primary")]).1[0].clicked() {
             let (inbox, wake, app) = (self.inbox.clone(), self.wake.clone(), self.app.clone());
             taskproxy::app::spawn(async move {
-                let Some(folder) = rfd::AsyncFileDialog::new().set_title("Choose a plugin folder").pick_folder().await else { return };
-                let folder = folder.path().to_string_lossy().to_string();
+                // (Through the app's host: a remote screen's refuses, so no dialog opens on this computer's desktop)
+                let Some(folder) = app.host().pick_folders(false).await.and_then(|f| f.into_iter().next()) else { return };
+                let folder = folder.to_string_lossy().to_string();
                 let found = match Args::new(json!({ "folder": folder })) {
                     Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "plugin_inspect_folder", args).await,
                     Err(err) => Err(err),
@@ -703,55 +728,48 @@ impl Plugins {
         }
     }
 
-    /// Asks before installing, showing what the plugin will be able to do.
+    /// Asks before installing, in a dialog showing what the plugin will be able to do.
     fn confirm_ui(&mut self, ui: &mut Ui, pending: &Pending) {
         let (manifest, signed) = match pending {
             Pending::Catalog(entry) => (entry.clone(), true),
             Pending::Folder(_, manifest) => (manifest.clone(), false),
         };
-        let bg = ui.theme().group_bg;
-        crate::widgets::bordered(ui, bg, None, |ui| {
-            ui.heading("Install plugin?");
-            ui.add_space(GAP);
-            crate::widgets::strong(ui, &format!("{} {}", manifest["name"].as_str().unwrap_or_default(), manifest["version"].as_str().unwrap_or_default()));
-            if let Some(about) = manifest["description"].as_str() {
-                ui.wrapped_label(about);
-            }
-            ui.add_space(GAP);
-            ui.label("It will be able to:");
-            permissions_ui(ui, &manifest);
-            if signed {
-                ui.label("Signed by Stoic Dreams.");
-            } else {
-                crate::widgets::alert(ui, "This plugin is installed from a folder, so it is not signed by Stoic Dreams. Only install plugins you trust.", "warning", false);
-            }
-            ui.add_space(GAP);
-            // (Cancel on the left, the primary action on the right)
-            ui.horizontal_wrapped(|ui| {
-                let w = crate::widgets::icon_buttons_width(ui, &["Cancel", "Install"], ui.theme().item_spacing.x);
-                ui.add_space((ui.available_width() - w - ui.theme().item_spacing.x).max(0.0));
-                if crate::widgets::icon_button(ui, "xmark", "Cancel", "secondary").clicked() {
-                    self.pending = None;
+        let mut open = true;
+        let warning = (!signed).then_some(("This plugin is installed from a folder, so it is not signed by Stoic Dreams. Only install plugins you trust.", "warning"));
+        let answer = crate::layout::DialogForm::new("Install Plugin", &[crate::widgets::Action::icon("Install", "download", "primary")])
+            .width(560.0)
+            .alert(warning)
+            .show(ui, &mut open, |ui| {
+                crate::widgets::strong(ui, &format!("{} {}", manifest["name"].as_str().unwrap_or_default(), manifest["version"].as_str().unwrap_or_default()));
+                if let Some(about) = manifest["description"].as_str() {
+                    ui.wrapped_label(about);
                 }
-                if crate::widgets::icon_button(ui, "download", "Install", "primary").clicked() {
-                    self.pending = None;
-                    let name = format!("{} {} is installed.", manifest["name"].as_str().unwrap_or_default(), manifest["version"].as_str().unwrap_or_default());
-                    let id = manifest["id"].as_str().map(String::from);
-                    let (command, args) = match pending {
-                        Pending::Catalog(entry) => ("plugin_install_catalog", json!({ "id": entry["id"] })),
-                        Pending::Folder(folder, _) => ("plugin_install_folder", json!({ "folder": folder })),
-                    };
-                    self.chosen_installed = id;
-                    self.call(command, args, move |r| Some(match r {
-                        Ok(_) => Incoming::Note("manager", name, "success"),
-                        Err(err) => Incoming::Note("manager", err, "danger"),
-                    }));
-                    self.call("plugin_list", json!({}), |_| Some(Incoming::Reload));
-                    self.tab = 0;
-                    self.kept_tab.keep(&self.app, TAB_IDS[0]);
+                ui.add_space(GAP);
+                ui.label("It will be able to:");
+                permissions_ui(ui, &manifest);
+                if signed {
+                    ui.label("Signed by Stoic Dreams.");
                 }
             });
-        });
+        if answer.cancelled {
+            self.pending = None;
+        }
+        if answer.pressed == Some(0) {
+            self.pending = None;
+            let name = format!("{} {} is installed.", manifest["name"].as_str().unwrap_or_default(), manifest["version"].as_str().unwrap_or_default());
+            let id = manifest["id"].as_str().map(String::from);
+            let (command, args) = match pending {
+                Pending::Catalog(entry) => ("plugin_install_catalog", json!({ "id": entry["id"] })),
+                Pending::Folder(folder, manifest) => ("plugin_install_folder", json!({ "folder": folder, "manifest": manifest })),
+            };
+            self.chosen_installed = id;
+            self.call(command, args, move |r| Some(match r {
+                Ok(_) => Incoming::Changed("manager", name, "success"),
+                Err(err) => Incoming::Changed("manager", err, "danger"),
+            }));
+            self.tab = 0;
+            self.kept_tab.keep(&self.app, TAB_IDS[0]);
+        }
     }
 }
 
@@ -901,11 +919,67 @@ mod tests {
         assert_eq!(harness.get(Role::ListBoxOption, "Notes").selected, Some(true));
         harness.get(Role::Button, "Turn on");
         harness.get(Role::Heading, "Notes");
-        // Remove asks first, Cancel on the left of it
-        harness.click(Role::Button, "Remove").step();
-        harness.get_label("Remove Notes, with its settings and saved data?");
-        harness.click(Role::Button, "Cancel").step();
-        assert!(harness.query(Role::Button, "Cancel").is_none());
+        // Its actions at the right of its name, Remove last
+        let (heading, turn_on, remove) = (harness.get(Role::Heading, "Notes").rect, harness.get(Role::Button, "Turn on").rect, harness.get(Role::Button, "Remove").rect);
+        assert!(turn_on.min.x > heading.max.x && remove.min.x > turn_on.max.x, "{heading:?} {turn_on:?} {remove:?}");
+        // Remove asks first, in a dialog
+        harness.click(Role::Button, "Remove").steps(2);
+        harness.get(Role::AlertDialog, "Remove Plugin");
+        harness.get_label("Remove Notes, with its settings and saved data? You can install it again, but its settings are gone.");
+        harness.click(Role::Button, "Cancel").steps(2);
+        assert!(harness.query(Role::AlertDialog, "Remove Plugin").is_none());
+        assert!(plugins.borrow().confirm_remove.is_none());
+    }
+
+    /// A plugin installed shows in Installed once the install is done, chosen (2026-12-08: the list was read again at
+    /// the same time as the install, so it came back without it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugin_installed_shows_in_installed_once_its_done() {
+        let (_dir, plugins) = manager();
+        plugins.borrow_mut().plugins.clear();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../services/tests/fixtures/plugins/test");
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(folder.join("plugin.json")).unwrap()).unwrap();
+        plugins.borrow_mut().pending = Some(Pending::Folder(folder.to_string_lossy().to_string(), manifest));
+        let drawn = plugins.clone();
+        let mut harness = Harness::new(move |ui| ui.scroll_area("plugins", f32::INFINITY, |ui| drawn.borrow_mut().ui(ui)));
+        harness.set_size(vec2(1000.0, 900.0)).steps(2);
+        harness.click(Role::Button, "Install").step();
+        let started = std::time::Instant::now();
+        while harness.query(Role::ListBoxOption, "Test Plugin").is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(harness.get(Role::ListBoxOption, "Test Plugin").selected, Some(true));
+        harness.get(Role::Tab, "Installed (1)");
+    }
+
+    /// Settings saved for the project mark the plugins changed, so the nav lists the plugin's pages again
+    /// (2026-12-08: a GitHub token saved left no GitHub pages in the nav).
+    #[test]
+    fn settings_saved_mark_the_plugins_changed() {
+        let (_dir, plugins) = manager();
+        plugins.borrow_mut().receive(Incoming::Note("save", String::from("Settings saved."), "success"));
+        assert!(plugins.borrow().changed);
+        plugins.borrow_mut().changed = false;
+        plugins.borrow_mut().receive(Incoming::Note("save", String::from("Settings weren't saved."), "danger"));
+        assert!(!plugins.borrow().changed);
+    }
+
+    /// A plugin in the catalog that needs a newer plugin spec than this Task Proxy supports says Task Proxy needs
+    /// the update, not the plugin (it read "Needs an update" on plugins that weren't even installed).
+    #[test]
+    fn a_plugin_too_new_for_this_task_proxy_says_task_proxy_needs_updating() {
+        let (_dir, plugins) = manager();
+        plugins.borrow_mut().catalog = Some(vec![json!({ "id": "tdx", "name": "TeamDynamix", "version": "2.0.0", "description": "Tickets.",
+            "incompatible": "TeamDynamix supports plugin spec 2.9.0, and this version of Task Proxy supports 2.1.0. Update Task Proxy to use it." })]);
+        let drawn = plugins.clone();
+        let mut harness = Harness::new(move |ui| ui.scroll_area("plugins", f32::INFINITY, |ui| drawn.borrow_mut().ui(ui)));
+        harness.set_size(vec2(1000.0, 900.0)).step();
+        harness.click(Role::Tab, "Available").steps(2);
+        let tree = harness.tree().dump();
+        assert!(tree.contains("Needs a newer Task Proxy"), "{tree}");
+        assert!(!tree.contains("Needs an update"), "{tree}");
     }
 
     /// Too narrow for both panes, the chosen plugin covers the list, and the strip beside it brings the list back;
@@ -939,6 +1013,28 @@ mod tests {
         harness.get(Role::Tab, "From a folder");
         harness.click(Role::ToggleButton, "Show tab names").step();
         assert!(!plugins.borrow().tab_icons);
+    }
+
+    /// A remote browser's screen offers no Install from folder: its folder dialog would open on this computer's desktop.
+    #[test]
+    fn a_browsers_screen_has_no_install_from_folder() {
+        let shown = |remote: bool| {
+            std::thread::spawn(move || {
+                if remote {
+                    crate::remote_screens::testing_mark_remote();
+                }
+                let (_dir, plugins) = manager();
+                let drawn = plugins.clone();
+                let mut harness = Harness::new(move |ui| ui.scroll_area("plugins", f32::INFINITY, |ui| drawn.borrow_mut().ui(ui)));
+                harness.set_size(vec2(1000.0, 900.0)).step();
+                harness.click(Role::Tab, "From a folder").step();
+                harness.query(Role::Button, "Install from folder").is_some()
+            })
+            .join()
+            .unwrap()
+        };
+        assert!(shown(false));
+        assert!(!shown(true));
     }
 
     #[test]

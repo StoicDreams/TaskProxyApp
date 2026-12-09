@@ -786,7 +786,7 @@ pub(crate) async fn answer_with(app: &AppCtx, desktop_id: &str, request: Connect
                     app,
                     Some(Notice {
                         text: format!(
-                            "{}{} is asking to connect to this computer. Check its code in Settings, under Remote Connections.",
+                            "{}{} is asking to connect to this computer. Check its code in Tools, Account, under Remote Connections.",
                             what, browser_name
                         ),
                         severity: "info",

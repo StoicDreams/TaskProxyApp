@@ -1,6 +1,7 @@
 //! The Tools drawer's Account tab, as the web one is (`account-panel.js`, `account.js`): the Stoic Dreams sign-in at
 //! the top (Sign In opens StoicDreams.com to approve a code shown on both; signed in, Your Account offers Sign Out),
-//! room below for what the account will offer, and the copyright and Powered by at the bottom.
+//! then Remote Connections (`remote.rs`), which needs the account: signed in, its settings; signed out, what it is and
+//! the sign-in. The copyright and Powered by are at the bottom.
 
 use fabric_ui::{Rect, Ui, vec2};
 use serde_json::{Value, json};
@@ -43,11 +44,22 @@ pub struct Account {
     /// Your Account is open.
     pub showing: bool,
     pub note: Option<(String, &'static str)>,
+    /// Remote Connections, shown while signed in.
+    pub remote: crate::remote::Remote,
 }
+
+/// What Remote Connections is, shown in its settings' place while signed out.
+pub const REMOTE_EXPLAINED: [&str; 4] = [
+    "Remote Connections lets you use this computer's Task Proxy from a browser on www.taskproxy.com, or from another of your computers running Task Proxy.",
+    "Each browser or computer asks first, and connects only once you approve it here, after checking the code it shows. You choose what each may do: View, Work, or Commit.",
+    "Variables can sync between your computers too. Their values pass only directly between your computers, never through Stoic Dreams' servers.",
+    "It needs a Stoic Dreams account, signed in on each computer and browser.",
+];
 
 impl Account {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Account {
-        Account { app, inbox: Arc::default(), wake, account: None, asked: false, signing_in: None, showing: false, note: None }
+        let remote = crate::remote::Remote::new(app.clone(), wake.clone());
+        Account { app, inbox: Arc::default(), wake, account: None, asked: false, signing_in: None, showing: false, note: None, remote }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
@@ -152,8 +164,28 @@ impl Account {
         {
             self.account_ui(ui, &name, offline);
         }
-        // The copyright and Powered by, at the bottom
+        // Remote Connections, above the foot
         let foot = Rect::from_min_max(vec2(area.min.x, area.max.y - theme.row_height * 2.0), area.max);
+        let room = (foot.min.y - ui.cursor().y - 8.0).max(theme.row_height * 3.0);
+        let signed_in = matches!(self.account, Some(Some(_)));
+        let reading = self.account.is_none();
+        ui.add_space(8.0);
+        ui.scroll_area("account-remote", room, |ui| {
+            // Signed out: Sign In at the right of the section's title
+            let actions: Vec<crate::widgets::Action> = if !signed_in && !reading && self.signing_in.is_none() { vec![crate::widgets::Action::icon("Sign In", "user", "primary")] } else { Vec::new() };
+            let pressed = crate::layout::section_header(ui, "Remote Connections", &actions);
+            if signed_in {
+                self.remote.ui(ui);
+            } else if !reading {
+                for line in REMOTE_EXPLAINED {
+                    ui.wrapped_label(line);
+                }
+            }
+            if pressed.first().is_some_and(|r| r.clicked()) {
+                self.sign_in();
+            }
+        });
+        // The copyright and Powered by, at the bottom
         let mut f = ui.child_ui(foot, fabric_ui::Direction::Vertical);
         let now = taskproxy::shell_view::current_year();
         f.small(&copyright(2016, now, "Stoic Dreams"));
@@ -177,7 +209,7 @@ impl Account {
     fn sign_in_ui(&mut self, ui: &mut Ui, code: &str, url: &str, opened: bool) {
         let bg = ui.theme().group_bg;
         ui.frame(bg, 10.0, |ui| {
-            ui.heading("Sign In");
+            crate::widgets::strong(ui, "Sign In");
             ui.wrapped_label(if opened {
                 "Your browser opened StoicDreams.com. Sign in there if it asks, then approve the sign-in if it shows this code:"
             } else {
@@ -222,7 +254,7 @@ impl Account {
     fn account_ui(&mut self, ui: &mut Ui, name: &str, offline: bool) {
         let bg = ui.theme().group_bg;
         ui.frame(bg, 10.0, |ui| {
-            ui.heading("Your Account");
+            crate::widgets::strong(ui, "Your Account");
             ui.wrapped_label(&format!("Task Proxy is signed in as {name}."));
             if offline {
                 ui.wrapped_label("Stoic Dreams can't be reached right now, so this is the account saved on this computer.");
@@ -269,11 +301,39 @@ mod tests {
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(400.0, 600.0)).step();
         assert!(harness.query(fabric_ui::Role::Button, "Sign in to Stoic Dreams").is_some());
+        // Signed out, Remote Connections is explained, with none of its settings
+        assert!(harness.query(fabric_ui::Role::Label, REMOTE_EXPLAINED[0]).is_some());
+        assert!(harness.query(fabric_ui::Role::Button, "Sign In").is_some());
+        assert!(harness.query(fabric_ui::Role::Button, "Turn On").is_none());
         // A code waiting for approval shows, and Cancel ends it
         account.borrow_mut().signing_in = Some((String::from("M7A-JQF"), String::from("https://www.stoicdreams.com/x"), true));
         harness.step();
         assert!(harness.query(fabric_ui::Role::Button, "M7A-JQF").is_some());
         harness.click(fabric_ui::Role::Button, "Cancel").step();
         assert!(account.borrow().signing_in.is_none());
+    }
+
+    /// Signed in, Remote Connections' settings show in the explanation's place, and signing out switches back at once.
+    #[test]
+    fn signed_in_it_shows_remote_connections_and_signing_out_explains_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let account = std::rc::Rc::new(std::cell::RefCell::new(Account::new(app, Arc::new(|| {}))));
+        account.borrow_mut().asked = true;
+        account.borrow_mut().account = Some(Some((String::from("Sam"), false)));
+        let drawn = account.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(400.0, 900.0)).step();
+        let started = std::time::Instant::now();
+        while harness.query(fabric_ui::Role::Button, "Turn On").is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            harness.step();
+        }
+        assert!(harness.query(fabric_ui::Role::Label, REMOTE_EXPLAINED[0]).is_none());
+        account.borrow_mut().receive(Incoming::Account(None));
+        harness.step();
+        assert!(harness.query(fabric_ui::Role::Button, "Turn On").is_none());
+        assert!(harness.query(fabric_ui::Role::Label, REMOTE_EXPLAINED[0]).is_some());
     }
 }

@@ -63,6 +63,28 @@ impl Host for NativeHost {
         })
     }
 
+    fn pick_file(&self, title: String, filter: (String, Vec<String>)) -> BoxFuture<'_, Option<PathBuf>> {
+        Box::pin(async move {
+            // (No extensions: any file, as an SSH key without one)
+            let dialog = rfd::AsyncFileDialog::new().set_title(title);
+            let dialog = if filter.1.is_empty() { dialog } else { dialog.add_filter(filter.0, &filter.1) };
+            dialog.pick_file().await.map(|file| file.path().to_path_buf())
+        })
+    }
+
+    fn pick_file_from(&self, title: String, filter: (String, Vec<String>), start: Option<PathBuf>) -> BoxFuture<'_, Option<PathBuf>> {
+        Box::pin(async move {
+            let dialog = rfd::AsyncFileDialog::new().set_title(title);
+            let dialog = if filter.1.is_empty() { dialog } else { dialog.add_filter(filter.0, &filter.1) };
+            // (Where it opens, when that folder is there)
+            let dialog = match start.filter(|dir| dir.is_dir()) {
+                Some(dir) => dialog.set_directory(dir),
+                None => dialog,
+            };
+            dialog.pick_file().await.map(|file| file.path().to_path_buf())
+        })
+    }
+
     fn save_file(
         &self,
         name: String,
@@ -206,6 +228,19 @@ impl Host for TestHost {
 
     fn pick_folders(&self, many: bool) -> BoxFuture<'_, Option<Vec<PathBuf>>> {
         self.ask(format!("pick folders {many}"));
+        Box::pin(async { None })
+    }
+
+    fn pick_file(&self, title: String, _filter: (String, Vec<String>)) -> BoxFuture<'_, Option<PathBuf>> {
+        self.ask(format!("pick file {title}"));
+        Box::pin(async { None })
+    }
+
+    fn pick_file_from(&self, title: String, _filter: (String, Vec<String>), start: Option<PathBuf>) -> BoxFuture<'_, Option<PathBuf>> {
+        self.ask(format!("pick file {title}"));
+        if let Some(start) = start {
+            self.ask(format!("pick file in {}", start.display()));
+        }
         Box::pin(async { None })
     }
 

@@ -219,6 +219,19 @@ impl<'a> Recorder<'a> {
         Err(format!("No {role:?} starting {start:?} showed.{shown}"))
     }
 
+    /// Waits until the widget with `role` and `label` holds a value starting with `start` (up to 30 seconds of
+    /// frames), as a draft written with AI arrives.
+    pub fn wait_for_value(&mut self, role: Role, label: &str, start: &str) -> Result<(), String> {
+        for _ in 0..1800 {
+            if self.harness.query(role, label).and_then(|n| n.value).is_some_and(|v| v.starts_with(start)) {
+                return Ok(());
+            }
+            self.frame(UiInput::default())?;
+        }
+        let shown = if std::env::var_os("RECORD_DEBUG").is_some() { format!("\n{}", self.harness.tree().dump()) } else { String::new() };
+        Err(format!("No {role:?} {label:?} came to hold {start:?}.{shown}"))
+    }
+
     /// Moves to the widget with `role` whose label starts with `start`, and clicks it.
     pub fn click_starting(&mut self, role: Role, start: &str, after: u64) -> Result<(), String> {
         let rect = self.find_starting(role, start)?;
@@ -511,7 +524,7 @@ pub fn demo(runtime: &tokio::runtime::Runtime) -> Result<Demo, String> {
         }
     }
     let path = root.to_string_lossy().replace('\\', "/");
-    // Made-up processes in the Task Manager: a recording never shows (or stops) the computer's
+    // Made-up processes in Processes: a recording never shows (or stops) the computer's
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     taskproxy::shell_view::testing::show_processes(&app, crate::demo::processes(now, &path))?;
     // CI results made up too: a recording never asks GitHub (its remote is a folder beside it, so fetches stay here)
@@ -567,13 +580,10 @@ const CTRL: fabric_ui::Modifiers = fabric_ui::Modifiers::COMMAND;
 /// `then`.
 fn with_ai(r: &mut Recorder, then: impl FnOnce(&mut Recorder) -> Result<(), String>) -> Result<(), String> {
     let answers = std::env::temp_dir().join(format!("task-proxy-ai-answers-{}", std::process::id()));
-    std::fs::create_dir_all(&answers).map_err(|err| err.to_string())?;
-    for (model, text) in crate::demo::AI_REPLIES {
-        std::fs::write(answers.join(format!("{model}.md")), text).map_err(|err| err.to_string())?;
-    }
     let (providers, app_data) = crate::demo::ai_settings(&answers.to_string_lossy());
     let app = r.app.clone();
-    let path = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+    crate::demo::play_ai(&app);
+    let path = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
     let call = |name: &str, args: serde_json::Value| taskproxy::app::block_on(async { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args)?).await });
     call("ai_save_settings", serde_json::json!({ "settings": providers }))?;
     let mut set = app_data;
@@ -618,7 +628,7 @@ fn call(app: &AppCtx, name: &str, args: serde_json::Value) -> Result<serde_json:
 /// Home with no projects: the demo project taken off the list and closed, as before the first is added.
 fn no_projects(r: &mut Recorder) -> Result<(), String> {
     let app = r.app.clone();
-    let path = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+    let path = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
     call(&app, "remove_project", serde_json::json!({ "path": path }))?;
     call(&app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-current-project": null } }, "screen": "record" }))?;
     route(r, "/")
@@ -646,10 +656,10 @@ fn thread_reply(r: &mut Recorder) -> Result<Rect, String> {
     r.scroll_into_view_nth(Role::MultilineTextInput, &reply.label, r.harness.all(Role::MultilineTextInput).iter().filter(|n| n.label == reply.label && n.rect.min.y < reply.rect.min.y).count())
 }
 
-/// The Task Manager open in Tools, on the dashboard.
-fn task_manager(r: &mut Recorder) -> Result<(), String> {
+/// Processes open in Tools, on the dashboard.
+fn processes(r: &mut Recorder) -> Result<(), String> {
     route(r, "/")?;
-    r.shell.borrow_mut().open_screen("tasks", None, None);
+    r.shell.borrow_mut().open_screen("processes", None, None);
     r.settle(Duration::from_secs(8))
 }
 
@@ -657,6 +667,28 @@ fn git_page(r: &mut Recorder) -> Result<(), String> {
     r.shell.borrow_mut().go("/git-controller");
     r.find(Role::Button, "Refresh")?;
     r.settle(Duration::from_secs(8))
+}
+
+/// The project trusted (its log sources read a server), with the demo's ColdFusion logs as its sources
+/// (`demo::log_sources`), read from a played server (`demo::play_log_server`), and Logs open.
+fn logs_page(r: &mut Recorder) -> Result<(), String> {
+    let app = r.app.clone();
+    let root = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
+    crate::demo::play_log_server(&app);
+    let file = std::path::Path::new(&root).join(taskproxy::services::logs::SETTINGS_FILE);
+    std::fs::create_dir_all(file.parent().ok_or("No folder for the log sources")?).map_err(|err| err.to_string())?;
+    std::fs::write(&file, serde_json::to_string_pretty(&crate::demo::log_sources()).unwrap_or_default()).map_err(|err| err.to_string())?;
+    call(&app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-trusted-projects": [root] } }, "screen": "record" }))?;
+    route(r, "/logs")?;
+    r.find(Role::ComboBox, "Log source").map(|_| ())
+}
+
+/// The demo's tasks (`demo::make_tasks`), and Tasks open on its dashboard.
+fn tasks_page(r: &mut Recorder) -> Result<(), String> {
+    let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
+    crate::demo::make_tasks(std::path::Path::new(&root))?;
+    route(r, "/tasks")?;
+    r.find(Role::ToggleButton, "Problem Cart total rounds the wrong way").map(|_| ())
 }
 
 /// The loops, by the name of the file each writes: what's set up before, and what's recorded.
@@ -781,10 +813,20 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Save", 1500)
     }),
     ("files-search", |r| route(r, "/files"), |r| {
-        r.click(Role::RadioButton, "Search", 300)?;
-        r.type_into(Role::TextInput, "Search every file", "cartTotal", 80)?;
-        r.wait(900)?;
-        r.wait(600)
+        // (Files' Search Every File opens the header's Search on All Files: a match opens in Files, marked)
+        r.click(Role::Button, "Search Every File", 700)?;
+        r.find(Role::TextInput, "Search the project")?;
+        if r.harness.query(Role::ToggleButton, "All Files").and_then(|n| n.selected) != Some(true) {
+            r.click(Role::ToggleButton, "All Files", 500)?;
+        }
+        r.type_into(Role::TextInput, "Search the project", "cartTotal", 80)?;
+        let found = r.find_starting(Role::ToggleButton, "1  export function cartTotal")?;
+        r.wait(1200)?;
+        r.move_to_point(found.center())?;
+        r.click_here()?;
+        r.find(Role::Code, "Contents of src/cart.js")?;
+        r.wait(1200)?;
+        r.press(fabric_ui::Key::Escape, fabric_ui::Modifiers::NONE, 1500)
     }),
     ("variables-project", onboarding, |r| {
         r.click(Role::Button, "Tools", 900)?;
@@ -843,7 +885,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::ToggleButton, "Modify README.md", 1200)?;
         r.click(Role::RadioButton, "Preview", 1800)
     }),
-    ("task-manager", task_manager, |r| {
+    ("processes", processes, |r| {
         r.click(Role::ComboBox, "Filter", 600)?;
         r.click(Role::ListBoxOption, "Orphaned", 900)?;
         r.click_starting(Role::Row, "node 1300", 1200)?;
@@ -851,15 +893,15 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to_point(stop.center())?;
         r.wait(800)
     }),
-    ("task-manager-search", task_manager, |r| {
+    ("processes-search", processes, |r| {
         r.click(Role::ComboBox, "Filter", 600)?;
         r.click(Role::ListBoxOption, "All my processes", 600)?;
         r.type_into(Role::TextInput, "Search name, command, folder, PID, or port", "5173", 140)?;
         r.wait(900)?;
         r.click_starting(Role::Row, "node 1220", 1600)
     }),
-    ("task-manager-tree", |r| {
-        task_manager(r)?;
+    ("processes-tree", |r| {
+        processes(r)?;
         // (Flat to start with, the projects' processes shown)
         if r.find(Role::ToggleButton, "Tree").is_ok() && r.harness.query(Role::ToggleButton, "Tree").and_then(|n| n.selected) == Some(true) {
             r.click(Role::ToggleButton, "Tree", 300)?;
@@ -873,7 +915,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to_point(row.center())?;
         r.wait(900)
     }),
-    ("task-manager-stop", task_manager, |r| {
+    ("processes-stop", processes, |r| {
         r.click(Role::ComboBox, "Filter", 600)?;
         r.click(Role::ListBoxOption, "Orphaned", 900)?;
         r.click_starting(Role::Row, "node 1300", 1000)?;
@@ -914,12 +956,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to(Role::MultilineTextInput, "Commit Message")?;
         r.wait(500)?;
         r.click(Role::Button, "Write with AI", 400)?;
-        for _ in 0..600 {
-            if r.harness.query(Role::MultilineTextInput, "Commit Message").and_then(|n| n.value).is_some_and(|v| v.starts_with("Apply discounts")) {
-                break;
-            }
-            r.wait(50)?;
-        }
+        r.wait_for_value(Role::MultilineTextInput, "Commit Message", "Apply discounts")?;
         r.wait(600)?;
         r.move_to(Role::Button, "Commit")
     }),
@@ -940,12 +977,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         let write = r.harness.all(Role::Button).into_iter().rfind(|b| b.label == "Write with AI").ok_or("No Write with AI for the segment")?;
         r.move_to_point(write.rect.center())?;
         r.click_here()?;
-        for _ in 0..600 {
-            if r.harness.query(Role::MultilineTextInput, "Segment content").and_then(|n| n.value).is_some_and(|v| v.starts_with("Check these")) {
-                break;
-            }
-            r.wait(50)?;
-        }
+        r.wait_for_value(Role::MultilineTextInput, "Segment content", "Check these")?;
         r.wait(600)
     }),
     ("first-run-security-key", |r| {
@@ -963,7 +995,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.wait(400)?;
         r.move_to(Role::Button, "Select Project Folder")
     }),
-    ("task-manager-filter", task_manager, |r| {
+    ("processes-filter", processes, |r| {
         r.click(Role::ComboBox, "Filter", 600)?;
         r.click(Role::ListBoxOption, "Listening on a port", 900)?;
         r.click(Role::Button, "Filter rules", 900)?;
@@ -978,7 +1010,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }),
     ("favorites", |r| {
         let app = r.app.clone();
-        let path = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        let path = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
         call(&app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-trusted-projects": [path.clone()], "app-favorite-scripts": crate::demo::favorites(&path) } }, "screen": "record" }))?;
         onboarding(r)
     }, |r| {
@@ -1000,7 +1032,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }),
     ("project-tiles", |r| {
         let app = r.app.clone();
-        let root = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        let root = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
         let others = crate::demo::make_others(std::path::Path::new(&root))?;
         {
             for (name, path) in &others {
@@ -1020,7 +1052,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("project-icon", |r| {
         // (No icon yet, as the web loop starts)
         let app = r.app.clone();
-        let path = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        let path = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
         call(&app, "set_project_icon", serde_json::json!({ "project": path, "icon": null }))?;
         route(r, "/")
     }, |r| {
@@ -1075,7 +1107,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("git-repos", |r| {
         // A workspace of three repositories, opened as the project
         let app = r.app.clone();
-        let root = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        let root = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
         let path = crate::demo::make_workspace(std::path::Path::new(&root))?;
         {
             taskproxy::shell_view::testing::remember_project(&app, "Acme Platform", &path);
@@ -1094,7 +1126,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("git-across-repos", |r| {
         // The team's other projects saved beside the storefront, with their CI, and Git Across Repos on every project
         let app = r.app.clone();
-        let root = taskproxy::shell_view::open_project(&app).map(|p| p.path).unwrap_or_default();
+        let root = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
         let others = crate::demo::make_others(std::path::Path::new(&root))?;
         for (name, path) in &others {
             taskproxy::shell_view::testing::remember_project(&app, name, path);
@@ -1144,7 +1176,8 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         taskproxy::shell_view::testing::play_myfi(Some("Sam Rivera"));
         taskproxy::shell_view::testing::play_computer_name(&r.app, "Sam's Workstation")?;
         route(r, "/")?;
-        r.click(Role::Tab, "Remote Connections", 900)
+        r.click(Role::Button, "Tools", 600)?;
+        r.click(Role::ToggleButton, "Account", 900)
     }, |r| {
         r.click(Role::Button, "Turn On", 1200)?;
         taskproxy::shell_view::testing::play_browser_asking(&r.app, "Chrome on Pixel 8")?;
@@ -1171,7 +1204,8 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
             _ => Ok(serde_json::Value::Null),
         })?;
         route(r, "/")?;
-        r.click(Role::Tab, "Remote Connections", 900)?;
+        r.click(Role::Button, "Tools", 600)?;
+        r.click(Role::ToggleButton, "Account", 900)?;
         r.click(Role::Button, "Turn On", 900)
     }, |r| {
         r.scroll_into_view(Role::Button, "Connect")?;
@@ -1393,16 +1427,125 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.find(Role::Link, "▾ Run cargo test --workspace")?;
         r.wait(600)?;
         r.type_into(Role::TextInput, "Search the log", "login", 80)?;
-        r.click(Role::Button, "Search", 1000)?;
+        // (The log's own Search, on its field's row, not the header's)
+        let field = r.find(Role::TextInput, "Search the log")?;
+        let search = r.harness.all(Role::Button).into_iter().find(|b| b.label == "Search" && b.rect.min.x >= field.max.x && b.rect.min.y < field.max.y && b.rect.max.y > field.min.y).ok_or("No Search beside the log's field")?;
+        r.move_to_point(search.rect.center())?;
+        r.click_here()?;
+        r.wait(1000)?;
         let found = r.find_starting(Role::Paragraph, "4 lines contain 'login'")?;
         r.move_to_point(found.center())
     }),
     ("tools-drawer", onboarding, |r| {
         r.click(Role::Button, "Tools", 1000)?;
-        for tool in ["Terminals", "Task Manager", "Variables", "Theme"] {
+        for tool in ["Terminals", "Processes", "Variables", "Theme"] {
             r.click(Role::ToggleButton, tool, 1500)?;
         }
         Ok(())
+    }),
+    // TaskProxy.com's Fewer Steps page: a team's jobs done by hand, each in Task Proxy
+    ("logs-server", logs_page, |r| {
+        r.click(Role::ComboBox, "Log source", 500)?;
+        r.click(Role::ListBoxOption, "forms1: application.log", 0)?;
+        r.find_starting(Role::Label, "error: ")?;
+        r.wait(2200)?;
+        // (The saved filter: the upload errors, as they arrive)
+        r.click(Role::ToggleButton, "Upload errors", 3500)?;
+        r.move_to(Role::Button, "Copy Shown")?;
+        r.wait(800)
+    }),
+    ("logs-search", logs_page, |r| {
+        r.click(Role::Tab, "Search and Reports", 1200)?;
+        r.type_into(Role::TextInput, "Search: words, field:value, field=value, -word", "to:dana.ortiz@acme.test", 45)?;
+        r.find_starting(Role::Label, "15 entries")?;
+        r.wait(1200)?;
+        r.click(Role::ComboBox, "Over time", 500)?;
+        r.click(Role::ListBoxOption, "By day", 1500)?;
+        r.click(Role::ComboBox, "Count by", 500)?;
+        r.click(Role::ListBoxOption, "Count by subject", 2500)
+    }),
+    ("docs-stale", |r| {
+        // The deploy script the Deploy page names, changed after the page was (a second later, as git keeps times)
+        let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
+        let root = std::path::Path::new(&root);
+        std::thread::sleep(Duration::from_millis(1100));
+        let script = root.join("scripts/deploy.ps1");
+        std::fs::create_dir_all(script.parent().ok_or("No scripts folder")?).map_err(|err| err.to_string())?;
+        std::fs::write(&script, "param([string]$Environment = 'dev', [string]$Region = 'us-east', [string]$Token)\n./tools/publish.ps1 -Target $Environment -Region $Region -Token $Token\n").map_err(|err| err.to_string())?;
+        crate::demo::commit_all(root, "Feature: Deploy to one region at a time")?;
+        route(r, &format!("/{}", crate::demo::DEPLOY))?;
+        r.find(Role::Button, "It's Still Right").map(|_| ())
+    }, |r| {
+        r.wait(2200)?;
+        r.move_to(Role::Button, "Suggest an Edit")?;
+        r.wait(1200)?;
+        r.click(Role::Button, "It's Still Right", 2000)
+    }),
+    ("commit-ticket", |r| {
+        crate::demo::show_teamdynamix(&r.app)?;
+        git_page(r)
+    }, |r| {
+        r.type_into(Role::MultilineTextInput, "Commit Message", "Count item quantities in the cart total", 28)?;
+        r.wait(400)?;
+        r.click(Role::Button, "Tickets", 900)?;
+        r.click(Role::Button, "TDX#48213 Cart total leaves out item quantities", 900)?;
+        r.click(Role::ComboBox, "Once pushed, move TDX#48213 to", 500)?;
+        r.click(Role::ListBoxOption, "Resolved", 900)?;
+        r.click(Role::Button, "Time 48213", 1500)?;
+        r.click(Role::Button, "Commit", 0)?;
+        // (Committed and synced for real, with the demo's remote beside it; the ticket's note is the played plugin's)
+        r.find_starting(Role::Label, "Commit and Sync successful")?;
+        r.wait(1800)
+    }),
+    ("search-everywhere", onboarding, |r| {
+        r.click(Role::Button, "Search", 700)?;
+        r.type_into(Role::TextInput, "Search the project", "deploy", 90)?;
+        r.wait(1800)?;
+        // (Every file too, beside the pages)
+        r.click(Role::ToggleButton, "All Files", 2500)?;
+        r.click(Role::ToggleButton, "This Page", 2200)
+    }),
+    ("runbook", |r| {
+        let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
+        let page = std::path::Path::new(&root).join(format!(".taskproxy/pages/{}.md", crate::demo::RUNBOOK));
+        std::fs::write(&page, crate::demo::RUNBOOK_PAGE).map_err(|err| err.to_string())?;
+        route(r, &format!("/{}", crate::demo::RUNBOOK))?;
+        r.find(Role::Button, "Start Runbook").map(|_| ())
+    }, |r| {
+        r.click(Role::Button, "Start Runbook", 900)?;
+        r.type_into(Role::MultilineTextInput, "Notes for step 1", "Last mail sent at 9:42, none since", 35)?;
+        r.click(Role::CheckBox, "Step 1 done", 700)?;
+        r.click(Role::CheckBox, "Step 2 done", 700)?;
+        r.click(Role::CheckBox, "Step 3 done", 700)?;
+        r.click(Role::Button, "Finish Runbook", 2200)
+    }),
+    ("tasks", tasks_page, |r| {
+        r.click(Role::ToggleButton, "Problem Search misses product codes", 1400)?;
+        r.click(Role::Tab, "Who", 900)?;
+        r.type_into(Role::MultilineTextInput, "Who is having this problem?", "Staff looking a product up by the code on its label.", 30)?;
+        r.click(Role::Button, "Save Item", 1200)?;
+        // (Its proposal chosen, then a task for the work on it)
+        r.click(Role::RadioButton, "Solutions", 1000)?;
+        r.click(Role::ToggleButton, "Solution Index product codes as words", 1400)?;
+        r.click(Role::Button, crate::tasks::CHOOSE, 1400)?;
+        r.click(Role::Button, crate::tasks::ADD_TASK, 900)?;
+        r.type_into(Role::TextInput, "Name", "Split codes at their dashes", 40)?;
+        r.click(Role::Button, "Add Item", 1400)?;
+        // (Dragged to the top: it's the priority now)
+        r.click(Role::RadioButton, "Tasks", 1000)?;
+        let from = r.find(Role::ToggleButton, "Task Renew the staging certificate")?;
+        let to = r.find(Role::ToggleButton, "Task Sort codes by when they apply")?;
+        r.drag(from.center(), fabric_ui::vec2(to.center().x, to.min.y + 4.0))?;
+        r.wait(1800)
+    }),
+    ("tasks-story", tasks_page, |r| {
+        r.click(Role::ToggleButton, "Problem Cart total rounds the wrong way", 1400)?;
+        r.click(Role::Button, "Publish Story", 600)?;
+        r.find(Role::Button, "Publish")?;
+        r.wait(2200)?;
+        r.click(Role::Button, "Publish", 1200)?;
+        r.click(Role::Tab, "Stories", 900)?;
+        r.click(Role::ToggleButton, "Story Cart total rounds the wrong way", 2400)
     }),
 ];
 
@@ -1586,7 +1729,7 @@ mod tests {
         let args = fabric_recorder::ffmpeg_args("out.mp4", loop_video(), false);
         assert!(args.windows(2).any(|w| w[0] == "-s" && w[1] == "1440x900"));
         assert!(args.windows(2).any(|w| w[0] == "-crf" && w[1] == "24"));
-        assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
+        assert_eq!(args.last().map(String::as_str), Some("file:out.mp4"));
         let (a, b) = (vec2(0.0, 0.0), vec2(100.0, 50.0));
         assert_eq!((eased(a, b, 0.0), eased(a, b, 1.0), eased(a, b, 0.5)), (a, b, vec2(50.0, 25.0)));
         assert!(eased(a, b, 0.1).x < 10.0);

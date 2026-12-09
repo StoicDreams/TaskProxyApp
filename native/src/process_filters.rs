@@ -1,8 +1,8 @@
-//! The Task Manager's filters, as the web Task Manager has them (`wc/task-manager.js`): rules on a process's fields,
-//! the ready-made presets, filters saved by name, and the search. Its settings are `app-task-manager` in app data,
-//! in the web one's shape, so both apps share them.
+//! Processes' filters, as the web app's Task Manager had them (`wc/task-manager.js`): rules on a process's fields,
+//! the ready-made presets, filters saved by name, and the search. Its settings are `app-processes` in app data (read
+//! from the Task Manager's `app-task-manager` until saved), in the web one's shape.
 
-use crate::task_manager::Process;
+use crate::processes::Process;
 use serde_json::{Value, json};
 
 const MB: f64 = 1024.0 * 1024.0;
@@ -308,7 +308,7 @@ pub fn search_matches(search: &str, p: &Process) -> bool {
         .all(|word| text.contains(word))
 }
 
-/// The Task Manager's choices, as `app-task-manager` keeps them.
+/// Processes' choices, as `app-processes` keeps them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// A preset's id, `saved:<name>`, or `custom`.
@@ -366,9 +366,9 @@ fn write_filter(filter: &Filter, named: bool) -> Value {
 }
 
 impl Settings {
-    /// The settings `app-task-manager` holds, with defaults for what it doesn't, as the web one reads them.
+    /// The settings `app-processes` holds, with defaults for what it doesn't, as the web one reads them.
     pub fn read(value: &Value) -> Settings {
-        let paces = crate::task_manager::PACES;
+        let paces = crate::processes::PACES;
         Settings {
             filter: value["filter"].as_str().unwrap_or("terminal").into(),
             pace: value["pace"]

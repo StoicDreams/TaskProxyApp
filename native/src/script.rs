@@ -152,7 +152,7 @@ pub fn args(params: &[Param], values: &Map<String, Value>) -> Vec<String> {
 
 /// Text quoted for PowerShell, as `'it''s'`.
 fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    taskproxy::common::powershell_quoted(text)
 }
 
 /// The command the script runs as, to read or copy: from the project's folder, or with the full path.

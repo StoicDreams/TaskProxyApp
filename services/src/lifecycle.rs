@@ -20,6 +20,12 @@ pub fn start(app: &AppCtx) {
     crate::app::spawn(crate::background::background_tasks(app.clone()));
     // Changes made to the open project's pages and settings outside Task Proxy, as through git.
     crate::app::spawn(crate::services::project_watch::watch(app.clone()));
+    // The Tasks page's items changed on disk, read again.
+    crate::services::tasks::watch(app);
+    // The open project's triggers turned on here, run when their moment comes.
+    crate::services::triggers::watch(app);
+    // The team told of runs ending, where a project is set to.
+    crate::services::team_notify::watch(app);
 }
 
 /// Saves the app's data and the open project's now, from the backend's own copies, as the header's Save does: what
@@ -95,4 +101,6 @@ pub fn shutdown(app: &AppCtx) {
         .clone();
     crate::app::block_on(crate::services::terminal_controller::shutdown(processes));
     crate::app::block_on(crate::services::lsp::stop_all());
+    // (Each project's VPN tells its server it's leaving)
+    crate::services::vpn::close_all(app);
 }

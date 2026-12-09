@@ -269,15 +269,21 @@ enum Incoming {
     Cis(Value),
     Row(Value),
     BatchDone(String, Result<Value, String>),
+    /// A batch refused until asked: its id, what it was (what, command, arguments), and the protected environments.
+    Protected(String, (String, String, Value), String),
     Details(Result<Value, String>),
     Changes(String, Result<Value, String>),
     Diff(String, String, Result<Value, String>),
     Plugins(Value),
     Choice(Value),
     Note(String, &'static str),
+    /// The branches the chosen projects have (`repos_branches`), for the projects asked about.
+    Branches(Vec<String>, Vec<String>),
 }
 
 pub struct Repos {
+    /// The branches the chosen projects have, for the projects they were read for.
+    branches: Option<(Vec<String>, Vec<String>)>,
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -295,18 +301,23 @@ pub struct Repos {
     /// The batch going: its id and what it does.
     pub batch: Option<(String, String)>,
     pub note: Option<(String, &'static str)>,
+    /// A batch waiting for the question about the protected environments it would run in.
+    pub confirm: crate::protect::Confirm<(String, String, Value)>,
     pub branch: String,
     pub message: String,
     pub review: Option<Vec<Reviewed>>,
     reviewing: bool,
     /// Scripts: a project script file (0) or a command (1), and each one typed.
     pub script_mode: usize,
+    /// The open project's scripts, offered as the one to run in each.
+    script_picker: Option<crate::pickers::PathPicker>,
     pub script: String,
     pub command: String,
     /// Projects shown with checkboxes to put them in the group or the ones picked.
     pub editing: bool,
-    pub new_group: String,
-    pub renaming: Option<(String, String)>,
+    /// The group dialog, while open: the group edited (None: a new one) and the name typed.
+    pub group_form: Option<(Option<String>, String)>,
+    /// A group asked to be deleted.
     pub deleting: Option<String>,
     /// The plugins installed with a New pull request page: id and name.
     pub pull_plugins: Vec<(String, String)>,
@@ -369,16 +380,17 @@ impl Repos {
             done_what: String::new(),
             batch: None,
             note: None,
+            confirm: crate::protect::Confirm::default(),
             branch: String::new(),
             message: String::new(),
             review: None,
             reviewing: false,
             script_mode: 0,
+            script_picker: None,
             script: String::new(),
             command: String::new(),
             editing: false,
-            new_group: String::new(),
-            renaming: None,
+            group_form: None,
             deleting: None,
             pull_plugins: Vec::new(),
             open_plugins: Vec::new(),
@@ -386,6 +398,7 @@ impl Repos {
             pr_title: String::new(),
             pr_body: String::new(),
             pr_base: String::new(),
+            branches: None,
             pr_draft: false,
             confirming_pulls: false,
             loaded: false,
@@ -419,6 +432,20 @@ impl Repos {
     /// The projects chosen: name and path.
     pub fn chosen(&self) -> Vec<(String, String)> {
         self.choice.chosen(&self.saved())
+    }
+
+    /// The branches the chosen projects have, read again when the projects chosen change.
+    fn branch_names(&mut self) -> Vec<String> {
+        let paths = self.chosen_paths();
+        if self.branches.as_ref().is_none_or(|(asked, _)| *asked != paths) {
+            self.branches = Some((paths.clone(), Vec::new()));
+            let asked = paths.clone();
+            self.call("repos_branches", json!({ "projects": paths }), move |r| {
+                let names = r.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|b| b["name"].as_str().map(String::from)).collect();
+                Incoming::Branches(asked, names)
+            });
+        }
+        self.branches.as_ref().map(|(_, names)| names.clone()).unwrap_or_default()
     }
 
     fn chosen_paths(&self) -> Vec<String> {
@@ -456,6 +483,7 @@ impl Repos {
             return;
         }
         let id = uuid::Uuid::new_v4().to_string();
+        let asked = (what.to_string(), command.to_string(), args.clone());
         args["batch"] = json!(id);
         if args.get("items").is_none() {
             args["projects"] = json!(projects);
@@ -465,7 +493,10 @@ impl Repos {
         self.batch = Some((id.clone(), what.to_string()));
         self.note = None;
         self.selection = Selection::default();
-        self.call(command, args, move |r| Incoming::BatchDone(id, r));
+        self.call(command, args, move |r| match r {
+            Err(err) if crate::protect::refused_env(&err).is_some() => Incoming::Protected(id, asked, crate::protect::refused_env(&err).unwrap_or_default()),
+            r => Incoming::BatchDone(id, r),
+        });
     }
 
     pub fn cancel(&mut self) {
@@ -530,6 +561,17 @@ impl Repos {
                 if let (true, Some(path)) = (ours, row["path"].as_str()) {
                     self.rows.insert(path.to_string(), done(&row));
                 }
+            }
+            Incoming::Protected(id, asked, env) => {
+                if self.batch.as_ref().is_none_or(|(going, _)| *going != id) {
+                    return;
+                }
+                self.batch = None;
+                self.rows.clear();
+                // (A command, or a commit's Run Before Commit script, that looks like it deletes data asks for the name)
+                let scripts = asked.2["items"].as_array().into_iter().flatten().filter_map(|i| i.pointer("/script/content").and_then(Value::as_str));
+                let deletes = asked.2.pointer("/script/command").and_then(Value::as_str).is_some_and(crate::protect::deletes_data) || scripts.into_iter().any(crate::protect::deletes_data);
+                self.confirm.ask(asked, env, deletes);
             }
             Incoming::BatchDone(id, result) => {
                 if self.batch.as_ref().is_none_or(|(going, _)| *going != id) {
@@ -644,6 +686,7 @@ impl Repos {
                     self.refresh();
                 }
             }
+            Incoming::Branches(projects, names) => self.branches = Some((projects, names)),
             Incoming::Note(text, variant) => {
                 if !text.is_empty() {
                     self.note = Some((text, variant));
@@ -685,6 +728,10 @@ impl Repos {
         for item in incoming {
             self.receive(item);
         }
+        if let Some((what, command, mut args)) = self.confirm.ui(ui, "run this in each of them") {
+            args["confirmed"] = json!(true);
+            self.start(&what, &command, args);
+        }
         if !self.choice_read {
             let saved = taskproxy::shell_view::app_value(&self.app, KEY);
             if !saved.is_null() || taskproxy::shell_view::app_data_loaded(&self.app) {
@@ -699,16 +746,30 @@ impl Repos {
             self.call("plugin_list", json!({}), |r| Incoming::Plugins(r.unwrap_or(Value::Null)));
         }
         ui.scroll_area("repos", f32::INFINITY, |ui| {
-            ui.add_space(8.0);
-            ui.heading("Git Across Repos");
-            ui.wrapped_label("Pull, check out a branch, commit, push, open pull requests and run scripts in many projects at once, each in the repo its Git Controller has chosen. Four projects run at a time, and a failure in one stops none of the others.");
-            ui.add_space(4.0);
+            let idle = !self.going();
+            let pressed = crate::layout::screen_header(
+                ui,
+                "Git Across Repos",
+                Some("Pull, check out a branch, commit, push, open pull requests and run scripts in many projects at once, each in the repo its Git Controller has chosen. Four projects run at a time, and a failure in one stops none of the others."),
+                &[crate::widgets::Action::icon("Fetch All", "download", "secondary").enabled(idle), crate::widgets::Action::icon("Refresh", "refresh", "success")],
+            );
+            if pressed[0].clicked() && idle {
+                self.note = Some((String::from("Fetching every saved project's remotes..."), "info"));
+                self.call("fetch_project_remotes", json!({}), |r| match r {
+                    Ok(n) => Incoming::Note(format!("Fetched {} repos.", n.as_u64().unwrap_or(0)), "success"),
+                    Err(err) => Incoming::Note(err, "danger"),
+                });
+            }
+            if pressed[1].clicked() {
+                self.refresh();
+            }
             self.projects_ui(ui);
-            ui.add_space(8.0);
+            self.group_form_ui(ui);
+            ui.add_space(crate::layout::SECTION_GAP);
             if self.kept.tabs(ui, &self.app, &mut self.tab, TABS) && self.tab == 0 {
                 self.refresh();
             }
-            ui.add_space(4.0);
+            ui.add_space(crate::layout::ROW_GAP);
             match self.tab {
                 0 => self.status_tab(ui),
                 1 => self.sync_tab(ui),
@@ -724,13 +785,15 @@ impl Repos {
                 self.note = None;
             }
             self.going_ui(ui);
-            ui.add_space(8.0);
+            ui.add_space(crate::layout::SECTION_GAP);
             self.table_ui(ui);
             ui.add_space(16.0);
         });
+        self.pulls_confirm_ui(ui);
     }
 
-    /// Which projects: all, a group, or the ones picked; groups made, renamed and deleted in place.
+    /// Which projects: all, a group (chosen, edited and made in a dialog), or the ones picked; Choose Projects at the
+    /// right shows them with checkboxes.
     fn projects_ui(&mut self, ui: &mut Ui) {
         let saved = self.saved();
         let chosen = self.chosen().len();
@@ -739,90 +802,74 @@ impl Repos {
             Using::Group => 1,
             Using::Picked => 2,
         };
-        ui.horizontal_wrapped(|ui| {
-            crate::widgets::row_label(ui, "Projects");
-            if ui.segmented(&mut at, &["All projects", "A group", "Picked"]).changed() {
-                let using = [Using::All, Using::Group, Using::Picked][at];
-                self.change_choice(|c| {
-                    c.using = using;
-                    if using == Using::Group && c.group.is_empty() {
-                        c.group = c.groups.keys().next().cloned().unwrap_or_default();
-                    }
-                    Ok(())
-                });
-                self.editing = using == Using::Picked && self.choice.picked.is_empty();
-            }
-            crate::widgets::row_label(ui, &format!("{chosen} of {} chosen", saved.len()));
-        });
-        if self.choice.using == Using::Group {
-            ui.horizontal_wrapped(|ui| {
-                let names: Vec<String> = self.choice.groups.keys().cloned().collect();
-                if names.is_empty() {
-                    crate::widgets::row_label(ui, "No groups yet. Name one to make it, with the projects it holds picked below.");
-                } else if self.renaming.is_none() {
-                    let labels: Vec<&str> = names.iter().map(String::as_str).collect();
-                    let mut at = names.iter().position(|n| *n == self.choice.group).unwrap_or(0);
-                    if crate::widgets::select(ui, "Group", &mut at, &labels).changed() {
-                        let name = names[at].clone();
-                        self.change_choice(|c| {
-                            c.group = name;
-                            Ok(())
-                        });
-                    }
-                    if crate::widgets::button(ui, "Rename", "secondary").clicked() {
-                        self.renaming = Some((self.choice.group.clone(), self.choice.group.clone()));
-                    }
-                    if crate::widgets::button(ui, "Delete Group", "danger").clicked() {
-                        self.deleting = Some(self.choice.group.clone());
-                    }
-                }
-            });
-            if let Some((from, mut to)) = self.renaming.clone() {
-                crate::widgets::text_field(ui, &format!("Rename {from} to"), &mut to, "Group name", false);
-                let (cancel, rs) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary").clicked(), &[crate::widgets::Action::new("Save Name", "primary")]);
-                self.renaming = Some((from.clone(), to.clone()));
-                if cancel || (rs[0].clicked() && self.change_choice(|c| c.rename_group(&from, &to))) {
-                    self.renaming = None;
-                }
-            }
-            if let Some(name) = self.deleting.clone() {
-                crate::widgets::alert(ui, &format!("Delete the group {name}? Its projects stay saved."), "warning", false);
-                let (cancel, rs) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary").clicked(), &[crate::widgets::Action::new("Delete", "danger")]);
-                if cancel {
-                    self.deleting = None;
-                } else if rs[0].clicked() {
-                    self.deleting = None;
-                    self.change_choice(|c| {
-                        c.delete_group(&name);
-                        Ok(())
-                    });
-                }
-            }
-            let mut name = std::mem::take(&mut self.new_group);
-            ui.horizontal_wrapped(|ui| {
-                let w = (ui.available_width() - 140.0).clamp(160.0, 360.0);
-                let field = ui.allocate(fabric_ui::vec2(w, ui.theme().row_height));
-                ui.child_ui(field, fabric_ui::Direction::Vertical).text_edit(&mut name, "New group's name, such as Websites");
-                if ui.add_enabled(!name.trim().is_empty(), |ui| crate::widgets::button(ui, "Make Group", "primary")).clicked() {
-                    // (Made with the projects chosen now, so a group of the ones picked is one step)
-                    let with: Vec<String> = match self.choice.using {
-                        Using::Picked => self.choice.picked.clone(),
-                        _ => Vec::new(),
-                    };
-                    if self.change_choice(|c| c.add_group(&name, with)) {
-                        name.clear();
-                        self.editing = true;
-                    }
-                }
-            });
-            self.new_group = name;
+        let names: Vec<String> = self.choice.groups.keys().cloned().collect();
+        let mut actions = Vec::new();
+        let grouped = self.choice.using == Using::Group;
+        if grouped && !self.choice.group.is_empty() {
+            actions.push(crate::widgets::Action::icon("Edit Group", "pencil", "secondary"));
         }
-        if self.choice.using != Using::All && (self.choice.using == Using::Picked || !self.choice.group.is_empty()) {
-            let label = if self.editing { "Done Choosing" } else { "Choose Projects" };
-            if crate::widgets::button(ui, label, "secondary").clicked() {
-                self.editing = !self.editing;
+        if grouped {
+            actions.push(crate::widgets::Action::icon("New Group", "plus", "secondary"));
+        }
+        let choosing = self.choice.using != Using::All && (self.choice.using == Using::Picked || !self.choice.group.is_empty());
+        if choosing {
+            actions.push(crate::widgets::Action::icon(if self.editing { "Done Choosing" } else { "Choose Projects" }, "list", if self.editing { "success" } else { "secondary" }));
+        }
+        let mut group_at = names.iter().position(|n| *n == self.choice.group).unwrap_or(0);
+        let ((using_changed, group_changed), pressed) = crate::layout::toolbar(
+            ui,
+            |ui| {
+                crate::widgets::row_label(ui, "Projects");
+                let using = ui.segmented(&mut at, &["All projects", "A group", "Picked"]).changed();
+                let mut group = false;
+                if grouped && !names.is_empty() {
+                    let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+                    group = crate::widgets::select(ui, "Group", &mut group_at, &labels).changed();
+                }
+                crate::widgets::row_label(ui, &format!("{chosen} of {} chosen", saved.len()));
+                (using, group)
+            },
+            &actions,
+        );
+        if using_changed {
+            let using = [Using::All, Using::Group, Using::Picked][at];
+            self.change_choice(|c| {
+                c.using = using;
+                if using == Using::Group && c.group.is_empty() {
+                    c.group = c.groups.keys().next().cloned().unwrap_or_default();
+                }
+                Ok(())
+            });
+            self.editing = using == Using::Picked && self.choice.picked.is_empty();
+        }
+        if group_changed && let Some(name) = names.get(group_at).cloned() {
+            self.change_choice(|c| {
+                c.group = name;
+                Ok(())
+            });
+        }
+        let mut next = 0;
+        let mut take = |on: bool| {
+            let clicked = on && pressed.get(next).is_some_and(|p| p.clicked());
+            if on {
+                next += 1;
             }
-            if self.editing {
+            clicked
+        };
+        if take(grouped && !self.choice.group.is_empty()) {
+            self.group_form = Some((Some(self.choice.group.clone()), self.choice.group.clone()));
+        }
+        if take(grouped) {
+            self.group_form = Some((None, String::new()));
+        }
+        if take(choosing) {
+            self.editing = !self.editing;
+        }
+        if grouped && names.is_empty() {
+            ui.weak("No groups yet: New Group makes one, with the projects it holds picked below.");
+        }
+        if choosing && self.editing {
+            ui.horizontal_wrapped(|ui| {
                 for (name, path) in &saved {
                     let mut on = self.choice.has(path);
                     let r = ui.checkbox(&mut on, name);
@@ -835,7 +882,76 @@ impl Repos {
                         });
                     }
                 }
+            });
+        }
+    }
+
+    /// The group dialog: a new group named (made with the projects picked), or one renamed, Delete Group in it (asked
+    /// first).
+    fn group_form_ui(&mut self, ui: &mut Ui) {
+        if let Some(name) = self.deleting.clone() {
+            let mut open = true;
+            if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Group", &format!("Delete the group {name}? Its projects stay saved."), "Delete", "Cancel") {
+                if yes {
+                    self.change_choice(|c| {
+                        c.delete_group(&name);
+                        Ok(())
+                    });
+                }
+                self.deleting = None;
+            } else if !open {
+                self.deleting = None;
             }
+        }
+        let Some((editing, mut name)) = self.group_form.take() else { return };
+        let trimmed = name.trim().to_string();
+        let taken = self.choice.groups.contains_key(&trimmed) && editing.as_deref() != Some(trimmed.as_str());
+        let hint = if trimmed.is_empty() {
+            Some("Give it a name to save it.")
+        } else if taken {
+            Some("A group has that name already.")
+        } else {
+            None
+        };
+        let title = if editing.is_some() { "Edit Group" } else { "New Group" };
+        let save = crate::widgets::Action::icon(if editing.is_some() { "Save Group" } else { "Make Group" }, "check", "success").enabled(hint.is_none());
+        let mut open = true;
+        let answer = crate::layout::DialogForm::new(title, &[save])
+            .width(480.0)
+            .danger(editing.is_some().then(|| crate::widgets::Action::icon("Delete Group", "trash", "danger")))
+            .hint(hint)
+            .show(ui, &mut open, |ui| {
+                crate::widgets::text_field(ui, "Group name", &mut name, "Websites", false);
+                if editing.is_none() {
+                    ui.small(if self.choice.using == Using::Picked { "Made with the projects picked now; Choose Projects changes them." } else { "Its projects are picked with Choose Projects once it's made." });
+                }
+            });
+        if answer.danger {
+            self.deleting = editing;
+            return;
+        }
+        if answer.pressed == Some(0) {
+            let done = match &editing {
+                Some(from) => self.change_choice(|c| c.rename_group(from, &trimmed)),
+                None => {
+                    // (Made with the projects chosen now, so a group of the ones picked is one step)
+                    let with: Vec<String> = match self.choice.using {
+                        Using::Picked => self.choice.picked.clone(),
+                        _ => Vec::new(),
+                    };
+                    let made = self.change_choice(|c| c.add_group(&trimmed, with));
+                    if made {
+                        self.editing = true;
+                    }
+                    made
+                }
+            };
+            if done {
+                return;
+            }
+        }
+        if answer.stays_open() && open {
+            self.group_form = Some((editing, name));
         }
     }
 
@@ -844,18 +960,7 @@ impl Repos {
     }
 
     fn status_tab(&mut self, ui: &mut Ui) {
-        ui.wrapped_label("Each project's branch, changes, and commits ahead of and behind its remote as last fetched, with its CI.");
-        let (_, rs) = crate::widgets::action_row(ui, |_| (), &[crate::widgets::Action::new("Fetch All", "info").enabled(!self.going()), crate::widgets::Action::new("Refresh", "primary")]);
-        if rs[0].clicked() {
-            self.note = Some((String::from("Fetching every saved project's remotes..."), "info"));
-            self.call("fetch_project_remotes", json!({}), |r| match r {
-                Ok(n) => Incoming::Note(format!("Fetched {} repos.", n.as_u64().unwrap_or(0)), "success"),
-                Err(err) => Incoming::Note(err, "danger"),
-            });
-        }
-        if rs[1].clicked() {
-            self.refresh();
-        }
+        ui.wrapped_label("Each project's branch, changes, and commits ahead of and behind its remote as last fetched, with its CI. Fetch All, at the top, fetches every saved project's remotes first.");
     }
 
     fn sync_tab(&mut self, ui: &mut Ui) {
@@ -872,8 +977,10 @@ impl Repos {
 
     fn branch_tab(&mut self, ui: &mut Ui) {
         ui.wrapped_label("Check out the same branch in each project: its own branch when it has one, else origin's, else a new one made from the branch checked out. Uncommitted work is never overwritten.");
+        let names = self.branch_names();
         let mut branch = std::mem::take(&mut self.branch);
-        crate::widgets::text_field(ui, "Branch", &mut branch, "feature/shared-change", false);
+        crate::pickers::choose(ui, "A branch the projects have", "Choose a branch", &names, &mut branch);
+        crate::widgets::text_field(ui, "Branch", &mut branch, "Or a new one, such as feature/shared-change", false);
         self.branch = branch;
         let ready = !self.going() && !self.branch.trim().is_empty();
         let (_, rs) = crate::widgets::action_row(ui, |_| (), &[crate::widgets::Action::new("Check Out in Each", "primary").enabled(ready)]);
@@ -1002,30 +1109,38 @@ impl Repos {
         let mut title = std::mem::take(&mut self.pr_title);
         crate::widgets::text_field(ui, "Title", &mut title, "Blank: each one's own, from its commit or branch", false);
         self.pr_title = title;
-        crate::widgets::message_field(ui, &mut self.pr_body, Some("Description"), "What changed and why, the same in each", 4, "");
+        ui.label("Description");
+        crate::layout::markdown_editor(ui, &self.app, "pr-body", &mut self.pr_body, crate::layout::MarkdownEditor::new("What changed and why, the same in each", 4));
+        let names = self.branch_names();
         let mut base = std::mem::take(&mut self.pr_base);
-        crate::widgets::text_field(ui, "Merge into", &mut base, "Blank: each repository's default branch", false);
+        crate::pickers::choose(ui, "Merge into", "Each one's default branch", &names, &mut base);
         self.pr_base = base;
         crate::widgets::row_checkbox(ui, &mut self.pr_draft, "Open as drafts");
         let count = self.chosen().len();
-        let (plugin, name) = self.open_plugins.get(self.open_plugin).cloned().unwrap_or_default();
-        if self.confirming_pulls && !self.going() {
-            crate::widgets::alert(ui, &format!("Open a pull request on {name} in each of {count} {}?", if count == 1 { "project" } else { "projects" }), "warning", false);
-            let (cancel, rs) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary").clicked(), &[crate::widgets::Action::icon("Open Them", "code-pull-request", "primary")]);
-            if cancel {
-                self.confirming_pulls = false;
-            }
-            if rs[0].clicked() {
-                self.confirming_pulls = false;
-                let ask = json!({ "plugin": plugin, "title": self.pr_title.trim(), "body": self.pr_body, "base": self.pr_base.trim(), "draft": self.pr_draft });
-                self.start("Pull requests", "repos_pull_requests", json!({ "ask": ask }));
-            }
-            return;
-        }
         let label = format!("Open {count} Pull {}", if count == 1 { "Request" } else { "Requests" });
-        let (_, rs) = crate::widgets::action_row(ui, |_| (), &[crate::widgets::Action::icon(&label, "code-pull-request", "primary").enabled(!self.going() && count > 0)]);
+        let (_, rs) = crate::widgets::action_row(ui, |_| (), &[crate::widgets::Action::icon(&label, "code-pull-request", "success").enabled(!self.going() && count > 0)]);
         if rs[0].clicked() {
             self.confirming_pulls = true;
+        }
+    }
+
+    /// Asks before opening the pull requests: how many, on what; Open Them sends them.
+    fn pulls_confirm_ui(&mut self, ui: &mut Ui) {
+        if !self.confirming_pulls || self.going() {
+            return;
+        }
+        let count = self.chosen().len();
+        let (plugin, name) = self.open_plugins.get(self.open_plugin).cloned().unwrap_or_default();
+        let mut open = true;
+        let answer = crate::layout::DialogForm::new("Open Pull Requests", &[crate::widgets::Action::icon("Open Them", "code-pull-request", "success")]).width(480.0).show(ui, &mut open, |ui| {
+            ui.wrapped_label(&format!("Open a pull request on {name} in each of {count} {}? Each project's branch is pushed first.", if count == 1 { "project" } else { "projects" }));
+        });
+        if answer.pressed == Some(0) {
+            self.confirming_pulls = false;
+            let ask = json!({ "plugin": plugin, "title": self.pr_title.trim(), "body": self.pr_body, "base": self.pr_base.trim(), "draft": self.pr_draft });
+            self.start("Pull requests", "repos_pull_requests", json!({ "ask": ask }));
+        } else if !answer.stays_open() || !open {
+            self.confirming_pulls = false;
         }
     }
 
@@ -1034,6 +1149,9 @@ impl Repos {
         ui.segmented(&mut self.script_mode, &["Project script", "Command"]);
         if self.script_mode == 0 {
             let mut script = std::mem::take(&mut self.script);
+            // The open project's scripts offered (the same path runs in each), another typed
+            let picker = self.script_picker.get_or_insert_with(|| crate::pickers::PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]));
+            crate::pickers::script_ui(ui, picker, "Find one of this project's scripts", &mut script);
             crate::widgets::text_field(ui, "Script in each project", &mut script, "PowerShell/Build.ps1", false);
             self.script = script;
         } else {
@@ -1076,11 +1194,18 @@ impl Repos {
     fn table_ui(&mut self, ui: &mut Ui) {
         let chosen = self.chosen();
         if chosen.is_empty() {
-            ui.wrapped_label(match self.choice.using {
-                Using::All => "No projects are saved yet. Add them in Settings.",
-                Using::Group if self.choice.group.is_empty() => "Make a group to choose its projects.",
-                _ => "No project is chosen. Choose Projects to pick them.",
-            });
+            let (title, what, action) = match self.choice.using {
+                Using::All => ("No projects yet", "Git Across Repos works in the projects saved in Settings' Projects tab. Add them there to pull, commit and push in each at once.", None),
+                Using::Group if self.choice.group.is_empty() => ("No groups yet", "A group is projects worked on together, such as a team's websites, chosen here in one click.", Some(crate::widgets::Action::icon("New Group", "plus", "success"))),
+                _ => ("No projects chosen", "Pick the projects to work in from those saved.", Some(crate::widgets::Action::icon("Choose Projects", "list", "success"))),
+            };
+            if crate::layout::empty_state(ui, title, what, action) {
+                if self.choice.using == Using::Group && self.choice.group.is_empty() {
+                    self.group_form = Some((None, String::new()));
+                } else {
+                    self.editing = true;
+                }
+            }
             return;
         }
         let mut rows: Vec<(String, String, [String; 8])> = chosen
@@ -1341,6 +1466,11 @@ mod tests {
         until(&repos, &mut harness, |r| r.status.as_object().is_some_and(|s| s.len() == 2)).await;
         // The same branch in each
         harness.click(Role::Tab, "Branch").step();
+        // The branches the projects have are offered
+        until(&repos, &mut harness, |r| r.branches.as_ref().is_some_and(|(_, names)| names.iter().any(|n| n == "main"))).await;
+        harness.click(Role::ComboBox, "A branch the projects have").steps(2);
+        harness.click(Role::ListBoxOption, "main").steps(2);
+        assert_eq!(repos.borrow().branch, "main");
         repos.borrow_mut().branch = String::from("shared-change");
         harness.step();
         harness.click(Role::Button, "Check Out in Each").step();
@@ -1368,6 +1498,42 @@ mod tests {
         }
         assert!(paths[1].join("scratch.txt").exists());
         assert_eq!(crate::repo_setup::changes(&paths[1]), ["?? scratch.txt"], "the file left out stays uncommitted");
+    }
+
+    /// A command that deletes data, run across repos where a project's environment is protected, waits for the
+    /// environment's name typed; then it's sent confirmed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleting_command_in_a_protected_environment_waits_for_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = dir.path().join("shop");
+        TEST.init(&path).unwrap();
+        let path = path.to_string_lossy().replace('\\', "/");
+        taskproxy::shell_view::testing::remember_project(&app, "shop", &path);
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, taskproxy::commands::Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("get_project_data", json!({ "project": { "name": "shop", "path": path } })).await;
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        call("patch_project_data", json!({ "id": id, "patch": { "set": { "_environments": [{ "name": "live", "protected": true }] } }, "screen": "test" })).await;
+        let repos = Rc::new(RefCell::new(Repos::new(app.clone(), Arc::new(|| {}))));
+        let drawn = repos.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 900.0));
+        until(&repos, &mut harness, |r| r.status.as_object().is_some_and(|s| s.len() == 1)).await;
+        repos.borrow_mut().start("Run", "repos_script", json!({ "script": { "command": "Remove-Item ./cache -Recurse" } }));
+        until(&repos, &mut harness, |r| r.confirm.pending.is_some()).await;
+        assert!(repos.borrow().confirm.deletes && repos.borrow().batch.is_none());
+        harness.steps(2);
+        harness.focus(Role::TextInput, "Environment name");
+        harness.type_text("live");
+        harness.step();
+        harness.click(Role::Button, "Yes, in live").step();
+        until(&repos, &mut harness, |r| r.batch.is_none() && r.rows.len() == 1).await;
+        // (Sent confirmed: on to the next check, as this project isn't trusted)
+        let row = format!("{:?}", repos.borrow().rows);
+        assert!(!row.contains("Protected environment") && row.contains("ok: false"), "{row}");
     }
 
     /// Pull requests open in each chosen project through the plugin that contributes `pullRequests`, only once asked
@@ -1406,11 +1572,14 @@ mod tests {
         harness.click(Role::Tab, "Pull Requests").step();
         repos.borrow_mut().pr_title = String::from("Share the change");
         harness.step();
-        // Asked first, and Cancel sends nothing
+        // Asked first in a dialog, and Cancel sends nothing
         harness.click(Role::Button, "Open 2 Pull Requests").step();
+        harness.pass_time(1.0).steps(2);
+        harness.get_label("Open a pull request on Hosting in each of 2 projects? Each project's branch is pushed first.");
         harness.click(Role::Button, "Cancel").step();
         assert!(!repos.borrow().confirming_pulls && repos.borrow().batch.is_none());
         harness.click(Role::Button, "Open 2 Pull Requests").step();
+        harness.pass_time(1.0).steps(2);
         harness.click(Role::Button, "Open Them").step();
         until(&repos, &mut harness, |r| r.batch.is_none() && r.done_what == "Pull requests").await;
         let sent = asked.lock().unwrap().clone();
@@ -1423,5 +1592,87 @@ mod tests {
         }).collect();
         assert_eq!(urls, vec![Some(String::from("https://example.com/pull/9")), Some(String::from("https://example.com/pull/4"))], "{rows:?}");
         assert!(matches!(rows.values().next(), Some(Outcome::Done { text, .. }) if text == "Opened #9: Share the change"));
+    }
+
+    /// A group is made in a dialog with the projects picked, renamed in its Edit dialog, and deleted from there only
+    /// once asked; the header's Refresh reads each project again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_is_made_renamed_and_deleted_in_its_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        for name in ["lib", "app"] {
+            let path = dir.path().join(name);
+            TEST.init(&path).unwrap();
+            taskproxy::shell_view::testing::remember_project(&app, name, &path.to_string_lossy().replace('\\', "/"));
+        }
+        let repos = Rc::new(RefCell::new(Repos::new(app.clone(), Arc::new(|| {}))));
+        let drawn = repos.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 900.0));
+        until(&repos, &mut harness, |r| r.status.as_object().is_some_and(|s| s.len() == 2)).await;
+        harness.get(Role::Heading, "Git Across Repos");
+        harness.get(Role::Button, "Refresh");
+        // A group, made from none yet
+        harness.click(Role::RadioButton, "A group").step();
+        harness.step();
+        harness.get_label("No groups yet");
+        harness.click(Role::Button, "New Group").step();
+        harness.pass_time(1.0).steps(2);
+        assert!(harness.get(Role::Button, "Make Group").disabled, "not without a name");
+        harness.focus(Role::TextInput, "Group name");
+        harness.type_text("Websites");
+        harness.step();
+        harness.click(Role::Button, "Make Group").step();
+        until(&repos, &mut harness, |r| r.choice.group == "Websites" && r.group_form.is_none()).await;
+        assert!(repos.borrow().editing, "its projects shown to pick");
+        // Renamed in its Edit dialog
+        harness.pass_time(1.0).steps(2);
+        harness.click(Role::Button, "Edit Group").step();
+        harness.pass_time(1.0).steps(2);
+        harness.focus(Role::TextInput, "Group name");
+        harness.press(fabric_ui::Key::End);
+        harness.type_text(" Two");
+        harness.step();
+        harness.click(Role::Button, "Save Group").step();
+        until(&repos, &mut harness, |r| r.choice.group == "Websites Two").await;
+        // Deleted from there, only once asked
+        harness.pass_time(1.0).steps(2);
+        harness.click(Role::Button, "Edit Group").step();
+        harness.pass_time(1.0).steps(2);
+        harness.click(Role::Button, "Delete Group").step();
+        harness.pass_time(1.0).steps(2);
+        assert!(repos.borrow().choice.groups.contains_key("Websites Two"), "asked first");
+        harness.click(Role::Button, "Delete").step();
+        until(&repos, &mut harness, |r| r.choice.groups.is_empty()).await;
+    }
+
+    /// The script run in each project is picked from the open project's .ps1 files rather than typed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_script_run_in_each_is_picked_from_the_open_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = dir.path().join("shop");
+        std::fs::create_dir_all(path.join("PowerShell")).unwrap();
+        std::fs::write(path.join("PowerShell/Build.ps1"), "dotnet build").unwrap();
+        let path = path.to_string_lossy().replace('\\', "/");
+        taskproxy::shell_view::testing::remember_project(&app, "shop", &path);
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(json!({ "project": { "name": "shop", "path": path } })).unwrap()).await.unwrap();
+        let repos = Rc::new(RefCell::new(Repos::new(app.clone(), Arc::new(|| {}))));
+        let drawn = repos.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 1200.0)).step();
+        harness.click(Role::Tab, "Scripts").step();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while {
+                harness.step();
+                harness.query(Role::Button, "PowerShell/Build.ps1").is_none()
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the open project's scripts");
+        harness.click(Role::Button, "PowerShell/Build.ps1").step();
+        assert_eq!(repos.borrow().script, "PowerShell/Build.ps1");
     }
 }

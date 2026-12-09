@@ -9,7 +9,7 @@
 use crate::app::AppCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Component, Path};
+use std::path::Path;
 
 /// Where a project lists its parts.
 pub const PARTS_FILE: &str = ".taskproxy/parts.json";
@@ -44,6 +44,9 @@ pub struct Part {
     pub tickets: Vec<PartLink>,
     /// Its common scripts: the project's `.ps1` files.
     pub scripts: Vec<String>,
+    /// Its open tickets: a search of the ticket plugins' (everyone's, not only yours), listed in its view.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ticket_search: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -52,11 +55,7 @@ pub struct Parts {
     pub parts: Vec<Part>,
 }
 
-/// A path of the project's as a part names it: inside the project, never whole or climbing out.
-fn inside(path: &str) -> bool {
-    let p = Path::new(path.trim());
-    !path.trim().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-}
+use super::project_paths::inside;
 
 /// The open project's parts (none listed: none).
 pub fn parts_list(app: &AppCtx) -> Result<Parts, String> {
@@ -172,6 +171,224 @@ pub fn parts_commits(app: &AppCtx, id: String, limit: Option<usize>) -> Result<V
     commits_touching(&root, &part.code, limit.unwrap_or(20).min(200))
 }
 
+/// A part's name from its folder's: its last part's words, each capitalised (`site/contact_form` → `Contact Form`).
+pub fn name_for_folder(folder: &str) -> String {
+    let last = folder.trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = last.split('.').next().unwrap_or(last);
+    let mut name = String::new();
+    let mut prev: Option<char> = None;
+    for c in stem.chars() {
+        let new_word = matches!(c, '-' | '_' | ' ') || (c.is_uppercase() && prev.is_some_and(|p| p.is_lowercase()));
+        if matches!(c, '-' | '_' | ' ') {
+            prev = Some(' ');
+            continue;
+        }
+        if (new_word || prev == Some(' ')) && !name.is_empty() && !name.ends_with(' ') {
+            name.push(' ');
+        }
+        if name.is_empty() || name.ends_with(' ') {
+            name.extend(c.to_uppercase());
+        } else {
+            name.push(c);
+        }
+        prev = Some(c);
+    }
+    name
+}
+
+/// Whether `text` (lowercased) holds `word` (lowercased) as a word of its own, not inside another.
+fn holds_word(text: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    text.match_indices(word).any(|(at, _)| edge(text[..at].chars().next_back()) && edge(text[at + word.len()..].chars().next()))
+}
+
+/// What a part made from code folder `folder` probably has, to offer (never added by itself): a name from the
+/// folder's, the scripts inside it, and the project's pages naming the folder or that name (`{name, scripts,
+/// docs: [{route, title}]}`).
+pub fn suggest_for_folder(root: &Path, folder: &str) -> Result<Value, String> {
+    let folder = folder.trim().trim_end_matches('/').replace('\\', "/");
+    if !inside(&folder) || !root.join(&folder).is_dir() {
+        return Err(format!("{folder} isn't a folder of the project."));
+    }
+    let name = name_for_folder(&folder);
+    let query = super::project_paths::PathQuery { dir: folder.clone(), folders: false, extensions: vec![String::from(".ps1")], limit: Some(50), ..Default::default() };
+    let scripts: Vec<String> = super::project_paths::paths_in(root, &query)?.iter().filter_map(|p| p["path"].as_str()).map(String::from).collect();
+    let last = folder.rsplit('/').next().unwrap_or_default().to_lowercase();
+    let mut docs: Vec<(String, String)> = Vec::new();
+    for entry in std::fs::read_dir(root.join(".taskproxy/pages")).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "md") {
+            continue;
+        }
+        let (Some(id), Ok(text)) = (path.file_stem().map(|s| s.to_string_lossy().to_string()), std::fs::read_to_string(&path)) else { continue };
+        let lower = text.to_lowercase();
+        let named = lower.contains(&folder.to_lowercase()) || (last.chars().count() >= 3 && holds_word(&lower, &last)) || (name.contains(' ') && holds_word(&lower, &name.to_lowercase()));
+        if named {
+            docs.push((format!("/{id}"), super::page_format::parse(&text).title));
+        }
+    }
+    docs.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+    Ok(json!({ "name": name, "scripts": scripts, "docs": docs.into_iter().map(|(route, title)| json!({ "route": route, "title": title })).collect::<Vec<_>>() }))
+}
+
+/// What a part with code folder `folder` probably has (`suggest_for_folder`), in the open project.
+pub fn parts_suggest(app: &AppCtx, folder: String) -> Result<Value, String> {
+    let root = super::logs::root(app)?;
+    suggest_for_folder(&root, &folder)
+}
+
+// ---- The AI Guide: suggesting the project's parts ----
+
+/// The project's folders among `files`, at most three deep, each with how many files are under it.
+fn folders_of(files: &[String]) -> Vec<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for file in files.iter().filter(|f| !f.starts_with(".taskproxy/") && !f.starts_with(".github/")) {
+        let parts: Vec<&str> = file.split('/').collect();
+        for depth in 1..parts.len().min(4) {
+            *counts.entry(parts[..depth].join("/")).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+/// Whether a file probably says the project's routes or screens (`routes.ts`, `urls.py`, a controller).
+fn says_routes(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    name.contains("route") || name == "urls.py" || name == "app.razor" || lower.contains("controller")
+}
+
+/// The project's pages: their route and title.
+fn pages_of(root: &Path) -> Vec<(String, String)> {
+    let mut pages: Vec<(String, String)> = std::fs::read_dir(root.join(".taskproxy/pages"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+        .filter_map(|e| {
+            let id = e.path().file_stem()?.to_string_lossy().to_string();
+            let text = std::fs::read_to_string(e.path()).ok()?;
+            Some((format!("/{id}"), super::page_format::parse(&text).title))
+        })
+        .collect();
+    pages.sort();
+    pages
+}
+
+/// What AI is sent about the project's parts, read from `root` (`files` its files), every one of `secrets` masked:
+/// its folders, files that route, its pages, its logs' sources and formats, its scripts, and the parts listed now.
+pub fn guide_context(root: &Path, files: &[String], secrets: &[String]) -> String {
+    use super::ai_guide::{cut, read_cut};
+    let mut text = String::from("### The project's folders, with how many files each holds\n\n");
+    for (folder, count) in folders_of(files).into_iter().take(200) {
+        text.push_str(&format!("- {folder} ({count})\n"));
+    }
+    let routes: Vec<&String> = files.iter().filter(|f| says_routes(f)).take(60).collect();
+    if !routes.is_empty() {
+        text.push_str(&format!("\n### Files that route or control screens\n\n{}\n", routes.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")));
+        for path in routes.iter().filter(|f| f.to_lowercase().contains("route")).take(6) {
+            if let Some(read) = read_cut(root, path, 1_500, secrets) {
+                text.push_str(&format!("\n### File: {path}\n\n{read}\n"));
+            }
+        }
+    }
+    let pages = pages_of(root);
+    text.push_str(&format!("\n### The project's pages (route: title)\n\n{}\n", if pages.is_empty() { String::from("None.") } else { pages.iter().take(150).map(|(r, t)| format!("- {r}: {t}")).collect::<Vec<_>>().join("\n") }));
+    for path in [".taskproxy/logs/sources.json", ".taskproxy/logs/formats.json"] {
+        if let Some(read) = read_cut(root, path, 1_500, secrets) {
+            text.push_str(&format!("\n### The project's log {}: {path}\n\n{read}\n", if path.ends_with("sources.json") { "sources" } else { "formats (their fields)" }));
+        }
+    }
+    let scripts = super::ai_guide::scripts_in(files);
+    text.push_str(&format!("\n### The project's PowerShell scripts\n\n{}\n", if scripts.is_empty() { String::from("None.") } else { scripts.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n") }));
+    let listed: Vec<String> = std::fs::read_to_string(root.join(PARTS_FILE)).ok().and_then(|t| serde_json::from_str::<Parts>(&t).ok()).unwrap_or_default().parts.iter().map(|p| format!("- {} ({}): {}", p.name, p.id, p.code.join(", "))).collect();
+    text.push_str(&format!("\n### The parts listed now in {PARTS_FILE}\n\n{}\n", if listed.is_empty() { String::from("None.") } else { listed.join("\n") }));
+    cut(&text, super::ai_guide::MOST_CONTEXT)
+}
+
+/// What AI is asked for the project's parts.
+pub fn guide_request() -> String {
+    format!(
+        r#"Propose the project's parts for Task Proxy's Parts page ({PARTS_FILE}): its apps, forms, screens, services or modules, each one thing a developer looks into as a whole, from the project's folders and files above.
+
+Reply with only a JSON array. Each item is one part:
+{{"id": "checkout", "name": "Checkout", "group": "Apps", "description": "one line of what it is", "code": ["site/checkout"], "docs": ["/<a page's route from the list above>"], "logs": "a search of its entries in the logs, such as app:checkout", "scripts": ["a .ps1 listed above"], "reason": "one line saying why"}}
+- "code": its folders or files, or patterns such as site/forms/contact*, by their paths above. Every part has code.
+- "docs", "scripts" and "logs" only when the lists above show them; "logs" only from the log formats' fields.
+Keep the parts listed now while the files still show them."#
+    )
+}
+
+/// One part of AI's answer as one that can be saved: its code paths in the project (there, or a pattern), its docs
+/// the project's pages, its scripts the project's. None when it can't be one.
+pub fn guide_part(root: &Path, item: &Value, pages: &[String], scripts: &[String]) -> Option<super::ai_guide::Suggested> {
+    use super::ai_guide::{MOST_REASON, one_line, project_path, script_named, slug, text_of, texts_of};
+    let name = one_line(&text_of(item, "name"), 60);
+    let code: Vec<String> = texts_of(item, "code").iter().filter_map(|c| project_path(c)).filter(|c| c.contains('*') || root.join(c).exists()).take(10).collect();
+    if name.is_empty() || code.is_empty() {
+        return None;
+    }
+    let id = slug(&text_of(item, "id"));
+    let part = Part {
+        id: if id.is_empty() { slug(&name) } else { id },
+        name,
+        group: one_line(&text_of(item, "group"), 40),
+        description: one_line(&text_of(item, "description"), 300),
+        code,
+        logs: one_line(&text_of(item, "logs"), 120),
+        docs: texts_of(item, "docs").into_iter().map(|d| if d.starts_with('/') { d } else { format!("/{d}") }).filter(|d| pages.contains(d)).collect(),
+        tickets: Vec::new(),
+        scripts: texts_of(item, "scripts").iter().filter_map(|s| script_named(scripts, s)).collect(),
+        ticket_search: String::new(),
+    };
+    if part.id.is_empty() {
+        return None;
+    }
+    Some(super::ai_guide::Suggested { item: serde_json::to_value(&part).ok()?, reason: one_line(&text_of(item, "reason"), MOST_REASON) })
+}
+
+/// The parts in AI's answer, each read by `guide_part` and named once. None when the answer holds no list.
+pub fn guide_answer(root: &Path, answer: &str, pages: &[String], scripts: &[String]) -> Option<Vec<super::ai_guide::Suggested>> {
+    let items = super::ai_guide::json_list_in(answer, "parts")?;
+    let mut read: Vec<super::ai_guide::Suggested> = Vec::new();
+    for item in &items {
+        if let Some(s) = guide_part(root, item, pages, scripts)
+            && !read.iter().any(|r| r.item["id"] == s.item["id"])
+        {
+            read.push(s);
+        }
+    }
+    Some(read)
+}
+
+/// The AI Guide's Suggest the Project's Parts: the project's folders, routes, pages, logs and scripts (secrets masked)
+/// sent to AI, and its answer compared with the parts listed now. Only in a trusted project with the AI Guide on.
+/// Saves nothing: the window saves what's chosen with `parts_save`.
+pub async fn parts_guide(app: AppCtx) -> Result<super::ai_guide::Proposal, String> {
+    let root = super::ai_guide::ready(&app)?;
+    let current = parts_list(&app)?;
+    let secrets = super::secrets::known_values_now(&app);
+    let gather_root = root.clone();
+    let (context, scripts, pages) = crate::app::spawn_blocking(move || {
+        let files = super::ai_guide::files_in(&gather_root);
+        let pages: Vec<String> = pages_of(&gather_root).into_iter().map(|(route, _)| route).collect();
+        (guide_context(&gather_root, &files, &secrets), super::ai_guide::scripts_in(&files), pages)
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    let answer = super::ai_guide::write(&app, &guide_request(), &context).await?;
+    let suggested = guide_answer(&root, &answer, &pages, &scripts).ok_or_else(|| String::from(super::ai_guide::UNREAD))?;
+    let whole = serde_json::to_value(&current).map_err(|err| err.to_string())?;
+    Ok(super::ai_guide::compare(whole, "parts", suggested, super::ai_guide::same_named, |p| {
+        let code: Vec<&str> = p["code"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let group = p["group"].as_str().filter(|g| !g.is_empty()).map(|g| format!("{g}: ")).unwrap_or_default();
+        format!("{group}{}", code.join(", "))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,4 +458,69 @@ mod tests {
         assert_eq!(commits[0]["files"], json!(["site/forms/contact.cfm"]));
         assert_eq!(parts_commits(&app, String::from("contact"), Some(1)).unwrap().len(), 1);
     }
+
+    #[test]
+    fn a_folder_suggests_a_name_its_scripts_and_the_pages_naming_it() {
+        assert_eq!(name_for_folder("site/contact_form/"), "Contact Form");
+        assert_eq!(name_for_folder("apps/orderHistory"), "Order History");
+        assert_eq!(name_for_folder("shop"), "Shop");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (file, text) in [
+            ("site/checkout/pay.cfm", "x"),
+            ("site/checkout/tools/Reset.ps1", "x"),
+            ("scripts/Deploy.ps1", "x"),
+            (".taskproxy/pages/p1.md", "---\ntitle: \"Paying\"\n---\n\nThe checkout takes cards."),
+            (".taskproxy/pages/p2.md", "---\ntitle: \"Layout\"\n---\n\nSee site/checkout/pay.cfm."),
+            (".taskproxy/pages/p3.md", "---\ntitle: \"Other\"\n---\n\nThe checkouts list (not the word alone)."),
+        ] {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        let got = suggest_for_folder(root, "site/checkout").unwrap();
+        assert_eq!(got["name"], "Checkout");
+        assert_eq!(got["scripts"], json!(["site/checkout/tools/Reset.ps1"]));
+        assert_eq!(got["docs"], json!([{ "route": "/p2", "title": "Layout" }, { "route": "/p1", "title": "Paying" }]));
+        assert!(suggest_for_folder(root, "../elsewhere").is_err());
+        assert!(suggest_for_folder(root, "site/checkout/pay.cfm").is_err(), "only folders");
+    }
+    #[test]
+    fn the_guides_context_lists_folders_routes_pages_and_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let w = super::super::ai_guide::tests::write_file;
+        w(root, "site/checkout/pay.cfm", "x");
+        w(root, "site/checkout/cart.cfm", "x");
+        w(root, "src/app.routes.ts", "{ path: 'checkout' } token hunter2-very-secret");
+        w(root, ".taskproxy/pages/p1.md", "---\ntitle: \"Paying\"\n---\n\nText.");
+        w(root, ".taskproxy/logs/formats.json", r#"[{ "id": "app", "columns": ["time", "app", "form"] }]"#);
+        w(root, "scripts/Reset.ps1", "x");
+        let files = super::super::ai_guide::files_in(root);
+        let context = guide_context(root, &files, &[String::from("hunter2-very-secret")]);
+        assert!(context.contains("- site/checkout (2)") && context.contains("- src/app.routes.ts") && context.contains("path: 'checkout'"), "{context}");
+        assert!(context.contains("- /p1: Paying") && context.contains("\"form\"") && context.contains("- scripts/Reset.ps1") && !context.contains("hunter2"), "{context}");
+    }
+
+    #[test]
+    fn the_guides_answer_is_read_as_parts_that_can_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        super::super::ai_guide::tests::write_file(root, "site/checkout/pay.cfm", "x");
+        let pages = vec![String::from("/p1")];
+        let scripts = vec![String::from("scripts/Reset.ps1")];
+        let answer = r#"{"parts": [
+            { "name": "Checkout", "group": "Apps", "code": ["./site/checkout/", "../elsewhere", "site/forms/contact*"], "docs": ["p1", "/invented"], "scripts": ["scripts/reset.ps1", "x.ps1"], "logs": "app:checkout", "reason": "its own folder" },
+            { "name": "Nothing", "code": ["missing/folder"] },
+            { "name": "", "code": ["site"] }
+        ]}"#;
+        let read = guide_answer(root, answer, &pages, &scripts).unwrap();
+        assert_eq!(read.len(), 1);
+        let part: Part = serde_json::from_value(read[0].item.clone()).unwrap();
+        assert_eq!(part, Part { id: String::from("checkout"), name: String::from("Checkout"), group: String::from("Apps"), code: vec![String::from("site/checkout"), String::from("site/forms/contact*")], docs: vec![String::from("/p1")], scripts: vec![String::from("scripts/Reset.ps1")], logs: String::from("app:checkout"), ..Default::default() });
+        // Saved as Parts saves it
+        let app = project(dir.path());
+        parts_save(&app, Parts { parts: vec![part] }).unwrap();
+        assert_eq!(guide_answer(root, "I can't tell.", &pages, &scripts), None);
+    }
+
 }

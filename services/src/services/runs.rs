@@ -26,7 +26,7 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 const STOP_POLL: Duration = Duration::from_millis(100);
 const LIVE: &str = "live";
 pub(crate) const ALREADY_RUNNING: &str =
-    "Script is already running. You can manage it in the Terminal Manager.";
+    "Script is already running. You can manage it in Terminals.";
 
 #[derive(Clone, Copy, Serialize, Debug, PartialEq, Eq)]
 pub(crate) enum RunStatus {
@@ -53,7 +53,7 @@ pub(crate) struct RunInfo {
     pub ended_at: Option<u64>,
     pub is_page_script: bool,
     pub is_live: bool,
-    /// What the Terminal Manager shows. Page scripts send a copy with their filled-in values masked.
+    /// What Terminals shows. Page scripts send a copy with their filled-in values masked.
     pub script: String,
     pub args: Vec<String>,
     /// Whether it runs in a pseudo-terminal, so it takes input and Ctrl+C.
@@ -733,6 +733,10 @@ async fn launch(
     request: &RunRequest,
     info: RunInfo,
 ) -> Result<RunInfo, String> {
+    // What a project's script file needs that's missing here, said before it starts (however it was started)
+    if !request.content_only && is_project_file(Path::new(&target.project_path), &request.terminal_id) {
+        crate::services::setup_checks::say_missing(app, target, &request.terminal_id, info.run).await;
+    }
     let processes = app.state::<TerminalManager>().processes.clone();
     // The script's key for the script API, so it can open terminals here rather than in windows of their own.
     let key = script_api::new_key();
@@ -761,6 +765,13 @@ async fn launch(
             Ok(done.unwrap_or(info))
         }
         Ok(started) => {
+            // Stopped while it was starting (the run is listed as running before its process is): `stop` found no
+            // process to end then, so it's ended now that there is one (2026-12-09: a service stopped as it started
+            // ran on for good)
+            let stopped = runs.lock()?.info(&target.project_id, &info.id).is_some_and(|now| now.run == info.run && now.stopped);
+            if stopped {
+                force(&processes, &script_key(&target.project_id, &info.id)).await;
+            }
             let updated = runs.lock()?.set_interactive(
                 &target.project_id,
                 &info.id,
@@ -865,16 +876,19 @@ pub(crate) fn require_trusted_file(
     target: &RunTarget,
     terminal_id: &str,
 ) -> Result<(), String> {
-    let root = PathBuf::from(&target.project_path);
-    let is_file = terminal_id != "live"
-        && safe_relative_path(terminal_id).is_ok_and(|relative| {
-            let file = root.join(relative);
-            file.is_file() && ensure_inside_root(&root, &file).is_ok()
-        });
-    if is_file {
+    if is_project_file(Path::new(&target.project_path), terminal_id) {
         require_trusted(app, target)?;
     }
     Ok(())
+}
+
+/// Whether a terminal named `terminal_id` runs one of the project's own script files (its name a path of one).
+pub(crate) fn is_project_file(root: &Path, terminal_id: &str) -> bool {
+    terminal_id != "live"
+        && safe_relative_path(terminal_id).is_ok_and(|relative| {
+            let file = root.join(relative);
+            file.is_file() && ensure_inside_root(root, &file).is_ok()
+        })
 }
 
 /// Refuses to run anything from a project that isn't trusted.
@@ -1147,6 +1161,44 @@ pub(crate) fn remove_finished_page_scripts(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// A run stopped while it's starting (listed as running, its process not yet there) ends once its process is,
+    /// rather than running on with nothing left to stop it (2026-12-09: a service stopped as it started ran for good,
+    /// and the test that stopped it never ended).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_stopped_while_it_starts_ends_once_its_process_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let played = crate::os::play(&app);
+        played.pwsh(|call| {
+            call.wait_until_ended();
+            0
+        });
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let target = RunTarget { project_id: String::from("p"), project_path: project.to_string_lossy().into_owned(), project_name: String::from("Project") };
+        let request = RunRequest {
+            terminal_id: String::from("web"),
+            script_content: String::from("npm run dev"),
+            args: Vec::new(),
+            in_separate_window: false,
+            is_page_script: false,
+            display_script: None,
+            cols: Some(100),
+            rows: Some(20),
+            content_only: true,
+        };
+        let (info, ended) = {
+            let mut store = app.state::<Runs>().lock().unwrap();
+            let Begun::Started(info) = store.start(&target, &request, false, now_ms()).unwrap() else { panic!("started") };
+            let ended = store.wait(&target.project_id, &info.id, info.run);
+            (*info, ended)
+        };
+        // Stopped before its process is there, then the process starts
+        stop(&app, app.state(), app.state(), &target.project_id, &info.id).unwrap();
+        launch(&app, &target, &request, info).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), ended).await.expect("it ended").unwrap();
+    }
 
     const TEST_GRACE: Duration = Duration::from_millis(300);
 

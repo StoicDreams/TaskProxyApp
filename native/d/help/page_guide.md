@@ -1,240 +1,365 @@
-<webui-tabs theme="info" transition-timing="200">
-    <webui-button slot="tabs">Editing Pages</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        A page is a list of segments. Each one is a heading, a line break, or a **segment** of markdown, and the page is saved to `.taskproxy/pages` so it is committed with your project.
+---
+title: "Page Help"
+subtitle: ""
+---
 
-        - **Edit**: Click the pencil beside a segment. The editor opens on the left and the result updates on the right as you type.
-        - **Type**: Choose **segment**, a heading from **h1** to **h6**, or **line break** with the switch at the top. Text carries over when you change the type.
-        - **Revert**: Click the arrow below the pencil to put the segment back as the page is saved and close the editor. It is only on while the segment has changes, which a mark beside the segment shows.
-        - **Delete**: Click **Delete** in the editor. **Undo Delete** above the page puts it back where it was, and **Revert** in the top bar brings it back until the page is saved.
-        - **Add**: Click **Add** in the top bar to add a segment at the top, or in the bottom bar to add one at the end. **Add Below** in a segment's editor adds one right after it. A new segment opens ready to type in.
-        - **Move**: Click **Move Up** or **Move Down** in a segment's editor, drag a segment by its pencil, or focus the pencil and press {key:list.moveUp} or {key:list.moveDown}.
-        - **Duplicate, Split and Merge**: **Duplicate** adds a copy after the segment. **Split** cuts it in two where the caret is. **Merge Down** joins the next segment into it.
-        - **Segment menu**: Right-click a segment's pencil to add a segment above or below it, duplicate, move, merge or delete it without opening its editor.
-        - **Title**: Click the page title at the top of the window to change the title and subtitle.
-        - **Save**: Press {key:save}, or click **Save** in the top or bottom bar. It is only on while the page has changes. Closing a segment's editor does not save the page.
-        - **Unsaved changes**: Changes are kept until you save or revert them, even when you leave the page or close Task Proxy. Following a link away asks whether to save them first. **Revert** beside **Save** discards them all.
-        - **Write with AI**: With AI on for pages (Settings, **AI**), **Write with AI** in the top bar rewrites the whole page from what you ask, and the one in a segment's editor writes that segment. Check the draft, then save or revert it.
-        - **Export**: Choose **Export** in the top bar to save the page as a file, or copy it, as a PDF, a web page (HTML), Markdown without Task Proxy's components, the page's own Web UI Markdown file, or plain text. A copied PDF pastes as a file; copied HTML pastes formatted. Variables are exported as their `{NAME}`, never their values.
+<!-- tabs -->
+<!-- tab: Editing Pages -->
 
-        **Pictures and videos**
+A page is a list of segments. Each one is a heading, a line break, or a **segment** of markdown, and the page is saved to `.taskproxy/pages` so it is committed with your project.
 
-        - **Paste**: Copy a picture (a screenshot, or Copy Image in a browser) and press Ctrl+V (Cmd+V on a Mac) in a segment's editor. Files copied in a file manager paste the same way when it copies no text with them.
-        - **Drop**: Drag pictures, videos or other files from your file manager onto a segment. Dropped below every segment, they go into a new segment at the end.
-        - **Where they go**: Each file is copied into the project's `.taskproxy/media` folder, so it is committed with the page, under a safe name that never replaces another file. The segment gets `![name](../media/name.png)` where the caret is, or at its end: addresses are from the page's own file in `.taskproxy/pages`, so the page shows them in a repository too.
-        - **In the page**: A picture on a line of its own shows in the page. A video shows a play button and plays in the page: WebM, Matroska, MP4, MOV and IVF videos in VP8, VP9 or AV1, and H.264 or HEVC through the computer's own decoders (on Linux, FFmpeg's, so `ffmpeg` installed), with their sound. Other videos say so, with **Open in Files**. Other files become links. Click a picture to open it larger, or right-click it to copy it.
-        - **From the web**: `![name](https://...)` on a line of its own shows a picture, or plays a video, from a web address (https only, pictures up to 10 MB and videos up to 200 MB, kept in Task Proxy's data folder so they download once). Loading one tells its server your computer's address, so a project not trusted shows the address with **Load from the Web** instead; trusted projects load them. **Show Web Pictures** and **Hide Web Pictures** in the **Page** menu switch it for the project.
-        - **Size and posters**: Settings after the address set a picture's or video's largest width, and the picture a video shows until it plays: `![Chart](chart.png "width: 960")`, `![Demo](demo.mp4 "poster: demo.jpg")`. Without a poster, a picture of the same name ending `.jpg` beside the video is used when there is one.
-        - **Galleries**: Pictures and videos on lines next to each other, with no blank line between them, show as a gallery of thumbnails 200 points wide (or each one's `width`), each opened larger when clicked.
+- **Edit**: Click the pencil beside a segment. The editor opens on the left and the result updates on the right as you type.
+- **Type**: Choose **segment**, a heading from **h1** to **h6**, or **line break** with the switch at the top. Text carries over when you change the type.
+- **Revert**: Click the arrow below the pencil to put the segment back as the page is saved and close the editor. It is only on while the segment has changes, which a mark beside the segment shows.
+- **Delete**: Click **Delete** in the editor. **Undo Delete** above the page puts it back where it was, and **Revert** in the top bar brings it back until the page is saved.
+- **Add**: Click **Add** in the top bar to add a segment at the top, or in the bottom bar to add one at the end. **Add Below** in a segment's editor adds one right after it. A new segment opens ready to type in.
+- **Move**: Click **Move Up** or **Move Down** in a segment's editor, drag a segment by its pencil, or focus the pencil and press {key:list.moveUp} or {key:list.moveDown}.
+- **Duplicate, Split and Merge**: **Duplicate** adds a copy after the segment. **Split** cuts it in two where the caret is. **Merge Down** joins the next segment into it.
+- **Segment menu**: Right-click a segment's pencil to add a segment above or below it, duplicate, move, merge or delete it without opening its editor.
+- **Title**: Click the page title at the top of the window to change the title and subtitle.
+- **Save**: Press {key:save}, or click **Save** in the top or bottom bar. It is only on while the page has changes. Closing a segment's editor does not save the page.
+- **Unsaved changes**: Changes are kept until you save or revert them, even when you leave the page or close Task Proxy. Following a link away asks whether to save them first. **Revert** beside **Save** discards them all.
+- **Files changed since**: When a page names files of the project (in code, links or paths) that git shows changed after the page last did, a warning above the page names them. Edit and save what's no longer right (**Suggest an Edit** has AI read what changed in those files since the page last did, and draft the page's update to check and save, or revert), or click **It's Still Right**, which notes `checked:` with the day in the page's front matter: the page has changed after them, so the warning goes, and goes for the team once that's committed. A file that changes with every release (a `Cargo.toml` whose version is raised each time) brings it back after each one.
+- **Write with AI**: With AI on for pages (Settings, **AI**), **Write with AI** in the top bar rewrites the whole page from what you ask, and the one in a segment's editor writes that segment. Check the draft, then save or revert it.
+- **Export**: Choose **Export** in the top bar to save the page as a file, or copy it, as a PDF, a web page (HTML), Markdown without Task Proxy's components, the page's own Web UI Markdown file, or plain text. A copied PDF pastes as a file; copied HTML pastes formatted. Variables are exported as their `{NAME}`, never their values.
 
-        **Pages**
+**Pages side by side**
 
-        - **New Page**: Choose **New Page** from the **Page** menu in the top bar to add a page after this one, click **New Page** at the bottom of the navigation to add one at the end, or right-click a page or folder in the navigation.
-        - **Rename and delete**: The **Page** menu and a page's right-click menu in the navigation rename the page (its link and its title) or delete it. A deleted page's file goes to the system's trash, where it can be restored.
-        - **Move**: Right-click a page or folder in the navigation and choose **Move Up** or **Move Down**, or choose **Manage Navigation** to drag pages into and out of folders.
+- **Split**: Drag a page, a plugin's page or a screen from the navigation (or its icon at the bottom) onto the page area. Dropped near a pane's top, right, bottom or left edge, it opens in a new pane on that side; dropped in a pane's middle, it opens in a new tab there. Right-click a page in the navigation for **Open in a New Tab** or **Open to the Side**.
+- **Tabs**: With more than one pane, or more than one tab, each pane shows its tabs above its page. Click a tab to show its page, just as you left it. Drag a tab along its bar to reorder it, or onto another pane's edge or middle to move it there. Right-click a tab for **Close**, **Close Others**, **Split Right** and **Split Down**.
+- **Focus**: The pane you last clicked in has focus, outlined. The window's title is its page's title, and links in the navigation, **Search**, the **AI Guide**, **Help**, {key:save} and the page's variables all go with it.
+- **Opening pages once split**: While the page area has more than one pane, a page you open from the navigation, Search or the header opens in a new tab of the focused pane, next to the tab shown, rather than in its place. With one pane, it takes the place of the page shown. A link followed inside a page goes on in that page's own tab.
+- **One place each**: A page shows in one tab at a time. Going to one that's already open in a tab shows that tab, so a screen such as Files or the Git Controller is only ever in one pane.
+- **Sizing and closing**: Drag the line between two panes to size them, or click **Even Out Panes** (left of **Search** in the header, while the page area is split) to give every pane in a row the same width and every one in a column the same height. Closing a pane's last tab closes the pane. Closing a tab whose page has unsaved changes asks first, as leaving the page does.
+- **Kept**: The panes, their tabs and the pane with focus are kept for each project on this computer, and come back when you open it again.
 
-        Content that is not a heading or line break is kept in a segment. When a page opens, any loose content is wrapped in a segment that runs until the next heading, line break, or segment.
-        </webui-page-segment>
-    </webui-content>
+**Pictures and videos**
 
-    <webui-button slot="tabs">Markdown</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        Segments are written in markdown. Each line shows as a line of its own, as Web UI's pages show them; leave a blank line between paragraphs, lists, tables and code blocks.
+- **Paste**: Copy a picture (a screenshot, or Copy Image in a browser) and press Ctrl+V (Cmd+V on a Mac) in a segment's editor. Files copied in a file manager paste the same way when it copies no text with them.
+- **Drop**: Drag pictures, videos or other files from your file manager onto a segment. Dropped below every segment, they go into a new segment at the end.
+- **Where they go**: Each file is copied into the project's `.taskproxy/media` folder, so it is committed with the page, under a safe name that never replaces another file. The segment gets `![name](../media/name.png)` where the caret is, or at its end: addresses are from the page's own file in `.taskproxy/pages`, so the page shows them in a repository too.
+- **In the page**: A picture on a line of its own shows in the page. A video shows a play button and plays in the page: WebM, Matroska, MP4, MOV and IVF videos in VP8, VP9 or AV1, and H.264 or HEVC through the computer's own decoders (on Linux, FFmpeg's, so `ffmpeg` installed), with their sound. Other videos say so, with **Open in Files**. Other files become links. Click a picture to open it larger, or right-click it to copy it.
+- **From the web**: `![name](https://...)` on a line of its own shows a picture, or plays a video, from a web address (https only, pictures up to 10 MB and videos up to 200 MB, kept in Task Proxy's data folder so they download once). Loading one tells its server your computer's address, so a project not trusted shows the address with **Load from the Web** instead; trusted projects load them. **Show Web Pictures** and **Hide Web Pictures** in the **Page** menu switch it for the project. A `taskproxy-website` block waits the same way, with **Load Website**, which switches it on for the project too.
+- **Size and posters**: Settings after the address set a picture's or video's largest width, and the picture a video shows until it plays: `![Chart](chart.png "width: 960")`, `![Demo](demo.mp4 "poster: demo.jpg")`. Without a poster, a picture of the same name ending `.jpg` beside the video is used when there is one.
+- **Galleries**: Pictures and videos on lines next to each other, with no blank line between them, show as a gallery of thumbnails 200 points wide (or each one's `width`), each opened larger when clicked.
 
-        | Write | To get |
-        | --- | --- |
-        | `**bold**` or `__bold__` | **bold** |
-        | `*italic*` or `_italic_` | *italic* |
-        | `***both***` | ***both*** |
-        | `~~struck out~~` | ~~struck out~~ |
-        | `` `code` `` | `code` |
-        | `[Task Proxy](https://www.taskproxy.com)` | [Task Proxy](https://www.taskproxy.com) |
-        | `<https://www.taskproxy.com>` | <https://www.taskproxy.com> |
-        | `:rocket:` | :rocket: (an emoji, by name) |
-        | `\*not italic\*` | \*not italic\* |
-        | `line<br>break` | line<br>break |
+**Pages**
 
-        **Headings** start with one to six `#` and a space (the smallest shown here, so this help keeps its outline).
+- **New Page**: Choose **New Page** from the **Page** menu in the top bar to add a page after this one, click **New Page** at the bottom of the navigation to add one at the end, or right-click a page or folder in the navigation.
+- **Rename and delete**: The **Page** menu and a page's right-click menu in the navigation rename the page (its link and its title) or delete it. A deleted page's file goes to the system's trash, where it can be restored.
+- **Move**: Right-click a page or folder in the navigation and choose **Move Up** or **Move Down**, or choose **Manage Navigation** to drag pages into and out of folders.
 
-        ```md:Headings
-        # Page heading
-        ## Section
-        ### Subsection
-        ```
+Content that is not a heading or line break is kept in a segment. When a page opens, any loose content is wrapped in a segment that runs until the next heading, line break, or segment.
 
-        Shows as:
+<!-- tab: Markdown -->
 
-        ### Subsection
+Segments are written in markdown. Each line shows as a line of its own, as Web UI's pages show them; leave a blank line between paragraphs, lists, tables and code blocks.
 
-        **Lists** start with `-`, `*` or `+` for bullets, or a number and a period. Indent an item two spaces to nest it. `[ ]` and `[x]` after the bullet make a task, shown as a box.
+| Write | To get |
+| --- | --- |
+| `**bold**` or `__bold__` | **bold** |
+| `*italic*` or `_italic_` | *italic* |
+| `***both***` | ***both*** |
+| `~~struck out~~` | ~~struck out~~ |
+| `` `code` `` | `code` |
+| `[Task Proxy](https://www.taskproxy.com)` | [Task Proxy](https://www.taskproxy.com) |
+| `<https://www.taskproxy.com>` | <https://www.taskproxy.com> |
+| `:rocket:` | :rocket: (an emoji, by name) |
+| `\*not italic\*` | \*not italic\* |
+| `line<br>break` | line<br>break |
 
-        ```md:Lists
-        - Install the tools
-          - Node.js
-          - PowerShell
-        - [x] Clone the repo
-        - [ ] Build it
+**Headings** start with one to six `#` and a space (the smallest shown here, so this help keeps its outline).
 
-        1. Build
-        2. Test
-        3. Release
-        ```
+```md:Headings
+# Page heading
+## Section
+### Subsection
+```
 
-        Shows as:
+Shows as:
 
-        - Install the tools
-          - Node.js
-          - PowerShell
-        - [x] Clone the repo
-        - [ ] Build it
+### Subsection
 
-        1. Build
-        2. Test
-        3. Release
+**Lists** start with `-`, `*` or `+` for bullets, or a number and a period. Indent an item two spaces to nest it. `[ ]` and `[x]` after the bullet make a task, shown as a box.
 
-        **Quotes** start with `>`. A line of `---`, `***` or `___` draws a line across the segment.
+```md:Lists
+- Install the tools
+  - Node.js
+  - PowerShell
+- [x] Clone the repo
+- [ ] Build it
 
-        ```md:Quotes and lines
-        > Commit early, commit often.
+1. Build
+2. Test
+3. Release
+```
 
-        ---
-        ```
+Shows as:
 
-        Shows as:
+- Install the tools
+  - Node.js
+  - PowerShell
+- [x] Clone the repo
+- [ ] Build it
 
-        > Commit early, commit often.
+1. Build
+2. Test
+3. Release
 
-        ---
+**Quotes** start with `>`. A line of `---`, `***` or `___` draws a line across the segment.
 
-        **Callouts** are quotes whose first line is `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]`, as GitHub shows them.
+```md:Quotes and lines
+> Commit early, commit often.
 
-        ```md:Callouts
-        > [!WARNING]
-        > Pushing to main releases.
-        ```
+---
+```
 
-        Shows as:
+Shows as:
 
-        > [!WARNING]
-        > Pushing to main releases.
+> Commit early, commit often.
 
-        **Tables** use `|` between cells, with a line of dashes under the header. A colon in that line aligns its column: `:---` left, `:---:` centred, `---:` right.
+---
 
-        ```md:Tables
-        | Environment | Url | Servers |
-        | --- | --- | ---: |
-        | Dev | https://dev.example.com | 1 |
-        | Prod | https://example.com | 4 |
-        ```
+**Callouts** are quotes whose first line is `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]`, as GitHub shows them.
 
-        Shows as:
+```md:Callouts
+> [!WARNING]
+> Pushing to main releases.
+```
 
-        | Environment | Url | Servers |
-        | --- | --- | ---: |
-        | Dev | https://dev.example.com | 1 |
-        | Prod | https://example.com | 4 |
+Shows as:
 
-        **Code blocks** start and end with three backticks (or `~~~`). Name the language after the opening backticks to color the code, and add a colon and a title to name the block. Every code block has a copy button; PowerShell blocks run (see **Scripts & Variables**).
+> [!WARNING]
+> Pushing to main releases.
 
-        ````md:Code blocks
-        ```json:appsettings.json
-        { "logging": "debug" }
-        ```
-        ````
+**Tables** use `|` between cells, with a line of dashes under the header. A colon in that line aligns its column: `:---` left, `:---:` centred, `---:` right.
 
-        Shows as:
+```md:Tables
+| Environment | Url | Servers |
+| --- | --- | ---: |
+| Dev | https://dev.example.com | 1 |
+| Prod | https://example.com | 4 |
+```
 
-        ```json:appsettings.json
-        { "logging": "debug" }
-        ```
+Shows as:
 
-        **Pictures and videos** on a line of their own show in the page: `![Chart](../media/chart.png)`. See **Editing Pages** for pasting, sizes, posters and galleries. A picture inside a sentence shows its name.
+| Environment | Url | Servers |
+| --- | --- | ---: |
+| Dev | https://dev.example.com | 1 |
+| Prod | https://example.com | 4 |
 
-        **Comments** (`<!-- like this -->`) don't show, and other HTML tags show only the text inside them (see **HTML & Components**).
+**Code blocks** start and end with three backticks (or `~~~`). Name the language after the opening backticks to color the code, and add a colon and a title to name the block. Every code block has a copy button; PowerShell blocks run (see **Scripts & Variables**).
 
-        **Tabs** show parts of a segment one at a time. Each tab starts with a `<!-- tab: Name -->` line, between `<!-- tabs -->` and `<!-- /tabs -->` (`<!-- tabs: side -->` puts the tabs down the side). A tab with `(os: windows)`, `(os: macos)` or `(os: linux)` after its name opens on that computer, and the tab you choose is kept for the page. Code in a tab runs as any other.
+````md:Code blocks
+```json:appsettings.json
+{ "logging": "debug" }
+```
+````
 
-        Tabs, inputs and included files show in pages, so their examples here are code only.
+Shows as:
 
-        ```md:Tabs
-        <!-- tabs -->
-        <!-- tab: Windows (os: windows) -->
-        Install with winget.
-        <!-- tab: Linux (os: linux) -->
-        Install with your package manager.
-        <!-- /tabs -->
-        ```
+```json:appsettings.json
+{ "logging": "debug" }
+```
 
-        **Including another file** shows a markdown file's content in its place, so shared steps are written once: a file of the project (from the page's own file, as `../../docs/steps.md`), or one of Web UI's documents at `https://cdn.myfi.ws/d/`.
+**Pictures and videos** on a line of their own show in the page: `![Chart](../media/chart.png)`. See **Editing Pages** for pasting, sizes, posters and galleries. A picture inside a sentence shows its name.
 
-        ~~~md:Including a file
-        ```taskproxy-include
-        src: ../../docs/steps.md
-        ```
-        ~~~
-        </webui-page-segment>
-    </webui-content>
+**Comments** (`<!-- like this -->`) don't show, except those that make tabs (below) and layout components (see **Layout**). Other HTML tags show only the text inside them (see **HTML & Components**).
 
-    <webui-button slot="tabs">Scripts & Variables</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        A code block in `powershell`, `pwsh`, `ps1` or `ps` gets a run button. Scripts run in your project's folder, and their output shows in Terminals. The first time you run a project's scripts, Task Proxy asks whether you trust the project.
+**Tabs** show parts of a segment one at a time. Each tab starts with a `<!-- tab: Name -->` line, between `<!-- tabs -->` and `<!-- /tabs -->` (`<!-- tabs: side -->` puts the tabs down the side). A tab with `(os: windows)`, `(os: macos)` or `(os: linux)` after its name opens on that computer, and the tab you choose is kept for the page. Code in a tab runs as any other.
 
-        The run takes its name from the block's title (`pwsh:Install the tools`), or else from the line just above the block.
+```md:Tabs
+<!-- tabs -->
+<!-- tab: Windows (os: windows) -->
+Install with winget.
+<!-- tab: Linux (os: linux) -->
+Install with your package manager.
+<!-- /tabs -->
+```
 
-        ````md:A step with a script
-        Install the tools
+Shows as:
 
-        ```pwsh
-        npm install
-        ```
-        ````
+<!-- tabs -->
+<!-- tab: Windows (os: windows) -->
+Install with winget.
+<!-- tab: Linux (os: linux) -->
+Install with your package manager.
+<!-- /tabs -->
 
-        **Variables in scripts**: Give a variable a default with `$Name = 'value'`. When a variable named `Name` has a value in the Page, Project, or Global scope, Task Proxy puts that value in its place before the script runs. The code block shows the value it will use, with values longer than six characters partly hidden.
+Inputs and included files work only in a project's pages, so their examples here are code only.
 
-        ```pwsh:Variables in a script
-        $Branch = 'main'
-        $DeployUrl = 'https://dev.example.com'
-        git checkout $Branch
-        ```
+**Including another file** shows a markdown file's content in its place, so shared steps are written once: a file of the project (from the page's own file, as `../../docs/steps.md`), or one of Web UI's documents at `https://cdn.myfi.ws/d/`.
 
-        **Variables in text**: Write a variable's name in capitals with underscores, inside curly braces, to show its value in the page. For example, `{MY_VARIABLE}` shows the value of `my_variable`.
+~~~md:Including a file
+```taskproxy-include
+src: ../../docs/steps.md
+```
+~~~
 
-        **Asking for values**: An input sets a Page variable where the page uses it, so a page reads as steps: fill this in, then run that. Text typed into this input replaces the default in `$Version = '1.0.0'`. `kind` is `text` (the default), `message` (several lines), `choice` with `options: a, b, c`, or `file` with `filter: *.ps1` (a file of the project). The **Variables** tool shows the value under **Page**.
+<!-- tab: Layout -->
 
-        ~~~md:An input for a script
-        ```taskproxy-input
-        variable: Version
-        label: Version
-        kind: text
-        ```
-        ~~~
+Layout components arrange a segment's content, written as comments on lines of their own, as tabs are. Anything can go inside them: text, code that runs, pictures, inputs, tabs, and other components. Each ends with its own closing line.
 
-        Use the **Variables** tool to manage Project and Global variables, and environments for different sets of values.
-        </webui-page-segment>
-    </webui-content>
+**Split**: two panes side by side, the bar between them dragged to share the room, as Terminals' Script and Terminal. Where the page is too narrow for both, one shows with a strip at its side named for the other: click it to switch. Each pane starts with `<!-- pane: Name -->`, and scrolls when its content is taller than the split.
 
-    <webui-button slot="tabs">HTML & Components</webui-button>
-    <webui-content slot="content" nodetach>
-        <webui-page-segment>
-        Pages can come from any project you open, so Task Proxy never runs what a page holds: no scripts, styles, frames or events. These Web UI elements show as they do on the web, with markdown inside them (leave a blank line between an element's tags and the markdown in it):
+```md:A split
+<!-- split -->
+<!-- pane: Steps -->
+1. Build.
+2. Deploy.
+<!-- pane: Notes -->
+Deploys go out at night.
+<!-- /split -->
+```
 
-        - `<webui-alert variant="warning">`: a message in its colour (`info`, `success`, `warning` or `danger`).
-        - `<webui-quote theme="primary">`: a quote beside a bar of its colour.
-        - `<webui-tabs>`: tabs, each a `<webui-button slot="tabs">` naming it and the `<webui-content slot="content">` after it.
-        - `<webui-content src="...">`: one of Web UI's shared documents, read in its place.
+Shows as:
 
-        ```html:A message holding markdown
-        <webui-alert variant="warning">
+<!-- split -->
+<!-- pane: Steps -->
+1. Build.
+2. Deploy.
+<!-- pane: Notes -->
+Deploys go out at night.
+<!-- /split -->
 
-        Run **Build** before **Release**.
+Options go after `split:`, separated by commas: `vertical` puts one pane above the other, `single` shows one pane at a time always, a share such as `30%` sets the first pane's size, and a height such as `400px` fixes the split's height (otherwise it fits the taller pane, up to 600 points). For example `<!-- split: vertical, 30% -->`.
 
-        </webui-alert>
-        ```
+**Columns**: side by side, as many as fit, the rest wrapping below on a narrow page. Each column after the first starts with `<!-- column -->`; `<!-- columns: 2 -->` puts at most two side by side.
 
-        Any other tag shows only the text inside it, `<br>` a line break and `<img>` its `alt` text. Web UI's other components (inputs, buttons, data tables) aren't drawn by Task Proxy; use markdown, a `taskproxy-input` block for a value, and a PowerShell block for an action.
-        </webui-page-segment>
-    </webui-content>
-</webui-tabs>
+```md:Columns
+<!-- columns: 3 -->
+**Build**: compile and test.
+<!-- column -->
+**Stage**: deploy to staging.
+<!-- column -->
+**Release**: deploy to production.
+<!-- /columns -->
+```
+
+Shows as:
+
+<!-- columns: 3 -->
+**Build**: compile and test.
+<!-- column -->
+**Stage**: deploy to staging.
+<!-- column -->
+**Release**: deploy to production.
+<!-- /columns -->
+
+**Details**: a section hidden until its title is clicked, for what most readers can skip. `(open)` after the title shows it open at first.
+
+```md:Details
+<!-- details: Troubleshooting -->
+If the build fails, clear the cache first.
+<!-- /details -->
+```
+
+Shows as:
+
+<!-- details: Troubleshooting -->
+If the build fails, clear the cache first.
+<!-- /details -->
+
+**Card**: a panel with a heading, to set a part apart. `(icon: name)` after the title adds one of Web UI's icons beside it, such as `rocket`, `bell` or `gear`.
+
+```md:A card
+<!-- card: Before You Deploy (icon: rocket) -->
+Check the pipeline is green.
+<!-- /card -->
+```
+
+Shows as:
+
+<!-- card: Before You Deploy (icon: rocket) -->
+Check the pipeline is green.
+<!-- /card -->
+
+> [!TIP]
+> Components nest: a split's pane can hold columns, a card can hold tabs. Close each one with its own line, innermost first. A component that isn't closed takes the rest of the segment.
+
+<!-- tab: Scripts & Variables -->
+
+A code block in `powershell`, `pwsh`, `ps1` or `ps` gets a run button. Scripts run in your project's folder, and their output shows in Terminals. The first time you run a project's scripts, Task Proxy asks whether you trust the project.
+
+The run takes its name from the block's title (`pwsh:Install the tools`), or else from the line just above the block.
+
+````md:A step with a script
+Install the tools
+
+```pwsh
+npm install
+```
+````
+
+**Variables in scripts**: Give a variable a default with `$Name = 'value'`. When a variable named `Name` has a value in the Page, Project, or Global scope, Task Proxy puts that value in its place before the script runs. The code block shows the value it will use, with values longer than six characters partly hidden.
+
+```pwsh:Variables in a script
+$Branch = 'main'
+$DeployUrl = 'https://dev.example.com'
+git checkout $Branch
+```
+
+**Variables in text**: Write a variable's name in capitals with underscores, inside curly braces, to show its value in the page. For example, `{MY_VARIABLE}` shows the value of `my_variable`.
+
+**Asking for values**: An input sets a Page variable where the page uses it, so a page reads as steps: fill this in, then run that. Text typed into this input replaces the default in `$Version = '1.0.0'`. `kind` is `text` (the default), `message` (several lines), `choice` with `options: a, b, c`, or `file` with `filter: *.ps1` (a file of the project, chosen from those the filter finds, with a field to narrow them when there are many; the one chosen shows as a chip, removed with its ×). The **Variables** tool shows the value under **Page**.
+
+~~~md:An input for a script
+```taskproxy-input
+variable: Version
+label: Version
+kind: text
+```
+~~~
+
+**Requests**: A `taskproxy-request` block calls a web API from the page. Write the method and address, then headers a line each, then a blank line and the body. `{NAME}` is filled from the Page, Project or Global variable of that name (`{API_URL}` finds `apiUrl` too), so the active environment chooses Dev or Prod. The block shows the request as it'll be sent, with secrets partly hidden; **Send Request** sends it from this computer and shows the answer under it: its status, time and size, its headers, and its body: JSON as a tree that folds (**Tree**, or **Raw** as it came), a picture shown. The last answer of each block is kept with the project on this computer (the newest 40, long bodies cut), so it's there after a restart until it's sent again. `@save NAME = where` lines before the request keep a value from the answer as a Page variable for the next request or script: a JSON path such as `data.items[0].id`, or `header:Location`. A block can also be a `curl` command pasted as it is (from a browser's developer tools, say), and **Copy as curl** and **Copy as PowerShell** copy a block for sharing, its secrets as hidden as shown. Requests are sent only in a trusted project, as scripts run. To start from an API's description, the page bar's **Import**, then **API Description**, lists the project's OpenAPI and Swagger files (JSON or YAML): importing one adds a segment for each operation, with its summary and a request block (the first server's address, required query parameters and headers as `{name}`s, and a JSON body from its example or schema).
+
+**Database queries**: A `taskproxy-query` block runs SQL on one of the project's databases, set up on the **Databases** screen (SQL Server, PostgreSQL, MySQL, SQLite or SurrealDB, a place for each environment, passwords from variables). Its first lines may say `@connection Orders`, `@rows 500` and `@timeout 60`. Write `{NAME}` without quotes for a page, project or global value: it's sent as a parameter, never pasted into the SQL. **Run Query** shows the results as tables that sort by any column, with **Copy as CSV** and **Export CSV**; **Tables** lists the tables and columns, and **Write with AI** drafts the query from a question. A read can't change anything; a query that changes data asks first, and in a protected environment asks for the environment's name. See the Databases screen's help.
+
+~~~md:A request that keeps a token
+```taskproxy-request:Sign in
+@save TOKEN = data.token
+POST {API_URL}/login
+Content-Type: application/json
+
+{ "user": "{USER}" }
+```
+~~~
+
+**Stale pages**: A page that names files of the project (as `scripts/deploy.ps1`) changed in git since the page last was shows a note saying which, so you can check it's still right.
+
+**Runbooks**: Add `runbook: "true"` to a page's front matter to make it a runbook: **Start Runbook** in its bar walks through it a step (segment) at a time, with Done and notes for each, and keeps the run as a record. See the Runbooks screen's help.
+
+**Who to tell**: A `taskproxy-tell` block names who to tell and how, with the message to send, `{PLACEHOLDERS}` filled from the page's values:
+
+~~~md:Telling the team
+```taskproxy-tell
+who: #deploys
+how: channel
+message: Version {VERSION} is out on production.
+```
+~~~
+
+`how` is `channel` (the project's channel, from Settings' Team Notifications, secrets masked), `email` (with `to:` the address: opens your mail app with the message), or `copy`. The message shows drafted, to edit before **Send to the Channel**, **Write the Email** or **Copy the Message**; **Draft Again** goes back to the draft. In a runbook's run, the step notes who was told and when.
+
+Use the **Variables** tool to manage Project and Global variables, and environments for different sets of values.
+
+<!-- tab: HTML & Components -->
+
+Pages can come from any project you open, so Task Proxy never runs what a page holds: no scripts, styles, frames or events. These Web UI elements show as they do on the web, with markdown inside them (leave a blank line between an element's tags and the markdown in it):
+
+- `<webui-alert variant="warning">`: a message in its colour (`info`, `success`, `warning` or `danger`).
+- `<webui-quote theme="primary">`: a quote beside a bar of its colour.
+- `<webui-tabs>`: tabs, each a `<webui-button slot="tabs">` naming it and the `<webui-content slot="content">` after it.
+- `<webui-content src="...">`: one of Web UI's shared documents, read in its place.
+
+```html:A message holding markdown
+<webui-alert variant="warning">
+
+Run **Build** before **Release**.
+
+</webui-alert>
+```
+
+Any other tag shows only the text inside it, `<br>` a line break and `<img>` its `alt` text. Web UI's other components (inputs, buttons, data tables) aren't drawn by Task Proxy; use markdown, a `taskproxy-input` block for a value, and a PowerShell block for an action.
+
+<!-- /tabs -->

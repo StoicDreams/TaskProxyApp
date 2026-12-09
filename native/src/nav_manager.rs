@@ -113,6 +113,8 @@ pub struct NavManager {
     ask_delete: Option<At>,
     /// Pages deleted (their routes), whose files go to the system's trash when the navigation is saved.
     pub trash: Vec<String>,
+    /// The item last shown, so a new choice brings its pane forward when only one fits.
+    shown: Option<At>,
 }
 
 /// How tall a place to drop an item into a folder, or before or after it, is.
@@ -132,6 +134,7 @@ impl NavManager {
             dragging: None,
             ask_delete: None,
             trash: Vec::new(),
+            shown: None,
         }
     }
 
@@ -186,63 +189,82 @@ impl NavManager {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        use crate::widgets::Action;
         // (The keymap's actions, as bound now, for drawing on its own too)
         crate::keys::apply(ui, &self.app);
         self.load(false);
-        if self.project.is_none() {
-            ui.wrapped_label("Open a project to manage its navigation.");
+        let open = self.project.is_some();
+        let changed = open && self.changed();
+        // The title, then Revert, Add Folder, Add Page and Save (the primary action, last) at its right
+        let actions = [
+            Action::icon("Revert", "undo", "warning").enabled(changed),
+            Action::icon("Add Folder", "folder-plus", "secondary").enabled(open),
+            Action::icon("Add Page", "plus", "secondary").enabled(open),
+            Action::new("Save", "success").enabled(changed),
+        ];
+        let pressed = crate::layout::screen_header(ui, "Project Navigation", Some("The project's pages and folders, in the order the navigation shows them. Drag them, or move them with Alt+Up and Alt+Down."), &actions);
+        if !open {
+            crate::layout::empty_state(ui, "No project open", "Open a project to manage its navigation.", None);
             return;
         }
+        ui.tooltip(&pressed[0], if changed { "Put the navigation back as it was saved" } else { "No navigation changes to revert" });
+        ui.tooltip(&pressed[3], if changed { "Save all nav changes" } else { "No navigation changes to save" });
+        if pressed[0].clicked() {
+            self.load(true);
+        }
+        if pressed[1].clicked() {
+            self.nav.push(NavLink { name: String::new(), icon: String::from("diamond"), url: None, children: Vec::new() });
+            self.chosen = Some(vec![self.nav.len() - 1]);
+        }
+        if pressed[2].clicked() {
+            self.nav.push(NavLink { name: String::new(), icon: String::from("star"), url: Some(format!("/{}", taskproxy::shell_view::new_page_id())), children: Vec::new() });
+            self.chosen = Some(vec![self.nav.len() - 1]);
+        }
         // Ctrl+S (Cmd+S on macOS) saves, as Save does
-        if self.changed() && ui.action("save") {
+        if pressed[3].clicked() || (self.changed() && ui.action("save")) {
             self.save();
         }
         self.delete_ui(ui);
+        if self.changed() {
+            crate::widgets::alert(ui, "The navigation has changes not saved yet.", "warning", false);
+        }
         if let Some((text, variant)) = self.note.lock().ok().and_then(|n| n.clone())
             && crate::widgets::alert(ui, &text, variant, true)
             && let Ok(mut n) = self.note.lock()
         {
             *n = None;
         }
-        let area = Rect::from_min_max(ui.cursor(), ui.max_rect().max);
-        let left_w = 300.0_f32.min(area.width() * 0.4);
-        let left = Rect::from_min_size(area.min, vec2(left_w, area.height()));
-        let right = Rect::from_min_max(vec2(area.min.x + left_w + 12.0, area.min.y), area.max);
-        ui.reserve(area);
-        let mut l = ui.child_ui(left, fabric_ui::Direction::Vertical);
-        let changed = self.changed();
-        // Cancel at the column's left edge, Save at its right
-        let (cancel, save) = crate::widgets::action_row(&mut l, |ui| ui.add_enabled(changed, |ui| crate::widgets::button(ui, "Cancel", "warning")), &[crate::widgets::Action::new("Save", "success").enabled(changed)]);
-        l.tooltip(&cancel, if changed { "Reset all nav changes" } else { "No navigation changes to reset" });
-        l.tooltip(&save[0], if changed { "Save all nav changes" } else { "No navigation changes to save" });
-        if cancel.clicked() {
-            self.load(true);
-        }
-        if save[0].clicked() {
-            self.save();
-        }
-        self.dragging = l.drag_payload::<Dragged>().map(|d| d.0.clone());
-        let nav = self.nav.clone();
-        l.scroll_area("nav-preview", (left.height() - 120.0).max(120.0), |ui| self.items_ui(ui, &nav, &[], false));
-        // The bottom of the list takes an item dragged to the end of the navigation
-        if self.dragging.is_some() {
-            self.zone_ui(&mut l, "Navigation End", 0.0, Place { parent: Vec::new(), index: nav.len() });
-        } else {
-            l.allocate(vec2(left_w, ZONE_H));
-        }
-        l.horizontal(|ui| {
-            if ui.button("Add Folder").clicked() {
-                self.nav.push(NavLink { name: String::new(), icon: String::from("diamond"), url: None, children: Vec::new() });
-                self.chosen = Some(vec![self.nav.len() - 1]);
-            }
-            if ui.button("Add Page").clicked() {
-                self.nav.push(NavLink { name: String::new(), icon: String::from("star"), url: Some(format!("/{}", taskproxy::shell_view::new_page_id())), children: Vec::new() });
-                self.chosen = Some(vec![self.nav.len() - 1]);
-            }
-        });
-        drop(l);
-        let mut r = ui.child_ui(right, fabric_ui::Direction::Vertical);
-        self.detail_ui(&mut r);
+        // The navigation at the left, the item chosen at the right
+        let show = (self.chosen != self.shown).then(|| if self.chosen.is_some() { fabric_ui::widgets::SplitPane::Second } else { fabric_ui::widgets::SplitPane::First });
+        self.shown = self.chosen.clone();
+        let mut layout = crate::layout::ListDetail::new("Navigation and the item chosen", ("Navigation", "Item"));
+        layout.min = (240.0, 300.0);
+        layout.share = 0.36;
+        // (Both panes change the manager, one after the other)
+        let me = std::cell::RefCell::new(self);
+        crate::layout::list_detail(
+            ui,
+            "nav-manager",
+            layout,
+            show,
+            |l| {
+                let this = &mut **me.borrow_mut();
+                this.dragging = l.drag_payload::<Dragged>().map(|d| d.0.clone());
+                let nav = this.nav.clone();
+                if nav.is_empty() {
+                    l.weak("No pages or folders yet. Add one with Add Page or Add Folder.");
+                }
+                let width = l.available_width();
+                l.scroll_area("nav-preview", (l.available_height() - ZONE_H - 8.0).max(120.0), |ui| this.items_ui(ui, &nav, &[], false));
+                // The bottom of the list takes an item dragged to the end of the navigation
+                if this.dragging.is_some() {
+                    this.zone_ui(l, "Navigation End", 0.0, Place { parent: Vec::new(), index: nav.len() });
+                } else {
+                    l.allocate(vec2(width, ZONE_H));
+                }
+            },
+            |r| me.borrow_mut().detail_ui(r),
+        );
     }
 
     /// The list of links and folders at `at`, each chosen when clicked, moved with Alt+Up and Alt+Down or dragged
@@ -347,29 +369,39 @@ impl NavManager {
         }
     }
 
-    /// Delete Page?, asked before a page leaves the navigation: only its link, or the page too (its file to the system's
-    /// trash when the navigation is saved).
+    /// Delete Page? or Delete Folder?, asked before an item leaves the navigation: a page's link only, or the page too
+    /// (its file to the system's trash when the navigation is saved); a folder with what's in it, the pages' files kept.
     fn delete_ui(&mut self, ui: &mut Ui) {
+        use crate::widgets::Action;
         let Some(at) = self.ask_delete.clone() else { return };
         let Some(item) = get(&self.nav, &at).cloned() else {
             self.ask_delete = None;
             return;
         };
-        let name = if item.name.is_empty() { String::from("this page") } else { item.name.clone() };
+        let page = item.url.is_some();
+        let name = match (item.name.is_empty(), page) {
+            (false, _) => item.name.clone(),
+            (true, true) => String::from("this page"),
+            (true, false) => String::from("this folder"),
+        };
         let mut open = true;
-        let (mut cancel, mut link_only, mut page) = (false, false, false);
-        ui.dialog(&mut open, "Delete Page?", |ui| {
-            ui.wrapped_label(&format!("Remove {name} from the navigation only, or delete the page too? A page deleted has its file moved to the system's trash when you save the navigation."));
-            let (c, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Remove Link Only", "secondary"), crate::widgets::Action::new("Delete Page", "danger")]);
-            cancel = c;
-            link_only = pressed[0].clicked();
-            page = pressed[1].clicked();
-        });
-        if cancel || !open {
+        let answer = if page {
+            crate::layout::DialogForm::new("Delete Page?", &[Action::new("Remove Link Only", "primary")])
+                .danger(Some(Action::icon("Delete Page", "trash", "danger")))
+                .width(520.0)
+                .show(ui, &mut open, |ui| {
+                    ui.wrapped_label(&format!("Remove {name} from the navigation only, or delete the page too? A page deleted has its file moved to the system's trash when you save the navigation."));
+                })
+        } else {
+            crate::layout::DialogForm::new("Delete Folder?", &[Action::new("Delete Folder", "danger")]).width(520.0).show(ui, &mut open, |ui| {
+                ui.wrapped_label(&format!("Remove {name} and the {} links in it from the navigation? Their pages' files are kept.", count(&item.children)));
+            })
+        };
+        if answer.cancelled {
             self.ask_delete = None;
-        } else if link_only || page {
+        } else if answer.pressed == Some(0) || answer.danger {
             self.ask_delete = None;
-            if page && let Some(url) = &item.url {
+            if answer.danger && let Some(url) = &item.url {
                 self.trash.push(url.clone());
             }
             remove(&mut self.nav, &at);
@@ -387,46 +419,41 @@ impl NavManager {
             self.chosen = None;
             return;
         };
-        ui.horizontal(|ui| {
-            ui.label(&match &item.url {
-                Some(url) => format!("Page {url}"),
-                None => String::from("Folder"),
-            });
-            let w = crate::widgets::buttons_width(ui, &["Delete"]);
-            ui.add_space((ui.available_width() - w).max(0.0));
-            let r = crate::widgets::button(ui, "Delete", "danger");
-            ui.tooltip(&r, "Delete current nav item");
-            if r.clicked() {
-                // A page asks whether its file goes too; a folder goes with what's in it
-                if item.url.is_some() {
-                    self.ask_delete = Some(at.clone());
-                } else {
-                    remove(&mut self.nav, &at);
-                    self.chosen = None;
-                }
-            }
-        });
-        if self.chosen.is_none() {
-            return;
-        }
+        let what = match &item.url {
+            Some(url) => format!("Page {url}"),
+            None => String::from("Folder"),
+        };
+        let title = if item.name.is_empty() { what.clone() } else { item.name.clone() };
+        crate::layout::section_header(ui, &title, &[]);
+        ui.weak(&what);
         let mut name = item.name.clone();
-        if ui.text_edit(&mut name, "Name").changed()
+        if crate::widgets::text_field_above(ui, "Name", &mut name, "Name", false).changed()
             && let Some(item) = get_mut(&mut self.nav, &at)
         {
             item.name = name;
         }
-        ui.add_enabled(false, |ui| {
-            let mut icon = item.icon.clone();
-            ui.text_edit(&mut icon, "Icon")
-        });
-        ui.scroll_area("nav-icon-search", f32::INFINITY, |ui| self.icons.ui(ui));
+        crate::layout::section(ui, "Icon", Some(&item.icon), |_| {});
+        let room = (ui.available_height() - crate::layout::SECTION_GAP - crate::widgets::button_height(ui) - 8.0).max(160.0);
+        ui.scroll_area("nav-icon-search", room, |ui| self.icons.ui(ui));
         if let Some(icon) = self.icons.piped()
             && icon != item.icon
             && let Some(item) = get_mut(&mut self.nav, &at)
         {
             item.icon = icon;
         }
+        // Delete, last and small, asked first
+        ui.add_space(crate::layout::SECTION_GAP);
+        let r = crate::widgets::small(ui, |ui| crate::widgets::icon_button(ui, "trash", "Delete", "danger"));
+        ui.tooltip(&r, if item.url.is_some() { "Delete this page from the navigation (asked first)" } else { "Delete this folder and what's in it from the navigation (asked first)" });
+        if r.clicked() {
+            self.ask_delete = Some(at.clone());
+        }
     }
+}
+
+/// How many links and folders `list` holds, at every depth.
+fn count(list: &[NavLink]) -> usize {
+    list.iter().map(|l| 1 + count(&l.children)).sum()
 }
 
 /// What follows the pointer while an item is dragged: its icon and name (ended with "…" past 240 points).
@@ -508,26 +535,29 @@ mod tests {
         (app, dir)
     }
 
-    /// Cancel at the left edge of the navigation's column and Save at its right.
+    /// The header holds Revert, Add Folder, Add Page and Save, in that order at the right of the title, Revert and
+    /// Save pressable only with changes, which a warning says are there.
     #[tokio::test(flavor = "multi_thread")]
-    async fn cancel_is_at_the_columns_left_and_save_at_its_right() {
+    async fn the_header_holds_the_actions_save_last_and_changes_are_said() {
         use fabric_ui::Harness;
         let (app, _dir) = project().await;
-        let mut manager = NavManager::new(app, Arc::new(|| {}));
-        let column = std::rc::Rc::new(std::cell::Cell::new(Rect::default()));
-        let seen = column.clone();
-        let mut h = Harness::new(move |ui| {
-            let (at, w) = (ui.cursor(), ui.available_width());
-            manager.ui(ui);
-            // (As the manager splits its area: the navigation's column 300 wide, or 40% when narrower)
-            seen.set(Rect::from_min_size(at, vec2(300.0_f32.min(w * 0.4), 1.0)));
-        });
+        let manager = std::rc::Rc::new(std::cell::RefCell::new(NavManager::new(app, Arc::new(|| {}))));
+        let drawn = manager.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         h.set_size(vec2(900.0, 800.0)).step();
         h.step();
-        let column = column.get();
-        let (cancel, save) = (h.get(Role::Button, "Cancel").rect, h.get(Role::Button, "Save").rect);
-        assert!((cancel.min.x - column.min.x).abs() < 0.5, "Cancel at the left: {cancel:?} in {column:?}");
-        assert!((save.max.x - column.max.x).abs() < 0.5, "Save at the right: {save:?} in {column:?}");
+        let title = h.get(Role::Heading, "Project Navigation").rect;
+        let order: Vec<Rect> = ["Revert", "Add Folder", "Add Page", "Save"].iter().map(|b| h.get(Role::Button, b).rect).collect();
+        assert!(order[0].min.x > title.max.x && order.windows(2).all(|w| w[0].max.x <= w[1].min.x), "in order at the title's right: {order:?}");
+        assert!(h.get(Role::Button, "Save").disabled && h.get(Role::Button, "Revert").disabled, "nothing to save");
+        assert!(!h.tree().dump().contains("The navigation has changes not saved yet."));
+        h.click(Role::Button, "Add Page").step();
+        h.step();
+        assert!(!h.get(Role::Button, "Save").disabled && !h.get(Role::Button, "Revert").disabled);
+        h.get_label("The navigation has changes not saved yet.");
+        h.click(Role::Button, "Revert").step();
+        h.step();
+        assert!(!manager.borrow().changed(), "put back");
     }
 
     /// While an item is dragged, each folder shows places to drop it before, at its start and end, and after it, and
@@ -613,8 +643,8 @@ mod tests {
         h.step();
         h.step();
         assert!(h.query(Role::Dialog, "Delete Page?").is_none());
-        // Cancel puts the navigation back, and forgets the file
-        h.click(Role::Button, "Cancel").step();
+        // Revert puts the navigation back, and forgets the file
+        h.click(Role::Button, "Revert").step();
         assert!(manager.borrow().trash.is_empty());
         manager.borrow_mut().nav = vec![link("C", Some("/c"), vec![])];
         h.step();

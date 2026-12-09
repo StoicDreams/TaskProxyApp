@@ -43,18 +43,18 @@ const REQUEST_IN_USE: &str = "Another AI request with this id is still running."
 /// What every request is told first: that it is helping in Task Proxy, how a project's `.taskproxy` folder is laid
 /// out, and how pages run their scripts, so drafts fit what Task Proxy does with them. Settings shows it as the
 /// built-in shared instructions.
-pub(crate) const TASK_PROXY_CONTEXT: &str = r#"You are helping a developer inside Task Proxy, a desktop app for working on software projects. Task Proxy keeps a project's documentation pages and scripts, runs scripts in its Terminal Manager, and shows the project's git changes, branches, and commits. What you write is a draft: the developer reviews and changes it in Task Proxy before anything is saved, committed, or run.
+pub(crate) const TASK_PROXY_CONTEXT: &str = r#"You are helping a developer inside Task Proxy, a desktop app for working on software projects. Task Proxy keeps a project's documentation pages and scripts, runs scripts in its Terminals panel, and shows the project's git changes, branches, and commits. What you write is a draft: the developer reviews and changes it in Task Proxy before anything is saved, committed, or run.
 
 Task Proxy's parts:
 - The project: a folder on the developer's computer. Its files that Task Proxy owns are in the project's .taskproxy folder, committed with the project: .taskproxy/pages/*.md (the pages), .taskproxy/Navigation.json (the pages' menu, a tree of folders and pages), .taskproxy/Variables.json (the names of variables; their values are kept by Task Proxy, never in the project), .taskproxy/scripts/*.ps1 (scripts saved for Task Proxy to run; any .ps1 file in the project can be run from Files), and .taskproxy/Project.json (the project's settings).
 - Pages: a page starts with <webui-data data-page-title="Title" data-page-subtitle="One line"></webui-data>. Its content is markdown. Each part is wrapped in <webui-page-segment> and </webui-page-segment> tags, with a heading such as ### Install Rust above it.
-- Run blocks: a fenced code block marked pwsh, powershell, or ps1 in a page gets a Run button. It runs as a PowerShell 7 script in the project's folder, in the Terminal Manager, where the developer watches the output and answers its prompts. Before it runs, a line such as $name = 'default' is given the value of the variable called name, from the page, the project, or the global variables. So steps belong in runnable blocks, not in text asking someone to copy a command into a terminal.
+- Run blocks: a fenced code block marked pwsh, powershell, or ps1 in a page gets a Run button. It runs as a PowerShell 7 script in the project's folder, in Terminals, where the developer watches the output and answers its prompts. Before it runs, a line such as $name = 'default' is given the value of the variable called name, from the page, the project, or the global variables. So steps belong in runnable blocks, not in text asking someone to copy a command into a terminal.
 - Each block runs as its own script. Anything one block changes, such as $env:PATH or a variable, is gone in the next, so a block that needs a tool another block installed must add that tool's folder to $env:PATH itself and check for the tool with Get-Command first. Start each block with $ErrorActionPreference = 'Stop', check $LASTEXITCODE after native commands, and use $IsMacOS, $IsWindows, and $IsLinux for platform differences.
 - Scripts on a commit: the Git Controller can run a script before every commit, such as a Publish script, and stop the commit if it fails. The project's own tools, such as cargo or npm, must be installed on the developer's computer for those scripts to run.
 
 Never put a secret, token, or password in a draft. Use a variable for it, so the value stays in Task Proxy."#;
 
-pub(crate) const INTEGRATIONS: [(&str, &str); 7] = [
+pub(crate) const INTEGRATIONS: [(&str, &str); 10] = [
     (
         "git",
         "You write git commit messages. From the changes below, write a commit message: a short first line that \
@@ -100,6 +100,29 @@ pub(crate) const INTEGRATIONS: [(&str, &str); 7] = [
          commits and changes. Follow the plugin's request with the text that comes with it. Reply with only what it \
          asks for.",
     ),
+    (
+        "tasks",
+        "You link a project's work items on its Tasks page. Each solution below answers at most one problem, which is \
+         described from the user's side. For each solution, choose the problem it answers from the problems listed, \
+         by its id, or null when none fits. Reply with only JSON: an object whose keys are the solutions' ids and \
+         whose values are problem ids or null.",
+    ),
+    (
+        "setup",
+        "You list what a developer's computer needs to work on a project, for Task Proxy's Setup page: tools with the \
+         versions the project states, variables, files, and ports. Read only the project's files you are given, and \
+         name only what they show. Reply with only JSON, as asked: never a command to run, and never a secret's value.",
+    ),
+    (
+        "ai-guide",
+        "You are Task Proxy's AI Guide. You help the developer use Task Proxy and set it up for their project: answer \
+         their questions about the screen they're on and the app as a whole, from that screen's help and what's given \
+         about the project, and, when asked, propose what to add to a screen (its services, parts, triggers or agents) \
+         from the project's files you are given, naming only what they show. Answer questions in short markdown, \
+         linking to Task Proxy's screens by their routes, such as [Setup](/setup). When asked for a proposal, reply \
+         with only JSON, as asked. Never write a secret's value, and never ask the developer to copy a command into a \
+         terminal: Task Proxy runs scripts itself, from pages' Run buttons, Terminals, and its screens.",
+    ),
 ];
 
 /// Where Settings turns AI on for plugins, said when a plugin asks while it's off.
@@ -117,7 +140,14 @@ pub(crate) async fn plugin_write(app: &AppCtx, plugin: &str, instructions: &str,
     if !crate::shell_view::ai_is_on(app, "plugins") {
         return Err(plugins_off(plugin));
     }
-    let chosen = crate::shell_view::ai_default_model(app, "plugins").map(|model| ModelChoice {
+    integration_write(app, "plugins", instructions, text).await
+}
+
+/// Writes for one of the app's own integrations from the services (`tasks` suggesting an imported solution's
+/// problem): with the instructions and model the user chose for it, as the window resolves them for its own drafts.
+/// The caller checks it's on.
+pub(crate) async fn integration_write(app: &AppCtx, integration: &str, instructions: &str, text: &str) -> Result<String, String> {
+    let chosen = crate::shell_view::ai_default_model(app, integration).map(|model| ModelChoice {
         provider: model["provider"].as_str().unwrap_or_default().to_string(),
         model: model["model"].as_str().unwrap_or_default().to_string(),
     });
@@ -127,14 +157,33 @@ pub(crate) async fn plugin_write(app: &AppCtx, plugin: &str, instructions: &str,
     })?;
     let request = WriteRequest {
         request_id: String::new(),
-        integration: String::from("plugins"),
+        integration: integration.to_string(),
         model,
-        instructions: crate::shell_view::ai_instructions_for(app, "plugins"),
+        instructions: crate::shell_view::ai_instructions_for(app, integration),
         request: instructions.to_string(),
         context: text.to_string(),
         repo: None,
         files: Vec::new(),
         prepared: None,
+    };
+    ai_write(app.clone(), app.state(), request).await
+}
+
+/// Asks a model for an agent's next step: `system` and `user` sent as they are, to the agent's model (`chosen`, while
+/// a provider still lists it) or else the first model listed. `request_id` lets `ai_cancel` stop it.
+pub(crate) async fn agent_write(app: &AppCtx, chosen: Option<ModelChoice>, system: &str, user: &str, request_id: &str) -> Result<String, String> {
+    let store = load_store(app).await?;
+    let model = plugin_model(&store, chosen).ok_or_else(|| String::from("No AI model is set up. Add a provider in Settings, AI, Providers."))?;
+    let request = WriteRequest {
+        request_id: request_id.to_string(),
+        integration: String::from("agents"),
+        model,
+        instructions: Vec::new(),
+        request: String::new(),
+        context: String::new(),
+        repo: None,
+        files: Vec::new(),
+        prepared: Some(Prepared { system: system.to_string(), user: user.to_string() }),
     };
     ai_write(app.clone(), app.state(), request).await
 }

@@ -155,6 +155,32 @@ pub fn button_tip(ui: &mut Ui, spec: &str, size: f32, label: &str, tip: &str) ->
     r
 }
 
+/// How wide `labeled_button` draws `text` beside an icon `size` points square.
+pub fn labeled_width(ui: &mut Ui, text: &str, size: f32) -> f32 {
+    let theme = ui.theme().clone();
+    size + ui.layout_text(text, theme.text_size, None).size.x + (size * 0.25).round() * 2.0
+}
+
+/// A header button: its icon, `size` points square, with `text` beside it, named `text`, and `tip` on hover.
+pub fn labeled_button(ui: &mut Ui, spec: &str, size: f32, text: &str, tip: &str) -> Response {
+    let w = labeled_width(ui, text, size);
+    let rect = ui.allocate(vec2(w, size));
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::CLICK);
+    let theme = ui.theme().clone();
+    if r.hovered && r.enabled {
+        ui.paint_rect(rect, theme.button.hovered.bg.alpha(0.5), theme.radius);
+        ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+    }
+    let pad = (size * 0.12).round();
+    paint(ui, spec, Rect::from_min_size(rect.min, vec2(size, size)).expand(-pad), theme.text);
+    let g = ui.layout_text(text, theme.text_size, None);
+    ui.paint_galley(vec2(rect.min.x + size + (size * 0.12).round(), rect.center().y - g.size.y / 2.0), &g, theme.text);
+    ui.access(&r, Role::Button, text);
+    ui.tooltip(&r, tip);
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

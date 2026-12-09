@@ -359,13 +359,15 @@ impl Files {
         }
         if self.ai.trust {
             let provider = current.map(|model| model.label).unwrap_or_default();
-            ui.wrapped_label(&format!("{provider} runs as a command in this project's folder, where the project's own files, such as its settings for that tool, can change what it does, with everything your user account can do. Only continue if you trust this project."));
-            // Cancel at the left edge, the action at the right
-            let (cancel, trust) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Cancel", "secondary"), &[crate::widgets::Action::new("Trust Project & Continue", "primary")]);
-            if cancel.clicked() {
+            // Asked in a dialog: Cancel at the left, the action at the right
+            let mut open = true;
+            let answer = crate::layout::DialogForm::new("Trust This Project?", &[crate::widgets::Action::new("Trust Project & Continue", "primary")]).width(520.0).show(ui, &mut open, |ui| {
+                ui.wrapped_label(&format!("{provider} runs as a command in this project's folder, where the project's own files, such as its settings for that tool, can change what it does, with everything your user account can do. Only continue if you trust this project."));
+            });
+            if answer.cancelled {
                 self.ai.trust = false;
             }
-            if trust[0].clicked() {
+            if answer.pressed == Some(0) {
                 self.trust_and_write();
             }
         }

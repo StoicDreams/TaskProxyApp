@@ -1,6 +1,6 @@
 //! The native Terminals (the Hybrid Native UI Plan's Phase 3): the scripts run in every project, each one's output
 //! drawn from its own emulator, typed into while it runs, and the Live Command and saved scripts to run. They are
-//! the same runs the web Terminal Manager shows, from the same commands and events (`runs.rs`), so the two agree.
+//! the same runs the web Terminals shows, from the same commands and events (`runs.rs`), so the two agree.
 
 #[path = "terminals_ai.rs"]
 mod terminals_ai;
@@ -71,7 +71,7 @@ impl Run {
         !self.running && (self.stopped || self.exit_code.is_some_and(|code| code != 0))
     }
 
-    /// Running, Failed or Finished, as the Terminal Manager names its state.
+    /// Running, Failed or Finished, as Terminals names its state.
     pub fn state(&self) -> &'static str {
         if self.running {
             "Running"
@@ -82,7 +82,7 @@ impl Run {
         }
     }
 
-    /// Its state and how long it ran, as the Terminal Manager says it: `Running 00:00:01.234`.
+    /// Its state and how long it ran, as Terminals says it: `Running 00:00:01.234`.
     pub fn status(&self, now_ms: u64) -> String {
         let end = if self.running { now_ms } else { self.ended_at.unwrap_or(now_ms) };
         format!("{} {}", self.state(), elapsed(end.saturating_sub(self.started_at)))
@@ -129,7 +129,7 @@ fn peer_event(followed: &Followed, payload: &Value) -> Option<(String, Value)> {
     Some((event.to_string(), inner))
 }
 
-/// What the Terminal Manager's Script list can include, each turned on and off by itself: the live terminal, the
+/// What Terminals's Script list can include, each turned on and off by itself: the live terminal, the
 /// project's saved scripts, its page scripts, what runs in it or in every project, and what has ended.
 pub const FILTERS: [&str; 6] = ["Live", "Saved", "Page", "Running", "All Running", "Finished"];
 const RUNNING: usize = 3;
@@ -138,7 +138,7 @@ const ALL_RUNNING: usize = 4;
 pub type Shown = [bool; 6];
 /// What the list includes before any is chosen: the live terminal, the saved scripts and what runs in the project.
 const SHOWN_AT_FIRST: Shown = [true, true, false, true, false, false];
-/// Where the Terminal Manager keeps what its list includes, and whether it shows one pane at a time.
+/// Where Terminals keeps what its list includes, and whether it shows one pane at a time.
 const FILTER_KEY: &str = "app-terminals-filter";
 const SINGLE_KEY: &str = "app-terminal-single";
 
@@ -357,7 +357,7 @@ pub fn choices(runs: &[Run], scripts: &[String], shown: &Shown, open: &str, watc
     out
 }
 
-/// The script shown beside its terminal, as the web Terminal Manager's script runner holds it.
+/// The script shown beside its terminal, as the web Terminals's script runner holds it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Runner {
     /// The terminal it belongs to.
@@ -428,6 +428,8 @@ enum Incoming {
     Installed(Result<String, String>),
     /// A run refused until the project is trusted to run its scripts.
     NeedsTrust(RunRequest),
+    /// The run was refused in a protected environment: asked, then sent again confirmed.
+    Protected(RunRequest, String),
     /// The models the AI providers have.
     AiModels(Result<Vec<terminals_ai::AiModel>, String>),
     /// The project was trusted for Write with AI: what was asked, to write now.
@@ -481,11 +483,16 @@ pub struct Terminals {
     pub runner: Runner,
     /// A terminal waiting to be shown until the script's unsaved changes are kept or discarded.
     pub asking: Option<Option<Key>>,
+    /// Kill All asking first.
+    pub confirm_kill: bool,
     /// What went wrong with the last command, said in the panel.
     pub problem: Option<String>,
     started: bool,
-    /// A terminal to show once its run is heard of, as one just started.
-    pending_select: Option<String>,
+    /// Whether the kinds the list includes were read as kept (`read_kept`).
+    kept_read: bool,
+    /// A terminal to show once its run is heard of, as one just started: its project (any, when none was open) and
+    /// terminal.
+    pending_select: Option<(Option<String>, String)>,
     /// Commands sent and not answered yet.
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// PowerShell as the services found it (`{installed, instructions, canAutoInstall}`), or why they couldn't tell;
@@ -496,6 +503,8 @@ pub struct Terminals {
     pub install_note: Option<(String, &'static str)>,
     /// A run waiting for the project to be trusted to run its scripts.
     pub ask_trust: Option<RunRequest>,
+    /// A run waiting for the protected environment's question.
+    pub confirm: crate::protect::Confirm<RunRequest>,
     /// The runner's Write with AI.
     pub ai: terminals_ai::AiState,
     /// Plugins' pages offered for the terminal's selected text (`fromText`), as the shell's plugin nav lists them,
@@ -575,14 +584,17 @@ impl Terminals {
             single: false,
             runner: Runner::default(),
             asking: None,
+            confirm_kill: false,
             problem: None,
             started: false,
+            kept_read: false,
             pending_select: None,
             in_flight: Arc::default(),
             powershell: None,
             installing: false,
             install_note: None,
             ask_trust: None,
+            confirm: crate::protect::Confirm::default(),
             ai: terminals_ai::AiState::default(),
             highlights: crate::code_block::Highlights::new(wake.clone()),
             text_pages: Vec::new(),
@@ -607,7 +619,7 @@ impl Terminals {
             let (_, inner) = peer_event(&followed, &payload)?;
             Some(Incoming::Changed { key: (inner["projectId"].as_str()?.to_string(), wanted.1), run: Some(inner["run"].clone()) })
         });
-        self.pending_select = Some(run.terminal_id.clone());
+        self.pending_select = Some((Some(key.0), key.1));
     }
 
     /// Runs a command in the background, and puts what `then` makes of its answer in the inbox.
@@ -659,6 +671,17 @@ impl Terminals {
     /// A command whose answer only matters when it fails.
     fn act(&self, name: &str, args: Value) {
         self.call(name, args, |result| result.err().map(Incoming::Failed));
+    }
+
+    /// Reads what the list includes and whether one pane shows at a time, as kept, once: before the panel is first
+    /// drawn, or before a script shown turns on the kind that lists it, whichever comes first.
+    fn read_kept(&mut self) {
+        if self.kept_read {
+            return;
+        }
+        self.kept_read = true;
+        self.shown = read_shown(&taskproxy::shell_view::app_value(&self.app, FILTER_KEY));
+        self.single = taskproxy::shell_view::app_value(&self.app, SINGLE_KEY) == json!(true);
     }
 
     /// Asks for the runs and the open project's scripts, the first time the panel is shown.
@@ -759,7 +782,7 @@ impl Terminals {
                             (screen.run, screen.cleared, screen.seq) = (run.run, run.cleared, 0);
                         }
                         let show =
-                            self.pending_select.as_deref() == Some(run.id.as_str()) && run.running;
+                            self.pending_select.as_ref().is_some_and(|(project, id)| *id == key.1 && project.as_ref().is_none_or(|p| *p == key.0)) && run.running;
                         self.runs.push(run);
                         self.sort();
                         if show {
@@ -856,6 +879,7 @@ impl Terminals {
                 }
             }
             Incoming::NeedsTrust(request) => self.ask_trust = Some(request),
+            Incoming::Protected(request, env) => self.confirm.pending = Some((request, env)),
             Incoming::AiModels(result) => self.ai_models_read(result),
             Incoming::Written { id, result } => self.written(id, result),
             Incoming::AiTrusted(asked) => self.write_with_ai(&asked),
@@ -879,14 +903,14 @@ impl Terminals {
     /// Shows the terminal `id` in `project` (the open one when None), as the page asks when a script starts there.
     pub fn show(&mut self, id: Option<&str>, project: Option<&str>) {
         let Some(id) = id else { return };
-        let found = self
-            .runs
-            .iter()
-            .find(|run| run.id == id && project.is_none_or(|project| run.project_id == project))
-            .map(Run::key);
+        // (No project named: the open project's, where the screens that don't name one run their scripts, not an
+        // older run of the same name in another project)
+        let open = Some(self.open_id()).filter(|open| !open.is_empty());
+        let project = project.map(String::from).or(open);
+        let found = self.runs.iter().find(|run| run.id == id && project.as_ref().is_none_or(|p| run.project_id == *p)).map(Run::key);
         match found {
             Some(key) => self.follow(key),
-            None => self.pending_select = Some(id.to_string()),
+            None => self.pending_select = Some((project, id.to_string())),
         }
     }
 
@@ -919,7 +943,7 @@ impl Terminals {
         taskproxy::shell_view::open_project(&self.app).map(|p| p.id).unwrap_or_default()
     }
 
-    /// Saves one of the Terminal Manager's choices where the web one keeps it.
+    /// Saves one of Terminals's choices where the web one keeps it.
     fn keep(&self, key: &str, value: Value) {
         self.quiet("patch_app_data", json!({ "patch": { "set": { key: value } }, "screen": "native-terminals" }));
     }
@@ -1067,7 +1091,7 @@ impl Terminals {
                 } else if separate {
                     Incoming::Note(String::from("Script launched in separate window."), fabric_ui::Variant::Success)
                 } else {
-                    Incoming::Note(String::from("Script started in Terminal Manager."), fabric_ui::Variant::Success)
+                    Incoming::Note(String::from("Script started in Terminals."), fabric_ui::Variant::Success)
                 })
             }
             .await;
@@ -1075,6 +1099,10 @@ impl Terminals {
                 inbox.push(match said {
                     Ok(note) => note,
                     Err(err) if !asked_trust && err.contains("before running its scripts") => Incoming::NeedsTrust(request),
+                    Err(err) if err.starts_with(taskproxy::shell_view::PROTECTED) => {
+                        let env = taskproxy::shell_view::protected_environment(&app).unwrap_or_default();
+                        Incoming::Protected(request, env)
+                    }
                     Err(err) => Incoming::Note(err, fabric_ui::Variant::Warning),
                 });
             }
@@ -1086,7 +1114,7 @@ impl Terminals {
     /// Trusts the open project to run its scripts, then runs the script that waited for it.
     pub fn trust_and_run(&mut self) {
         let Some(request) = self.ask_trust.take() else { return };
-        let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+        let path = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
         let mut trusted = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects").as_array().cloned().unwrap_or_default();
         if !trusted.iter().any(|known| known.as_str() == Some(path.as_str())) {
             trusted.push(Value::String(path));
@@ -1145,14 +1173,11 @@ impl Terminals {
         self.runner.note = None;
     }
 
-    /// The Terminal Manager, filling `ui`'s region, as the web one is: its name with View and Show scripts at the
+    /// The Terminals, filling `ui`'s region, as the web one is: its name with View and Show scripts at the
     /// right, the Script list with Kill All and Remove, then the script and its terminal side by side, or one at a
     /// time with a strip at the side to show the other when there isn't room for both (or View asks for one).
     pub fn ui(&mut self, ui: &mut Ui, now_ms: u64) {
-        if !self.started {
-            self.shown = read_shown(&taskproxy::shell_view::app_value(&self.app, FILTER_KEY));
-            self.single = taskproxy::shell_view::app_value(&self.app, SINGLE_KEY) == json!(true);
-        }
+        self.read_kept();
         self.start();
         self.take_incoming();
         let open = self.open_id();
@@ -1182,6 +1207,10 @@ impl Terminals {
         }
         self.discard_ui(ui, &list);
         self.trust_ui(ui);
+        if let Some(mut request) = self.confirm.ui(ui, "run this script") {
+            request.run["confirmed"] = Value::Bool(true);
+            self.start_run(request, None);
+        }
         self.script_row_ui(ui, &list, &open);
         let screen = std::cell::RefCell::new(self);
         let options = fabric_ui::widgets::SplitOptions::horizontal("Script and terminal", 320.0).min(SPLIT_MIN, SPLIT_MIN);
@@ -1207,25 +1236,25 @@ impl Terminals {
         );
     }
 
-    /// "Terminal Manager", and at the row's right View and the Show scripts switch, as the web drawer's header has
+    /// "Terminals", and at the row's right View and the Show scripts switch, as the web drawer's header has
     /// them; under the name when there isn't room beside it.
     fn header_ui(&mut self, ui: &mut Ui) {
         let t = ui.theme().clone();
         let spacing = t.item_spacing.x;
-        let heading_w = ui.layout_heading("Terminal Manager").size.x + spacing * 2.0;
+        let heading_w = ui.layout_heading("Terminals").size.x + spacing * 2.0;
         let view_w = toggle_icon_w(ui, "View");
         let switch_w = small(ui, |ui| FILTERS.iter().map(|o| button_w(ui, o)).sum::<f32>());
         let group_w = view_w + spacing + switch_w;
         let room = ui.available_width();
         if room >= heading_w + group_w {
             ui.horizontal(|ui| {
-                ui.heading("Terminal Manager");
+                ui.heading("Terminals");
                 ui.add_space((ui.available_width() - group_w - 1.0).max(0.0));
                 self.view_and_filter_ui(ui);
             });
         } else {
             // (Under the name, and the switch under View when it can't be beside it, wrapping only when it can't fit)
-            ui.heading("Terminal Manager");
+            ui.heading("Terminals");
             if room >= group_w {
                 ui.horizontal(|ui| self.view_and_filter_ui(ui));
             } else {
@@ -1271,6 +1300,8 @@ impl Terminals {
     /// Turns kind `filter` (one of `FILTERS`) on in the Script list, and keeps it.
     fn include(&mut self, filter: &str) {
         let Some(at) = FILTERS.iter().position(|f| *f == filter) else { return };
+        // (Onto the kinds kept, read first, or reading them later would turn this one off again)
+        self.read_kept();
         if !self.shown[at] {
             set_shown(&mut self.shown, at, true);
             self.keep(FILTER_KEY, shown_value(&self.shown));
@@ -1367,10 +1398,11 @@ impl Terminals {
                 ui.vertical_sized(select_w, &mut select);
             }
             let any_running = self.runs.iter().any(|r| r.running && r.project_id == open);
-            let kill = ui.add_enabled(any_running, |ui| crate::widgets::button(ui, "Kill All", "danger"));
+            // (Never the row's most prominent button, and asking first)
+            let kill = ui.add_enabled(any_running, |ui| crate::widgets::button(ui, "Kill All", ""));
             ui.tooltip(&kill, if any_running { "End every running script now" } else { "No scripts are running in this project" });
             if kill.clicked() {
-                self.act("kill_all_scripts", json!({}));
+                self.confirm_kill = true;
             }
             if let Some(run) = current.as_ref().filter(|r| r.is_page_script) {
                 let r = ui.add_enabled(!run.running, |ui| crate::widgets::button(ui, "Remove", "secondary"));
@@ -1388,6 +1420,16 @@ impl Terminals {
             && let Some(choice) = list.get(at)
         {
             self.show_script(Some(choice.key.clone()));
+        }
+        if self.confirm_kill {
+            let mut open = true;
+            let answer = ui.confirm_dialog(&mut open, "Kill All Scripts", "End every script running in this project now? Their output stays.", "Kill All", "Cancel");
+            if answer == Some(true) {
+                self.act("kill_all_scripts", json!({}));
+            }
+            if answer.is_some() || !open {
+                self.confirm_kill = false;
+            }
         }
     }
 
@@ -1422,7 +1464,7 @@ impl Terminals {
     /// Asks to trust the project before running its script, as the web runner does.
     fn trust_ui(&mut self, ui: &mut Ui) {
         let Some(request) = self.ask_trust.clone() else { return };
-        let path = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+        let path = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
         let mut open = true;
         let mut run = false;
         ui.dialog(&mut open, "Run Script From This Project?", |ui| {
@@ -1450,26 +1492,24 @@ impl Terminals {
     fn save_as_ui(&mut self, ui: &mut Ui) {
         let Some(mut name) = self.runner.save_as.clone() else { return };
         let mut open = true;
-        let mut save = false;
         let note = self.runner.note.clone();
-        ui.dialog(&mut open, "Save Script As", |ui| {
-            ui.text_edit(&mut name, "Script Name (without .ps1)");
-            if let Some((text, variant)) = &note {
-                crate::widgets::alert(ui, text, variant_name(*variant), false);
-            }
-            let (cancel, saved) = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[crate::widgets::Action::new("Save", "primary")]);
-            if cancel {
-                self.runner.save_as = None;
-            }
-            save = saved[0].clicked();
-        });
-        if self.runner.save_as.is_some() {
-            self.runner.save_as = Some(name.clone());
+        let ready = !name.trim().is_empty();
+        let answer = crate::layout::DialogForm::new("Save Script As", &[crate::widgets::Action::icon("Save", "save", "primary").enabled(ready)])
+            .width(480.0)
+            .hint((!ready).then_some("Name the script to save it."))
+            .alert(note.as_ref().map(|(text, variant)| (text.as_str(), variant_name(*variant))))
+            .show(ui, &mut open, |ui| {
+                crate::widgets::text_field(ui, "Script Name (without .ps1)", &mut name, "Such as build", false);
+            });
+        if answer.alert_closed {
+            self.runner.note = None;
         }
-        if !open {
+        if answer.cancelled {
             self.runner.save_as = None;
+            return;
         }
-        if save {
+        self.runner.save_as = Some(name.clone());
+        if answer.pressed == Some(0) {
             self.save_as(&name);
         }
     }
@@ -1522,12 +1562,19 @@ impl Terminals {
                 return;
             }
             let has_text = !self.runner.text.trim().is_empty();
-            let run = ui.add_enabled(has_text, |ui| crate::widgets::button(ui, "Run", "info"));
-            ui.tooltip(&run, if has_text { "Run the script" } else { "Write a script to run" });
-            if run.clicked() {
-                self.run_runner();
+            // The script's own options first, then Reset, Save As and Save, and Run (the primary action) last
+            if toggle_icon(ui, "Full Path", if self.runner.full_path { "toggle-on|fill" } else { "toggle-off" }, self.runner.full_path.then_some("primary"), None).clicked() {
+                self.runner.full_path = !self.runner.full_path;
             }
-            let reset = ui.add_enabled(changed, |ui| crate::widgets::button(ui, "Reset", "warning"));
+            self.ai_button_ui(ui);
+            let clear = ui.add_enabled(has_values, |ui| crate::widgets::button(ui, "Clear Params", ""));
+            ui.tooltip(&clear, if has_values { "Clear every parameter's value" } else if params.is_empty() { "This script has no parameters" } else { "No parameter has a value to clear" });
+            if clear.clicked() {
+                for p in &params {
+                    self.runner.values.insert(p.name.clone(), if p.switch { Value::Bool(false) } else { Value::String(String::new()) });
+                }
+            }
+            let reset = ui.add_enabled(changed, |ui| crate::widgets::button(ui, "Reset", ""));
             ui.tooltip(&reset, match (changed, is_file) {
                 (true, true) => "Put the script back as it is saved",
                 (true, false) => "Empty the script",
@@ -1536,6 +1583,10 @@ impl Terminals {
             });
             if reset.clicked() {
                 self.reset_runner();
+            }
+            if crate::widgets::button(ui, "Save As", "").clicked() {
+                self.runner.note = None;
+                self.runner.save_as = Some(String::new());
             }
             let save = ui.add_enabled(changed, |ui| crate::widgets::button(ui, "Save", "success"));
             ui.tooltip(&save, match (changed, is_file) {
@@ -1547,21 +1598,11 @@ impl Terminals {
             if save.clicked() {
                 self.save_runner();
             }
-            if crate::widgets::button(ui, "Save As", "info").clicked() {
-                self.runner.note = None;
-                self.runner.save_as = Some(String::new());
+            let run = ui.add_enabled(has_text, |ui| crate::widgets::button(ui, "Run", "primary"));
+            ui.tooltip(&run, if has_text { "Run the script" } else { "Write a script to run" });
+            if run.clicked() {
+                self.run_runner();
             }
-            let clear = ui.add_enabled(has_values, |ui| crate::widgets::button(ui, "Clear Params", "secondary"));
-            ui.tooltip(&clear, if has_values { "Clear every parameter's value" } else if params.is_empty() { "This script has no parameters" } else { "No parameter has a value to clear" });
-            if clear.clicked() {
-                for p in &params {
-                    self.runner.values.insert(p.name.clone(), if p.switch { Value::Bool(false) } else { Value::String(String::new()) });
-                }
-            }
-            if toggle_icon(ui, "Full Path", if self.runner.full_path { "toggle-on|fill" } else { "toggle-off" }, self.runner.full_path.then_some("primary"), None).clicked() {
-                self.runner.full_path = !self.runner.full_path;
-            }
-            self.ai_button_ui(ui);
         });
         if editable {
             self.ai_note_ui(ui);
@@ -1591,7 +1632,7 @@ impl Terminals {
         // The command it runs as, in a PowerShell block with Copy (empty with no script shown)
         let command = match self.runner.key.clone() {
             Some(key) => {
-                let root = taskproxy::shell_view::open_project(&self.app).map(|p| p.path).unwrap_or_default();
+                let root = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
                 crate::script::command(&key.1, &root, self.runner.full_path, &params, &self.runner.values)
             }
             None => String::new(),
@@ -1728,6 +1769,10 @@ impl Terminals {
             return;
         };
         screen.emulator.to_grid(&mut self.grid);
+        // A project service's errors stand out in its output
+        if run.id.starts_with("Service: ") {
+            mark_errors(&mut self.grid);
+        }
         let response = ui.terminal(&self.grid, &mut self.view);
         // The selected text's menu offers the plugins' pages that start from it, such as a new issue from a failed
         // run's lines
@@ -1778,6 +1823,46 @@ impl Terminals {
     }
 }
 
+/// What an error line says: a level or a failure named as a word, not a count of none (`0 errors`).
+static ERROR_LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(error|err|fatal|critical|crit|exception|panic(ked)?|traceback|unhandled|failed|failure)\b").expect("the error words")
+});
+static NO_ERRORS: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(0|no)\s+(errors?|failures?|failed)\b").expect("no errors"));
+
+/// The background an error line is marked with, under the terminal's own colours.
+const ERROR_MARK: fabric_ui::widgets::TermColor = fabric_ui::widgets::TermColor::Rgb(0x4a, 0x16, 0x16);
+
+/// Whether a line of output reads as an error.
+pub fn is_error_line(text: &str) -> bool {
+    ERROR_LINE.is_match(text) && !NO_ERRORS.is_match(text)
+}
+
+/// Marks the rows of `grid` whose line (rows joined where they wrapped) reads as an error, behind the cells that have
+/// no background of their own.
+pub fn mark_errors(grid: &mut TerminalGrid) {
+    let mut row = 0;
+    while row < grid.rows {
+        let mut end = row;
+        while grid.wrapped.get(end).copied().unwrap_or(false) && end + 1 < grid.rows {
+            end += 1;
+        }
+        let text: String = (row..=end).flat_map(|r| (0..grid.cols).map(move |c| (r, c))).filter_map(|(r, c)| grid.cell(c, r).map(|cell| cell.ch)).collect();
+        if is_error_line(&text) {
+            for r in row..=end {
+                for c in 0..grid.cols {
+                    if let Some(cell) = grid.cell_mut(c, r)
+                        && cell.bg == fabric_ui::widgets::TermColor::Default
+                    {
+                        cell.bg = ERROR_MARK;
+                    }
+                }
+            }
+        }
+        row = end + 1;
+    }
+}
+
 /// `base`'s fields with `more`'s.
 fn with(base: &Value, more: Value) -> Value {
     let mut merged = base.clone();
@@ -1809,6 +1894,29 @@ pub fn typed(input: Vec<TerminalInput>, app_cursor: bool, bracketed: bool) -> St
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_services_error_lines_are_marked_and_others_left() {
+        assert!(is_error_line("2026-12-08 10:00:01 ERROR db: connection refused"));
+        assert!(is_error_line("Unhandled exception. System.Exception: boom"));
+        assert!(is_error_line("thread 'main' panicked at src/main.rs:3"));
+        assert!(!is_error_line("Build succeeded. 0 errors, 2 warnings"));
+        assert!(!is_error_line("INFO listening on :8080"));
+        let mut grid = TerminalGrid::new(12, 3);
+        for (row, text) in ["INFO ready", "ERROR: it b", "roke"].iter().enumerate() {
+            for (col, ch) in text.chars().enumerate() {
+                grid.cell_mut(col, row).unwrap().ch = ch;
+            }
+        }
+        grid.wrapped = vec![false, true, false];
+        grid.cell_mut(0, 2).unwrap().bg = fabric_ui::widgets::TermColor::Rgb(1, 2, 3);
+        mark_errors(&mut grid);
+        assert_eq!(grid.cell(0, 0).unwrap().bg, fabric_ui::widgets::TermColor::Default);
+        assert_eq!(grid.cell(0, 1).unwrap().bg, ERROR_MARK);
+        assert_eq!(grid.cell(5, 2).unwrap().bg, ERROR_MARK, "the wrapped row too");
+        assert_eq!(grid.cell(0, 2).unwrap().bg, fabric_ui::widgets::TermColor::Rgb(1, 2, 3), "its own background kept");
+    }
+
     use super::*;
     use fabric_ui::{Harness, Role};
 
@@ -2009,6 +2117,63 @@ mod tests {
             run: Some(started),
         });
         assert_eq!(terminals.selected, Some(key("deploy.ps1")));
+    }
+
+    /// A quick script that ended before Terminals was first drawn stays shown once it is: the kind of script that
+    /// lists it, turned on to show it, isn't turned off again by the kinds kept from before (2026-12-08: the first
+    /// draw read them back over it, and showed the list's first script instead).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_shown_before_the_panel_is_first_drawn_stays_shown() {
+        let (terminals, dir) = terminals();
+        let app = terminals.app.clone();
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, WINDOW, name, Args::new(args).unwrap()).await.unwrap() }
+        };
+        let path = dir.path().to_string_lossy().replace('\\', "/");
+        call("get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await;
+        let open = taskproxy::shell_view::open_project(&app).unwrap().id;
+        // (Only saved scripts listed, as kept from before)
+        call("patch_app_data", json!({ "patch": { "set": { FILTER_KEY: ["Saved"] } }, "screen": "test" })).await;
+        let terminals = std::rc::Rc::new(std::cell::RefCell::new(terminals));
+        let mut page = run("Repo - Dev - Run it:", false, 5, 1);
+        page["isPageScript"] = json!(true);
+        page["projectId"] = json!(open);
+        let shown: Key = (open.clone(), String::from("Repo - Dev - Run it:"));
+        terminals.borrow_mut().receive(Incoming::Changed { key: shown.clone(), run: Some(page) });
+        terminals.borrow_mut().show(Some("Repo - Dev - Run it:"), Some(&open));
+        assert_eq!(terminals.borrow().selected, Some(shown.clone()));
+        let drawn = terminals.clone();
+        let mut panel = Harness::new(move |ui| drawn.borrow_mut().ui(ui, 1000));
+        panel.set_size(fabric_ui::vec2(640.0, 700.0)).steps(3);
+        let t = terminals.borrow();
+        assert_eq!(t.selected, Some(shown.clone()));
+        assert_eq!(t.runner.key, Some(shown), "its script shown");
+        assert_eq!(t.shown, [false, true, true, false, false, false], "Page turned on, onto what was kept");
+    }
+
+    /// A script shown without naming its project is the open project's run, never an older run of the same name in
+    /// another project (2026-12-08: the first run of that name in any project was shown).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_shown_without_its_project_is_the_open_projects_run() {
+        let (mut terminals, dir) = terminals();
+        let path = dir.path().to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&terminals.app, WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let open = taskproxy::shell_view::open_project(&terminals.app).unwrap().id;
+        let mut elsewhere = run("scripts/Deploy.ps1", false, 5, 1);
+        elsewhere["projectId"] = json!("other");
+        terminals.receive(Incoming::Changed { key: (String::from("other"), String::from("scripts/Deploy.ps1")), run: Some(elsewhere) });
+        terminals.show(Some("scripts/Deploy.ps1"), None);
+        assert_eq!(terminals.selected, None, "not the other project's");
+        // (Nor its run of that name starting again meanwhile)
+        let mut again = run("scripts/Deploy.ps1", true, 7, 3);
+        again["projectId"] = json!("other");
+        terminals.receive(Incoming::Changed { key: (String::from("other"), String::from("scripts/Deploy.ps1")), run: Some(again) });
+        assert_eq!(terminals.selected, None, "not the other project's new run");
+        let mut here = run("scripts/Deploy.ps1", true, 9, 2);
+        here["projectId"] = json!(open);
+        terminals.receive(Incoming::Changed { key: (open.clone(), String::from("scripts/Deploy.ps1")), run: Some(here) });
+        assert_eq!(terminals.selected, Some((open, String::from("scripts/Deploy.ps1"))));
     }
 
     #[test]
@@ -2279,6 +2444,19 @@ mod tests {
         panel.click(Role::Button, "Cancel").steps(2);
         assert!(terminals.borrow().ask_trust.is_none());
         assert!(panel.query(Role::Label, "Cancelled: the project isn't trusted to run its scripts.").is_some());
+    }
+
+    /// A run refused in a protected environment asks, naming it; Yes sends it again confirmed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_refused_in_a_protected_environment_asks_and_sends_it_confirmed() {
+        let (terminals, mut panel, _dir) = panel(Vec::new(), 1200.0);
+        let request = RunRequest { run: json!({ "terminalId": "deploy.ps1", "args": [] }), save: None };
+        terminals.borrow_mut().receive(Incoming::Protected(request, String::from("prod")));
+        panel.steps(2);
+        panel.get(Role::AlertDialog, "Use prod?");
+        panel.click(Role::Button, "Yes, in prod").steps(2);
+        assert!(terminals.borrow().confirm.pending.is_none());
+        assert!(panel.query(Role::AlertDialog, "Use prod?").is_none());
     }
 
     /// Without PowerShell, the panel says how to install it, as the web one does, in place of the scripts.

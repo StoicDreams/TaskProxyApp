@@ -1,6 +1,7 @@
-<webui-data data-page-title="Contact Stoic Dreams" data-page-subtitle="Questions, feedback, and ideas for Task Proxy"></webui-data>
-
-<webui-page-segment>
+---
+title: "Contact Stoic Dreams"
+subtitle: "Questions, feedback, and ideas for Task Proxy"
+---
 
 We'd like to hear from you, whether it's a question, a problem, or an idea for Task Proxy.
 
@@ -9,5 +10,3 @@ We'd like to hear from you, whether it's a question, a problem, or an idea for T
 - **Bugs and source code:** Task Proxy is open source. You can report a problem or follow its development on [GitHub](https://github.com/StoicDreams/TaskProxyApp).
 
 Please don't send passwords, tokens, or other secrets in a message or an issue.
-
-</webui-page-segment>

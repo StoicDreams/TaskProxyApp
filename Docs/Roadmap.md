@@ -20,13 +20,13 @@ Still to decide:
 - **More contribution points:** a drawer panel, commands, and hooks such as before and after commit.
 - **Projects asking for plugins:** a `.taskproxy/plugins.json` listing the plugins a project wants, which the app offers to install.
 
-### Task Manager, built in
+### Processes (once the Task Manager), built in
 
-The Task Manager was planned as a plugin, drafted as plugin spec 0.1.4. It was built into the app instead, as a header drawer between Terminals and the alerts (now `native/src/task_manager.rs`, `services/task_manager.rs`), since processes belong to the whole machine rather than a project, and stopping any of the user's processes is too much to hand to plugin code. The spec draft stays for a plugin that ever needs processes.
+The Task Manager was planned as a plugin, drafted as plugin spec 0.1.4. It was built into the app instead, as a header drawer between Terminals and the alerts (now Processes in Tools: `native/src/processes.rs`, `services/task_manager.rs`), since processes belong to the whole machine rather than a project, and stopping any of the user's processes is too much to hand to plugin code. The spec draft stays for a plugin that ever needs processes.
 
 Still to decide:
 
-- **Scripts that outlive Task Proxy:** a choice to run a script detached, with its output in a log file, which Task Proxy finds again and follows on its next start, and lists in the Task Manager.
+- **Scripts that outlive Task Proxy:** a choice to run a script detached, with its output in a log file, which Task Proxy finds again and follows on its next start, and lists in Processes.
 
 ### Groundwork
 

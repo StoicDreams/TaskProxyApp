@@ -274,7 +274,7 @@ pub(crate) async fn peer_connect(app: AppCtx, desktop_id: String) -> Result<Valu
             &app,
             Some((
                 &format!(
-                    "{}'s key changed, so Task Proxy didn't connect to it. If you reinstalled Task Proxy there, trust its new key in Settings, under Remote Connections.",
+                    "{}'s key changed, so Task Proxy didn't connect to it. If you reinstalled Task Proxy there, trust its new key in Tools, Account, under Remote Connections.",
                     info.name
                 ),
                 "warning",
@@ -438,7 +438,7 @@ pub(crate) async fn peer_request(app: &AppCtx, peer: &str, cmd: &str, args: Valu
             crate::app::spawn_blocking(move || played(&cmd, &args)).await.map_err(|err| err.to_string())?
         }
         Some(Connection::Real(link)) => link.request(cmd, args, via_for(app)).await,
-        None => Err(format!("{name} isn't connected. Connect to it in Settings, under Remote Connections.")),
+        None => Err(format!("{name} isn't connected. Connect to it in Tools, Account, under Remote Connections.")),
     }
 }
 

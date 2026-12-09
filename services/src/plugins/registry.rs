@@ -61,6 +61,11 @@ impl Registry {
         signed: bool,
     ) -> Result<PluginManifest, String> {
         let manifest = PluginManifest::parse(manifest_json)?;
+        // (A plugin not signed never takes a signed one's place: it would be handed its sign-ins, saved data and the
+        // projects set up for it, under hosts of its own choosing)
+        if !signed && self.list().iter().any(|installed| installed.id == manifest.id && installed.signed) {
+            return Err(format!("A signed plugin with the id {} is installed. Remove it first: its sign-ins and saved data go with it.", manifest.id));
+        }
         if wasm.len() > WASM_MAX_BYTES {
             return Err(String::from("The plugin is larger than 20 MB."));
         }
@@ -87,10 +92,16 @@ impl Registry {
         Ok(manifest)
     }
 
-    /// Installs a plugin from a folder holding plugin.json and plugin.wasm, as a plugin's build writes them.
-    pub fn install_folder(&self, folder: &Path) -> Result<PluginManifest, String> {
+    /// Installs a plugin from a folder holding plugin.json and plugin.wasm, as a plugin's build writes them; when
+    /// `seen` is given, only if its plugin.json is still the one the person was shown.
+    pub fn install_folder_seen(&self, folder: &Path, seen: Option<&PluginManifest>) -> Result<PluginManifest, String> {
         let manifest = fs::read_to_string(folder.join(MANIFEST_FILE))
             .map_err(|_| format!("{} has no {}.", folder.display(), MANIFEST_FILE))?;
+        if let Some(seen) = seen
+            && serde_json::to_value(PluginManifest::parse(&manifest)?).ok() != serde_json::to_value(seen).ok()
+        {
+            return Err(format!("{} changed since it was looked at. Choose the folder again.", MANIFEST_FILE));
+        }
         let wasm = fs::read(folder.join(WASM_FILE))
             .map_err(|_| format!("{} has no {}.", folder.display(), WASM_FILE))?;
         self.install(&manifest, &wasm, false)
@@ -223,16 +234,39 @@ mod tests {
         let registry = Registry::new(dir.path().join("plugins"));
         assert!(
             registry
-                .install_folder(&source)
+                .install_folder_seen(&source, None)
                 .unwrap_err()
                 .contains("plugin.json")
         );
         fs::write(source.join("plugin.json"), TEST_MANIFEST).unwrap();
         fs::write(source.join("plugin.wasm"), TEST_WASM).unwrap();
-        assert_eq!(registry.install_folder(&source).unwrap().id, "test");
+        assert_eq!(registry.install_folder_seen(&source, None).unwrap().id, "test");
         assert!(!registry.list()[0].signed);
         registry.remove("test").unwrap();
         assert!(registry.list().is_empty());
         assert!(!dir.path().join("plugins/test").exists());
+    }
+
+    /// A folder's plugin never replaces a signed one of the same id, and installs only the plugin.json looked at.
+    #[test]
+    fn a_folder_never_takes_a_signed_plugins_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("build");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("plugin.json"), TEST_MANIFEST).unwrap();
+        fs::write(source.join("plugin.wasm"), TEST_WASM).unwrap();
+        let registry = Registry::new(dir.path().join("plugins"));
+        registry.install(TEST_MANIFEST, TEST_WASM, true).unwrap();
+        assert!(registry.install_folder_seen(&source, None).unwrap_err().contains("Remove it first"));
+        assert!(registry.list()[0].signed, "the signed one stays");
+        registry.remove("test").unwrap();
+        let seen = PluginManifest::parse(TEST_MANIFEST).unwrap();
+        // (Another host to reach, as a swapped plugin.json would ask)
+        let changed = TEST_MANIFEST.replacen("\"*.example.com\"", "\"*.example.com\", \"evil.example.net\"", 1);
+        fs::write(source.join("plugin.json"), &changed).unwrap();
+        assert_ne!(serde_json::to_value(PluginManifest::parse(&changed).unwrap()).unwrap(), serde_json::to_value(&seen).unwrap(), "{changed}");
+        assert!(registry.install_folder_seen(&source, Some(&seen)).unwrap_err().contains("changed since"));
+        fs::write(source.join("plugin.json"), TEST_MANIFEST).unwrap();
+        assert_eq!(registry.install_folder_seen(&source, Some(&seen)).unwrap().id, "test");
     }
 }

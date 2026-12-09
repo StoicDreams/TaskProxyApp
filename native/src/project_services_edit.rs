@@ -1,0 +1,253 @@
+//! The Services page's dialog for adding or editing a service (a child of `project_services.rs`), made of choices:
+//! what starts it (a script picked from the project's `.ps1` files, or a command typed), its port chosen from those
+//! development servers use (typed only when it's another), its health check chosen by kind, and the services it
+//! waits for chosen from the project's others. Saved with `project_services_save`, as `.taskproxy/services.json`.
+//! A Docker Compose file's services are its own, never edited here.
+
+use super::{Incoming, ServicesPage};
+use crate::pickers::{PORTS, PathPicker, chips, script_ui};
+use fabric_ui::Ui;
+use crate::layout::DialogForm;
+use serde_json::json;
+use taskproxy::services::project_services::{Health, SERVICES_FILE, Service, Services};
+
+/// How a service shows it's working, as offered.
+pub const HEALTH: [&str; 4] = ["Running (or its port opening)", "An address answers", "A line in its output", "Another port opens"];
+
+/// A service as the dialog edits it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Editing {
+    /// Which service it replaces; None for a new one.
+    pub at: Option<usize>,
+    pub service: Service,
+    /// What starts it: a script (0) or a command (1).
+    pub does: usize,
+    /// Its port: none (""), one of `PORTS`, or another as typed with `other_port`.
+    pub port: String,
+    pub other_port: bool,
+    /// Its health check: an index of `HEALTH`, and a port for the last as typed.
+    pub health: usize,
+    pub health_port: String,
+}
+
+impl Editing {
+    /// The dialog on `service`, at `at` in the list (None: a new one).
+    pub fn of(at: Option<usize>, service: &Service) -> Editing {
+        let does = usize::from(!(service.run.is_empty() || service.run.trim().to_lowercase().ends_with(".ps1")));
+        let port = service.port.map(|p| p.to_string()).unwrap_or_default();
+        let other_port = service.port.is_some_and(|p| !PORTS.contains(&p));
+        let health = if !service.health.url.is_empty() {
+            1
+        } else if !service.health.line.is_empty() {
+            2
+        } else if service.health.port.is_some() {
+            3
+        } else {
+            0
+        };
+        Editing { at, service: service.clone(), does, port, other_port, health, health_port: service.health.port.map(|p| p.to_string()).unwrap_or_default() }
+    }
+
+    /// The service saved: its port and health as chosen, its command trimmed. Err says what's wrong.
+    pub fn service(&self) -> Result<Service, String> {
+        let mut s = self.service.clone();
+        s.name = s.name.trim().to_string();
+        s.run = s.run.trim().to_string();
+        let port = |typed: &str| typed.trim().parse::<u16>().ok().filter(|p| *p > 0);
+        s.port = if self.port.trim().is_empty() { None } else { Some(port(&self.port).ok_or_else(|| String::from("The port is a number from 1 to 65535."))?) };
+        s.health = match self.health {
+            1 => Health { url: self.service.health.url.trim().to_string(), ..Health::default() },
+            2 => Health { line: self.service.health.line.trim().to_string(), ..Health::default() },
+            3 => Health { port: Some(port(&self.health_port).ok_or_else(|| String::from("The health check's port is a number from 1 to 65535."))?), ..Health::default() },
+            _ => Health::default(),
+        };
+        if s.name.is_empty() || s.run.is_empty() {
+            return Err(String::from("Give it a name and what starts it to save it."));
+        }
+        if (self.health == 1 && s.health.url.is_empty()) || (self.health == 2 && s.health.line.is_empty()) {
+            return Err(String::from("Say what its health check looks for, or choose another."));
+        }
+        Ok(s)
+    }
+}
+
+/// An id for a new service named `name`, not one of `taken`.
+pub fn id_for(name: &str, taken: &[Service]) -> String {
+    let base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() { String::from("service") } else { base };
+    (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|id| !taken.iter().any(|t| t.id == *id)).unwrap_or(base)
+}
+
+/// Whether a service is read from the project's Docker Compose file (its own, never saved here).
+pub fn from_compose(service: &Service) -> bool {
+    service.id.starts_with("compose-")
+}
+
+impl ServicesPage {
+    /// Opens the dialog on `service` (at `at`; None for a new one).
+    pub(super) fn open_editor(&mut self, at: Option<usize>, service: &Service) {
+        self.editing = Some(Editing::of(at, service));
+        self.script = Some(PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]));
+    }
+
+    /// Saves the project's own services as `services` (the Compose file's left to it).
+    fn save(&mut self, services: Vec<Service>) {
+        // (Whether the Compose file's are left out is kept as the file has it)
+        let root = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        let compose = std::fs::read_to_string(std::path::Path::new(&root).join(SERVICES_FILE)).ok().and_then(|t| serde_json::from_str::<Services>(&t).ok()).and_then(|s| s.compose);
+        let own = Services { services: services.into_iter().filter(|s| !from_compose(s)).collect(), compose };
+        self.call("project_services_save", json!({ "services": own }), |r| match r {
+            Ok(_) => Incoming::Saved,
+            Err(err) => Incoming::Note(format!("The services couldn't be saved: {err}"), "danger"),
+        });
+    }
+
+    /// The dialog, while a service is added or edited: its fields scrolling, Cancel (and Delete Service, asked first,
+    /// when editing) at the left and Save Service at the right.
+    pub(super) fn editor_ui(&mut self, ui: &mut Ui, services: &[Service]) {
+        let Some(mut e) = self.editing.take() else { return };
+        let mut script = self.script.take().unwrap_or_else(|| PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]));
+        let others: Vec<&Service> = services.iter().enumerate().filter(|(i, s)| Some(*i) != e.at && s.id != e.service.id).map(|(_, s)| s).collect();
+        let mut open = true;
+        let made = e.service();
+        let title = if e.at.is_some() { "Edit Service" } else { "Add Service" };
+        let answer = DialogForm::new(title, &[crate::widgets::Action::icon("Save Service", "check", "success").enabled(made.is_ok())])
+            .width(720.0)
+            .danger(e.at.is_some().then(|| crate::widgets::Action::icon("Delete Service", "trash", "danger")))
+            .hint(made.as_ref().err().map(String::as_str))
+            .show(ui, &mut open, |ui| {
+                crate::widgets::text_field(ui, "Name", &mut e.service.name, "API", false);
+                crate::layout::section(ui, "What starts it", None, |_| {});
+                if ui.segmented(&mut e.does, &["A script of the project", "A command"]).changed() {
+                    e.service.run.clear();
+                }
+                if e.does == 0 {
+                    if script_ui(ui, &mut script, "Find a script", &mut e.service.run) && e.service.name.trim().is_empty() {
+                        e.service.name = e.service.run.rsplit('/').next().unwrap_or_default().trim_end_matches(".ps1").to_string();
+                    }
+                } else {
+                    crate::widgets::text_field(ui, "Command", &mut e.service.run, "npm run dev", false);
+                }
+                ui.add_space(crate::layout::ROW_GAP);
+                // Its port: none, one development servers use, or another typed
+                let mut values: Vec<String> = vec![String::new()];
+                values.extend(PORTS.iter().map(u16::to_string));
+                values.push(String::from("other"));
+                let labels: Vec<String> = values.iter().map(|v| match v.as_str() {
+                    "" => String::from("It needs no port"),
+                    "other" => String::from("Another port"),
+                    p => format!("Port {p}"),
+                }).collect();
+                let shown: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let mut at = if e.other_port { values.len() - 1 } else { values.iter().position(|v| *v == e.port).unwrap_or(0) };
+                if ui.combo("Port it listens on", &mut at, &shown).changed() {
+                    e.other_port = values[at] == "other";
+                    e.port = if e.other_port { String::new() } else { values[at].clone() };
+                }
+                if e.other_port {
+                    crate::widgets::text_field(ui, "Port number", &mut e.port, "7000", false);
+                }
+                crate::layout::section(ui, "Healthy when", None, |_| {});
+                ui.segmented(&mut e.health, &HEALTH);
+                match e.health {
+                    1 => {
+                        if e.service.health.url.trim().is_empty() {
+                            let suggested = format!("http://localhost:{}/", if e.port.trim().is_empty() { "8080" } else { e.port.trim() });
+                            if crate::widgets::button(ui, &format!("Use {suggested}"), "secondary").clicked() {
+                                e.service.health.url = suggested;
+                            }
+                        }
+                        crate::widgets::text_field(ui, "Address", &mut e.service.health.url, "http://localhost:5000/health", false);
+                    }
+                    2 => {
+                        crate::widgets::text_field(ui, "Line in its output", &mut e.service.health.line, "Now listening on", false);
+                    }
+                    3 => {
+                        crate::widgets::text_field(ui, "Health port", &mut e.health_port, "9090", false);
+                    }
+                    _ => {}
+                }
+                crate::layout::section(ui, "Waits for", None, |_| {});
+                let name_of = |id: &str| services.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_else(|| id.to_string());
+                if e.service.after.is_empty() {
+                    ui.small("Nothing: it starts at once.");
+                }
+                if let Some(i) = chips(ui, "after", "server", &e.service.after, name_of) {
+                    e.service.after.remove(i);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let offered: Vec<&&Service> = others.iter().filter(|o| !e.service.after.contains(&o.id)).collect();
+                    for other in offered {
+                        if ui.push_id(("after", other.id.as_str()), |ui| crate::widgets::icon_button(ui, "plus", &format!("After {}", other.name), "secondary")).clicked() {
+                            e.service.after.push(other.id.clone());
+                        }
+                    }
+                });
+                if others.is_empty() {
+                    ui.small("The project has no other services to wait for.");
+                }
+                ui.add_space(crate::layout::ROW_GAP);
+                ui.checkbox(&mut e.service.restart, "Start it again when it stops on its own");
+            });
+        // Delete: the dialog closes, and it's asked first
+        if answer.danger {
+            self.confirm_delete = e.at;
+            return;
+        }
+        let save = answer.pressed == Some(0);
+        if save && let Ok(mut s) = e.service() {
+            let mut next = services.to_vec();
+            if s.id.is_empty() {
+                s.id = id_for(&s.name, services);
+            }
+            match e.at {
+                Some(at) if at < next.len() => next[at] = s,
+                _ => next.push(s),
+            }
+            self.save(next);
+        }
+        if open && answer.stays_open() && !save {
+            self.editing = Some(e);
+            self.script = Some(script);
+        }
+    }
+
+    /// Asks before deleting the service asked to be, from its Edit dialog (others waiting for it no longer do).
+    pub(super) fn delete_ui(&mut self, ui: &mut Ui, services: &[Service]) {
+        let Some(at) = self.confirm_delete else { return };
+        let mut open = true;
+        let name = services.get(at).map(|s| s.name.clone()).unwrap_or_default();
+        if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Service", &format!("Delete {name} from the project's services? What starts it is left as it is."), "Delete", "Cancel") {
+            if yes && at < services.len() {
+                let mut next = services.to_vec();
+                let gone = next.remove(at).id;
+                for s in &mut next {
+                    s.after.retain(|a| *a != gone);
+                }
+                self.save(next);
+            }
+            self.confirm_delete = None;
+        } else if !open {
+            self.confirm_delete = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dialog_reads_a_service_and_makes_it_again() {
+        let s = Service { id: String::from("api"), name: String::from("API"), run: String::from("scripts/api.ps1"), port: Some(5000), health: Health { url: String::from("http://localhost:5000/health"), ..Health::default() }, after: vec![String::from("db")], restart: true, from_compose: false };
+        let e = Editing::of(Some(0), &s);
+        assert_eq!((e.does, e.other_port, e.health), (0, false, 1));
+        assert_eq!(e.service(), Ok(s.clone()));
+        let other = Editing::of(None, &Service { run: String::from("npm run dev"), port: Some(7001), health: Health { port: Some(9090), ..Health::default() }, ..Default::default() });
+        assert_eq!((other.does, other.other_port, other.health, other.health_port.as_str()), (1, true, 3, "9090"));
+        assert!(Editing { port: String::from("70000"), ..e.clone() }.service().is_err());
+        assert!(Editing { health: 2, ..e }.service().is_err(), "a line to look for is needed");
+        assert_eq!(id_for("API", &[s]), "api-2");
+    }
+}

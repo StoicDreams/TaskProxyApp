@@ -1,0 +1,206 @@
+//! A project's saved servers and the commands run on them often (restarting a service, clearing a cache, checking
+//! disk space), listed in `.taskproxy/servers.json` and committed with it, so the team shares them. Each command runs
+//! as a button: ssh in a terminal of its own in Terminals (`server_run`), so its output is kept with the project's
+//! runs and a password or `sudo` can be answered there. Only a trusted project's saved commands run.
+
+use crate::app::AppCtx;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Where a project lists its servers.
+pub const SERVERS_FILE: &str = ".taskproxy/servers.json";
+
+/// A command saved for a server.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerAction {
+    pub name: String,
+    /// Run by the server's shell as written.
+    pub command: String,
+}
+
+/// A server reached over SSH.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Server {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub user: String,
+    pub port: Option<u16>,
+    /// The key file's path, `{VARIABLES}` filled from the project's and global values; empty for the user's agent
+    /// and their own SSH settings.
+    pub key: String,
+    pub actions: Vec<ServerAction>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Servers {
+    pub servers: Vec<Server>,
+}
+
+/// The open project's servers (none listed: none).
+pub fn servers_list(app: &AppCtx) -> Result<Servers, String> {
+    let root = super::logs::root(app)?;
+    match std::fs::read_to_string(root.join(SERVERS_FILE)) {
+        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{SERVERS_FILE} can't be read: {err}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Servers::default()),
+        Err(err) => Err(format!("{SERVERS_FILE} can't be read: {err}")),
+    }
+}
+
+/// Saves the open project's servers: each named, with an id of its own, a host ssh takes, and named commands.
+pub fn servers_save(app: &AppCtx, servers: Servers) -> Result<(), String> {
+    let mut ids = std::collections::HashSet::new();
+    for server in &servers.servers {
+        if server.id.trim().is_empty() || !ids.insert(server.id.clone()) {
+            return Err(String::from("Each server needs an id of its own."));
+        }
+        if server.name.trim().is_empty() {
+            return Err(String::from("Each server needs a name."));
+        }
+        if !super::logs::valid_host(&server.host) {
+            return Err(format!("{} needs a server: a host name or address.", server.name));
+        }
+        if server.user.starts_with('-') || server.user.contains(['@', ' ']) {
+            return Err(format!("{}'s user name can't hold spaces or @, or start with -.", server.name));
+        }
+        if let Some(bad) = server.actions.iter().find(|a| a.name.trim().is_empty() || a.command.trim().is_empty()) {
+            let which = if bad.name.trim().is_empty() { String::new() } else { format!(" ({})", bad.name.trim()) };
+            return Err(format!("Each of {}'s commands needs a name and what it runs{which}.", server.name));
+        }
+    }
+    let root = super::logs::root(app)?;
+    let text = serde_json::to_string_pretty(&servers).map_err(|err| err.to_string())? + "\n";
+    crate::common::write_atomic(&root.join(SERVERS_FILE), text.as_bytes()).map_err(|err| format!("{SERVERS_FILE} can't be saved: {err}"))
+}
+
+/// `text` as a PowerShell string that stays as written: single quotes, a quote in it doubled.
+fn pwsh_quoted(text: &str) -> String {
+    crate::common::powershell_quoted(text)
+}
+
+/// The PowerShell that runs `action` on `server` with ssh (a terminal for it, `-t`, so a password or `sudo` can be
+/// answered in Terminals), its key filled from `values`.
+pub fn ssh_script(server: &Server, action: &ServerAction, key: Option<&str>) -> String {
+    let mut args = vec![String::from("-o"), String::from("ConnectTimeout=15"), String::from("-t")];
+    if let Some(port) = server.port {
+        args.push(String::from("-p"));
+        args.push(port.to_string());
+    }
+    if let Some(key) = key.filter(|k| !k.is_empty()) {
+        args.push(String::from("-i"));
+        args.push(pwsh_quoted(key));
+    }
+    let target = if server.user.is_empty() { server.host.clone() } else { format!("{}@{}", server.user, server.host) };
+    args.push(String::from("--"));
+    args.push(pwsh_quoted(&target));
+    args.push(pwsh_quoted(&action.command));
+    format!("& ssh {}\nexit $LASTEXITCODE", args.join(" "))
+}
+
+/// The terminal a server's command runs in: `Server: Command`.
+pub fn terminal_of(server: &Server, action: &ServerAction) -> String {
+    format!("{}: {}", server.name.trim(), action.name.trim())
+}
+
+/// Runs saved command `action` (its name) of server `server` (its id) in Terminals, in a trusted project only.
+pub(crate) async fn server_run(app: AppCtx, server: String, action: String) -> Result<crate::services::runs::RunInfo, String> {
+    let servers = servers_list(&app)?;
+    let found = servers.servers.into_iter().find(|s| s.id == server).ok_or_else(|| String::from("That server isn't saved in this project."))?;
+    let act = found.actions.iter().find(|a| a.name == action).cloned().ok_or_else(|| format!("{} has no saved command {action}.", found.name))?;
+    if !super::logs::valid_host(&found.host) {
+        return Err(format!("{} needs a server: a host name or address.", found.name));
+    }
+    let key = (!found.key.trim().is_empty()).then(|| {
+        let (project, global) = crate::shell_view::variable_values(&app);
+        let values: Vec<(String, Value)> = project.into_iter().chain(global).collect();
+        let key = super::logs::fill(found.key.trim(), &values);
+        let home = crate::os::of(&app).home();
+        super::logs::local_path(std::path::Path::new(""), home.as_deref(), &key).to_string_lossy().to_string()
+    });
+    let target = super::runs::run_target(app.state(), app.state(), None)?;
+    super::runs::require_trusted(&app, &target)?;
+    let script = ssh_script(&found, &act, key.as_deref());
+    let request = super::runs::RunRequest {
+        terminal_id: terminal_of(&found, &act),
+        display_script: Some(script.clone()),
+        script_content: script,
+        args: Vec::new(),
+        in_separate_window: false,
+        is_page_script: true,
+        cols: None,
+        rows: None,
+        content_only: true,
+    };
+    super::runs::start_now(&app, &target, &request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datatypes::{CurrentProject, SharedAppData};
+
+    fn server() -> Server {
+        Server {
+            id: String::from("web1"),
+            name: String::from("Web 1"),
+            host: String::from("web1.example.com"),
+            user: String::from("deploy"),
+            port: Some(2222),
+            key: String::new(),
+            actions: vec![ServerAction { name: String::from("Disk"), command: String::from("df -h / && echo 'it''s fine'") }],
+        }
+    }
+
+    #[test]
+    fn a_command_is_sent_to_the_server_as_written() {
+        let s = server();
+        let script = ssh_script(&s, &s.actions[0], Some("/home/sam/.ssh/web's.pem"));
+        assert_eq!(script, "& ssh -o ConnectTimeout=15 -t -p 2222 -i '/home/sam/.ssh/web''s.pem' -- 'deploy@web1.example.com' 'df -h / && echo ''it''''s fine'''\nexit $LASTEXITCODE");
+        let plain = Server { user: String::new(), port: None, ..server() };
+        assert!(ssh_script(&plain, &plain.actions[0], None).starts_with("& ssh -o ConnectTimeout=15 -t -- 'web1.example.com' "));
+        assert_eq!(terminal_of(&s, &s.actions[0]), "Web 1: Disk");
+    }
+
+    async fn project(dir: &std::path::Path) -> AppCtx {
+        let (app, _) = crate::app::tests::test_app(dir);
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().to_string();
+        app
+    }
+
+    #[tokio::test]
+    async fn servers_are_saved_with_the_project_and_bad_ones_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path()).await;
+        assert_eq!(servers_list(&app).unwrap(), Servers::default());
+        let servers = Servers { servers: vec![server()] };
+        servers_save(&app, servers.clone()).unwrap();
+        assert!(dir.path().join("repo").join(SERVERS_FILE).is_file());
+        assert_eq!(servers_list(&app).unwrap(), servers);
+        let bad = |s: Server| servers_save(&app, Servers { servers: vec![s] }).unwrap_err();
+        assert!(bad(Server { host: String::from("-oProxyCommand=x"), ..server() }).contains("needs a server"));
+        assert!(bad(Server { user: String::from("-l root"), ..server() }).contains("user name"));
+        assert!(bad(Server { name: String::new(), ..server() }).contains("needs a name"));
+        let empty = Server { actions: vec![ServerAction { name: String::from("Restart"), command: String::new() }], ..server() };
+        assert_eq!(bad(empty), "Each of Web 1's commands needs a name and what it runs (Restart).");
+        assert!(bad(Server { actions: vec![ServerAction { name: String::new(), command: String::from("ls") }], ..server() }).ends_with("what it runs."));
+        let twice = servers_save(&app, Servers { servers: vec![server(), server()] }).unwrap_err();
+        assert!(twice.contains("id of its own"));
+    }
+
+    /// A saved command runs only in a trusted project, and only one saved there.
+    #[tokio::test]
+    async fn only_a_trusted_projects_saved_commands_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path()).await;
+        servers_save(&app, Servers { servers: vec![server()] }).unwrap();
+        app.state::<SharedAppData>().lock().unwrap().is_saved = true;
+        assert!(server_run(app.clone(), String::from("web1"), String::from("Reboot")).await.unwrap_err().contains("no saved command Reboot"));
+        assert!(server_run(app.clone(), String::from("other"), String::from("Disk")).await.unwrap_err().contains("isn't saved"));
+        assert!(server_run(app.clone(), String::from("web1"), String::from("Disk")).await.unwrap_err().starts_with("Trust "));
+    }
+}

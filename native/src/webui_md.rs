@@ -1,9 +1,11 @@
-//! The app's own markdown files with Web UI's elements in them (`d/`, its help), read into blocks and drawn
-//! natively: markdown as rich text, `<webui-tabs>` as tabs (each `<webui-button slot="tabs">` the name of the
-//! `<webui-content slot="content">` after it), `<webui-alert>` as an alert, and `<webui-page-segment>` as a
-//! segment, `<webui-data>` as the page's title and subtitle, and `<webui-content src>` as Web UI's shared document at
-//! that address (read from cdn.myfi.ws, kept by the services). Lines inside are taken out of the indent the HTML gave
-//! them, so markdown reads them as it would at the file's top level. Anything else between tags is read as markdown.
+//! Markdown with Web UI's elements in it, read into blocks and drawn natively, for what still holds them: a project's
+//! pages written in the older style (their prose, `prose_ui`), Files' preview of a markdown file, and Web UI's shared
+//! documents (`<webui-content src>`, read from cdn.myfi.ws and kept by the services). Markdown is drawn as rich text,
+//! `<webui-tabs>` as tabs (each `<webui-button slot="tabs">` the name of the `<webui-content slot="content">` after
+//! it), `<webui-alert>` as an alert, `<webui-page-segment>` as a segment, `<webui-data>` and the app's own components
+//! (`<app-...>`) as nothing. Lines inside are taken out of the indent the HTML gave them, so markdown reads them as it
+//! would at the file's top level. Anything else between tags is read as markdown. Also the one way the app draws
+//! markdown (`markdown_ui`, `markdown_read_ui`), which the app's own pages (`app_pages`) draw their prose with.
 
 use fabric_ui::Ui;
 use std::cell::RefCell;
@@ -25,7 +27,7 @@ pub enum Block {
     Data { title: String, subtitle: String },
     /// Web UI's shared document at this address, drawn in its place.
     Remote(String),
-    /// One of the app's own components (`app-add-project`), drawn by the screen showing the file.
+    /// One of the app's own components (`app-files`), which shows nothing here.
     Component(String),
     /// The page's help: its heading and what it holds (not drawn in the page).
     Help { heading: String, blocks: Vec<Block> },
@@ -97,6 +99,13 @@ impl Reading<'_> {
 /// The schemes a markdown file's links may have: the web's, mail, and the project's files.
 const FILE_SCHEMES: [&str; 4] = ["https", "http", "mailto", "taskproxy-file"];
 
+/// The base the app's own pages read their links from (`app_pages`), so `[Contact](/contact)` is a link to that
+/// route: `taskproxy-app:///contact`.
+pub const APP_BASE: &str = "taskproxy-app:///";
+
+/// The schemes the app's own pages' links may have: the web's, mail, and the app's routes.
+const APP_SCHEMES: [&str; 4] = ["https", "http", "mailto", "taskproxy-app"];
+
 /// Markdown drawn as the app's pages draw it, as Web UI's markdown is: each line a paragraph of its own, paragraphs
 /// `PARAGRAPH_GAP` apart, headings by level with room above them, code blocks highlighted with Copy, lists with their
 /// markers beside their items, quotes beside a bar of their theme's colour, tables with a header row in the info
@@ -107,11 +116,46 @@ pub fn markdown_ui(ui: &mut Ui, text: &str) -> Option<String> {
     markdown_read_ui(ui, text, Reading::WEB)
 }
 
-/// Markdown read as `reading` says, drawn as `markdown_ui` draws it. A link clicked in it.
+/// Markdown read as `reading` says, drawn as `markdown_ui` draws it, what a search found marked (`with_found`). A
+/// link clicked in it.
 pub fn markdown_read_ui(ui: &mut Ui, text: &str, reading: Reading) -> Option<String> {
     let blocks = parsed(text, reading);
-    let style = web_style(ui, reading.front_matter);
-    ui.markdown_view(&blocks, &style, &mut CodeBlocks)
+    let mut style = web_style(ui, reading.front_matter);
+    style.found = found_now();
+    let r = ui.markdown_view_response(&blocks, &style, &mut CodeBlocks);
+    if let Some(rect) = r.found {
+        saw_found(rect);
+    }
+    r.clicked
+}
+
+thread_local! {
+    /// What a search found, marked in the markdown and code drawn inside `with_found`, and where the first place was
+    /// drawn.
+    static FOUND: RefCell<Option<(fabric_ui::widgets::Found, Option<fabric_ui::Rect>)>> = const { RefCell::new(None) };
+}
+
+/// Runs `draw` with `found` marked in the markdown and code blocks it draws (`markdown_read_ui`, `code_ui`,
+/// `code_block::lines`): what it gives, and where the first place found was drawn.
+pub fn with_found<R>(found: Option<&fabric_ui::widgets::Found>, draw: impl FnOnce() -> R) -> (R, Option<fabric_ui::Rect>) {
+    let before = FOUND.with(|f| f.replace(found.map(|found| (found.clone(), None))));
+    let r = draw();
+    let at = FOUND.with(|f| std::mem::replace(&mut *f.borrow_mut(), before)).and_then(|(_, at)| at);
+    (r, at)
+}
+
+/// What's to be marked as found in what's drawn now (inside `with_found`).
+pub fn found_now() -> Option<fabric_ui::widgets::Found> {
+    FOUND.with(|f| f.borrow().as_ref().map(|(found, _)| found.clone()))
+}
+
+/// Notes where a place found was drawn: the first is kept.
+pub fn saw_found(rect: fabric_ui::Rect) {
+    FOUND.with(|f| {
+        if let Some((_, at)) = f.borrow_mut().as_mut() {
+            at.get_or_insert(rect);
+        }
+    });
 }
 
 /// How many texts' markdown is kept read, before all are let go.
@@ -196,7 +240,7 @@ fn parsed(text: &str, reading: Reading) -> std::rc::Rc<Vec<fabric_ui::widgets::M
             kept.clear();
         }
         let links = match reading.base {
-            Some(base) => fabric_ui::widgets::MarkdownLinks { base: Some(base), schemes: &FILE_SCHEMES },
+            Some(base) => fabric_ui::widgets::MarkdownLinks { base: Some(base), schemes: if base.starts_with(APP_BASE) { &APP_SCHEMES } else { &FILE_SCHEMES } },
             None => fabric_ui::widgets::MarkdownLinks::default(),
         };
         let line_breaks = if reading.joined { fabric_ui::widgets::LineBreaks::Joined } else { fabric_ui::widgets::LineBreaks::Paragraphs };
@@ -249,6 +293,7 @@ fn web_style(ui: &Ui, front_matter: bool) -> fabric_ui::widgets::MarkdownStyle {
         table_head: Some((info, ink)),
         front_matter,
         selectable: false,
+        found: None,
     }
 }
 
@@ -402,7 +447,7 @@ fn fences(text: &str) -> Vec<(usize, usize)> {
 
 /// `text` with every `<` in its code (fenced blocks and `code` spans) a control character instead, the same length, so
 /// tags are found only outside code, at the same places.
-fn mask_code(text: &str) -> String {
+pub(crate) fn mask_code(text: &str) -> String {
     let mut bytes = text.as_bytes().to_vec();
     let fenced = fences(text);
     for (a, b) in &fenced {
@@ -557,21 +602,14 @@ fn remote(url: &str) -> Option<Result<Vec<Block>, String>> {
 thread_local! {
     /// Each file's tabs chosen, by the file and which tabs they are.
     static CHOSEN: RefCell<HashMap<(String, usize), usize>> = RefCell::new(HashMap::new());
-    /// Files read, by their path in the app's files.
-    static READ: RefCell<HashMap<String, Vec<Block>>> = RefCell::new(HashMap::new());
     /// A link clicked while drawing.
     static CLICKED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Draws `blocks` as `ui` does, the app's components in them drawn by `component` (given each one's name).
-pub fn ui_with(ui: &mut Ui, file: &str, blocks: &[Block], component: &mut dyn FnMut(&mut Ui, &str)) -> Option<String> {
-    read_ui(ui, file, blocks, Reading::WEB, component)
-}
-
-/// Draws `blocks` as `ui_with` does, their markdown read as `reading` says (front matter only at their start).
-pub fn read_ui(ui: &mut Ui, file: &str, blocks: &[Block], reading: Reading, component: &mut dyn FnMut(&mut Ui, &str)) -> Option<String> {
+/// Draws `blocks` as `ui` does, their markdown read as `reading` says (front matter only at their start).
+pub fn read_ui(ui: &mut Ui, file: &str, blocks: &[Block], reading: Reading) -> Option<String> {
     let mut counter = 0;
-    draw(ui, file, blocks, &mut counter, component, reading);
+    draw(ui, file, blocks, &mut counter, reading);
     CLICKED.with(|c| c.borrow_mut().take())
 }
 
@@ -602,16 +640,16 @@ pub fn parsed_blocks(text: &str) -> std::rc::Rc<Vec<Block>> {
 /// nothing. `file` names its tabs chosen. A link clicked in it.
 pub fn prose_ui(ui: &mut Ui, file: &str, text: &str, reading: Reading) -> Option<String> {
     let blocks = parsed_blocks(text);
-    read_ui(ui, file, &blocks, reading, &mut |_, _| {})
+    read_ui(ui, file, &blocks, reading)
 }
 
 /// Draws `blocks`, `file` naming them for the tabs chosen. A link clicked in them, for the caller to follow.
 pub fn ui(ui: &mut Ui, file: &str, blocks: &[Block]) -> Option<String> {
-    ui_with(ui, file, blocks, &mut |_, _| {})
+    read_ui(ui, file, blocks, Reading::WEB)
 }
 
 /// Draws `blocks`, `counter` numbering their tabs.
-fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, component: &mut dyn FnMut(&mut Ui, &str), reading: Reading) {
+fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, reading: Reading) {
     let inner_reading = Reading { front_matter: false, ..reading };
     for (k, block) in blocks.iter().enumerate() {
         // (Front matter only at the very start)
@@ -628,17 +666,12 @@ fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, componen
             Block::Quote { variant, text } => crate::widgets::quote(ui, text, variant),
             Block::Segment(inner) => {
                 // (A webui-page-segment: the theme's segment look, see-through)
-                ui.segment(12.0, |ui| draw(ui, file, inner, counter, component, inner_reading));
+                ui.segment(12.0, |ui| draw(ui, file, inner, counter, inner_reading));
             }
-            Block::Data { .. } | Block::Help { .. } => {}
-            Block::Component(name) => component(ui, name),
-            // (The app's own file, for an address in it)
-            Block::Remote(url) if !url.starts_with("https://") => {
-                let inner = app_file(url);
-                draw(ui, url, &inner, &mut 0, component, Reading::WEB);
-            }
+            // (The app's own components are drawn only by the app's screens)
+            Block::Data { .. } | Block::Help { .. } | Block::Component(_) => {}
             Block::Remote(url) => match remote(url) {
-                Some(Ok(inner)) => draw(ui, url, &inner, &mut 0, component, Reading::WEB),
+                Some(Ok(inner)) => draw(ui, url, &inner, &mut 0, Reading::WEB),
                 Some(Err(err)) => {
                     crate::widgets::alert(ui, &err, "warning", false);
                 }
@@ -657,75 +690,11 @@ fn draw(ui: &mut Ui, file: &str, blocks: &[Block], counter: &mut usize, componen
                     CHOSEN.with(|c| c.borrow_mut().insert(key, chosen));
                 }
                 if let Some((_, inner)) = tabs.get(chosen) {
-                    draw(ui, file, inner, counter, component, inner_reading);
+                    draw(ui, file, inner, counter, inner_reading);
                 }
             }
         }
     }
-}
-
-/// One of the app's own files (`d/...`), read into blocks once.
-pub fn app_file(path: &str) -> Vec<Block> {
-    READ.with(|read| {
-        read.borrow_mut()
-            .entry(path.to_string())
-            .or_insert_with(|| {
-                crate::assets::page(path)
-                    .map(|bytes| parse(&String::from_utf8_lossy(bytes)))
-                    .unwrap_or_default()
-            })
-            .clone()
-    })
-}
-
-/// A page of the app (`d/{route}.md`) drawn natively: one with only Web UI's elements in it, not the app's own
-/// components (which pages with screens on them have). Its title and subtitle, when it is.
-pub fn app_page(route: &str) -> Option<(String, String)> {
-    let path = format!("d/{}.md", route.trim_start_matches('/'));
-    let bytes = crate::assets::page(&path)?;
-    if String::from_utf8_lossy(bytes).contains("<app-") {
-        return None;
-    }
-    let blocks = app_file(&path);
-    Some(
-        blocks
-            .iter()
-            .find_map(|b| match b {
-                Block::Data { title, subtitle } => Some((title.clone(), subtitle.clone())),
-                _ => None,
-            })
-            .unwrap_or_default(),
-    )
-}
-
-/// Draws one of the app's help files (`d/help/...`), read from the files built into the app.
-pub fn help(ui: &mut Ui, path: &str) {
-    // (`{key:files.find}` in help says that action's keys as they're bound now)
-    let blocks = help_file(path, &ui.ctx().keymap);
-    ui.push_id(path, |ui| self::ui(ui, path, &blocks));
-}
-
-thread_local! {
-    /// Help files read, by path and the keymap they were filled from.
-    static HELP_READ: RefCell<HashMap<(String, u64), Vec<Block>>> = RefCell::new(HashMap::new());
-}
-
-/// Help file `path` read, its `{key:...}` filled from `keymap` (`keys::fill_keys`), read again only when the keymap
-/// changes.
-fn help_file(path: &str, keymap: &fabric_ui::Keymap) -> Vec<Block> {
-    HELP_READ.with(|read| {
-        read.borrow_mut()
-            .entry((path.to_string(), keymap.applied))
-            .or_insert_with(|| crate::assets::page(path).map(|bytes| parse(&crate::keys::fill_keys(&String::from_utf8_lossy(bytes), keymap))).unwrap_or_default())
-            .clone()
-    })
-}
-
-/// Draws one of the app's pages (`app_page`), returning a link clicked in it.
-pub fn page_ui(ui: &mut Ui, route: &str) -> Option<String> {
-    let path = format!("d/{}.md", route.trim_start_matches('/'));
-    let blocks = app_file(&path);
-    ui.push_id(&path, |ui| self::ui(ui, &path, &blocks))
 }
 
 #[cfg(test)]
@@ -753,9 +722,6 @@ mod tests {
         assert_eq!(blocks[0], Block::Data { title: String::from("About Task Proxy"), subtitle: String::new() });
         assert_eq!(blocks[1], Block::Markdown(String::from("Text")));
         assert_eq!(blocks[2], Block::Remote(String::from("https://cdn.myfi.ws/d/contact.md")));
-        // Pages with the app's screens in them stay the page's
-        assert!(app_page("about").is_some_and(|(title, _)| title == "About Task Proxy"));
-        assert!(app_page("first_run").is_none());
     }
 
     #[test]
@@ -911,19 +877,6 @@ Inner text
     }
 
     #[test]
-    fn the_app_s_help_files_are_read() {
-        let blocks = parse(include_str!("../d/help/variable_management.md"));
-        let names: Vec<&str> = blocks
-            .iter()
-            .find_map(|b| match b {
-                Block::Tabs { tabs, .. } => Some(tabs.iter().map(|(name, _)| name.as_str()).collect()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        assert_eq!(names, ["Variable Scopes", "Environments", "Sync", "Using Variables"], "{blocks:?}");
-    }
-
-    #[test]
     fn tabs_show_what_their_chosen_one_has() {
         let blocks = parse(HELP);
         let mut harness = fabric_ui::Harness::new(move |ui| {
@@ -944,25 +897,6 @@ Inner text
         assert_eq!(with_emoji("`:rocket:` and :rocket:"), "`:rocket:` and 🚀");
         assert_eq!(with_emoji("```md\n:rocket:\n```\n:rocket:"), "```md\n:rocket:\n```\n🚀");
         assert_eq!(with_emoji("at 10:30:45 and :not_an_emoji_name:"), "at 10:30:45 and :not_an_emoji_name:");
-    }
-
-    /// The page guide's Markdown tab shows what it teaches as Task Proxy draws it: an emoji by name, a task's box, a
-    /// titled code block's title (2026-12-07: shown as `MD:A`, the title cut to its first word), and no Web UI element
-    /// Task Proxy doesn't draw.
-    #[test]
-    fn the_page_guide_shows_what_it_teaches() {
-        let guide = include_str!("../d/help/page_guide.md");
-        assert!(!guide.contains("webui-input-text") && !guide.contains("webui-components"), "elements Task Proxy doesn't draw");
-        let mut h = fabric_ui::Harness::new(|ui| help(ui, "d/help/page_guide.md"));
-        h.set_size(fabric_ui::vec2(900.0, 6000.0)).step();
-        h.click(fabric_ui::Role::Tab, "Markdown").steps(3);
-        let labels: Vec<String> = h.tree().dump().lines().map(String::from).collect();
-        assert!(labels.iter().any(|l| l.contains('🚀')), "an emoji by name");
-        assert!(labels.iter().any(|l| l.contains("CheckBox")), "a task's box: {}", h.tree().dump());
-        let blocks = parse(guide);
-        let titled = fabric_ui::widgets::fence_info("md:Quotes and lines");
-        assert_eq!(titled.1, "Quotes and lines");
-        assert!(!blocks.is_empty());
     }
 
     /// An element written as an example, in a `code` span or a code block, is shown, not read: the page guide's

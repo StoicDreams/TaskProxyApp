@@ -230,16 +230,17 @@ impl Settings {
         }
     }
 
+    /// Performance (a quick setting's card, under its heading): scripts' priority and CPU threads.
     pub(crate) fn performance_ui(&mut self, ui: &mut Ui) {
         self.take_incoming();
-        ui.wrapped_label("These limits apply to the scripts Task Proxy runs: in the Terminal Manager, from pages, and favorites, along with everything those scripts start. A script running now keeps the limits it started with. Scripts opened in a separate terminal window are started by that window, so these can't reach them.");
+        ui.wrapped_label("These limits apply to the scripts Task Proxy runs: in Terminals, from pages, and favorites, along with everything those scripts start. A script running now keeps the limits it started with. Scripts opened in a separate terminal window are started by that window, so these can't reach them.");
         let Some(info) = self.info.clone() else {
             ui.weak("Reading what this computer offers…");
             return;
         };
         let saved = taskproxy::shell_view::app_value(&self.app, PERFORMANCE);
         let (priority, threads) = performance(&saved);
-        ui.heading("Priority");
+        crate::layout::section(ui, "Priority", None, |_| {});
         let mut at = PRIORITIES
             .iter()
             .position(|(id, _)| *id == priority)
@@ -255,7 +256,7 @@ impl Settings {
             priority,
             info["hasIdlePriority"].as_bool().unwrap_or(false),
         ));
-        ui.heading("CPU threads");
+        crate::layout::section(ui, "CPU Threads", None, |_| {});
         let all = info["threads"].as_u64().unwrap_or(1).max(1);
         let can = info["canLimitThreads"].as_bool().unwrap_or(false) && all >= 2;
         let mut shown = if threads > 0 && threads < all {
@@ -470,22 +471,21 @@ impl Settings {
 
     pub(crate) fn updates_ui(&mut self, ui: &mut Ui) {
         self.take_incoming();
-        ui.horizontal_wrapped(|ui| {
-            if crate::widgets::button(ui, "Check for Updates", "primary").clicked() {
-                self.check_updates();
-            }
-            if ui
-                .add_enabled(self.update.is_some(), |ui| crate::widgets::button(ui, "Install Updates", "success"))
-                .clicked()
-            {
-                self.install();
-            }
-        });
-        crate::widgets::badge(
+        // The version at the left; Check for Updates, then Install Updates (the primary action) at the right
+        let current = format!("Current Version: v{}", current_version(&self.app));
+        let (_, pressed) = crate::widgets::action_row(
             ui,
-            &format!("Current Version: v{}", current_version(&self.app)),
-            "info",
+            |ui| {
+                crate::widgets::badge(ui, &current, "info");
+            },
+            &[crate::widgets::Action::icon("Check for Updates", "refresh", ""), crate::widgets::Action::icon("Install Updates", "download", "success").enabled(self.update.is_some())],
         );
+        if pressed[0].clicked() {
+            self.check_updates();
+        }
+        if pressed[1].clicked() {
+            self.install();
+        }
         if let Some((note, variant)) = self.note.clone() {
             let variant = match variant {
                 Variant::Success => "success",

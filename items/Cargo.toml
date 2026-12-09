@@ -1,0 +1,20 @@
+# Task Proxy's item store: Features, Problems, Solutions, Tasks and Stories kept as one markdown file each, read into
+# memory with an index of kinds, tags and links. It knows nothing of the app: the app gives it a folder (a project's
+# .taskproxy/data/) or a backend of its own (the computer's items, encrypted). See README.md and the Task Items Format
+# page for the file format.
+[package]
+name = "taskproxy-items"
+version = "0.1.0"
+description = "Stoic Dreams Task Proxy's task items"
+authors = ["Stoic Dreams <support@stoicdreams.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://www.github.com/StoicDreams/TaskProxyApp"
+edition = "2024"
+publish = false
+
+[lib]
+name = "taskproxy_items"
+
+[dependencies]
+getrandom = "0.3"
+serde_json = "1"

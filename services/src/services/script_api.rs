@@ -1,4 +1,4 @@
-//! What scripts Task Proxy runs can ask of it, such as opening a terminal in the Terminal Manager rather than a
+//! What scripts Task Proxy runs can ask of it, such as opening a terminal in Terminals rather than a
 //! terminal window of its own.
 //!
 //! Every script Task Proxy runs gets the `TaskProxy` PowerShell module on `PSModulePath`, the address of a local
@@ -110,8 +110,8 @@ fn terminal_script(request: &TerminalRequest) -> String {
         .filter(|folder| !folder.trim().is_empty())
     {
         Some(folder) => format!(
-            "Set-Location -LiteralPath '{}'\n{}\n",
-            folder.replace('\'', "''"),
+            "Set-Location -LiteralPath {}\n{}\n",
+            crate::common::powershell_quoted(folder),
             request.command
         ),
         None => format!("{}\n", request.command),

@@ -117,6 +117,41 @@ pub(crate) fn host_env() -> &'static [(String, Option<String>)] {
     })
 }
 
+/// `text` as a PowerShell single-quoted string, quotes and all: every quote PowerShell ends one at (`'` and the
+/// typographic `‘ ’ ‚ ‛`) doubled, so nothing in it can end the string.
+pub fn powershell_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// Whether this computer's file system tells paths apart only by more than case (Windows' and macOS' do not).
+pub const PATHS_IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// `path` as paths are compared on this computer: forward slashes, and lower case only where case doesn't tell
+/// paths apart (Windows, macOS). On Linux `/w/shop` and `/w/Shop` are different projects.
+pub fn path_key(path: &str) -> String {
+    path_key_for(path, PATHS_IGNORE_CASE)
+}
+
+/// `path` with forward slashes, lower case when `ignore_case`.
+pub fn path_key_for(path: &str, ignore_case: bool) -> String {
+    let path = path.replace('\\', "/");
+    if ignore_case { path.to_lowercase() } else { path }
+}
+
+/// Whether `a` and `b` name the same path on this computer (see `path_key`).
+pub fn same_path(a: &str, b: &str) -> bool {
+    path_key(a) == path_key(b)
+}
+
 pub(crate) fn get_hash_code(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
@@ -183,6 +218,31 @@ pub(crate) fn ensure_inside_root(root: &Path, target: &Path) -> Result<(), Strin
     }
 }
 
+/// `target`'s path from `root`, as it really is: links followed as far as it exists (the rest as given, never `..`).
+/// None when it's outside `root`. A path's own words can't be trusted to say where it is: `g/hooks/x`, `g` a link
+/// to `.git`, is `.git/hooks/x`.
+pub(crate) fn real_relative(root: &Path, target: &Path) -> Option<PathBuf> {
+    let root = fs::canonicalize(root).ok()?;
+    let mut existing = target;
+    let mut rest = Vec::new();
+    let real = loop {
+        if fs::symlink_metadata(existing).is_ok() {
+            break fs::canonicalize(existing).ok()?;
+        }
+        rest.push(existing.components().next_back()?);
+        existing = existing.parent()?;
+    };
+    let mut resolved = real;
+    for part in rest.iter().rev() {
+        match part {
+            std::path::Component::Normal(name) => resolved.push(name),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    resolved.strip_prefix(&root).ok().map(Path::to_path_buf)
+}
+
 /// Replace a file in one step, so a crash mid-write cannot leave it truncated.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -232,7 +292,24 @@ pub(crate) fn walk_project_files(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn powershell_strings_hold_every_quote_that_would_end_them() {
+        assert_eq!(powershell_quoted("it's"), "'it''s'");
+        assert_eq!(powershell_quoted("x\u{2019};calc;\u{2019}"), "'x\u{2019}\u{2019};calc;\u{2019}\u{2019}'");
+        assert_eq!(powershell_quoted("\u{2018}\u{201A}\u{201B}"), "'\u{2018}\u{2018}\u{201A}\u{201A}\u{201B}\u{201B}'");
+    }
+
     use super::*;
+
+    /// Paths differ by case only where the file system tells them apart: on Linux, not on Windows or macOS.
+    #[test]
+    fn paths_are_compared_by_case_as_the_computer_does() {
+        assert_eq!(path_key_for("C:\\W\\Shop", true), "c:/w/shop");
+        assert_eq!(path_key_for("/w/Shop", false), "/w/Shop");
+        assert!(same_path("/w/shop", "\\w\\shop"));
+        assert_eq!(same_path("/w/shop", "/w/Shop"), PATHS_IGNORE_CASE);
+    }
 
     #[test]
     fn relative_paths_stay_below_their_base() {

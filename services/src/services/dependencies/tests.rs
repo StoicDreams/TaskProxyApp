@@ -1,0 +1,128 @@
+//! Dependencies: each package manager's files read, ranges fitted, registries and OSV played.
+
+use super::*;
+use crate::datatypes::CurrentProject;
+
+fn v(text: &str) -> semver::Version {
+    version(text).unwrap()
+}
+
+#[test]
+fn ranges_fit_as_each_manager_reads_them() {
+    assert!(fits("npm", "^1.2.0", &v("1.9.0")) && !fits("npm", "^1.2.0", &v("2.0.0")));
+    assert!(fits("npm", "~1.2.0", &v("1.2.9")) && !fits("npm", "~1.2.0", &v("1.3.0")));
+    assert!(fits("npm", "1.2.0", &v("1.2.0")) && !fits("npm", "1.2.0", &v("1.2.1")), "a bare npm version is exact");
+    assert!(fits("npm", ">=1.0.0 <2.0.0", &v("1.5.0")));
+    assert!(fits("cargo", "1.2", &v("1.8.0")) && !fits("cargo", "1.2", &v("2.0.0")), "a bare Cargo version is ^");
+    assert!(fits("cargo", "0.4", &v("0.4.9")) && !fits("cargo", "0.4", &v("0.5.0")));
+    assert!(fits("nuget", "13.0.1", &v("13.0.3")) && !fits("nuget", "13.0.1", &v("14.0.0")));
+    assert!(fits("nuget", "[1.0,2.0)", &v("1.9.0")) && !fits("nuget", "[1.0,2.0)", &v("2.0.0")));
+    assert!(fits("pip", "==2.31.0", &v("2.31.0")) && !fits("pip", "==2.31.0", &v("2.32.0")));
+    assert!(fits("pip", ">=2.0,<3", &v("2.5.0")) && !fits("pip", ">=2.0,<3", &v("3.0.0")));
+    assert!(fits("npm", "workspace:*", &v("9.9.9")));
+    assert_eq!(step(&v("1.2.3"), &v("1.2.4")), "patch");
+    assert_eq!(step(&v("1.2.3"), &v("1.3.0")), "minor");
+    assert_eq!(step(&v("1.2.3"), &v("2.0.0")), "major");
+    assert_eq!(step(&v("0.4.0"), &v("0.5.0")), "major", "a 0.x minor breaks");
+    assert_eq!(step(&v("1.2.3"), &v("1.2.3")), "");
+}
+
+#[test]
+fn each_managers_files_are_read_with_their_locked_versions() {
+    let npm = read_npm("web/package.json", r#"{ "dependencies": { "react": "^18.2.0" }, "devDependencies": { "vite": "~5.0.0" } }"#, Some(r#"{ "packages": { "node_modules/react": { "version": "18.3.1" } } }"#));
+    assert_eq!(npm.len(), 2);
+    assert_eq!((npm[0].name.as_str(), npm[0].current.as_str(), npm[0].dev), ("react", "18.3.1", false));
+    assert_eq!((npm[1].name.as_str(), npm[1].current.as_str(), npm[1].dev), ("vite", "5.0.0", true));
+    let cargo = read_cargo("Cargo.toml", "[dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\nlocal = { path = \"../x\" }\nrenamed = { package = \"regex\", version = \"1\" }\n[dev-dependencies]\ntempfile = \"3\"\n", Some("[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\n[[package]]\nname = \"regex\"\nversion = \"1.10.0\"\n"));
+    let names: Vec<(&str, &str)> = cargo.iter().map(|d| (d.name.as_str(), d.current.as_str())).collect();
+    assert_eq!(names, [("regex", "1.10.0"), ("serde", "1.0.200"), ("tempfile", "3.0.0")], "(a table's names in order)");
+    let nuget = read_nuget("Api/Api.csproj", "<ItemGroup>\n<PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.1\" />\n<PackageReference Include=\"Serilog\">\n  <Version>3.1.0</Version>\n</PackageReference>\n</ItemGroup>");
+    assert_eq!(nuget.iter().map(|d| (d.name.as_str(), d.range.as_str())).collect::<Vec<_>>(), [("Newtonsoft.Json", "13.0.1"), ("Serilog", "3.1.0")]);
+    let pip = read_pip("requirements.txt", "# tools\nrequests==2.31.0\nflask>=2.0 ; python_version > '3.8'\n-r other.txt\nuvicorn[standard]~=0.29\n");
+    assert_eq!(pip.iter().map(|d| (d.name.as_str(), d.range.as_str(), d.current.as_str())).collect::<Vec<_>>(), [("requests", "==2.31.0", "2.31.0"), ("flask", ">=2.0", ""), ("uvicorn", "~=0.29", "")]);
+    assert_eq!(update_command(&npm[1], "5.0.9"), "npm install vite@5.0.9 --save-dev");
+    assert_eq!(update_command(&cargo[1], "1.0.210"), "cargo update -p serde --precise 1.0.210");
+    assert_eq!(update_command(&cargo[1], "2.0.0"), "cargo add serde@2.0.0");
+}
+
+/// The project's dependencies are listed with the newest in range and overall from the registry, and a notice
+/// against the version used, with what fixes it.
+#[tokio::test]
+async fn dependencies_are_looked_up_in_their_registry_and_osv() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("package.json"), r#"{ "dependencies": { "lodash": "^4.17.0" } }"#).unwrap();
+    std::fs::write(root.join("package-lock.json"), r#"{ "packages": { "node_modules/lodash": { "version": "4.17.20" } } }"#).unwrap();
+    app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().to_string();
+    let played = crate::os::play(&app);
+    played.answer("https://registry.npmjs.org/lodash", 200, r#"{ "versions": { "4.17.20": {}, "4.17.21": {}, "5.0.0": {}, "5.1.0-beta.1": {} } }"#);
+    played.reply("https://api.osv.dev/v1/query", crate::os::HttpReply { status: 200, headers: Vec::new(), body: br#"{ "vulns": [{ "id": "GHSA-1", "summary": "Prototype pollution", "affected": [{ "ranges": [{ "events": [{ "introduced": "0" }, { "fixed": "4.17.21" }] }] }] }] }"#.to_vec() });
+    let listed = dependencies_list(app.clone()).await.unwrap();
+    let lodash = &listed["dependencies"][0];
+    assert_eq!((lodash["current"].as_str(), lodash["inRange"].as_str(), lodash["newest"].as_str(), lodash["step"].as_str()), (Some("4.17.20"), Some("4.17.21"), Some("5.0.0"), Some("major")));
+    assert_eq!(lodash["vulnerable"][0]["fixed"], "4.17.21");
+    assert_eq!(lodash["updateInRange"], "npm install lodash@4.17.21");
+    let osv: Value = serde_json::from_slice(&played.sent()[0].body).unwrap();
+    assert_eq!(osv["package"]["ecosystem"], "npm");
+    // Only an update runs, in a trusted project
+    let update = |name: &str, to: &str| dependency_update(app.clone(), String::from("package.json"), String::from(name), String::from(to), false, false, false);
+    assert!(update("lodash", "4.17.21 (Start-Process calc)").await.unwrap_err().contains("isn't a version"));
+    assert!(update("lodash", "https://evil.example/x.tgz").await.is_err());
+    assert!(update("evil", "1.0.0").await.unwrap_err().contains("names no dependency"));
+    assert!(update("lodash", "4.17.21").await.unwrap_err().starts_with("Trust "));
+}
+
+/// Release notes: the registry names the package's repository, and GitHub's releases after the version used up to the
+/// one chosen are read, newest first; a PyPI package's own changelog link is kept.
+#[tokio::test]
+async fn release_notes_between_two_versions_are_read_from_github() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    let played = crate::os::play(&app);
+    played.answer("https://registry.npmjs.org/lodash", 200, r#"{ "repository": { "type": "git", "url": "git+https://github.com/lodash/lodash.git" } }"#);
+    played.answer("https://api.github.com/repos/lodash/lodash/releases?per_page=100", 200, r#"[
+        { "tag_name": "v5.0.0", "name": "5", "body": "Breaking", "html_url": "https://github.com/lodash/lodash/releases/tag/v5.0.0" },
+        { "tag_name": "v4.17.21", "name": "Fix", "body": "Security fix", "html_url": "u" },
+        { "tag_name": "v4.17.20", "body": "Old" },
+        { "tag_name": "v4.18.0-rc.1", "prerelease": true, "body": "Pre" }
+    ]"#);
+    let notes = dependency_notes(app.clone(), String::from("npm"), String::from("lodash"), String::from("4.17.20"), String::from("4.17.21")).await.unwrap();
+    assert_eq!(notes["releases"].as_array().map(|r| r.iter().map(|r| r["version"].as_str().unwrap().to_string()).collect::<Vec<_>>()), Some(vec![String::from("4.17.21")]));
+    assert_eq!(notes["releases"][0]["text"], "Security fix");
+    assert_eq!(notes["link"], "https://github.com/lodash/lodash/releases");
+    let wide = dependency_notes(app.clone(), String::from("npm"), String::from("lodash"), String::from("4.17.20"), String::from("5.0.0")).await.unwrap();
+    assert_eq!(wide["releases"].as_array().unwrap().len(), 2);
+    assert_eq!(wide["releases"][0]["version"], "5.0.0", "newest first");
+    // PyPI: its changelog named
+    played.answer("https://pypi.org/pypi/requests/json", 200, r#"{ "info": { "project_urls": { "Changelog": "https://requests.readthedocs.io/en/latest/community/updates/", "Source": "https://github.com/psf/requests" } } }"#);
+    played.answer("https://api.github.com/repos/psf/requests/releases?per_page=100", 200, "[]");
+    let pip = dependency_notes(app.clone(), String::from("pip"), String::from("requests"), String::from("2.31.0"), String::from("2.32.0")).await.unwrap();
+    assert_eq!(pip["link"], "https://requests.readthedocs.io/en/latest/community/updates/");
+    assert!(dependency_notes(app, String::from("gem"), String::from("x"), String::new(), String::from("1.0.0")).await.is_err());
+}
+
+/// NuGet's nuspec names the repository; addresses name GitHub repositories in their forms.
+#[test]
+fn sources_are_read_from_each_registry() {
+    let nuspec = r#"<package><metadata><id>Newtonsoft.Json</id><repository type="git" url="https://github.com/JamesNK/Newtonsoft.Json" /></metadata></package>"#;
+    assert_eq!(source_of("nuget", nuspec).0.as_deref(), Some("https://github.com/JamesNK/Newtonsoft.Json"));
+    assert_eq!(source_of("cargo", r#"{ "crate": { "repository": "https://github.com/serde-rs/serde" } }"#).0.as_deref(), Some("https://github.com/serde-rs/serde"));
+    assert_eq!(github_repo("git+https://github.com/lodash/lodash.git").as_deref(), Some("lodash/lodash"));
+    assert_eq!(github_repo("git@github.com:o/n.git").as_deref(), Some("o/n"));
+    assert_eq!(github_repo("https://gitlab.com/o/n"), None);
+    assert_eq!(github_repo("https://github.com/o/n;rm"), None);
+}
+
+/// An update on a branch of its own switches to it first, and with tests runs them after, its exit code the run's.
+#[test]
+fn an_update_runs_on_its_branch_then_the_tests() {
+    assert_eq!(update_branch("@scope/pkg", "2.3.0"), "deps/scope-pkg-2.3.0");
+    let script = update_script("web", "npm install lodash@4.17.21", "npm", Some("deps/lodash-4.17.21"), true);
+    let lines: Vec<&str> = script.lines().collect();
+    assert_eq!(lines[0], "git -C 'web' switch -c 'deps/lodash-4.17.21'");
+    assert_eq!(lines[3], "npm install lodash@4.17.21");
+    assert!(script.ends_with("npm test\nexit $LASTEXITCODE"), "{script}");
+    assert_eq!(update_script(".", "cargo update -p serde --precise 2.0.1", "cargo", None, false), "Set-Location -LiteralPath '.'\ncargo update -p serde --precise 2.0.1");
+}

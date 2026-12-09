@@ -239,7 +239,9 @@ pub fn action_row<R>(ui: &mut Ui, left: impl FnOnce(&mut Ui) -> R, right: &[Acti
         (end - need, used.max.y + t.item_spacing.y)
     };
     let (responses, bottom) = {
-        let mut child = ui.child_ui(Rect::from_min_max(vec2(x, y), vec2(end, y + 1e5)), fabric_ui::Direction::Horizontal { wrap: true });
+        // (A point to spare at the end: text measured a hair wider when drawn than when summed put the last button on
+        // a row of its own, 2026-12-08)
+        let mut child = ui.child_ui(Rect::from_min_max(vec2(x, y), vec2(end + 1.0, y + 1e5)), fabric_ui::Direction::Horizontal { wrap: true });
         let responses: Vec<Response> = right.iter().map(|a| a.ui(&mut child)).collect();
         let used_right = child.used_rect();
         let bottom = if right.is_empty() { y } else { used_right.max.y.max(y + h) };
@@ -324,6 +326,54 @@ pub fn badge(ui: &mut Ui, text: &str, theme: &str) -> Response {
     let r = ui.interact(rect, id, Sense::HOVER);
     ui.access(&r, Role::Label, text);
     r
+}
+
+/// A badge kept to the room left on its row (in a table's cell, say): ended with "…" when its text doesn't fit, the
+/// whole text its tooltip.
+pub fn badge_fitted(ui: &mut Ui, text: &str, theme: &str) -> Response {
+    let t = ui.theme().clone();
+    let (bg, ink) = filled(ui, theme).unwrap_or((t.accent, text_on(t.accent)));
+    let (galley, cut) = ui.layout_text_fitted(text, t.text_size, (ui.available_width() - 10.0).max(0.0));
+    let rect = ui.allocate(vec2(galley.size.x + 10.0, galley.size.y + 2.0));
+    ui.paint_rect(rect, bg, t.radius);
+    ui.paint_galley(vec2(rect.min.x + 5.0, rect.min.y + 1.0), &galley, ink);
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::HOVER);
+    ui.access(&r, Role::Label, text);
+    if cut {
+        ui.tooltip(&r, text);
+    }
+    r
+}
+
+/// Badges in a row kept to the room left on it: as many as fit whole, then "+N" for the rest, which lists them as
+/// its tooltip (a single one that doesn't fit ends with "…"). Each is (text, theme, tooltip); returns each one drawn's
+/// response, by index.
+pub fn badges_fitted(ui: &mut Ui, items: &[(String, &str, String)]) -> Vec<(usize, Response)> {
+    let t = ui.theme().clone();
+    let gap = t.item_spacing.x;
+    let width = |ui: &mut Ui, text: &str| ui.layout_text(text, t.text_size, None).size.x + 10.0;
+    let mut out = Vec::new();
+    for (at, (text, theme, tip)) in items.iter().enumerate() {
+        let room = ui.available_width();
+        let left = items.len() - at - 1;
+        let more = if left > 0 { width(ui, &format!("+{left}")) + gap } else { 0.0 };
+        if at > 0 && width(ui, text) + more > room {
+            let rest: Vec<&str> = items[at..].iter().map(|(text, ..)| text.as_str()).collect();
+            let r = badge(ui, &format!("+{}", rest.len()), "secondary");
+            ui.tooltip(&r, &rest.join("\n"));
+            if let Some(node) = ui.access_get(r.id) {
+                node.label = format!("{} more: {}", rest.len(), rest.join(", "));
+            }
+            break;
+        }
+        let r = badge_fitted(ui, text, theme);
+        if !tip.is_empty() {
+            ui.tooltip(&r, tip);
+        }
+        out.push((at, r));
+    }
+    out
 }
 
 /// Text after a bold term, as the web app's `<strong>Term:</strong> value` lines: one label to a screen reader.
@@ -436,36 +486,6 @@ pub fn nav_link(ui: &mut Ui, icon: &str, name: &str, selected: bool, indent: f32
     if r.hovered {
         ui.set_cursor_icon(CursorIcon::PointingHand);
     }
-    ui.access(&r, Role::ToggleButton, name).selected = Some(selected);
-    if cut {
-        ui.tooltip(&r, name);
-    }
-    r
-}
-
-/// The nav's first link, home: the logo (when it's loaded) and `name` larger, underlined as the web one is.
-pub fn home_link(ui: &mut Ui, logo: Option<fabric_ui::TextureId>, name: &str, selected: bool) -> Response {
-    let width = ui.available_width();
-    let rect = ui.allocate(vec2(width, 68.0));
-    let id = ui.next_id();
-    let r = ui.interact(rect, id, Sense::CLICK);
-    let theme = ui.theme().clone();
-    if r.hovered {
-        ui.paint_rect(rect, theme.button.hovered.bg.alpha(0.35), 0.0);
-        ui.set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let mut x = rect.min.x + 4.0;
-    if let Some(logo) = logo {
-        let side = 64.0;
-        ui.paint_image(logo, Rect::from_min_size(vec2(x, rect.center().y - side / 2.0), vec2(side, side)), Color::WHITE);
-        x += side + 8.0;
-    }
-    let (galley, cut) = ui.layout_text_fitted(name, theme.heading_size * 1.3, rect.max.x - 4.0 - x);
-    let at = vec2(x, rect.center().y - galley.size.y / 2.0);
-    let text = if selected { theme.strong_text } else { theme.text };
-    ui.paint_galley(at, &galley, text);
-    let y = at.y + galley.size.y;
-    ui.paint_rect(Rect::from_min_max(vec2(at.x, y - 1.0), vec2(at.x + galley.size.x, y + 1.0)), text, 0.0);
     ui.access(&r, Role::ToggleButton, name).selected = Some(selected);
     if cut {
         ui.tooltip(&r, name);
@@ -1181,6 +1201,29 @@ pub fn progress_bar(ui: &mut Ui, done: f32, label: &str, theme: &str) -> Respons
 mod tests {
     use super::*;
     use fabric_ui::Harness;
+
+    /// Buttons at a row's right stay on one row when there's room for them all, whatever the text's size and the
+    /// row's spacing (2026-12-08: Logs' Copy Shown wrapped under the others on a wide row).
+    #[test]
+    fn an_action_rows_buttons_stay_on_one_row_when_they_fit() {
+        for (text_size, spacing) in [(13.0, 8.0), (16.0, 8.0), (16.0, 16.0), (20.0, 4.0)] {
+            let mut harness = Harness::new(move |ui| {
+                ui.ctx().theme.text_size = text_size;
+                ui.ctx().theme.item_spacing.x = spacing;
+                let actions = [
+                    Action::new("Clear", "secondary"),
+                    Action::new("Copy Link", "secondary").enabled(false),
+                    Action::new("Copy Selected", "secondary").enabled(false),
+                    Action::new("Copy Shown", "secondary"),
+                ];
+                action_row(ui, |ui| { ui.label("715 of 715 lines"); }, &actions);
+            });
+            harness.set_size(vec2(1900.0, 300.0)).steps(2);
+            let tops: Vec<f32> = ["Clear", "Copy Link", "Copy Selected", "Copy Shown"].iter().map(|b| harness.get(Role::Button, b).rect.min.y).collect();
+            assert!(tops.iter().all(|t| (t - tops[0]).abs() < 0.5), "{text_size} {spacing}: {tops:?}");
+            assert!(harness.get(Role::Button, "Copy Shown").rect.max.x <= 1900.5);
+        }
+    }
 
     #[test]
     fn a_progress_bar_says_its_percent_and_keeps_within_its_ends() {

@@ -35,6 +35,13 @@ pub(crate) const CHANGED: &str = "sync-changed";
 pub(crate) const AVAILABLE: &str = "sync-available";
 /// What a project with no git remote is synced as, before its id.
 const OWN_PROJECT: &str = "project:";
+/// The scope of the app's own settings that sync when switched on, each kept as its JSON text.
+pub(crate) const APP_SETTINGS: &str = "app";
+/// The app's settings that may sync: only these are ever read or applied, whatever another computer sends.
+pub(crate) const SYNCABLE_SETTINGS: [&str; 1] = ["app-keymap"];
+/// The scope of the computer's task items (`services::tasks`, in no project), each kept as its file's text by file
+/// name, when switched on whole.
+pub(crate) const TASKS: &str = "tasks";
 
 /// A map keyed by `Key`, kept as a list of pairs (a JSON object's keys must be text).
 mod pairs {
@@ -174,6 +181,56 @@ pub(crate) fn global_locals(data: &TaskProxyData, scope: &ScopeSync, kept: &BTre
                 defined: kind.is_some(),
                 kind: kind.unwrap_or_else(|| String::from("secret")),
             }
+        })
+        .collect()
+}
+
+/// The app's settings synced here (`SYNCABLE_SETTINGS` switched on), as JSON text.
+pub(crate) fn settings_locals(data: &TaskProxyData, scope: &ScopeSync) -> Vec<LocalValue> {
+    SYNCABLE_SETTINGS
+        .iter()
+        .filter(|name| scope.synced(name))
+        .map(|name| LocalValue {
+            key: Key::new(APP_SETTINGS, "", name),
+            value: data.data.get(*name).filter(|value| !value.is_null()).map(Value::to_string),
+            kind: String::from("json"),
+            defined: true,
+        })
+        .collect()
+}
+
+/// The change to app data that applies settings from other computers: only `SYNCABLE_SETTINGS`, each read back from
+/// its JSON text (text that isn't JSON is left alone).
+pub(crate) fn settings_patch(apply: &[(Key, Version)]) -> DataPatch {
+    let mut patch = DataPatch::default();
+    for (key, version) in apply {
+        if key.scope != APP_SETTINGS || !SYNCABLE_SETTINGS.contains(&key.name.as_str()) {
+            continue;
+        }
+        match &version.value {
+            Some(text) => {
+                if let Ok(value) = serde_json::from_str::<Value>(text) {
+                    patch.set.insert(key.name.clone(), value);
+                }
+            }
+            None => patch.remove.push(key.name.clone()),
+        }
+    }
+    patch
+}
+
+/// The computer's task item files synced (every item's and the quick tags'), with their texts: one kept here whose
+/// file is gone reads as deleted, so its removal syncs.
+pub(crate) fn tasks_locals(files: &BTreeMap<String, String>, kept: &BTreeMap<Key, Entry>) -> Vec<LocalValue> {
+    let mut names: BTreeSet<String> = files.keys().filter(|name| crate::services::tasks::syncs(name)).cloned().collect();
+    names.extend(kept.keys().filter(|key| key.scope == TASKS).map(|key| key.name.clone()));
+    names
+        .into_iter()
+        .map(|name| LocalValue {
+            key: Key::new(TASKS, "", &name),
+            value: files.get(&name).cloned(),
+            kind: String::from("task"),
+            defined: files.contains_key(&name),
         })
         .collect()
 }
@@ -375,6 +432,43 @@ async fn reconcile_held(app: &AppCtx, mode: Mode) -> Result<bool, String> {
     if let Some(patch) = global {
         crate::services::shared_data::apply_app_patch(app.clone(), app.state(), app.state(), patch, String::from("sync"), None).await?;
     }
+    // The app's settings switched on, such as the keymap.
+    let settings = {
+        let data = lock(app.state::<SharedAppData>())?;
+        let mut store = lock(&state(app).store)?;
+        let scope = store.settings.get(APP_SETTINGS).cloned().unwrap_or_default();
+        if !data.is_saved || scope.is_empty() {
+            None
+        } else {
+            let me = Me { id: store.own_id(), name: super::service::this_computer_name(app) };
+            let locals = settings_locals(&data, &scope);
+            let SyncStore { entries, applied, .. } = &mut *store;
+            let applied = &mut applied.entry(APP_SETTINGS.into()).or_default().0;
+            let found = sync::reconcile(entries, applied, &locals, mode, &me, now());
+            changed |= !found.changed.is_empty();
+            let patch = settings_patch(&found.apply);
+            (!patch.set.is_empty() || !patch.remove.is_empty()).then_some(patch)
+        }
+    };
+    if let Some(patch) = settings {
+        crate::services::shared_data::apply_app_patch(app.clone(), app.state(), app.state(), patch, String::from("sync"), None).await?;
+    }
+    // The computer's task items, when switched on.
+    let tasks_on = lock(&state(app).store)?.settings.get(TASKS).is_some_and(|scope| !scope.is_empty());
+    let task_files = if tasks_on { crate::services::tasks::computer_files(app).map_err(|err| eprintln!("Task items can't sync: {err}")).ok() } else { None };
+    if let Some(files) = task_files {
+        let apply = {
+            let mut store = lock(&state(app).store)?;
+            let me = Me { id: store.own_id(), name: super::service::this_computer_name(app) };
+            let locals = tasks_locals(&files.snapshot(), &store.entries);
+            let SyncStore { entries, applied, .. } = &mut *store;
+            let applied = &mut applied.entry(TASKS.into()).or_default().0;
+            let found = sync::reconcile(entries, applied, &locals, mode, &me, now());
+            changed |= !found.changed.is_empty();
+            found.apply.into_iter().map(|(key, version)| (key.name, version.value)).collect::<Vec<_>>()
+        };
+        crate::services::tasks::apply_synced(app, &files, &apply)?;
+    }
     // The open project's.
     let (id, path) = {
         let project = lock(app.state::<CurrentProject>())?;
@@ -569,7 +663,7 @@ pub(crate) fn require_sync_computer(app: &AppCtx, key: &str) -> Result<(), Strin
     if store.loaded && store.approved(key) && is_computer {
         Ok(())
     } else {
-        Err(String::from("This computer doesn't sync variables with yours. Approve it for sync there, in Settings, under Remote Connections."))
+        Err(String::from("This computer doesn't sync variables with yours. Approve it for sync there, in Tools, Account, under Remote Connections."))
     }
 }
 
@@ -611,7 +705,7 @@ pub(crate) fn peer_ready(app: &AppCtx, desktop_id: &str) {
 /// another computer can be applied in between (which would take the value the patch replaced for the newer one).
 /// What changed is passed on.
 pub(crate) async fn edit<T>(app: &AppCtx, patch: &DataPatch, apply: impl Future<Output = Result<T, String>>) -> Result<T, String> {
-    let touches = |key: &str| !is_app_key(key) && (!key.starts_with('_') || key == "_environments" || key == "_activeEnvironment");
+    let touches = |key: &str| SYNCABLE_SETTINGS.contains(&key) || (!is_app_key(key) && (!key.starts_with('_') || key == "_environments" || key == "_activeEnvironment"));
     let relevant = patch.set.keys().any(|key| touches(key)) || patch.remove.iter().any(|key| touches(key)) || patch.fields.contains_key("variables");
     if !relevant || !lock(&state(app).store).is_ok_and(|store| store.loaded && store.in_use()) {
         return apply.await;
@@ -624,6 +718,19 @@ pub(crate) async fn edit<T>(app: &AppCtx, patch: &DataPatch, apply: impl Future<
         finish(app, changed);
     }
     result
+}
+
+/// The computer's task items changed here: compared with what's kept right away (so an exchange arriving after can't
+/// take the change back), and what changed passed on.
+pub(crate) async fn tasks_edited(app: &AppCtx) {
+    let on = lock(&state(app).store).is_ok_and(|store| store.loaded && store.settings.get(TASKS).is_some_and(|scope| !scope.is_empty()));
+    if !on {
+        return;
+    }
+    let working = state(app).working.lock().await;
+    let changed = reconcile_held(app, Mode::Edited).await;
+    drop(working);
+    finish(app, changed);
 }
 
 /// App data or a project was read: what's kept is applied to it.
@@ -666,6 +773,8 @@ fn finish(app: &AppCtx, changed: Result<bool, String>) {
 fn scope_id(app: &AppCtx, scope: &str) -> Result<String, String> {
     match scope {
         "global" => Ok(String::from(GLOBAL)),
+        "app" => Ok(String::from(APP_SETTINGS)),
+        "tasks" => Ok(String::from(TASKS)),
         "project" => {
             let id = lock(app.state::<CurrentProject>())?.id.clone();
             if id.is_empty() { Err(String::from("Open a project first.")) } else { Ok(id) }
@@ -722,12 +831,40 @@ fn variables_status(store: &SyncStore, me: &str, scope_name: &str, sync_id: Opti
         .collect()
 }
 
+/// The computer's task items' sync: `{on, last: {at, by}?, conflicts: [{file, choices: [{name, at, by, deleted}]}]}`,
+/// each conflict's first choice the one used here. A choice's `name` is its item's, read from its text.
+fn tasks_status(store: &SyncStore, me: &str) -> Value {
+    let on = store.settings.get(TASKS).is_some_and(|scope| !scope.is_empty());
+    let kept: Vec<&Entry> = store.entries.values().filter(|entry| entry.key.scope == TASKS).collect();
+    let last = kept
+        .iter()
+        .map(|entry| &entry.current)
+        .filter(|version| version.by != me)
+        .max_by_key(|version| version.at)
+        .map(|version| json!({ "at": version.at, "by": version.by_name }));
+    let name_in = |file: &str, text: &Option<String>| {
+        text.as_deref().and_then(|text| taskproxy_items::Item::parse(text, Some(file)).ok()).map(|item| item.name).unwrap_or_default()
+    };
+    let conflicts: Vec<Value> = kept
+        .iter()
+        .filter(|entry| !entry.others.is_empty())
+        .map(|entry| {
+            let choices: Vec<Value> = std::iter::once(&entry.current)
+                .chain(entry.others.iter())
+                .map(|version| json!({ "name": name_in(&entry.key.name, &version.value), "at": version.at, "by": version.by_name, "deleted": version.value.is_none() }))
+                .collect();
+            json!({ "file": entry.key.name, "choices": choices })
+        })
+        .collect();
+    json!({ "on": on, "last": last, "conflicts": conflicts })
+}
+
 /// A computer's key and name.
 type Named = (String, String);
 
 /// Everything the Sync parts of Settings and Variables show: `{ready, computers: [{key, name, code, added, lastSynced,
 /// connected}], candidates: [{key, name, code}], global: {all, variables}, project: {id, name, syncId, matchedBy,
-/// matched, all, variables, linkOptions: [{syncId, name}]}?}`.
+/// matched, all, variables, linkOptions: [{syncId, name}]}?, settings: {name: synced}}`.
 pub(crate) async fn sync_status(app: AppCtx) -> Result<Value, String> {
     let open = open_sync_id(&app)?;
     let routes = app.state::<super::Remote>().routes();
@@ -795,13 +932,19 @@ pub(crate) async fn sync_status(app: AppCtx) -> Result<Value, String> {
         }
         None => Value::Null,
     };
-    Ok(json!({ "ready": store.loaded, "computers": computers, "candidates": candidates, "global": global, "project": project }))
+    let app_scope = store.settings.get(APP_SETTINGS).cloned().unwrap_or_default();
+    let settings: serde_json::Map<String, Value> = SYNCABLE_SETTINGS.iter().map(|name| (name.to_string(), json!(app_scope.synced(name)))).collect();
+    let tasks = tasks_status(&store, &me);
+    Ok(json!({ "ready": store.loaded, "computers": computers, "candidates": candidates, "global": global, "project": project, "settings": settings, "tasks": tasks }))
 }
 
 /// Switches a variable's sync on or off (`name`), or a whole scope's (no `name`). A variable switched off keeps its
 /// value and stops syncing; switched on again it is compared afresh.
 pub(crate) async fn sync_set(app: AppCtx, scope: String, name: Option<String>, on: bool) -> Result<Value, String> {
     let id = scope_id(&app, &scope)?;
+    if id == APP_SETTINGS && !name.as_deref().is_some_and(|name| SYNCABLE_SETTINGS.contains(&name)) {
+        return Err(String::from("Only the keymap of the app's settings can sync."));
+    }
     {
         let mut store = lock(&state(&app).store)?;
         if !store.loaded {
@@ -881,6 +1024,7 @@ pub(crate) async fn sync_computer(app: AppCtx, key: String, on: bool) -> Result<
 pub(crate) async fn sync_resolve(app: AppCtx, scope: String, env: String, name: String, choice: usize) -> Result<Value, String> {
     let sync_id = match scope.as_str() {
         "global" => String::from(GLOBAL),
+        "tasks" => String::from(TASKS),
         _ => open_sync_id(&app)?.map(|(_, sync_id, _)| sync_id).ok_or_else(|| String::from("Open the project first."))?,
     };
     {

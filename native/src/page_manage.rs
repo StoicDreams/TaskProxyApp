@@ -1,6 +1,6 @@
 //! Managing a project's pages from where they are: New Page, Rename, Move Up and Down, and Delete Page (its file to
-//! the system's trash), from the page bar's Page menu, a nav link's or folder's context menu, and the nav's New Page
-//! button, without going through the Navigation Manager. Each asks first in a dialog (Cancel at the left, the action
+//! the system's trash), from the page bar's Page menu and a nav link's or folder's context menu, without going through
+//! the Navigation Manager. Each asks first in a dialog (Cancel at the left, the action
 //! at the right), then saves the navigation (`shell_view::save_navigation`, as the Navigation Manager's Save does) and
 //! the page's file (its title kept in its front matter), and says what it did.
 

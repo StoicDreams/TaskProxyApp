@@ -1,0 +1,494 @@
+use super::*;
+use fabric_ui::{Harness, Role, vec2};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+const FEATURE_IDEAS: &str = "11111111-1111-4111-8111-111111111111";
+const TASKS: &str = "22222222-2222-4222-8222-222222222222";
+
+/// An app with a project open at `dir/repo`, its navigation naming a Feature Ideas and a Tasks page.
+async fn project(dir: &Path) -> (AppCtx, PathBuf) {
+    let root = dir.join("repo");
+    std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+    let nav = json!([{ "name": "Feature Ideas", "icon": "lightbulb", "url": format!("/{FEATURE_IDEAS}"), "children": null }, { "name": "Tasks", "icon": "list-check", "url": format!("/{TASKS}"), "children": null }]);
+    std::fs::write(root.join(".taskproxy/Navigation.json"), nav.to_string()).unwrap();
+    std::fs::write(root.join(format!(".taskproxy/pages/{FEATURE_IDEAS}.md")), "# Feature Ideas\n\n## Dark mode\n\nPeople want it.\n").unwrap();
+    std::fs::write(root.join(format!(".taskproxy/pages/{TASKS}.md")), "# Tasks\n\n## Add a theme switch\n\nIn Settings.\n").unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.join("data")), crate::host::TestHost::default());
+    let path = root.to_string_lossy().replace('\\', "/");
+    taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+    (app, root)
+}
+
+async fn call(app: &AppCtx, name: &str, args: Value) -> Value {
+    taskproxy::commands::from_window(app, "taskproxy", name, Args::new(args).unwrap()).await.unwrap()
+}
+
+/// Steps the harness until `done`, failing with the tree after ten seconds.
+fn until(h: &mut Harness<'_>, page: &Rc<RefCell<TasksPage>>, what: &str, done: &dyn Fn(&Harness<'_>, &TasksPage) -> bool) {
+    let started = Instant::now();
+    while !done(h, &page.borrow()) {
+        assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A problem to make solutions and tasks under: each needs one.
+async fn under_a_problem(app: &AppCtx, name: &str) -> Value {
+    let problem = call(app, "tasks_new", json!({ "kind": "problem", "name": name })).await;
+    json!({ "tags": [problem["ownTag"]] })
+}
+
+/// A problem and a solution for it, to make tasks under: a task belongs to a solution.
+async fn under_a_solution(app: &AppCtx, name: &str) -> Value {
+    let problem = under_a_problem(app, name).await;
+    let solution = call(app, "tasks_new", json!({ "kind": "solution", "name": format!("Work on {name}"), "filter": problem })).await;
+    json!({ "tags": [solution["ownTag"]] })
+}
+
+fn harness(app: &AppCtx) -> (Harness<'static>, Rc<RefCell<TasksPage>>) {
+    let page = Rc::new(RefCell::new(TasksPage::new(app.clone(), Arc::new(|| {}))));
+    let drawn = page.clone();
+    let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+    // (Tall enough for an item's header and a field's editor together)
+    h.set_size(vec2(1300.0, 1400.0)).step();
+    (h, page)
+}
+
+/// Shows only `kinds` ("Problems", "Solutions" or "Tasks") on the dashboard.
+/// (Clicked again until chosen: a note arriving above the toggles, "Added.", can move them under the click.)
+fn show(h: &mut Harness<'_>, kinds: &str) {
+    let started = Instant::now();
+    while h.query(Role::RadioButton, kinds).is_none_or(|b| b.selected != Some(true)) {
+        assert!(started.elapsed() < Duration::from_secs(10), "no Show {kinds}: {}", h.tree().dump());
+        if h.query(Role::RadioButton, kinds).is_some() {
+            h.click(Role::RadioButton, kinds);
+        }
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn row(h: &Harness<'_>, label: &str) -> bool {
+    h.query(Role::ToggleButton, label).is_some()
+}
+
+/// The toggles show and hide what they should: one type at a time (Problems first), by status (only the type's
+/// own), by quick tag and by a tag chosen from the items', and they're kept for the project.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboards_toggles_show_and_hide_what_they_should() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let problem = call(&app, "tasks_new", json!({ "kind": "problem", "name": "Slow start" })).await;
+    call(&app, "tasks_new", json!({ "kind": "solution", "name": "Cache it", "filter": { "tags": [problem["ownTag"]], "statuses": ["status:planned"] } })).await;
+    call(&app, "tasks_new", json!({ "kind": "solution", "name": "Load lazily", "filter": { "tags": [problem["ownTag"]] } })).await;
+    let home = under_a_solution(&app, "Home").await;
+    let task = call(&app, "tasks_new", json!({ "kind": "task", "name": "Water the plants", "filter": { "tags": home["tags"], "statuses": ["status:in-progress"] } })).await;
+    call(&app, "tasks_tag", json!({ "id": task["id"], "tag": "bug", "on": true })).await;
+    let (mut h, page) = harness(&app);
+    until(&mut h, &page, "problems first", &|h, _| row(h, "Problem Slow start") && !row(h, "Solution Cache it") && !row(h, "Task Water the plants"));
+    assert!(h.query(Role::ToggleButton, "Show Planned").is_none(), "problems have no status to show");
+    h.click(Role::RadioButton, "Solutions").step();
+    until(&mut h, &page, "only solutions", &|h, _| row(h, "Solution Cache it") && !row(h, "Problem Slow start"));
+    h.click(Role::ToggleButton, "Show Planned").step();
+    until(&mut h, &page, "only planned", &|h, _| row(h, "Solution Cache it") && !row(h, "Solution Load lazily"));
+    h.click(Role::ToggleButton, "Show Planned").step();
+    h.click(Role::ToggleButton, "Show Concept").step();
+    until(&mut h, &page, "only proposals", &|h, _| row(h, "Solution Load lazily") && !row(h, "Solution Cache it"));
+    h.click(Role::RadioButton, "Tasks").step();
+    until(&mut h, &page, "only tasks", &|h, _| row(h, "Task Water the plants") && !row(h, "Solution Load lazily"));
+    assert!(page.borrow().toggles.statuses.is_empty(), "Concept is a solution's status only; it went with them");
+    assert!(h.query(Role::ToggleButton, "Show Concept").is_none(), "a task is never a Concept");
+    h.click(Role::ToggleButton, "Show bug").step();
+    until(&mut h, &page, "only bugs", &|h, _| row(h, "Task Water the plants"));
+    h.click(Role::ToggleButton, "Show bug").step();
+    h.click(Role::RadioButton, "Solutions").step();
+    // A problem's tag, chosen from the items' tags: what's linked to it
+    h.click(Role::ComboBox, "Show only items tagged").steps(2);
+    h.click(Role::ListBoxOption, "Problem: Home").steps(2);
+    until(&mut h, &page, "the problem's", &|h, _| !row(h, "Solution Cache it"));
+    let kept = |app: &AppCtx| taskproxy::shell_view::project_value(app, FILTER_KEY).map(|(_, v)| v);
+    until(&mut h, &page, "kept for the project", &|_, _| kept(&app).is_some_and(|v| v["tags"] == json!(["problem:home"]) && v["kinds"] == json!(["solution"])));
+    // A page made again (the app restarted) reads them back
+    let (mut again, page2) = harness(&app);
+    until(&mut again, &page2, "read back", &|_, p| p.toggles.tags == vec![String::from("problem:home")] && p.toggles.shown() == Kind::Solution);
+}
+
+/// A new solution made while the dashboard shows a status and a problem's items gets both, so it's linked to the
+/// problem.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_item_gets_the_toggles_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let problem = call(&app, "tasks_new", json!({ "kind": "problem", "name": "Slow start" })).await;
+    let (mut h, page) = harness(&app);
+    until(&mut h, &page, "listed", &|h, _| row(h, "Problem Slow start"));
+    page.borrow_mut().toggles = Toggles { kinds: vec![String::from("solution")], statuses: vec![String::from("status:in-progress")], tags: vec![problem["ownTag"].as_str().unwrap().to_string()], ..Toggles::default() };
+    h.step();
+    // (The list asked with those toggles has come, so New Item offers their tags)
+    let own = problem["ownTag"].clone();
+    until(&mut h, &page, "the problem's", &|_, p| p.list.as_ref().and_then(|l| l.as_ref().ok()).is_some_and(|l| l["inherits"].as_array().is_some_and(|i| i.contains(&own))));
+    h.click(Role::Button, "New Item").step();
+    h.pass_time(1.0).steps(2);
+    if let Some(dialogs::Dialog::NewItem { kind, .. }) = page.borrow_mut().dialog.as_mut() {
+        *kind = LISTED.iter().position(|k| *k == Kind::Solution).unwrap();
+    }
+    h.step();
+    h.focus(Role::TextInput, "Name");
+    h.type_text("Cache it");
+    h.step();
+    assert!(!h.get(Role::Button, "Add Item").disabled, "it belongs to the problem shown");
+    h.click(Role::Button, "Add Item").step();
+    until(&mut h, &page, "added and chosen", &|h, _| row(h, "Solution Cache it"));
+    let listed = call(&app, "tasks_list", json!({})).await;
+    let made = listed["items"].as_array().unwrap().iter().find(|i| i["name"] == "Cache it").unwrap().clone();
+    assert_eq!(made["status"], "status:in-progress");
+    assert!(made["tags"].as_array().unwrap().contains(&problem["ownTag"]));
+}
+
+/// Dragging an item above another moves it there, writing only its own file.
+#[tokio::test(flavor = "multi_thread")]
+async fn dragging_an_item_reorders_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = project(dir.path()).await;
+    let letters = under_a_solution(&app, "Letters").await;
+    for name in ["A", "B", "C"] {
+        call(&app, "tasks_new", json!({ "kind": "task", "name": name, "filter": letters })).await;
+    }
+    let (mut h, page) = harness(&app);
+    show(&mut h, "Tasks");
+    until(&mut h, &page, "listed", &|h, _| row(h, "Task C"));
+    let files = |root: &Path| -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = std::fs::read_dir(root.join(".taskproxy/data")).unwrap().map(|e| e.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap())).collect();
+        out.sort();
+        out
+    };
+    let before = files(&root);
+    let c = h.get(Role::ToggleButton, "Task C").rect.center();
+    h.drag_hold(c, c - vec2(0.0, 10.0));
+    let a = h.get(Role::ToggleButton, "Task A").rect;
+    h.release_at(vec2(a.center().x, a.min.y + 3.0));
+    // (Read from the files themselves, as another tool would)
+    let order = |root: &Path| -> Vec<String> {
+        let store = taskproxy::services::tasks::items::Store::open(root.join(".taskproxy/data")).unwrap();
+        store.of_kind(taskproxy::services::tasks::items::Kind::Task).into_iter().map(|i| i.name.clone()).collect()
+    };
+    until(&mut h, &page, "C first", &|_, _| order(&root) == vec!["C", "A", "B"]);
+    let after = files(&root);
+    assert_eq!(before.iter().zip(&after).filter(|(b, a)| b != a).count(), 1, "only the moved item's file changed");
+    until(&mut h, &page, "the list follows", &|h, _| h.get(Role::ToggleButton, "Task C").rect.min.y < h.get(Role::ToggleButton, "Task A").rect.min.y);
+}
+
+/// A problem whose solutions are done is published from its Details: the dialog previews the story, and publishing
+/// writes it and removes the problem and its solutions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_problem_is_published_as_a_story_from_its_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = project(dir.path()).await;
+    let problem = call(&app, "tasks_new", json!({ "kind": "problem", "name": "Slow start" })).await;
+    let solution = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Cache it", "filter": { "tags": [problem["ownTag"]] } })).await;
+    call(&app, "tasks_tag", json!({ "id": solution["id"], "tag": "status:done", "on": true })).await;
+    let (mut h, page) = harness(&app);
+    until(&mut h, &page, "listed", &|h, _| row(h, "Problem Slow start"));
+    h.click(Role::ToggleButton, "Problem Slow start").step();
+    until(&mut h, &page, "its details", &|h, _| h.query(Role::Button, "Publish Story").is_some());
+    h.click(Role::Button, "Publish Story").step();
+    h.pass_time(1.0).steps(2);
+    until(&mut h, &page, "the preview", &|h, _| h.query(Role::Button, "Publish").is_some_and(|b| !b.disabled));
+    // (The dialog grown to hold the preview, at rest)
+    h.pass_time(1.0).steps(2);
+    h.click(Role::Button, "Publish").step();
+    until(&mut h, &page, "published", &|_, p| p.note.as_ref().is_some_and(|(n, _)| n.starts_with("Published")));
+    let files: Vec<String> = std::fs::read_dir(root.join(".taskproxy/data")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].starts_with("story-"), "{files:?}");
+    h.click(Role::Tab, "Stories").step();
+    until(&mut h, &page, "listed apart", &|h, _| row(h, "Story Slow start"));
+}
+
+/// Import Pages chooses the pages named so, previews their sections as items, a solution's problem is chosen, and
+/// the items checked are saved, the pages kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_are_imported_after_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = project(dir.path()).await;
+    let (mut h, page) = harness(&app);
+    until(&mut h, &page, "read", &|h, _| h.query(Role::Button, "Import Pages").is_some());
+    h.click(Role::Button, "Import Pages").step();
+    h.pass_time(1.0).steps(2);
+    until(&mut h, &page, "the pages chosen for it", &|h, _| h.query(Role::Button, "Preview").is_some_and(|b| !b.disabled));
+    h.pass_time(1.0).steps(2);
+    h.click(Role::Button, "Preview").step();
+    until(&mut h, &page, "the preview", &|h, _| h.query(Role::CheckBox, "Solution: Add a theme switch").is_some());
+    assert!(h.query(Role::CheckBox, "Problem: Dark mode").is_some());
+    h.pass_time(1.0).steps(2);
+    h.click(Role::ComboBox, "Problem for Add a theme switch").steps(2);
+    h.click(Role::ListBoxOption, "Dark mode").steps(2);
+    h.click(Role::Button, "Import 2 Items").step();
+    until(&mut h, &page, "imported", &|h, _| row(h, "Problem Dark mode"));
+    show(&mut h, "Solutions");
+    until(&mut h, &page, "its solution", &|h, _| row(h, "Solution Add a theme switch"));
+    let listed = call(&app, "tasks_list", json!({ "filter": { "kinds": ["solution"] } })).await;
+    assert_eq!(listed["items"][0]["problems"][0]["name"], "Dark mode");
+    assert_eq!(listed["items"][0]["status"], "status:planned");
+    assert!(root.join(format!(".taskproxy/pages/{TASKS}.md")).exists(), "the pages are kept");
+}
+
+/// An item edited while its file changed on disk shows both when saved; Keep Mine saves the edit over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_changed_on_disk_while_edited_is_shown_as_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = project(dir.path()).await;
+    let ours = under_a_solution(&app, "Ours").await;
+    let task = call(&app, "tasks_new", json!({ "kind": "task", "name": "Mine", "filter": ours })).await;
+    let id = task["id"].as_str().unwrap().to_string();
+    let (mut h, page) = harness(&app);
+    show(&mut h, "Tasks");
+    until(&mut h, &page, "listed", &|h, _| row(h, "Task Mine"));
+    h.click(Role::ToggleButton, "Task Mine").step();
+    until(&mut h, &page, "its tabs", &|h, _| h.query(Role::Tab, "Summary").is_some());
+    h.click(Role::Tab, "Summary").step();
+    h.focus(Role::MultilineTextInput, "What needs to be done?");
+    h.type_text("My words");
+    h.step();
+    // Changed on disk meanwhile (the services' tests check the watcher reads it again)
+    let file = root.join(format!(".taskproxy/data/task-{id}.md"));
+    let theirs = std::fs::read_to_string(&file).unwrap().replace("name: \"Mine\"", "name: \"Theirs\"");
+    std::fs::write(&file, &theirs).unwrap();
+    assert!(page.borrow().draft.as_ref().is_some_and(Draft::changed), "the edit is kept");
+    h.click(Role::Button, "Save Item").step();
+    until(&mut h, &page, "the conflict", &|h, _| h.query(Role::Button, "Keep Mine").is_some());
+    // (The dialog grown from its middle, at rest)
+    h.pass_time(1.0).steps(2);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs, "nothing written over it");
+    h.click(Role::Button, "Keep Mine").step();
+    until(&mut h, &page, "saved", &|_, _| std::fs::read_to_string(&file).unwrap().contains("My words"));
+}
+
+/// The header holds New Item at the title's right; an item's Edit dialog holds Delete beside Cancel, which asks before
+/// deleting; and a field is written beside its live preview.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_is_edited_beside_its_preview_and_deleted_from_its_edit_dialog_after_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = project(dir.path()).await;
+    crate::layout::forget_markdown_view();
+    let ours = under_a_solution(&app, "Ours").await;
+    let task = call(&app, "tasks_new", json!({ "kind": "task", "name": "Mine", "filter": ours })).await;
+    let id = task["id"].as_str().unwrap().to_string();
+    let (mut h, page) = harness(&app);
+    show(&mut h, "Tasks");
+    until(&mut h, &page, "listed", &|h, _| row(h, "Task Mine"));
+    let title = h.get(Role::Heading, "Tasks").rect;
+    let new = h.get(Role::Button, "New Item").rect;
+    assert!(new.min.x > title.max.x && new.min.y < title.max.y, "New Item on the title's row, at its right");
+    h.click(Role::ToggleButton, "Task Mine").step();
+    until(&mut h, &page, "its tabs", &|h, _| h.query(Role::Tab, "Summary").is_some());
+    assert!(h.query(Role::Button, "Delete").is_none() && h.query(Role::Button, "Delete Item").is_none(), "no Delete beside the item: it's in Edit");
+    // A field: the markdown and its preview, side by side
+    h.click(Role::Tab, "Summary").step();
+    h.focus(Role::MultilineTextInput, "What needs to be done?");
+    h.type_text("## Plan");
+    h.steps(2);
+    assert!(h.query(Role::Heading, "Plan").is_some(), "the preview follows what's typed");
+    // Edit, then Delete Item, asked first
+    h.click(Role::Button, "Edit").step();
+    h.pass_time(1.0).steps(2);
+    let (cancel, delete, save) = (h.get(Role::Button, "Cancel").rect, h.get(Role::Button, "Delete Item").rect, h.get(Role::Button, "Save").rect);
+    assert!(cancel.max.x <= delete.min.x && delete.max.x < save.min.x, "Cancel, Delete Item, then Save");
+    h.click(Role::Button, "Delete Item").step();
+    h.pass_time(1.0).steps(2);
+    let file = root.join(format!(".taskproxy/data/task-{id}.md"));
+    assert!(file.exists(), "nothing deleted before it's answered");
+    h.click(Role::Button, "Delete").step();
+    until(&mut h, &page, "deleted", &|h, _| !row(h, "Task Mine"));
+    assert!(!file.exists());
+}
+
+/// Tasks is one of the project's screens, at `/tasks` with its help; the Tools' Processes (once `tasks`) is apart.
+#[test]
+fn tasks_is_a_projects_screen_with_its_help() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    assert!(crate::shell::PROJECT_LINKS.iter().any(|(name, path, _)| *name == "Tasks" && *path == "/tasks"));
+    let mut shell = crate::shell::Shell::new(app, Arc::new(|| {}));
+    shell.go("/tasks");
+    assert_eq!(shell.native_page, Some(crate::shell::NativePage::Tasks));
+    assert_eq!(shell.help_of().map(|h| h.0), Some("Tasks Help"));
+    assert!(crate::assets::page("d/help/tasks.md").is_some());
+    assert_eq!(crate::shell::tool_id("tasks"), "processes");
+}
+
+/// Add Link's Any offers every item that can be linked, problems first, then solutions, however many
+/// solutions come first in the list (2026-12-08: it showed the first two dozen, all solutions, and no problem).
+#[test]
+fn add_links_any_offers_every_item_problems_first() {
+    let mut choices: Vec<Value> = (0..40).map(|n| json!({ "id": format!("s{n}"), "kind": "solution", "name": format!("Solution {n}"), "ownTag": format!("solution-{n}") })).collect();
+    choices.push(json!({ "id": "p1", "kind": "problem", "name": "A problem", "ownTag": "problem-1" }));
+    choices.push(json!({ "id": "t1", "kind": "task", "name": "A task", "ownTag": "task-1" }));
+    let list = json!({ "choices": choices });
+    let any = crate::tasks::dialogs::link_choices(&list, "s0", &[], 0, "");
+    assert_eq!(any.len(), 40, "every one but itself and the task");
+    assert_eq!((any[0]["id"].as_str(), any[1]["id"].as_str()), (Some("p1"), Some("s1")));
+    assert_eq!(crate::tasks::dialogs::link_choices(&list, "s0", &[], 1, "").len(), 1);
+    // (A task's Add Link is on Solutions alone)
+    assert!(crate::tasks::dialogs::link_choices(&list, "t1", &[], 2, "").iter().all(|c| c["kind"] == "solution"));
+}
+
+/// A new task needs the solution it's work on: Add Item waits for one chosen in Belongs to, which offers only
+/// solutions still being worked on (never a problem), unless the dashboard already shows one's items.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_task_is_added_only_once_it_belongs_to_a_solution() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let slow = under_a_problem(&app, "Slow start").await;
+    call(&app, "tasks_new", json!({ "kind": "solution", "name": "Shipped long ago", "filter": { "tags": slow["tags"], "statuses": ["status:done"] } })).await;
+    let home = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Home", "filter": slow })).await;
+    let (mut h, page) = harness(&app);
+    until(&mut h, &page, "listed", &|h, _| row(h, "Problem Slow start"));
+    h.click(Role::Button, "New Item").step();
+    h.pass_time(1.0).steps(2);
+    if let Some(dialogs::Dialog::NewItem { kind, .. }) = page.borrow_mut().dialog.as_mut() {
+        *kind = LISTED.iter().position(|k| *k == Kind::Task).unwrap();
+    }
+    h.step();
+    h.focus(Role::TextInput, "Name");
+    h.type_text("Water the plants");
+    h.steps(2);
+    assert!(h.get(Role::Button, "Add Item").disabled, "nothing chosen yet");
+    h.click(Role::ComboBox, "Belongs to").steps(2);
+    assert!(h.query(Role::ListBoxOption, "Problem: Slow start").is_none(), "a task belongs to a solution, never a problem");
+    assert!(h.query(Role::ListBoxOption, "Solution: Shipped long ago").is_none(), "only solutions still being worked on");
+    h.click(Role::ListBoxOption, "Solution: Home").steps(2);
+    assert!(!h.get(Role::Button, "Add Item").disabled);
+    h.click(Role::Button, "Add Item").step();
+    show(&mut h, "Tasks");
+    until(&mut h, &page, "added", &|h, _| row(h, "Task Water the plants"));
+    let listed = call(&app, "tasks_list", json!({ "filter": { "kinds": ["task"] } })).await;
+    assert!(listed["items"][0]["tags"].as_array().unwrap().contains(&home["ownTag"]));
+}
+
+/// A problem's details say what's left before it becomes a story, each thing with a link to its item, and list its
+/// solutions in a table with each one's status and tags; a solution says the same of its problem.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_items_details_say_whats_left_before_its_story_and_table_its_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let problem = call(&app, "tasks_new", json!({ "kind": "problem", "name": "Slow start" })).await;
+    let under = json!({ "tags": [problem["ownTag"]] });
+    let cache = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Cache it", "filter": under })).await;
+    call(&app, "tasks_tag", json!({ "id": cache["id"], "tag": "status:in-progress", "on": true })).await;
+    call(&app, "tasks_tag", json!({ "id": cache["id"], "tag": "bug", "on": true })).await;
+    let (mut h, page) = harness(&app);
+    until(&mut h, &page, "listed", &|h, _| row(h, "Problem Slow start"));
+    h.click(Role::ToggleButton, "Problem Slow start").step();
+    until(&mut h, &page, "its story", &|h, _| h.query(Role::Link, "Open Cache it").is_some());
+    assert!(h.tree().dump().contains("Cache it is In Progress"), "{}", h.tree().dump());
+    // The table: its name a link, its status and its tags
+    assert!(h.query(Role::Link, "Cache it").is_some());
+    assert!(h.tree().dump().contains("bug") && h.tree().dump().contains("In Progress"));
+    h.click(Role::Link, "Open Cache it").step();
+    until(&mut h, &page, "the solution", &|_, p| p.chosen.as_deref() == cache["id"].as_str());
+    // Another item's story is folded away, its title saying how much is left
+    until(&mut h, &page, "its problem's story, folded", &|h, _| h.query(Role::Button, "The story of Slow start (1 left)").is_some_and(|b| b.expanded == Some(false)));
+    assert!(h.query(Role::Link, "Open Slow start").is_none());
+    h.click(Role::Button, "The story of Slow start (1 left)").step();
+    until(&mut h, &page, "unfolded", &|h, _| h.query(Role::Link, "Open Slow start").is_some());
+    call(&app, "tasks_tag", json!({ "id": cache["id"], "tag": "status:done", "on": true })).await;
+    let shown = call(&app, "tasks_get", json!({ "id": problem["id"] })).await;
+    assert_eq!(shown["story"]["ready"], true);
+    assert_eq!(shown["publishable"], true);
+}
+
+/// The Next Step box walks an item through the flow: a problem asks for a proposal (New Item made for it, a
+/// Concept), a proposal is chosen (Planned, the other one Cancelled), and the chosen solution asks for its tasks
+/// (a task made for it, Planned, carrying its problem too).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_step_walks_a_problem_through_proposals_a_choice_and_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let problem = call(&app, "tasks_new", json!({ "kind": "problem", "name": "Slow start" })).await;
+    let other = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Load lazily", "filter": { "tags": [problem["ownTag"]] } })).await;
+    call(&app, "tasks_tag", json!({ "id": other["id"], "tag": "status:concept", "on": true })).await;
+    let (mut h, page) = harness(&app);
+    until(&mut h, &page, "listed", &|h, _| row(h, "Problem Slow start"));
+    h.click(Role::ToggleButton, "Problem Slow start").step();
+    until(&mut h, &page, "its next step", &|h, _| h.query(Role::Button, PROPOSE).is_some());
+    assert!(h.query(Role::Button, "Concept").is_none(), "a problem has no status of its own");
+    h.click(Role::Button, PROPOSE).step();
+    h.pass_time(1.0).steps(2);
+    h.focus(Role::TextInput, "Name");
+    h.type_text("Cache it");
+    h.steps(2);
+    assert!(!h.get(Role::Button, "Add Item").disabled, "made for the problem, nothing to choose");
+    h.click(Role::Button, "Add Item").step();
+    until(&mut h, &page, "proposed and chosen", &|h, _| h.query(Role::Button, CHOOSE).is_some());
+    h.pass_time(1.0).steps(2);
+    h.click(Role::Button, CHOOSE).step();
+    until(&mut h, &page, "planned, asking for tasks", &|h, _| h.query(Role::Button, ADD_TASK).is_some());
+    let list = call(&app, "tasks_list", json!({})).await;
+    let status_of = |item: &str| list["items"].as_array().unwrap().iter().find(|i| i["name"] == item).map(|i| i["status"].clone()).unwrap();
+    assert_eq!(status_of("Cache it"), "status:planned");
+    assert_eq!(status_of("Load lazily"), "status:cancelled");
+    h.click(Role::Button, ADD_TASK).step();
+    h.pass_time(1.0).steps(2);
+    h.focus(Role::TextInput, "Name");
+    h.type_text("Measure the start");
+    h.steps(2);
+    h.click(Role::Button, "Add Item").step();
+    show(&mut h, "Tasks");
+    until(&mut h, &page, "the task", &|h, _| row(h, "Task Measure the start"));
+    let task = call(&app, "tasks_list", json!({ "filter": { "kinds": ["task"] } })).await["items"][0].clone();
+    assert_eq!(task["status"], "status:planned");
+    assert!(task["tags"].as_array().unwrap().contains(&json!("solution:cache-it")));
+    assert!(!task["tags"].as_array().unwrap().contains(&json!("problem:slow-start")), "its problem is its solution's");
+}
+
+/// The next step for each place in the flow, and the statuses each kind is offered.
+#[test]
+fn the_next_step_follows_the_flow() {
+    let (said, actions) = next_step(&json!({ "kind": "problem", "solutions": [] }));
+    assert!(said.starts_with("Propose") && actions == [PROPOSE]);
+    let proposals = json!({ "kind": "problem", "solutions": [{ "name": "A", "status": "status:concept" }, { "name": "B", "status": "status:cancelled" }] });
+    assert!(next_step(&proposals).0.contains("Choose one of its 1 proposal (A)"));
+    let working = json!({ "kind": "problem", "solutions": [{ "name": "A", "status": "status:in-progress" }] });
+    assert_eq!(next_step(&working), (String::from("Being worked on: A. Its tasks are on the solution."), vec![]));
+    assert_eq!(next_step(&json!({ "kind": "solution", "status": "status:concept" })).1, [CHOOSE]);
+    let tasks = json!({ "kind": "solution", "status": "status:planned", "tasks": [{ "status": "status:done" }, { "status": "status:planned" }] });
+    assert_eq!(next_step(&tasks), (String::from("1 of 2 tasks finished."), vec![ADD_TASK]));
+    assert!(next_step(&json!({ "kind": "task", "links": [] })).0.starts_with("Link it"));
+    assert!(statuses_for(Kind::Problem).is_empty() && !statuses_for(Kind::Task).contains(&Status::Concept) && statuses_for(Kind::Solution).len() == 7);
+}
+
+/// A task's details show its problem and its solution together, each with its Summary and a link to it, and the
+/// solution's other tasks as chips, one click switching to another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_shows_its_problem_and_solution_and_switches_to_the_solutions_other_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let problem = call(&app, "tasks_new", json!({ "kind": "problem", "name": "Slow start" })).await;
+    call(&app, "tasks_save", json!({ "item": { "id": problem["id"], "fields": [{ "name": "Summary", "value": "Opening takes ten seconds." }] }, "base": problem["version"] })).await;
+    let solution = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Cache it", "filter": { "tags": [problem["ownTag"]] } })).await;
+    call(&app, "tasks_save", json!({ "item": { "id": solution["id"], "fields": [{ "name": "Summary", "value": "Keep what was read last time." }] }, "base": solution["version"] })).await;
+    let under = json!({ "tags": [solution["ownTag"]] });
+    call(&app, "tasks_new", json!({ "kind": "task", "name": "Measure it", "filter": under })).await;
+    let config = call(&app, "tasks_new", json!({ "kind": "task", "name": "Cache the config", "filter": under })).await;
+    let (mut h, page) = harness(&app);
+    show(&mut h, "Tasks");
+    until(&mut h, &page, "listed", &|h, _| row(h, "Task Measure it"));
+    h.click(Role::ToggleButton, "Task Measure it").step();
+    until(&mut h, &page, "its place", &|h, _| h.query(Role::ToggleButton, "Go to task Cache the config").is_some());
+    let dump = h.tree().dump();
+    assert!(dump.contains("Opening takes ten seconds.") && dump.contains("Keep what was read last time."), "both summaries: {dump}");
+    assert!(h.query(Role::Link, "Slow start").is_some() && h.query(Role::Link, "Cache it").is_some());
+    assert_eq!(h.get(Role::ToggleButton, "Go to task Measure it").selected, Some(true));
+    // (Settled: a summary's height is known a frame after it shows)
+    h.steps(2);
+    h.click(Role::ToggleButton, "Go to task Cache the config").step();
+    until(&mut h, &page, "the other task", &|_, p| p.chosen.as_deref() == config["id"].as_str());
+    until(&mut h, &page, "it chosen among its solution's", &|h, _| h.query(Role::ToggleButton, "Go to task Cache the config").is_some_and(|b| b.selected == Some(true)));
+    h.click(Role::Link, "Cache it").step();
+    until(&mut h, &page, "the solution", &|_, p| p.chosen.as_deref() == solution["id"].as_str());
+}

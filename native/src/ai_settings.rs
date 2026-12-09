@@ -11,14 +11,17 @@ use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
-pub const INTEGRATIONS: [(&str, &str, &str); 7] = [
+pub const INTEGRATIONS: [(&str, &str, &str); 10] = [
     ("git", "Git commit messages", "Writes the commit message from the files you include."),
     ("review", "Code reviews", "A Review tab in the Git Controller reviews the changes or the whole project."),
     ("pages", "Pages", "Writes or rewrites a part of a page as you edit it."),
-    ("scripts", "Scripts", "Writes or changes a PowerShell script open in Files, or in the Terminal Manager."),
+    ("scripts", "Scripts", "Writes or changes a PowerShell script open in Files, or in Terminals."),
     ("files", "Files", "Writes or changes any other text file open in Files."),
     ("markdown", "Importing markdown files", "Suggests titles, descriptions, and navigation for imported pages."),
     ("plugins", "Plugins", "Lets plugins set up for a project write drafts with AI, such as a pull request's description, sending what they ask about to your provider."),
+    ("tasks", "Tasks", "Suggests which problem each solution answers when pages are imported on the Tasks page."),
+    ("setup", "Setup", "The AI Guide on a project's Setup page reads its manifests, CI workflows, scripts and README, and proposes the requirements to add or change."),
+    ("ai-guide", "AI Guide", "The header's AI Guide answers questions about the screen shown and Task Proxy, and proposes a project's services, parts, triggers and agents from its files, saved only as you choose."),
 ];
 const PRIVACY: &str = "AI drafts send what you are working on to the provider you choose: the files you include in a commit or review, the page or script you are editing, or the files you import. Ollama and LM Studio keep it on this computer. The tools you use with a subscription, such as Claude Code, Codex, and GitHub Copilot, and the API and cloud providers send it to their servers. Task Proxy's variables and their values, secrets included, are never sent, but with Look at the project on, Claude Code can read any file in the project, such as a .env file or a key kept there, and send it too, as Codex, GitHub Copilot, Cursor, and Qwen Code always can. Every draft lands where you can change it before anything is saved or committed.";
 const UNSAVED: &str = "You have changes that aren't saved. Choose Save Providers to keep them. Until then they are lost when Task Proxy closes.";
@@ -321,6 +324,8 @@ pub struct AiSettings {
     computers: Option<Vec<(String, String)>>,
     /// Each computer's providers, once asked.
     peer_providers: HashMap<String, Result<Vec<(String, String)>, String>>,
+    /// Remove Provider asking first: the card's place.
+    confirm_remove: Option<usize>,
 }
 
 impl AiSettings {
@@ -360,6 +365,7 @@ impl AiSettings {
             open_local_models: false,
             computers: None,
             peer_providers: HashMap::new(),
+            confirm_remove: None,
         }
     }
 
@@ -574,7 +580,7 @@ impl AiSettings {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.take_incoming();
         self.flush_instructions(false);
-        ui.wrapped_label(PRIVACY);
+        crate::layout::screen_header(ui, "AI", Some(PRIVACY), &[]);
         let app = self.app.clone();
         self.kept_tab.tabs(ui, &app, &mut self.tab, &["Providers", "Use AI For", "Default Models", "Instructions"]);
         match self.tab {
@@ -586,24 +592,24 @@ impl AiSettings {
     }
 
     fn providers_ui(&mut self, ui: &mut Ui) {
+        // Discard Changes (while there are some), Add Provider, then Save Providers at the right
+        let mut actions = Vec::new();
+        if self.dirty {
+            actions.push(crate::widgets::Action::icon("Discard Changes", "xmark", "").enabled(!self.saving));
+        }
+        actions.push(crate::widgets::Action::icon("Add Provider", "plus", "").enabled(!self.saving));
+        actions.push(crate::widgets::Action::icon("Save Providers", "save", "primary").enabled(self.dirty && !self.saving));
+        let pressed = crate::layout::section_header(ui, "Providers", &actions);
+        let clicked = |name: &str| actions.iter().position(|a| a.text == name).is_some_and(|i| pressed[i].clicked() && actions[i].enabled);
+        let (discard, add, save) = (clicked("Discard Changes"), clicked("Add Provider"), clicked("Save Providers"));
         ui.wrapped_label("Add the AI you want drafts written with. You can add more than one, such as a free model on this computer for commit messages and Claude for reviews, and choose between their models wherever you write with AI.");
-        // (Add Provider and Discard Changes at the left, Save Providers at the right)
-        let ((add, discard), save) = crate::widgets::action_row(
-            ui,
-            |ui| {
-                let add = ui.add_enabled(!self.saving, |ui| crate::widgets::button(ui, "Add Provider", "success")).clicked();
-                let discard = self.dirty && ui.add_enabled(!self.saving, |ui| crate::widgets::button(ui, "Discard Changes", "secondary")).clicked();
-                (add, discard)
-            },
-            &[crate::widgets::Action::new("Save Providers", "primary").enabled(self.dirty && !self.saving)],
-        );
         if add {
             self.add_provider();
         }
         if discard {
             self.discard();
         }
-        if save[0].clicked() {
+        if save {
             self.save();
         }
         if let Some((text, variant)) = self.note.clone() {
@@ -614,9 +620,9 @@ impl AiSettings {
             return;
         }
         if self.cards.is_empty() {
-            ui.label("No providers yet. To get started:");
-            for (n, step) in ["Choose Add Provider, and choose what you want to use. Each choice shows what to do to set it up.", "Save it, and Test that it answers.", "In Use AI For, turn on where you want to write with AI."].iter().enumerate() {
-                ui.wrapped_label(&format!("{}. {step}", n + 1));
+            let what = "Choose Add Provider, and choose what you want to use: each choice shows what to do to set it up. Save it, and Test that it answers. Then, in Use AI For, turn on where you want to write with AI.";
+            if crate::layout::empty_state(ui, "No providers yet", what, Some(crate::widgets::Action::icon("Add Provider", "plus", "success"))) {
+                self.add_provider();
             }
             return;
         }
@@ -642,7 +648,7 @@ impl AiSettings {
         {
             let card = &mut self.cards[at];
             let Some(preset) = card.preset() else {
-                ui.heading("What do you want to use?");
+                crate::widgets::strong(ui, "What do you want to use?");
                 let mut heading = "";
                 for p in PRESETS {
                     if p.group != heading {
@@ -657,15 +663,18 @@ impl AiSettings {
                     }
                     ui.small(p.about);
                 }
-                if crate::widgets::button(ui, "Remove", "danger").clicked() {
+                ui.add_space(crate::layout::ROW_GAP);
+                if crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::icon("Remove Provider", "trash", "")]).1[0].clicked() {
                     remove = true;
                 }
                 self.finish(at, dirty, remove);
                 return;
             };
-            ui.heading(preset.title);
+            // Its name, and Choose Something Else at the right while it's new
+            let back: Vec<crate::widgets::Action> = if card.is_new() { vec![crate::widgets::Action::icon("Choose Something Else", "arrow|rotate:180", "")] } else { Vec::new() };
+            let pressed = crate::layout::section_header(ui, preset.title, &back);
             ui.wrapped_label(preset.about);
-            if card.is_new() && crate::widgets::button(ui, "Choose something else", "secondary").clicked() {
+            if pressed.first().is_some_and(|r| r.clicked()) {
                 card.preset = None;
                 card.name.clear();
                 card.rows.clear();
@@ -759,7 +768,7 @@ impl AiSettings {
                     }
                     form_row(ui, "Computer", |ui| {
                         if computers.is_empty() {
-                            ui.wrapped_label("No other computer is connected. Connect to one in Settings, under Remote Connections, Your Computers.");
+                            ui.wrapped_label("No other computer is connected. Connect to one in Tools, Account, under Remote Connections, Your Computers.");
                         } else {
                             let mut at = computers.iter().position(|c| c.0 == card.computer).map_or(0, |i| i + 1);
                             let labels: Vec<&str> = std::iter::once("Choose a computer").chain(computers.iter().map(|c| c.1.as_str())).collect();
@@ -810,7 +819,7 @@ impl AiSettings {
                             ui.horizontal_wrapped(|ui| {
                                 dirty |= ui.text_edit(shown, "Name to show").changed();
                                 dirty |= ui.text_edit(value, value_label).changed();
-                                if crate::widgets::button(ui, "Remove", "danger").clicked() {
+                                if crate::widgets::icon_only_button(ui, "trash", &format!("Remove model {}", i + 1), "").clicked() {
                                     gone = Some(i);
                                 }
                             });
@@ -834,7 +843,7 @@ impl AiSettings {
                     let hint = if card.clear_key { "Removed when saved" } else if key_set { "Saved. Type a new key to replace it." } else { "Not set" };
                     ui.horizontal_wrapped(|ui| {
                         dirty |= ui.secret_edit(&mut card.key, hint).changed();
-                        if key_set && !card.clear_key && crate::widgets::button(ui, "Remove Key", "danger").clicked() {
+                        if key_set && !card.clear_key && crate::widgets::button(ui, "Remove Key", "").clicked() {
                             card.clear_key = true;
                             card.key.clear();
                             dirty = true;
@@ -884,22 +893,29 @@ impl AiSettings {
                     }
                 ));
             });
-            // Buttons
-            ui.horizontal_wrapped(|ui| {
-                if card.typed_models().is_none() && ui.add_enabled(!card.busy, |ui| crate::widgets::button(ui, "Refresh Models", "info")).clicked() {
-                    if card.is_new() {
-                        card.status = Some((String::from("Save the provider first, then refresh its models."), "info"));
-                    } else {
-                        refresh = card.provider["id"].as_str().map(String::from);
-                    }
+            // Its own actions at the right: Refresh Models, Test, and Remove Provider last (asking first)
+            let mut actions = Vec::new();
+            if card.typed_models().is_none() {
+                actions.push(crate::widgets::Action::icon("Refresh Models", "refresh", "").enabled(!card.busy));
+            }
+            actions.push(crate::widgets::Action::icon("Test", "play", "").enabled(!card.busy));
+            actions.push(crate::widgets::Action::icon("Remove Provider", "trash", ""));
+            ui.add_space(crate::layout::ROW_GAP);
+            let pressed = crate::widgets::action_row(ui, |_| {}, &actions).1;
+            let clicked = |name: &str| actions.iter().position(|a| a.text == name).is_some_and(|i| pressed[i].clicked() && actions[i].enabled);
+            if clicked("Refresh Models") {
+                if card.is_new() {
+                    card.status = Some((String::from("Save the provider first, then refresh its models."), "info"));
+                } else {
+                    refresh = card.provider["id"].as_str().map(String::from);
                 }
-                if ui.add_enabled(!card.busy, |ui| crate::widgets::button(ui, "Test", "secondary")).clicked() {
-                    test = Some(());
-                }
-                if crate::widgets::button(ui, "Remove", "danger").clicked() {
-                    remove = true;
-                }
-            });
+            }
+            if clicked("Test") {
+                test = Some(());
+            }
+            if clicked("Remove Provider") {
+                self.confirm_remove = Some(at);
+            }
             if let Some((text, variant)) = card.status.clone() {
                 crate::widgets::alert(ui, &text, variant, false);
             }
@@ -921,6 +937,15 @@ impl AiSettings {
         }
         if let Some(computer) = ask_providers {
             self.ask_peer_providers(&computer);
+        }
+        if self.confirm_remove == Some(at) {
+            let mut open = true;
+            let name = self.cards[at].title();
+            let answer = ui.confirm_dialog(&mut open, "Remove Provider", &format!("Remove {name}? It's gone once you Save Providers; Discard Changes brings it back until then."), "Remove Provider", "Cancel");
+            remove |= answer == Some(true);
+            if answer.is_some() || !open {
+                self.confirm_remove = None;
+            }
         }
         self.finish(at, dirty, remove);
     }
@@ -962,7 +987,7 @@ impl AiSettings {
     fn run_step(&mut self, card: usize, step: usize, name: &str, command: &str) {
         self.step_problems.remove(&(card, step));
         if taskproxy::shell_view::open_project(&self.app).is_none() {
-            self.step_problems.insert((card, step), String::from("Open a project first. Its commands run in the Terminal Manager."));
+            self.step_problems.insert((card, step), String::from("Open a project first. Its commands run in Terminals."));
             return;
         }
         let terminal = name.to_string();

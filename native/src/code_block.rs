@@ -152,15 +152,19 @@ pub fn lines(ui: &mut Ui, code: &str, tokens: &LineTokens, wrap: bool) {
     let advance = ui.layout_text_in("M", font, ui.theme().text_size, None).size.x;
     let longest = code.split('\n').map(|l| l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()).max().unwrap_or(0);
     let content_w = (longest + 1) as f32 * advance;
-    ui.frame(code_theme.bg, 10.0, |ui| {
+    // (What a search found, marked: a copy, only while something is)
+    let marked = crate::webui_md::found_now().and_then(|found| made.marked(&found));
+    let shown = marked.as_ref().unwrap_or(made.as_ref());
+    let (found, _) = ui.frame(code_theme.bg, 10.0, |ui| {
         if wrap {
-            ui.rich_label(&made);
+            ui.rich_label(shown).found
         } else {
-            ui.side_scroll_area("code", content_w, |ui| {
-                ui.rich_label(&made);
-            });
+            ui.side_scroll_area("code", content_w, |ui| ui.rich_label(shown).found)
         }
     });
+    if let Some(rect) = found {
+        crate::webui_md::saw_found(rect);
+    }
 }
 
 #[cfg(test)]
