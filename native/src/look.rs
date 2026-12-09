@@ -419,9 +419,9 @@ fn colors_ui(ui: &mut Ui, app: &AppCtx, chosen: &str) {
     if !all.is_object() {
         all = json!({});
     }
-    let adjusted = all[chosen].clone();
-    let theme = theme_of(chosen, &adjusted);
-    let palette = theme.palette.unwrap_or_else(|| Palette::from_hex(true, [0; 7]));
+    // (The app's theme as kept, not one made again every frame the tool shows: it's the theme chosen, with these
+    // colours, and the accessibility settings never change its palette)
+    let palette = theme(app).palette.unwrap_or_else(|| Palette::from_hex(true, [0; 7]));
     let mut changed = false;
     // The swatch: Web UI's colour input as it shows at the row's end
     let swatch = vec2((em * 1.75).round(), (em * 1.125).round());
@@ -515,9 +515,10 @@ mod tests {
         assert_eq!(dark[0].min.y, dark[1].min.y, "dark themes share a row");
         let light_right = light.iter().map(|r| r.max.x).fold(0.0, f32::max);
         assert!(dark.iter().all(|r| r.min.x > light_right), "dark themes beside the light ones");
-        // Each colour is its name with a swatch at the row's end, every swatch in one column at the right
+        // Each colour is its name with a swatch at the row's end: every swatch in one column, inside the tool and past
+        // the light themes' column at its left
         let swatches: Vec<Rect> = EDITABLE.iter().map(|(_, label)| harness.get(Role::ColorWell, label).rect).collect();
-        assert!(swatches.iter().all(|r| r.max.x == swatches[0].max.x && r.min.x > 200.0), "{swatches:?}");
+        assert!(swatches.iter().all(|r| r.max.x == swatches[0].max.x && r.max.x <= 400.0 && r.min.x > light_right), "{swatches:?}");
         assert!(swatches.windows(2).all(|w| w[1].min.y > w[0].max.y), "one colour to a row");
         // Choosing a tile saves it as the web one does
         let pick = fabric_ui::themes::ALL.iter().find(|e| e.category == shown && e.dark && e.id != "task-proxy").unwrap();
@@ -568,6 +569,21 @@ mod tests {
             assert_eq!(theme(&app), web_sized("nocturne").with_accessibility(&Accessibility::default()));
         }
         assert_eq!(THEMES_MADE.with(|n| n.get()) - made, 1, "made again once");
+    }
+
+    /// The Theme tool's Adjust Colors shows the theme's colours without making the theme again every frame it draws.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adjust_colors_shows_the_themes_colours_without_making_it_every_frame() {
+        use fabric_ui::Harness;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let drawn = app.clone();
+        let mut harness = Harness::new(move |ui| colors_ui(ui, &drawn, ""));
+        harness.set_size(vec2(400.0, 800.0)).step();
+        let made = THEMES_MADE.with(|n| n.get());
+        harness.steps(5);
+        assert_eq!(THEMES_MADE.with(|n| n.get()) - made, 0, "kept between frames");
+        harness.get(Role::ColorWell, "Primary");
     }
 
     #[tokio::test(flavor = "multi_thread")]

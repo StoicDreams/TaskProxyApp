@@ -51,6 +51,10 @@ pub fn paths_in(root: &Path, query: &PathQuery) -> Result<Vec<Value>, String> {
         return Err(format!("{dir} isn't a folder inside the project."));
     }
     let base = root.join(&dir);
+    // (A link inside the project can lead out of it)
+    if crate::common::ensure_inside_root(root, &base).is_err() {
+        return Err(format!("{dir} isn't a folder inside the project."));
+    }
     if !base.is_dir() {
         return Err(format!("{} isn't a folder of the project.", if dir.is_empty() { "The project's folder" } else { &dir }));
     }
@@ -128,6 +132,17 @@ mod tests {
         assert_eq!(shown(dir.path(), PathQuery { ignored: true, ..Default::default() }), [".taskproxy/", "built/", "logs/", "scripts/", "site/", ".gitignore", "README.md"]);
         assert!(paths_in(dir.path(), &PathQuery { dir: String::from("../x"), ..Default::default() }).is_err());
         assert!(paths_in(dir.path(), &PathQuery { dir: String::from("README.md"), ..Default::default() }).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_leading_out_of_the_project_is_never_listed() {
+        let dir = project();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("private.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("away")).unwrap();
+        assert!(paths_in(dir.path(), &PathQuery { dir: String::from("away"), ..Default::default() }).is_err());
+        assert!(paths_in(dir.path(), &PathQuery { dir: String::from("away"), search: String::from("private"), ..Default::default() }).is_err());
     }
 
     #[test]

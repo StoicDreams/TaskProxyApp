@@ -162,11 +162,15 @@ impl RunbooksPage {
         nav.push(taskproxy::shell_view::NavLink { name: page.title.clone(), icon: String::from("file"), url: Some(url.clone()), children: Vec::new() });
         let text = taskproxy::services::page_format::write(&page);
         let (app, drafted, wake) = (self.app.clone(), self.drafted.clone(), self.wake.clone());
+        // (Made in the project open now, and only there: 2026-12-09, a draft answered after another project opened
+        // was written into that one)
+        let project = crate::page_manage::open_project_id(&self.app).unwrap_or_default();
         taskproxy::app::spawn(async move {
             let made = async {
+                crate::page_manage::require_open(&app, &project)?;
                 let args = Args::new(json!({ "filePath": crate::page_manage::page_file(&url), "contents": text }))?;
                 taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_page_file", args).await?;
-                taskproxy::shell_view::save_navigation(&app, &nav).await?;
+                crate::page_manage::save_navigation_in(&app, &project, crate::page_manage::Navigation::Links(nav)).await?;
                 Ok::<String, String>(url)
             }
             .await;

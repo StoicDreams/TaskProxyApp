@@ -72,11 +72,21 @@ pub struct Core {
     kept_page: Option<(String, String)>,
     /// A project is opening or closing: the page shown isn't kept as anyone's until the shell has heard it's done.
     busy: Arc<std::sync::atomic::AtomicUsize>,
+    /// The event listener `start` added, removed when this is dropped (each remote screen makes its own).
+    listener: Option<u64>,
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        if let Some(listener) = self.listener {
+            taskproxy::events::unlisten(&self.app, listener);
+        }
+    }
 }
 
 impl Core {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Core {
-        Core { app, inbox: Arc::default(), wake, changing: Arc::default(), started: false, kept_page: None, busy: Arc::default() }
+        Core { app, inbox: Arc::default(), wake, changing: Arc::default(), started: false, kept_page: None, busy: Arc::default(), listener: None }
     }
 
     /// What the core did since last asked.
@@ -105,27 +115,29 @@ impl Core {
         taskproxy::commands::from_window(app, crate::host::WINDOW, name, Args::new(args)?).await
     }
 
+    /// The navigation and the variables follow their files changed on disk (through git, an editor or Claude), as
+    /// the web app had them: read again by the services, which every screen draws from.
+    fn follow_files(&mut self) {
+        let (reader, wake) = (self.app.clone(), self.wake.clone());
+        self.listener = Some(taskproxy::events::listen(&self.app, move |event, payload| {
+            if event != "project-files-changed" || !reloads_project(payload) {
+                return;
+            }
+            let (app, wake) = (reader.clone(), wake.clone());
+            taskproxy::app::spawn(async move {
+                let _ = Core::run(&app, "reload_project_files", json!({})).await;
+                wake();
+            });
+        }));
+    }
+
     /// Reads the app's data and the saved projects, then opens the project last open. Once.
     pub fn start(&mut self) {
         if self.started {
             return;
         }
         self.started = true;
-        // The navigation and the variables follow their files changed on disk (through git, an editor or Claude), as
-        // the web app had them: read again by the services, which every screen draws from
-        {
-            let (reader, wake) = (self.app.clone(), self.wake.clone());
-            taskproxy::events::listen(&self.app, move |event, payload| {
-                if event != "project-files-changed" || !reloads_project(payload) {
-                    return;
-                }
-                let (app, wake) = (reader.clone(), wake.clone());
-                taskproxy::app::spawn(async move {
-                    let _ = Core::run(&app, "reload_project_files", json!({})).await;
-                    wake();
-                });
-            });
-        }
+        self.follow_files();
         let (app, inbox, wake, changing, busy) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone(), self.busy.clone());
         drop(taskproxy::app::spawn(async move {
             let (data, version) = tokio::join!(Core::run(&app, "get_app_data", json!({})), Core::run(&app, "get_version", json!({})));
@@ -148,6 +160,12 @@ impl Core {
                 && !err.contains("Failed to retrieve security key")
             {
                 Core::push(&inbox, &wake, Done::Alert(err, "danger"));
+            }
+            // Every saved project's triggers for Task Proxy opening, each in its own project (once the app's data and
+            // the projects are read: which are trusted, paused, and saved), while the last project opens
+            {
+                let app = app.clone();
+                drop(taskproxy::app::spawn(async move { taskproxy::services::triggers::app_opened(&app, crate::clock::now().naive_local()).await }));
             }
             Core::push(&inbox, &wake, Done::Started);
             let current = taskproxy::shell_view::app_value(&app, "app-current-project");
@@ -294,5 +312,20 @@ mod tests {
         })
         .await
         .expect("kept");
+    }
+
+    /// Each remote screen makes its own core: dropping it removes the listener following project files, while the
+    /// app lives on (the listener held a clone of its waker, and of the app).
+    #[test]
+    fn a_dropped_core_stops_following_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut core = Core::new(app.clone(), wake.clone());
+        core.follow_files();
+        assert_eq!(Arc::strong_count(&wake), 3, "this one, the core's and its listener's");
+        drop(core);
+        assert_eq!(Arc::strong_count(&wake), 1, "only this one, the app still running");
+        drop(app);
     }
 }

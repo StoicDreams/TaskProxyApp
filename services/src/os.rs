@@ -216,6 +216,7 @@ pub trait BlockingProcess: Send {
     fn id(&self) -> Option<u32>;
     fn wait(&mut self) -> io::Result<Exit>;
     fn try_wait(&mut self) -> io::Result<Option<Exit>>;
+    /// Ends it, and with `Spec::own_group` or `Spec::tree` everything it started.
     fn kill(&mut self);
 }
 

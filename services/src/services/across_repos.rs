@@ -349,7 +349,7 @@ fn status_of(target: &Target) -> Option<RepoStatus> {
         .ok()?
         .head()
         .ok()
-        .and_then(|head| head.shorthand().map(String::from))
+        .and_then(|head| head.shorthand().ok().map(String::from))
         .unwrap_or_default();
     Some(RepoStatus {
         repo,
@@ -553,8 +553,9 @@ pub(crate) async fn repos_script(
     {
         return Err(String::from("Choose a script or type a command first."));
     }
+    let id = batch.clone();
     across(&app, &batch, &projects, |target, batch| {
-        let (app, script) = (app.clone(), script.clone());
+        let (app, script, id) = (app.clone(), script.clone(), id.clone());
         async move {
             let run_target = runs::run_target(
                 app.state::<CurrentProject>(),
@@ -593,7 +594,25 @@ pub(crate) async fn repos_script(
             if let Ok(mut scripts) = batch.scripts.lock() {
                 scripts.push((run_target.project_id.clone(), request.terminal_id.clone()));
             }
-            let run = runs::run_and_wait(&app, &run_target, &request).await?;
+            #[cfg(test)]
+            tests::before_run(&id);
+            #[cfg(not(test))]
+            let _ = &id;
+            // (Cancelled while it was being added: `repos_cancel` may have read the scripts before this one)
+            if batch.cancelled() {
+                return Err(String::from("Cancelled before it started."));
+            }
+            let mut run = std::pin::pin!(runs::run_and_wait(&app, &run_target, &request));
+            // Its first poll lists the run as running, before anything it waits on, so a cancel from here on finds it
+            // to stop; one that came between the check above and now is caught here.
+            let first = std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
+            if batch.cancelled() {
+                let _ = runs::stop(&app, app.state::<Runs>(), app.state::<TerminalManager>(), &run_target.project_id, &request.terminal_id);
+            }
+            let run = match first {
+                std::task::Poll::Ready(run) => run,
+                std::task::Poll::Pending => run.await,
+            }?;
             match (run.exit_code, run.stopped) {
                 (_, true) => Err(String::from("Stopped.")),
                 (Some(0), false) => Ok(String::from("Finished (exit code 0).")),
@@ -921,6 +940,41 @@ mod tests {
         assert!(repos_cancel(app.clone(), String::from("s5")).unwrap());
         assert!(started.cancelled());
         end("s5");
+    }
+
+    /// What each batch's scripts do once added to the batch, before they start: by batch id.
+    type BeforeRun = Box<dyn FnOnce() + Send>;
+    static BEFORE_RUN: std::sync::LazyLock<Mutex<HashMap<String, BeforeRun>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(super) fn before_run(batch: &str) {
+        let hook = BEFORE_RUN.lock().unwrap().remove(batch);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// A batch cancelled after a script passed the batch's own check but before `repos_cancel` saw it listed never
+    /// runs that script (it used to run to its end).
+    #[tokio::test]
+    async fn a_script_added_as_its_batch_is_cancelled_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(&dir.path().join("data"));
+        let played = crate::os::play(&app);
+        played.pwsh(|_| 0);
+        let paths = projects(dir.path(), &["one"]);
+        save(&app, &paths);
+        trust(&app, &paths);
+        let canceller = app.clone();
+        BEFORE_RUN.lock().unwrap().insert(
+            String::from("late-cancel"),
+            Box::new(move || {
+                repos_cancel(canceller, String::from("late-cancel")).unwrap();
+            }),
+        );
+        let results = repos_script(app.clone(), String::from("late-cancel"), paths, Script::Command(String::from("exit 0"))).await.unwrap();
+        assert!(!results[0].ok, "{results:?}");
+        assert!(played.calls().is_empty(), "nothing ran: {:?}", played.calls());
     }
 
     #[tokio::test]

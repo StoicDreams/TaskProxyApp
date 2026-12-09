@@ -280,6 +280,11 @@ impl<'a> DialogForm<'a> {
             answer.danger = danger;
             answer.pressed = pressed.iter().zip(&self.actions).position(|(r, a)| r.clicked() && a.enabled);
         });
+        // Cancel (Close) closes it, as its close button does (2026-12-09: a plugin's picture opened larger closed only
+        // by its close button, its caller looking at `open` alone)
+        if answer.cancelled {
+            *open = false;
+        }
         if was_open && !*open {
             answer.cancelled = true;
         }
@@ -557,6 +562,24 @@ mod tests {
         h.pass_time(1.0).steps(3);
         let (field, save) = (h.get(Role::TextInput, "Name").rect, h.get(Role::Button, "Save Short").rect);
         assert!(save.min.y - field.max.y < 120.0, "the buttons right under the fields: {field:?} {save:?}");
+    }
+
+    /// Its Cancel (here Close) closes it for a caller that looks only at whether it's still open, as its close button
+    /// does (2026-12-09: a plugin's picture opened larger closed only by the close button).
+    #[test]
+    fn a_dialog_forms_cancel_closes_it() {
+        let mut h = Harness::new_state(
+            |ui, open: &mut bool| {
+                DialogForm::new("Picture", &[Action::new("Copy image", "secondary")]).cancel("Close").show(ui, open, |ui| {
+                    ui.label("A picture");
+                });
+            },
+            true,
+        );
+        h.set_size(vec2(900.0, 700.0)).step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Close").steps(2);
+        assert!(!*h.state_mut(), "closed");
     }
 
     #[test]

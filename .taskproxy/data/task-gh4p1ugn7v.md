@@ -3,11 +3,11 @@ id: "gh4p1ugn7v"
 type: "task"
 name: "A plugin's pages show once its settings are saved, and alert links keep the layout"
 tags:
-  - "status:in-review"
   - "solution:tasks-the-built-in-task-system"
+  - "status:done"
 order: "170VZ"
 created: "2026-12-09T05:00:00Z"
-updated: "2026-12-09T05:00:00Z"
+updated: "2026-12-09T22:44:31Z"
 ---
 
 ## Summary

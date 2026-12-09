@@ -120,7 +120,10 @@ impl Os for ThisComputer {
             stdin,
             stdout,
             stderr,
-            process: Box::new(BlockingChild(child)),
+            process: Box::new(BlockingChild {
+                child,
+                own_group: spec.own_group || spec.tree,
+            }),
         })
     }
 
@@ -335,20 +338,28 @@ async fn http_send(request: HttpSend) -> Result<HttpReply, String> {
 }
 
 /// A program started to wait for on a thread.
-struct BlockingChild(std::process::Child);
+struct BlockingChild {
+    child: std::process::Child,
+    /// It leads a process group of its own (`Spec::own_group` or `Spec::tree`), which `kill` ends with it.
+    own_group: bool,
+}
 
 impl BlockingProcess for BlockingChild {
     fn id(&self) -> Option<u32> {
-        Some(self.0.id())
+        Some(self.child.id())
     }
     fn wait(&mut self) -> io::Result<Exit> {
-        self.0.wait().map(Exit::from)
+        self.child.wait().map(Exit::from)
     }
     fn try_wait(&mut self) -> io::Result<Option<Exit>> {
-        self.0.try_wait().map(|status| status.map(Exit::from))
+        self.child.try_wait().map(|status| status.map(Exit::from))
     }
     fn kill(&mut self) {
-        let _ = self.0.kill();
+        // (Only while it hasn't been waited for: until then its group's id can't go to another group)
+        if self.own_group && matches!(self.child.try_wait(), Ok(None)) {
+            end_group(Some(self.child.id()));
+        }
+        let _ = self.child.kill();
     }
 }
 

@@ -29,6 +29,9 @@ pub const EVERY: &str = "*";
 #[derive(Clone, Debug)]
 pub struct Editing {
     pub at: Option<usize>,
+    /// The connection as the dialog opened on it (None for a new one): it's found again by its id, or as it was,
+    /// since the list may have changed meanwhile.
+    pub was: Option<Connection>,
     pub connection: Connection,
     /// Ports as typed, by environment.
     pub ports: BTreeMap<String, String>,
@@ -43,7 +46,8 @@ pub struct DatabasesPage {
     project: Option<String>,
     pub databases: Option<Result<Databases, String>>,
     pub editing: Option<Editing>,
-    deleting: Option<usize>,
+    /// The connection asked to be deleted, as its dialog had it (found again by its id).
+    deleting: Option<Connection>,
     files: Option<Vec<String>>,
     hosts: Option<Vec<String>>,
     /// Each connection tested: its tables, or why not.
@@ -51,12 +55,34 @@ pub struct DatabasesPage {
     pub note: Option<(String, &'static str)>,
 }
 
+/// The saved servers' hosts, each once, in the servers' order.
+fn hosts_of(servers: &Value) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for host in servers.as_array().into_iter().flatten().filter_map(|s| s["host"].as_str()) {
+        if !hosts.iter().any(|h| h == host) {
+            hosts.push(host.to_string());
+        }
+    }
+    hosts
+}
+
 /// An id for a new connection named `name`, not one the project has.
 fn id_for(name: &str, databases: &Databases) -> String {
-    let base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let base = base.trim_matches('-').to_string();
-    let base = if base.is_empty() { String::from("database") } else { base };
-    (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|id| !databases.connections.iter().any(|c| c.id == *id)).unwrap_or(base)
+    crate::pickers::unique_id(name, "database", |id| databases.connections.iter().any(|c| c.id == id))
+}
+
+/// Where `was` (a connection an Edit dialog opened on) is in `databases` now.
+fn edited_at(databases: &Databases, was: Option<&Connection>) -> Option<usize> {
+    crate::pickers::edited_at(&databases.connections, was, |c| c.id.as_str())
+}
+
+/// `databases` with `connection` saved: in the place of the one its dialog opened on (`was`), wherever that is now,
+/// else added; a new one given an id first.
+fn placed(databases: &Databases, was: Option<&Connection>, mut connection: Connection) -> Databases {
+    if connection.id.is_empty() {
+        connection.id = id_for(&connection.name, databases);
+    }
+    Databases { connections: crate::pickers::put(&databases.connections, edited_at(databases, was), connection) }
 }
 
 /// The kind's name as people say it.
@@ -99,7 +125,8 @@ impl DatabasesPage {
             return;
         }
         self.project = project.clone();
-        (self.databases, self.editing, self.files, self.hosts) = (None, None, None, None);
+        // (A connection asked to be deleted was the other project's: never one of this one's at its place)
+        (self.databases, self.editing, self.deleting, self.files, self.hosts) = (None, None, None, None, None);
         self.tested.clear();
         if let Some(project) = project {
             self.call("databases_list", json!({}), move |r| Incoming::Listed(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
@@ -257,16 +284,18 @@ impl DatabasesPage {
 
     /// Asks before deleting the connection asked to be (from its Edit dialog).
     fn delete_ui(&mut self, ui: &mut Ui, databases: &Databases) {
-        let Some(i) = self.deleting else { return };
-        let name = databases.connections.get(i).map(|c| c.name.clone()).unwrap_or_default();
+        let Some(was) = self.deleting.clone() else { return };
+        let at = edited_at(databases, Some(&was));
+        let name = at.map_or(was.name, |i| databases.connections[i].name.clone());
         let mut open = true;
         match ui.confirm_dialog(&mut open, "Delete Connection", &format!("Delete {name} from the project's connections? Query blocks naming it stop working; the database itself is left as it is."), "Delete", "Cancel") {
             Some(true) => {
-                let mut kept = databases.clone();
-                if i < kept.connections.len() {
+                // (Gone meanwhile: nothing to delete)
+                if let Some(i) = at {
+                    let mut kept = databases.clone();
                     kept.connections.remove(i);
+                    self.save(kept);
                 }
-                self.save(kept);
                 self.deleting = None;
             }
             Some(false) => self.deleting = None,
@@ -282,16 +311,15 @@ impl DatabasesPage {
             None => Connection { kind: String::from("postgres"), environments: BTreeMap::from([(String::from(EVERY), Place::default())]), ..Connection::default() },
         };
         let ports = connection.environments.iter().map(|(env, p)| (env.clone(), p.port.map(|p| p.to_string()).unwrap_or_default())).collect();
-        self.editing = Some(Editing { at, connection, ports, error: None });
+        let was = at.map(|_| connection.clone());
+        self.editing = Some(Editing { at, was, connection, ports, error: None });
         if self.files.is_none() {
             self.call("database_files", json!({}), |r| Incoming::Files(r.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()));
         }
         if self.hosts.is_none() {
             self.call("servers_list", json!({}), |r| {
                 let servers = r.ok().map(|v| v["servers"].clone()).unwrap_or(Value::Null);
-                let mut hosts: Vec<String> = servers.as_array().into_iter().flatten().filter_map(|s| s["host"].as_str().map(String::from)).collect();
-                hosts.dedup();
-                Incoming::Hosts(hosts)
+                Incoming::Hosts(hosts_of(&servers))
             });
         }
     }
@@ -422,18 +450,14 @@ impl DatabasesPage {
         }
         // Delete: the dialog closes, and it's asked first
         if answer.danger {
-            self.deleting = e.at;
+            self.deleting = e.was.clone();
             return;
         }
         if answer.pressed == Some(0) {
-            let mut kept = databases.clone();
             if e.connection.id.is_empty() {
                 e.connection.id = id_for(&e.connection.name, databases);
             }
-            match e.at {
-                Some(i) if i < kept.connections.len() => kept.connections[i] = e.connection.clone(),
-                _ => kept.connections.push(e.connection.clone()),
-            }
+            let kept = placed(databases, e.was.as_ref(), e.connection.clone());
             e.error = None;
             self.save(kept);
         }
@@ -456,6 +480,41 @@ mod tests {
         assert_eq!(kind_name("sqlserver"), "SQL Server");
         let databases = Databases { connections: vec![Connection { id: String::from("orders"), ..Connection::default() }] };
         assert_eq!(id_for("Orders", &databases), "orders-2");
+    }
+
+    /// Each saved server's host is offered once, however the servers are ordered.
+    #[test]
+    fn each_saved_servers_host_is_offered_once() {
+        let servers = json!([{ "host": "db1" }, { "host": "web" }, { "host": "db1" }, { "name": "no host" }]);
+        assert_eq!(hosts_of(&servers), vec![String::from("db1"), String::from("web")]);
+    }
+
+    /// A connection edited replaces itself even when the list changed while its dialog was open, never the one now at
+    /// the place it had then; Delete finds it the same way.
+    #[test]
+    fn an_edited_connection_replaces_itself_though_the_list_changed_meanwhile() {
+        let named = |id: &str, name: &str| Connection { id: id.into(), name: name.into(), kind: String::from("postgres"), ..Connection::default() };
+        let was = named("shop", "Shop");
+        // Opened on "shop" at 0; a pull put "crm" first since
+        let now = Databases { connections: vec![named("crm", "CRM"), was.clone()] };
+        let saved = placed(&now, Some(&was), named("shop", "Store"));
+        assert_eq!(saved.connections.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["CRM", "Store"]);
+        assert_eq!(edited_at(&now, Some(&was)), Some(1));
+        assert_eq!(placed(&Databases { connections: vec![named("crm", "CRM")] }, Some(&was), was.clone()).connections.len(), 2, "removed meanwhile: kept as a new one");
+        assert_eq!(placed(&now, None, named("", "Shop")).connections[2].id, "shop-2");
+    }
+
+    /// A connection asked to be deleted in one project is never deleted at its place in the next project opened.
+    #[test]
+    fn a_delete_asked_in_one_project_is_dropped_when_another_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = DatabasesPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/elsewhere/first"));
+        page.deleting = Some(Connection::default());
+        page.load();
+        assert_eq!(page.project, None);
+        assert_eq!(page.deleting, None);
     }
 
     /// A connection is made from choices (its kind, a SQLite file of the project's, a password variable), saved to

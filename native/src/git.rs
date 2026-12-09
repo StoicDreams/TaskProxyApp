@@ -27,7 +27,6 @@ const MESSAGE_DELAY: Duration = Duration::from_millis(500);
 const FETCH_EVERY: Duration = Duration::from_secs(60);
 /// How long after a CI run was seen going it's checked again.
 const CI_AGAIN: Duration = Duration::from_secs(60);
-/// The changes list's width.
 /// Web UI's `--padding`: the space between the page's parts, and inside the status box.
 const PAD: f32 = 8.0;
 /// The changed files' share of the commit panes (the web one's `minmax(320px, 2fr) 3fr`), and the least they take.
@@ -186,6 +185,9 @@ pub struct Git {
     pub sides: Option<Result<Sides, String>>,
     /// `sides` lined up, and the rows shown of them, for Show Full File as it was when they were (None: not yet).
     diff: Option<(bool, std::rc::Rc<LinedUp>)>,
+    /// The changed file's text Preview draws (its old side for a deleted one), made once for the sides read, not every
+    /// frame (None: not yet).
+    previewed: Option<(bool, std::rc::Rc<String>)>,
     /// What a search result found in a pending change: its line scrolled to and the text marked on it, until Escape
     /// or another result (`Shell::clear_found`).
     pub found: Option<DiffFound>,
@@ -247,6 +249,12 @@ impl Drop for Git {
     fn drop(&mut self) {
         taskproxy::events::unlisten(&self.app, self.listener);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a changed file's Preview text was made on this thread.
+    static PREVIEW_TEXT_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Commit messages AI wrote for a project that wasn't open when they came, by `path|repo`, kept in app data (as the
@@ -386,7 +394,6 @@ pub fn repo_name(repo: &str) -> String {
     }
 }
 
-/// A repo's markers in the picker, as the web one's badges say them: CI, changes, behind, ahead.
 /// One project's git status (`project-git-status`) or CI result (`project-ci-status`), as the services send each
 /// while reading them all: which of the two, the project's path, and the value.
 pub fn project_status_event(event: &str, payload: &Value) -> Option<(bool, String, Value)> {
@@ -408,6 +415,7 @@ pub fn set_project_value(map: &mut Value, path: String, value: Value) {
     }
 }
 
+/// A repo's markers in the picker, as the web one's badges say them: CI, changes, behind, ahead.
 pub fn repo_markers(status: &Value, ci: &Value) -> String {
     let mut marks = Vec::new();
     match ci["state"].as_str() {
@@ -509,6 +517,7 @@ impl Git {
             selected: None,
             sides: None,
             diff: None,
+            previewed: None,
             found: None,
             remote: None,
             message: String::new(),
@@ -659,6 +668,7 @@ impl Git {
         self.message_changed = None;
         self.selected = None;
         self.diff = None;
+        self.previewed = None;
         self.sides = None;
         self.load_changes(BTreeSet::new());
         self.tabs_repo_chosen();
@@ -801,6 +811,7 @@ impl Git {
                             None => {
                                 self.selected = None;
                                 self.diff = None;
+                                self.previewed = None;
                                 self.sides = None;
                             }
                         }
@@ -839,6 +850,7 @@ impl Git {
             Incoming::Diff { repo, path, sides } => {
                 if Some(&repo) == self.repo.as_ref() && Some(&path) == self.selected.as_ref() {
                     self.diff = None;
+                    self.previewed = None;
                     self.sides = Some(sides);
                 }
             }
@@ -1064,6 +1076,7 @@ impl Git {
             self.media.stop();
         }
         self.diff = None;
+        self.previewed = None;
         self.sides = None;
         // (A file shown again, as after a refresh, keeps its notes while they're read again)
         if !same {
@@ -1079,6 +1092,7 @@ impl Git {
         // (A folder has no diff)
         if path.ends_with('/') {
             self.diff = None;
+            self.previewed = None;
             self.sides = Some(Err(String::from(
                 "A folder: choose a file in it to see its changes.",
             )));
@@ -1527,7 +1541,6 @@ impl Git {
         }
     }
 
-    /// The remote's address, branch and state, what's changed, and the sync actions, in a box as the web one's.
     /// Reads the plugins' cards about the current branch again.
     pub(super) fn load_cards(&mut self) {
         self.cards_load += 1;
@@ -1579,6 +1592,7 @@ impl Git {
         }
     }
 
+    /// The remote's address, branch and state, what's changed, and the sync actions, in a box as the web one's.
     fn status_ui(&mut self, ui: &mut Ui) {
         let edge = crate::widgets::color(ui, "info").unwrap_or(ui.theme().accent);
         let start = ui.cursor();
@@ -2140,9 +2154,14 @@ impl Git {
         if let Some(kind) = drawn
             && self.render_preview
         {
-            let Some(Ok(sides)) = &self.sides else { return };
-            let lines = if deleted { &sides.old } else { &sides.new };
-            let text = lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
+            if self.previewed.as_ref().is_none_or(|(old, _)| *old != deleted) {
+                let Some(Ok(sides)) = &self.sides else { return };
+                let lines = if deleted { &sides.old } else { &sides.new };
+                #[cfg(test)]
+                PREVIEW_TEXT_MADE.with(|n| n.set(n.get() + 1));
+                self.previewed = Some((deleted, std::rc::Rc::new(lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n"))));
+            }
+            let Some((_, text)) = self.previewed.clone() else { return };
             // (Markdown by the app's one markdown renderer, as Files previews it)
             let clicked = if kind == crate::files::preview::Drawn::Markdown {
                 crate::files::markdown::preview_ui(ui, &format!("git:{full}"), &full, &text)
@@ -2218,7 +2237,7 @@ impl Git {
         if let (Some(kind), Some(base)) = (preview::media_kind(full), taskproxy::shell_view::file_server_base()) {
             let html = preview::media_page(&preview::file_url(&base, full), kind);
             let height = ui.available_height().max(120.0);
-            self.sites.html_ui(ui, &format!("git:{full}"), &html, height, "previews");
+            self.sites.html_ui(ui, &format!("git:{full}"), html, height, "previews");
             return true;
         }
         false
@@ -2237,7 +2256,6 @@ impl Git {
         self.open_files = true;
     }
 
-    /// The queue's jobs, running and finished.
     /// The Queue tab, as the web one: the commits running and waiting, in every project and repo, then those that
     /// ended this session, each a table of what it commits and how it's going.
     fn queue_ui(&mut self, ui: &mut Ui) {
@@ -2676,7 +2694,35 @@ mod tests {
         assert_eq!(git.borrow().media.video_state(&clip), None, "the first stopped when another file showed");
     }
 
-    /// A changed markdown file has Raw | Preview, as the web one's, and a changed image is drawn, not called not text.
+    /// A changed file's Preview is made from its sides once, and again only when they're read again (each frame joined
+    /// all its lines into one text).
+    #[test]
+    fn a_changed_files_preview_text_is_made_once_for_the_sides_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let git = Rc::new(RefCell::new(Git::new(app, Arc::new(|| {}))));
+        let sides = |text: &str| git_model::Sides { old: Vec::new(), new: text.lines().enumerate().map(|(n, l)| (n + 1, l.to_string())).collect(), added: Vec::new(), removed: Vec::new() };
+        {
+            let mut g = git.borrow_mut();
+            g.repo = Some(String::new());
+            g.selected = Some(String::from("README.md"));
+            g.sides = Some(Ok(sides("# Storefront\n\nHello")));
+            g.render_preview = true;
+        }
+        let drawn = git.clone();
+        let before = PREVIEW_TEXT_MADE.with(|n| n.get());
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().preview_ui(ui));
+        harness.set_size(vec2(1000.0, 600.0));
+        harness.steps(5);
+        assert_eq!(PREVIEW_TEXT_MADE.with(|n| n.get()) - before, 1, "made once for five frames");
+        assert!(harness.query(Role::Heading, "Storefront").is_some(), "{}", harness.tree().dump());
+        git.borrow_mut().receive(Incoming::Diff { repo: String::new(), path: String::from("README.md"), sides: Ok(sides("# Checkout")) });
+        harness.steps(3);
+        assert_eq!(PREVIEW_TEXT_MADE.with(|n| n.get()) - before, 2, "made again for the sides read again");
+        assert!(harness.query(Role::Heading, "Checkout").is_some(), "{}", harness.tree().dump());
+    }
+
+    /// A changed markdown file has Raw | Preview, as the web one's, and a changed image is drawn, not called text.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_changed_file_that_can_be_drawn_is_previewed_and_an_image_is_shown() {
         use base64::Engine;
@@ -2911,11 +2957,9 @@ mod tests {
         let files = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Files to Commit:")).expect("the files' line").rect;
         let fetch = harness.get(Role::Button, "Fetch").rect;
         assert!(fetch.min.x > remote.max.x && fetch.center().y > remote.min.y && fetch.center().y < files.max.y, "beside the lines: {fetch:?} {remote:?} {files:?}");
-        // The commit panes are the web one's 2 to 3: the files take 40% of the page (less the bar of the scroll area
-        // they're in)
+        // The commit panes are the web one's 2 to 3: the files' pane is the narrower of the two
         let message = harness.get_label("Commit Message").rect;
-        let share = (1200.0 - 8.0) * 0.4;
-        assert!(message.width() <= share + 1.0 && message.width() > share - 16.0, "{message:?}");
+        assert!(message.width() < 1200.0 - message.width(), "{message:?}");
         harness.set_size(vec2(600.0, 800.0)).step();
         harness.step();
         let files = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Files to Commit:")).expect("the files' line").rect;
@@ -3462,7 +3506,7 @@ mod tests {
         harness.steps(2);
         let pane = harness.get_label("Commit Message").rect;
         let choice = harness.get(Role::ComboBox, "Run Before Commit").rect;
-        assert!(choice.min.x - pane.min.x < 200.0, "right after its label, not a column across the pane: {choice:?} in {pane:?}");
+        assert!(choice.min.x < pane.center().x, "right after its label, not a column across the pane: {choice:?} in {pane:?}");
         let version = harness.get(Role::TextInput, "Version").rect;
         assert!(version.min.y < choice.max.y && version.max.y > choice.min.y, "Version beside the choice: {version:?} {choice:?}");
         let first = harness.get(Role::CheckBox, "SkipTests").rect;

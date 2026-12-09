@@ -37,10 +37,10 @@ pub fn tokens_in(text: &str) -> u64 {
     (text.chars().count() as u64).div_ceil(4)
 }
 
-/// The tools an agent may be given: their name, whether they change something, and what they take and do.
 /// The most a coding agent's job may take: real coding work takes longer than a job's own steps.
 const CODING_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// The tools an agent may be given: their name, whether they change something, and what they take and do.
 pub const TOOLS: [(&str, bool, &str); 13] = [
     ("list_files", false, r#"{"folder": "a folder of the project, \"\" for its top"} lists its files and folders"#),
     ("read_file", false, r#"{"path": "a file of the project"} reads it (its start, for a long one)"#),
@@ -85,14 +85,24 @@ fn memory_file(app: &AppCtx, root: &Path) -> Result<std::path::PathBuf, String> 
 /// One write of a memory at a time: each reads the notes, changes them and writes them back, so two at once lost one.
 static MEMORY_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The memories of the project at `root`.
+/// The memories of the project at `root` (none when they can't be read).
 pub fn memories(app: &AppCtx, root: &Path) -> Vec<Memory> {
-    let Ok(file) = memory_file(app, root) else { return Vec::new() };
-    match crate::appdata::read_encrypted_now(&file) {
-        Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
+    read_memories(app, root).unwrap_or_default()
+}
+
+/// The memories of the project at `root`, or why they can't be read: a file the current key can't open, or that
+/// isn't a list of notes, is never taken for an empty memory, which a write would then replace.
+fn read_memories(app: &AppCtx, root: &Path) -> Result<Vec<Memory>, String> {
+    let file = memory_file(app, root)?;
+    let unread = |e: String| format!("The project's memory couldn't be read, so it was left as it is: {e}");
+    match crate::appdata::read_encrypted_now(&file).map_err(unread)? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| unread(e.to_string())),
         // (Kept before as plain JSON)
-        Ok(None) => std::fs::read_to_string(file.with_extension("json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
-        Err(_) => Vec::new(),
+        None => match std::fs::read_to_string(file.with_extension("json")) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| unread(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(unread(e.to_string())),
+        },
     }
 }
 
@@ -124,7 +134,7 @@ pub fn remember(app: &AppCtx, root: &Path, agent: &str, text: &str) -> Result<()
     // (Embedded before the lock, so a slow model never holds up other writes)
     let (model, vector) = embed_one(app, &text).map(|(model, v)| (model, super::embeddings::encode(&v))).unwrap_or_default();
     let _one = MEMORY_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = memories(app, root);
+    let mut all = read_memories(app, root)?;
     all.push(Memory { at: chrono::Utc::now().timestamp_millis(), agent: agent.to_string(), text, model, vector });
     let over = all.len().saturating_sub(MOST_MEMORIES);
     all.drain(..over);
@@ -188,7 +198,7 @@ fn embed_missing(app: &AppCtx, root: &Path, all: Vec<Memory>, embedder: &dyn sup
     };
     let made: HashMap<(i64, &str), String> = missing.iter().map(|m| (m.at, m.text.as_str())).zip(vectors.iter().map(|v| super::embeddings::encode(v))).collect();
     let _one = MEMORY_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut now = memories(app, root);
+    let Ok(mut now) = read_memories(app, root) else { return Ok(all) };
     let mut changed = false;
     for note in now.iter_mut().filter(|m| needs_vector(m, model)) {
         if let Some(vector) = made.get(&(note.at, note.text.as_str())) {
@@ -359,9 +369,14 @@ pub fn agents_save(app: &AppCtx, agent: Agent, id: Option<String>) -> Result<Str
         map.remove("id");
     }
     let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())? + "\n";
+    // (The agents' folder may be a link a repository brought, leading out of the project)
+    crate::common::ensure_inside_root(&root, &dir.join(format!("{id}.json"))).map_err(|_| String::from(OUTSIDE))?;
     crate::common::write_atomic(&dir.join(format!("{id}.json")), text.as_bytes()).map_err(|e| format!("The agent couldn't be saved: {e}"))?;
     Ok(id)
 }
+
+/// Said when the agents' folder, or an agent's file, leads out of the project.
+const OUTSIDE: &str = "The project's agents folder leads outside the project, so nothing was changed there.";
 
 /// Moves an agent's file to the trash.
 pub fn agents_delete(app: &AppCtx, id: String) -> Result<(), String> {
@@ -373,6 +388,7 @@ pub fn agents_delete(app: &AppCtx, id: String) -> Result<(), String> {
     if !file.is_file() {
         return Err(String::from("That isn't one of the project's agents."));
     }
+    crate::common::ensure_inside_root(&root, &file).map_err(|_| String::from(OUTSIDE))?;
     crate::os::of(app).trash(&file)
 }
 
@@ -600,7 +616,8 @@ pub fn system_prompt(agent: &Agent) -> String {
 /// A model's answer read as a step: a tool and its input, or done with its summary. Text around the JSON is left out.
 pub fn read_answer(answer: &str) -> Result<Result<(String, Value), String>, String> {
     let start = answer.find('{').ok_or_else(|| String::from("The model didn't answer with a JSON object."))?;
-    let end = answer.rfind('}').ok_or_else(|| String::from("The model didn't answer with a JSON object."))?;
+    // (A `}` only before the first `{` is no object either, and would be a slice backwards)
+    let end = answer.rfind('}').filter(|end| *end > start).ok_or_else(|| String::from("The model didn't answer with a JSON object."))?;
     let value: Value = serde_json::from_str(&answer[start..=end]).map_err(|e| format!("The model's answer isn't JSON: {e}"))?;
     if let Some(done) = value.get("done") {
         return Ok(Err(done.as_str().map(String::from).unwrap_or_else(|| done.to_string())));
@@ -713,7 +730,7 @@ fn blocking_tool(app: &AppCtx, root: &Path, tool: &str, args: &Value) -> Result<
                     .take(limit)
                     .flatten()
                     .filter_map(|oid| repo.find_commit(oid).ok())
-                    .map(|c| format!("{} {} {}: {}", &c.id().to_string()[..7], c.author().name().unwrap_or_default(), chrono::DateTime::from_timestamp(c.time().seconds(), 0).map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default(), c.summary().unwrap_or_default()))
+                    .map(|c| format!("{} {} {}: {}", &c.id().to_string()[..7], c.author().name().unwrap_or_default(), chrono::DateTime::from_timestamp(c.time().seconds(), 0).map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default(), c.summary().ok().flatten().unwrap_or_default()))
                     .collect::<Vec<_>>()
                     .join("\n"))
             })

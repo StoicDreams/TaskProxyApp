@@ -168,8 +168,10 @@ impl PathPicker {
         !self.extensions.is_empty()
     }
 
+    /// What a listing is asked with: the open project too, so a picker kept while another opens lists that one's.
     fn key(&self) -> String {
-        format!("{}\n{}", self.dir, self.search.trim())
+        let project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        format!("{project}\n{}\n{}", self.dir, self.search.trim())
     }
 
     fn receive_and_ask(&mut self) {
@@ -204,6 +206,11 @@ impl PathPicker {
 
     /// The picker, its search field named `label`; what was chosen this frame. Entries in `chosen` aren't offered.
     pub fn ui(&mut self, ui: &mut Ui, label: &str, chosen: &[String]) -> Option<Picked> {
+        // (Under an id of its own, so two pickers on one form listing the same files keep their entries apart)
+        ui.push_id(("picker", label), |ui| self.draw(ui, label, chosen))
+    }
+
+    fn draw(&mut self, ui: &mut Ui, label: &str, chosen: &[String]) -> Option<Picked> {
         self.receive_and_ask();
         let mut picked = None;
         let mut go_to: Option<String> = None;
@@ -238,9 +245,12 @@ impl PathPicker {
                 ui.small(&err.clone());
             }
             Some(Ok(list)) => {
-                let entries: Vec<(String, String, bool)> = list.as_array().into_iter().flatten().filter_map(|p| Some((p["path"].as_str()?.to_string(), p["name"].as_str().unwrap_or_default().to_string(), p["folder"] == true))).filter(|(path, _, _)| !chosen.contains(path)).collect();
+                let listed: Vec<(String, String, bool)> = list.as_array().into_iter().flatten().filter_map(|p| Some((p["path"].as_str()?.to_string(), p["name"].as_str().unwrap_or_default().to_string(), p["folder"] == true))).collect();
+                let any = !listed.is_empty();
+                let entries: Vec<(String, String, bool)> = listed.into_iter().filter(|(path, _, _)| !chosen.contains(path)).collect();
+                // (Every one chosen already isn't a project with none)
                 if entries.is_empty() {
-                    ui.small(if searching { "Nothing matches." } else if self.flat() { "The project has none." } else { "This folder is empty." });
+                    ui.small(if any { "Every one is chosen." } else if searching { "Nothing matches." } else if self.flat() { "The project has none." } else { "This folder is empty." });
                 }
                 for (path, name, folder) in entries.iter().take(SHOWN) {
                     let shown = if searching || self.flat() { path.as_str() } else { name.as_str() };
@@ -307,6 +317,34 @@ pub fn pages_in(nav: &Value, folder: &str) -> Vec<PageChoice> {
 /// The open project's pages.
 pub fn project_pages(app: &AppCtx) -> Vec<PageChoice> {
     pages_in(&taskproxy::shell_view::navigation_value(app), "")
+}
+
+/// An id for something named `name`: the name lowercased with anything but ASCII letters and digits as `-` (none at
+/// either end), `fallback` when that leaves nothing, and `-2`, `-3` and on added until `taken` says it's free.
+pub fn unique_id(name: &str, fallback: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let base = base.trim_matches('-');
+    let base = if base.is_empty() { fallback } else { base };
+    (1..).map(|n| if n == 1 { base.to_string() } else { format!("{base}-{n}") }).find(|id| !taken(id)).unwrap_or_else(|| base.to_string())
+}
+
+/// Where the item an Edit dialog opened on (`was`; None for a new one) is in `list` now: the one with its id (`id`
+/// gives it), or, when it has none, the one still as it was. Never the place it had when the dialog opened: the list
+/// may have changed meanwhile (a pull, another screen), and that place may hold another item now. None when it's gone.
+pub fn edited_at<T: PartialEq>(list: &[T], was: Option<&T>, id: impl Fn(&T) -> &str) -> Option<usize> {
+    let was = was?;
+    let key = id(was);
+    list.iter().position(|old| if key.is_empty() { old == was } else { id(old) == key })
+}
+
+/// `list` with `item` in place `at` (from `edited_at`), else added at the end.
+pub fn put<T: Clone>(list: &[T], at: Option<usize>, item: T) -> Vec<T> {
+    let mut next = list.to_vec();
+    match at.filter(|at| *at < next.len()) {
+        Some(at) => next[at] = item,
+        None => next.push(item),
+    }
+    next
 }
 
 /// Whether every word of `search` is in `text`, ignoring case.
@@ -472,6 +510,36 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn a_unique_id_is_the_name_made_plain_numbered_past_those_taken() {
+        let taken = ["web-1", "web-1-2", "server"];
+        let is_taken = |id: &str| taken.contains(&id);
+        assert_eq!(unique_id("Web 1", "server", is_taken), "web-1-3");
+        assert_eq!(unique_id("  Größe!  ", "server", is_taken), "gr--e");
+        assert_eq!(unique_id(" -- ", "thing", is_taken), "thing");
+        assert_eq!(unique_id("  ", "server", is_taken), "server-2", "the fallback numbered too");
+        assert_eq!(unique_id("API", "service", |_| false), "api");
+    }
+
+    #[test]
+    fn an_edited_item_is_found_by_its_id_or_as_it_was_never_by_its_old_place() {
+        let list = [(String::from("lint"), 1), (String::from("build"), 2), (String::from("deps"), 3)];
+        fn id(item: &(String, i32)) -> &str {
+            item.0.as_str()
+        }
+        // Opened on "deps" when it was first: found where it is now
+        assert_eq!(edited_at(&list, Some(&(String::from("deps"), 0)), id), Some(2));
+        assert_eq!(edited_at(&list, Some(&(String::from("gone"), 0)), id), None, "removed meanwhile");
+        assert_eq!(edited_at(&list, None, id), None, "a new one");
+        // Without an id: the one still as it was
+        assert_eq!(edited_at(&list, Some(&(String::new(), 0)), id), None);
+        let unnamed = [(String::from("lint"), 1), (String::new(), 2)];
+        assert_eq!(edited_at(&unnamed, Some(&(String::new(), 2)), id), Some(1));
+        assert_eq!(put(&list, Some(1), (String::from("build"), 9))[1].1, 9);
+        assert_eq!(put(&list, None, (String::from("new"), 4)).len(), 4);
+        assert_eq!(put(&list, Some(7), (String::from("new"), 4)).len(), 4, "a place past the end adds");
+    }
+
+    #[test]
     fn a_question_is_asked_once_for_each_change_one_at_a_time() {
         let mut ask = Ask::default();
         assert!(ask.start("a"));
@@ -590,5 +658,76 @@ mod tests {
         until(&mut h, "found by its words", &|h| h.query(Role::Button, "scripts/Deploy.ps1").is_some());
         h.click(Role::Button, "scripts/Deploy.ps1").step();
         assert_eq!(picked.borrow().last(), Some(&Picked { path: String::from("scripts/Deploy.ps1"), folder: false }));
+    }
+
+    /// A picker kept while another project opens (Git Across Repos' script picker lives as long as its screen) went
+    /// on listing the project open before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picker_kept_while_another_project_opens_lists_that_ones_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("First.ps1"), "x").unwrap();
+        std::fs::write(second.join("Second.ps1"), "x").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let open = |root: &std::path::Path, name: &str| {
+            let args = Args::new(json!({ "project": { "name": name, "path": root.to_string_lossy().replace('\\', "/") } })).unwrap();
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap() }
+        };
+        open(&first, "First").await;
+        let mut picker = PathPicker::new(app.clone(), Arc::new(|| {})).files_with(&[".ps1"]);
+        let mut h = Harness::new(move |ui| {
+            picker.ui(ui, "Find a script", &[]);
+        });
+        h.set_size(vec2(900.0, 900.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
+            let started = Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut h, "the first project's script", &|h| h.query(Role::Button, "First.ps1").is_some());
+        open(&second, "Second").await;
+        until(&mut h, "the second project's script", &|h| h.query(Role::Button, "Second.ps1").is_some());
+        assert!(h.query(Role::Button, "First.ps1").is_none(), "the project open before's");
+    }
+
+    /// Two pickers on one form (a trigger's "Only when these files changed" and "When files change") list the same
+    /// files apart: each entry its own widget, and a click on one picks only in its picker (2026-12-09: their entries
+    /// shared ids, so the two package-lock.json buttons read as one stretching over both lists).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_pickers_on_one_form_keep_their_entries_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("package-lock.json"), "{}").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(usize, Picked)>::new()));
+        let kept = picked.clone();
+        let mut pickers = [PathPicker::new(app.clone(), Arc::new(|| {})), PathPicker::new(app, Arc::new(|| {}))];
+        let mut h = Harness::new(move |ui| {
+            for (i, (picker, label)) in pickers.iter_mut().zip(["Find a file for only when these changed", "Find a file for when files change"]).enumerate() {
+                if let Some(p) = picker.ui(ui, label, &[]) {
+                    kept.borrow_mut().push((i, p));
+                }
+            }
+        });
+        h.set_size(vec2(900.0, 900.0)).step();
+        let started = Instant::now();
+        while h.all(Role::Button).iter().filter(|n| n.label == "package-lock.json").count() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(10), "both lists: {}", h.tree().dump());
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let both: Vec<fabric_ui::Rect> = h.all(Role::Button).into_iter().filter(|n| n.label == "package-lock.json").map(|n| n.rect).collect();
+        assert!(!both[0].intersect(&both[1]).is_positive(), "each in its own list, not one over both: {both:?}");
+        h.click(Role::Button, "package-lock.json").step();
+        assert_eq!(picked.borrow().as_slice(), &[(0, Picked { path: String::from("package-lock.json"), folder: false })]);
     }
 }

@@ -275,14 +275,36 @@ pub async fn team_notify_test(app: AppCtx) -> Result<(), String> {
     send(&app, &settings.kind, &webhook, &format!("{project}: Task Proxy can tell this channel what happens.")).await
 }
 
+/// How many runs that ended are remembered, so each is said once.
+const SAID_RUNS: usize = 256;
+
+/// The run a `run-changed` event says ended (its project, terminal and exit code), once: a finished run's event comes
+/// again when its output is cleared, which isn't another end, so the runs said are kept in `said` (the latest few).
+fn run_end(said: &mut std::collections::VecDeque<u64>, payload: &Value) -> Option<(String, String, Option<i64>)> {
+    if payload["run"]["status"] != "Finished" {
+        return None;
+    }
+    let run = payload["run"]["run"].as_u64()?;
+    if said.contains(&run) {
+        return None;
+    }
+    said.push_back(run);
+    if said.len() > SAID_RUNS {
+        said.pop_front();
+    }
+    Some((payload["projectId"].as_str().unwrap_or_default().to_string(), payload["terminalId"].as_str().unwrap_or_default().to_string(), payload["run"]["exitCode"].as_i64()))
+}
+
 /// Hears runs end, while the app runs.
 pub fn watch(app: &AppCtx) {
     let heard = app.clone();
+    let said = std::sync::Mutex::new(std::collections::VecDeque::new());
     crate::events::listen(app, move |event, payload| {
-        if event != "run-changed" || payload["run"]["status"] != "Finished" {
+        if event != "run-changed" {
             return;
         }
-        let (app, project, terminal, exit) = (heard.clone(), payload["projectId"].as_str().unwrap_or_default().to_string(), payload["terminalId"].as_str().unwrap_or_default().to_string(), payload["run"]["exitCode"].as_i64());
+        let Some((project, terminal, exit)) = said.lock().ok().and_then(|mut said| run_end(&mut said, payload)) else { return };
+        let app = heard.clone();
         crate::app::spawn(async move { run_ended(&app, &project, &terminal, exit).await });
     });
 }
@@ -300,6 +322,18 @@ mod tests {
         assert_eq!(quiet("slack", "<!channel> a & b"), "&lt;!channel&gt; a &amp; b");
         assert_eq!(quiet("discord", "@everyone look <@12>"), "@\u{200b}everyone look <\u{200b}@12>");
         assert_eq!(quiet("teams", "@everyone"), "@everyone");
+    }
+
+    /// A run's end is said once: clearing a finished run's output sends its `run-changed` (still Finished) again,
+    /// which sent the channel the same failure a second time.
+    #[test]
+    fn a_runs_end_is_said_once_however_often_its_change_comes() {
+        let mut said = std::collections::VecDeque::new();
+        let ended = |run: u64, cleared: u64| json!({ "projectId": "p1", "terminalId": "Deploy", "run": { "status": "Finished", "exitCode": 2, "run": run, "cleared": cleared } });
+        assert_eq!(run_end(&mut said, &ended(7, 0)), Some((String::from("p1"), String::from("Deploy"), Some(2))));
+        assert_eq!(run_end(&mut said, &ended(7, 1)), None, "its output cleared");
+        assert!(run_end(&mut said, &json!({ "run": { "status": "Running", "run": 8 } })).is_none());
+        assert!(run_end(&mut said, &ended(8, 1)).is_some(), "the terminal's next run");
     }
 
     #[test]

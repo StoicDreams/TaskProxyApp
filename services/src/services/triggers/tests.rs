@@ -51,7 +51,9 @@ async fn bad_triggers_are_refused() {
     let t = |json: Value| -> Trigger { serde_json::from_value(json).unwrap() };
     let bad = |trigger: Trigger| triggers_save(&app, Triggers { triggers: vec![trigger] }).unwrap_err();
     assert!(bad(t(json!({ "id": "a", "name": "A", "run": "x" }))).contains("needs a moment"));
-    assert!(bad(t(json!({ "id": "a", "name": "A", "open": true }))).contains("a script or command, or an agent"));
+    assert!(bad(t(json!({ "id": "a", "name": "A", "open": true }))).contains("a script or command, an agent, a favorite script, or a page's script"));
+    // Task Proxy opening is a moment, and a favorite script something to run
+    triggers_save(&app, Triggers { triggers: vec![t(json!({ "id": "c", "name": "C", "favorite": "serve", "appOpen": true }))] }).unwrap();
     triggers_save(&app, Triggers { triggers: vec![t(json!({ "id": "b", "name": "B", "agent": "summary", "open": true }))] }).unwrap();
     assert!(bad(t(json!({ "id": "a", "name": "A", "run": "x", "git": ["push"] }))).contains("isn't pull, checkout or commit"));
     assert!(bad(t(json!({ "id": "a", "name": "A", "run": "x", "schedule": { "at": "8.30" } }))).contains("isn't HH:MM"));
@@ -239,6 +241,38 @@ async fn a_file_trigger_follows_the_systems_events_or_reads_the_project() {
         }
         until("ran on the save", || ran() == 1).await;
     }
+}
+
+/// The project left stops being watched once another opens: its folder's file events aren't kept for as long as the
+/// app runs, and its triggers' last runs are.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_project_left_stops_being_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let path = root.to_string_lossy().to_string();
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = path.clone();
+        p.id = String::from("p1");
+        p.data.insert(String::from(ON_KEY), json!(["styles"]));
+    }
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([path]));
+    let styles: Trigger = serde_json::from_value(json!({ "id": "styles", "name": "Styles", "run": "npm run styles", "files": "src/**/*.scss" })).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![styles] }).unwrap();
+    let played = crate::os::play(&app);
+    tick(&app, at(7, 9, 0)).await;
+    assert_eq!(played.watched(), vec![root.clone()]);
+    app.state::<TriggersState>().0.lock().unwrap().get_mut(&path).unwrap().last.insert(String::from("styles"), (at(7, 8, 0), String::from("its schedule")));
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    app.state::<CurrentProject>().lock().unwrap().path = other.to_string_lossy().to_string();
+    tick(&app, at(7, 9, 1)).await;
+    let all = app.state::<TriggersState>().0.lock().unwrap();
+    let left = all.get(&path).expect("its last runs kept");
+    assert!(left.watch.is_none(), "the project left isn't watched");
+    assert!(left.last.contains_key("styles"));
 }
 
 /// A log trigger runs when the indexed logs get a new entry matching its search: not for what was there when it
@@ -559,4 +593,321 @@ fn the_guides_answer_is_read_as_triggers_that_can_be_saved() {
         check(&serde_json::from_value(t.item.clone()).unwrap()).unwrap();
     }
     assert_eq!(guide_answer("none", &scripts), None);
+}
+
+/// Waits (retrying, up to a deadline) until `done`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} never happened"));
+}
+
+/// Writes a saved project's values here, as the app keeps them for a project not open.
+async fn save_values(app: &AppCtx, path: &str, values: Value) {
+    let file = format!("{}.enc", crate::common::get_hash_code(path));
+    crate::appdata::save_json_to_local_storage("values", app, values.to_string(), &file).await.unwrap();
+}
+
+/// Writes `triggers` as the project at `root`'s triggers' file.
+fn write_triggers(root: &Path, triggers: Value) {
+    std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+    std::fs::write(root.join(TRIGGERS_FILE), json!({ "triggers": triggers }).to_string()).unwrap();
+}
+
+/// Task Proxy opening runs every saved project's triggers for it, each in its own project (open or not): only those
+/// turned on on this computer, in trusted projects, never on their own in a protected environment (said instead), and
+/// once each time the app starts; none while every trigger is paused. A project-opening trigger isn't one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn task_proxy_opening_runs_every_saved_projects_triggers_in_their_own_projects_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+    let path_of = |name: &str| {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        root.to_string_lossy().replace('\\', "/")
+    };
+    let (open, site, other, untrusted, live) = (path_of("open"), path_of("site"), path_of("other"), path_of("untrusted"), path_of("live"));
+    let serve = |name: &str| json!([{ "id": "serve", "name": name, "run": format!("Write-Host {name}"), "appOpen": true }, { "id": "opening", "name": "Opening", "run": "Write-Host opening", "open": true }]);
+    for (path, name) in [(&open, "Open site"), (&site, "Site"), (&other, "Other"), (&untrusted, "Untrusted"), (&live, "Live")] {
+        write_triggers(Path::new(path), serve(name));
+    }
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = open.clone();
+        p.id = crate::common::get_hash_code(&open);
+        p.data.insert(String::from(ON_KEY), json!(["serve", "opening"]));
+    }
+    // On here: the open one (its values in memory), the site and live (saved values); not the other; the untrusted
+    // one not trusted; live in a protected environment
+    save_values(&app, &site, json!({ ON_KEY: ["serve"] })).await;
+    save_values(&app, &untrusted, json!({ ON_KEY: ["serve"] })).await;
+    save_values(&app, &live, json!({ ON_KEY: ["serve"], "_environments": [{ "name": "prod", "protected": true }], "_activeEnvironment": "prod" })).await;
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = [("Open", &open), ("Site", &site), ("Other", &other), ("Untrusted", &untrusted), ("Live", &live)].iter().map(|(n, p)| crate::datatypes::Project::new(n, p)).collect();
+    {
+        let mut data = app.state::<SharedAppData>().lock().unwrap();
+        data.is_saved = true;
+        data.data.insert(String::from("app-trusted-projects"), json!([open, site, other, live]));
+    }
+    let played = crate::os::play(&app);
+    let scripts = std::sync::Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let kept = scripts.clone();
+    played.pwsh(move |call| {
+        let file = call.arg_after("-File").map(String::from).unwrap_or_default();
+        let cwd = call.cwd.as_ref().map(|c| c.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        kept.lock().unwrap().push((cwd, std::fs::read_to_string(file).unwrap_or_default()));
+        0
+    });
+    let ran = |text: &str| scripts.lock().unwrap().iter().filter(|(_, s)| s.contains(text)).count();
+    app_opened(&app, at(7, 9, 0)).await;
+    until("both sites ran", || ran("Write-Host Open site") == 1 && ran("Write-Host Site") == 1).await;
+    let all = scripts.lock().unwrap().clone();
+    assert!(all.iter().any(|(cwd, s)| crate::common::same_path(cwd, &site) && s.contains("Write-Host Site") && s.contains("Started by Task Proxy opening")), "{all:?}");
+    assert!(all.iter().any(|(cwd, s)| crate::common::same_path(cwd, &open) && s.contains("Write-Host Open site")), "{all:?}");
+    for never in ["Other", "Untrusted", "Live", "opening"] {
+        assert_eq!(ran(&format!("Write-Host {never}")), 0, "{never} ran");
+    }
+    // The site's run is its own project's, as Terminals lists it
+    let runs = crate::services::runs::get_runs(app.state()).unwrap();
+    assert!(runs.iter().any(|r| r.project_id == crate::common::get_hash_code(&site) && r.id == "Trigger: Site" && r.project_name == "Site"), "{runs:?}");
+    assert!(host.events.lock().unwrap().iter().any(|(e, p, _)| e == "triggers-changed" && p["failed"].as_str().is_some_and(|f| f.starts_with("Live (Live)") && f.contains("protected environment"))));
+    // Once each time the app starts: opening again starts no run
+    let runs_now = || crate::services::runs::get_runs(app.state()).unwrap().iter().map(|r| (r.project_id.clone(), r.id.clone(), r.run)).collect::<Vec<_>>();
+    let before = runs_now();
+    app_opened(&app, at(7, 9, 1)).await;
+    assert_eq!(runs_now(), before);
+    // Paused: none
+    let (paused, _) = crate::app::tests::test_app(&dir.path().join("paused"));
+    *paused.state::<crate::datatypes::SharedProjects>().lock().unwrap() = vec![crate::datatypes::Project::new("Site", &site)];
+    {
+        let mut data = paused.state::<SharedAppData>().lock().unwrap();
+        data.is_saved = true;
+        data.data.insert(String::from("app-trusted-projects"), json!([site]));
+        data.data.insert(String::from(PAUSED_KEY), json!(true));
+    }
+    save_values(&paused, &site, json!({ ON_KEY: ["serve"] })).await;
+    let played = crate::os::play(&paused);
+    let started = std::sync::Arc::new(Mutex::new(0));
+    let count = started.clone();
+    played.pwsh(move |_| {
+        *count.lock().unwrap() += 1;
+        0
+    });
+    app_opened(&paused, at(7, 9, 0)).await;
+    assert!(crate::services::runs::get_runs(paused.state()).unwrap().is_empty());
+    assert_eq!(*started.lock().unwrap(), 0);
+}
+
+/// A trigger runs one of this computer's favorite scripts as the favorites bar does: the script file in the project it
+/// came from, with its parameters, Run Now saying the terminal it shows in; one in a protected environment of
+/// another project is asked first (refused until confirmed) and never runs on its own; a favorite gone says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_runs_a_favorite_script_as_the_favorites_bar_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+    let path_of = |name: &str| {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/Serve.ps1"), "param($Port)\nWrite-Host serving").unwrap();
+        root.to_string_lossy().replace('\\', "/")
+    };
+    let (open, live) = (path_of("open"), path_of("live"));
+    write_triggers(Path::new(&open), json!([
+        { "id": "serve", "name": "Serve", "favorite": "fav-serve", "open": true },
+        { "id": "deploy", "name": "Deploy", "favorite": "fav-live", "open": true },
+        { "id": "gone", "name": "Gone", "favorite": "fav-gone" },
+    ]));
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = open.clone();
+        p.id = crate::common::get_hash_code(&open);
+        p.data.insert(String::from(ON_KEY), json!(["serve", "deploy"]));
+    }
+    save_values(&app, &live, json!({ "_environments": [{ "name": "prod", "protected": true }], "_activeEnvironment": "prod" })).await;
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = vec![crate::datatypes::Project::new("Open", &open), crate::datatypes::Project::new("Live", &live)];
+    {
+        let mut data = app.state::<SharedAppData>().lock().unwrap();
+        data.is_saved = true;
+        data.data.insert(String::from("app-trusted-projects"), json!([open, live]));
+        let favorite = |id: &str, project: &str| json!({ "id": id, "name": "Serve", "project": project, "source": { "kind": "file", "path": "scripts/Serve.ps1" }, "params": [{ "name": "Port", "value": "8080" }] });
+        data.data.insert(String::from(FAVORITES_KEY), json!([favorite("fav-serve", &open), favorite("fav-live", &live)]));
+    }
+    let played = crate::os::play(&app);
+    let calls = std::sync::Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let kept = calls.clone();
+    played.pwsh(move |call| {
+        let cwd = call.cwd.as_ref().map(|c| c.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        kept.lock().unwrap().push((cwd, call.args.clone()));
+        0
+    });
+    let ran_in = |path: &str| calls.lock().unwrap().iter().filter(|(cwd, _)| crate::common::same_path(cwd, path)).count();
+    // Run Now: the favorite's script file, with its parameter, in Terminals as the favorite's terminal
+    let answer = trigger_run(app.clone(), String::from("serve"), false).await.unwrap();
+    assert_eq!(answer["terminal"], "scripts/Serve.ps1");
+    until("the favorite ran", || ran_in(&open) == 1).await;
+    let args = calls.lock().unwrap()[0].1.clone();
+    assert!(args.iter().any(|a| a.ends_with("Serve.ps1")) && args.windows(2).any(|w| w == ["-Port", "8080"]), "{args:?}");
+    // Another project's protected environment: refused until confirmed, then run there
+    let refused = trigger_run(app.clone(), String::from("deploy"), false).await.unwrap_err();
+    assert!(refused.starts_with(crate::services::page_scripts::PROTECTED) && refused.contains("prod (live)"), "{refused}");
+    assert_eq!(ran_in(&live), 0);
+    trigger_run(app.clone(), String::from("deploy"), true).await.unwrap();
+    until("the confirmed favorite ran", || ran_in(&live) == 1).await;
+    // A favorite gone says so
+    let gone = trigger_run(app.clone(), String::from("gone"), false).await.unwrap_err();
+    assert!(gone.contains("isn't one of this computer's favorites"), "{gone}");
+    // On its own (the project opening): the open project's runs (once its last run ended), the protected one is said
+    until("the first run ended", || crate::services::runs::get_runs(app.state()).unwrap().iter().all(|r| r.status == crate::services::runs::RunStatus::Finished)).await;
+    tick(&app, at(7, 9, 0)).await;
+    until("ran on opening", || ran_in(&open) == 2).await;
+    assert_eq!(ran_in(&live), 1);
+    assert!(host.events.lock().unwrap().iter().any(|(e, p, _)| e == "triggers-changed" && p["failed"].as_str().is_some_and(|f| f.starts_with("Deploy:") && f.contains("prod (live)"))));
+}
+
+/// A favorite's run a trigger started that fails is said (`runFailed` with its own terminal and exit code), as a
+/// trigger's own terminal's failure is; one that succeeds says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_favorite_triggers_failed_run_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+    let root = dir.path().join("open");
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("scripts/Fail.ps1"), "exit 3").unwrap();
+    std::fs::write(root.join("scripts/Pass.ps1"), "exit 0").unwrap();
+    let open = root.to_string_lossy().replace('\\', "/");
+    write_triggers(&root, json!([{ "id": "fail", "name": "Fail", "favorite": "fav-fail", "open": true }, { "id": "pass", "name": "Pass", "favorite": "fav-pass", "open": true }]));
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = open.clone();
+        p.id = crate::common::get_hash_code(&open);
+    }
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = vec![crate::datatypes::Project::new("Open", &open)];
+    {
+        let mut data = app.state::<SharedAppData>().lock().unwrap();
+        data.is_saved = true;
+        data.data.insert(String::from("app-trusted-projects"), json!([open]));
+        let favorite = |id: &str, file: &str| json!({ "id": id, "name": id, "project": open, "source": { "kind": "file", "path": file } });
+        data.data.insert(String::from(FAVORITES_KEY), json!([favorite("fav-fail", "scripts/Fail.ps1"), favorite("fav-pass", "scripts/Pass.ps1")]));
+    }
+    let played = crate::os::play(&app);
+    played.pwsh(|call| if call.args.iter().any(|a| a.ends_with("Fail.ps1")) { 3 } else { 0 });
+    let said = |terminal: &str| host.events.lock().unwrap().iter().filter(|(e, p, _)| e == "triggers-changed" && p["runFailed"]["terminal"] == terminal).map(|(_, p, _)| p["runFailed"].clone()).collect::<Vec<_>>();
+    let ended = |terminal: &str| crate::services::runs::get_runs(app.state()).unwrap().iter().any(|r| r.id == terminal && r.status == crate::services::runs::RunStatus::Finished);
+    trigger_run(app.clone(), String::from("pass"), false).await.unwrap();
+    trigger_run(app.clone(), String::from("fail"), false).await.unwrap();
+    until("the failure said", || !said("scripts/Fail.ps1").is_empty()).await;
+    assert_eq!(said("scripts/Fail.ps1"), vec![json!({ "trigger": "Fail", "terminal": "scripts/Fail.ps1", "code": 3 })]);
+    until("the passing run ended", || ended("scripts/Pass.ps1")).await;
+    assert!(said("scripts/Pass.ps1").is_empty());
+}
+
+/// A trigger runs a PowerShell block on one of the project's pages, as the page's Run button does: found again by its
+/// place and text, filled with the page's own values (its front matter) and the project's, in its own terminal after
+/// a line saying what started it, Run Now saying that terminal; never in a project not trusted; a block gone says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_runs_a_pages_script_block_as_the_pages_run_button_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+    let root = dir.path().join("open");
+    std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+    std::fs::write(
+        root.join(".taskproxy/pages/dev.md"),
+        "---\ntitle: Dev\nPort: 8080\n---\n\nFirst:\n\n```pwsh\nWrite-Host first\n```\n\n<!-- segment -->\n\nServe it:\n\n```pwsh:Serve\n$Port = '1'\n$Name = 'x'\nWrite-Host serving $Port $Name\n```\n",
+    )
+    .unwrap();
+    let open = root.to_string_lossy().replace('\\', "/");
+    let block = |index: usize, text: &str| json!({ "page": "dev", "index": index, "text": text, "count": 2, "label": "Serve" });
+    write_triggers(&root, json!([
+        { "id": "serve", "name": "Serve", "page": block(1, "$Port = '1'\n$Name = 'x'\nWrite-Host serving $Port $Name\n"), "open": true },
+        { "id": "gone", "name": "Gone", "page": { "page": "dev", "index": 5, "text": "Write-Host gone\n", "count": 9 } },
+    ]));
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = open.clone();
+        p.id = crate::common::get_hash_code(&open);
+        p.data.insert(String::from("Name"), json!("site"));
+    }
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = vec![crate::datatypes::Project::new("Open", &open)];
+    app.state::<SharedAppData>().lock().unwrap().is_saved = true;
+    let played = crate::os::play(&app);
+    let scripts = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    let kept = scripts.clone();
+    played.pwsh(move |call| {
+        let file = call.arg_after("-File").map(String::from).unwrap_or_default();
+        kept.lock().unwrap().push(std::fs::read_to_string(file).unwrap_or_default());
+        0
+    });
+    // Not trusted yet: refused
+    let refused = trigger_run(app.clone(), String::from("serve"), false).await.unwrap_err();
+    assert!(refused.contains("not trusted"), "{refused}");
+    assert!(scripts.lock().unwrap().is_empty());
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([open]));
+    // Run Now: the block, filled, in the trigger's own terminal
+    let answer = trigger_run(app.clone(), String::from("serve"), false).await.unwrap();
+    assert_eq!(answer["terminal"], "Trigger: Serve");
+    until("the block ran", || !scripts.lock().unwrap().is_empty()).await;
+    let ran = scripts.lock().unwrap()[0].clone();
+    assert!(ran.contains("Started by Run Now"), "{ran}");
+    assert!(ran.contains("$Port = '8080'") && ran.contains("$Name = 'site'") && ran.contains("Write-Host serving"), "{ran}");
+    assert!(!ran.contains("Write-Host first"), "{ran}");
+    // A block no longer on its page says so
+    let gone = trigger_run(app.clone(), String::from("gone"), false).await.unwrap_err();
+    assert!(gone.contains("no longer on its page"), "{gone}");
+}
+
+/// A trigger running a page's block is one that can be saved; a page outside the pages' folder is refused; and the
+/// trigger for a block is found by its page, place and text, or its text alone when it moved.
+#[test]
+fn a_page_block_trigger_is_checked_and_found_for_its_block() {
+    let t = |page: &str, index: usize, text: &str| Trigger { id: String::from("t"), name: String::from("T"), open: true, page: Some(PageScript { page: page.into(), index, text: text.into(), count: Some(2), label: String::new() }), ..Default::default() };
+    assert!(check(&t("dev", 0, "Write-Host hi\n")).is_ok());
+    assert!(check(&t("../secrets", 0, "x")).is_err());
+    assert!(check(&t("sub/dev", 0, "x")).is_err());
+    let list = vec![Trigger { id: String::from("other"), name: String::from("O"), run: String::from("a.ps1"), ..Default::default() }, t("dev", 1, "Write-Host hi\n"), t("ops", 1, "Write-Host hi\n")];
+    assert_eq!(for_block(&list, "dev", 1, "Write-Host hi"), Some(1), "the same block, without its last line's end");
+    assert_eq!(for_block(&list, "dev", 0, "Write-Host hi\r\n"), Some(1), "moved: found by its text");
+    assert_eq!(for_block(&list, "dev", 1, "Write-Host bye"), None);
+    assert_eq!(for_block(&list, "home", 1, "Write-Host hi"), None);
+    // Read back as written
+    let saved: Trigger = serde_json::from_value(serde_json::to_value(&list[1]).unwrap()).unwrap();
+    assert_eq!(saved, list[1]);
+}
+
+/// What moved HEAD is read from its reflog: a commit synced at once (FETCH_HEAD changed in the same look, and a pull
+/// merging the remote's work on top) is still a commit, and the pull too; a checkout is a checkout (2026-12-09: a
+/// commit synced at once read as a pull alone, so a trigger after a commit never ran).
+#[test]
+fn a_commit_synced_at_once_is_still_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    let tree = |repo: &git2::Repository, name: &str| -> git2::Oid {
+        std::fs::write(dir.path().join(name), name).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(name)).unwrap();
+        index.write().unwrap();
+        index.write_tree().unwrap()
+    };
+    let head = |repo: &git2::Repository| {
+        let h = repo.head().unwrap();
+        (h.shorthand().unwrap().to_string(), h.peel_to_commit().unwrap().id().to_string())
+    };
+    let start = repo.commit(Some("HEAD"), &sig, &sig, "Start", &repo.find_tree(tree(&repo, "a")).unwrap(), &[]).unwrap();
+    let old = head(&repo);
+    // Committed here, then FETCH_HEAD changed by the sync (one commit on top: the guess said "pull")
+    let mine = repo.commit(Some("HEAD"), &sig, &sig, "Mine", &repo.find_tree(tree(&repo, "b")).unwrap(), &[&repo.find_commit(start).unwrap()]).unwrap();
+    let new = head(&repo);
+    assert_eq!(head_moves(dir.path(), &old, &new, Some(&old.1), true), ["commit"]);
+    // Then the sync's pull merging the remote's commit on top of it: a commit and a pull
+    let theirs = repo.commit(None, &sig, &sig, "Theirs", &repo.find_tree(tree(&repo, "c")).unwrap(), &[&repo.find_commit(start).unwrap()]).unwrap();
+    let (mine_c, theirs_c) = (repo.find_commit(mine).unwrap(), repo.find_commit(theirs).unwrap());
+    repo.commit(Some("HEAD"), &sig, &sig, "Merge remote-tracking branch 'origin/main'", &repo.find_tree(tree(&repo, "d")).unwrap(), &[&mine_c, &theirs_c]).unwrap();
+    let merged = head(&repo);
+    let moves = head_moves(dir.path(), &old, &merged, Some(&mine.to_string()), true);
+    assert!(moves.contains(&"commit") && moves.contains(&"pull"), "{moves:?}");
+    // Nothing moved: nothing
+    assert!(head_moves(dir.path(), &merged, &merged, None, false).is_empty());
 }

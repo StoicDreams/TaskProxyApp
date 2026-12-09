@@ -116,7 +116,7 @@ pub(crate) fn page_blocks(markdown: &str) -> Vec<PageBlock> {
     static BLOCK: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static TAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let block = BLOCK.get_or_init(|| {
-        Regex::new(r"(?i)```(?:powershell|pwsh|ps1)\b[^\n]*\n([\s\S]*?)```").unwrap()
+        Regex::new(r"(?i)```(?:powershell|pwsh|ps1|ps)\b[^\n]*\n([\s\S]*?)```").unwrap()
     });
     let tag = TAG.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
     let mut blocks = Vec::new();
@@ -393,6 +393,35 @@ pub(crate) async fn run_favorite(
     app_state: &SharedAppData,
     favorite: FavoriteRun,
 ) -> Result<RunInfo, String> {
+    let terminal = match &favorite.source {
+        FavoriteSource::File { path } => path.clone(),
+        FavoriteSource::Page { .. } => {
+            let name = favorite.name.trim();
+            if name.is_empty() {
+                format!("Favorite {}", favorite.id)
+            } else {
+                format!("Favorite: {}", name)
+            }
+        }
+    };
+    let started = start_source(&app_handle, project_state, projects, app_state, &favorite, terminal, "", false).await?;
+    started.ok_or_else(|| String::from(runs::ALREADY_RUNNING))
+}
+
+/// Runs `favorite`'s script (a page's block or a script file) in its project, once that project is trusted, in
+/// `terminal`, after `first` (lines run before a page block's script; never filled); queued after a run there still
+/// going with `queue` (None then), else refused while one goes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_source(
+    app_handle: &AppCtx,
+    project_state: &CurrentProject,
+    projects: &SharedProjects,
+    app_state: &SharedAppData,
+    favorite: &FavoriteRun,
+    terminal: String,
+    first: &str,
+    queue: bool,
+) -> Result<Option<RunInfo>, String> {
     let known = projects
         .lock()
         .map_err(|err| format!("State failure: {}", err))?
@@ -414,7 +443,7 @@ pub(crate) async fn run_favorite(
     let script = task::spawn_blocking(move || read_source(&root, &source))
         .await
         .map_err(|err| format!("{}", err))??;
-    let project_data = project_values(&app_handle, &project_state, &project.path).await;
+    let project_data = project_values(app_handle, &project_state, &project.path).await;
     let switches: HashMap<String, Value> = SCOPE_SWITCHES
         .iter()
         .filter_map(|key| {
@@ -439,17 +468,6 @@ pub(crate) async fn run_favorite(
         project: project_scope,
         global: global_scope,
     };
-    let terminal = match &favorite.source {
-        FavoriteSource::File { path } => path.clone(),
-        FavoriteSource::Page { .. } => {
-            let name = favorite.name.trim();
-            if name.is_empty() {
-                format!("Favorite {}", favorite.id)
-            } else {
-                format!("Favorite: {}", name)
-            }
-        }
-    };
     let request = match &favorite.source {
         FavoriteSource::File { .. } => RunRequest {
             terminal_id: terminal,
@@ -473,11 +491,11 @@ pub(crate) async fn run_favorite(
             secrets::remember_filled(page_scripts::secret_fills(&script, &values, &[]));
             RunRequest {
                 terminal_id: terminal,
-                script_content: fill_script(&script, &values, false),
+                script_content: format!("{first}{}", fill_script(&script, &values, false)),
                 args: Vec::new(),
                 in_separate_window: false,
                 is_page_script: true,
-                display_script: Some(fill_script(&script, &values, true)),
+                display_script: Some(format!("{first}{}", fill_script(&script, &values, true))),
                 cols: None,
                 rows: None,
                 content_only: true,
@@ -485,7 +503,7 @@ pub(crate) async fn run_favorite(
         }
     };
     let target = runs::run_target(project_state, projects, Some(&project.path))?;
-    runs::start_now(&app_handle, &target, &request).await
+    runs::start(app_handle, &target, &request, queue).await
 }
 
 #[cfg(test)]
@@ -515,6 +533,9 @@ mod tests {
                 },
             ]
         );
+        // A `ps` block, which the page runs too, counts; `psql` isn't one
+        let blocks = page_blocks("Now:\n\n```ps\nGet-Date\n```\n\n```psql\nselect 1;\n```\n");
+        assert_eq!(blocks, vec![PageBlock { text: "Get-Date\n".into(), label: "Now:".into() }]);
     }
 
     #[test]

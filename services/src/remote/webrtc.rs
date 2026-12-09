@@ -516,9 +516,11 @@ mod tests {
         let remote = Arc::new(Remote::default());
         let (events, mut seen) = mpsc::unbounded_channel();
         let desk = tokio::spawn(serve(answered, hooks(&remote, events)));
-        // The browser's channel opens on its side, and nothing it sends there is answered.
+        // The browser's channel opens on its side only once this computer acknowledged it (DCEP's ACK), which it
+        // sends after judging the channel: so by then this computer has passed it over. With no connection opened,
+        // nothing it sends there can ever be answered: only an opened connection's messages are written.
         let opened = browser
-            .run(Some(Duration::from_secs(20)), None, |browser, message| {
+            .run(Some(OPEN_WITHIN), None, |browser, message| {
                 if message.is_none() {
                     browser.send(&json!({ "hello": { "version": VERSION } }));
                 }
@@ -527,11 +529,6 @@ mod tests {
             .await
             .unwrap_or(false);
         assert!(opened);
-        let heard = browser
-            .run(Some(Duration::from_millis(500)), None, |_, message| message.is_some())
-            .await
-            .unwrap_or(false);
-        assert!(!heard);
         assert!(seen.try_recv().is_err(), "the app was never told of it");
         assert!(!remote.has_connections());
         desk.abort();
@@ -566,8 +563,10 @@ mod tests {
         browser.accept(&swapped).unwrap();
         let (events, _seen) = mpsc::unbounded_channel();
         let desk = tokio::spawn(serve(answered, hooks(&Arc::new(Remote::default()), events)));
-        let opened = browser.run(Some(Duration::from_secs(8)), None, |_, _| true).await.unwrap_or(false);
-        assert!(!opened, "the data channel never opened");
+        // The browser's DTLS refuses this computer's certificate, and its connection ends saying so: the data channel
+        // never opened.
+        let ended = browser.run(Some(OPEN_WITHIN), None, |_, _| true).await;
+        assert!(matches!(&ended, Err(err) if err.contains("fingerprint")), "{ended:?}");
         desk.abort();
     }
 

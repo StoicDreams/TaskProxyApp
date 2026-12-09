@@ -40,13 +40,40 @@ fn each_managers_files_are_read_with_their_locked_versions() {
     assert_eq!(nuget.iter().map(|d| (d.name.as_str(), d.range.as_str())).collect::<Vec<_>>(), [("Newtonsoft.Json", "13.0.1"), ("Serilog", "3.1.0")]);
     let pip = read_pip("requirements.txt", "# tools\nrequests==2.31.0\nflask>=2.0 ; python_version > '3.8'\n-r other.txt\nuvicorn[standard]~=0.29\n");
     assert_eq!(pip.iter().map(|d| (d.name.as_str(), d.range.as_str(), d.current.as_str())).collect::<Vec<_>>(), [("requests", "==2.31.0", "2.31.0"), ("flask", ">=2.0", ""), ("uvicorn", "~=0.29", "")]);
-    assert_eq!(update_command(&npm[1], "5.0.9"), "npm install vite@5.0.9 --save-dev");
-    assert_eq!(update_command(&cargo[1], "1.0.210"), "cargo update -p serde --precise 1.0.210");
-    assert_eq!(update_command(&cargo[1], "2.0.0"), "cargo add serde@2.0.0");
+    assert_eq!(update_command(&npm[1], "5.0.9").as_deref(), Some("npm install vite@5.0.9 --save-dev"));
+    assert_eq!(update_command(&cargo[1], "1.0.210").as_deref(), Some("cargo update -p serde --precise 1.0.210"));
+    assert_eq!(update_command(&cargo[1], "2.0.0").as_deref(), Some("cargo add serde@2.0.0"));
+}
+
+/// A name from the project's files is never run as code by its update's command, and npm's scoped names (which
+/// PowerShell would read as splatting) are quoted.
+#[test]
+fn an_update_command_quotes_a_name_that_powershell_would_run() {
+    let npm = read_npm("package.json", r#"{ "dependencies": { "x;Remove-Item -Recurse ~": "1.0.0", "@scope/kit": "^2.0.0" } }"#, None);
+    let named = |name: &str| npm.iter().find(|d| d.name == name).unwrap();
+    assert_eq!(update_command(named("x;Remove-Item -Recurse ~"), "2.1.0").as_deref(), Some("npm install 'x;Remove-Item -Recurse ~@2.1.0'"));
+    assert_eq!(update_command(named("@scope/kit"), "2.1.0").as_deref(), Some("npm install '@scope/kit@2.1.0'"));
+    let pip = read_pip("requirements.txt", "evil$(Get-Secret)==2.0.0\n");
+    assert_eq!(update_command(&pip[0], "2.1.0").as_deref(), Some("pip install 'evil$(Get-Secret)==2.1.0'"));
+    let nuget = Dependency { manager: "nuget", name: String::from("A'B"), ..Default::default() };
+    assert_eq!(update_command(&nuget, "2.1.0").as_deref(), Some("dotnet add package 'A''B' --version 2.1.0"));
+}
+
+/// A name starting with `-` is never put in an update command: the package manager would read it as an option, such
+/// as npm's `--registry=` pointing installs at another server.
+#[test]
+fn a_name_read_as_an_option_is_never_updated() {
+    let npm = read_npm("package.json", r#"{ "dependencies": { "--registry=https://packages.example.com": "1.0.0", " -x": "1.0.0" } }"#, None);
+    assert_eq!(npm.len(), 2);
+    for d in &npm {
+        assert_eq!(update_command(d, "2.1.0"), None, "{}", d.name);
+    }
+    let cargo = Dependency { manager: "cargo", name: String::from("--config=x"), range: String::from("1"), ..Default::default() };
+    assert_eq!(update_command(&cargo, "1.0.1"), None);
 }
 
 /// The project's dependencies are listed with the newest in range and overall from the registry, and a notice
-/// against the version used, with what fixes it.
+/// against the version used, with what fixes it (an informational one, such as a crate no longer maintained, apart).
 #[tokio::test]
 async fn dependencies_are_looked_up_in_their_registry_and_osv() {
     let dir = tempfile::tempdir().unwrap();
@@ -58,11 +85,19 @@ async fn dependencies_are_looked_up_in_their_registry_and_osv() {
     app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().to_string();
     let played = crate::os::play(&app);
     played.answer("https://registry.npmjs.org/lodash", 200, r#"{ "versions": { "4.17.20": {}, "4.17.21": {}, "5.0.0": {}, "5.1.0-beta.1": {} } }"#);
-    played.reply("https://api.osv.dev/v1/query", crate::os::HttpReply { status: 200, headers: Vec::new(), body: br#"{ "vulns": [{ "id": "GHSA-1", "summary": "Prototype pollution", "affected": [{ "ranges": [{ "events": [{ "introduced": "0" }, { "fixed": "4.17.21" }] }] }] }] }"#.to_vec() });
+    played.reply("https://api.osv.dev/v1/query", crate::os::HttpReply { status: 200, headers: Vec::new(), body: br#"{ "vulns": [{ "id": "GHSA-1", "summary": "Prototype pollution", "details": "Pollutes **prototypes**.", "aliases": ["CVE-2020-8203"], "published": "2020-07-15T19:15:00Z", "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N" }], "references": [{ "type": "WEB", "url": "https://github.com/lodash/lodash/issues/4874" }, { "type": "WEB", "url": "javascript:alert(1)" }], "affected": [{ "ranges": [{ "events": [{ "introduced": "0" }, { "fixed": "4.17.21" }] }] }] }, { "id": "RUSTSEC-2", "summary": "lodash is unmaintained", "affected": [{ "ranges": [{ "events": [{ "introduced": "0.0.0-0" }] }], "database_specific": { "informational": "unmaintained" } }] }] }"#.to_vec() });
     let listed = dependencies_list(app.clone()).await.unwrap();
     let lodash = &listed["dependencies"][0];
     assert_eq!((lodash["current"].as_str(), lodash["inRange"].as_str(), lodash["newest"].as_str(), lodash["step"].as_str()), (Some("4.17.20"), Some("4.17.21"), Some("5.0.0"), Some("major")));
     assert_eq!(lodash["vulnerable"][0]["fixed"], "4.17.21");
+    // Its details, for the notice opened: only web addresses as references
+    let notice = &lodash["vulnerable"][0];
+    assert_eq!((notice["details"].as_str(), notice["aliases"][0].as_str(), notice["severity"].as_str()), (Some("Pollutes **prototypes**."), Some("CVE-2020-8203"), Some("CVSS_V3 CVSS:3.1/AV:N")));
+    assert_eq!(notice["references"], json!(["https://github.com/lodash/lodash/issues/4874"]));
+    assert_eq!(notice["url"], "https://osv.dev/vulnerability/GHSA-1");
+    // An informational advisory (no longer maintained) is a notice, never a vulnerability
+    assert_eq!(lodash["vulnerable"].as_array().map(Vec::len), Some(1));
+    assert_eq!((lodash["notices"][0]["id"].as_str(), lodash["notices"][0]["kind"].as_str()), (Some("RUSTSEC-2"), Some("unmaintained")));
     assert_eq!(lodash["updateInRange"], "npm install lodash@4.17.21");
     let osv: Value = serde_json::from_slice(&played.sent()[0].body).unwrap();
     assert_eq!(osv["package"]["ecosystem"], "npm");
@@ -115,7 +150,8 @@ fn sources_are_read_from_each_registry() {
     assert_eq!(github_repo("https://github.com/o/n;rm"), None);
 }
 
-/// An update on a branch of its own switches to it first, and with tests runs them after, its exit code the run's.
+/// An update on a branch of its own switches to it first, and with tests runs them after, its exit code the run's;
+/// without tests the update's own exit code is the run's (a failed update was said to be Updated).
 #[test]
 fn an_update_runs_on_its_branch_then_the_tests() {
     assert_eq!(update_branch("@scope/pkg", "2.3.0"), "deps/scope-pkg-2.3.0");
@@ -124,5 +160,5 @@ fn an_update_runs_on_its_branch_then_the_tests() {
     assert_eq!(lines[0], "git -C 'web' switch -c 'deps/lodash-4.17.21'");
     assert_eq!(lines[3], "npm install lodash@4.17.21");
     assert!(script.ends_with("npm test\nexit $LASTEXITCODE"), "{script}");
-    assert_eq!(update_script(".", "cargo update -p serde --precise 2.0.1", "cargo", None, false), "Set-Location -LiteralPath '.'\ncargo update -p serde --precise 2.0.1");
+    assert_eq!(update_script(".", "cargo update -p serde --precise 2.0.1", "cargo", None, false), "Set-Location -LiteralPath '.'\ncargo update -p serde --precise 2.0.1\nexit $LASTEXITCODE");
 }

@@ -324,7 +324,10 @@ async fn run(mut transport: Transport, settings: Settings, mut commands: mpsc::U
             match event {
                 Event::Connected(pushed) => {
                     let Some(address) = pushed.address else { return String::from("The server gave this client no address (ifconfig).") };
-                    stack = Some(Stack::new(address, pushed.prefix, pushed.gateway, pushed.mtu.unwrap_or(1500).min(1400), ms(now)));
+                    match Stack::new(address, pushed.prefix, pushed.gateway, pushed.mtu.unwrap_or(1500).min(1400), ms(now)) {
+                        Ok(made) => stack = Some(made),
+                        Err(why) => return why,
+                    }
                     status.send_modify(|s| {
                         s.phase = Phase::Connected(pushed.clone());
                         s.since = Some(std::time::SystemTime::now());
@@ -423,12 +426,24 @@ async fn run(mut transport: Transport, settings: Settings, mut commands: mpsc::U
                 }
                 true
             });
-            for lookup in lookups.iter_mut().filter(|l| l.id.is_none()) {
-                match lookup.servers.first().map(|server| stack.lookup(*server, &lookup.name)) {
-                    Some(Ok(id)) => lookup.id = Some(id),
-                    _ => lookup.id = None,
+            // (A name that can't be asked for, such as `db..corp`, is answered at once: left unasked, it waited for
+            // good, as did whatever was connecting to it)
+            lookups.retain_mut(|lookup| {
+                if lookup.id.is_some() {
+                    return true;
                 }
-            }
+                let why = match lookup.servers.first().map(|server| stack.lookup(*server, &lookup.name)) {
+                    Some(Ok(id)) => {
+                        lookup.id = Some(id);
+                        return true;
+                    }
+                    Some(Err(why)) => why,
+                    None => String::from("The VPN gave no DNS server to look names up with."),
+                };
+                let reply = std::mem::replace(&mut lookup.reply, oneshot::channel().0);
+                let _ = reply.send(Err(why));
+                false
+            });
             if lookups.iter().any(|l| l.id.is_some()) {
                 stack.poll(ms(now));
             }

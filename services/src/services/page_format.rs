@@ -194,6 +194,15 @@ fn legacy_attribute(attributes: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A legacy segment's closing tag.
+const SEGMENT_END: &str = "</webui-page-segment>";
+
+/// Where `tag` (ASCII) is in `text`, case aside, as a place in `text` itself: lower-casing `text` first can move what
+/// follows a letter whose lower case is longer (`İ`), and slicing there would cut a character.
+fn find_tag(text: &str, tag: &str) -> Option<usize> {
+    text.as_bytes().windows(tag.len()).position(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
+}
+
 /// Whether `line` opens a fenced code block, with its mark and length.
 fn fence_open(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
@@ -270,7 +279,7 @@ fn parse_legacy(text: &str) -> Page {
             let mut inside: Vec<&str> = Vec::new();
             let first = trimmed.split_once('>').map_or("", |(_, rest)| rest);
             // (One line: `<webui-page-segment>text</webui-page-segment>`)
-            if let Some(end) = first.to_lowercase().find("</webui-page-segment>") {
+            if let Some(end) = find_tag(first, SEGMENT_END) {
                 segments.push(first[..end].trim().to_string());
                 i += 1;
                 continue;
@@ -294,7 +303,7 @@ fn parse_legacy(text: &str) -> Page {
                     None => {
                         if let Some(open) = fence_open(l) {
                             fence = Some(open);
-                        } else if let Some(end) = l.to_lowercase().find("</webui-page-segment>") {
+                        } else if let Some(end) = find_tag(l, SEGMENT_END) {
                             inside.push(&l[..end]);
                             break;
                         }
@@ -464,7 +473,7 @@ pub(crate) fn convert_pages_in(root: &Path) -> (Vec<String>, Vec<String>) {
             if !is_legacy(&text) {
                 continue;
             }
-            match crate::common::write_atomic(&path, write(&parse(&text)).as_bytes()) {
+            match crate::common::write_in_project(root, &path, write(&parse(&text)).as_bytes()) {
                 Ok(()) => written.push(shown),
                 Err(err) => failed.push(format!("{shown}: {err}")),
             }
@@ -561,6 +570,13 @@ mod tests {
         assert!(written.starts_with("---\ntitle: \"Setup & Run\"\nsubtitle: \"How \\\"we\\\" start\"\n---\n\n## Install\n\n<!-- segment -->\n\nRun this once:"));
         assert!(!is_legacy(&written));
         assert_eq!(parse(&written), page, "read back the same");
+    }
+
+    /// A legacy segment holding a letter whose lower case is longer (`İ`) ends at its closing tag, never cut mid-letter.
+    #[test]
+    fn a_legacy_segment_with_letters_longer_in_lower_case_ends_at_its_tag() {
+        let page = parse("<webui-page-segment>İİ x</WEBUI-page-segment>\n\n<webui-page-segment>\nİstanbul\nİİ</webui-page-segment>");
+        assert_eq!(page.segments, vec!["İİ x", "İstanbul\nİİ"]);
     }
 
     #[test]

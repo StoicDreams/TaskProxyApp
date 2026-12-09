@@ -68,6 +68,10 @@ pub fn read_manifest(body: &[u8], platform: &str, current: &str) -> Result<Optio
     if !is_newer(version, current) {
         return Ok(None);
     }
+    // (The version names the installer's file in the temp folder: only what a version holds, never a folder)
+    if !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')) {
+        return Err(format!("The update list's version {version:?} isn't one."));
+    }
     let download = &manifest["platforms"][platform];
     let (Some(url), Some(signature)) = (download["url"].as_str(), download["signature"].as_str())
     else {
@@ -130,7 +134,8 @@ pub async fn check_with(
             url: endpoint.to_string(),
             headers: vec![(String::from("Accept"), String::from("application/json"))],
             most: MANIFEST_MOST,
-            https_only: false,
+            // (A redirect to plain http is refused too)
+            https_only: true,
             timeout: Duration::from_secs(30),
         })
         .await
@@ -157,7 +162,7 @@ pub async fn download_with(
             url: offer.url.clone(),
             headers: Vec::new(),
             most: MOST,
-            https_only: false,
+            https_only: true,
             timeout: Duration::from_secs(30 * 60),
         })
         .await
@@ -284,6 +289,18 @@ mod tests {
         assert!(!is_newer("not a version", "2.3.9"));
     }
 
+    /// The version is part of the installer's file name, so one holding a path (`2.4.0+../../x`) is refused, never
+    /// written outside the temp folder.
+    #[test]
+    fn a_version_holding_more_than_a_version_is_refused() {
+        for bad in ["2.4.0+../../evil", "2.4.0-a/b", "2.4.0-a b", "2.4.0+a\\b"] {
+            let body = manifest(bad, "https://cdn.example/native.AppImage");
+            assert!(read_manifest(&body, "linux-x86_64", "2.3.9").is_err(), "{bad}");
+        }
+        let body = manifest("2.4.0-beta.1+build.7", "https://cdn.example/native.AppImage");
+        assert!(read_manifest(&body, "linux-x86_64", "2.3.9").unwrap().is_some());
+    }
+
     #[test]
     fn the_download_for_this_platform_is_offered_with_its_notes() {
         let body = manifest("2.4.0", "https://cdn.example/native.AppImage");
@@ -359,6 +376,7 @@ mod tests {
         let offer = Offer { signature: SIGNATURE.into(), ..offer };
         assert_eq!(download_with(&played, &offer, KEY).await.unwrap(), SIGNED);
         assert_eq!(played.asked()[0].headers, [("Accept".into(), "application/json".into())]);
+        assert!(played.asked().iter().all(|asked| asked.https_only), "the manifest and the download are asked over https only");
         // A test's own computer has no network, so the CDN is never asked
         assert!(check(UPDATE_ENDPOINT, "linux-x86_64", "2.3.9").await.unwrap_err().contains("no network"));
         let gone = crate::os::Played::new();

@@ -41,7 +41,8 @@ fn strip_components(line: &str) -> String {
 /// The page's segments as Markdown any editor reads: a line break as a rule, components' tags left out, fenced code
 /// as it is.
 pub fn plain_markdown(segments: &[String]) -> String {
-    let line_break = regex::Regex::new(r"(?i)^<webui-line\b[^>]*>\s*</webui-line>$").expect("pattern");
+    static LINE_BREAK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^<webui-line\b[^>]*>\s*</webui-line>$").expect("pattern"));
+    let line_break = &*LINE_BREAK;
     let mut out: Vec<String> = Vec::new();
     for segment in segments {
         let mut fence: Option<String> = None;
@@ -70,7 +71,8 @@ pub fn plain_markdown(segments: &[String]) -> String {
         out.push(String::new());
     }
     let joined = out.join("\n");
-    let collapsed = regex::Regex::new(r"\n{3,}").expect("pattern").replace_all(&joined, "\n\n");
+    static BLANKS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\n{3,}").expect("pattern"));
+    let collapsed = BLANKS.replace_all(&joined, "\n\n");
     collapsed.trim().to_string()
 }
 
@@ -158,7 +160,8 @@ pub fn inline(text: &str) -> Vec<Run> {
         flush(&mut plain, out);
     }
     let mut out = Vec::new();
-    let collapsed = regex::Regex::new(r"\s*\n\s*").expect("pattern").replace_all(text.trim(), " ");
+    static LINE_END: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\s*\n\s*").expect("pattern"));
+    let collapsed = LINE_END.replace_all(text.trim(), " ");
     walk(&collapsed, &Run::default(), &mut out);
     out
 }
@@ -189,9 +192,23 @@ fn cells(line: &str) -> Vec<String> {
     t.split('|').map(|c| c.trim().to_string()).collect()
 }
 
+/// How deep quotes and lists are read inside each other; deeper is their text. A line of thousands of `>` or `- `
+/// would otherwise read itself thousands of levels down and run out of stack.
+const MOST_DEPTH: usize = 32;
+
 /// The blocks of markdown.
 pub fn blocks(markdown: &str) -> Vec<Block> {
-    let divider = regex::Regex::new(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$").expect("pattern");
+    blocks_in(markdown, 0)
+}
+
+/// The blocks of markdown `depth` quotes and lists in.
+fn blocks_in(markdown: &str, depth: usize) -> Vec<Block> {
+    if depth > MOST_DEPTH {
+        let text = markdown.trim();
+        return if text.is_empty() { Vec::new() } else { vec![Block::Paragraph(vec![Run { text: text.to_string(), ..Default::default() }])] };
+    }
+    static DIVIDER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$").expect("pattern"));
+    let divider = &*DIVIDER;
     let lines: Vec<&str> = markdown.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -248,7 +265,7 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
                 inner.push(t[1..].strip_prefix(' ').unwrap_or(&t[1..]).to_string());
                 i += 1;
             }
-            out.push(Block::Quote(blocks(&inner.join("\n"))));
+            out.push(Block::Quote(blocks_in(&inner.join("\n"), depth + 1)));
             continue;
         }
         if trimmed.starts_with('|') && i + 1 < lines.len() && divider.is_match(lines[i + 1]) {
@@ -288,7 +305,8 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
                     }
                     _ if indent > base => {
                         if let Some(item) = items.last_mut() {
-                            item.push(l[width.min(indent)..].to_string());
+                            // (Its indent may be whitespace of more than a byte, such as an ideographic space)
+                            item.push(l.get(width.min(indent)..).unwrap_or(t).to_string());
                         }
                         i += 1;
                     }
@@ -296,7 +314,7 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
                 }
             }
             let _ = width;
-            out.push(Block::List { ordered, items: items.into_iter().map(|item| blocks(&item.join("\n"))).collect() });
+            out.push(Block::List { ordered, items: items.into_iter().map(|item| blocks_in(&item.join("\n"), depth + 1)).collect() });
             continue;
         }
         para.push(line);
@@ -890,6 +908,33 @@ mod tests {
             String::from("> A quote\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```pwsh\nWrite-Host (1)\n```"),
             String::from("<webui-alert>Legacy</webui-alert>"),
         ]
+    }
+
+    /// A line of thousands of quote or list marks is read only so deep, never running out of stack.
+    #[test]
+    fn quotes_and_lists_thousands_deep_are_read_only_so_deep() {
+        for markdown in [format!("{} x", ">".repeat(100_000)), format!("{}x", "- ".repeat(100_000))] {
+            let mut depth = 0;
+            let mut read = blocks(&markdown);
+            loop {
+                let inner: Vec<Block> = match read.first() {
+                    Some(Block::Quote(inner)) => inner.clone(),
+                    Some(Block::List { items, .. }) => items.iter().flatten().cloned().collect(),
+                    _ => break,
+                };
+                depth += 1;
+                read = inner;
+            }
+            assert_eq!(depth, MOST_DEPTH + 1);
+            assert!(matches!(read.first(), Some(Block::Paragraph(_))), "{:?}", read.first());
+        }
+    }
+
+    #[test]
+    fn a_list_items_line_indented_with_wide_whitespace_is_read_without_panicking() {
+        let read = blocks("- a\n\u{3000}\u{3000}b");
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert!(matches!(&read[0], Block::List { items, .. } if items.len() == 1), "{read:?}");
     }
 
     #[test]

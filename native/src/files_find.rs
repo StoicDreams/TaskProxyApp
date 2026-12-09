@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 
 /// The matches found (start and end), or why not.
 type Found = Result<Vec<(Pos, Pos)>, String>;
+/// A search's regular expression (or why it isn't one), and what it was made for: query, case, whole word, pattern.
+type Compiled = (String, bool, bool, bool, Result<Regex, String>);
 
 /// The most matches found.
 const MOST_MATCHES: usize = 10_000;
@@ -44,8 +46,10 @@ pub struct Find {
     pub pattern: bool,
     pub line: String,
     pub symbol_filter: String,
-    /// The matches found, for what (query, options, text), and the one chosen.
+    /// The matches found, for what (query, options, the text's revision), and the one chosen.
     found: Option<(u64, Found)>,
+    /// The search's regular expression, for what (query, case, whole word, pattern): made again only when one changes.
+    compiled: Option<Compiled>,
     pub current: usize,
     /// The bar's field, to focus when it opens and to take Enter and Escape while focused.
     field: Option<fabric_ui::Id>,
@@ -85,11 +89,18 @@ pub enum MenuAsk {
 
 /// The matches of `query` in `lines`: plain text (any case unless `case`), as whole words with `word`, or a regular
 /// expression with `pattern`; at most `MOST_MATCHES`. A pattern that isn't one says why.
+#[cfg(test)]
 pub fn matches(lines: &[String], query: &str, case: bool, word: bool, pattern: bool) -> Result<Vec<(Pos, Pos)>, String> {
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let re = searcher(query, case, word, pattern)?;
+    matches_of(&searcher(query, case, word, pattern)?, lines)
+}
+
+/// The matches of `re` in `lines`, as `matches`.
+fn matches_of(re: &Regex, lines: &[String]) -> Result<Vec<(Pos, Pos)>, String> {
+    #[cfg(test)]
+    TEXT_READ.with(|n| n.set(n.get() + 1));
     let mut out = Vec::new();
     for (line, text) in lines.iter().enumerate() {
         for m in re.find_iter(text) {
@@ -107,6 +118,8 @@ pub fn matches(lines: &[String], query: &str, case: bool, word: bool, pattern: b
 
 /// The regular expression a search is.
 fn searcher(query: &str, case: bool, word: bool, pattern: bool) -> Result<Regex, String> {
+    #[cfg(test)]
+    SEARCHERS_MADE.with(|n| n.set(n.get() + 1));
     let body = if pattern { query.to_string() } else { regex::escape(query) };
     let body = if word { format!(r"\b(?:{body})\b") } else { body };
     let body = if case { body } else { format!("(?i){body}") };
@@ -114,13 +127,41 @@ fn searcher(query: &str, case: bool, word: bool, pattern: bool) -> Result<Regex,
 }
 
 /// A replacement for the match `found`: as typed, or with a pattern's `$1` and `${name}` filled from it.
+#[cfg(test)]
 pub fn replacement_for(found: &str, query: &str, replacement: &str, case: bool, word: bool, pattern: bool) -> String {
     if !pattern {
         return replacement.to_string();
     }
-    match searcher(query, case, word, pattern) {
-        Ok(re) => re.replace(found, replacement).into_owned(),
-        Err(_) => replacement.to_string(),
+    replacement_with(searcher(query, case, word, pattern).as_ref(), found, replacement, pattern)
+}
+
+/// `replacement_for` with the search's regular expression made already.
+fn replacement_with(re: Result<&Regex, &String>, found: &str, replacement: &str, pattern: bool) -> String {
+    match re {
+        Ok(re) if pattern => re.replace(found, replacement).into_owned(),
+        _ => replacement.to_string(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Regular expressions made for searches, and times the whole text was read, on this thread (tests).
+    static SEARCHERS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEXT_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Find {
+    /// The search's regular expression, made only when the query or an option changed since.
+    fn searcher(&mut self) -> Result<Regex, String> {
+        let wanted = (self.query.as_str(), self.case, self.word, self.pattern);
+        match &self.compiled {
+            Some((query, case, word, pattern, re)) if (query.as_str(), *case, *word, *pattern) == wanted => re.clone(),
+            _ => {
+                let re = searcher(&self.query, self.case, self.word, self.pattern);
+                self.compiled = Some((self.query.clone(), self.case, self.word, self.pattern, re.clone()));
+                re
+            }
+        }
     }
 }
 
@@ -167,12 +208,21 @@ pub fn text_symbols(lines: &[String]) -> Vec<Symbol> {
     out
 }
 
-/// A quick hash of an editor's text, for knowing when the matches found are for another.
+/// The word (letters, digits and `_`) around byte `ch` of `line`, never cutting a character in two.
+fn word_at(line: &str, ch: usize) -> &str {
+    let ch = (0..=ch.min(line.len())).rev().find(|&at| line.is_char_boundary(at)).unwrap_or(0);
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let start = line[..ch].char_indices().rev().find(|(_, c)| !in_word(*c)).map_or(0, |(i, c)| i + c.len_utf8());
+    let end = line[ch..].find(|c: char| !in_word(c)).map_or(line.len(), |i| ch + i);
+    &line[start..end]
+}
+
+/// What the matches found are for: the search, and the text by its revision (never the text read again each frame
+/// the bar is open).
 fn text_key(editor: &CodeEditor, query: &str, opts: (bool, bool, bool)) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (query, opts).hash(&mut h);
-    editor.lines().hash(&mut h);
+    (query, opts, editor.revision()).hash(&mut h);
     h.finish()
 }
 
@@ -248,7 +298,14 @@ impl Files {
         {
             return found.clone();
         }
-        let found = matches(editor.lines(), &f.query, f.case, f.word, f.pattern);
+        let found = if f.query.is_empty() {
+            Ok(Vec::new())
+        } else {
+            match self.find.searcher() {
+                Ok(re) => matches_of(&re, editor.lines()),
+                Err(err) => Err(err),
+            }
+        };
         // The one at or after the caret is chosen
         let caret = editor.primary_selection().head;
         self.find.current = found.as_ref().ok().and_then(|m| m.iter().position(|(from, _)| (from.line, from.ch) >= (caret.line, caret.ch))).unwrap_or(0);
@@ -293,8 +350,8 @@ impl Files {
             self.select_match(at, &found);
             return;
         }
-        let f = &self.find;
-        let text = replacement_for(&editor.text_between(from, to), &f.query, &f.replacement, f.case, f.word, f.pattern);
+        let re = self.find.searcher();
+        let text = replacement_with(re.as_ref(), &editor.text_between(from, to), &self.find.replacement, self.find.pattern);
         let end = editor.pos_of_offset(editor.offset_of(from) + text.len());
         editor.apply_edit(vec![Change::new(from, to, text)], vec![Caret::caret(end)], 0.0);
         self.after_edit(at);
@@ -305,9 +362,10 @@ impl Files {
     /// Replaces every match, as one step for undo. How many.
     fn replace_all(&mut self, at: usize) -> usize {
         let Ok(found) = self.found(at) else { return 0 };
+        let re = self.find.searcher();
         let Some(editor) = self.tabs.get_mut(at).and_then(|t| t.editor.as_mut()) else { return 0 };
-        let f = &self.find;
-        let mut changes: Vec<Change> = found.iter().map(|(from, to)| Change::new(*from, *to, replacement_for(&editor.text_between(*from, *to), &f.query, &f.replacement, f.case, f.word, f.pattern))).collect();
+        let (replacement, pattern) = (&self.find.replacement, self.find.pattern);
+        let mut changes: Vec<Change> = found.iter().map(|(from, to)| Change::new(*from, *to, replacement_with(re.as_ref(), &editor.text_between(*from, *to), replacement, pattern))).collect();
         changes.sort_by_key(|c| std::cmp::Reverse((c.from.line, c.from.ch)));
         let count = changes.len();
         editor.apply_edit(changes, Vec::new(), 0.0);
@@ -376,10 +434,7 @@ impl Files {
         }
         let word = tab.editor.as_ref().map(|e| {
             let head = e.primary_selection().head;
-            let line = e.line(head.line).unwrap_or_default();
-            let start = line[..head.ch].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
-            let end = line[head.ch..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(line.len(), |i| head.ch + i);
-            line[start..end].to_string()
+            word_at(e.line(head.line).unwrap_or_default(), head.ch).to_string()
         });
         self.renaming = Some(word.unwrap_or_default());
     }
@@ -667,6 +722,15 @@ mod tests {
     }
 
     #[test]
+    fn the_word_to_rename_is_read_around_the_caret_in_any_script() {
+        assert_eq!(word_at("let total_sum = 1;", 7), "total_sum");
+        assert_eq!(word_at("x→foo", "x→foo".len()), "foo", "after a character of more than one byte");
+        assert_eq!(word_at("a→b", 2), "a", "a place inside a character goes back to its start");
+        assert_eq!(word_at("größe + 1", 3), "größe");
+        assert_eq!(word_at("", 0), "");
+    }
+
+    #[test]
     fn matches_are_found_by_case_whole_word_and_pattern() {
         let text = lines("let Foo = foo + food;\nfoo()");
         assert_eq!(matches(&text, "foo", false, false, false).unwrap().len(), 4, "any case, inside words too");
@@ -676,6 +740,33 @@ mod tests {
         assert!(matches(&text, "(", false, false, false).unwrap().len() == 1, "plain text is never a pattern");
         assert!(matches(&text, "(", false, false, true).is_err(), "a pattern that isn't one says so");
         assert!(matches(&text, "", false, false, false).unwrap().is_empty());
+    }
+
+    /// While the bar is open, each frame asks for the matches: the whole text was hashed every frame to know whether
+    /// they were still its own, and Replace All made the pattern again for every match.
+    #[test]
+    fn the_find_bar_reads_the_text_and_makes_its_pattern_only_when_they_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut files = Files::new(app, std::sync::Arc::new(|| {}));
+        files.open_tab_for_test("a.rs", "foo food\nfoo");
+        files.find.query = String::from("f(o+)");
+        files.find.pattern = true;
+        files.find.replacement = String::from("b$1");
+        let counts = || (TEXT_READ.with(|n| n.get()), SEARCHERS_MADE.with(|n| n.get()));
+        let before = counts();
+        for _ in 0..10 {
+            assert_eq!(files.found(0).unwrap().len(), 3);
+        }
+        assert_eq!(counts(), (before.0 + 1, before.1 + 1), "read and made once for ten frames");
+        assert_eq!(files.replace_all(0), 3);
+        assert_eq!(files.tabs[0].editor.as_ref().unwrap().text(), "boo bood\nboo");
+        assert_eq!(counts().1, before.1 + 1, "the pattern made once for every replacement");
+        assert!(files.found(0).unwrap().is_empty(), "the text changed: read again");
+        assert_eq!(counts().0, before.0 + 2);
+        files.find.query = String::from("b(o+)");
+        assert_eq!(files.found(0).unwrap().len(), 3, "the query changed: made again");
+        assert_eq!(counts(), (before.0 + 3, before.1 + 2));
     }
 
     #[test]

@@ -216,9 +216,11 @@ pub fn to_powershell(r: &Request) -> String {
 
 /// The `{NAME}`s a text names.
 pub(crate) fn tokens(text: &str) -> Vec<String> {
-    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{([A-Za-z_][A-Za-z0-9_\- ]*)\}").expect("a token"));
     TOKEN.captures_iter(text).map(|c| c[1].to_string()).collect()
 }
+
+/// A `{NAME}` in a request block.
+static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{([A-Za-z_][A-Za-z0-9_\- ]*)\}").expect("a token"));
 
 /// A name as compared with a token: letters and digits, lower case (`API_URL`, `apiUrl` and `api-url` are one).
 fn plain(name: &str) -> String {
@@ -284,13 +286,16 @@ fn mask(value: &str) -> String {
 }
 
 /// `text` with its tokens filled from `values`, secrets masked when `masked`. A token with no value is left as it is.
+/// Filled in one pass, so a `{NAME}` in a value is never filled in turn: a page's value can't bring in a secret the
+/// block doesn't name.
 fn fill(text: &str, values: &HashMap<String, Filled>, masked: bool) -> String {
-    let mut out = text.to_string();
-    for (token, filled) in values {
-        let shown = if masked && filled.secret { mask(&filled.text) } else { filled.text.clone() };
-        out = out.replace(&format!("{{{token}}}"), &shown);
-    }
-    out
+    TOKEN
+        .replace_all(text, |found: &regex::Captures| match values.get(&found[1]) {
+            Some(filled) if masked && filled.secret => mask(&filled.text),
+            Some(filled) => filled.text.clone(),
+            None => found[0].to_string(),
+        })
+        .into_owned()
 }
 
 /// The open project's values a request can be filled with: its path, values, variable definitions, and the global
@@ -405,8 +410,17 @@ pub async fn page_request(app: &AppCtx, text: String, page_values: Option<Map<St
     let kind = kind_of(&reply.headers, &reply.body);
     let parsed: Value = if kind == "json" { serde_json::from_slice(&reply.body).unwrap_or(Value::Null) } else { Value::Null };
     let saved: Map<String, Value> = request.saves.iter().filter_map(|(name, from)| value_at(from, &reply.headers, &parsed).map(|v| (name.clone(), Value::String(v)))).collect();
+    // (For a browser, the parsed body's own texts are masked before it's written out as text, where a secret with a
+    // quote or backslash would be escaped and never found, 2026-12-09)
+    let shown = if redact {
+        let mut masked = parsed.clone();
+        crate::services::secrets::redact_strings(&mut masked, &crate::services::secrets::known_values_now(app));
+        masked
+    } else {
+        parsed.clone()
+    };
     let body = match kind {
-        "json" => serde_json::to_string_pretty(&parsed).unwrap_or_default(),
+        "json" => serde_json::to_string_pretty(&shown).unwrap_or_default(),
         "text" => String::from_utf8_lossy(&reply.body).to_string(),
         _ => format!("({} bytes)", reply.body.len()),
     };
@@ -417,8 +431,9 @@ pub async fn page_request(app: &AppCtx, text: String, page_values: Option<Map<St
     });
     if redact {
         let known = crate::services::secrets::known_values_now(app);
-        let text = crate::services::secrets::redact_text(&answer.to_string(), &known);
-        answer = serde_json::from_str(&text).unwrap_or(Value::Null);
+        // (Each string masked, not the JSON's text: a secret with a quote or backslash is escaped there and never
+        // matched, and one matched across an escape broke the JSON, 2026-12-09)
+        crate::services::secrets::redact_strings(&mut answer, &known);
     }
     Ok(answer)
 }
@@ -441,6 +456,23 @@ mod tests {
         let ps = to_powershell(&r);
         assert!(ps.starts_with("$headers = @{\n    'Content-Type' = 'application/json'\n"), "{ps}");
         assert!(ps.ends_with("Invoke-RestMethod -Method POST -Uri 'https://api.example.com/items?a=1' -Headers $headers -Body '{\"name\":\"it''s\"}'"), "{ps}");
+    }
+
+    #[test]
+    fn a_value_naming_a_token_is_never_filled_in_turn() {
+        // Twenty pairs, each a value naming the next token: filling one at a time fills some in turn, whatever order.
+        let values: HashMap<String, Filled> = (0..20)
+            .flat_map(|i| {
+                [
+                    (format!("A{i}"), Filled { text: format!("{{B{i}}}"), secret: false }),
+                    (format!("B{i}"), Filled { text: String::from("secret"), secret: true }),
+                ]
+            })
+            .collect();
+        let text: String = (0..20).map(|i| format!("{{A{i}}}")).collect();
+        let wanted: String = (0..20).map(|i| format!("{{B{i}}}")).collect();
+        assert_eq!(fill(&text, &values, false), wanted);
+        assert_eq!(fill("{B0} {C}", &values, true), "*** {C}");
     }
 
     #[test]
@@ -482,6 +514,47 @@ mod tests {
         assert_eq!(kind_of(&[(String::from("Content-Type"), String::from("image/png"))], b"x"), "image");
         assert_eq!(kind_of(&[(String::from("content-type"), String::from("text/html"))], b"<p>"), "text");
         assert_eq!(kind_of(&[], &[0xff, 0xfe, 0x00]), "binary");
+    }
+
+    /// A browser's answer masks a secret holding a quote or a backslash, which its JSON text writes escaped, and stays
+    /// an answer (2026-12-09: masked as JSON text, such a secret reached the browser, and one found across an escape
+    /// turned the answer into null).
+    #[tokio::test]
+    async fn a_browsers_answer_masks_a_secret_with_a_quote_or_backslash_and_stays_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let root = dir.path().join("repo").to_string_lossy().to_string();
+        let secret = "pa\"ss\\word-42";
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.path = root.clone();
+            project.data.insert(String::from("apiUrl"), json!("https://api.example.com"));
+            project.data.insert(String::from("apiToken"), json!(secret));
+            project.variables = vec![String::from("apiToken|secret|")];
+        }
+        app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([root]));
+        let played = crate::os::play(&app);
+        let body = json!({ "echo": secret, "note": format!("line\n{secret}") }).to_string();
+        played.reply("https://api.example.com/me", crate::os::HttpReply { status: 200, headers: vec![(String::from("Content-Type"), String::from("application/json"))], body: body.into_bytes() });
+        let answer = page_request(&app, String::from("GET {API_URL}/me\nAuthorization: Bearer {API_TOKEN}"), None, true).await.unwrap();
+        assert_eq!(answer["status"], 200, "still an answer: {answer}");
+        let mut texts = Vec::new();
+        fn strings(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::String(s) => out.push(s.clone()),
+                Value::Array(a) => a.iter().for_each(|i| strings(i, out)),
+                Value::Object(o) => o.iter().for_each(|(k, i)| {
+                    out.push(k.clone());
+                    strings(i, out)
+                }),
+                _ => {}
+            }
+        }
+        strings(&answer, &mut texts);
+        // (Nor as a JSON text writes it, escaped)
+        let escaped = serde_json::to_string(secret).unwrap();
+        let escaped = escaped.trim_matches('"');
+        assert!(texts.iter().all(|t| !t.contains(secret) && !t.contains(escaped)), "{answer}");
     }
 
     /// A request is sent filled, only from a trusted project, and its answer's values are kept; a browser's answer

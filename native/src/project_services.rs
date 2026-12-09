@@ -12,16 +12,38 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
-use taskproxy::services::project_services::{SERVICES_FILE, Service};
+use taskproxy::services::project_services::{SERVICES_FILE, Service, Services};
 
 enum Incoming {
-    Status(String, Result<Value, String>),
+    /// The project's services and their states, and its file (None: it has none).
+    Status(String, Result<Value, String>, Option<ServicesFile>),
     Changed,
     Note(String, &'static str),
     /// The services saved.
     Saved,
     /// Starting refused until asked: the services it was for, and the protected environment.
     Protected(Option<Vec<String>>, String),
+}
+
+/// The project's own services file, as read with its services (never on the window's thread).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ServicesFile {
+    /// Whether it lists the Compose file's services too, as it says (`"compose"`), kept when it's saved.
+    pub compose: Option<bool>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the services file was looked at on this thread, for tests that check the window's never does.
+    pub static FILE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The project at `root`'s services file, when it has one.
+fn services_file(root: &str) -> Option<ServicesFile> {
+    #[cfg(test)]
+    FILE_LOOKS.with(|n| n.set(n.get() + 1));
+    let text = std::fs::read_to_string(std::path::Path::new(root).join(SERVICES_FILE)).ok()?;
+    Some(ServicesFile { compose: serde_json::from_str::<Services>(&text).ok().and_then(|s| s.compose) })
 }
 
 /// What a state says, and its colour.
@@ -35,6 +57,8 @@ pub fn state_text(state: &str) -> (&'static str, &'static str) {
 }
 
 pub struct ServicesPage {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     /// The AI Guide's proposal, reviewed before it's saved.
     pub guide: crate::ai_guide::Review,
     app: AppCtx,
@@ -42,6 +66,8 @@ pub struct ServicesPage {
     inbox: Arc<Mutex<Vec<Incoming>>>,
     project: Option<String>,
     pub status: Option<Result<Value, String>>,
+    /// The project's services file, as read with `status`.
+    file: Option<ServicesFile>,
     pub note: Option<(String, &'static str)>,
     /// A service's terminal to show in Terminals, for the shell.
     pub show: Option<String>,
@@ -55,16 +81,23 @@ pub struct ServicesPage {
     /// The service edited in the dialog, and its script picker.
     pub editing: Option<edit::Editing>,
     script: Option<crate::pickers::PathPicker>,
-    confirm_delete: Option<usize>,
+    /// The service asked to be deleted, as its dialog had it (found again by its id when asked).
+    confirm_delete: Option<Service>,
 }
 
 /// Where a project keeps, on this computer, that its services start when it opens.
 const ON_OPEN: &str = "_servicesOnOpen";
 
+impl Drop for ServicesPage {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl ServicesPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> ServicesPage {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, _| {
                 if event == "services-changed"
@@ -73,10 +106,10 @@ impl ServicesPage {
                     inbox.push(Incoming::Changed);
                     wake();
                 }
-            });
-        }
+            })
+        };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        ServicesPage { guide, app, wake, inbox, project: None, status: None, note: None, show: None, open_file: None, watched: None, started_on_open: None, confirm: crate::protect::Confirm::default(), editing: None, script: None, confirm_delete: None }
+        ServicesPage { listener, guide, app, wake, inbox, project: None, status: None, file: None, note: None, show: None, open_file: None, watched: None, started_on_open: None, confirm: crate::protect::Confirm::default(), editing: None, script: None, confirm_delete: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -95,7 +128,10 @@ impl ServicesPage {
 
     fn read(&self) {
         let Some(project) = self.project.clone() else { return };
-        self.call("project_services", json!({}), move |r| Incoming::Status(project, r));
+        self.call("project_services", json!({}), move |r| {
+            let file = services_file(&project);
+            Incoming::Status(project, r, file)
+        });
     }
 
     fn load(&mut self) {
@@ -105,8 +141,11 @@ impl ServicesPage {
         }
         self.project = project;
         self.status = None;
+        self.file = None;
         self.editing = None;
         self.script = None;
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
+        self.confirm_delete = None;
         self.read();
     }
 
@@ -115,9 +154,10 @@ impl ServicesPage {
         let mut again = false;
         for item in items {
             match item {
-                Incoming::Status(project, result) => {
+                Incoming::Status(project, result, file) => {
                     if self.project.as_deref() == Some(project.as_str()) {
                         self.status = Some(result);
+                        self.file = file;
                     }
                 }
                 Incoming::Changed => again = true,
@@ -206,8 +246,7 @@ impl ServicesPage {
             _ => None,
         };
         // Its file, when there is one, then Add Service
-        let root = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
-        let has_file = status.is_some() && std::path::Path::new(&root).join(SERVICES_FILE).is_file();
+        let has_file = status.is_some() && self.file.is_some();
         let mut actions = Vec::new();
         if has_file {
             actions.push(crate::widgets::Action::icon("Open services.json", "file", "secondary"));
@@ -360,6 +399,19 @@ mod tests {
     use fabric_ui::{Harness, Role, vec2};
     use std::time::{Duration, Instant};
 
+    /// A Delete asked about in one project stayed asked once another opened, and Yes deleted that one's service with
+    /// the same id.
+    #[test]
+    fn a_delete_asked_about_in_another_project_is_not_asked_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = ServicesPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/before"));
+        page.confirm_delete = Some(Service { id: String::from("web"), ..Default::default() });
+        page.load();
+        assert!(page.confirm_delete.is_none());
+    }
+
     /// Set to start when the project opens on this computer, its services start once it's open.
     #[tokio::test(flavor = "multi_thread")]
     async fn services_start_when_the_project_opens_if_set_to() {
@@ -409,6 +461,31 @@ mod tests {
         assert_eq!(state_text("healthy"), ("Healthy", "success"));
         assert_eq!(state_text("failing"), ("Failing", "danger"));
         assert_eq!(state_text(""), ("Stopped", "secondary"));
+    }
+
+    /// The services file was looked for on the window's thread every frame, and read there again on each save.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_services_file_is_never_read_on_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(SERVICES_FILE), r#"{ "services": [{ "id": "web", "name": "Web", "run": "npm run dev" }], "compose": false }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(ServicesPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 900.0)).step();
+        let started = Instant::now();
+        while h.query(Role::Button, "Open services.json").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.steps(3);
+        assert_eq!(FILE_LOOKS.with(std::cell::Cell::get), 0);
+        assert_eq!(page.borrow().file, Some(ServicesFile { compose: Some(false) }), "read with the services");
     }
 
     /// The page lists the project's services, starts one with its button (in a trusted project), shows it healthy,
@@ -582,5 +659,28 @@ mod tests {
         assert_eq!(saved, json!({ "services": [{ "id": "web", "name": "Web", "run": "npm run dev --prefix web", "port": 5173 }] }));
         assert!(sent.lock().unwrap().contains("- dev: vite"), "{}", sent.lock().unwrap());
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| h.query(fabric_ui::Role::Label, crate::ai_guide::SERVICES.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::SERVICES.title).is_none());
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_servicespage_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::project_services::ServicesPage::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "services-changed", serde_json::json!({}));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "services-changed", serde_json::json!({}));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

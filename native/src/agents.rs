@@ -47,20 +47,12 @@ pub fn state_text(state: &str) -> (&'static str, &'static str) {
 /// The day's token limits offered (0: none).
 const DAY_LIMITS: [u64; 8] = [0, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000];
 
-/// A number with its thousands apart: 25,000.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
+// A number with its thousands apart: 25,000, as Settings' AI tab writes them
+use crate::ai_presets::grouped as thousands;
 
 pub struct AgentsPage {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     /// The AI Guide's proposal, reviewed before it's saved.
     pub guide: crate::ai_guide::Review,
     app: AppCtx,
@@ -83,10 +75,16 @@ pub struct AgentsPage {
     paths: Option<[crate::pickers::PathPicker; 2]>,
 }
 
+impl Drop for AgentsPage {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl AgentsPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> AgentsPage {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, _| {
                 if event == "agent-jobs-changed"
@@ -95,10 +93,10 @@ impl AgentsPage {
                     inbox.push(Incoming::Changed);
                     wake();
                 }
-            });
-        }
+            })
+        };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        AgentsPage { guide, app, wake, inbox, project: None, listed: None, note: None, open_file: None, editing: None, models: None, saving: false, deleting: None, jobs_of: String::new(), log_searches: None, paths: None }
+        AgentsPage { listener, guide, app, wake, inbox, project: None, listed: None, note: None, open_file: None, editing: None, models: None, saving: false, deleting: None, jobs_of: String::new(), log_searches: None, paths: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -126,6 +124,8 @@ impl AgentsPage {
         if project != self.project {
             self.project = project;
             self.listed = None;
+            // (An agent being changed or asked to be deleted was the other project's, as were its log searches)
+            (self.editing, self.deleting, self.log_searches, self.paths) = (None, None, None, None);
             self.read();
         }
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
@@ -457,6 +457,21 @@ mod tests {
         assert_eq!(state_text("failed"), ("Failed", "danger"));
     }
 
+    /// An agent being changed or asked to be deleted in one project is let go when another opens, so neither is
+    /// saved or deleted there.
+    #[test]
+    fn an_agent_edited_or_asked_to_be_deleted_is_let_go_when_another_project_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = AgentsPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/elsewhere/first"));
+        page.editing = Some(edit::Editing { id: Some(String::from("summary")), ..edit::Editing::default() });
+        page.deleting = Some((String::from("summary"), String::from("Summary")));
+        page.watch();
+        assert_eq!(page.project, None);
+        assert!(page.editing.is_none() && page.deleting.is_none());
+    }
+
     /// The project's agents are listed with Run; running one in an untrusted project says why it can't.
     #[tokio::test(flavor = "multi_thread")]
     async fn agents_are_listed_and_an_untrusted_projects_refused() {
@@ -584,5 +599,28 @@ mod tests {
         assert!(!root.join(".taskproxy/agents/triage.json").exists(), "the one unchecked isn't saved");
         assert!(sent.lock().unwrap().contains("- scripts/Check.ps1"), "{}", sent.lock().unwrap());
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| h.query(fabric_ui::Role::Label, crate::ai_guide::AGENTS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::AGENTS.title).is_none());
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_agentspage_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::agents::AgentsPage::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "agent-jobs-changed", serde_json::json!({}));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "agent-jobs-changed", serde_json::json!({}));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

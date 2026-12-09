@@ -47,23 +47,30 @@ pub fn current_year() -> i32 {
 }
 
 /// A new security key, as Settings generates one: five groups of four characters, each drawn at random by the
-/// system, of letters, digits and symbols.
-pub fn new_security_key() -> String {
+/// system, of letters, digits and symbols. Fails when the system can't give randomness, rather than make a key of
+/// zeros.
+pub fn new_security_key() -> Result<String, String> {
     use ring::rand::SecureRandom;
-    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*-_=+?~";
     let random = ring::rand::SystemRandom::new();
+    security_key_from(|bytes| random.fill(bytes).is_ok())
+}
+
+/// A security key from `fill`, which fills its bytes at random and says whether it could.
+fn security_key_from(mut fill: impl FnMut(&mut [u8]) -> bool) -> Result<String, String> {
+    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*-_=+?~";
     let mut groups = Vec::new();
     for _ in 0..5 {
         let mut bytes = [0u8; 16];
-        // (The system's randomness never fails where the app runs; zeros would still make a key)
-        let _ = random.fill(&mut bytes);
+        if !fill(&mut bytes) {
+            return Err(String::from("This computer couldn't give a random key. Type one instead."));
+        }
         let group: String = bytes
             .chunks(4)
             .map(|chunk| CHARSET[(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize) % CHARSET.len()] as char)
             .collect();
         groups.push(group);
     }
-    groups.join(" ")
+    Ok(groups.join(" "))
 }
 
 /// The saved projects, sorted by name as the app keeps them.
@@ -91,7 +98,6 @@ fn links(items: &[ProjectNavItem]) -> Vec<NavLink> {
         .collect()
 }
 
-/// The open project, or None when none is.
 /// The open project's folder, as `open_project` gives it, without reading its navigation or the saved projects: for
 /// what looks every frame.
 pub fn open_project_path(app: &AppCtx) -> Option<String> {
@@ -99,6 +105,7 @@ pub fn open_project_path(app: &AppCtx) -> Option<String> {
     (!project.id.is_empty() && !project.path.is_empty()).then(|| project.path.clone())
 }
 
+/// The open project, or None when none is.
 pub fn open_project(app: &AppCtx) -> Option<OpenProject> {
     let (id, path, navigation) = {
         let project = app.try_state::<CurrentProject>()?.lock().ok()?;
@@ -129,9 +136,14 @@ pub fn open_project(app: &AppCtx) -> Option<OpenProject> {
     })
 }
 
-/// Saves the open project's navigation, as the Navigation Manager's Save does: kept as the project's, and written to
-/// its `.taskproxy/Navigation.json` (refused, as the web save is, when the file changed underneath).
-pub async fn save_navigation(app: &AppCtx, navigation: &[NavLink]) -> Result<String, String> {
+/// What a save made for one project says when another is open by then.
+pub const ANOTHER_PROJECT: &str = "Another project was opened first, so the change wasn't saved. Open the project again to make it there.";
+
+/// Saves project `expected`'s navigation, as the Navigation Manager's Save does: kept as the project's, and written to
+/// its `.taskproxy/Navigation.json` (refused, as the web save is, when the file changed underneath). Refused
+/// (`ANOTHER_PROJECT`) when another project is open by then, checked under the project's lock, so a change made in one
+/// never lands in another (2026-12-09).
+pub async fn save_navigation(app: &AppCtx, expected: &str, navigation: &[NavLink]) -> Result<String, String> {
     fn item(link: &NavLink) -> crate::datatypes::ProjectNavItem {
         crate::datatypes::ProjectNavItem {
             name: link.name.clone(),
@@ -145,6 +157,9 @@ pub async fn save_navigation(app: &AppCtx, navigation: &[NavLink]) -> Result<Str
         let mut project = state.lock().map_err(|err| err.to_string())?;
         if project.id.is_empty() {
             return Err(String::from("No project is open."));
+        }
+        if project.id != expected {
+            return Err(String::from(ANOTHER_PROJECT));
         }
         project.navigation = navigation.iter().map(item).collect();
         project.clone()
@@ -162,14 +177,18 @@ pub fn project_docs(app: &AppCtx) -> Vec<String> {
         .collect()
 }
 
-/// Saves the open project's navigation as an import gave it (JSON, as the web app keeps it).
-pub async fn save_navigation_value(app: &AppCtx, navigation: Value) -> Result<String, String> {
+/// Saves project `expected`'s navigation as an import gave it (JSON, as the web app keeps it), refused as
+/// `save_navigation` is when another project is open by then.
+pub async fn save_navigation_value(app: &AppCtx, expected: &str, navigation: Value) -> Result<String, String> {
     let items: Vec<crate::datatypes::ProjectNavItem> = serde_json::from_value(navigation).map_err(|err| err.to_string())?;
     let data = {
         let state = app.try_state::<CurrentProject>().ok_or_else(|| String::from("No project is open."))?;
         let mut project = state.lock().map_err(|err| err.to_string())?;
         if project.id.is_empty() {
             return Err(String::from("No project is open."));
+        }
+        if project.id != expected {
+            return Err(String::from(ANOTHER_PROJECT));
         }
         project.navigation = items;
         project.clone()
@@ -208,13 +227,14 @@ pub const LOWER_REMAINING_KEY: &str = crate::plugins::commands::LOWER_REMAINING_
 
 /// Whether the open project is trusted to run its own scripts (in `app-trusted-projects`).
 pub fn open_project_trusted(app: &AppCtx) -> bool {
-    let Some(project) = open_project(app) else {
+    // (Only its folder: screens ask every frame, and the whole project's navigation and the saved list aren't needed)
+    let Some(path) = open_project_path(app) else {
         return false;
     };
-    let normalize = |path: &str| path.replace('\\', "/");
-    app_value(app, "app-trusted-projects")
-        .as_array()
-        .is_some_and(|trusted| trusted.iter().filter_map(Value::as_str).any(|known| normalize(known) == normalize(&project.path)))
+    // (As running a script judges it, read in place rather than the list copied)
+    app.try_state::<SharedAppData>()
+        .and_then(|data| data.lock().ok().map(|data| crate::services::page_scripts::is_trusted(&data.data, &path)))
+        .unwrap_or(false)
 }
 
 /// A value kept in the open project's data, such as Files' open tabs (`_explorer`) or drafts (`_fileDrafts`), with
@@ -559,6 +579,25 @@ pub mod testing {
 mod tests {
     use super::*;
 
+    /// A navigation saved for one project is refused when another is open by then, and changes nothing there
+    /// (2026-12-09: a save made in one project landed in whichever was open when it ran).
+    #[tokio::test]
+    async fn a_navigation_saved_for_another_project_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = String::from("open-one");
+            project.path = dir.path().join("repo").to_string_lossy().to_string();
+        }
+        let link = NavLink { name: String::from("Notes"), icon: String::from("file"), url: Some(String::from("/notes")), children: Vec::new() };
+        let refused = save_navigation(&app, "made-in-another", std::slice::from_ref(&link)).await.unwrap_err();
+        assert_eq!(refused, ANOTHER_PROJECT);
+        let refused = save_navigation_value(&app, "made-in-another", serde_json::json!([{ "name": "Notes", "icon": "file", "url": "/notes" }])).await.unwrap_err();
+        assert_eq!(refused, ANOTHER_PROJECT);
+        assert!(app.state::<CurrentProject>().lock().unwrap().navigation.is_empty(), "the open project's navigation is as it was");
+    }
+
     #[test]
     fn a_saved_projects_image_is_read_only_when_it_could_be_its_icon() {
         let dir = tempfile::tempdir().unwrap();
@@ -592,11 +631,22 @@ mod tests {
 
     #[test]
     fn a_new_security_key_is_five_groups_of_four_and_differs_each_time() {
-        let key = new_security_key();
+        let key = new_security_key().unwrap();
         let groups: Vec<&str> = key.split(' ').collect();
         assert_eq!(groups.len(), 5);
         assert!(groups.iter().all(|g| g.chars().count() == 4));
-        assert_ne!(key, new_security_key());
+        assert_ne!(key, new_security_key().unwrap());
+    }
+
+    /// Randomness that fails makes no key, never one of zeros.
+    #[test]
+    fn a_security_key_is_refused_when_randomness_fails() {
+        let mut asked = 0;
+        let made = security_key_from(|_| {
+            asked += 1;
+            asked < 3
+        });
+        assert!(made.is_err(), "{made:?}");
     }
 
     fn item(

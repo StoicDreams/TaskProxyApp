@@ -88,6 +88,8 @@ pub fn compose_services(text: &str) -> Vec<Service> {
     let mut in_services = false;
     let mut service_indent = None;
     let mut key: Option<(usize, String)> = None;
+    // (A `depends_on:` block's entries' indent: a list of names, or names with their conditions under them)
+    let mut depends_at: Option<usize> = None;
     // (A service left out: its lines are passed over, never read as the one before's)
     let mut skipping = false;
     for raw in text.lines() {
@@ -125,6 +127,24 @@ pub fn compose_services(text: &str) -> Vec<Service> {
             continue;
         }
         let Some(service) = out.last_mut() else { continue };
+        if let Some((key_at, k)) = &key
+            && k == "depends_on"
+            && at > *key_at
+        {
+            // (Its entries, `- db` or `db:` with its condition under it; nothing deeper)
+            if at == *depends_at.get_or_insert(at) {
+                let name = match trimmed.strip_prefix('-') {
+                    Some(item) => item.trim(),
+                    None => trimmed.split(':').next().unwrap_or_default().trim(),
+                };
+                let name = name.trim_matches(['"', '\'']);
+                if !name.is_empty() {
+                    service.after.push(format!("compose-{name}"));
+                }
+            }
+            continue;
+        }
+        depends_at = None;
         if let Some(k) = trimmed.strip_suffix(':').filter(|k| !k.starts_with('-')) {
             key = Some((at, k.to_string()));
             continue;
@@ -143,12 +163,6 @@ pub fn compose_services(text: &str) -> Vec<Service> {
         }
         let item = trimmed.trim_start_matches('-').trim().trim_matches(['"', '\'']);
         match k.as_str() {
-            "depends_on" if trimmed.starts_with('-') => service.after.push(format!("compose-{item}")),
-            "depends_on" => {
-                if let Some(name) = trimmed.strip_suffix(':') {
-                    service.after.push(format!("compose-{}", name.trim_matches(['"', '\''])));
-                }
-            }
             "ports" if service.port.is_none() && trimmed.starts_with('-') => {
                 // (`"5432:5432"`, `127.0.0.1:8080:80`: the host's port is the one before the container's)
                 let parts: Vec<&str> = item.split('/').next().unwrap_or_default().split(':').collect();
@@ -244,7 +258,7 @@ pub fn services_save(app: &AppCtx, mut services: Services) -> Result<(), String>
     }
     let root = super::logs::root(app)?;
     let text = serde_json::to_string_pretty(&services).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_atomic(&root.join(SERVICES_FILE), text.as_bytes()).map_err(|err| format!("{SERVICES_FILE} can't be saved: {err}"))
+    crate::common::write_in_project(&root, &root.join(SERVICES_FILE), text.as_bytes()).map_err(|err| format!("{SERVICES_FILE} can't be saved: {err}"))
 }
 
 /// Whether service `id` is after itself, through those it's after.
@@ -656,6 +670,15 @@ mod tests {
         let services = compose_services(text);
         assert_eq!(services.iter().map(|s| s.run.as_str()).collect::<Vec<_>>(), vec!["docker compose up web", "docker compose up late"]);
         assert_eq!(services[0].port, None, "the skipped one's port isn't web's");
+    }
+
+    /// `depends_on` written long, each service a key with its condition under it, is read as the list is.
+    #[test]
+    fn a_compose_services_long_depends_on_is_read() {
+        let text = "services:\n  db:\n    image: postgres\n  cache:\n    image: redis\n  api:\n    depends_on:\n      db:\n        condition: service_healthy\n        restart: true\n      \"cache\":\n        condition: service_started\n    ports:\n      - \"8080:80\"\n";
+        let api = compose_services(text).into_iter().find(|s| s.id == "compose-api").unwrap();
+        assert_eq!(api.after, vec!["compose-db", "compose-cache"]);
+        assert_eq!(api.port, Some(8080), "the keys after it are read as ever");
     }
 
     #[test]

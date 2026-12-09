@@ -42,8 +42,11 @@ pub struct Suggestions {
 pub struct Editing {
     /// Which dialog this is, so an answer for one closed since is left out.
     pub serial: u64,
-    /// The part it replaces, by its place in the list; None for a new one.
+    /// Whether it edits a part (its place in the list when opened); None for a new one.
     pub at: Option<usize>,
+    /// The part as the dialog opened on it (None for a new one): it's found again by its id, or as it was, since the
+    /// list may have changed meanwhile.
+    pub was: Option<Part>,
     pub part: Part,
     /// The pickers of its code, its scripts and its docs.
     pub code: PathPicker,
@@ -100,10 +103,10 @@ pub fn link_choices(plugins: &Value) -> Vec<(String, String)> {
     out
 }
 
-/// A section's heading and its hint, in muted text under it.
 /// How often the log index's fields are asked again while it has none.
 const LOG_INFO_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A section's heading and its hint, in muted text under it.
 fn section(ui: &mut Ui, title: &str, hint: &str) {
     ui.add_space(10.0);
     crate::widgets::strong(ui, title);
@@ -112,11 +115,28 @@ fn section(ui: &mut Ui, title: &str, hint: &str) {
     }
 }
 
+/// `parts` with `part` saved, trimmed: in the place of the one the dialog opened on (`was`), wherever that is now,
+/// else added (a new one given an id first); and whether it was added.
+pub fn placed(parts: &Parts, was: Option<&Part>, mut part: Part) -> (Parts, bool) {
+    part.name = part.name.trim().to_string();
+    part.group = part.group.trim().to_string();
+    part.description = part.description.trim().to_string();
+    part.logs = part.logs.trim().to_string();
+    part.ticket_search = part.ticket_search.trim().to_string();
+    if part.id.is_empty() {
+        part.id = id_for(&part.name, parts);
+    }
+    let at = crate::pickers::edited_at(&parts.parts, was, |p| p.id.as_str());
+    let next = Parts { parts: crate::pickers::put(&parts.parts, at, part) };
+    (next, at.is_none())
+}
+
 impl Editing {
     pub fn new(serial: u64, at: Option<usize>, part: Part, app: &taskproxy::app::AppCtx, wake: &std::sync::Arc<dyn Fn() + Send + Sync>) -> Editing {
         Editing {
             serial,
             at,
+            was: at.map(|_| part.clone()),
             part,
             code: PathPicker::new(app.clone(), wake.clone()),
             scripts: PathPicker::new(app.clone(), wake.clone()).files_with(&[".ps1"]),
@@ -483,28 +503,15 @@ impl PartsPage {
         }
         // Delete: the dialog closes, and it's asked first
         if answer.danger {
-            self.confirm_delete = e.at.and_then(|at| parts.parts.get(at)).map(|p| p.id.clone());
+            self.confirm_delete = crate::pickers::edited_at(&parts.parts, e.was.as_ref(), |p| p.id.as_str()).map(|at| parts.parts[at].id.clone());
             return;
         }
         let (save, cancel) = (answer.pressed == Some(0), !answer.stays_open());
         if save {
-            let mut part = e.part.clone();
-            part.name = part.name.trim().to_string();
-            part.group = part.group.trim().to_string();
-            part.description = part.description.trim().to_string();
-            part.logs = part.logs.trim().to_string();
-            part.ticket_search = part.ticket_search.trim().to_string();
-            if part.id.is_empty() {
-                part.id = id_for(&part.name, parts);
-            }
-            let mut next = parts.clone();
-            match e.at {
-                Some(at) if at < next.parts.len() => next.parts[at] = part.clone(),
-                _ => {
-                    next.parts.push(part.clone());
-                    // (A part added opens, to see it)
-                    self.choose(Some(part.id.clone()));
-                }
+            let (next, added) = placed(parts, e.was.as_ref(), e.part.clone());
+            // (A part added opens, to see it)
+            if added && let Some(part) = next.parts.last() {
+                self.choose(Some(part.id.clone()));
             }
             e.saving = true;
             e.error = None;
@@ -519,6 +526,24 @@ impl PartsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part edited replaces itself even when the list changed while its dialog was open, never the part now at the
+    /// place it had then.
+    #[test]
+    fn an_edited_part_replaces_itself_though_the_list_changed_meanwhile() {
+        let named = |id: &str, name: &str| Part { id: id.into(), name: name.into(), ..Part::default() };
+        let was = named("cart", "Cart");
+        // Opened on "cart" at 1; a pull put "login" first since
+        let now = Parts { parts: vec![named("login", "Login"), named("home", "Home"), was.clone()] };
+        let (saved, added) = placed(&now, Some(&was), named("cart", " Basket "));
+        assert_eq!(saved.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Login", "Home", "Basket"]);
+        assert!(!added);
+        // Removed meanwhile: kept as a new one; a new one gets an id
+        let (kept, added) = placed(&Parts { parts: now.parts[..2].to_vec() }, Some(&was), named("cart", "Basket"));
+        assert_eq!((kept.parts.len(), added), (3, true));
+        let (made, _) = placed(&now, None, named("", "Home"));
+        assert_eq!(made.parts[3].id, "home-2");
+    }
 
     #[test]
     fn a_log_value_chosen_is_added_to_the_search_once() {

@@ -331,12 +331,44 @@ pub fn badge(ui: &mut Ui, text: &str, theme: &str) -> Response {
 /// A badge kept to the room left on its row (in a table's cell, say): ended with "…" when its text doesn't fit, the
 /// whole text its tooltip.
 pub fn badge_fitted(ui: &mut Ui, text: &str, theme: &str) -> Response {
+    badge_fitted_as(ui, text, theme, false)
+}
+
+/// `badge_fitted`, or a button drawn as one when `clickable` (lighter while hovered, a hand over it).
+fn badge_fitted_as(ui: &mut Ui, text: &str, theme: &str, clickable: bool) -> Response {
     let t = ui.theme().clone();
     let (bg, ink) = filled(ui, theme).unwrap_or((t.accent, text_on(t.accent)));
     let (galley, cut) = ui.layout_text_fitted(text, t.text_size, (ui.available_width() - 10.0).max(0.0));
     let rect = ui.allocate(vec2(galley.size.x + 10.0, galley.size.y + 2.0));
-    ui.paint_rect(rect, bg, t.radius);
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, if clickable { Sense::CLICK } else { Sense::HOVER });
+    let lit = clickable && (r.hovered || r.has_focus);
+    ui.paint_rect(rect, if lit { fabric_ui::widgets::mix(bg, Color::WHITE, 0.15) } else { bg }, t.radius);
     ui.paint_galley(vec2(rect.min.x + 5.0, rect.min.y + 1.0), &galley, ink);
+    if clickable && r.hovered {
+        ui.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    ui.access(&r, if clickable { Role::Button } else { Role::Label }, text);
+    if cut {
+        ui.tooltip(&r, text);
+    }
+    r
+}
+
+/// One line of text kept to the room left on its row (a table's cell): ended with "…" when it doesn't fit, the whole
+/// text its tooltip, in the weak text colour when `weak` and drawn bold when `bold` (2026-12-09: a long file's path
+/// wrapped onto a second line its table row hid, so the cell looked empty).
+pub fn fitted_label(ui: &mut Ui, text: &str, weak: bool, bold: bool) -> Response {
+    let t = ui.theme().clone();
+    let (galley, cut) = ui.layout_text_fitted(text, t.text_size, ui.available_width().max(0.0));
+    let rect = ui.allocate(vec2(galley.size.x + if bold { 1.0 } else { 0.0 }, t.row_height.max(galley.size.y)));
+    let at = vec2(rect.min.x, rect.center().y - galley.size.y / 2.0);
+    let color = if weak { t.weak_text } else if bold { t.strong_text } else { t.text };
+    ui.paint_galley(at, &galley, color);
+    if bold {
+        // (Drawn twice, a little apart, as the default font has no bold face)
+        ui.paint_galley(at + vec2(0.6, 0.0), &galley, color);
+    }
     let id = ui.next_id();
     let r = ui.interact(rect, id, Sense::HOVER);
     ui.access(&r, Role::Label, text);
@@ -346,34 +378,39 @@ pub fn badge_fitted(ui: &mut Ui, text: &str, theme: &str) -> Response {
     r
 }
 
-/// Badges in a row kept to the room left on it: as many as fit whole, then "+N" for the rest, which lists them as
-/// its tooltip (a single one that doesn't fit ends with "…"). Each is (text, theme, tooltip); returns each one drawn's
-/// response, by index.
-pub fn badges_fitted(ui: &mut Ui, items: &[(String, &str, String)]) -> Vec<(usize, Response)> {
+/// Badges in a row kept to the room left on it, each a button: as many as fit whole, then "+N" for the rest, which
+/// lists them as its tooltip (a single one that doesn't fit ends with "…"). Each is (text, theme, tooltip); returns
+/// which was clicked, by index ("+N" for the first of the rest it stands for).
+pub fn badge_buttons_fitted(ui: &mut Ui, items: &[(String, &str, String)]) -> Option<usize> {
     let t = ui.theme().clone();
+    let mut clicked = None;
     let gap = t.item_spacing.x;
     let width = |ui: &mut Ui, text: &str| ui.layout_text(text, t.text_size, None).size.x + 10.0;
-    let mut out = Vec::new();
     for (at, (text, theme, tip)) in items.iter().enumerate() {
         let room = ui.available_width();
         let left = items.len() - at - 1;
         let more = if left > 0 { width(ui, &format!("+{left}")) + gap } else { 0.0 };
         if at > 0 && width(ui, text) + more > room {
             let rest: Vec<&str> = items[at..].iter().map(|(text, ..)| text.as_str()).collect();
-            let r = badge(ui, &format!("+{}", rest.len()), "secondary");
+            let r = badge_fitted_as(ui, &format!("+{}", rest.len()), "secondary", true);
             ui.tooltip(&r, &rest.join("\n"));
             if let Some(node) = ui.access_get(r.id) {
                 node.label = format!("{} more: {}", rest.len(), rest.join(", "));
             }
+            if r.clicked() {
+                clicked = Some(at);
+            }
             break;
         }
-        let r = badge_fitted(ui, text, theme);
+        let r = badge_fitted_as(ui, text, theme, true);
         if !tip.is_empty() {
             ui.tooltip(&r, tip);
         }
-        out.push((at, r));
+        if r.clicked() {
+            clicked = Some(at);
+        }
     }
-    out
+    clicked
 }
 
 /// Text after a bold term, as the web app's `<strong>Term:</strong> value` lines: one label to a screen reader.
@@ -1362,7 +1399,9 @@ mod tests {
         let clicked = Rc::new(Cell::new(false));
         let seen = clicked.clone();
         let mut harness = Harness::new(move |ui| {
-            assert_eq!(color(ui, "danger"), Some(Color::rgb(183.0 / 255.0, 5.0 / 255.0, 5.0 / 255.0)));
+            // (Web UI's message colours are its own, apart from each other; the rest are the theme's)
+            let messages: Vec<Option<Color>> = ["info", "success", "warning", "danger"].iter().map(|n| color(ui, n)).collect();
+            assert!(messages.iter().all(Option::is_some) && messages.iter().enumerate().all(|(i, a)| messages[i + 1..].iter().all(|b| a != b)), "{messages:?}");
             assert_eq!(color(ui, "primary"), ui.theme().named_color("primary"));
             if button(ui, "Revert All", "danger").clicked() {
                 seen.set(true);
@@ -1473,8 +1512,9 @@ mod tests {
         });
         harness.set_size(fabric_ui::vec2(800.0, 600.0)).step();
         harness.click(Role::ComboBox, "Scope").step();
-        let tile = harness.get(Role::ListBoxOption, "Global Level").rect;
-        assert!((tile.width() - tile.height()).abs() < 1.0, "a square tile, not a list row: {tile:?}");
+        // (Tiles side by side, not a list's rows one under another)
+        let (first, second) = (harness.get(Role::ListBoxOption, "Project Level").rect, harness.get(Role::ListBoxOption, "Global Level").rect);
+        assert!(second.min.x >= first.max.x - 0.5 && second.min.y < first.max.y && second.max.y > first.min.y, "tiles beside each other, not a list's rows: {first:?} {second:?}");
         harness.click(Role::ListBoxOption, "Global Level").step();
         assert_eq!(chosen.get(), 1);
     }

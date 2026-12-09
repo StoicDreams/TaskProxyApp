@@ -22,12 +22,23 @@ const KIND_ICONS: [&str; 5] = ["toolbox", "terminal", "key", "file", "plug"];
 pub struct Editing {
     /// Which requirement it replaces; None for a new one.
     pub at: Option<usize>,
+    /// The requirement as the dialog opened on it (None for a new one): requirements have no id, so it's found again
+    /// as it was.
+    pub was: Option<Requirement>,
     pub requirement: Requirement,
     /// An index of `KINDS`.
     pub kind: usize,
     /// The port as chosen or typed, and the arguments printing another program's version as typed.
     pub port: String,
     pub args: String,
+}
+
+/// `requirements` without `was` (found as it was, wherever it is now); None when it's gone or changed already.
+pub fn without(requirements: &[Requirement], was: &Requirement) -> Option<Vec<Requirement>> {
+    let at = crate::pickers::edited_at(requirements, Some(was), |_| "")?;
+    let mut next = requirements.to_vec();
+    next.remove(at);
+    Some(next)
 }
 
 impl Editing {
@@ -46,7 +57,18 @@ impl Editing {
         } else {
             0
         };
-        Editing { at, requirement: r.clone(), kind, port: r.port.map(|p| p.to_string()).unwrap_or_default(), args: r.args.join(" ") }
+        Editing { at, was: at.map(|_| r.clone()), requirement: r.clone(), kind, port: r.port.map(|p| p.to_string()).unwrap_or_default(), args: r.args.join(" ") }
+    }
+
+    /// Where the requirement it edits is in `requirements` now (None: a new one, or gone or changed meanwhile).
+    pub fn now_at(&self, requirements: &[Requirement]) -> Option<usize> {
+        crate::pickers::edited_at(requirements, self.was.as_ref(), |_| "")
+    }
+
+    /// `requirements` with this one saved: in the place of the one it edits, wherever that is now, else added. Err
+    /// says what's missing.
+    pub fn saved_in(&self, requirements: &[Requirement]) -> Result<Vec<Requirement>, String> {
+        Ok(crate::pickers::put(requirements, self.now_at(requirements), self.requirement()?))
     }
 
     /// The requirement saved: only what its kind uses kept. Err says what's missing.
@@ -186,16 +208,11 @@ impl SetupPage {
             });
         // Delete: the dialog closes, and it's asked first
         if answer.danger {
-            self.confirm_delete = e.at;
+            self.confirm_delete = e.was.clone();
             return;
         }
         let save = answer.pressed == Some(0);
-        if save && let Ok(r) = e.requirement() {
-            let mut next = requirements.to_vec();
-            match e.at {
-                Some(at) if at < next.len() => next[at] = r,
-                _ => next.push(r),
-            }
+        if save && let Ok(next) = e.saved_in(requirements) {
             self.save(next);
         }
         if open && answer.stays_open() && !save {
@@ -206,13 +223,11 @@ impl SetupPage {
 
     /// Asks before deleting the requirement asked to be (from its Edit dialog).
     pub(super) fn delete_ui(&mut self, ui: &mut Ui, requirements: &[Requirement]) {
-        let Some(at) = self.confirm_delete else { return };
+        let Some(r) = self.confirm_delete.clone() else { return };
         let mut open = true;
-        let name = requirements.get(at).map(|r| if r.name.is_empty() { known_tools().iter().find(|(id, _)| *id == r.tool).map(|(_, n)| n.to_string()).unwrap_or_else(|| String::from("this requirement")) } else { r.name.clone() }).unwrap_or_default();
+        let name = if r.name.is_empty() { known_tools().iter().find(|(id, _)| *id == r.tool).map(|(_, n)| n.to_string()).unwrap_or_else(|| String::from("this requirement")) } else { r.name.clone() };
         if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Requirement", &format!("Delete {name} from the project's setup? Nothing on this computer changes."), "Delete", "Cancel") {
-            if yes && at < requirements.len() {
-                let mut next = requirements.to_vec();
-                next.remove(at);
+            if yes && let Some(next) = without(requirements, &r) {
                 self.save(next);
             }
             self.confirm_delete = None;
@@ -238,5 +253,25 @@ mod tests {
         let program = Editing::of(None, &Requirement { name: String::from("Terraform"), command: String::from("terraform"), args: vec![String::from("-v")], ..Requirement::default() });
         assert_eq!((program.kind, program.args.as_str()), (1, "-v"));
         assert!(Editing { kind: 4, port: String::from("nope"), ..e }.requirement().is_err());
+    }
+
+    /// A requirement edited replaces itself even when the list changed while its dialog was open, never the one now
+    /// at the place it had then.
+    #[test]
+    fn an_edited_requirement_replaces_itself_though_the_list_changed_meanwhile() {
+        let tool = |t: &str| Requirement { tool: t.into(), ..Requirement::default() };
+        let then = [tool("node"), tool("dotnet")];
+        let mut e = Editing::of(Some(1), &then[1]);
+        e.requirement.min = String::from("9");
+        // A pull put "git" first since
+        let now = vec![tool("git"), tool("node"), tool("dotnet")];
+        let saved = e.saved_in(&now).unwrap();
+        assert_eq!(saved.iter().map(|r| (r.tool.as_str(), r.min.as_str())).collect::<Vec<_>>(), [("git", ""), ("node", ""), ("dotnet", "9")]);
+        assert_eq!(e.now_at(&now), Some(2));
+        // Delete, asked about while a pull put "git" first: the requirement asked about goes
+        let kept = without(&now, &then[1]).unwrap();
+        assert_eq!(kept.iter().map(|r| r.tool.as_str()).collect::<Vec<_>>(), ["git", "node"]);
+        assert_eq!(without(&now[..2], &then[1]), None, "gone already: nothing deleted");
+        assert_eq!(e.saved_in(&now[..2]).unwrap().len(), 3, "removed meanwhile: kept as a new one");
     }
 }

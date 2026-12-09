@@ -41,6 +41,29 @@ fn names(message: &str, reference: &str) -> bool {
     message.split_whitespace().any(|w| w.trim_matches([',', ':', ';', '(', ')', '[', ']']) == reference)
 }
 
+/// The team's `template` with its own `{message}` and `{ref}` filled in one pass, so what the message says (a
+/// `{ref}` typed in it) is never filled too.
+fn fill_template(template: &str, message: &str, reference: &str) -> String {
+    let mut out = String::with_capacity(template.len() + message.len() + reference.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let from = &rest[at..];
+        if let Some(after) = from.strip_prefix("{message}") {
+            out.push_str(message);
+            rest = after;
+        } else if let Some(after) = from.strip_prefix("{ref}") {
+            out.push_str(reference);
+            rest = after;
+        } else {
+            out.push('{');
+            rest = &from[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `message` naming `reference` in the team's `format` (once).
 pub fn with_format(message: &str, reference: &str, format: &Format) -> String {
     if names(message, reference) {
@@ -64,7 +87,7 @@ pub fn with_format(message: &str, reference: &str, format: &Format) -> String {
                 && body.rsplit('\n').next().is_some_and(|l| l.split_once(": ").is_some_and(|(k, _)| !k.is_empty() && !k.contains(' ')));
             if last_is_trailer { format!("{body}\n{key}: {reference}") } else { format!("{body}\n\n{key}: {reference}") }
         }
-        "template" if format.template.contains("{ref}") => join(format.template.replace("{message}", first.trim()).replace("{ref}", reference)),
+        "template" if format.template.contains("{ref}") => join(fill_template(&format.template, first.trim(), reference)),
         _ => with_reference(message, reference),
     }
 }
@@ -411,6 +434,8 @@ mod tests {
         assert_eq!(with_format("[PROJ-12] Fix", "PROJ-12", &format("template", "", "[{ref}] {message}")), "[PROJ-12] Fix", "named already");
         // A template that names no ticket would lose it: the start is used.
         assert_eq!(with_format("Fix", "PROJ-12", &format("template", "", "{message}")), "PROJ-12 Fix");
+        // What the person typed is never filled: only the template's own places
+        assert_eq!(with_format("Show {ref} and {message} as typed", "PROJ-12", &format("template", "", "[{ref}] {message} {x}")), "[PROJ-12] Show {ref} and {message} as typed {x}");
     }
 
     /// A trailer and a template are chosen from those teams use, not typed.

@@ -355,7 +355,7 @@ fn watch(app: AppCtx, project: String, tunnel: Tunnel) -> tokio::task::JoinHandl
                 _ => {}
             }
             send_status(&app);
-            let idle = Duration::from_secs(settings_of(&app, &project).idle_minutes * 60);
+            let idle = idle_for(settings_of(&app, &project).idle_minutes);
             let check = if idle.is_zero() { Duration::from_secs(3600) } else { Duration::from_secs(30) };
             tokio::select! {
                 changed = changes.changed() => {
@@ -374,6 +374,12 @@ fn watch(app: AppCtx, project: String, tunnel: Tunnel) -> tokio::task::JoinHandl
             }
         }
     })
+}
+
+/// How long unused before the VPN disconnects, from the minutes set (any number: one too large to count in seconds is
+/// waited for as long as can be counted, never an overflow).
+fn idle_for(minutes: u64) -> Duration {
+    Duration::from_secs(minutes.saturating_mul(60))
 }
 
 /// The settings of `project` when it's the one open, else the defaults.

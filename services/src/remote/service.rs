@@ -514,8 +514,9 @@ pub(crate) async fn turn_on(app: &AppCtx, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Stops asking for requests and ends every connection, as turning off and signing out do.
-fn stop(remote: &Remote, abort_poller: bool) {
+/// Stops asking for requests and ends every connection and every browser's screens, as turning off and signing out do.
+fn stop(app: &AppCtx, abort_poller: bool) {
+    let remote = app.state::<Remote>();
     if let Ok(mut poller) = remote.poller.lock()
         && let Some(poller) = poller.take()
         && abort_poller
@@ -540,6 +541,8 @@ fn stop(remote: &Remote, abort_poller: bool) {
     if let Ok(mut error) = remote.awake_error.lock() {
         *error = None;
     }
+    // (A screen's commands are refused once off, so nothing is left for one to do)
+    super::screens::close_all(app);
 }
 
 /// Turns Remote Connections off: stops asking for requests, ends every connection, and removes this computer from
@@ -547,7 +550,7 @@ fn stop(remote: &Remote, abort_poller: bool) {
 pub(crate) async fn turn_off(app: &AppCtx) -> Result<(), String> {
     let remote = app.state::<Remote>();
     let desktop_id = lock(&remote.store)?.desktop_id.clone();
-    stop(remote, true);
+    stop(app, true);
     if let Some(desktop_id) = desktop_id
         && let Some(api) = myfi::signed_in_api().await
     {
@@ -568,7 +571,7 @@ pub(crate) async fn signed_out(app: &AppCtx) {
     if !remote.store.lock().is_ok_and(|store| store.enabled) {
         return;
     }
-    stop(remote, true);
+    stop(app, true);
     let _ = save(app).await;
     changed(app, None);
 }
@@ -652,7 +655,7 @@ async fn poll(app: AppCtx, api: Arc<MyFiApi>, desktop_id: String) {
 /// api.myfi.ws no longer has this computer, for example because the app's sign-in ended: Remote Connections turns
 /// off here too. `from_poller` when this runs inside the loop that asks for requests, which then ends by itself.
 async fn went_off(app: &AppCtx, from_poller: bool) {
-    stop(app.state::<Remote>(), !from_poller);
+    stop(app, !from_poller);
     let _ = save(app).await;
     changed(
         app,
@@ -951,6 +954,8 @@ pub(crate) async fn remove_browser(
     match &removed {
         Some(browser) => {
             remote.disconnect_browser(key);
+            // (Its screens' commands are refused from now on, so nothing is left for them to do)
+            super::screens::close_browser(app, key);
             remote.record(key, &browser.name, "removed", Ok(()));
             save(app).await?;
         }
@@ -1084,6 +1089,57 @@ mod tests {
     }
 
     use super::*;
+
+    /// Screens that only number what's opened and remember what's closed.
+    #[derive(Default)]
+    struct Closing {
+        opened: std::sync::atomic::AtomicU64,
+        closed: Mutex<Vec<u64>>,
+    }
+
+    impl super::super::screens::Screens for Closing {
+        fn open(&self, _app: AppCtx, _size: [f32; 2], _ppp: f32) -> Result<u64, String> {
+            Ok(self.opened.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+        fn input(&self, _id: u64, _input: Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn frame(&self, _id: u64, since: u64) -> crate::app::BoxFuture<'_, Result<super::super::screens::ScreenFrame, String>> {
+            Box::pin(async move { Ok(super::super::screens::ScreenFrame { seq: since, frame: None, asks: Vec::new() }) })
+        }
+        fn close(&self, id: u64) {
+            self.closed.lock().unwrap().push(id);
+        }
+        fn frame_version(&self) -> u8 {
+            3
+        }
+    }
+
+    /// A browser removed has its screens closed at once, rather than left running here until nobody asked for their
+    /// frames for a minute, and turning Remote Connections off closes every browser's.
+    #[tokio::test]
+    async fn removing_a_browser_closes_its_screens_and_turning_off_closes_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        {
+            let mut store = app.state::<Remote>().store.lock().unwrap();
+            store.enabled = true;
+            store.approve("phone", "Firefox on Android", 1);
+            store.approve("tablet", "Safari on iPad", 1);
+        }
+        let screens = Arc::new(Closing::default());
+        super::super::screens::serve(&app, screens.clone());
+        let open = |key: &str| {
+            let caller = super::super::screens::approved_caller(&app, key).unwrap();
+            let opened = super::super::screens::open(&app, &crate::commands::Sender::Browser(caller), 800.0, 600.0, 1.0).unwrap();
+            opened["id"].as_u64().unwrap()
+        };
+        let (phone, tablet) = (open("phone"), open("tablet"));
+        remove_browser(&app, "phone", None).await.unwrap();
+        assert_eq!(*screens.closed.lock().unwrap(), [phone]);
+        turn_off(&app).await.unwrap();
+        assert_eq!(*screens.closed.lock().unwrap(), [phone, tablet]);
+    }
 
     /// A recording's MyFi: signed out, Remote Connections won't turn on; signed in, it turns on without registering
     /// anywhere, and a played browser waits for approval with its code, which approving moves to the approved.

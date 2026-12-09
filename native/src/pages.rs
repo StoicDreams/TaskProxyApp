@@ -20,6 +20,8 @@ use taskproxy::services::page_format::{self, Page};
 mod ai_write;
 #[path = "pages_bar.rs"]
 pub(crate) mod bar;
+#[path = "page_block_actions.rs"]
+mod block_actions;
 #[path = "page_inputs.rs"]
 mod inputs;
 #[path = "page_queries.rs"]
@@ -551,13 +553,33 @@ static SENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// What Suggest an Edit asks AI for a page whose named files changed.
 pub const STALE_ASK: &str = "The files this page names changed since it was last updated. Update what the page says where those changes make it wrong or out of date, and nothing else.";
 
+/// The runs a screen has seen finish, so one is acted on once: `run-changed` says Finished again for a run that ended
+/// (its output cleared, say). Kept by project and terminal, the last run number each, so it never grows past the
+/// terminals there are.
+#[derive(Default)]
+pub(crate) struct FinishedRuns(Mutex<HashMap<(String, String), Option<u64>>>);
+
+impl FinishedRuns {
+    /// Whether a `run-changed` payload says a run finished that wasn't seen finished before.
+    pub(crate) fn first_finish(&self, payload: &Value) -> bool {
+        if payload["run"]["status"] != "Finished" {
+            return false;
+        }
+        let key = (payload["projectId"].as_str().unwrap_or_default().to_string(), payload["terminalId"].as_str().unwrap_or_default().to_string());
+        let run = payload["run"]["run"].as_u64();
+        let Ok(mut seen) = self.0.lock() else { return false };
+        seen.insert(key, run) != Some(run)
+    }
+}
+
 enum Incoming {
     Read { id: String, file: String, text: Result<String, String> },
     /// Files of the project's `.taskproxy/` changed on disk (`project-files-changed`), as through git or an editor.
     FilesChanged(Vec<String>),
     /// The page shown, read again after its file changed on disk.
     Reread { id: String, text: String },
-    Saved { text: String },
+    /// The page (by id, in the project it was loaded from) saved as `text`.
+    Saved { id: String, project: Option<String>, text: String },
     /// What changed in a stale page's named files since it last did, for Suggest an Edit.
     StaleChanges { id: String, result: Result<String, String> },
     /// A `taskproxy-tell` block's message went (or why not): the block, who, how.
@@ -572,7 +594,8 @@ enum Incoming {
     Trusted(usize),
     /// What was read to import, for the page (by id) it was chosen on.
     Imported { body: String, before: bool, name: String, page: String },
-    ImportSaved { text: String, name: String },
+    /// A file imported into the page (by id, in its project) and saved as `text`.
+    ImportSaved { id: String, project: Option<String>, text: String, name: String },
     PageWritten { id: String, result: Result<String, String> },
     /// Pictures or files put into the project for the segment at `at` (pasted or dropped): their markdown, typed at
     /// the caret of its editor (`field`) when it's still edited, or added at its end.
@@ -636,6 +659,10 @@ pub struct Pages {
     asked_previews: BTreeSet<String>,
     /// Request blocks' answers.
     requests: requests::Answers,
+    /// The Favorite and Trigger buttons beside a script's Run, and their dialogs.
+    block_actions: block_actions::BlockActions,
+    /// This computer's favorites, read once a frame when a script block is drawn (its star filled).
+    favorites_seen: Option<Vec<Value>>,
     /// Query blocks' results, and a change waiting to be asked about.
     queries: queries::Queries,
     /// A runbook's run going on.
@@ -730,10 +757,11 @@ impl Pages {
         // The page shown follows its file changed on disk, as the web page did
         let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
+            let finished = FinishedRuns::default();
             taskproxy::events::listen(&app, move |event, payload| {
                 if event == "run-changed"
-                    && payload["run"]["status"] == "Finished"
                     && let (Some(terminal), Some(exit)) = (payload["terminalId"].as_str(), payload["run"]["exitCode"].as_i64())
+                    && finished.first_finish(payload)
                 {
                     if let Ok(mut inbox) = inbox.lock() {
                         inbox.push(Incoming::RunEnded(terminal.to_string(), exit));
@@ -751,6 +779,7 @@ impl Pages {
                 wake();
             })
         };
+        let block_actions = block_actions::BlockActions::new(app.clone(), wake.clone());
         Pages {
             tabs_chosen: HashMap::new(),
             ask_trust: None,
@@ -767,6 +796,8 @@ impl Pages {
             previews: HashMap::new(),
             asked_previews: BTreeSet::new(),
             requests: requests::Answers::default(),
+            block_actions,
+            favorites_seen: None,
             queries: queries::Queries::default(),
             runbook: None,
             stale: None,
@@ -815,6 +846,11 @@ impl Pages {
         let now = Page { segments, ..Page::default() };
         self.loaded = Some(Loaded { id: String::from("p"), file: String::from(".taskproxy/pages/p.md"), base: String::new(), saved: page, now, segment_saved: saved });
         self.project = self.open_project_id();
+    }
+
+    /// Whether the page loaded is `id`, from `project`.
+    fn is_loaded(&self, id: &str, project: &Option<String>) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.id == id) && self.project == *project
     }
 
     /// The open project's id.
@@ -1016,6 +1052,9 @@ impl Pages {
             Incoming::FilesChanged(files) => {
                 // (Pages may have changed: which are stale is read again)
                 self.stale = None;
+                if files.iter().any(|f| f == taskproxy::services::triggers::TRIGGERS_FILE) {
+                    self.block_actions.triggers_changed();
+                }
                 let Some(l) = &self.loaded else { return };
                 if files.contains(&l.file) {
                     let (id, file) = (l.id.clone(), l.file.clone());
@@ -1075,7 +1114,9 @@ impl Pages {
                     self.add(false);
                 }
             }
-            Incoming::Saved { text } => {
+            // (Only onto the page saved, while it's the one loaded: another's saved state and draft were replaced)
+            Incoming::Saved { id, project, .. } | Incoming::ImportSaved { id, project, .. } if !self.is_loaded(&id, &project) => {}
+            Incoming::Saved { text, .. } => {
                 if let Some(l) = self.loaded.as_mut() {
                     l.saved = page_format::parse(&text);
                     l.now = l.saved.clone();
@@ -1133,8 +1174,8 @@ impl Pages {
                 }
             }
             Incoming::ApiFiles(result) => self.bar.api_files = Some(result),
-            Incoming::ImportSaved { text, name } => {
-                self.receive(Incoming::Saved { text });
+            Incoming::ImportSaved { id, project, text, name } => {
+                self.receive(Incoming::Saved { id, project, text });
                 self.note = Some((format!("Imported {name} into this page."), "success"));
             }
             Incoming::PageWritten { id, result } => self.page_written(id, result),
@@ -1219,10 +1260,10 @@ impl Pages {
     pub fn save(&mut self) {
         let Some(l) = &self.loaded else { return };
         let text = page_format::write(&l.now);
-        let saved = text.clone();
+        let (saved, id, project) = (text.clone(), l.id.clone(), self.project.clone());
         self.call("save_page_file", json!({ "filePath": l.file, "contents": text }), move |result| {
             Some(match result {
-                Ok(_) => Incoming::Saved { text: saved },
+                Ok(_) => Incoming::Saved { id, project, text: saved },
                 Err(err) => Incoming::SaveFailed(err),
             })
         });
@@ -1609,6 +1650,7 @@ impl Pages {
     pub fn ui(&mut self, ui: &mut Ui) {
         // (The keymap's actions, as bound now, for drawing on its own too)
         crate::keys::apply(ui, &self.app);
+        self.favorites_seen = None;
         self.take_incoming();
         if self.draft_changed.is_some_and(|at| at.elapsed() >= DRAFT_DELAY) {
             self.keep_draft();
@@ -1647,6 +1689,10 @@ impl Pages {
         self.bar_dialogs_ui(ui);
         self.trust_ui(ui);
         self.env_ui(ui);
+        self.block_actions.ui(ui);
+        if let Some(note) = self.block_actions.note.take() {
+            self.note = Some(note);
+        }
         self.revert_ui(ui);
         self.leave_ui(ui);
         if crate::ai::is_on(&self.app, "pages") && self.ai.models.is_none() {
@@ -2231,12 +2277,19 @@ impl Pages {
 
     /// Keeps the tab chosen in a page's tabs with the open project.
     fn keep_tab(&mut self, key: &str, name: &str) {
-        self.tabs_chosen.insert((taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default(), key.to_string()), name.to_string());
+        let here = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        self.tabs_chosen.insert((here.clone(), key.to_string()), name.to_string());
         let Some((id, mut kept)) = taskproxy::shell_view::project_value(&self.app, PAGE_TABS) else { return };
         if !kept.is_object() {
             kept = json!({});
         }
-        kept[key] = json!(name);
+        // (Every tab chosen here in this project, not only this one: a choice whose save hasn't landed yet would be
+        // undone by this save, which is built on the project's value as it was before it)
+        for ((project, set), chosen) in &self.tabs_chosen {
+            if *project == here {
+                kept[set.as_str()] = json!(chosen);
+            }
+        }
         self.call("patch_project_data", json!({ "id": id, "patch": { "set": { PAGE_TABS: kept } }, "screen": "native-pages" }), |_| None);
     }
 
@@ -2313,12 +2366,39 @@ impl Pages {
             code.to_string()
         };
         let mut run = false;
+        // Beside Run: Favorite (filled when it's one of this computer's) and Trigger (filled when the project has one)
+        let page_id = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
+        let (favorite, triggered) = if runs_here {
+            let favorites = self.favorites_seen.get_or_insert_with(|| block_actions::favorites_now(&self.app));
+            (self.block_actions.is_favorite(favorites, &page_id, code), self.block_actions.has_trigger(&page_id, code))
+        } else {
+            (false, false)
+        };
+        let mut wanted = None;
         let copy = crate::code_block::bar(ui, "", language, "Copy code", |row| {
             if runs_here {
-                let label = format!("Run script: {}", if before.is_empty() { format!("#{index}") } else { before.to_string() });
-                run = crate::icons::button_tip(row, "play", theme.row_height, &label, "Run Script").clicked();
+                let named = if before.is_empty() { format!("#{index}") } else { before.to_string() };
+                run = crate::icons::button_tip(row, "play", theme.row_height, &format!("Run script: {named}"), "Run Script").clicked();
+                // (In use: filled, solid gold, so it stands apart from a script that isn't: green was lost on the bar's
+                // blue; gold is kept readable against whatever blue the theme gives the bar)
+                let bar = crate::widgets::color(row, "info").unwrap_or(theme.accent);
+                let used = fabric_ui::readable(fabric_ui::hex(0xffd60a), &[bar], 3.5);
+                let (icon, tip) = if favorite { ("star|fill", "Favorite Script") } else { ("star", "Add to Favorites") };
+                if crate::icons::button_tip_solid(row, icon, theme.row_height, &format!("Favorite script: {named}"), tip, favorite.then_some(used)).clicked() {
+                    wanted = Some(block_actions::Wanted::Favorite);
+                }
+                let (icon, tip) = if triggered { ("bolt|fill", "Edit Its Trigger") } else { ("bolt", "Add a Trigger") };
+                if crate::icons::button_tip_solid(row, icon, theme.row_height, &format!("Trigger for script: {named}"), tip, triggered.then_some(used)).clicked() {
+                    wanted = Some(block_actions::Wanted::Trigger);
+                }
             }
         });
+        if let Some(wanted) = wanted {
+            let page_title = self.loaded.as_ref().map(|l| l.now.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| String::from("Page script"));
+            let name = if before.trim().is_empty() { page_title } else { before.trim().trim_end_matches(':').to_string() };
+            let project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+            self.block_actions.ask(block_actions::Asked { wanted, page: page_id, code: code.to_string(), name, project });
+        }
         if copy {
             let shown = shown.clone();
             self.call("copy_text", json!({ "text": shown }), |result| result.err().map(|err| Incoming::Note(err, "danger")));
@@ -3074,6 +3154,87 @@ mod tests {
         .expect("done in time");
     }
 
+    /// A script block's Favorite button saves it as one of this computer's favorites from a dialog (named after the
+    /// words above it), its star then filled and the dialog offering Remove (asked first); its Trigger button opens
+    /// the Add Trigger dialog with the block as what it runs, saved to the project's triggers, and opens Edit Trigger
+    /// on that trigger next time. A block not on the page as saved says to save first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scripts_favorite_and_trigger_buttons_save_it_as_a_favorite_and_a_trigger() {
+        let segment = "Deploy the site:\n\n```pwsh\nWrite-Host deploying\n```";
+        let (_dir, root, app, pages, mut harness) = page_in_project(&[segment], &[segment]).await;
+        std::fs::write(root.join(".taskproxy/pages/p.md"), format!("---\ntitle: \"Dev\"\n---\n\nFirst:\n\n```pwsh\nWrite-Host first\n```\n\n<!-- segment -->\n\n{segment}\n")).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        harness.step();
+        // Favorite: added from its dialog
+        harness.click(Role::Button, "Favorite script: Deploy the site:").step();
+        wait(&mut harness, "the favorite's dialog", || pages.borrow().block_actions.open()).await;
+        harness.step();
+        harness.get(Role::Dialog, "Add to Favorites");
+        assert_eq!(harness.get(Role::TextInput, "Name").value.as_deref(), Some("Deploy the site"));
+        harness.click(Role::Button, "Add to Favorites").step();
+        wait(&mut harness, "the favorite saved", || !block_actions::favorites_now(&app).is_empty()).await;
+        let favorites = block_actions::favorites_now(&app);
+        let source = &favorites[0]["source"];
+        assert_eq!((favorites[0]["name"].as_str(), source["kind"].as_str(), source["page"].as_str(), source["index"].as_u64(), source["count"].as_u64()), (Some("Deploy the site"), Some("page"), Some("p"), Some(1), Some(2)));
+        assert_eq!(favorites[0]["projects"], json!([path]));
+        // Again: it's one, so the dialog offers Remove, asked first
+        harness.click(Role::Button, "Favorite script: Deploy the site:").step();
+        wait(&mut harness, "its dialog again", || pages.borrow().block_actions.open()).await;
+        harness.step();
+        harness.get(Role::Dialog, "Favorite Script");
+        harness.click(Role::Button, "Remove Favorite").step();
+        harness.step();
+        harness.click(Role::Button, "Remove").step();
+        wait(&mut harness, "the favorite removed", || block_actions::favorites_now(&app).is_empty()).await;
+        // Trigger: the Triggers page's dialog, what it runs the block
+        harness.click(Role::Button, "Trigger for script: Deploy the site:").step();
+        wait(&mut harness, "the trigger's dialog", || harness_has(&pages, "Add Trigger")).await;
+        harness.step();
+        harness.get(Role::Dialog, "Add Trigger");
+        harness.click(Role::CheckBox, "When the project opens").step();
+        harness.click(Role::Button, "Save Trigger").step();
+        let file = root.join(taskproxy::services::triggers::TRIGGERS_FILE);
+        wait(&mut harness, "the trigger saved", || file.is_file()).await;
+        let saved: taskproxy::services::triggers::Triggers = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let block = saved.triggers[0].page.clone().expect("a page's script");
+        assert_eq!((saved.triggers[0].name.as_str(), block.page.as_str(), block.index, block.text.as_str(), saved.triggers[0].open), ("Deploy the site", "p", 1, "Write-Host deploying\n", true));
+        wait(&mut harness, "the dialog closed", || !pages.borrow().block_actions.open()).await;
+        // Made here, it's on here, so it runs (2026-12-09: it was never turned on, and never ran)
+        let id = saved.triggers[0].id.clone();
+        wait(&mut harness, "on here", || taskproxy::shell_view::project_value(&app, taskproxy::services::triggers::ON_KEY).is_some_and(|(_, v)| v.as_array().is_some_and(|on| on.iter().any(|i| *i == json!(id))))).await;
+        // Again: Edit Trigger on that one
+        harness.click(Role::Button, "Trigger for script: Deploy the site:").step();
+        wait(&mut harness, "Edit Trigger", || harness_has(&pages, "Edit Trigger")).await;
+        harness.step();
+        harness.get(Role::Dialog, "Edit Trigger");
+        harness.click(Role::Button, "Cancel").step();
+        wait(&mut harness, "closed", || !pages.borrow().block_actions.open()).await;
+        // A block not saved yet says so
+        {
+            let mut p = pages.borrow_mut();
+            let l = p.loaded.as_mut().unwrap();
+            l.now.segments[0] = String::from("New:\n\n```pwsh\nWrite-Host new\n```");
+        }
+        harness.step();
+        harness.click(Role::Button, "Favorite script: New:").step();
+        wait(&mut harness, "said to save first", || pages.borrow().note.as_ref().is_some_and(|(n, _)| n.contains("save the page first"))).await;
+    }
+
+    /// Steps `harness` until `done`, at most 10 seconds, saying `what` and the tree otherwise.
+    async fn wait(harness: &mut Harness<'_>, what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", harness.tree().dump());
+            harness.step();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Whether the block's trigger dialog shows `title` (its triggers read and the dialog opened).
+    fn harness_has(pages: &Rc<RefCell<Pages>>, title: &str) -> bool {
+        pages.borrow().block_actions.trigger_title().as_deref() == Some(title)
+    }
+
     /// Ctrl+S (Cmd+S on macOS) saves a page with changes, as Save does, and says so when there's nothing to save.
     #[tokio::test(flavor = "multi_thread")]
     async fn ctrl_s_saves_the_page() {
@@ -3696,6 +3857,35 @@ mod tests {
         assert!(at_once, "{}", harness.tree().dump());
     }
 
+    /// Two tab sets chosen one after the other, the first's save not landed yet, are both kept with the project: the
+    /// second save was built on the project's value from before the first, and undid it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_tabs_chosen_before_either_save_lands_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let mut pages = Pages::new(app.clone(), Arc::new(|| {}));
+        // (The saves wait behind this one until it's let go)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        pages.keep_tab("page:p#0#tabs1", "Linux");
+        pages.keep_tab("page:p#1#tabs1", "Debug");
+        release.send(()).unwrap();
+        let both = json!({ "page:p#0#tabs1": "Linux", "page:p#1#tabs1": "Debug" });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while taskproxy::shell_view::project_value(&app, PAGE_TABS).map(|(_, v)| v) != Some(both.clone()) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both kept: {:?}", taskproxy::shell_view::project_value(&app, PAGE_TABS)));
+    }
+
     /// Tabs in a page (`<!-- tabs -->` … `<!-- /tabs -->`): one shown at a time, opened on this computer's system,
     /// their code blocks still run, and the tab chosen kept with the project.
     #[tokio::test(flavor = "multi_thread")]
@@ -3768,5 +3958,38 @@ mod tests {
         harness.step();
         harness.type_text("First words");
         assert_eq!(segments(&pages), vec!["First words"]);
+    }
+
+    /// A run that says Finished again (its output cleared, say) is acted on once; the terminal's next run is heard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_finishing_again_is_heard_once_by_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = Pages::new(app.clone(), Arc::new(|| {}));
+        let ended = |run: u64| taskproxy::shell_view::testing::send_event(&app, "run-changed", json!({ "projectId": "p", "terminalId": "Repo: Gateway down: Restart", "run": { "run": run, "status": "Finished", "exitCode": 1 } }));
+        let heard = || page.inbox.lock().unwrap().len();
+        ended(1);
+        ended(1);
+        assert_eq!(heard(), 1, "once for the run");
+        ended(2);
+        assert_eq!(heard(), 2, "the next run heard");
+    }
+
+    /// An import's or a save's answer lands only on the page it was made on: one for a page left since replaced the
+    /// page shown with the other's text (an import's answer landed on whatever page was shown).
+    #[test]
+    fn a_saves_answer_lands_only_on_its_own_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut pages = Pages::new(app, Arc::new(|| {}));
+        pages.show_for_test(vec![String::from("Here")], vec![String::from("Here, edited")]);
+        let elsewhere = String::from("Elsewhere\n");
+        pages.receive(Incoming::ImportSaved { id: String::from("other"), project: None, text: elsewhere.clone(), name: String::from("notes.md") });
+        pages.receive(Incoming::Saved { id: String::from("other"), project: None, text: elsewhere });
+        let l = pages.loaded.as_ref().unwrap();
+        assert_eq!(l.now.segments, ["Here, edited"], "the page shown kept");
+        assert!(pages.note.is_none());
+        pages.receive(Incoming::ImportSaved { id: String::from("p"), project: None, text: String::from("Imported\n"), name: String::from("notes.md") });
+        assert_eq!(pages.loaded.as_ref().unwrap().now.segments, ["Imported"], "its own lands");
     }
 }

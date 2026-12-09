@@ -120,15 +120,10 @@ impl Logs {
             });
         let (save, cancel, delete) = (answer.pressed == Some(0) && ready, answer.cancelled, answer.danger);
         if delete {
-            self.confirm_delete = at;
+            self.confirm_delete = at.map(|_| source.clone());
         }
         if save {
-            let mut next = settings.clone();
-            match at {
-                Some(at) if at < next.sources.len() => next.sources[at] = source.clone(),
-                _ => next.sources.push(source.clone()),
-            }
-            self.save(next);
+            self.save(with_source(settings, at.is_some(), source.clone()));
         }
         if open && !cancel {
             self.editing = Some((at, source));
@@ -263,15 +258,12 @@ impl Logs {
 
     /// Asks before deleting the source asked to be.
     fn delete_source_ui(&mut self, ui: &mut Ui, settings: &LogSettings) {
-        let Some(at) = self.confirm_delete else { return };
+        let Some(was) = self.confirm_delete.clone() else { return };
         let mut open = true;
-        let name = settings.sources.get(at).map(|s| s.name.clone()).unwrap_or_default();
+        let name = settings.sources.iter().find(|s| s.id == was.id).map_or(was.name.clone(), |s| s.name.clone());
         if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Log Source", &format!("Delete {name} from the project's log sources? Its log itself is left as it is."), "Delete", "Cancel") {
-            if yes {
-                let mut next = settings.clone();
-                if at < next.sources.len() {
-                    next.sources.remove(at);
-                }
+            // (Gone meanwhile: nothing to delete)
+            if let Some(next) = without_source(settings, &was).filter(|_| yes) {
                 self.save(next);
             }
             self.confirm_delete = None;
@@ -281,9 +273,42 @@ impl Logs {
     }
 }
 
+/// The settings with `source` saved: in the place of the source with its id (its id never changes in the dialog,
+/// and the list may have changed while it was open), else added.
+fn with_source(settings: &LogSettings, editing: bool, source: LogSource) -> LogSettings {
+    let mut next = settings.clone();
+    match next.sources.iter().position(|s| editing && s.id == source.id) {
+        Some(at) => next.sources[at] = source,
+        None => next.sources.push(source),
+    }
+    next
+}
+
+/// The settings without the source `was`, found by its id; None when it's gone meanwhile, so nothing else is deleted.
+fn without_source(settings: &LogSettings, was: &LogSource) -> Option<LogSettings> {
+    let at = settings.sources.iter().position(|s| s.id == was.id)?;
+    let mut next = settings.clone();
+    next.sources.remove(at);
+    Some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Delete and Save went by the place the source had when its dialog opened, so a list changed meanwhile (a pull,
+    /// another screen) had another source deleted or written over.
+    #[test]
+    fn a_source_is_saved_and_deleted_by_its_id_though_the_list_changed_meanwhile() {
+        let named = |id: &str, name: &str| LogSource { id: id.into(), name: name.into(), path: String::from("app.log"), ..Default::default() };
+        let now = LogSettings { sources: vec![named("web", "Web"), named("api", "Api")], ..Default::default() };
+        let left = without_source(&now, &named("api", "Api (renamed)")).unwrap();
+        assert_eq!(left.sources.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["web"]);
+        assert!(without_source(&LogSettings { sources: vec![named("web", "Web")], ..Default::default() }, &named("api", "Api")).is_none(), "gone meanwhile: nothing deleted");
+        let saved = with_source(&now, true, named("api", "Api 2"));
+        assert_eq!(saved.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Web", "Api 2"]);
+        assert_eq!(with_source(&now, false, named("db", "Db")).sources.len(), 3);
+    }
 
     #[test]
     fn a_folders_files_are_offered_by_their_patterns_then_their_names() {

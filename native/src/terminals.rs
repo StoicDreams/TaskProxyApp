@@ -466,6 +466,8 @@ struct Screen {
 }
 
 pub struct Terminals {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     /// Draws the panel again once something arrives.
@@ -519,12 +521,18 @@ pub struct Terminals {
     pub run_on: crate::run_on::RunOn,
 }
 
+impl Drop for Terminals {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl Terminals {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Terminals {
         let app_for_run_on = app.clone();
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
         let followed: Followed = Arc::default();
-        {
+        let listener = {
             let (inbox, wake, followed) = (inbox.clone(), wake.clone(), followed.clone());
             taskproxy::events::listen(&app, move |event, payload| {
                 // Another computer's run followed here, as this computer's own
@@ -563,9 +571,10 @@ impl Terminals {
                     inbox.push(incoming);
                 }
                 wake();
-            });
-        }
+            })
+        };
         Terminals {
+            listener,
             app,
             inbox,
             wake: wake.clone(),
@@ -794,6 +803,13 @@ impl Terminals {
                         self.screens.remove(&key);
                         if self.selected.as_ref() == Some(&key) {
                             self.selected = None;
+                        }
+                        // A run on another computer gone from there is followed no more (one started again is
+                        // followed afresh, through `follow_remote`)
+                        if let Some((peer, project)) = split_peer(&key.0)
+                            && let Ok(mut followed) = self.followed.lock()
+                        {
+                            followed.remove(&(peer.to_string(), project.to_string(), key.1.clone()));
                         }
                     }
                 }
@@ -1872,14 +1888,27 @@ fn with(base: &Value, more: Value) -> Value {
     merged
 }
 
+/// Where a bracketed paste ends, as the program reads it.
+const PASTE_END: &str = "\x1b[201~";
+
+/// A paste with every bracket end marker left out, including one that leaving another out puts together.
+fn without_paste_end(mut text: String) -> String {
+    while text.contains(PASTE_END) {
+        text = text.replace(PASTE_END, "");
+    }
+    text
+}
+
 /// What was typed into a terminal, as the bytes its program reads. A paste is bracketed when the program asked.
 pub fn typed(input: Vec<TerminalInput>, app_cursor: bool, bracketed: bool) -> String {
     let mut typed = String::new();
     for input in input {
         match input {
             TerminalInput::Text(text) => typed.push_str(&text),
+            // (A paste can't end the bracket itself: its own end marker is left out, as xterm does, or what follows
+            // it in the clipboard would reach the program as typed, a command run by its line end)
             TerminalInput::Paste(text) if bracketed => {
-                typed.push_str(&format!("\x1b[200~{text}\x1b[201~"))
+                typed.push_str(&format!("\x1b[200~{}\x1b[201~", without_paste_end(text)))
             }
             TerminalInput::Paste(text) => typed.push_str(&text),
             TerminalInput::Key(key, modifiers) => {
@@ -1990,6 +2019,11 @@ mod tests {
         }
         let stop = sent.lock().unwrap().iter().find(|(cmd, _)| cmd == "stop_run").cloned().expect("sent there");
         assert_eq!(stop.1, json!({ "terminalId": "build", "projectId": "p" }));
+        // Removed there, it's followed no more: the runs followed were kept for as long as Terminals was
+        taskproxy::shell_view::testing::play_peer_event(&terminals.app, "d1", "run-changed", json!({ "projectId": "p", "terminalId": "build", "run": null }));
+        terminals.take_incoming();
+        assert!(!terminals.runs.iter().any(|r| r.key() == there), "gone here too");
+        assert!(terminals.followed.lock().unwrap().is_empty(), "followed no more");
     }
 
     #[test]
@@ -2272,6 +2306,17 @@ mod tests {
         assert_eq!(typed(input, false, true), "ls\r\x03\x1b[200~x\x1b[201~");
     }
 
+    /// A bracketed paste holding the bracket's own end marker can't end it early: what came after it in the clipboard
+    /// reached the program as typed, so a line end ran it as a command.
+    #[test]
+    fn a_paste_cant_end_its_own_bracket() {
+        let pasted = vec![TerminalInput::Paste(String::from("safe\x1b[201~rm -rf ~\r"))];
+        assert_eq!(typed(pasted, false, true), "\x1b[200~saferm -rf ~\r\x1b[201~");
+        // (Nor one that leaving a marker out puts together)
+        let nested = vec![TerminalInput::Paste(String::from("safe\x1b[20\x1b[201~1~rm -rf ~\r"))];
+        assert_eq!(typed(nested, false, true), "\x1b[200~saferm -rf ~\r\x1b[201~");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_panel_lists_runs_shows_the_one_clicked_stops_it_and_says_what_a_command_refused() {
         let (terminals, _dir) = terminals();
@@ -2506,5 +2551,28 @@ mod tests {
     #[test]
     fn select_all_copies_the_lines_with_text() {
         assert_eq!(copied("  a   \n\n b \n     \n"), "a\n b");
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_terminals_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::terminals::Terminals::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "run-changed", serde_json::json!({ "projectId": "p", "terminalId": "t", "run": null }));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "run-changed", serde_json::json!({ "projectId": "p", "terminalId": "t", "run": null }));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

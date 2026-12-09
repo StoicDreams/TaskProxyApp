@@ -4,6 +4,12 @@ use super::*;
 use crate::datatypes::{CurrentProject, SharedAppData};
 
 #[test]
+fn an_answer_with_a_close_before_its_open_is_refused_not_a_panic() {
+    assert!(read_answer("} then {").is_err());
+    assert!(read_answer("}{").is_err());
+}
+
+#[test]
 fn an_answer_is_a_tool_or_done() {
     assert_eq!(read_answer(r#"Sure: {"tool": "read_file", "args": {"path": "a.txt"}} ok"#).unwrap(), Ok((String::from("read_file"), json!({ "path": "a.txt" }))));
     assert_eq!(read_answer(r#"{"done": "All quiet."}"#).unwrap(), Err(String::from("All quiet.")));
@@ -390,6 +396,26 @@ fn agents_are_saved_changed_deleted_and_run_on_their_own_where_on() {
     assert!(agents_delete(&app, String::from("../notes")).is_err());
 }
 
+/// An agents folder that's a link out of the project is never written to or deleted from.
+#[cfg(unix)]
+#[test]
+fn agents_are_never_saved_or_deleted_through_a_link_out_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = project(dir.path(), true);
+    let played = crate::os::play(&app);
+    let root = dir.path().join("repo");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("theirs.json"), r#"{ "name": "Theirs", "instructions": "x" }"#).unwrap();
+    std::fs::remove_dir_all(root.join(AGENTS_DIR)).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(AGENTS_DIR)).unwrap();
+    let agent = Agent { name: String::from("Morning"), instructions: String::from("Sum up."), ..Default::default() };
+    assert!(agents_save(&app, agent, None).is_err());
+    assert!(!outside.join("morning.json").exists());
+    assert!(agents_delete(&app, String::from("theirs")).is_err());
+    assert!(played.trashed().is_empty(), "{:?}", played.trashed());
+}
+
 #[test]
 fn the_guides_context_lists_tools_scripts_logs_tickets_and_agents() {
     let dir = tempfile::tempdir().unwrap();
@@ -452,6 +478,27 @@ fn memory_is_encrypted_kept_from_before_and_loses_nothing_at_once() {
     let file = memory_file(&app, &root).unwrap();
     assert!(!String::from_utf8_lossy(&std::fs::read(&file).unwrap()).contains("plain words"), "encrypted");
     assert!(!old.exists(), "the plain file went");
+}
+
+
+/// A memory file that can't be read (another key's, or damaged) is never replaced by a note remembered after it:
+/// remembering refuses, and the file stays as it was.
+#[test]
+fn a_memory_that_cant_be_read_is_never_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    let root = dir.path().join("repo");
+    let file = memory_file(&app, &root).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"not this key's notes, twelve bytes and more").unwrap();
+    let refused = remember(&app, &root, "a", "something new").unwrap_err();
+    assert!(refused.contains("couldn't be read"), "{refused}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"not this key's notes, twelve bytes and more");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(file.with_extension("json"), "not a list").unwrap();
+    assert!(remember(&app, &root, "a", "something new").is_err());
+    assert_eq!(std::fs::read_to_string(file.with_extension("json")).unwrap(), "not a list");
+    assert!(!file.exists());
 }
 
 

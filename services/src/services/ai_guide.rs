@@ -1,4 +1,4 @@
-//! The AI Guide (the header's button beside Search): help from AI wherever the person is. **Ask** answers a question
+//! The AI Guide (a tab of Tools): help from AI wherever the person is. **Ask** answers a question
 //! with the context of where they are (`ai_guide_ask`: the screen shown and its help, the open project's name, the
 //! project page shown, and the conversation so far, every known secret value masked). Screens that are set up from
 //! a project's files offer their own guided actions, each proposing what to add or change as a `Proposal` the person

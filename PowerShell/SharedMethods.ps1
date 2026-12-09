@@ -4,7 +4,10 @@ function UpdateProjectVersion {
         [string] $projectPath,
         [string] $version,
         [string] $rgxTargetXML,
-        [string] $newXML
+        [string] $newXML,
+        # How many matches to change, from the start: all of them unless given. Only the matches change, never other
+        # text that happens to read the same (a dependency at the app's own version).
+        [int] $count = -1
     )
 
     if (!(Test-Path -Path $projectPath)) {
@@ -12,19 +15,16 @@ function UpdateProjectVersion {
         return;
     }
     $content = Get-Content -Path $projectPath -Encoding UTF8 -Raw
-
-    $content -match $rgxTargetXML | ForEach-Object {
-        if ($_ -eq $False) { return; }
-        $old = $Matches[0];
-        Write-Host "Matches '$old'";
-        if ($old -eq $newXML) {
-            Write-Host "Already up to date - $projectPath - $old === $newXML" -ForegroundColor Cyan
-            return;
-        }
-        $newContent = ($content).replace($old, $newXML).Trim()
-        $newContent | Set-Content -Path $projectPath -Encoding UTF8
-        Write-Host "Updated - $projectPath" -ForegroundColor Green
+    $pattern = [regex]::new($rgxTargetXML)
+    if (-not $pattern.IsMatch($content)) { return; }
+    Write-Host "Matches '$($pattern.Match($content).Value)'";
+    $newContent = $pattern.Replace($content, $newXML.Replace('$', '$$'), $count)
+    if ($newContent -eq $content) {
+        Write-Host "Already up to date - $projectPath - $newXML" -ForegroundColor Cyan
+        return;
     }
+    $newContent.Trim() | Set-Content -Path $projectPath -Encoding UTF8
+    Write-Host "Updated - $projectPath" -ForegroundColor Green
 }
 
 function FilteredFileUpdate {

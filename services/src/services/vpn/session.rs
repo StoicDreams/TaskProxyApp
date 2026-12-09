@@ -27,6 +27,14 @@ const PUSH_AGAIN: Duration = Duration::from_secs(5);
 /// Pings and the silence that ends a session, unless the server pushes its own.
 const PING_EVERY: Duration = Duration::from_secs(10);
 const PING_RESTART: Duration = Duration::from_secs(120);
+/// The longest wait a pushed or configured number of seconds is taken as: the server and the profile can say any
+/// number, and a time that far past now can't be held (adding it panicked).
+const MOST_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
+
+/// `secs` seconds (a `ping`, `ping-restart` or `reneg-sec`), at most `MOST_SECONDS`.
+fn seconds(secs: u64) -> Duration {
+    Duration::from_secs(secs.min(MOST_SECONDS))
+}
 
 /// What the client needs from the profile and the person.
 #[derive(Clone)]
@@ -457,14 +465,14 @@ impl Client {
                 }
             }
             Some(pushed) => {
-                times.push(self.last_out + pushed.ping.map(Duration::from_secs).unwrap_or(PING_EVERY));
-                times.push(self.last_in + pushed.ping_restart.map(Duration::from_secs).unwrap_or(PING_RESTART));
+                times.push(self.last_out + pushed.ping.map(seconds).unwrap_or(PING_EVERY));
+                times.push(self.last_in + pushed.ping_restart.map(seconds).unwrap_or(PING_RESTART));
                 let renewing = self.keys.iter().any(|k| k.data.is_none());
                 if let Some(born) = self.keys.iter().find(|k| Some(k.id) == self.primary).map(|k| k.born)
                     && self.settings.reneg_sec > 0
                     && !renewing
                 {
-                    times.push(born + Duration::from_secs(self.settings.reneg_sec));
+                    times.push(born + seconds(self.settings.reneg_sec));
                 }
                 for key in self.keys.iter().filter(|k| k.data.is_none()) {
                     times.push(key.born + HAND_WINDOW);
@@ -494,18 +502,18 @@ impl Client {
                 }
             }
             Some(pushed) => {
-                let restart = pushed.ping_restart.map(Duration::from_secs).unwrap_or(PING_RESTART);
+                let restart = pushed.ping_restart.map(seconds).unwrap_or(PING_RESTART);
                 if now >= self.last_in + restart {
                     return self.end(String::from("The VPN server stopped answering, so the session ended."));
                 }
-                if now >= self.last_out + pushed.ping.map(Duration::from_secs).unwrap_or(PING_EVERY) {
+                if now >= self.last_out + pushed.ping.map(seconds).unwrap_or(PING_EVERY) {
                     self.send_data(&PING, now);
                 }
                 // Old keys go; a new key that took too long is given up
                 self.keys.retain(|k| k.retire_at.is_none_or(|at| now < at) && (k.data.is_some() || now < k.born + HAND_WINDOW));
                 let primary_born = self.keys.iter().find(|k| Some(k.id) == self.primary).map(|k| k.born);
                 let renewing = self.keys.iter().any(|k| k.data.is_none());
-                if self.settings.reneg_sec > 0 && !renewing && primary_born.is_some_and(|born| now >= born + Duration::from_secs(self.settings.reneg_sec)) {
+                if self.settings.reneg_sec > 0 && !renewing && primary_born.is_some_and(|born| now >= born + seconds(self.settings.reneg_sec)) {
                     self.renew(now);
                 }
             }
@@ -712,6 +720,23 @@ mod tests {
         client.message(0, "AUTH_FAILED,CRV1:R,E:state1:ZXJpaw==:Enter your code", now);
         assert!(matches!(&client.take_events()[..], [Event::Challenge(c)] if c.text == "Enter your code"));
         assert!(client.is_ended());
+    }
+
+    /// A server pushing a ping (or a profile a reneg-sec) larger than any time can be held is waited for as long as
+    /// can be, never a panic adding it to now.
+    #[test]
+    fn a_ping_or_renewal_too_long_to_wait_for_is_waited_for_as_long_as_can_be() {
+        let pki = pki("server");
+        let now = Instant::now();
+        let mut set = setup(&pki, false);
+        set.push = set.push.replace("ping 10,ping-restart 120", &format!("ping {0},ping-restart {0}", u64::MAX));
+        let mut server = Server::new(set);
+        let mut client = Client::new(settings(&pki, "right", u64::MAX), now).unwrap();
+        pump(&mut client, &mut server, now);
+        assert!(client.is_connected());
+        assert!(client.next_timeout().is_some());
+        client.tick(now + Duration::from_secs(1));
+        assert!(!client.is_ended());
     }
 
     #[test]

@@ -19,6 +19,8 @@ enum Incoming {
 
 /// The sync state one screen shows.
 pub struct SyncView {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -62,10 +64,16 @@ pub fn choice_label(choice: &Value, first: bool) -> String {
     format!("Keep {value} ({from})")
 }
 
+impl Drop for SyncView {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl SyncView {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> SyncView {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
                 // (Definitions changing add or remove rows; drafts and other values change nothing shown here)
@@ -74,9 +82,9 @@ impl SyncView {
                     i.push(Incoming::Changed);
                     wake();
                 }
-            });
-        }
-        SyncView { app, inbox, wake, status: None, asked: false, read_for: String::new(), note: None, confirm_remove: None, link_at: 0 }
+            })
+        };
+        SyncView { listener, app, inbox, wake, status: None, asked: false, read_for: String::new(), note: None, confirm_remove: None, link_at: 0 }
     }
 
     fn call(&self, name: &str, args: Value) {
@@ -405,5 +413,28 @@ mod tests {
         harness.click(fabric_ui::Role::Button, "Keep ghp***456 (Studio's)");
         until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Keep ghp***456 (Studio's)").is_none()).await;
         assert_eq!(taskproxy::shell_view::app_value(&app, "token"), json!("ghp_theirs_456"));
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_syncview_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::sync::SyncView::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "sync-changed", serde_json::json!({}));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "sync-changed", serde_json::json!({}));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

@@ -355,6 +355,8 @@ struct TreeKeyRow {
 }
 
 pub struct Files {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     /// HTML previews, in isolated web views.
     pub sites: crate::site_view::Sites,
     /// The sound or video file played (the Git Controller has one too).
@@ -450,6 +452,9 @@ pub struct Files {
     wrap_switched: Option<bool>,
     /// Completions to ask for once typing pauses: the file, and when.
     complete_after: Option<(String, Instant)>,
+    /// The script shown's parameters, for its path and its text's revision: read again only when either changes
+    /// (they were read from the whole text, copied, every frame).
+    script_params: Option<(String, u64, Vec<crate::script::Param>)>,
 }
 
 fn parent_of(path: &str) -> String {
@@ -463,6 +468,12 @@ fn join(dir: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{dir}/{name}")
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
     }
 }
 
@@ -595,7 +606,7 @@ impl Files {
                 }
             });
         }
-        {
+        let listener = {
             // A language server's errors and warnings, for the open project's files.
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
@@ -616,9 +627,10 @@ impl Files {
                     });
                 }
                 wake();
-            });
-        }
+            })
+        };
         Files {
+            listener,
             sites: crate::site_view::Sites::default(),
             media: media::Media::new(app.clone(), wake.clone()),
             app,
@@ -675,6 +687,7 @@ impl Files {
             unused_textures: Vec::new(),
             wrap_switched: None,
             complete_after: None,
+            script_params: None,
         }
     }
 
@@ -705,7 +718,6 @@ impl Files {
         });
     }
 
-    /// Wakes the window after `delay`, for a draft to keep or a search to run once typing pauses.
     /// Reads git's marks for the tree, from every repo in the project (as the web Files does).
     fn read_marks(&self) {
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
@@ -829,6 +841,7 @@ impl Files {
         }
     }
 
+    /// Wakes the window after `delay`, for a draft to keep or a search to run once typing pauses.
     fn wake_after(&self, delay: Duration) {
         let (inbox, wake) = (self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn(async move {
@@ -1923,8 +1936,9 @@ impl Files {
             self.save(at, false);
         }
         self.filter_when_due();
-        if self.filter_changed.is_some() {
-            self.wake_after(FILTER_DELAY);
+        // (A frame asked for when the filter's due, never a task a frame: each frame drawn meanwhile added another)
+        if let Some(changed) = self.filter_changed {
+            ui.ctx().request_repaint_after(FILTER_DELAY.saturating_sub(changed.elapsed()).as_secs_f64());
         }
         // The files beside the file, the splitter between them moved as the web one's
         let area = ui.max_rect();
@@ -2364,7 +2378,7 @@ impl Files {
             } else if let (Some(kind), Some(base)) = (preview::media_kind(&path), taskproxy::shell_view::file_server_base()) {
                 let html = preview::media_page(&preview::file_url(&base, &path), kind);
                 let height = ui.available_height().max(120.0);
-                self.sites.html_ui(ui, &format!("files:{path}"), &html, height, "previews");
+                self.sites.html_ui(ui, &format!("files:{path}"), html, height, "previews");
             } else {
                 ui.wrapped_label(&reason);
             }
@@ -2661,16 +2675,35 @@ impl Files {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a script's parameters were read from its text, on this thread.
+    static SCRIPT_PARAMS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Files {
+    /// Tab `at`'s script's parameters, read from its text only when the text (or the tab) changed since.
+    fn script_params(&mut self, at: usize) -> Vec<crate::script::Param> {
+        let Some(tab) = self.tabs.get(at) else { return Vec::new() };
+        let Some(editor) = tab.editor.as_ref() else { return Vec::new() };
+        let revision = editor.revision();
+        if let Some((path, kept, params)) = &self.script_params
+            && *path == tab.path
+            && *kept == revision
+        {
+            return params.clone();
+        }
+        #[cfg(test)]
+        SCRIPT_PARAMS_READ.with(|n| n.set(n.get() + 1));
+        let params = crate::script::params(&editor.text());
+        self.script_params = Some((tab.path.clone(), revision, params.clone()));
+        params
+    }
+
     /// A PowerShell script's tools: an input for each parameter, the command they give, and Run.
     fn script_ui(&mut self, ui: &mut Ui, at: usize) {
         let path = self.tabs[at].path.clone();
-        let text = self.tabs[at]
-            .editor
-            .as_ref()
-            .map(CodeEditor::text)
-            .unwrap_or_default();
-        let params = crate::script::params(&text);
+        let params = self.script_params(at);
         let mut values = self
             .params
             .get(&path)
@@ -2971,6 +3004,24 @@ mod tests {
         window_focused();
         harness.step();
         until(&files, &mut harness, |files| files.folders[""].iter().any(|e| e.name == "NOTES.md")).await;
+    }
+
+    /// While the name filter waits for typing to pause, each frame asks for one when it's due (a task a frame
+    /// waking the window piled up: every frame drawn meanwhile added another).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_name_filter_asks_for_a_frame_when_its_due() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        harness.step();
+        {
+            let mut files = files.borrow_mut();
+            files.filter = String::from("main");
+            files.filter_changed = Some(Instant::now());
+        }
+        for _ in 0..3 {
+            let after = harness.step().repaint_after;
+            assert!(after.is_some_and(|s| s <= FILTER_DELAY.as_secs_f64()), "{after:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3986,7 +4037,7 @@ mod tests {
         let requests = files.borrow_mut().sites.take().0;
         assert!(
             requests.iter().any(|r| r.key == "files:page.html"
-                && r.content == crate::site_view::Content::Html(String::from("<h1>Hi</h1>"))),
+                && r.content == crate::site_view::Content::Html(std::sync::Arc::from("<h1>Hi</h1>"))),
             "{requests:?}"
         );
         files.borrow_mut().open("clip.mp4");
@@ -4187,5 +4238,49 @@ mod tests {
             std::fs::read_to_string(dir.path().join("repo/src/main.rs")).unwrap(),
             "fn main() {\n    println!(\"hi\");\n}\n"
         );
+    }
+
+    /// A script's parameters are read from its text once, and again only once it's edited (its whole text was copied
+    /// and read every frame the script showed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scripts_parameters_are_read_only_when_its_text_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let files = std::rc::Rc::new(std::cell::RefCell::new(Files::new(app, Arc::new(|| {}))));
+        files.borrow_mut().open_tab_for_test("run.ps1", "param([string]$Name)\nWrite-Host $Name\n");
+        let drawn = files.clone();
+        let before = SCRIPT_PARAMS_READ.with(|n| n.get());
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().script_ui(ui, 0));
+        harness.set_size(vec2(1100.0, 400.0));
+        harness.steps(5);
+        assert_eq!(SCRIPT_PARAMS_READ.with(|n| n.get()) - before, 1, "read once for five frames");
+        assert!(harness.query(Role::TextInput, "Name").is_some(), "{}", harness.tree().dump());
+        files.borrow_mut().tabs[0].editor.as_mut().unwrap().set_text("param([string]$Name, [switch]$Fast)\nWrite-Host $Name\n");
+        harness.steps(3);
+        assert_eq!(SCRIPT_PARAMS_READ.with(|n| n.get()) - before, 2, "read again once edited");
+        assert!(harness.query(Role::CheckBox, "Fast").is_some(), "{}", harness.tree().dump());
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_files_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::files::Files::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "lsp-diagnostics", serde_json::json!({ "root": "/project", "path": "a.rs", "diagnostics": [] }));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "lsp-diagnostics", serde_json::json!({ "root": "/project", "path": "a.rs", "diagnostics": [] }));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

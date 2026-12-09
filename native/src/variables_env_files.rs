@@ -11,12 +11,15 @@ use std::sync::{Arc, Mutex};
 
 /// A `.env` file read to import: its path and text, or why not, once it's read.
 type Read = Arc<Mutex<Option<Result<(String, String), String>>>>;
+/// The `.env` files found, with the project (its path) they were looked for in, once they're found.
+type Found = Arc<Mutex<Option<(String, Vec<String>)>>>;
 
 /// What's read for Manage's `.env` parts: the project's `.env` files, and a file read to import.
 #[derive(Default)]
 pub struct EnvFiles {
-    pub files: Arc<Mutex<Option<Vec<String>>>>,
-    asked: bool,
+    pub files: Found,
+    /// The project they were last asked for: another opened since asks again.
+    asked_for: Option<String>,
     pub chosen: usize,
     pub into: usize,
     /// A file read to import: its path and text, or why not.
@@ -41,13 +44,38 @@ pub fn parse_env(text: &str) -> Vec<(String, String)> {
         }
         let value = value.trim();
         let value = if let Some(inner) = value.strip_prefix('"').and_then(|v| v.rfind('"').map(|end| &v[..end])) {
-            inner.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
+            unescape(inner)
         } else if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.rfind('\'').map(|end| &v[..end])) {
             inner.to_string()
         } else {
             value.split(" #").next().unwrap_or_default().trim().to_string()
         };
         out.push((key.to_string(), value));
+    }
+    out
+}
+
+/// A double-quoted value's escapes read in one pass, left to right: `\n` a line break, `\"` a quote, `\\` a
+/// backslash, any other backslash kept as written. (One replace after another read `\\n`, a backslash and an n, as a
+/// line break, so a Windows path such as `C:\new` came back broken.)
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
     }
     out
 }
@@ -136,8 +164,12 @@ impl Variables {
                 Err(err) => self.note = Some((format!("The file couldn't be read: {err}"), fabric_ui::Variant::Error)),
             }
         }
-        if !self.env_files.asked {
-            self.env_files.asked = true;
+        // (Asked again for each project opened: the files listed were the first project's, and imported from the one
+        // open by their paths)
+        let project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        if self.env_files.asked_for.as_deref() != Some(project.as_str()) {
+            self.env_files.asked_for = Some(project.clone());
+            self.env_files.chosen = 0;
             let (app, files, wake) = (self.app.clone(), self.env_files.files.clone(), self.wake.clone());
             crate::ui::spawn_command(false, async move {
                 let found = match taskproxy::commands::Args::new(json!({ "filter": ".env*", "display": "" })) {
@@ -146,12 +178,12 @@ impl Variables {
                 };
                 let list: Vec<String> = found.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|i| i["value"].as_str().or(i["id"].as_str()).or(i.as_str()).map(|p| p.replace('\\', "/"))).collect();
                 if let Ok(mut files) = files.lock() {
-                    *files = Some(list);
+                    *files = Some((project, list));
                 }
                 wake();
             });
         }
-        let files = self.env_files.files.lock().ok().and_then(|f| f.clone());
+        let files = self.env_files.files.lock().ok().and_then(|f| f.clone()).filter(|(read_for, _)| self.env_files.asked_for.as_deref() == Some(read_for.as_str())).map(|(_, list)| list);
         ui.horizontal_wrapped(|ui| {
             match &files {
                 None => {
@@ -308,6 +340,50 @@ mod tests {
         ]);
         assert_eq!(parse_env(&write_env(&rows)), rows);
         assert!(looks_secret("DB_PASSWORD") && looks_secret("stripeApiKey") && !looks_secret("API_URL"));
+    }
+
+    /// A value with a backslash before an n (a Windows path) is written and read back as it was: it came back with a
+    /// line break in it.
+    #[test]
+    fn a_backslash_before_an_n_is_read_back_as_written() {
+        let rows = vec![(String::from("HOME_DIR"), String::from("C:\\new\\tools")), (String::from("MIXED"), String::from("a\\\"b\nc\\"))];
+        assert_eq!(parse_env(&write_env(&rows)), rows);
+        assert_eq!(parse_env("RAW=\"C:\\temp\""), vec![(String::from("RAW"), String::from("C:\\temp"))], "an escape it doesn't know is kept");
+    }
+
+    /// The `.env` files offered are the open project's: they were looked for once, so another project opened since
+    /// offered the first one's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_env_files_offered_are_the_open_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let open = |name: &'static str| {
+            let app = app.clone();
+            let root = dir.path().join(name);
+            async move {
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join(format!(".env.{name}")), "A=1\n").unwrap();
+                let path = root.to_string_lossy().replace('\\', "/");
+                let args = taskproxy::commands::Args::new(json!({ "project": { "name": name, "path": path } })).unwrap();
+                taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+            }
+        };
+        open("first").await;
+        let shown = Arc::new(Mutex::new(Variables::new(app.clone(), Arc::new(|| {}))));
+        let drawn = shown.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.lock().unwrap().env_files_ui(ui));
+        harness.set_size(fabric_ui::vec2(900.0, 600.0)).step();
+        let offered = |harness: &mut fabric_ui::Harness<'_>, file: &str| {
+            let started = std::time::Instant::now();
+            while harness.query(fabric_ui::Role::ComboBox, ".env file").is_none_or(|c| !c.value.as_deref().unwrap_or_default().contains(file)) {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "{file} offered: {}", harness.tree().dump());
+                harness.step();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        offered(&mut harness, ".env.first");
+        open("second").await;
+        offered(&mut harness, ".env.second");
     }
 
     #[test]

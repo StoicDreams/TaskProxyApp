@@ -29,6 +29,8 @@ pub struct AiState {
     pub job: Option<AiJob>,
     /// The project is being asked to be trusted, for a provider that runs in its folder; then write.
     pub trust: Option<usize>,
+    /// The page whose segment is written once the project is trusted (another page shown by then is left alone).
+    pub trusting: Option<String>,
     /// What the last request did, by its segment.
     pub note: Option<(usize, String, &'static str)>,
     /// Instructions for AI, for the page bar's row and each segment's.
@@ -94,7 +96,8 @@ impl Pages {
 
     /// Sends segment `at` with what was asked.
     pub fn write_with_ai(&mut self, at: usize) {
-        let Some(l) = self.loaded.as_ref() else { return };
+        // (A segment gone meanwhile, as after trusting the project or opening another page, is left alone)
+        let Some(l) = self.loaded.as_ref().filter(|l| at < l.now.segments.len()) else { return };
         let asked = self.ai.asked.trim().to_string();
         if asked.is_empty() {
             self.ai.note = Some((at, String::from("Say what to write first."), "warning"));
@@ -137,6 +140,7 @@ impl Pages {
     /// Trusts the project (`app-trusted-projects`), then writes once that's saved.
     fn trust_and_write(&mut self, at: usize) {
         self.ai.trust = None;
+        self.ai.trusting = self.loaded.as_ref().map(|l| l.id.clone());
         let Some(project) = taskproxy::shell_view::open_project(&self.app) else { return };
         let mut trusted: Vec<Value> = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects").as_array().cloned().unwrap_or_default();
         if !trusted.iter().any(|k| k.as_str() == Some(project.path.as_str())) {
@@ -181,6 +185,11 @@ impl Pages {
     }
 
     pub(super) fn trusted_then_write(&mut self, at: usize) {
+        // (Only into the page it was asked on: segment `at` of another is another part)
+        let asked_on = self.ai.trusting.take();
+        if asked_on.is_none() || asked_on != self.loaded.as_ref().map(|l| l.id.clone()) {
+            return;
+        }
         self.write_with_ai(at);
     }
 
@@ -272,5 +281,34 @@ mod tests {
         assert_eq!(draft_segment("## Old", "\n## New title\nmore"), Ok(String::from("## New title")));
         assert!(draft_segment("Old", "  ").is_err());
         assert!(draft_segment("Old", "a\n<!-- segment -->\nb").is_err());
+    }
+
+    /// Writing a segment that's gone (the project trusted after another page with fewer segments opened) panicked.
+    #[tokio::test]
+    async fn writing_a_segment_no_longer_on_the_page_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut pages = Pages::new(app, std::sync::Arc::new(|| {}));
+        pages.show_for_test(vec![String::from("Only one")], vec![String::from("Only one")]);
+        pages.ai.asked = String::from("Say more");
+        pages.ai.trusting = Some(String::from("p"));
+        pages.trusted_then_write(3);
+        assert!(pages.ai.job.is_none());
+    }
+
+    /// The project trusted after another page opened: the segment of that page at the same place was written with
+    /// what was asked on the first.
+    #[tokio::test]
+    async fn trusting_the_project_writes_only_into_the_page_it_was_asked_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut pages = Pages::new(app, std::sync::Arc::new(|| {}));
+        pages.show_for_test(vec![String::from("Another page's part")], vec![String::from("Another page's part")]);
+        pages.ai.asked = String::from("Say more");
+        pages.ai.models = Some(Vec::new());
+        pages.ai.trusting = Some(String::from("the page asked on"));
+        pages.trusted_then_write(0);
+        assert!(pages.ai.note.is_none(), "nothing asked of this page: {:?}", pages.ai.note);
+        assert!(pages.ai.trusting.is_none());
     }
 }

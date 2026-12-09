@@ -470,7 +470,7 @@ pub fn logs_save_formats(app: &AppCtx, formats: Vec<LogFormat>) -> Result<(), St
     }
     let root = logs::root(app)?;
     let text = serde_json::to_string_pretty(&Formats { formats }).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_atomic(&root.join(FORMATS_FILE), text.as_bytes()).map_err(|err| format!("{FORMATS_FILE} can't be saved: {err}"))
+    crate::common::write_in_project(&root, &root.join(FORMATS_FILE), text.as_bytes()).map_err(|err| format!("{FORMATS_FILE} can't be saved: {err}"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -503,7 +503,8 @@ pub fn logs_save_reports(app: &AppCtx, reports: Reports) -> Result<(), String> {
         return Err(String::from("Each report needs a name."));
     }
     let text = serde_json::to_string_pretty(&reports).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_atomic(&logs::root(app)?.join(REPORTS_FILE), text.as_bytes()).map_err(|err| format!("{REPORTS_FILE} can't be saved: {err}"))
+    let root = logs::root(app)?;
+    crate::common::write_in_project(&root, &root.join(REPORTS_FILE), text.as_bytes()).map_err(|err| format!("{REPORTS_FILE} can't be saved: {err}"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -566,6 +567,9 @@ pub struct LogIndexState {
     root: Mutex<String>,
     sources: Mutex<HashMap<String, Arc<SourceIndex>>>,
     offset_ms: Arc<AtomicI64>,
+    /// The last run started on each index's files, by its entries file, whichever project or placeholder has
+    /// replaced it in `sources` since: a run started on the same files waits for it to end.
+    running: Mutex<HashMap<PathBuf, Arc<SourceIndex>>>,
 }
 
 /// Where the open project's index is kept.
@@ -643,7 +647,16 @@ pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
         if let Some(old) = sources.insert(source.id.clone(), index.clone()) {
             old.stop.store(true, Ordering::Relaxed);
         }
+        // (A run on the same files may be mid-read, though another took its place since (a source that couldn't be
+        // read, another project opened): this one waits for it to end, so the two never write the same files)
+        let entries_file = dir.join(format!("{}.jsonl", file_of(&source.id)));
+        let previous = {
+            let mut running = state.running.lock().unwrap_or_else(|e| e.into_inner());
+            running.retain(|_, run| !run.ended.load(Ordering::Relaxed));
+            running.insert(entries_file.clone(), index.clone())
+        };
         let run = Run {
+            previous,
             app: app.clone(),
             index,
             reader,
@@ -651,7 +664,7 @@ pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
             root: root.clone(),
             home: home.clone(),
             within: within.clone(),
-            entries_file: dir.join(format!("{}.jsonl", file_of(&source.id))),
+            entries_file,
             state_file: dir.join(format!("{}.state.json", file_of(&source.id))),
             config,
             offset_ms: state.offset_ms.clone(),
@@ -689,12 +702,14 @@ struct Parser {
     pending: String,
     pending_from: u64,
     partial: Vec<u8>,
+    /// A line longer than `MOST_ENTRY` was cut: the rest of it is let go, up to its end.
+    cutting: bool,
     grew: Instant,
 }
 
 impl Default for Parser {
     fn default() -> Self {
-        Parser { pending: String::new(), pending_from: 0, partial: Vec::new(), grew: Instant::now() }
+        Parser { pending: String::new(), pending_from: 0, partial: Vec::new(), cutting: false, grew: Instant::now() }
     }
 }
 
@@ -712,6 +727,8 @@ struct Run {
     state_file: PathBuf,
     config: String,
     offset_ms: Arc<AtomicI64>,
+    /// The run of the same source it replaced, which it waits for to end.
+    previous: Option<Arc<SourceIndex>>,
 }
 
 impl Drop for Run {
@@ -724,6 +741,24 @@ impl Run {
     /// Stopped, or its project is no longer the one open.
     fn stopped(&self) -> bool {
         self.index.stop.load(Ordering::Relaxed) || logs::root(&self.app).ok().as_ref() != Some(&self.root)
+    }
+
+    /// Waits for the run this one replaced to end (its last batch kept), so the two never write the index's files at
+    /// once; false when this one is stopped first.
+    fn waited(&self) -> bool {
+        if let Some(previous) = &self.previous
+            && !previous.ended.load(Ordering::Relaxed)
+        {
+            self.index.set_status("Waiting for the last read to stop…");
+            while !previous.ended.load(Ordering::Relaxed) {
+                if self.stopped() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.index.set_status("Starting…");
+        }
+        !self.stopped()
     }
 
     /// The source's state and entries kept from before, unless it was read another way.
@@ -811,7 +846,27 @@ impl Run {
     fn take(&self, parser: &mut Parser, names: &mut HashMap<String, Arc<str>>, from: u64, bytes: &[u8], out: &mut Vec<Entry>) {
         let mut at = from - parser.partial.len() as u64;
         parser.partial.extend_from_slice(bytes);
-        while let Some(end) = parser.partial.iter().position(|b| *b == b'\n') {
+        loop {
+            let newline = parser.partial.iter().position(|b| *b == b'\n');
+            if parser.cutting {
+                // (The rest of a line too long to keep, let go: a file writing no line ends never fills memory)
+                let end = newline.map_or(parser.partial.len(), |end| end + 1);
+                parser.partial.drain(..end);
+                at += end as u64;
+                parser.cutting = newline.is_none();
+                if parser.cutting {
+                    break;
+                }
+                continue;
+            }
+            let end = match newline {
+                Some(end) => end,
+                None if parser.partial.len() > MOST_ENTRY => {
+                    parser.cutting = true;
+                    parser.partial.len() - 1
+                }
+                None => break,
+            };
             let raw: Vec<u8> = parser.partial.drain(..=end).collect();
             let line = String::from_utf8_lossy(&raw);
             let line = line.trim_end_matches(['\r', '\n']);
@@ -853,6 +908,9 @@ impl Run {
 
     /// Indexes a file or a folder's every matching file of this computer, until stopped.
     fn local(self) {
+        if !self.waited() {
+            return;
+        }
         let mut state = self.load();
         let path = logs::local_path(&self.root, self.home.as_deref(), &self.source.path);
         let mut parsers: HashMap<String, (Parser, u64)> = HashMap::new();
@@ -910,7 +968,7 @@ impl Run {
             self.keep(out, changed.then_some(&state));
             let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);
             if !files.is_empty() {
-                self.index.set_status(format!("{} {} entries{}.", if busy { "Reading:" } else { "Up to date:" }, thousands(count as u64), if files.len() > 1 { format!(" from {} files", files.len()) } else { String::new() }));
+                self.index.set_status(format!("{} {} entries{}.", if busy { "Reading:" } else { "Up to date:" }, crate::common::thousands(count as u64), if files.len() > 1 { format!(" from {} files", files.len()) } else { String::new() }));
             }
             if !busy {
                 std::thread::sleep(EVERY);
@@ -920,6 +978,9 @@ impl Run {
 
     /// Indexes a plugin's log: from the cursor kept, its new lines every `PLUGIN_EVERY`, until stopped.
     fn plugin(self) {
+        if !self.waited() {
+            return;
+        }
         let mut state = self.load();
         let key = format!("plugin:{}:{}", self.source.plugin, self.source.path);
         let mut cursor = state.files.get(&key).map(|f| f.head.clone()).unwrap_or_default();
@@ -946,7 +1007,7 @@ impl Run {
                     }
                     self.keep(out, changed.then_some(&state));
                     let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);
-                    self.index.set_status(format!("Up to date: {} entries from {} through {}.", thousands(count as u64), self.source.path, self.source.plugin));
+                    self.index.set_status(format!("Up to date: {} entries from {} through {}.", crate::common::thousands(count as u64), self.source.path, self.source.plugin));
                 }
                 Err(err) => self.index.set_status(format!("{} couldn't be read: {err}", self.source.path)),
             }
@@ -959,6 +1020,9 @@ impl Run {
 
     /// Indexes a server's file through ssh (`tail -c +N -F`, from where it was left), until stopped or ssh ends.
     fn ssh(self, os: &dyn crate::os::Os) {
+        if !self.waited() {
+            return;
+        }
         let mut state = self.load();
         let key = format!("ssh:{}", self.source.path);
         let from = state.files.get(&key).map(|f| f.offset).unwrap_or(0);
@@ -1041,7 +1105,7 @@ impl Run {
                 self.keep(out, changed.then_some(&state));
                 if changed {
                     let count = self.index.entries.read().map(|e| e.len()).unwrap_or(0);
-                    self.index.set_status(format!("Up to date: {} entries from {} on {}.", thousands(count as u64), self.source.path, self.source.host));
+                    self.index.set_status(format!("Up to date: {} entries from {} on {}.", crate::common::thousands(count as u64), self.source.path, self.source.host));
                 }
                 if self.stopped() || ended {
                     break;
@@ -1055,19 +1119,6 @@ impl Run {
             self.index.set_status(if said.is_empty() { String::from("ssh ended.") } else { format!("ssh ended: {said}") });
         }
     }
-}
-
-/// A count with thousands apart: 1,234,567.
-pub fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// The hash of `file`'s first `len` bytes (none when it's shorter).
@@ -1153,7 +1204,7 @@ fn terms(search: &str) -> Vec<Term> {
 
 fn holds(haystack: &str, needle: &str) -> bool {
     if haystack.is_ascii() && needle.is_ascii() {
-        haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes())) || needle.is_empty()
+        needle.is_empty() || haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
     } else {
         haystack.to_lowercase().contains(needle)
     }
@@ -1172,6 +1223,8 @@ fn found(term: &Term, e: &Entry) -> bool {
 
 /// The start of the hour, day, week (Monday) or month `t` is in, and its name.
 pub fn bucket_of(t: i64, bucket: &str) -> Option<(i64, String)> {
+    #[cfg(test)]
+    BUCKETS_MADE.with(|made| made.set(made.get() + 1));
     let at = chrono::DateTime::from_timestamp_millis(t)?.naive_utc();
     let start = match bucket {
         "hour" => at.date().and_hms_opt(at.hour(), 0, 0)?,
@@ -1189,20 +1242,26 @@ pub fn bucket_of(t: i64, bucket: &str) -> Option<(i64, String)> {
     Some((start.and_utc().timestamp_millis(), name))
 }
 
-/// The start of the bucket after the one starting at `t`.
-fn next_bucket(t: i64, bucket: &str) -> Option<i64> {
-    let at = chrono::DateTime::from_timestamp_millis(t)?.naive_utc();
-    let next = match bucket {
-        "hour" => at + chrono::Duration::hours(1),
-        "day" => at + chrono::Duration::days(1),
-        "week" => at + chrono::Duration::days(7),
-        "month" => {
-            let (y, m) = if at.month() == 12 { (at.year() + 1, 1) } else { (at.year(), at.month() + 1) };
-            NaiveDate::from_ymd_opt(y, m, 1)?.and_hms_opt(0, 0, 0)?
+#[cfg(test)]
+thread_local! {
+    static BUCKETS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The buckets from the one `first` is in to the one `last` is in, the newest `MOST_BUCKETS` of them, oldest first:
+/// counted back from the last, so entries years apart never make a bucket for every hour between.
+fn bucket_starts(first: i64, last: i64, bucket: &str) -> Vec<(i64, String)> {
+    let Some((oldest, _)) = bucket_of(first, bucket) else { return Vec::new() };
+    let mut starts: Vec<(i64, String)> = Vec::new();
+    let mut at = bucket_of(last, bucket);
+    while let Some((start, name)) = at {
+        if start < oldest || starts.len() == MOST_BUCKETS {
+            break;
         }
-        _ => return None,
-    };
-    Some(next.and_utc().timestamp_millis())
+        starts.push((start, name));
+        at = start.checked_sub(1).and_then(|before| bucket_of(before, bucket));
+    }
+    starts.reverse();
+    starts
 }
 
 /// The indexes a query reads.
@@ -1224,7 +1283,7 @@ fn each_found(app: &AppCtx, query: &Query, mut each: impl FnMut(&str, &Entry)) -
     let now = chrono::Utc::now().timestamp_millis() + app.state::<LogIndexState>().offset_ms.load(Ordering::Relaxed);
     let to = query.to.unwrap_or(i64::MAX);
     let from = match query.minutes {
-        Some(m) => query.from.unwrap_or(i64::MIN).max(query.to.unwrap_or(now) - m as i64 * 60_000),
+        Some(m) => query.from.unwrap_or(i64::MIN).max(query.to.unwrap_or(now).saturating_sub(i64::try_from(m).unwrap_or(i64::MAX).saturating_mul(60_000))),
         None => query.from.unwrap_or(i64::MIN),
     };
     for (id, index) in chosen(app, query)? {
@@ -1322,18 +1381,7 @@ pub fn logs_query(app: &AppCtx, query: Query) -> Result<Value, String> {
     if over_time && !times.is_empty() {
         let first = times.iter().map(|t| t.0).min().unwrap_or(0);
         let last = times.iter().map(|t| t.0).max().unwrap_or(0);
-        let mut starts: Vec<(i64, String)> = Vec::new();
-        let mut at = bucket_of(first, &query.bucket);
-        while let Some((start, name)) = at {
-            if start > last {
-                break;
-            }
-            starts.push((start, name));
-            at = next_bucket(start, &query.bucket).and_then(|n| bucket_of(n, &query.bucket));
-        }
-        if starts.len() > MOST_BUCKETS {
-            starts.drain(..starts.len() - MOST_BUCKETS);
-        }
+        let starts = bucket_starts(first, last, &query.bucket);
         let mut counts = vec![vec![0u64; series.len()]; starts.len()];
         for (t, key) in &times {
             let i = starts.partition_point(|s| s.0 <= *t);
@@ -1461,6 +1509,147 @@ mod tests {
         entry["fields"].as_array()?.iter().find(|p| p[0] == name).and_then(|p| p[1].as_str())
     }
 
+    /// Entries years apart counted by the hour make only the newest `MOST_BUCKETS` buckets, never one for every hour
+    /// between.
+    #[test]
+    fn buckets_years_apart_are_only_the_newest() {
+        let first = time_from("2001-01-01 00:00:00", "").unwrap();
+        let last = time_from("2026-12-09 15:42:00", "").unwrap();
+        BUCKETS_MADE.with(|made| made.set(0));
+        let starts = bucket_starts(first, last, "hour");
+        assert!(BUCKETS_MADE.with(|made| made.get()) <= MOST_BUCKETS + 2, "made {}", BUCKETS_MADE.with(|made| made.get()));
+        assert_eq!(starts.len(), MOST_BUCKETS);
+        assert_eq!(starts.last().unwrap().1, "Dec 9 15:00", "the newest last");
+        assert!(starts.windows(2).all(|w| w[0].0 < w[1].0), "oldest first");
+        assert_eq!(bucket_starts(last, last, "day").len(), 1);
+    }
+
+    /// A search over more minutes than there are never panics.
+    #[test]
+    fn a_search_over_any_number_of_minutes_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        for minutes in [u64::MAX, u64::MAX / 2, i64::MAX as u64] {
+            let got = logs_query(&app, Query { minutes: Some(minutes), to: Some(-1_000), ..Default::default() }).unwrap();
+            assert_eq!(got["total"], 0);
+        }
+    }
+
+    /// A run of `source` in `app`'s open project, not started.
+    fn run_of(app: &AppCtx, source: LogSource) -> Run {
+        let root = logs::root(app).unwrap();
+        let dir = index_dir(app, &root).unwrap();
+        Run {
+            app: app.clone(),
+            index: Arc::new(SourceIndex::default()),
+            reader: reader("plain"),
+            root,
+            home: None,
+            within: None,
+            entries_file: dir.join(format!("{}.jsonl", file_of(&source.id))),
+            state_file: dir.join(format!("{}.state.json", file_of(&source.id))),
+            source,
+            config: String::new(),
+            offset_ms: Arc::new(AtomicI64::new(0)),
+            previous: None,
+        }
+    }
+
+    /// A line with no end is taken cut at `MOST_ENTRY`, the rest of it let go up to its end: what's kept of it never
+    /// grows with it, and the lines after are read as ever.
+    #[test]
+    fn a_line_with_no_end_never_fills_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let run = run_of(&app, LogSource { id: String::from("app"), ..Default::default() });
+        let (mut parser, mut names, mut out) = (Parser::default(), HashMap::new(), Vec::new());
+        let chunk = vec![b'x'; 8 * 1024];
+        let mut read = 0u64;
+        for _ in 0..40 {
+            run.take(&mut parser, &mut names, read, &chunk, &mut out);
+            read += chunk.len() as u64;
+            assert!(parser.partial.len() <= MOST_ENTRY + chunk.len(), "kept {}", parser.partial.len());
+        }
+        let tail = b"end\nnext line\n";
+        run.take(&mut parser, &mut names, read, tail, &mut out);
+        read += tail.len() as u64;
+        run.flush(&mut parser, &mut names, &mut out, true);
+        let texts: Vec<&str> = out.iter().map(|e| &*e.text).collect();
+        assert_eq!(texts.len(), 2, "{:?}", texts.iter().map(|t| t.len()).collect::<Vec<_>>());
+        assert!(texts[0].starts_with("xxx") && texts[0].len() <= MOST_ENTRY + '…'.len_utf8(), "the long line, cut");
+        assert_eq!(texts[1], "next line");
+        assert_eq!(Run::kept(&parser, read), read, "all of it taken");
+    }
+
+    /// A run started on a source's files waits for the last run on them to end, though another has taken that one's
+    /// place since (a source that couldn't be read for a while): the two never write the same files at once.
+    #[test]
+    fn a_run_waits_for_the_last_one_on_its_files_after_a_source_that_couldnt_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = logs::root(&app).unwrap();
+        std::fs::write(root.join("app.log"), "one line\n").unwrap();
+        let source = LogSource { id: String::from("app"), name: String::from("App"), kind: SourceKind::File, path: String::from("app.log"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        let state = app.state::<LogIndexState>();
+        *state.root.lock().unwrap() = root.to_string_lossy().to_string();
+        // The run before, still going, already replaced by a source that couldn't be read (no config, no run)
+        let previous = Arc::new(SourceIndex { name: String::from("App"), config: String::from("read before"), ..Default::default() });
+        previous.stop.store(true, Ordering::Relaxed);
+        let entries_file = index_dir(&app, &root).unwrap().join("app.jsonl");
+        state.running.lock().unwrap().insert(entries_file.clone(), previous.clone());
+        state.sources.lock().unwrap().insert(String::from("app"), Arc::new(SourceIndex { name: String::from("App"), ..Default::default() }));
+        logs_index(&app, 0).unwrap();
+        let index = state.sources.lock().unwrap().get("app").cloned().unwrap();
+        let started = Instant::now();
+        while *index.status.lock().unwrap() != "Waiting for the last read to stop…" {
+            assert!(started.elapsed() < Duration::from_secs(10), "never waited: {}", index.status.lock().unwrap());
+            std::thread::yield_now();
+        }
+        assert!(!entries_file.exists(), "nothing written while it waits");
+        previous.ended.store(true, Ordering::Relaxed);
+        assert_eq!(answer_until(&app, &Query::default(), |g| g["total"] == 1)["total"], 1);
+        index.stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn an_empty_needle_is_held_by_anything() {
+        assert!(holds("abc", ""));
+        assert!(holds("", ""));
+        assert!(holds("aBc", "b") && !holds("abc", "d"));
+    }
+
+    /// A source read again (its format or trust changed) waits for the run it replaces to end before reading or
+    /// writing anything, so the two never write its index's files at once.
+    #[test]
+    fn a_run_read_again_waits_for_the_one_it_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = logs::root(&app).unwrap();
+        std::fs::write(root.join("app.log"), "one line\n").unwrap();
+        let source = LogSource { id: String::from("app"), name: String::from("App"), kind: SourceKind::File, path: String::from("app.log"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        // A run of the source as it was read before, still going
+        let state = app.state::<LogIndexState>();
+        *state.root.lock().unwrap() = root.to_string_lossy().to_string();
+        let previous = Arc::new(SourceIndex { name: String::from("App"), config: String::from("read before"), ..Default::default() });
+        state.sources.lock().unwrap().insert(String::from("app"), previous.clone());
+        state.running.lock().unwrap().insert(index_dir(&app, &root).unwrap().join("app.jsonl"), previous.clone());
+        logs_index(&app, 0).unwrap();
+        assert!(previous.stop.load(Ordering::Relaxed));
+        let index = state.sources.lock().unwrap().get("app").cloned().unwrap();
+        let started = Instant::now();
+        while *index.status.lock().unwrap() != "Waiting for the last read to stop…" {
+            assert!(started.elapsed() < Duration::from_secs(10), "never waited: {}", index.status.lock().unwrap());
+            std::thread::yield_now();
+        }
+        assert!(!index_dir(&app, &root).unwrap().join("app.jsonl").exists(), "nothing written while it waits");
+        previous.ended.store(true, Ordering::Relaxed);
+        let all = Query::default();
+        assert_eq!(answer_until(&app, &all, |g| g["total"] == 1)["total"], 1);
+        index.stop.store(true, Ordering::Relaxed);
+    }
+
     /// An entry names the parts whose logs search finds it, every term of it; a part with no search finds none.
     #[test]
     fn an_entry_names_the_parts_whose_search_finds_it() {
@@ -1561,7 +1750,8 @@ mod tests {
         assert_eq!(bucket_of(t, "week").unwrap().0, time_from("2026-12-07 00:00:00", "").unwrap(), "weeks start on Monday");
         assert_eq!(bucket_of(t, "hour").unwrap().1, "Dec 9 15:00");
         let dec = bucket_of(t, "month").unwrap().0;
-        assert_eq!(next_bucket(dec, "month"), time_from("2027-01-01 00:00:00", ""));
+        let months: Vec<i64> = bucket_starts(dec, time_from("2027-01-05 00:00:00", "").unwrap(), "month").into_iter().map(|s| s.0).collect();
+        assert_eq!(months, vec![dec, time_from("2027-01-01 00:00:00", "").unwrap()]);
     }
 
     #[test]

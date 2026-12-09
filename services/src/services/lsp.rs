@@ -1312,11 +1312,7 @@ async fn server_for(
         },
         move || {
             // Said once, and only for a server that was running, not one that was asked to stop.
-            let removed = SERVERS
-                .lock()
-                .ok()
-                .and_then(|mut servers| servers.remove(&end_key));
-            if removed.is_some() {
+            if forget_ended(&end_key) {
                 crate::events::send(
                     &end_app,
                     "lsp-status",
@@ -1362,6 +1358,26 @@ async fn server_for(
         servers.insert(key(root, &pack.id), server.clone());
     }
     Ok(server)
+}
+
+/// Forgets the server kept under `key` once its connection has ended, saying whether one was, and waits for its
+/// process in the background (stopping it if it's still there), so none is left behind. A server started again under
+/// the same key after the one ending was asked to stop is still running, so it's kept: forgetting it would leave its
+/// process running with nothing to stop it.
+fn forget_ended(key: &(String, String)) -> bool {
+    let ended = {
+        let Ok(mut servers) = SERVERS.lock() else {
+            return false;
+        };
+        if !servers.get(key).is_some_and(|server| !server.connection.is_alive()) {
+            return false;
+        }
+        servers.remove(key)
+    };
+    if let Some(server) = ended {
+        crate::app::spawn(async move { server.stop().await });
+    }
+    true
 }
 
 /// Text ending in a full stop, to put another sentence after.
@@ -1775,6 +1791,78 @@ mod tests {
                 return message;
             }
         }
+    }
+
+    /// A server kept under `key`, its connection reading `reader`.
+    fn kept_server(key: &(String, String), reader: impl Read + Send + 'static) -> Arc<Server> {
+        let connection = Connection::start(reader, std::io::sink(), Value::Null, Value::Null, |_, _| {}, || {});
+        let server = Arc::new(Server {
+            pack_id: key.1.clone(),
+            name: key.1.clone(),
+            root: PathBuf::from(&key.0),
+            connection,
+            capabilities: Value::Null,
+            docs: Mutex::new(HashMap::new()),
+            child: Mutex::new(None),
+        });
+        SERVERS.lock().unwrap().insert(key.clone(), server.clone());
+        server
+    }
+
+    /// A process that says when it's been waited for.
+    struct Waited(Arc<AtomicBool>);
+
+    impl crate::os::BlockingProcess for Waited {
+        fn id(&self) -> Option<u32> {
+            None
+        }
+        fn wait(&mut self) -> io::Result<crate::os::Exit> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(crate::os::Exit { code: Some(0) })
+        }
+        fn try_wait(&mut self) -> io::Result<Option<crate::os::Exit>> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(Some(crate::os::Exit { code: Some(0) }))
+        }
+        fn kill(&mut self) {}
+    }
+
+    /// A server that ends by itself is forgotten and its process waited for, never left behind.
+    #[test]
+    fn a_server_that_ends_by_itself_has_its_process_waited_for() {
+        let key = (String::from("/reaped-project"), String::from("reaped"));
+        let server = kept_server(&key, Cursor::new(Vec::new()));
+        let waited = Arc::new(AtomicBool::new(false));
+        *server.child.lock().unwrap() = Some(Box::new(Waited(waited.clone())));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while server.connection.is_alive() {
+            assert!(std::time::Instant::now() < deadline, "the connection never ended");
+            std::thread::yield_now();
+        }
+        assert!(forget_ended(&key));
+        while !waited.load(Ordering::SeqCst) || server.child.lock().unwrap().is_some() {
+            assert!(std::time::Instant::now() < deadline, "its process was never waited for");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn an_old_servers_end_never_forgets_the_server_started_again_in_its_place() {
+        let key = (String::from("/forget-ended-project"), String::from("forget-ended"));
+        // The server started again under the key still runs (its output stays open).
+        let (reads, _still_open) = std::io::pipe().unwrap();
+        kept_server(&key, reads);
+        assert!(!forget_ended(&key));
+        assert!(SERVERS.lock().unwrap().contains_key(&key));
+        // One whose output has ended is forgotten.
+        let ended = kept_server(&key, Cursor::new(Vec::new()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while ended.connection.is_alive() {
+            assert!(std::time::Instant::now() < deadline, "the connection never ended");
+            std::thread::yield_now();
+        }
+        assert!(forget_ended(&key));
+        assert!(!SERVERS.lock().unwrap().contains_key(&key));
     }
 
     #[tokio::test]

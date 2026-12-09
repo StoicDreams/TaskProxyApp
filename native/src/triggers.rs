@@ -14,11 +14,19 @@ use taskproxy::commands::Args;
 use taskproxy::services::triggers::{ON_KEY, PAUSED_KEY, TRIGGERS_FILE, Trigger, Triggers};
 
 enum Incoming {
-    Status(String, Result<Value, String>),
+    /// The status read for a project, and whether its triggers' file is there.
+    Status(String, Result<Value, String>, bool),
     Changed,
     Note(String, &'static str),
     /// A trigger's run failed: its terminal and exit code.
     Failed(String, i64),
+    /// A trigger didn't run (a protected environment, a project that isn't trusted…): what the services said.
+    NotRun(String),
+    /// Run Now started: the terminal its run shows in (None for an agent's job).
+    Ran(Option<String>),
+    /// Run Now refused in a protected environment the services found (another project's, a favorite's): the trigger's
+    /// id and name, and the environment.
+    Protected((String, String), String),
     /// The project's agents, for the dialog: (id, name).
     Agents(Vec<(String, String)>),
     /// The log searches the dialog offers.
@@ -30,6 +38,9 @@ enum Incoming {
 /// When a trigger runs, as people say it.
 pub fn when_text(t: &Value) -> String {
     let mut parts = Vec::new();
+    if t["appOpen"] == true {
+        parts.push(String::from("when Task Proxy opens"));
+    }
     if t["open"] == true {
         parts.push(String::from("when the project opens"));
     }
@@ -66,7 +77,22 @@ pub fn when_text(t: &Value) -> String {
     parts.join(", ")
 }
 
+/// Whether the project at `root` has its triggers' file.
+fn has_triggers_file(root: &str) -> bool {
+    #[cfg(test)]
+    FILE_LOOKED_HERE.with(|n| n.set(n.get() + 1));
+    std::path::Path::new(root).join(TRIGGERS_FILE).is_file()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the triggers' file was looked for on this thread, for a test that checks a frame doesn't.
+    static FILE_LOOKED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub struct TriggersPage {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     /// The AI Guide's proposal, reviewed before it's saved.
     pub guide: crate::ai_guide::Review,
     app: AppCtx,
@@ -74,6 +100,8 @@ pub struct TriggersPage {
     inbox: Arc<Mutex<Vec<Incoming>>>,
     project: Option<String>,
     pub status: Option<Result<Value, String>>,
+    /// Whether the project has its triggers' file, looked at with the status (off the window's thread).
+    has_file: bool,
     pub note: Option<(String, &'static str)>,
     pub open_file: Option<String>,
     /// A trigger's terminal to show in Terminals, for the shell.
@@ -85,30 +113,51 @@ pub struct TriggersPage {
     /// The trigger edited in the dialog, and what it chooses from.
     pub editing: Option<edit::Editing>,
     form: Option<edit::Form>,
-    confirm_delete: Option<usize>,
+    /// The trigger a Delete is asked about, as it was when its dialog opened.
+    confirm_delete: Option<Trigger>,
+    /// A page's script block whose trigger's dialog opens once the triggers are read (its Trigger button): the name
+    /// a new one gets, and the block.
+    for_block: Option<(String, taskproxy::services::triggers::PageScript)>,
+    /// The triggers being saved, not yet answered.
+    pub saving: bool,
+}
+
+impl Drop for TriggersPage {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
 }
 
 impl TriggersPage {
     /// Runs a trigger now (`confirmed` once asked in a protected environment), Terminals showing its run.
     fn run_now(&mut self, id: &str, name: &str, confirmed: bool) {
-        self.call("trigger_run", json!({ "id": id, "confirmed": confirmed }), |r| match r {
-            Ok(_) => Incoming::Changed,
-            Err(err) => Incoming::Note(err, "danger"),
+        let asked = (id.to_string(), name.to_string());
+        self.call("trigger_run", json!({ "id": id, "confirmed": confirmed }), move |r| match r {
+            Ok(ran) => Incoming::Ran(ran["terminal"].as_str().map(String::from)),
+            Err(err) => match crate::protect::refused_env(&err) {
+                Some(env) if !confirmed => Incoming::Protected(asked, env),
+                _ => Incoming::Note(err, "danger"),
+            },
         });
-        self.show = Some(format!("Trigger: {name}"));
     }
 
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> TriggersPage {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
+            let finished = crate::pages::FinishedRuns::default();
             taskproxy::events::listen(&app, move |event, payload| {
                 let item = match event {
-                    "triggers-changed" => Some(Incoming::Changed),
+                    "triggers-changed" => match (payload["failed"].as_str(), payload["runFailed"]["terminal"].as_str()) {
+                        (Some(failed), _) => Some(Incoming::NotRun(failed.to_string())),
+                        // (A favorite's run a trigger started, in the favorite's own terminal)
+                        (_, Some(terminal)) => Some(Incoming::Failed(terminal.to_string(), payload["runFailed"]["code"].as_i64().unwrap_or(1))),
+                        _ => Some(Incoming::Changed),
+                    },
                     "run-changed"
                         if payload["terminalId"].as_str().is_some_and(|t| t.starts_with("Trigger: "))
-                            && payload["run"]["status"] == "Finished"
-                            && payload["run"]["exitCode"].as_i64().is_some_and(|c| c != 0) =>
+                            && payload["run"]["exitCode"].as_i64().is_some_and(|c| c != 0)
+                            && finished.first_finish(payload) =>
                     {
                         Some(Incoming::Failed(payload["terminalId"].as_str().unwrap_or_default().to_string(), payload["run"]["exitCode"].as_i64().unwrap_or(1)))
                     }
@@ -120,10 +169,10 @@ impl TriggersPage {
                     inbox.push(item);
                     wake();
                 }
-            });
-        }
+            })
+        };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        TriggersPage { guide, app, wake, inbox, project: None, status: None, note: None, open_file: None, show: None, alerts: Vec::new(), confirm: crate::protect::Confirm::default(), editing: None, form: None, confirm_delete: None }
+        TriggersPage { listener, guide, app, wake, inbox, project: None, status: None, has_file: false, note: None, open_file: None, show: None, alerts: Vec::new(), confirm: crate::protect::Confirm::default(), editing: None, form: None, confirm_delete: None, for_block: None, saving: false }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -142,7 +191,10 @@ impl TriggersPage {
 
     fn read(&self) {
         let Some(project) = self.project.clone() else { return };
-        self.call("triggers_status", json!({}), move |r| Incoming::Status(project, r));
+        self.call("triggers_status", json!({}), move |r| {
+            let has_file = has_triggers_file(&project);
+            Incoming::Status(project, r, has_file)
+        });
     }
 
     /// Every frame, wherever the window is: failed runs reach the alerts.
@@ -159,6 +211,8 @@ impl TriggersPage {
         self.status = None;
         self.editing = None;
         self.form = None;
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
+        self.confirm_delete = None;
         self.read();
     }
 
@@ -167,15 +221,25 @@ impl TriggersPage {
         let mut again = false;
         for item in items {
             match item {
-                Incoming::Status(project, result) => {
+                Incoming::Status(project, result, has_file) => {
                     if self.project.as_deref() == Some(project.as_str()) {
                         self.status = Some(result);
+                        self.has_file = has_file;
                     }
                 }
                 Incoming::Changed => again = true,
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
                 Incoming::Failed(terminal, code) => self.alerts.push((format!("{terminal} failed (exit code {code}). Its output is in Terminals."), String::from("danger"))),
+                Incoming::NotRun(said) => {
+                    self.alerts.push((format!("A trigger didn't run. {said}"), String::from("warning")));
+                    again = true;
+                }
+                Incoming::Ran(terminal) => {
+                    self.show = terminal;
+                    again = true;
+                }
+                Incoming::Protected(asked, env) => self.confirm.ask(asked, env, false),
                 Incoming::Agents(agents) => {
                     if let Some(form) = self.form.as_mut() {
                         form.agents = Some(agents);
@@ -187,10 +251,14 @@ impl TriggersPage {
                     }
                 }
                 Incoming::Saved(Ok(())) => {
+                    self.saving = false;
                     self.note = Some((String::from("Triggers saved."), "success"));
                     again = true;
                 }
-                Incoming::Saved(Err(err)) => self.note = Some((format!("The triggers couldn't be saved: {err}"), "danger")),
+                Incoming::Saved(Err(err)) => {
+                    self.saving = false;
+                    self.note = Some((format!("The triggers couldn't be saved: {err}"), "danger"));
+                }
             }
         }
         if again && self.project.is_some() {
@@ -214,6 +282,7 @@ impl TriggersPage {
 
     /// Saves the project's triggers as `triggers`.
     fn save(&mut self, triggers: Vec<Trigger>) {
+        self.saving = true;
         self.call("triggers_save", json!({ "triggers": Triggers { triggers } }), |r| Incoming::Saved(r.map(|_| ())));
     }
 
@@ -221,6 +290,38 @@ impl TriggersPage {
     fn open_in_files(&mut self) {
         crate::files::open_in_files(&self.app, TRIGGERS_FILE);
         self.open_file = Some(TRIGGERS_FILE.to_string());
+    }
+
+    /// Opens the Add Trigger dialog for a script block on one of the project's pages (its Trigger button), what it
+    /// runs set to the block and named `name`; or Edit Trigger on the block's trigger when it has one (`for_block`).
+    /// Drawn by `block_dialog_ui` once the triggers are read.
+    pub fn open_for_block(&mut self, name: &str, block: taskproxy::services::triggers::PageScript) {
+        self.for_block = Some((name.to_string(), block));
+        self.load();
+    }
+
+    /// The dialog `open_for_block` opened, drawn over a page: true while it (or its Delete question, or the save it
+    /// sent) is still going. Its note (saved, or why not) is left in `note`.
+    pub fn block_dialog_ui(&mut self, ui: &mut Ui) -> bool {
+        self.load();
+        self.receive();
+        let listed: Vec<Trigger> = match &self.status {
+            Some(Ok(status)) => serde_json::from_value(status["triggers"].clone()).unwrap_or_default(),
+            Some(Err(err)) => {
+                self.note = Some((format!("The project's triggers can't be read: {err}"), "danger"));
+                return false;
+            }
+            None => return self.project.is_some(),
+        };
+        if let Some((name, block)) = self.for_block.take() {
+            match taskproxy::services::triggers::for_block(&listed, &block.page, block.index, &block.text) {
+                Some(at) => self.open_editor(Some(at), &listed[at]),
+                None => self.open_editor(None, &Trigger { name, page: Some(block), ..Default::default() }),
+            }
+        }
+        self.editor_ui(ui, &listed);
+        self.delete_ui(ui, &listed);
+        self.editing.is_some() || self.confirm_delete.is_some() || self.saving
     }
 
     /// The AI Guide's guided actions here, while a project is open.
@@ -245,9 +346,9 @@ impl TriggersPage {
             Some(Ok(status)) if self.project.is_some() => Some(status.clone()),
             _ => None,
         };
-        // Its file, when there is one, then Add Trigger
-        let root = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
-        let has_file = status.is_some() && std::path::Path::new(&root).join(TRIGGERS_FILE).is_file();
+        // Its file, when there is one (as looked at with the status, never here: a frame does no file reads), then Add
+        // Trigger
+        let has_file = status.is_some() && self.has_file;
         let mut actions = Vec::new();
         if has_file {
             actions.push(crate::widgets::Action::icon("Open triggers.json", "file", "secondary"));
@@ -309,7 +410,7 @@ impl TriggersPage {
             crate::widgets::alert(ui, "Triggers run only in a trusted project: run one of its scripts to trust it.", "warning", false);
         }
         if triggers.is_empty() {
-            let what = format!("A trigger runs one of the project's scripts, an agent or a command on its own: on a schedule, when files change, after a pull, checkout or commit (only when certain files changed, if you like), when the indexed logs get an entry matching a search, when a pipeline finishes, for new tickets, or when the project opens. They're saved in {TRIGGERS_FILE}, and each computer turns on the ones it runs here, so a teammate's never run unasked.");
+            let what = format!("A trigger runs one of the project's scripts, an agent, a command or a favorite script on its own: on a schedule, when files change, after a pull, checkout or commit (only when certain files changed, if you like), when the indexed logs get an entry matching a search, when a pipeline finishes, for new tickets, when the project opens, or when Task Proxy opens. They're saved in {TRIGGERS_FILE}, and each computer turns on the ones it runs here, so a teammate's never run unasked.");
             if crate::layout::empty_state(ui, "No triggers yet", &what, Some(crate::widgets::Action::icon("Add Trigger", "plus", "success"))) {
                 self.open_editor(None, &Trigger::default());
             }
@@ -386,11 +487,25 @@ mod tests {
     use fabric_ui::{Harness, Role, vec2};
     use std::time::{Duration, Instant};
 
+    /// A Delete asked about in one project stayed asked once another opened, and Yes deleted that one's trigger at
+    /// the same place.
+    #[test]
+    fn a_delete_asked_about_in_another_project_is_not_asked_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = TriggersPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/before"));
+        page.confirm_delete = Some(Trigger { id: String::from("deps"), ..Default::default() });
+        page.load();
+        assert!(page.confirm_delete.is_none());
+    }
+
     #[test]
     fn when_a_trigger_runs_reads_as_people_say_it() {
         assert_eq!(when_text(&json!({ "schedule": { "at": "08:30", "weekdays": true } })), "each weekday at 08:30");
         assert_eq!(when_text(&json!({ "git": ["pull", "checkout"], "changed": "package-lock.json" })), "after a pull or checkout changing package-lock.json");
         assert_eq!(when_text(&json!({ "open": true, "files": "src/**/*.scss" })), "when the project opens, when src/**/*.scss changes");
+        assert_eq!(when_text(&json!({ "appOpen": true, "open": true })), "when Task Proxy opens, when the project opens");
         assert_eq!(when_text(&json!({ "schedule": { "every": 1 } })), "every 1 minute");
         assert_eq!(when_text(&json!({ "logs": "level:error" })), "when the logs get an entry matching level:error");
         assert_eq!(when_text(&json!({ "pipeline": "failed" })), "when a pipeline has failed");
@@ -424,6 +539,9 @@ mod tests {
         };
         until(&mut h, "listed", &|h| h.query(Role::Switch, "Run Packages on this computer").is_some());
         h.get_label("After a pull");
+        // Open triggers.json offered, from what was looked at off the window's thread: no frame looks for the file
+        h.get(Role::Button, "Open triggers.json");
+        assert_eq!(FILE_LOOKED_HERE.with(std::cell::Cell::get), 0, "a frame looked for the triggers' file");
         h.click(Role::Switch, "Run Packages on this computer").step();
         until(&mut h, "on here", &|_| taskproxy::shell_view::project_value(&app, ON_KEY).is_some_and(|(_, v)| v == json!(["deps"])));
         h.click(Role::Switch, "Pause every trigger").step();
@@ -513,6 +631,59 @@ mod tests {
         until(&mut h, "deleted", &|h| h.query(Role::Label, "No triggers yet").is_some());
     }
 
+    /// A trigger is set to run one of this computer's favorite scripts, chosen from a list (naming it after the
+    /// favorite), when Task Proxy opens; saved to the project as the favorite's id and the moment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_favorite_script_is_chosen_to_run_when_task_proxy_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/Serve.ps1"), "Write-Host serving").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        let call = |name: &str, args: Value| {
+            let (app, name) = (app.clone(), name.to_string());
+            async move { taskproxy::commands::from_window(&app, "taskproxy", &name, Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await;
+        let favorite = json!({ "id": "fav-serve", "name": "Serve site", "project": path, "source": { "kind": "file", "path": "scripts/Serve.ps1" } });
+        call("patch_app_data", json!({ "patch": { "set": { taskproxy::services::triggers::FAVORITES_KEY: [favorite] } }, "screen": "test" })).await;
+        let page = std::rc::Rc::new(std::cell::RefCell::new(TriggersPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1400.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
+            let started = Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let click_until = |h: &mut Harness<'_>, role: Role, label: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
+            let started = Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(10), "{label}: {}", h.tree().dump());
+                if h.query(role, label).is_some() {
+                    h.click(role, label);
+                }
+                h.steps(2);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut h, "read", &|h| h.query(Role::Button, "Add Trigger").is_some());
+        h.click(Role::Button, "Add Trigger").step();
+        h.pass_time(1.0).steps(2);
+        click_until(&mut h, Role::RadioButton, "A favorite script", &|h| h.query(Role::ComboBox, "Favorite").is_some());
+        until(&mut h, "named after the favorite", &|_| page.borrow().editing.as_ref().is_some_and(|e| e.trigger.name == "Serve site" && e.trigger.favorite == "fav-serve"));
+        click_until(&mut h, Role::CheckBox, "When Task Proxy opens", &|_| page.borrow().editing.as_ref().is_some_and(|e| e.trigger.app_open));
+        click_until(&mut h, Role::Button, "Save Trigger", &|h| h.query(Role::Dialog, "Add Trigger").is_none());
+        until(&mut h, "saved", &|h| h.query(Role::Button, "Edit Serve site").is_some());
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join(TRIGGERS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["triggers"][0], json!({ "id": "serve-site", "name": "Serve site", "favorite": "fav-serve", "appOpen": true }));
+        h.get_label("When Task Proxy opens");
+    }
+
     /// The AI Guide's Suggest Triggers: the project's files go to the played model, its proposal shows in a dialog with what's
     /// new checked; one unchecked, Apply saves only the rest, and the screen reads its list again.
     #[tokio::test(flavor = "multi_thread")]
@@ -533,5 +704,55 @@ mod tests {
         assert_eq!(saved, json!({ "triggers": [{ "id": "install-packages", "name": "Install packages", "run": "npm ci", "git": ["pull"], "changed": "package-lock.json" }] }));
         assert!(sent.lock().unwrap().contains("- package-lock.json"), "{}", sent.lock().unwrap());
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| h.query(fabric_ui::Role::Label, crate::ai_guide::TRIGGERS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::TRIGGERS.title).is_none());
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_triggerspage_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::triggers::TriggersPage::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "triggers-changed", serde_json::json!({}));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "triggers-changed", serde_json::json!({}));
+        assert_eq!(woken_now(), before, "not heard once dropped");
+    }
+
+    /// A favorite's run a trigger started failing (said by the services as `runFailed`, from the favorite's own
+    /// terminal) raises the same alert as a trigger's own terminal failing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_favorite_triggers_failed_run_raises_an_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = TriggersPage::new(app.clone(), Arc::new(|| {}));
+        taskproxy::shell_view::testing::send_event(&app, "triggers-changed", json!({ "runFailed": { "trigger": "Serve", "terminal": "scripts/Serve.ps1", "code": 3 } }));
+        page.watch();
+        assert_eq!(page.alerts, vec![(String::from("scripts/Serve.ps1 failed (exit code 3). Its output is in Terminals."), String::from("danger"))]);
+    }
+
+    /// A run that says Finished again (its output cleared, say) is acted on once; the terminal's next run is heard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_finishing_again_is_heard_once_by_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = TriggersPage::new(app.clone(), Arc::new(|| {}));
+        let ended = |run: u64| taskproxy::shell_view::testing::send_event(&app, "run-changed", json!({ "projectId": "p", "terminalId": "Trigger: build", "run": { "run": run, "status": "Finished", "exitCode": 1 } }));
+        let heard = || page.inbox.lock().unwrap().len();
+        ended(1);
+        ended(1);
+        assert_eq!(heard(), 1, "once for the run");
+        ended(2);
+        assert_eq!(heard(), 2, "the next run heard");
     }
 }

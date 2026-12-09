@@ -9,7 +9,7 @@ use crate::pickers::{PORTS, PathPicker, chips, script_ui};
 use fabric_ui::Ui;
 use crate::layout::DialogForm;
 use serde_json::json;
-use taskproxy::services::project_services::{Health, SERVICES_FILE, Service, Services};
+use taskproxy::services::project_services::{Health, Service, Services};
 
 /// How a service shows it's working, as offered.
 pub const HEALTH: [&str; 4] = ["Running (or its port opening)", "An address answers", "A line in its output", "Another port opens"];
@@ -19,6 +19,8 @@ pub const HEALTH: [&str; 4] = ["Running (or its port opening)", "An address answ
 pub struct Editing {
     /// Which service it replaces; None for a new one.
     pub at: Option<usize>,
+    /// The service as the dialog opened on it (None for a new one): it's found again by its id, or as it was.
+    pub was: Option<Service>,
     pub service: Service,
     /// What starts it: a script (0) or a command (1).
     pub does: usize,
@@ -28,6 +30,18 @@ pub struct Editing {
     /// Its health check: an index of `HEALTH`, and a port for the last as typed.
     pub health: usize,
     pub health_port: String,
+}
+
+/// `services` without `was` (found by its id, or as it was, wherever it is now), and others no longer waiting for it;
+/// None when it's gone already.
+pub fn without(services: &[Service], was: &Service) -> Option<Vec<Service>> {
+    let at = crate::pickers::edited_at(services, Some(was), |s| s.id.as_str())?;
+    let mut next = services.to_vec();
+    let gone = next.remove(at).id;
+    for s in &mut next {
+        s.after.retain(|a| *a != gone);
+    }
+    Some(next)
 }
 
 impl Editing {
@@ -45,7 +59,22 @@ impl Editing {
         } else {
             0
         };
-        Editing { at, service: service.clone(), does, port, other_port, health, health_port: service.health.port.map(|p| p.to_string()).unwrap_or_default() }
+        Editing { at, was: at.map(|_| service.clone()), service: service.clone(), does, port, other_port, health, health_port: service.health.port.map(|p| p.to_string()).unwrap_or_default() }
+    }
+
+    /// Where the service it edits is in `services` now (None: a new one, or gone meanwhile).
+    pub fn now_at(&self, services: &[Service]) -> Option<usize> {
+        crate::pickers::edited_at(services, self.was.as_ref(), |s| s.id.as_str())
+    }
+
+    /// `services` with this one saved: in the place of the one it edits, wherever that is now, else added; a new one
+    /// given an id first. Err says what's wrong.
+    pub fn saved_in(&self, services: &[Service]) -> Result<Vec<Service>, String> {
+        let mut s = self.service()?;
+        if s.id.is_empty() {
+            s.id = id_for(&s.name, services);
+        }
+        Ok(crate::pickers::put(services, self.now_at(services), s))
     }
 
     /// The service saved: its port and health as chosen, its command trimmed. Err says what's wrong.
@@ -73,10 +102,7 @@ impl Editing {
 
 /// An id for a new service named `name`, not one of `taken`.
 pub fn id_for(name: &str, taken: &[Service]) -> String {
-    let base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let base = base.trim_matches('-').to_string();
-    let base = if base.is_empty() { String::from("service") } else { base };
-    (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|id| !taken.iter().any(|t| t.id == *id)).unwrap_or(base)
+    crate::pickers::unique_id(name, "service", |id| taken.iter().any(|t| t.id == id))
 }
 
 /// Whether a service is read from the project's Docker Compose file (its own, never saved here).
@@ -93,9 +119,8 @@ impl ServicesPage {
 
     /// Saves the project's own services as `services` (the Compose file's left to it).
     fn save(&mut self, services: Vec<Service>) {
-        // (Whether the Compose file's are left out is kept as the file has it)
-        let root = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
-        let compose = std::fs::read_to_string(std::path::Path::new(&root).join(SERVICES_FILE)).ok().and_then(|t| serde_json::from_str::<Services>(&t).ok()).and_then(|s| s.compose);
+        // (Whether the Compose file's are left out is kept as the file has it, as read with the services)
+        let compose = self.file.and_then(|f| f.compose);
         let own = Services { services: services.into_iter().filter(|s| !from_compose(s)).collect(), compose };
         self.call("project_services_save", json!({ "services": own }), |r| match r {
             Ok(_) => Incoming::Saved,
@@ -108,7 +133,8 @@ impl ServicesPage {
     pub(super) fn editor_ui(&mut self, ui: &mut Ui, services: &[Service]) {
         let Some(mut e) = self.editing.take() else { return };
         let mut script = self.script.take().unwrap_or_else(|| PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]));
-        let others: Vec<&Service> = services.iter().enumerate().filter(|(i, s)| Some(*i) != e.at && s.id != e.service.id).map(|(_, s)| s).collect();
+        let editing_at = e.now_at(services);
+        let others: Vec<&Service> = services.iter().enumerate().filter(|(i, s)| Some(*i) != editing_at && s.id != e.service.id).map(|(_, s)| s).collect();
         let mut open = true;
         let made = e.service();
         let title = if e.at.is_some() { "Edit Service" } else { "Add Service" };
@@ -192,19 +218,11 @@ impl ServicesPage {
             });
         // Delete: the dialog closes, and it's asked first
         if answer.danger {
-            self.confirm_delete = e.at;
+            self.confirm_delete = e.was.clone();
             return;
         }
         let save = answer.pressed == Some(0);
-        if save && let Ok(mut s) = e.service() {
-            let mut next = services.to_vec();
-            if s.id.is_empty() {
-                s.id = id_for(&s.name, services);
-            }
-            match e.at {
-                Some(at) if at < next.len() => next[at] = s,
-                _ => next.push(s),
-            }
+        if save && let Ok(next) = e.saved_in(services) {
             self.save(next);
         }
         if open && answer.stays_open() && !save {
@@ -215,16 +233,11 @@ impl ServicesPage {
 
     /// Asks before deleting the service asked to be, from its Edit dialog (others waiting for it no longer do).
     pub(super) fn delete_ui(&mut self, ui: &mut Ui, services: &[Service]) {
-        let Some(at) = self.confirm_delete else { return };
+        let Some(was) = self.confirm_delete.clone() else { return };
         let mut open = true;
-        let name = services.get(at).map(|s| s.name.clone()).unwrap_or_default();
+        let name = was.name.clone();
         if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Service", &format!("Delete {name} from the project's services? What starts it is left as it is."), "Delete", "Cancel") {
-            if yes && at < services.len() {
-                let mut next = services.to_vec();
-                let gone = next.remove(at).id;
-                for s in &mut next {
-                    s.after.retain(|a| *a != gone);
-                }
+            if yes && let Some(next) = without(services, &was) {
                 self.save(next);
             }
             self.confirm_delete = None;
@@ -249,5 +262,30 @@ mod tests {
         assert!(Editing { port: String::from("70000"), ..e.clone() }.service().is_err());
         assert!(Editing { health: 2, ..e }.service().is_err(), "a line to look for is needed");
         assert_eq!(id_for("API", &[s]), "api-2");
+    }
+
+    /// A service edited replaces itself even when the list changed while its dialog was open, never the service now
+    /// at the place it had then.
+    #[test]
+    fn an_edited_service_replaces_itself_though_the_list_changed_meanwhile() {
+        let named = |id: &str, name: &str| Service { id: id.into(), name: name.into(), run: String::from("a.ps1"), ..Default::default() };
+        let then = [named("api", "API"), named("db", "Database")];
+        let mut e = Editing::of(Some(1), &then[1]);
+        e.service.name = String::from("Postgres");
+        // A pull put "web" first since
+        let now = vec![named("web", "Web"), named("api", "API"), named("db", "Database")];
+        let names: Vec<String> = e.saved_in(&now).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["Web", "API", "Postgres"]);
+        assert_eq!(e.now_at(&now), Some(2));
+        // Delete, asked about while a pull put "web" first: the service asked about goes, and nothing waits for it
+        let mut web = named("web", "Web");
+        web.after = vec![String::from("db")];
+        let changed = vec![named("api", "API"), web, named("db", "Database")];
+        let kept = without(&changed, &then[1]).unwrap();
+        assert_eq!(kept.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["api", "web"]);
+        assert!(kept[1].after.is_empty());
+        assert_eq!(without(&changed[..2], &then[1]), None, "gone already: nothing deleted");
+        // Removed meanwhile: kept as a new one
+        assert_eq!(e.saved_in(&now[..2]).unwrap().len(), 3);
     }
 }

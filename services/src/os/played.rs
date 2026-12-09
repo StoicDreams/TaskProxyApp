@@ -44,6 +44,12 @@ impl Called {
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
     }
+
+    /// The argument after `flag`, as `-File <path>`.
+    pub fn arg_after(&self, flag: &str) -> Option<&str> {
+        let at = self.args.iter().position(|arg| arg == flag)?;
+        self.args.get(at + 1).map(String::as_str)
+    }
 }
 
 #[derive(Default)]
@@ -753,20 +759,29 @@ impl Drop for PlayedProcess {
     }
 }
 
-struct PlayedBlocking(Arc<Proc>);
+struct PlayedBlocking {
+    played: Played,
+    proc: Arc<Proc>,
+    /// `Spec::own_group` or `Spec::tree`: `kill` ends what it started too.
+    own_group: bool,
+}
 
 impl BlockingProcess for PlayedBlocking {
     fn id(&self) -> Option<u32> {
-        Some(self.0.pid)
+        Some(self.proc.pid)
     }
     fn wait(&mut self) -> io::Result<Exit> {
-        Ok(self.0.wait_blocking())
+        Ok(self.proc.wait_blocking())
     }
     fn try_wait(&mut self) -> io::Result<Option<Exit>> {
-        Ok(self.0.exit())
+        Ok(self.proc.exit())
     }
     fn kill(&mut self) {
-        self.0.kill();
+        if self.own_group {
+            self.played.end_tree(self.proc.pid);
+        } else {
+            self.proc.kill();
+        }
     }
 }
 
@@ -892,7 +907,11 @@ impl Os for Played {
             stdin: launched.stdin.map(|pipe| Box::new(pipe) as Box<dyn Write + Send>),
             stdout: launched.stdout.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
             stderr: launched.stderr.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-            process: Box::new(PlayedBlocking(launched.proc)),
+            process: Box::new(PlayedBlocking {
+                played: self.clone(),
+                proc: launched.proc,
+                own_group: spec.own_group || spec.tree,
+            }),
         })
     }
 
@@ -1145,6 +1164,34 @@ mod tests {
         played.program("/opt/ls/server", |_| 3);
         assert!(played.is_file(Path::new("/opt/ls/server")));
         assert!(played.run(&Spec::new("server"), None).is_err(), "a program at a path isn't on the PATH");
+    }
+
+    /// A blocking program ended for taking too long ends what it started too when it has a group of its own, and
+    /// alone when it hasn't.
+    #[test]
+    fn a_blocking_program_ended_at_its_limit_ends_its_group() {
+        let played = Played::new();
+        let (child_tx, child_rx) = std::sync::mpsc::channel();
+        played.program("install", move |call| {
+            let _ = child_tx.send(call.start_child());
+            call.wait_until_ended();
+            0
+        });
+        for (spec, group) in [
+            (Spec::new("install").tree(), true),
+            (Spec::new("install").own_group(), true),
+            (Spec::new("install"), false),
+        ] {
+            let mut started = played.start_blocking(&spec).unwrap();
+            let mut child = None;
+            // (Its limit is reached once it has started its child)
+            let exit = wait_within(started.process.as_mut(), || {
+                child = Some(child_rx.recv().unwrap());
+                true
+            });
+            assert_eq!(exit, None, "ended at its limit");
+            assert_eq!(played.is_running(child.unwrap()), !group);
+        }
     }
 
     #[tokio::test]

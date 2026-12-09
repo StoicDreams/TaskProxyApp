@@ -111,7 +111,7 @@ fn pushed_commit(root: &Path, repo: &str) -> Option<(String, String, Option<Stri
     let head = repo.head().ok()?;
     let branch = head.shorthand().unwrap_or_default().to_string();
     let sha = head.peel_to_commit().ok()?.id().to_string();
-    let remote = repo.find_remote("origin").ok().and_then(|r| r.url().map(String::from));
+    let remote = repo.find_remote("origin").ok().and_then(|r| r.url().ok().map(String::from));
     let url = remote.and_then(|r| commit_url(&r, &sha));
     Some((branch, sha, url))
 }
@@ -650,8 +650,6 @@ async fn work_queue(app: AppCtx) {
     }
 }
 
-/// Makes a commit in a repo of the open project, or of the saved project at `project` (a path). With `queue`, it
-/// waits for the queued commits before it. Returns the job, which runs on whatever happens to the window.
 /// Whether `content` is the Git Controller's call of the script file at `path` (`before_commit_script` in
 /// `native/src/git_model.rs`), with parameters that are only names, flags, numbers, and single-quoted text, which can't
 /// end their quotes early. A remote browser may run only that.
@@ -680,6 +678,8 @@ pub(crate) fn is_script_call(content: &str, path: &str) -> bool {
     called == format!("./{}", path)
 }
 
+/// Makes a commit in a repo of the open project, or of the saved project at `project` (a path). With `queue`, it
+/// waits for the queued commits before it. Returns the job, which runs on whatever happens to the window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_enqueue(
     app_handle: AppCtx,
@@ -1112,7 +1112,7 @@ mod tests {
         git_controller::commit_files(&repository, root, &files, "Commit with a script").unwrap();
 
         let head = repository.head().unwrap().peel_to_commit().unwrap();
-        assert_eq!(head.message(), Some("Commit with a script"));
+        assert_eq!(head.message().ok(), Some("Commit with a script"));
         let tree = head.tree().unwrap();
         let committed = |file: &str| {
             tree.get_path(Path::new(file)).ok().map(|entry| {

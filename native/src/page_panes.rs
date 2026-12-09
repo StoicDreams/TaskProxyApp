@@ -543,9 +543,11 @@ impl Shell {
                 self.go_here(&key);
             }
         }
-        let mut child = ui.child_ui_clipped(rect, Direction::Vertical);
         let shown = active.map(instance).unwrap_or_default().to_string();
-        child.push_id(("pane", shown), |ui| {
+        // (Ids by the page shown, never by the order drawn: the focused pane draws first, so a click that moved focus
+        // swapped every widget's id between the panes, and the press, scroll and focus went to the other pane's)
+        ui.push_id(("pane", shown), |ui| {
+            let ui = &mut ui.child_ui_clipped(rect, Direction::Vertical);
             if several && focused {
                 let accent = ui.theme().accent;
                 ui.paint_stroke(rect.expand(-1.0), accent.alpha(0.6), 2.0, 1.0);
@@ -822,6 +824,38 @@ mod tests {
         shell.borrow_mut().go(BETA);
         assert_eq!(shell.borrow().panes.tree.paths(), [ALPHA, BETA, "/files"], "never in two");
         assert_eq!(shell.borrow().held_route(), BETA);
+    }
+
+    /// A click that gives another pane focus leaves each pane's widgets as they were: its page stays scrolled where it
+    /// was, and its widgets keep their ids, so the press reaches what was clicked (the focused pane draws first, and
+    /// the panes' ids came from the order drawn, so they swapped between the panes on every change of focus).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_click_giving_a_pane_focus_keeps_its_scroll_and_widgets() {
+        let (app, dir) = app();
+        two_pages(&app, &dir).await;
+        let lines: Vec<String> = (1..=150).map(|i| format!("Alpha line {i}.")).collect();
+        std::fs::write(dir.path().join(format!("repo/.taskproxy/pages{ALPHA}.md")), format!("---\ntitle: \"Alpha Page\"\nsubtitle: \"\"\n---\n\n{}\n", lines.join("\n\n"))).unwrap();
+        let (shell, mut window) = window(&app);
+        drag_beta_right(&mut window);
+        wait(&mut window, |w| {
+            let all = w.tree().dump();
+            all.contains("Alpha line 1.") && all.contains("Beta text.")
+        });
+        assert_eq!(shell.borrow().panes.focus, vec![1], "Beta's pane has focus");
+        // Alpha's page scrolled down, its pane still not focused
+        let over_alpha = vec2(SIZE.x / 4.0, SIZE.y / 2.0);
+        window.scroll_at(over_alpha, vec2(0.0, -1200.0)).steps(3);
+        assert_eq!(shell.borrow().panes.focus, vec![1]);
+        let line = |w: &Harness<'static>| w.tree().iter().find(|n| n.label == "Alpha line 40.").map(|n| (n.id, n.rect.min.y));
+        let tab = |w: &Harness<'static>| w.get(Role::Tab, "Alpha").id;
+        let (before, alpha_tab) = (line(&window), tab(&window));
+        assert!(before.is_some(), "line 40 in sight: {}", window.tree().dump());
+        // A click in Alpha's pane (its tab) gives it focus, and nothing in it moves or changes
+        let at = window.get(Role::Tab, "Alpha").rect.center();
+        window.click_at(at).steps(3);
+        assert_eq!(shell.borrow().panes.focus, vec![0], "Alpha's pane has focus");
+        assert_eq!(line(&window), before, "Alpha's page stays where it was scrolled to");
+        assert_eq!(tab(&window), alpha_tab, "Alpha's widgets keep their ids");
     }
 
     /// With one pane, a page gone to from the nav takes the place of the page shown, as before panes.

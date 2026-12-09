@@ -62,6 +62,7 @@ fn plan_file_save(baseline: &str, memory: &str, disk: &DiskFile) -> SaveAction {
 }
 
 fn save_list_file<T: DeserializeOwned + Serialize>(
+    root: &Path,
     path: &Path,
     baseline: &mut String,
     memory: &str,
@@ -69,7 +70,7 @@ fn save_list_file<T: DeserializeOwned + Serialize>(
     let (disk, _) = read_list_file::<T>(path);
     match plan_file_save(baseline, memory, &disk) {
         SaveAction::Skip => {}
-        SaveAction::Write => write_atomic(path, memory.as_bytes())
+        SaveAction::Write => crate::common::write_in_project(root, path, memory.as_bytes())
             .map_err(|err| format!("Error saving {}: {}", path.display(), err))?,
         SaveAction::Conflict => {
             return Err(format!(
@@ -103,8 +104,8 @@ fn save_project_files(
         }
     });
     let nav_result =
-        save_list_file::<ProjectNavItem>(&nav_file, &mut baseline.navigation, &navigation);
-    let var_result = save_list_file::<String>(&var_file, &mut baseline.variables, &variables);
+        save_list_file::<ProjectNavItem>(root, &nav_file, &mut baseline.navigation, &navigation);
+    let var_result = save_list_file::<String>(root, &var_file, &mut baseline.variables, &variables);
     match (nav_result, var_result) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
@@ -315,6 +316,9 @@ fn write_project_file(root: &Path, file_path: &str, contents: &str) -> Result<()
     }
     let file = root.join(relative);
     ensure_inside_root(root, &file).map_err(error)?;
+    if crate::common::reaches_git_dir(root, &file) {
+        return Err(error(String::from("Cannot write inside a .git folder.")));
+    }
     let mut contents = contents.to_string();
     if !contents.ends_with('\n') {
         contents.push('\n');
@@ -1030,6 +1034,17 @@ mod tests {
         assert!(read_project_file(&root, "link/secret.md").is_err());
         assert!(write_project_file(&root, "link/new.md", "x").is_err());
         assert!(!dir.path().join("outside/new.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_git_folder_is_never_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::os::unix::fs::symlink(".git", dir.path().join("g")).unwrap();
+        assert!(write_project_file(dir.path(), "g/config.worktree", "[core]").is_err());
+        assert!(!dir.path().join(".git/config.worktree").exists());
+        write_project_file(dir.path(), "kept.md", "fine").unwrap();
     }
 
     #[test]

@@ -492,3 +492,120 @@ async fn a_task_shows_its_problem_and_solution_and_switches_to_the_solutions_oth
     h.click(Role::Link, "Cache it").step();
     until(&mut h, &page, "the solution", &|_, p| p.chosen.as_deref() == solution["id"].as_str());
 }
+
+/// Every Project's answer is taken only for the toggles asked last: an older answer arriving after the toggles changed
+/// showed items they don't (2026-12-09: the list asked for by the dashboard was keyed, Every Project's wasn't).
+#[test]
+fn every_projects_answer_for_toggles_since_changed_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    page.scope = 2;
+    page.asked = Some(String::from("2|now"));
+    page.inbox.lock().unwrap().push(Incoming::All(String::from("2|before"), Ok(json!({ "projects": [{ "name": "Old" }] }))));
+    page.receive();
+    assert!(page.all.is_none(), "the older answer is left");
+    page.inbox.lock().unwrap().push(Incoming::All(String::from("2|now"), Ok(json!({ "projects": [] }))));
+    page.receive();
+    assert_eq!(page.all, Some(Ok(json!({ "projects": [] }))));
+}
+
+/// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_taskspage_stops_listening() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+        let woken = woken.clone();
+        std::sync::Arc::new(move || {
+            woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+    let shown = crate::tasks::TasksPage::new(app.clone(), wake);
+    let before = woken_now();
+    taskproxy::shell_view::testing::send_event(&app, taskproxy::services::tasks::CHANGED, serde_json::json!({}));
+    assert!(woken_now() > before, "heard while shown");
+    drop(shown);
+    let before = woken_now();
+    taskproxy::shell_view::testing::send_event(&app, taskproxy::services::tasks::CHANGED, serde_json::json!({}));
+    assert_eq!(woken_now(), before, "not heard once dropped");
+}
+
+/// A save's answer arriving after another item was chosen leaves that one shown: it showed the saved item, or its
+/// conflict, in the place of the one chosen.
+#[test]
+fn a_saves_answer_for_an_item_no_longer_chosen_leaves_the_one_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    let chosen = json!({ "id": "b", "kind": "solution", "name": "B", "version": "2", "questions": [{ "name": "Summary", "question": "What?" }], "fields": [] });
+    page.chosen = Some(String::from("b"));
+    page.item = Some(Ok(chosen.clone()));
+    page.draft = Some(Draft::of(&chosen));
+    page.inbox.lock().unwrap().push(Incoming::Saved(String::from("a"), Some(BTreeMap::new()), Ok(json!({ "saved": { "id": "a", "kind": "solution", "name": "A", "version": "5", "fields": [] } }))));
+    page.receive();
+    assert_eq!(page.item, Some(Ok(chosen.clone())), "the item chosen still shows");
+    assert_eq!(page.draft.as_ref().map(|d| d.id.as_str()), Some("b"));
+    page.inbox.lock().unwrap().push(Incoming::Saved(String::from("a"), None, Ok(json!({ "conflict": { "mine": {}, "theirs": null, "theirsVersion": "6" } }))));
+    page.receive();
+    assert!(page.conflict.is_none(), "another item's conflict isn't offered as this one's");
+    assert!(page.note.as_ref().is_some_and(|(_, variant)| *variant == "warning"), "it's said instead");
+}
+
+/// What's typed while a save is on its way is kept as an edit still to save; with nothing typed since, the item reads
+/// as saved, even when the store tidied the text sent.
+#[test]
+fn text_typed_while_an_item_saves_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    let questions = json!([{ "name": "Summary", "question": "What?" }]);
+    let item = json!({ "id": "a", "kind": "solution", "name": "A", "version": "1", "questions": questions, "fields": [] });
+    page.chosen = Some(String::from("a"));
+    page.item = Some(Ok(item.clone()));
+    let mut draft = Draft::of(&item);
+    let fields = |text: &str| BTreeMap::from([(String::from("Summary"), String::from(text))]);
+    let saved = |text: &str| Ok(json!({ "saved": { "id": "a", "kind": "solution", "name": "A", "version": "2", "fields": [{ "name": "Summary", "value": text }] } }));
+    draft.fields = fields("Cache it, and more");
+    page.draft = Some(draft.clone());
+    page.inbox.lock().unwrap().push(Incoming::Saved(String::from("a"), Some(fields("Cache it")), saved("Cache it")));
+    page.receive();
+    let kept = page.draft.clone().unwrap();
+    assert_eq!(kept.fields, fields("Cache it, and more"), "what was typed since is kept");
+    assert_eq!((kept.was.clone(), kept.base.as_deref()), (fields("Cache it"), Some("2")), "from the version saved");
+    assert!(kept.changed());
+    // Nothing typed since: saved, though the store tidied the end of the text
+    draft.fields = fields("Cache it  ");
+    page.draft = Some(draft);
+    page.inbox.lock().unwrap().push(Incoming::Saved(String::from("a"), Some(fields("Cache it  ")), saved("Cache it")));
+    page.receive();
+    assert!(!page.draft.as_ref().unwrap().changed());
+}
+
+/// A Delete asked about in one project stayed asked once another opened, and Yes deleted the item with that id here.
+#[test]
+fn a_delete_asked_about_in_another_project_is_not_asked_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    page.project = Some(String::from("/projects/before"));
+    page.confirm_delete = Some(String::from("cache-it"));
+    page.load();
+    assert!(page.confirm_delete.is_none());
+}
+
+/// The screen says how work moves through it (problems, then solutions, then the worker's own tasks) until folded.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_screen_explains_the_flow_and_folds_it_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let (mut h, page) = harness(&app);
+    let says = |h: &Harness<'_>, text: &str| h.tree().dump().contains(text);
+    until(&mut h, &page, "the explanation", &|h, _| says(h, "Define the problem."));
+    assert!(says(&h, "only they add and update them") && says(&h, "isn't a way to assign work"));
+    h.click(Role::Button, HOW_TITLE).step();
+    h.step();
+    assert!(!says(&h, "Define the problem."), "folded: {}", h.tree().dump());
+}

@@ -271,9 +271,10 @@ enum Incoming {
     BatchDone(String, Result<Value, String>),
     /// A batch refused until asked: its id, what it was (what, command, arguments), and the protected environments.
     Protected(String, (String, String, Value), String),
-    Details(Result<Value, String>),
-    Changes(String, Result<Value, String>),
-    Diff(String, String, Result<Value, String>),
+    /// What each project commits with, for review number `.0`; then each one's changes and a file's diff, for it.
+    Details(u64, Result<Value, String>),
+    Changes(u64, String, Result<Value, String>),
+    Diff(u64, String, String, Result<Value, String>),
     Plugins(Value),
     Choice(Value),
     Note(String, &'static str),
@@ -307,6 +308,9 @@ pub struct Repos {
     pub message: String,
     pub review: Option<Vec<Reviewed>>,
     reviewing: bool,
+    /// Which review is the newest asked for: answers to an older one are left out, since they can come after a newer
+    /// one's.
+    review_asked: u64,
     /// Scripts: a project script file (0) or a command (1), and each one typed.
     pub script_mode: usize,
     /// The open project's scripts, offered as the one to run in each.
@@ -385,6 +389,7 @@ impl Repos {
             message: String::new(),
             review: None,
             reviewing: false,
+            review_asked: 0,
             script_mode: 0,
             script_picker: None,
             script: String::new(),
@@ -517,7 +522,9 @@ impl Repos {
         }
         self.reviewing = true;
         self.review = None;
-        self.call("repos_details", json!({ "projects": projects }), Incoming::Details);
+        self.review_asked += 1;
+        let asked = self.review_asked;
+        self.call("repos_details", json!({ "projects": projects }), move |r| Incoming::Details(asked, r));
     }
 
     /// Commits the message in each project the review includes.
@@ -606,11 +613,12 @@ impl Repos {
                 }
                 self.refresh();
             }
-            Incoming::Details(Err(err)) => {
+            Incoming::Details(asked, _) | Incoming::Changes(asked, _, _) | Incoming::Diff(asked, _, _, _) if asked != self.review_asked => {}
+            Incoming::Details(_, Err(err)) => {
                 self.reviewing = false;
                 self.note = Some((err, "danger"));
             }
-            Incoming::Details(Ok(list)) => {
+            Incoming::Details(asked, Ok(list)) => {
                 self.reviewing = false;
                 let mut review = Vec::new();
                 for details in list.as_array().into_iter().flatten() {
@@ -618,7 +626,7 @@ impl Repos {
                     let has_repo = details["repo"].is_string();
                     if has_repo {
                         let p = path.clone();
-                        self.call("get_git_changes", json!({ "path": details["repo"], "project": path }), move |r| Incoming::Changes(p, r));
+                        self.call("get_git_changes", json!({ "path": details["repo"], "project": path }), move |r| Incoming::Changes(asked, p, r));
                     }
                     review.push(Reviewed {
                         name: details["name"].as_str().unwrap_or_default().to_string(),
@@ -632,7 +640,7 @@ impl Repos {
                 }
                 self.review = Some(review);
             }
-            Incoming::Changes(path, result) => {
+            Incoming::Changes(_, path, result) => {
                 let Some(project) = self.review.as_mut().and_then(|r| r.iter_mut().find(|p| p.path == path)) else { return };
                 let repo = project.details["repo"].as_str().unwrap_or_default().to_string();
                 let ignored: Vec<String> = project.details["ignored"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
@@ -654,7 +662,7 @@ impl Repos {
                     project.include = false;
                 }
             }
-            Incoming::Diff(path, file, result) => {
+            Incoming::Diff(_, path, file, result) => {
                 if let Some(project) = self.review.as_mut().and_then(|r| r.iter_mut().find(|p| p.path == path))
                     && let Some((shown, diff)) = &mut project.shown
                     && *shown == file
@@ -704,8 +712,8 @@ impl Repos {
         }
         project.shown = Some((file.to_string(), None));
         let repo = project.details["repo"].clone();
-        let (p, f) = (path.to_string(), file.to_string());
-        self.call("get_git_file_diff", json!({ "repo": repo, "file": file, "project": path }), move |r| Incoming::Diff(p, f, r));
+        let (p, f, asked) = (path.to_string(), file.to_string(), self.review_asked);
+        self.call("get_git_file_diff", json!({ "repo": repo, "file": file, "project": path }), move |r| Incoming::Diff(asked, p, f, r));
     }
 
     fn change_choice(&mut self, change: impl FnOnce(&mut Choice) -> Result<(), String>) -> bool {
@@ -1410,6 +1418,35 @@ mod tests {
         assert_eq!(review.iter().filter(|p| ready(p)).count(), items.len());
         assert_eq!(items, vec![json!({ "project": "/p/a", "repo": "lib", "files": ["a.txt"], "excluded": ["b.txt"], "ignored": ["lib/local.env"], "script": null })]);
         assert_eq!(skipped.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["/p/b", "/p/d"]);
+    }
+
+    /// An older review's answers, coming after a newer review was asked, are left out: they never replace the newer
+    /// review or fill in its changes.
+    #[test]
+    fn an_older_reviews_answers_never_land_in_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut repos = Repos::new(app, Arc::new(|| {}));
+        // Review 2 is the one asked for now
+        repos.review_asked = 2;
+        repos.reviewing = true;
+        repos.receive(Incoming::Details(1, Ok(json!([{ "path": "/p/old", "name": "old", "script": null }]))));
+        assert!(repos.review.is_none() && repos.reviewing, "review 1's answer left out");
+        repos.receive(Incoming::Details(2, Ok(json!([{ "path": "/p/a", "name": "a", "script": null }]))));
+        assert_eq!(repos.review.as_ref().map(|r| r[0].path.as_str()), Some("/p/a"));
+        assert!(!repos.reviewing);
+        let review = repos.review.as_mut().unwrap();
+        review[0].changes = None;
+        review[0].shown = Some((String::from("a.txt"), None));
+        repos.receive(Incoming::Changes(1, String::from("/p/a"), Ok(json!([" M old.txt"]))));
+        repos.receive(Incoming::Diff(1, String::from("/p/a"), String::from("a.txt"), Ok(json!("old diff"))));
+        let project = &repos.review.as_ref().unwrap()[0];
+        assert!(project.changes.is_none() && project.shown == Some((String::from("a.txt"), None)), "review 1's changes and diff left out");
+        repos.receive(Incoming::Changes(2, String::from("/p/a"), Ok(json!([" M a.txt"]))));
+        repos.receive(Incoming::Diff(2, String::from("/p/a"), String::from("a.txt"), Ok(json!("diff"))));
+        let project = &repos.review.as_ref().unwrap()[0];
+        assert_eq!(project.changes.as_ref().map(|c| c.as_ref().map(Vec::len)), Some(Ok(1)));
+        assert_eq!(project.shown, Some((String::from("a.txt"), Some(Ok(String::from("diff"))))));
     }
 
     fn filled_missing() -> Value {

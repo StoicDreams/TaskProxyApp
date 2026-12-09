@@ -132,13 +132,10 @@ impl Media {
                 self.note = Some(err.to_string());
             }
         }
-        // While it plays, the position moves on: drawn again a few times a second
+        // While it plays, the position moves on: drawn again a few times a second (a frame asked for, never a task
+        // per frame, which piled up a waking task for every frame drawn meanwhile)
         if state == State::Playing {
-            let wake = self.wake.clone();
-            taskproxy::app::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                wake();
-            });
+            ui.ctx().request_repaint_after(0.2);
         }
         true
     }
@@ -147,6 +144,48 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While a sound plays, each frame asks the window for the next one a moment later (a task a frame waking the
+    /// window piled up: every frame drawn meanwhile added another).
+    #[test]
+    fn a_playing_sound_asks_for_its_next_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let media = std::rc::Rc::new(std::cell::RefCell::new(Media::new(app, Arc::new(|| {}))));
+        let samples: Vec<f32> = (0..80_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        media.borrow_mut().sound = Some((String::from("tone.wav"), Sound::Ready { format: Format { sample_rate: 8000, channels: 1 }, samples: Arc::new(samples) }));
+        // (An output that takes the sound only once let go, so it plays until the test has looked: the stand-in
+        // takes it all at once, and the sound could end before a frame saw it playing)
+        struct Held(Format, std::sync::mpsc::Receiver<()>);
+        impl fabric_media::fabric_audio::Sink for Held {
+            fn format(&self) -> Format {
+                self.0
+            }
+            fn write(&mut self, _samples: &[f32]) -> Result<(), fabric_media::fabric_audio::AudioError> {
+                let _ = self.1.recv();
+                Ok(())
+            }
+        }
+        let (let_go, held) = std::sync::mpsc::channel();
+        media.borrow_mut().player = Some(fabric_media::fabric_audio::Player::new(Held(Format { sample_rate: 8000, channels: 1 }, held)));
+        let drawn = media.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, "tone.wav");
+        });
+        h.set_size(fabric_ui::vec2(800.0, 600.0)).step();
+        h.click(fabric_ui::Role::Button, "Play").step();
+        // (The player starts on a thread of its own: playing shows once it has)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while h.query(fabric_ui::Role::Button, "Pause").is_none() {
+            assert!(std::time::Instant::now() < deadline, "{}", h.tree().dump());
+            std::thread::yield_now();
+            h.step();
+        }
+        for _ in 0..3 {
+            assert!(h.step().repaint_after.is_some_and(|s| s <= 0.25), "the next frame asked for");
+        }
+        drop(let_go);
+    }
 
     #[test]
     fn files_plays_wav_flac_mp3_and_ogg_itself_and_shows_minutes_and_seconds() {

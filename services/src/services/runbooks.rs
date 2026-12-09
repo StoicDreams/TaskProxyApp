@@ -89,6 +89,8 @@ fn keep_record(app: &AppCtx, record: &Record) -> Result<String, String> {
     }
     let root = super::logs::root(app)?;
     let relative = format!("{RECORDS}/{}", record_name(&record.page, &record.started));
+    // (The records' folder may be a link a repository brought, leading out of the project)
+    crate::common::ensure_inside_root(&root, &root.join(&relative)).map_err(|_| String::from("The project's runbooks folder leads outside the project, so the run wasn't kept."))?;
     crate::common::write_atomic(&root.join(&relative), record_text(record).as_bytes()).map_err(|err| format!("The run couldn't be kept: {err}"))?;
     Ok(relative)
 }
@@ -140,6 +142,22 @@ mod tests {
         assert!(!dir.path().join("escaped.md").exists());
         let good = Record { started: String::from("2026-12-08T09:30:00.000Z"), ..bad };
         assert!(keep_record(&app, &good).unwrap().starts_with(".taskproxy/runbooks/p1 2026-12-08T09-30-00.000Z"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_is_never_written_through_a_link_out_of_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(RECORDS)).unwrap();
+        app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = root.to_string_lossy().to_string();
+        let record = Record { page: String::from("p1"), started: String::from("2026-12-08T09:30:00.000Z"), ..Default::default() };
+        assert!(keep_record(&app, &record).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]

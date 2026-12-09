@@ -87,9 +87,15 @@ pub fn linked<'a>(text: &'a str, links: &'a [Link]) -> Vec<(&'a str, Option<&'a 
     out
 }
 
+/// An ask's answer: the project (its path) open when it was asked, and each plugin's list.
+type Answer = (Option<String>, Vec<Value>);
+
 pub struct Notifications {
     app: AppCtx,
-    inbox: Arc<Mutex<Option<Vec<Value>>>>,
+    /// Its listener for plugins changing, let go with it (a remote screen's shell comes and goes).
+    listener: u64,
+    /// An ask's answer, with the project (its path) open when it was asked.
+    inbox: Arc<Mutex<Option<Answer>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     pub shown: BTreeMap<String, Notification>,
     /// New ones to pop up.
@@ -99,12 +105,26 @@ pub struct Notifications {
     started: bool,
     project: Option<String>,
     stale: Arc<Mutex<bool>>,
+    /// The ask a waker is already waiting out, so `tick` (every frame) starts one per ask, not one per frame.
+    waking_for: Option<Instant>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many wakers `wake_when_due` started on this thread.
+    pub static WAKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for Notifications {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
 }
 
 impl Notifications {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Notifications {
         let stale = Arc::new(Mutex::new(false));
-        {
+        let listener = {
             let (stale, wake) = (stale.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, _| {
                 if event == "plugins-changed" {
@@ -113,37 +133,30 @@ impl Notifications {
                     }
                     wake();
                 }
-            });
-        }
-        Notifications { app, inbox: Arc::default(), wake, shown: BTreeMap::new(), popups: Vec::new(), asked: None, asking: false, started: false, project: None, stale }
+            })
+        };
+        Notifications { listener, app, inbox: Arc::default(), wake, shown: BTreeMap::new(), popups: Vec::new(), asked: None, asking: false, started: false, project: None, stale, waking_for: None }
     }
 
     /// Asks again when it's time, or a plugin or the project changed; takes in an answer.
     pub fn tick(&mut self) {
-        if let Some(lists) = self.inbox.lock().ok().and_then(|mut i| i.take()) {
+        let project = taskproxy::shell_view::open_project_path(&self.app);
+        if let Some((asked_in, lists)) = self.inbox.lock().ok().and_then(|mut i| i.take()) {
             self.asking = false;
-            let (added, gone) = changes(&self.shown, &lists);
-            for key in gone {
-                self.shown.remove(&key);
+            // (One asked in a project left since is dropped: the next ask is for the project open now)
+            if asked_in == project {
+                self.take(&lists);
             }
-            for n in added {
-                if self.started {
-                    self.popups.push(n.clone());
-                }
-                self.shown.insert(format!("{}:{}", n.plugin, n.id), n);
-            }
-            self.started = true;
         }
         if !taskproxy::shell_view::app_data_loaded(&self.app) {
             return;
         }
-        let project = taskproxy::shell_view::open_project_path(&self.app);
         let stale = self.stale.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or(false);
         let due = self.asked.is_none_or(|at| at.elapsed() >= EVERY) || stale || project != self.project;
         if due && !self.asking {
             self.asking = true;
             self.asked = Some(Instant::now());
-            self.project = project;
+            self.project = project.clone();
             let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
             taskproxy::app::spawn(async move {
                 let lists = match Args::new(json!({})) {
@@ -151,20 +164,49 @@ impl Notifications {
                     Err(_) => None,
                 };
                 if let Ok(mut i) = inbox.lock() {
-                    *i = Some(lists.and_then(|l| l.as_array().cloned()).unwrap_or_default());
+                    *i = Some((project, lists.and_then(|l| l.as_array().cloned()).unwrap_or_default()));
                 }
                 wake();
             });
         } else if !self.asking {
-            // Woken when the next ask is due
-            let (wake, left) = (self.wake.clone(), EVERY.saturating_sub(self.asked.map(|a| a.elapsed()).unwrap_or_default()));
-            if left > Duration::ZERO && left < EVERY {
-                taskproxy::app::spawn(async move {
-                    tokio::time::sleep(left).await;
-                    wake();
-                });
-            }
+            self.wake_when_due();
         }
+    }
+
+    /// Takes in an answer for the project open: new ones added (and popped up after the first answer), gone ones
+    /// removed.
+    fn take(&mut self, lists: &[Value]) {
+        let (added, gone) = changes(&self.shown, lists);
+        for key in gone {
+            self.shown.remove(&key);
+        }
+        for n in added {
+            if self.started {
+                self.popups.push(n.clone());
+            }
+            self.shown.insert(format!("{}:{}", n.plugin, n.id), n);
+        }
+        self.started = true;
+    }
+
+    /// Wakes the window when the next ask is due: one waker for each ask.
+    fn wake_when_due(&mut self) {
+        let Some(asked) = self.asked else { return };
+        if self.waking_for == Some(asked) {
+            return;
+        }
+        let left = EVERY.saturating_sub(asked.elapsed());
+        if left.is_zero() {
+            return;
+        }
+        self.waking_for = Some(asked);
+        #[cfg(test)]
+        WAKERS.with(|n| n.set(n.get() + 1));
+        let wake = self.wake.clone();
+        taskproxy::app::spawn(async move {
+            tokio::time::sleep(left).await;
+            wake();
+        });
     }
 
     /// Closes one: it's read, so its plugin is told.
@@ -210,5 +252,55 @@ mod tests {
         assert_eq!(gone, ["jira:1"]);
         let parts = linked("Issue A-1 was assigned", &shown["jira:1"].links);
         assert_eq!(parts.iter().map(|p| (p.0, p.1.is_some())).collect::<Vec<_>>(), [("Issue ", false), ("A-1", true), (" was assigned", false)]);
+    }
+
+    /// Let go (a remote screen's shell closing), it stops listening for plugins changing.
+    #[test]
+    fn notifications_let_go_stop_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let notifications = Notifications::new(app.clone(), Arc::new(|| {}));
+        let stale = notifications.stale.clone();
+        assert_eq!(Arc::strong_count(&stale), 3, "its own, its listener's and this one");
+        drop(notifications);
+        assert_eq!(Arc::strong_count(&stale), 1, "only this one, the app still running");
+        drop(app);
+    }
+
+    /// Waiting for the next ask starts one waker for it, not one each frame `tick` runs (thousands of timers).
+    #[test]
+    fn one_waker_waits_for_each_ask_however_many_frames_draw() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut notifications = Notifications::new(app, Arc::new(|| {}));
+        let before = WAKERS.with(|n| n.get());
+        notifications.asked = Some(Instant::now());
+        for _ in 0..5 {
+            notifications.wake_when_due();
+        }
+        assert_eq!(WAKERS.with(|n| n.get()) - before, 1);
+        // The next ask gets a waker of its own
+        notifications.asked = Some(Instant::now() + Duration::from_millis(1));
+        notifications.wake_when_due();
+        assert_eq!(WAKERS.with(|n| n.get()) - before, 2);
+    }
+
+    /// An answer to an ask made in a project left since is dropped, never shown or popped up in the project open now;
+    /// one for the project open is taken.
+    #[test]
+    fn an_answer_for_a_project_left_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut notifications = Notifications::new(app, Arc::new(|| {}));
+        let lists = vec![json!({ "id": "jira", "name": "Jira", "items": [{ "id": "1", "title": "A-1 assigned" }] })];
+        notifications.started = true;
+        notifications.asking = true;
+        *notifications.inbox.lock().unwrap() = Some((Some(String::from("/left")), lists.clone()));
+        notifications.tick();
+        assert!(notifications.shown.is_empty() && notifications.popups.is_empty(), "dropped");
+        // (No project is open)
+        *notifications.inbox.lock().unwrap() = Some((None, lists));
+        notifications.tick();
+        assert_eq!(notifications.shown.len(), 1);
     }
 }

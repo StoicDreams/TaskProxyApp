@@ -399,13 +399,19 @@ impl Variables {
 
     /// Chooses another environment: the project's values now kept in the one left, and the new one's loaded.
     pub fn choose_environment(&mut self, name: &str) {
-        let (mut environments, active) = self.environments();
+        let (environments, active) = self.environments();
         if name == active {
             return;
         }
-        let Some((_, definitions)) = taskproxy::shell_view::project_variables(&self.app) else {
-            return;
-        };
+        if let Some(patch) = self.switch_patch(environments, Some(&active), name) {
+            self.patch_project(patch, None);
+        }
+    }
+
+    /// The patch making `name` the environment chosen among `environments`: the project's values now kept in
+    /// `leaving` (none when it's gone), and `name`'s loaded, all at once.
+    fn switch_patch(&self, mut environments: Vec<Value>, leaving: Option<&str>, name: &str) -> Option<Value> {
+        let (_, definitions) = taskproxy::shell_view::project_variables(&self.app)?;
         let keys: Vec<String> = definitions
             .iter()
             .map(|d| key_of(d).to_string())
@@ -413,7 +419,7 @@ impl Variables {
             .collect();
         for env in environments
             .iter_mut()
-            .filter(|e| e["name"] == active.as_str())
+            .filter(|e| leaving.is_some_and(|leaving| e["name"] == leaving))
         {
             if !env["variables"].is_object() {
                 env["variables"] = json!({});
@@ -444,7 +450,7 @@ impl Variables {
             String::from("_activeEnvironment"),
             Value::String(name.to_string()),
         );
-        self.patch_project(json!({ "set": set, "remove": remove }), None);
+        Some(json!({ "set": set, "remove": remove }))
     }
 
     /// Adds, renames or deletes an environment.
@@ -509,13 +515,15 @@ impl Variables {
                 }
                 environments.retain(|e| e["name"] != name.as_str());
                 if active == name {
-                    // (The first is chosen, and its values loaded)
+                    // (The first is chosen, and its values loaded, in one patch: two, the second made from what the
+                    // first hadn't changed yet, put the environment deleted back or left its values in the project)
                     active = environments[0]["name"]
                         .as_str()
                         .unwrap_or("dev")
                         .to_string();
-                    self.patch_project(json!({ "set": { "_environments": environments, "_activeEnvironment": name } }), None);
-                    self.choose_environment(&active);
+                    if let Some(patch) = self.switch_patch(environments, None, &active) {
+                        self.patch_project(patch, None);
+                    }
                     self.note = Some((format!("Environment {name} deleted"), Variant::Success));
                     return;
                 }
@@ -1206,6 +1214,14 @@ mod tests {
         v.manage(EnvChange::Delete(String::from("dev")));
         until(&mut v, |v| v.environments().1 == "live").await;
         assert_eq!(v.project_rows()[0].1, "Prod");
+        // The one deleted is gone, and the project's own values (what scripts get) are the one chosen's (2026-12-09:
+        // a second patch, made before the first landed, put it back, or left its values in the project)
+        until(&mut v, |v| {
+            v.environments().0.len() == 1
+                && v.data("_activeEnvironment") == json!("live")
+                && v.data("name") == json!("Prod")
+        })
+        .await;
         // Global: a value set with no definition is defined as a secret
         v.set(Scope::Global, "token", "abc");
         until(&mut v, |v| {

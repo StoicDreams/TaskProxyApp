@@ -157,6 +157,8 @@ enum Incoming {
 
 pub struct Home {
     app: AppCtx,
+    /// Its listener for the projects' markers, let go with it (a remote screen's Settings comes and goes).
+    listener: u64,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Performance and Updates, as the native Settings draws them.
@@ -212,10 +214,16 @@ pub struct Home {
     importing: Arc<Mutex<bool>>,
 }
 
+impl Drop for Home {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl Home {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Home {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             // Each project's markers as they're read: with many projects, waiting for all of them took seconds
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
@@ -225,13 +233,14 @@ impl Home {
                     inbox.push(Incoming::One(ci, path, value));
                     wake();
                 }
-            });
-        }
+            })
+        };
         Home {
+            listener,
             settings: Settings::new(app.clone(), wake.clone()),
             ai: crate::ai_settings::AiSettings::new(app.clone(), wake.clone()),
             local_models: crate::local_models::LocalModels::new(app.clone(), wake.clone()),
-            keymap: crate::keys::KeymapTab::default(),
+            keymap: crate::keys::KeymapTab::new(wake.clone()),
             import_ai: import_ai::ImportAi::default(),
             app,
             inbox,
@@ -1051,7 +1060,10 @@ impl Home {
             self.confirm_delete_key = true;
         }
         if generate {
-            self.key = taskproxy::shell_view::new_security_key();
+            match taskproxy::shell_view::new_security_key() {
+                Ok(key) => self.key = key,
+                Err(err) => self.note("key", err, "danger"),
+            }
         }
         {
             let r = &save[0];
@@ -1131,11 +1143,14 @@ impl Home {
                 *i = true;
             }
             let navigation = taskproxy::shell_view::navigation_value(&self.app);
+            // (The pages and their links go to the project open now, never one opened while they're imported)
+            let project = crate::page_manage::open_project_id(&self.app).unwrap_or_default();
             taskproxy::app::spawn(async move {
                 let said = async {
                     let args = Args::new(json!({ "folder": folder, "parent": parent, "navigation": navigation, "overrides": overrides }))?;
+                    crate::page_manage::require_open(&app, &project)?;
                     let result = taskproxy::commands::from_window(&app, crate::host::WINDOW, "import_page_folder", args).await?;
-                    taskproxy::shell_view::save_navigation_value(&app, result["navigation"].clone()).await?;
+                    crate::page_manage::save_navigation_in(&app, &project, crate::page_manage::Navigation::Value(result["navigation"].clone())).await?;
                     let n = result["pages"].as_u64().unwrap_or(0);
                     let pages = format!("{n} {}", if n == 1 { "page" } else { "pages" });
                     let done = match &parent {
@@ -1285,6 +1300,19 @@ mod tests {
         assert_eq!(home.borrow().notes["convert"], (String::from("Updated 1 page to the current page format.\nSite: 1 page"), "success"));
         harness.step();
         assert!(harness.query(Role::Button, "Update All Pages").is_some(), "it can be run again");
+    }
+
+    /// Let go (a remote screen's shell closing), Settings stops listening for the projects' markers.
+    #[test]
+    fn home_let_go_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let home = Home::new(app.clone(), Arc::new(|| {}));
+        let inbox = home.inbox.clone();
+        assert_eq!(Arc::strong_count(&inbox), 3, "its own, its listener's and this one");
+        drop(home);
+        assert_eq!(Arc::strong_count(&inbox), 1, "only this one, the app still running");
+        drop(app);
     }
 
     #[test]

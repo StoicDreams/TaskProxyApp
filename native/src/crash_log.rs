@@ -53,11 +53,9 @@ pub fn append(path: &Path, entry: &str, kept: usize) -> std::io::Result<()> {
     let mut text = std::fs::read_to_string(path).unwrap_or_default();
     text.push_str(entry);
     if text.len() > kept {
-        let from = text.len() - kept;
-        let start = text[from..]
-            .find("\n== ")
-            .map(|at| from + at + 1)
-            .unwrap_or_else(|| (from..text.len()).find(|&at| text.is_char_boundary(at)).unwrap_or(text.len()));
+        // (From the first whole character, so a message in any language can't make the slice panic)
+        let from = (text.len() - kept..text.len()).find(|&at| text.is_char_boundary(at)).unwrap_or(text.len());
+        let start = text[from..].find("\n== ").map(|at| from + at + 1).unwrap_or(from);
         text = text[start..].to_string();
     }
     let mut file = std::fs::File::create(path)?;
@@ -124,5 +122,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "== one\nfirst\n== two\nsecond\n");
         append(&path, "== three\nthird\n", 30).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "== two\nsecond\n== three\nthird\n");
+    }
+
+    /// Keeping the newest bytes never cuts a character in two, wherever the cut falls.
+    #[test]
+    fn the_log_is_cut_between_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        for kept in 1..12 {
+            std::fs::write(&path, "").unwrap();
+            append(&path, "== één\nüber ✓\n", kept).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.len() <= kept, "{kept}: {text:?}");
+            assert!("== één\nüber ✓\n".ends_with(&text), "{kept}: {text:?}");
+        }
     }
 }

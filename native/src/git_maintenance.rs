@@ -13,7 +13,8 @@ use taskproxy::commands::Args;
 
 enum Incoming {
     Files(String, Result<Value, String>),
-    Done(Result<Value, String>, bool),
+    /// An action ended: the repo it ran in, what it said, and whether it rewrote history.
+    Done(String, Result<Value, String>, bool),
 }
 
 /// An action asked about first.
@@ -31,7 +32,10 @@ pub struct Maintenance {
     /// The repo the list was read for, and the list.
     pub files: Option<(String, Result<Vec<Value>, String>)>,
     pub chosen: BTreeSet<String>,
+    /// Whether anything asked for is still going (in whichever repo): the actions are off until it ends.
     pub busy: bool,
+    /// How many asks are still going: another repo chosen meanwhile still waits for them.
+    working: usize,
     pub note: Option<(String, &'static str)>,
     asking: Option<Asking>,
     pub message: String,
@@ -67,14 +71,25 @@ impl Maintenance {
     fn read(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, repo: &str) {
         let r = repo.to_string();
         self.files = Some((r.clone(), Ok(Vec::new())));
-        self.busy = true;
+        self.started();
         self.call(app, wake, "git_big_files", json!({ "repo": repo }), move |result| Incoming::Files(r, result));
     }
 
-    fn run(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, name: &str, args: Value, rewrites: bool) {
-        self.busy = true;
+    fn run(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, repo: &str, name: &str, args: Value, rewrites: bool) {
+        self.started();
         self.note = Some((String::from("Working… a large repository can take a while."), "info"));
-        self.call(app, wake, name, args, move |result| Incoming::Done(result, rewrites));
+        let repo = repo.to_string();
+        self.call(app, wake, name, args, move |result| Incoming::Done(repo, result, rewrites));
+    }
+
+    fn started(&mut self) {
+        self.working += 1;
+        self.busy = true;
+    }
+
+    fn ended(&mut self) {
+        self.working = self.working.saturating_sub(1);
+        self.busy = self.working > 0;
     }
 
     /// The tab for repo `repo` ("" the project's root).
@@ -83,26 +98,35 @@ impl Maintenance {
         for item in items {
             match item {
                 Incoming::Files(r, result) => {
-                    self.busy = false;
+                    self.ended();
                     if self.files.as_ref().is_some_and(|(at, _)| *at == r) {
                         self.files = Some((r, result.map(|v| v.as_array().cloned().unwrap_or_default())));
                     }
                 }
-                Incoming::Done(result, rewrites) => {
-                    self.busy = false;
+                Incoming::Done(ran_in, result, rewrites) => {
+                    self.ended();
                     match result {
                         Ok(said) => self.note = Some((said.as_str().unwrap_or("Done.").to_string(), "success")),
                         Err(err) => self.note = Some((err, "danger")),
                     }
                     if rewrites {
                         self.rewritten = true;
-                        self.chosen.clear();
-                        self.read(app, wake, repo);
+                        // (Another repo shown meanwhile keeps its list and ticks: the one rewritten is read again
+                        // once shown)
+                        if ran_in == repo {
+                            self.chosen.clear();
+                            self.read(app, wake, repo);
+                        } else if self.files.as_ref().is_some_and(|(r, _)| *r == ran_in) {
+                            self.files = None;
+                        }
                     }
                 }
             }
         }
         if self.files.as_ref().is_none_or(|(r, _)| r != repo) {
+            // (Files ticked in another repository are never taken out of this one's history)
+            self.chosen.clear();
+            self.asking = None;
             self.read(app, wake, repo);
         }
         ui.wrapped_label("Make the repository smaller: see what takes the room in its history, take files out of every commit, or start its history again from the files now. These rewrite history: everyone else working on it must clone it afresh (or reset to it) once it's force pushed. What each branch was is noted in .git/taskproxy-rewrite.log, so it can be put back until the repository is compacted.");
@@ -194,10 +218,10 @@ impl Maintenance {
         if let Some(yes) = ui.confirm_dialog(&mut open, title, &text, act, "Cancel") {
             if yes {
                 match asking {
-                    Asking::Remove => self.run(app, wake, "git_remove_from_history", json!({ "repo": repo, "paths": chosen }), true),
-                    Asking::Squash => self.run(app, wake, "git_squash_history", json!({ "repo": repo, "message": self.message }), true),
-                    Asking::Compact => self.run(app, wake, "git_compact", json!({ "repo": repo }), false),
-                    Asking::Push => self.run(app, wake, "git_force_push", json!({ "repo": repo }), false),
+                    Asking::Remove => self.run(app, wake, repo, "git_remove_from_history", json!({ "repo": repo, "paths": chosen }), true),
+                    Asking::Squash => self.run(app, wake, repo, "git_squash_history", json!({ "repo": repo, "message": self.message }), true),
+                    Asking::Compact => self.run(app, wake, repo, "git_compact", json!({ "repo": repo }), false),
+                    Asking::Push => self.run(app, wake, repo, "git_force_push", json!({ "repo": repo }), false),
                 }
             }
             self.asking = None;
@@ -218,6 +242,58 @@ mod tests {
         assert_eq!(size(512), "512 bytes");
         assert_eq!(size(2048), "2.0 KB");
         assert_eq!(size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    /// Files ticked in one repository aren't kept ticked when the tab shows another, where Remove from History would
+    /// take them out of that one's history.
+    #[test]
+    fn files_ticked_in_one_repository_are_let_go_in_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let tab = std::rc::Rc::new(std::cell::RefCell::new(Maintenance::default()));
+        tab.borrow_mut().files = Some((String::from("first"), Ok(vec![json!({ "path": "big.bin", "total": 9, "largest": 9, "versions": 1, "current": true })])));
+        tab.borrow_mut().chosen.insert(String::from("big.bin"));
+        tab.borrow_mut().asking = Some(Asking::Remove);
+        let repo = std::rc::Rc::new(std::cell::RefCell::new(String::from("first")));
+        let (drawn, drawn_app, shown) = (tab.clone(), app.clone(), repo.clone());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui, &drawn_app, &wake, &shown.borrow()));
+        h.set_size(fabric_ui::vec2(1200.0, 1200.0)).step();
+        assert!(tab.borrow().chosen.contains("big.bin"), "kept while its repository shows");
+        *repo.borrow_mut() = String::from("second");
+        h.step();
+        assert!(tab.borrow().chosen.is_empty(), "let go in another repository");
+        assert!(h.query(Role::AlertDialog, "Remove from History").is_none(), "nothing asked about in another repository");
+    }
+
+    /// A rewrite running in one repository while another was chosen: the other's list being read set the tab idle
+    /// (its actions on) while the rewrite still ran, and the rewrite's end let go of the other's ticks and read it.
+    #[test]
+    fn a_rewrite_in_one_repository_keeps_the_tab_busy_and_leaves_another_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let tab = std::rc::Rc::new(std::cell::RefCell::new(Maintenance::default()));
+        let list = vec![json!({ "path": "big.bin", "total": 9, "largest": 9, "versions": 1, "current": true })];
+        {
+            let mut t = tab.borrow_mut();
+            // Remove from History running in "first", then "second" chosen and its list asked for
+            t.started();
+            t.started();
+            t.files = Some((String::from("second"), Ok(Vec::new())));
+            t.inbox.lock().unwrap().push(Incoming::Files(String::from("second"), Ok(Value::Array(list.clone()))));
+        }
+        let (drawn, drawn_app) = (tab.clone(), app.clone());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui, &drawn_app, &wake, "second"));
+        h.set_size(fabric_ui::vec2(1200.0, 1200.0)).step();
+        assert!(tab.borrow().busy, "the rewrite in the first still runs");
+        tab.borrow_mut().chosen.insert(String::from("big.bin"));
+        tab.borrow().inbox.lock().unwrap().push(Incoming::Done(String::from("first"), Ok(json!("Removed.")), true));
+        h.step();
+        let t = tab.borrow();
+        assert!(!t.busy && t.rewritten);
+        assert!(t.chosen.contains("big.bin"), "the second's ticks are kept");
+        assert_eq!(t.files.as_ref().map(|(r, f)| (r.as_str(), f.as_ref().map(Vec::len))), Some(("second", Ok(1))), "the second's list isn't read again");
     }
 
     /// The tab lists what takes the room, and a file ticked and removed (asked first) is in no commit after.

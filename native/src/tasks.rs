@@ -29,6 +29,14 @@ use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 use taskproxy::services::tasks::items::{Kind, Status, is_quick_tag};
 
+/// What the Tasks screen says about how work moves through it, above its tabs.
+pub(crate) const HOW_TITLE: &str = "How work moves through Tasks";
+pub(crate) const HOW_IT_WORKS: &str = "1. **Define the problem.** A problem is anything that needs solving: something people struggle with, or a feature or goal the project should reach.
+2. **Propose solutions.** Add each idea as a solution to the problem. Research them, compare them, and prototype them if that helps, then choose the one to build. Choosing it cancels the others.
+3. **Track the work in tasks.** Whoever works on the chosen solution adds tasks for what they're doing, and keeps them up to date as the work goes.
+
+In a project shared by several people, anyone can add and update problems and solutions. Tasks belong to the person doing the work: only they add and update them. A task records work someone is doing; it isn't a way to assign work to someone.";
+
 /// The scopes, as the switch names them, and as kept and sent.
 pub const SCOPES: [(&str, &str); 3] = [("This Project", "project"), ("This Computer", "computer"), ("Every Project", "all")];
 /// The page's tabs.
@@ -146,10 +154,12 @@ impl Draft {
 
 pub(crate) enum Incoming {
     Listed(String, Result<Value, String>),
-    All(Result<Value, String>),
+    /// Every project's items, for the toggles asked with (their key, as `Listed`'s).
+    All(String, Result<Value, String>),
     Item(String, Result<Value, String>),
     Stories(String, Result<Value, String>),
-    Saved(Result<Value, String>),
+    /// A save of the item `id`, with the fields it sent (none for a name or type), and its answer.
+    Saved(String, Option<BTreeMap<String, String>>, Result<Value, String>),
     /// A change made (new, tag, move, link, delete, publish, import): the item to choose after, and what to say.
     Changed(Option<String>, Result<Value, String>, &'static str),
     Sync(Result<Value, String>),
@@ -163,6 +173,8 @@ pub(crate) enum Incoming {
 struct Moving(String);
 
 pub struct TasksPage {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     app: AppCtx,
     wake: Arc<dyn Fn() + Send + Sync>,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -196,19 +208,26 @@ pub struct TasksPage {
     reveal: Option<fabric_ui::widgets::SplitPane>,
 }
 
+impl Drop for TasksPage {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl TasksPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> TasksPage {
         let stale = Arc::new(AtomicBool::new(false));
-        {
+        let listener = {
             let (stale, wake) = (stale.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, _| {
                 if event == taskproxy::services::tasks::CHANGED || event == "sync-changed" {
                     stale.store(true, Ordering::SeqCst);
                     wake();
                 }
-            });
-        }
+            })
+        };
         TasksPage {
+            listener,
             app,
             wake,
             inbox: Arc::default(),
@@ -287,6 +306,8 @@ impl TasksPage {
         self.stories_asked = None;
         self.story_chosen = None;
         self.dialog = None;
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's with its id)
+        self.confirm_delete = None;
         self.reveal = Some(fabric_ui::widgets::SplitPane::First);
         // What was chosen last time in this project
         let kept = |key: &str| taskproxy::shell_view::project_value(&self.app, key).map(|(_, v)| v);
@@ -310,7 +331,7 @@ impl TasksPage {
         if self.asked.as_deref() != Some(key.as_str()) {
             self.asked = Some(key.clone());
             if self.every_project() {
-                self.call("tasks_all_projects", json!({ "filter": self.toggles }), Incoming::All);
+                self.call("tasks_all_projects", json!({ "filter": self.toggles }), move |r| Incoming::All(key, r));
             } else {
                 self.call("tasks_list", json!({ "scope": self.scope_name(), "filter": self.toggles }), move |r| Incoming::Listed(key, r));
             }
@@ -357,7 +378,13 @@ impl TasksPage {
                         self.list = Some(result);
                     }
                 }
-                Incoming::All(result) => self.all = Some(result),
+                // (Only the answer to what was asked last: an older one, for toggles since changed, arriving after it
+                // would show items the toggles don't)
+                Incoming::All(key, result) => {
+                    if self.asked.as_deref() == Some(key.as_str()) {
+                        self.all = Some(result);
+                    }
+                }
                 Incoming::Item(id, result) => {
                     if self.chosen.as_deref() == Some(id.as_str()) {
                         // (An edit going on keeps its text, and its version: saving it shows any change made since)
@@ -379,19 +406,19 @@ impl TasksPage {
                         self.stories = Some(result);
                     }
                 }
-                Incoming::Saved(result) => {
+                Incoming::Saved(id, sent, result) => {
                     self.saving = false;
+                    // (Another item chosen meanwhile keeps showing: the answer is only said)
+                    let shown = self.chosen.as_deref() == Some(id.as_str());
                     match result {
-                        Ok(answer) if answer["conflict"].is_object() => self.conflict = Some(answer["conflict"].clone()),
+                        Ok(answer) if answer["conflict"].is_object() && shown => self.conflict = Some(answer["conflict"].clone()),
+                        Ok(answer) if answer["conflict"].is_object() => {
+                            self.note = Some((String::from("It wasn't saved: its file changed on disk meanwhile."), "warning"));
+                        }
                         Ok(answer) => {
-                            let saved = answer["saved"].clone();
-                            let mut with_questions = saved.clone();
-                            if let Some(Ok(was)) = &self.item {
-                                with_questions["questions"] = was["questions"].clone();
+                            if shown {
+                                self.saved(&id, sent.as_ref(), &answer["saved"]);
                             }
-                            self.conflict = None;
-                            self.draft = Some(Draft::of(&with_questions));
-                            self.item = Some(Ok(with_questions));
                             self.asked = None;
                             self.note = Some((String::from("Saved."), "success"));
                         }
@@ -425,11 +452,36 @@ impl TasksPage {
         }
     }
 
+    /// The item chosen as saved, keeping what was typed into it since the save was sent (or, for a name or type,
+    /// what was typed and not saved yet) as an edit still to save. Read again when its type changed, since its
+    /// fields and their questions did.
+    fn saved(&mut self, id: &str, sent: Option<&BTreeMap<String, String>>, saved: &Value) {
+        let was = self.item.as_ref().and_then(|i| i.as_ref().ok());
+        let same_kind = was.is_some_and(|was| was["kind"] == saved["kind"]);
+        let mut with_questions = saved.clone();
+        if let Some(was) = was.filter(|_| same_kind) {
+            with_questions["questions"] = was["questions"].clone();
+        }
+        let mut draft = Draft::of(&with_questions);
+        if let Some(typed) = self.draft.as_ref().filter(|d| same_kind && d.id == id && sent.map_or(d.changed(), |sent| d.fields != *sent)) {
+            draft.fields = typed.fields.clone();
+        }
+        self.conflict = None;
+        self.draft = Some(draft);
+        self.item = Some(Ok(with_questions));
+        if !same_kind {
+            self.ask_item(id);
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load();
         self.receive();
         self.ask();
         self.header_ui(ui);
+        ui.collapsing_with_id("tasks-how", HOW_TITLE, true, |ui| {
+            crate::webui_md::markdown_ui(ui, HOW_IT_WORKS);
+        });
         if self.project.is_none() && self.scope == 0 {
             ui.wrapped_label("Open a project to see its tasks, or switch to This Computer for your own.");
         }
@@ -920,7 +972,8 @@ impl TasksPage {
     pub fn save(&mut self, draft: &Draft, base: Option<String>) {
         let fields: Vec<Value> = draft.fields.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
         self.saving = true;
-        self.call("tasks_save", json!({ "scope": self.scope_name(), "item": { "id": draft.id, "fields": fields }, "base": base }), Incoming::Saved);
+        let (id, sent) = (draft.id.clone(), draft.fields.clone());
+        self.call("tasks_save", json!({ "scope": self.scope_name(), "item": { "id": draft.id, "fields": fields }, "base": base }), move |r| Incoming::Saved(id, Some(sent), r));
     }
 
     /// The items it links to (chips, each removable), the items linked to it, and adding a link by choosing an item.

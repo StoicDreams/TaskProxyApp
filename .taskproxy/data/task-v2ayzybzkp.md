@@ -3,11 +3,11 @@ id: "v2ayzybzkp"
 type: "task"
 name: "Tasks screen: less white space, as the UI standards say"
 tags:
-  - "status:in-review"
   - "solution:tasks-the-built-in-task-system"
+  - "status:done"
 order: "170VV"
 created: "2026-12-09T03:56:46Z"
-updated: "2026-12-09T03:56:46Z"
+updated: "2026-12-09T22:45:04Z"
 ---
 
 ## Summary

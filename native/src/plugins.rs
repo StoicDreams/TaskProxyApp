@@ -66,7 +66,8 @@ fn name_of(plugin: &Value) -> String {
 
 enum Incoming {
     Loaded { plugins: Vec<Value>, catalog: Option<Vec<Value>> },
-    Settings(String, Value),
+    /// A plugin's settings, for the project open when they were asked.
+    Settings(Option<String>, String, Value),
     Inspected { folder: String, manifest: Value },
     Note(&'static str, String, &'static str),
     Reload,
@@ -107,6 +108,8 @@ pub struct Plugins {
     kept_tab: crate::kept_tab::KeptTab,
     /// A plugin's settings for the open project changed, for the nav to list its pages again.
     pub changed: bool,
+    /// The project the settings shown, and those typed, are for.
+    for_project: Option<String>,
 }
 
 impl Plugins {
@@ -131,6 +134,7 @@ impl Plugins {
             tab: 0,
             kept_tab: crate::kept_tab::KeptTab::new("_pluginsTab"),
             changed: false,
+            for_project: None,
         }
     }
 
@@ -172,7 +176,25 @@ impl Plugins {
     fn read_settings(&mut self, id: &str) {
         let id = id.to_string();
         self.typed.clear();
-        self.call("plugin_settings", json!({ "id": id }), move |r| r.ok().map(|v| Incoming::Settings(id, v)));
+        let project = self.for_project.clone();
+        self.call("plugin_settings", json!({ "id": id }), move |r| r.ok().map(|v| Incoming::Settings(project, id, v)));
+    }
+
+    /// Settings belong to a project: another opened, what was shown and typed for the one before goes (typed there,
+    /// it could be saved for this one), and the chosen plugin's are read for this one.
+    fn follow_project(&mut self) {
+        let project = taskproxy::shell_view::open_project_path(&self.app);
+        if project == self.for_project {
+            return;
+        }
+        self.for_project = project;
+        self.typed.clear();
+        self.settings = None;
+        self.notes.remove("settings");
+        self.notes.remove("save");
+        if let Some(id) = self.chosen_installed.clone() {
+            self.read_settings(&id);
+        }
     }
 
     fn note(&mut self, part: &'static str, text: impl Into<String>, variant: &'static str) {
@@ -192,16 +214,21 @@ impl Plugins {
                     self.read_settings(&id);
                 }
             }
-            Incoming::Settings(id, view) => {
-                if self.chosen_installed.as_deref() == Some(id.as_str()) {
+            Incoming::Settings(project, id, view) => {
+                if self.chosen_installed.as_deref() == Some(id.as_str()) && project == self.for_project {
                     self.settings = Some((id, view));
                 }
             }
             Incoming::Inspected { folder, manifest } => self.pending = Some(Pending::Folder(folder, manifest)),
             Incoming::Note(part, text, variant) => {
                 // (Settings saved or cleared may set the project up for the plugin, or no longer)
-                self.changed |= matches!(part, "settings" | "save") && variant == "success";
+                let saved = matches!(part, "settings" | "save") && variant == "success";
+                self.changed |= saved;
                 self.note(part, text, variant);
+                // (Read again once the change is made: read beside it, the settings could come back as they were)
+                if saved && let Some(id) = self.chosen_installed.clone() {
+                    self.read_settings(&id);
+                }
             }
             Incoming::Reload => self.load(),
             Incoming::Changed(part, text, variant) => {
@@ -222,6 +249,7 @@ impl Plugins {
             saved |= matches!(item, Incoming::Note("settings" | "save", _, "success"));
             self.receive(item);
         }
+        self.follow_project();
         if self.chosen_installed.as_deref() != Some(id) {
             self.chosen_installed = Some(id.to_string());
             self.settings = None;
@@ -249,6 +277,7 @@ impl Plugins {
         for item in items {
             self.receive(item);
         }
+        self.follow_project();
         if !self.asked {
             self.load();
         }
@@ -964,6 +993,22 @@ mod tests {
         plugins.borrow_mut().changed = false;
         plugins.borrow_mut().receive(Incoming::Note("save", String::from("Settings weren't saved."), "danger"));
         assert!(!plugins.borrow().changed);
+    }
+
+    /// What was typed into a plugin's settings stayed when another project opened, and Save sent it to that one.
+    #[test]
+    fn settings_typed_for_one_project_go_when_another_opens() {
+        let (_dir, plugins) = manager();
+        plugins.borrow_mut().for_project = Some(String::from("/projects/before"));
+        plugins.borrow_mut().typed.insert(String::from("jira_api_token"), json!("typed for the project before"));
+        let drawn = plugins.clone();
+        let mut harness = Harness::new(move |ui| ui.scroll_area("plugins", f32::INFINITY, |ui| drawn.borrow_mut().ui(ui)));
+        harness.set_size(vec2(1000.0, 900.0)).step();
+        assert!(plugins.borrow().typed.is_empty());
+        assert!(plugins.borrow().settings.is_none(), "the settings shown were the other project's");
+        // (An answer asked in the project before is left out)
+        plugins.borrow_mut().receive(Incoming::Settings(Some(String::from("/projects/before")), String::from("jira"), json!({ "hasProject": true })));
+        assert!(plugins.borrow().settings.is_none());
     }
 
     /// A plugin in the catalog that needs a newer plugin spec than this Task Proxy supports says Task Proxy needs

@@ -25,10 +25,22 @@ pub enum Incoming {
 #[derive(Default)]
 pub struct Shown {
     pub busy: bool,
-    pub answer: Option<Result<Value, String>>,
+    /// The answer, shared with each frame that draws it (up to 50,000 rows).
+    pub answer: Option<Result<std::rc::Rc<Value>, String>>,
     pub tab: usize,
     pub sort: Option<fabric_ui::widgets::TableSort>,
     pub page: usize,
+    /// The rows' order, kept for the result and sort it was worked out for until either changes.
+    order: Option<(Ordered, std::rc::Rc<Vec<usize>>)>,
+}
+
+/// What a result's order was worked out for: its tab, and the column sorted by and whether down.
+type Ordered = (usize, Option<(String, bool)>);
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a result's rows were put in order on this thread, for tests that check it's kept.
+    pub static ORDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A run waiting to be asked about: the block's key and text, and the protected environment's name (typed to run).
@@ -119,7 +131,7 @@ impl Queries {
             match item {
                 Incoming::Ran(key, result) => {
                     let shown = self.shown.entry(key).or_default();
-                    (shown.busy, shown.answer, shown.tab, shown.page) = (false, Some(result), 0, 0);
+                    (shown.busy, shown.answer, shown.tab, shown.page, shown.order) = (false, Some(result.map(std::rc::Rc::new)), 0, 0, None);
                 }
                 Incoming::Tables(connection, result) => {
                     self.tables.insert(connection, Some(result));
@@ -223,12 +235,14 @@ impl Pages {
                 crate::widgets::alert(ui, err, "danger", false);
             }
             Some(Some(Ok(tables))) => {
-                let tables = tables.as_array().cloned().unwrap_or_default();
+                // (Drawn from what's kept, never a copy of the schema each frame)
+                let none = Vec::new();
+                let tables: &Vec<Value> = tables.as_array().unwrap_or(&none);
                 if tables.is_empty() {
                     ui.weak("The database has no tables.");
                 }
                 ui.group(|ui| {
-                    for t in &tables {
+                    for t in tables {
                         let table = t["table"].as_str().unwrap_or_default();
                         ui.collapsing(table, false, |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -315,7 +329,8 @@ impl Pages {
             }
             Some(Ok(answer)) => answer.clone(),
         };
-        let sets = answer["sets"].as_array().cloned().unwrap_or_default();
+        let none = Vec::new();
+        let sets: &Vec<Value> = answer["sets"].as_array().unwrap_or(&none);
         ui.weak(&format!("{} in {}, {} ms", answer["connection"].as_str().unwrap_or_default(), answer["environment"].as_str().unwrap_or_default(), answer["ms"]));
         if sets.len() > 1 {
             let names: Vec<String> = sets.iter().enumerate().map(|(i, s)| format!("Result {} ({})", i + 1, s["rows"].as_array().map_or(0, Vec::len))).collect();
@@ -329,8 +344,8 @@ impl Pages {
             ui.weak("Nothing came back.");
             return;
         };
-        let columns = set["columns"].as_array().cloned().unwrap_or_default();
-        let rows = set["rows"].as_array().cloned().unwrap_or_default();
+        let columns: &Vec<Value> = set["columns"].as_array().unwrap_or(&none);
+        let rows: &Vec<Value> = set["rows"].as_array().unwrap_or(&none);
         if columns.is_empty() {
             let n = set["affected"].as_u64().unwrap_or(0);
             crate::widgets::alert(ui, &format!("{n} row{} changed.", if n == 1 { "" } else { "s" }), "success", false);
@@ -345,22 +360,32 @@ impl Pages {
             export = ui.small_button("Export CSV").clicked();
         });
         if copy {
-            ui.copy_text(csv(&columns, &rows));
+            ui.copy_text(csv(columns, rows));
         }
         if export {
-            let (text, app, title) = (csv(&columns, &rows), self.app.clone(), self.loaded.as_ref().map(|l| l.now.title.clone()).unwrap_or_default());
+            let (text, app, title) = (csv(columns, rows), self.app.clone(), self.loaded.as_ref().map(|l| l.now.title.clone()).unwrap_or_default());
             crate::ui::spawn_command(false, async move {
                 let headers = HashMap::from([(String::from("x-export-title"), super::bar::encode_component(&title)), (String::from("x-export-kind"), String::from("csv"))]);
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "export_save", Args::raw(text.into_bytes(), headers)).await;
             });
         }
-        // The rows, sorted as chosen, a page at a time
-        let order = match &shown.sort {
-            Some(sort) => match columns.iter().position(|c| c.as_str() == Some(sort.column.as_str())) {
-                Some(at) => sorted(&rows, at, sort.direction == fabric_ui::SortDirection::Descending),
-                None => (0..rows.len()).collect(),
-            },
-            None => (0..rows.len()).collect(),
+        // The rows, sorted as chosen (once for each sort, not every frame), a page at a time
+        let want: Ordered = (shown.tab, shown.sort.as_ref().map(|s| (s.column.clone(), s.direction == fabric_ui::SortDirection::Descending)));
+        let order = match &shown.order {
+            Some((had, order)) if *had == want => order.clone(),
+            _ => {
+                #[cfg(test)]
+                ORDERED.with(|n| n.set(n.get() + 1));
+                let order = std::rc::Rc::new(match &want.1 {
+                    Some((column, down)) => match columns.iter().position(|c| c.as_str() == Some(column.as_str())) {
+                        Some(at) => sorted(rows, at, *down),
+                        None => (0..rows.len()).collect(),
+                    },
+                    None => (0..rows.len()).collect(),
+                });
+                shown.order = Some((want, order.clone()));
+                order
+            }
         };
         let pages = rows.len().div_ceil(PAGE_ROWS).max(1);
         shown.page = shown.page.min(pages - 1);
@@ -402,6 +427,29 @@ mod tests {
         let columns = vec![json!("id"), json!("note")];
         let rows = vec![json!([1, "plain"]), json!([2, "a, \"b\"\nc"]), json!([null, null])];
         assert_eq!(csv(&columns, &rows), "id,note\n1,plain\n2,\"a, \"\"b\"\"\nc\"\n,\n");
+    }
+
+    /// A result's rows are put in order once for each sort chosen, not every frame they're drawn (a result can hold
+    /// 50,000 rows).
+    #[test]
+    fn a_results_rows_are_sorted_once_for_each_sort_not_every_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let pages = std::rc::Rc::new(std::cell::RefCell::new(Pages::new(app, Arc::new(|| {}))));
+        let answer = json!({ "connection": "app", "environment": "dev", "ms": 1, "sets": [{ "columns": ["id", "name"], "rows": [[2, "b"], [1, "a"], [3, "c"]] }] });
+        pages.borrow_mut().queries.inbox.lock().unwrap().push(Incoming::Ran(String::from("q"), Ok(answer)));
+        pages.borrow_mut().queries.receive();
+        pages.borrow_mut().queries.shown.get_mut("q").unwrap().sort = Some(fabric_ui::widgets::TableSort { column: String::from("id"), direction: fabric_ui::SortDirection::Ascending });
+        let drawn = pages.clone();
+        let before = ORDERED.with(|n| n.get());
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().results_ui(ui, "q"));
+        h.set_size(fabric_ui::vec2(800.0, 600.0)).steps(5);
+        assert_eq!(ORDERED.with(|n| n.get()) - before, 1, "kept between frames");
+        h.get_label("3 rows");
+        // Another sort is worked out again
+        pages.borrow_mut().queries.shown.get_mut("q").unwrap().sort = Some(fabric_ui::widgets::TableSort { column: String::from("name"), direction: fabric_ui::SortDirection::Descending });
+        h.steps(2);
+        assert_eq!(ORDERED.with(|n| n.get()) - before, 2);
     }
 
     #[test]

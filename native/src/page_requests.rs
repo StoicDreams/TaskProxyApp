@@ -264,7 +264,8 @@ impl Pages {
                     ui.wrapped_label(&format!("{k}: {v}"));
                 }
             });
-            let body = answer["body"].as_str().unwrap_or_default().to_string();
+            // (Read from the answer kept, never a copy of it each frame: a body can be 5 MB)
+            let body = answer["body"].as_str().unwrap_or_default();
             let kind = answer["kind"].as_str().unwrap_or("text");
             if kind == "image" {
                 self.answer_picture_ui(ui, key, answer);
@@ -290,7 +291,7 @@ impl Pages {
                     }
                 }
                 if ui.small_button("Copy Body").clicked() {
-                    ui.copy_text(&body);
+                    ui.copy_text(body);
                 }
             });
             if answer["cut"] == true {
@@ -298,7 +299,7 @@ impl Pages {
             }
             if kind == "json" && !raw
                 && let Some(parsed) = self.requests.parsed.get(key).cloned().or_else(|| {
-                    let parsed = std::rc::Rc::new(serde_json::from_str::<Value>(&body).ok()?);
+                    let parsed = std::rc::Rc::new(serde_json::from_str::<Value>(body).ok()?);
                     self.requests.parsed.insert(key.to_string(), parsed.clone());
                     Some(parsed)
                 })
@@ -308,8 +309,8 @@ impl Pages {
                 return;
             }
             let language = if kind == "json" { "json" } else { "" };
-            let tokens = self.highlights.tokens(&crate::code_block::block_path(language), &body);
-            crate::code_block::lines(ui, &body, tokens, true);
+            let tokens = self.highlights.tokens(&crate::code_block::block_path(language), body);
+            crate::code_block::lines(ui, body, tokens, true);
         });
     }
 

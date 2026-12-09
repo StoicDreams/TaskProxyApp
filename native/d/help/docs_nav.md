@@ -4,6 +4,13 @@ subtitle: ""
 ---
 
 <!-- tabs -->
+<!-- tab: The Navigation -->
+
+- **Docked**: The navigation shows down the window's side, with the project picker, the project's pages, its screens' buttons and the Task Proxy logo. At its bottom, the first button moves it to the window's other side, the second hides it, and the last closes it.
+- **Hidden**: While the navigation isn't showing, the Task Proxy logo sits in the favorites bar's corner on the navigation's side, with the project picker beside it. Click the logo for the start menu: the same pages and screens in a panel sized to them, opening on that side. Going anywhere from it, pressing Escape, or clicking anywhere else closes it. A page's last lines scroll up clear of the logo.
+- **Its side**: **Set navigation to right** (or left), in the navigation or the start menu, moves the navigation, the logo, the project picker and the start menu to that side.
+- **Docking it again**: The start menu's top has the same controls. **Dock navigation** shows the navigation down the window's side again.
+
 <!-- tab: Nav Manager -->
 
 - **Opening it**: Choose **Manage Navigation** from a page's **Page** menu, or from the right-click menu of any page or folder in the navigation.

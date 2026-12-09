@@ -206,14 +206,17 @@ enum Incoming {
     Settings(String, Result<LogSettings, String>),
     /// A source's lines, for the project they were asked in (source ids are the same in every project).
     Lines { project: Option<String>, source: String, result: Result<Value, String> },
-    Saved(Result<LogSettings, String>),
+    /// A save's answer, for the project it was made in.
+    Saved(Option<String>, Result<LogSettings, String>),
     Failed(String),
     Note(String, &'static str),
-    Formats(Result<Value, String>),
-    FormatsSaved(Result<(), String>),
-    Reports(Result<Reports, String>),
-    ReportsSaved(Result<Reports, String>, String),
-    Index(Result<Value, String>),
+    /// The formats, and the example format saved, each for the project asked in.
+    Formats(Option<String>, Result<Value, String>),
+    FormatsSaved(Option<String>, Result<(), String>),
+    /// The saved reports, a save of them, and the index's state, each for the project asked in.
+    Reports(Option<String>, Result<Reports, String>),
+    ReportsSaved(Option<String>, Result<Reports, String>, String),
+    Index(Option<String>, Result<Value, String>),
     Answer(Query, Result<Value, String>),
     OpenFile(String),
     /// The logs set-up plugins read from their services (`logs_plugin_sources`).
@@ -270,8 +273,8 @@ pub struct Logs {
     /// What an alert raised offers: its text, the button's words, and the route it opens (a watched pattern's runbook).
     pub alert_actions: Vec<(String, String, String)>,
     watch_last: HashMap<String, Instant>,
-    /// A source asked to be deleted.
-    confirm_delete: Option<usize>,
+    /// A source asked to be deleted, as its dialog had it (found again by its id).
+    confirm_delete: Option<LogSource>,
     version: u64,
     /// The tab shown, kept per project.
     pub tab: usize,
@@ -293,6 +296,14 @@ pub struct Logs {
     caught_up: bool,
     /// The AI Guide's Suggest Log Sources, reviewed here.
     pub guide: crate::ai_guide::Review,
+    /// The lines the filter shows, kept until the lines, the filter or (for a time filter) the second change.
+    shown: Option<(u64, Filter, i64, std::rc::Rc<Vec<usize>>)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the filter was run over the lines on this thread, for tests that check it's kept.
+    pub static FILTERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A new ticket's address `to` (a plugin's Create page), filled with entries' text: the first line as its summary,
@@ -367,6 +378,7 @@ impl Logs {
             reveal: None,
             caught_up: false,
             guide: crate::ai_guide::Review::new(app.clone(), wake.clone()),
+            shown: None,
             app,
             wake,
         }
@@ -450,11 +462,15 @@ impl Logs {
         self.project = project.clone();
         self.settings = None;
         self.chosen = None;
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
+        self.confirm_delete = None;
+        self.editing = None;
+        self.form = None;
         self.clear_lines();
         self.formats = None;
         if let Some(project) = project {
             self.call("logs_settings", json!({}), move |r| Incoming::Settings(project, Logs::read_settings(r)));
-            self.call("logs_formats", json!({}), Incoming::Formats);
+            self.ask_formats();
         }
     }
 
@@ -484,7 +500,15 @@ impl Logs {
                         self.settings = Some(result);
                     }
                 }
-                Incoming::Saved(result) => match result {
+                // (A save's or the formats' answer for a project left since lands nowhere)
+                Incoming::Saved(project, _)
+                | Incoming::Formats(project, _)
+                | Incoming::FormatsSaved(project, _)
+                | Incoming::Reports(project, _)
+                | Incoming::ReportsSaved(project, _, _)
+                | Incoming::Index(project, _)
+                    if project != self.project => {}
+                Incoming::Saved(_, result) => match result {
                     Ok(settings) => {
                         if self.chosen.as_ref().is_some_and(|c| !settings.sources.iter().any(|s| s.id == *c)) {
                             self.chosen = None;
@@ -499,24 +523,24 @@ impl Logs {
                 Incoming::Failed(err) => self.note = Some((err, "danger")),
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
-                Incoming::Formats(result) => self.formats = Some(result),
-                Incoming::FormatsSaved(result) => match result {
+                Incoming::Formats(_, result) => self.formats = Some(result),
+                Incoming::FormatsSaved(_, result) => match result {
                     Ok(()) => {
-                        self.call("logs_formats", json!({}), Incoming::Formats);
+                        self.ask_formats();
                         crate::files::open_in_files(&self.app, FORMATS_FILE);
                         self.open_file = Some(FORMATS_FILE.to_string());
                     }
                     Err(err) => self.note = Some((format!("The log formats couldn't be saved: {err}"), "danger")),
                 },
-                Incoming::Reports(result) => self.search.saved = Some(result),
-                Incoming::ReportsSaved(result, said) => match result {
+                Incoming::Reports(_, result) => self.search.saved = Some(result),
+                Incoming::ReportsSaved(_, result, said) => match result {
                     Ok(reports) => {
                         self.search.saved = Some(Ok(reports));
                         self.note = Some((said, "success"));
                     }
                     Err(err) => self.note = Some((err, "danger")),
                 },
-                Incoming::Index(result) => self.take_index(result),
+                Incoming::Index(_, result) => self.take_index(result),
                 Incoming::Answer(query, result) => self.take_answer(query, result),
                 Incoming::PluginSources(result) => self.plugin_sources = Some(result.map(|v| v.as_array().cloned().unwrap_or_default())),
                 Incoming::Source(reply) => {
@@ -640,8 +664,14 @@ impl Logs {
     }
 
     fn save(&self, settings: LogSettings) {
-        let sent = settings.clone();
-        self.call("logs_save_settings", json!({ "settings": settings }), move |r| Incoming::Saved(r.map(|_| sent)));
+        let (sent, project) = (settings.clone(), self.project.clone());
+        self.call("logs_save_settings", json!({ "settings": settings }), move |r| Incoming::Saved(project, r.map(|_| sent)));
+    }
+
+    /// Asks for the open project's log formats.
+    fn ask_formats(&self) {
+        let project = self.project.clone();
+        self.call("logs_formats", json!({}), move |r| Incoming::Formats(project, r));
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -739,10 +769,28 @@ impl Logs {
         }
     }
 
+    /// The lines the filter shows (their places in `lines`), read again only when the lines or the filter change, or
+    /// each second while it filters by time.
+    fn shown_rows(&mut self, now: i64) -> std::rc::Rc<Vec<usize>> {
+        let second = if self.filter.minutes.is_some() { now / 1000 } else { 0 };
+        if let Some((version, filter, at, rows)) = &self.shown
+            && *version == self.version
+            && *filter == self.filter
+            && *at == second
+        {
+            return rows.clone();
+        }
+        #[cfg(test)]
+        FILTERED.with(|n| n.set(n.get() + 1));
+        let rows = std::rc::Rc::new((0..self.lines.len()).filter(|i| self.filter.shows(&self.lines[*i], now)).collect::<Vec<usize>>());
+        self.shown = Some((self.version, self.filter.clone(), second, rows.clone()));
+        rows
+    }
+
     /// The lines shown, how many, and copying them.
     fn lines_part(&mut self, ui: &mut Ui) {
         let now = chrono::Utc::now().timestamp_millis();
-        let shown: Vec<usize> = (0..self.lines.len()).filter(|i| self.filter.shows(&self.lines[*i], now)).collect();
+        let shown = self.shown_rows(now);
         let chosen: Vec<usize> = self.selection.selected().filter(|i| *i < shown.len()).collect();
         let actions = [
             crate::widgets::Action::new("Clear", "secondary"),
@@ -782,6 +830,8 @@ impl Logs {
             self.row_note = Some((copied(shown.len(), "line"), "success"));
         }
         self.row_note_ui(ui);
+        // (The lines as they are now: cleared above, the rows found before name lines no longer there)
+        let shown = self.shown_rows(now);
         self.lines_ui(ui, &shown);
     }
 
@@ -956,7 +1006,8 @@ impl Logs {
             derived: vec![taskproxy::services::log_reports::Derived { from: String::from("message"), pattern: String::from(r"/forms/(?P<form>\w+)\.cfm") }],
             ..Default::default()
         };
-        self.call("logs_save_formats", json!({ "formats": [example] }), |r| Incoming::FormatsSaved(r.map(|_| ())));
+        let project = self.project.clone();
+        self.call("logs_save_formats", json!({ "formats": [example] }), move |r| Incoming::FormatsSaved(project, r.map(|_| ())));
     }
 
     /// The patterns that raise an alert when a new line has them: each with its runbook and Edit at its right, and
@@ -1087,6 +1138,21 @@ fn new_id(settings: &LogSettings) -> String {
 mod tests {
     use super::*;
     use taskproxy::services::logs::SourceKind;
+
+    /// A Delete (or an edit) asked about in one project stayed once another opened, and Yes deleted that one's source
+    /// at the same place.
+    #[test]
+    fn a_delete_asked_about_in_another_project_is_not_asked_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.project = Some(String::from("/projects/before"));
+        logs.confirm_delete = Some(LogSource { id: String::from("web"), ..Default::default() });
+        logs.editing = Some((Some(0), LogSource { id: String::from("web"), ..Default::default() }));
+        logs.load();
+        assert!(logs.confirm_delete.is_none());
+        assert!(logs.editing.is_none());
+    }
 
     #[test]
     fn levels_are_read_from_level_words_and_json_and_not_from_sentences() {
@@ -1452,6 +1518,42 @@ mod tests {
         assert!(h.query(Role::Label, "line 0").is_some(), "scrolled to the top and left there: {}", h.tree().dump());
     }
 
+    /// Clear empties the lines in the frame it's pressed, which then draws none, never the rows found before it.
+    #[test]
+    fn clearing_the_lines_draws_none_in_that_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app, Arc::new(|| {}))));
+        logs.borrow_mut().take_lines(&json!({ "lines": [{ "seq": 1, "text": "ERROR boom", "at": 0 }, { "seq": 2, "text": "all well", "at": 0 }] }));
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().lines_part(ui));
+        h.set_size(vec2(800.0, 300.0)).steps(2);
+        h.get_label("all well");
+        h.click(Role::Button, "Clear").step();
+        assert!(logs.borrow().lines.is_empty());
+        assert!(h.query(Role::Label, "all well").is_none());
+    }
+
+    /// The filter runs over the (up to 20,000) lines when they or it change, not every frame the lines draw.
+    #[test]
+    fn the_lines_shown_are_filtered_once_until_the_lines_or_filter_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.take_lines(&json!({ "lines": [{ "seq": 1, "text": "ERROR boom", "at": 0 }, { "seq": 2, "text": "all well", "at": 0 }] }));
+        let filtered = || FILTERED.with(|n| n.get());
+        let before = filtered();
+        for _ in 0..3 {
+            assert_eq!(*logs.shown_rows(0), [0, 1]);
+        }
+        assert_eq!(filtered() - before, 1, "kept between frames");
+        logs.take_lines(&json!({ "lines": [{ "seq": 3, "text": "ERROR again", "at": 0 }] }));
+        assert_eq!(*logs.shown_rows(0), [0, 1, 2]);
+        logs.filter.text = String::from("error");
+        assert_eq!(*logs.shown_rows(0), [0, 2]);
+        assert_eq!(filtered() - before, 3, "read again for new lines and a new filter");
+    }
+
     #[test]
     fn a_new_ticket_is_filled_with_the_entries() {
         let url = new_ticket("/plugin/jira/create?project=SHOP", &["  ERROR Payment failed\n  at Shop.pay", "WARN retry"]);
@@ -1547,5 +1649,31 @@ mod tests {
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| {
             h.query(fabric_ui::Role::Label, crate::ai_guide::LOGS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::LOGS.title).is_none() && page.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 2))
         });
+    }
+
+    /// A save's answer, or the formats', reports' or index's, for a project left since lands nowhere (it replaced the open project's
+    /// sources and said they were saved); the open project's own does.
+    #[test]
+    fn a_saves_answer_from_a_project_left_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.project = Some(String::from("/now"));
+        logs.settings = Some(Ok(LogSettings { watches: vec![String::from("here")], ..Default::default() }));
+        let left = || Some(String::from("/left"));
+        logs.inbox.lock().unwrap().extend([
+            Incoming::Saved(left(), Ok(LogSettings { watches: vec![String::from("there")], ..Default::default() })),
+            Incoming::Formats(left(), Ok(json!([]))),
+            Incoming::Reports(left(), Ok(Reports::default())),
+            Incoming::ReportsSaved(left(), Ok(Reports::default()), String::from("Report saved.")),
+            Incoming::Index(left(), Ok(json!([{ "name": "there" }]))),
+        ]);
+        logs.receive();
+        assert!(logs.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches == ["here"])));
+        assert!(logs.note.is_none() && logs.formats.is_none() && logs.search.saved.is_none());
+        assert!(logs.search.status.is_empty(), "the index of the project open now kept");
+        logs.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/now")), Ok(LogSettings { watches: vec![String::from("saved")], ..Default::default() })));
+        logs.receive();
+        assert!(logs.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches == ["saved"])));
     }
 }

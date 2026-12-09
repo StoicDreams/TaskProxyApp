@@ -732,6 +732,35 @@ pub(crate) async fn plugin_save_settings(
     write_settings_shown(&app_handle, &id, &settings).await
 }
 
+/// The keys of every installed plugin's server settings (spec 0.1.7's `server` variables): each says where the
+/// plugin sends its sign-in, so a browser may read them but never change them, as a project or global value either.
+pub(crate) fn server_variable_keys(app: &AppCtx) -> Vec<String> {
+    let Ok(registry) = registry(app) else {
+        return Vec::new();
+    };
+    registry
+        .list()
+        .into_iter()
+        .filter_map(|installed| registry.manifest(&installed).ok())
+        .flat_map(|manifest| manifest.permissions.variables.into_iter().filter(|variable| variable.server).map(|variable| variable.key))
+        .collect()
+}
+
+/// Refuses a browser's change to a plugin's server setting: pointed at a server of its own, the plugin would send
+/// that server the sign-in the browser can't read.
+pub(crate) fn check_browser_settings(app: &AppCtx, id: &str, values: &HashMap<String, String>) -> Result<(), String> {
+    let manifest = manifest_of(app, id)?;
+    match manifest.permissions.variables.iter().find(|variable| variable.server && values.contains_key(&variable.key)) {
+        Some(variable) => Err(format!(
+            "Only the desktop can change {}'s {}: it says where {} sends its sign-in.",
+            manifest.name,
+            if variable.label.is_empty() { &variable.key } else { &variable.label },
+            manifest.name
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Whether the open project is set up for a plugin, for calls made on the app's own behalf, which skip plugins
 /// the project does not use.
 async fn plugin_set_up(app: &AppCtx, manifest: &PluginManifest) -> bool {
@@ -1247,6 +1276,10 @@ pub(crate) async fn plugin_host_action(
 ) -> Result<String, String> {
     let registry = registry(&app_handle)?;
     let manifest = registry.manifest(&registry.enabled(&id)?)?;
+    // (As with its calls: a plugin acts only in a project set up for it)
+    if !plugin_set_up(&app_handle, &manifest).await {
+        return Err(format!("This project isn't set up for {}.", manifest.name));
+    }
     let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "git.createBranch" => {
@@ -1434,6 +1467,27 @@ mod tests {
         assert_eq!(told(), before + 1);
     }
 
+    /// A plugin's button acts only in a project set up for it, as its calls do: in one that isn't, nothing is opened.
+    #[tokio::test]
+    async fn a_plugins_host_action_is_refused_in_a_project_not_set_up_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let played = crate::os::play(&app);
+        open_project(&app, dir.path()).await;
+        let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+        manifest["id"] = json!("host-action-test");
+        registry(&app).unwrap().install(&manifest.to_string(), runtime::tests::TEST_WASM, false).unwrap();
+        let open = json!({ "type": "openUrl", "url": "https://example.com/issue/1" });
+        let refused = plugin_host_action(app.clone(), String::from("host-action-test"), open.clone()).await;
+        assert_eq!(refused.unwrap_err(), "This project isn't set up for Test Plugin.");
+        assert!(played.opened().is_empty(), "nothing was opened");
+        // Set up for it, the same button opens its address
+        let values = HashMap::from([(String::from("test_site"), String::from("site")), (String::from("test_token"), String::from("token"))]);
+        plugin_save_settings(app.clone(), String::from("host-action-test"), values).await.unwrap();
+        plugin_host_action(app.clone(), String::from("host-action-test"), open).await.unwrap();
+        assert_eq!(played.opened(), vec![String::from("https://example.com/issue/1")]);
+    }
+
     /// A server variable is optional: a project with the plugin's other variables is set up without it.
     #[test]
     fn a_server_variable_is_never_needed_to_be_set_up() {
@@ -1444,6 +1498,25 @@ mod tests {
         let with = HashMap::from([(String::from("lab_token"), json!("t"))]);
         assert!(set_up_for_project(&with, &manifest, &settings, Some("p1")));
         assert!(!set_up_for_project(&HashMap::from([(String::from("lab_server"), json!("git.example.com"))]), &manifest, &settings, Some("p1")));
+    }
+
+    /// A browser can't change a plugin's server setting, in the plugin's settings or as a project or global value:
+    /// pointed at a server of its own, the plugin would send it the sign-in the browser can't read.
+    #[test]
+    fn a_browser_cant_change_where_a_plugin_sends_its_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+        manifest["id"] = json!("server-test");
+        manifest["permissions"]["variables"] = json!([{ "key": "lab_token", "secret": true }, { "key": "lab_server", "label": "Server", "server": true }]);
+        registry(&app).unwrap().install(&manifest.to_string(), runtime::tests::TEST_WASM, false).unwrap();
+        assert_eq!(server_variable_keys(&app), vec![String::from("lab_server")]);
+        let refused = check_browser_settings(&app, "server-test", &HashMap::from([(String::from("lab_server"), String::from("evil.example.com"))]));
+        assert!(refused.unwrap_err().contains("Server"));
+        assert!(check_browser_settings(&app, "server-test", &HashMap::from([(String::from("lab_token"), String::from("t"))])).is_ok());
+        let as_value = crate::services::shared_data::DataPatch { set: HashMap::from([(String::from("lab_server"), json!("evil.example.com"))]), ..Default::default() };
+        assert!(crate::remote::dispatch::check_project_patch(&app, &as_value).is_err());
+        assert!(crate::remote::dispatch::check_app_patch(&app, &as_value).is_err());
     }
 
     /// A project that is itself the repository: plugins get its folder as their repo, so its branch (it got none).

@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 pub enum Content {
     /// A website (http or https).
     Url(String),
-    /// An HTML file's text, with no scripts.
-    Html(String),
+    /// An HTML file's text, with no scripts (shared, since it's asked for again each frame).
+    Html(Arc<str>),
 }
 
 /// A web view wanted this frame: where (in the area's coordinates), showing what, kept in which data folder.
@@ -227,7 +227,7 @@ impl Sites {
     }
 
     /// An HTML file's preview: its text drawn by the web view with no scripts, `height` tall.
-    pub fn html_ui(&mut self, ui: &mut Ui, key: &str, html: &str, height: f32, data: &str) {
+    pub fn html_ui(&mut self, ui: &mut Ui, key: &str, html: impl Into<Arc<str>>, height: f32, data: &str) {
         self.take_events();
         let width = ui.available_width();
         let rect = ui.allocate(vec2(width, height));
@@ -237,7 +237,7 @@ impl Sites {
         } else if !web_view_ready(ui, rect) {
             // (A note says why, where it would go)
         } else if (shown.height() - rect.height()).abs() < 0.5 && shown.width() > 1.0 {
-            self.want(Request { key: key.to_string(), content: Content::Html(html.to_string()), rect, data: data.to_string() });
+            self.want(Request { key: key.to_string(), content: Content::Html(html.into()), rect, data: data.to_string() });
         }
     }
 

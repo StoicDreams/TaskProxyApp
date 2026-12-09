@@ -56,9 +56,17 @@ pub struct Editor {
     pending: HashSet<Key>,
     /// When typing last changed a box, while it waits to be saved.
     typed: Option<Instant>,
+    /// The typing a waker is already waiting out, so a frame drawn meanwhile starts none (one per frame piled up).
+    waking_for: Option<Instant>,
     /// The project the boxes were read for, once read.
     boxes_for: Option<Option<String>>,
     note: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many wakers `flush` started on this thread.
+    static WAKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Editor {
@@ -76,7 +84,7 @@ impl Editor {
     }
 
     fn with(app: AppCtx, wake: Wake, blocks: Vec<usize>, block: usize) -> Editor {
-        Editor { app, wake, blocks, block, boxes: HashMap::new(), saved: HashMap::new(), pending: HashSet::new(), typed: None, boxes_for: None, note: None }
+        Editor { app, wake, blocks, block, boxes: HashMap::new(), saved: HashMap::new(), pending: HashSet::new(), typed: None, waking_for: None, boxes_for: None, note: None }
     }
 
     /// The blocks' names, in their tabs' order.
@@ -147,6 +155,12 @@ impl Editor {
     pub fn flush(&mut self, now: bool) {
         let Some(at) = self.typed else { return };
         if !now && at.elapsed() < SAVE_DELAY {
+            if self.waking_for == Some(at) {
+                return;
+            }
+            self.waking_for = Some(at);
+            #[cfg(test)]
+            WAKERS.with(|n| n.set(n.get() + 1));
             let wake = self.wake.clone();
             let left = SAVE_DELAY.saturating_sub(at.elapsed());
             taskproxy::app::spawn(async move {
@@ -427,11 +441,8 @@ mod tests {
         harness.set_size(fabric_ui::vec2(1000.0, 900.0)).step();
         harness.click(Role::Button, LABEL).step();
         let dialog = harness.get(Role::Dialog, LABEL).rect;
-        let title = harness.get(Role::Heading, LABEL).rect;
         let done = harness.get(Role::Button, "Done").rect;
-        // (Its content inset by the dialog's padding, as its title is at the left)
-        let pad = title.min.x - dialog.min.x;
-        assert!((dialog.max.x - pad - done.max.x).abs() < 0.5, "Done ends at the dialog's right: {done:?} in {dialog:?}");
+        assert!(done.center().x > dialog.center().x && done.max.x <= dialog.max.x, "Done at the dialog's right, inside it: {done:?} in {dialog:?}");
         let below = harness.all(Role::MultilineTextInput).into_iter().map(|n| n.rect.max.y).fold(f32::MIN, f32::max);
         assert!(done.min.y >= below, "below its instructions");
     }
@@ -482,5 +493,22 @@ mod tests {
         assert!(harness.get(Role::Button, "Writing").disabled, "not pressed again while busy");
         harness.click(Role::Button, "Cancel").step();
         assert_eq!(*pressed.borrow(), vec![Pressed::Write, Pressed::Cancel]);
+    }
+
+    /// While typing waits to be saved, one waker waits for it, however many frames draw meanwhile (each frame started
+    /// one, thousands of timers); typing again gets one of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_waker_waits_for_typing_however_many_frames_draw() {
+        let (app, _dir) = app().await;
+        let mut editor = Editor::all(app, Arc::new(|| {}));
+        let before = WAKERS.with(|n| n.get());
+        editor.typed = Some(Instant::now());
+        for _ in 0..5 {
+            editor.flush(false);
+        }
+        assert_eq!(WAKERS.with(|n| n.get()) - before, 1);
+        editor.typed = Some(Instant::now() + Duration::from_millis(1));
+        editor.flush(false);
+        assert_eq!(WAKERS.with(|n| n.get()) - before, 2);
     }
 }

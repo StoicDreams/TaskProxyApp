@@ -379,9 +379,9 @@ pub(crate) fn project_patch(project: &ProjectData, apply: &[(Key, Version)]) -> 
 pub(crate) fn root_remote(path: &str) -> Option<String> {
     let repository = git2::Repository::open(path).ok()?;
     let names = repository.remotes().ok()?;
-    let name = names.iter().flatten().find(|name| *name == "origin").or_else(|| names.iter().flatten().next())?.to_string();
+    let name = names.iter().flatten().flatten().find(|name| *name == "origin").or_else(|| names.iter().flatten().flatten().next())?.to_string();
     let remote = repository.find_remote(&name).ok()?;
-    Some(super::peers::remote_key(remote.url()?))
+    Some(super::peers::remote_key(remote.url().ok()?))
 }
 
 /// How a project is matched: its sync id, and whether by its git remote, a link made by hand, or an id of its own.

@@ -73,10 +73,11 @@ impl Surface {
             .copied()
             // (Not an sRGB one, so colours blend in sRGB values as a browser blends them, as the GTK
             // window's do; fabric_ui's offscreen `texture_format`)
-            .find(|format| !format.is_srgb())
+            .find(|format| !format.has_srgb_suffix())
             .unwrap_or(caps.formats[0]);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
+            color_space: wgpu::SurfaceColorSpace::Auto,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
@@ -132,7 +133,7 @@ impl Surface {
             target,
             ppp,
         );
-        let clear = clear_color(under, self.config.format.is_srgb());
+        let clear = clear_color(under, self.config.format.has_srgb_suffix());
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -151,7 +152,7 @@ impl Surface {
             self.renderer.paint(&mut pass, target);
         }
         gpu.queue.submit([encoder.finish()]);
-        frame.present();
+        gpu.queue.present(frame);
     }
 }
 
@@ -562,6 +563,38 @@ impl App {
 
 }
 
+/// The main window as it was left (`window_state`, which this window keeps in physical pixels): its size, place and
+/// whether it was maximized, never smaller than the least; with nothing saved, 1600 by 900 points. Its place is kept
+/// only when it lands on one of `monitors` (`window_state::place_on`). (2026-12-09: it was saved on close but never
+/// read, so the window always opened at the same size and place.)
+fn main_attributes(saved: Option<&crate::window_state::WindowState>, monitors: &[crate::window_state::Monitor]) -> winit::window::WindowAttributes {
+    use crate::window_state::{MIN_HEIGHT, MIN_WIDTH};
+    let attributes = Window::default_attributes()
+        .with_title("Task Proxy")
+        .with_min_inner_size(LogicalSize::new(MIN_WIDTH as f64, MIN_HEIGHT as f64));
+    let Some(state) = saved else {
+        return attributes.with_inner_size(LogicalSize::new(1600.0, 900.0));
+    };
+    let attributes = attributes
+        .with_inner_size(winit::dpi::PhysicalSize::new(state.width.max(1) as u32, state.height.max(1) as u32))
+        .with_maximized(state.maximized);
+    match crate::window_state::place_on(state, monitors) {
+        Some((x, y)) => attributes.with_position(winit::dpi::PhysicalPosition::new(x, y)),
+        None => attributes,
+    }
+}
+
+/// The monitors there are now, as `window_state` takes them.
+fn monitors_of(event_loop: &ActiveEventLoop) -> Vec<crate::window_state::Monitor> {
+    event_loop
+        .available_monitors()
+        .map(|m| {
+            let (at, size) = (m.position(), m.size());
+            crate::window_state::Monitor { x: at.x, y: at.y, width: size.width, height: size.height }
+        })
+        .collect()
+}
+
 /// The window and its taskbar button show the app's icon, from the exe's own (`win_resources::ICON_ID`): without it,
 /// Windows shows the generic one. Elsewhere the bundle or the desktop entry gives it.
 #[cfg(windows)]
@@ -583,11 +616,8 @@ impl ApplicationHandler<UiMessage> for App {
         if self.main.is_some() {
             return;
         }
-        let attributes = with_app_icon(
-            Window::default_attributes()
-                .with_title("Task Proxy")
-                .with_inner_size(LogicalSize::new(1600.0, 900.0)),
-        );
+        let saved = self.app.data_dir().ok().and_then(|dir| crate::window_state::saved(&dir));
+        let attributes = with_app_icon(main_attributes(saved.as_ref(), &monitors_of(event_loop)));
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
@@ -704,8 +734,7 @@ impl ApplicationHandler<UiMessage> for App {
                     let (app, ui) = (self.app.clone(), self.ui.clone());
                     // What the screens keep once typing pauses is sent first, then the backend is told it may save
                     // (it waits for the window, as it did for the web page)
-                    taskproxy::app::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    after_sends(async move {
                         let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "close_ready", taskproxy::commands::Args::new(serde_json::json!({})).expect("args")).await;
                         taskproxy::lifecycle::save_on_close(&app).await;
                         ui.send(UiMessage::Closed);
@@ -872,9 +901,54 @@ pub fn run(
     code
 }
 
+/// Runs `work` once every data patch the screens sent before it has landed (`taskproxy::app::spawn_ordered` runs
+/// them in turn): as a window closes, the drafts `Shell::flush_for_close` sent go before `close_ready` and the save,
+/// rather than a guessed wait standing in for them. The queue is let go of at once, so the work's own patches can't
+/// wait on it.
+pub(crate) fn after_sends(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let (sent, all_sent) = tokio::sync::oneshot::channel::<()>();
+    taskproxy::app::spawn_ordered(async move {
+        let _ = sent.send(());
+    });
+    drop(taskproxy::app::spawn(async move {
+        // (Dropped unsent only with the runtime, when nothing more runs)
+        if all_sent.await.is_ok() {
+            work.await;
+        }
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window closing waits for the drafts' patches sent before it, however long they take: it waited 50 ms and
+    /// went on, so a slow patch landed after the save.
+    #[test]
+    fn closing_waits_for_the_patches_sent_before_it() {
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (done, closed) = std::sync::mpsc::channel();
+        {
+            let order = order.clone();
+            taskproxy::app::spawn_ordered(async move {
+                let _ = released.await;
+                order.lock().unwrap().push("draft");
+            });
+        }
+        {
+            let order = order.clone();
+            after_sends(async move {
+                order.lock().unwrap().push("close");
+                done.send(()).unwrap();
+            });
+        }
+        // Still held back while the draft hasn't landed: nothing has closed, however long that takes
+        assert!(closed.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "it waits for the draft");
+        release.send(()).unwrap();
+        closed.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(*order.lock().unwrap(), ["draft", "close"]);
+    }
 
     #[test]
     fn a_saver_window_sees_presses_and_where_the_pointer_is_on_the_screen() {
@@ -911,6 +985,30 @@ mod tests {
         let out = frame(&mut ctx, Vec::new());
         assert_eq!(clipboard_asks(&out, true), vec![ClipboardAsk::Paste]);
         assert!(clipboard_asks(&out, false).is_empty());
+    }
+
+    /// The window opens as it was left: the size, place and maximized it was saved with on close, never smaller than
+    /// the least, and at 1600 by 900 points the first time.
+    #[test]
+    fn the_window_opens_as_it_was_left() {
+        use winit::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(crate::window_state::saved(dir.path()).is_none());
+        let fresh = main_attributes(None, &[]);
+        assert_eq!(fresh.inner_size, Some(Size::from(LogicalSize::new(1600.0, 900.0))));
+        assert_eq!((fresh.position, fresh.maximized), (None, false));
+        let left = crate::window_state::WindowState { position: Some((-1200, 40)), width: 2000, height: 1300, maximized: true };
+        crate::window_state::save(dir.path(), &left).unwrap();
+        let monitors = [crate::window_state::Monitor { x: -1920, y: 0, width: 1920, height: 1080 }, crate::window_state::Monitor { x: 0, y: 0, width: 2560, height: 1440 }];
+        let again = main_attributes(crate::window_state::saved(dir.path()).as_ref(), &monitors);
+        assert_eq!(again.inner_size, Some(Size::from(PhysicalSize::new(2000u32, 1300u32))));
+        assert_eq!(again.position, Some(Position::from(PhysicalPosition::new(-1200, 40))));
+        assert!(again.maximized);
+        assert_eq!(again.min_inner_size, Some(Size::from(LogicalSize::new(800.0, 600.0))));
+        // Its monitors unplugged since, another there now: the system places it
+        let elsewhere = [crate::window_state::Monitor { x: 5000, y: 0, width: 1920, height: 1080 }];
+        let moved = main_attributes(crate::window_state::saved(dir.path()).as_ref(), &elsewhere);
+        assert_eq!(moved.position, None);
     }
 
     #[test]

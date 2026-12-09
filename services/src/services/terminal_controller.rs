@@ -2,7 +2,7 @@ use crate::prelude::*;
 use crate::services::runs::{self, RunRequest, RunTarget};
 use crate::os::{Os, PtyStarted, Spec, StartEnv, TerminalSize};
 use std::io::{Read, Write};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 /// Output is sent to the UI in batches, so chatty scripts do not flood it with events.
@@ -177,18 +177,32 @@ pub(crate) async fn auto_install_powershell(app: &AppCtx) -> Result<String, Stri
     if !can_auto_install || command.is_empty() {
         return Err("Auto-installation is not supported on this system.".into());
     }
-    let result = task::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        let (prog, args) = ("cmd", vec!["/c", &command]);
-        #[cfg(not(target_os = "windows"))]
-        let (prog, args) = ("sh", vec!["-c", &command]);
-        os.run(&Spec::new(prog).args(args), None)
-            .map_err(|e| format!("Failed to run install command: {}", e))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    task::spawn_blocking(move || install_with(os.as_ref(), &command, INSTALL_LIMIT))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// How long installing PowerShell may take. An install waiting on something that never comes (a password asked on
+/// the terminal the app started from, a package manager's lock) is ended then, so it can't hold the app's runtime,
+/// which waits for its blocking work as the app closes.
+const INSTALL_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// Runs PowerShell's install command, ending it once it has taken `limit`.
+fn install_with(os: &dyn Os, command: &str, limit: Duration) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    let (prog, args) = ("cmd", vec!["/c", command]);
+    #[cfg(not(target_os = "windows"))]
+    let (prog, args) = ("sh", vec!["-c", command]);
+    let result = os
+        .run(&Spec::new(prog).args(args).tree(), Some(limit))
+        .map_err(|e| format!("Failed to run install command: {}", e))?;
     if result.success() {
         Ok("PowerShell installed successfully. Please refresh Terminals.".to_string())
+    } else if result.exit.is_none() {
+        Err(format!(
+            "Installation was stopped after {} minutes without finishing.",
+            limit.as_secs() / 60
+        ))
     } else {
         Err(format!(
             "Installation failed:\n{}",
@@ -262,6 +276,28 @@ fn piped_line_text(bytes: &[u8], is_error: bool) -> String {
     }
 }
 
+/// How long a piped line grows before what's come of it is shown as a line, so a script writing no line ends never
+/// fills memory.
+const PIPED_MOST_LINE: usize = 64 * 1024;
+
+/// How many bytes at the end of `bytes` begin a UTF-8 character that isn't whole yet (0 to 3).
+fn unfinished_char(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte & 0b1100_0000 == 0b1000_0000 {
+            continue;
+        }
+        let wants = match byte {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if wants > back { back } else { 0 };
+    }
+    0
+}
+
 /// Read piped output by raw bytes, because native tools do not always write valid UTF-8.
 async fn pump_piped<R: AsyncRead + Unpin>(
     stream: R,
@@ -270,19 +306,60 @@ async fn pump_piped<R: AsyncRead + Unpin>(
 ) {
     let mut reader = BufReader::new(stream);
     let mut buffer = Vec::new();
+    // Whether the last part shown was a line cut at the limit, which already ended its line on the screen
+    let mut cut = false;
     loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if output
-                    .send(piped_line_text(&buffer, is_error).into_bytes())
-                    .is_err()
-                {
-                    break;
-                }
-            }
+        let room = PIPED_MOST_LINE.saturating_sub(buffer.len()).max(1) as u64;
+        let read = (&mut reader).take(room).read_until(b'\n', &mut buffer).await;
+        let ended = matches!(read, Ok(0) | Err(_));
+        // (A line cut at the limit keeps a character it splits whole for the next part, and a `\r` that may begin
+        // its line end)
+        let cutting = !ended && !buffer.ends_with(b"\n") && buffer.len() >= PIPED_MOST_LINE;
+        let kept = if cutting {
+            let carried = if buffer.ends_with(b"\r") { 1 } else { unfinished_char(&buffer) };
+            buffer.split_off(buffer.len() - carried)
+        } else {
+            Vec::new()
+        };
+        // (The line end of a line cut at the limit was shown with its last part: never an empty line of its own)
+        let only_line_end = cut && (buffer == b"\n" || buffer == b"\r\n");
+        cut = cutting;
+        if !buffer.is_empty()
+            && !only_line_end
+            && output
+                .send(piped_line_text(&buffer, is_error).into_bytes())
+                .is_err()
+        {
+            break;
         }
+        if ended {
+            break;
+        }
+        buffer = kept;
+    }
+}
+
+/// Ends a script in a pseudo-terminal when the task waiting for it is dropped before it ended (its runtime shutting
+/// down, as a failing test's does): the wait runs on the runtime's blocking threads, which its drop waits for, so a
+/// script that never ends kept the runtime, and a failing test, from ever ending.
+struct EndUnlessWaited(Option<Box<dyn FnMut() + Send + Sync>>);
+
+impl EndUnlessWaited {
+    fn end(&mut self) {
+        if let Some(mut end) = self.0.take() {
+            end();
+        }
+    }
+
+    /// It ended: never end it again, since its process id may already be another's.
+    fn waited(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for EndUnlessWaited {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -745,7 +822,7 @@ pub(crate) async fn spawn_script(
         });
         pump_pty(reader, chunk_tx, control.clone());
         performance::apply_saved(app_handle, child_id);
-        let mut killer = process.killer();
+        let mut killer = EndUnlessWaited(Some(process.killer()));
         let control_wait = control.clone();
         let handle = tokio::spawn(async move {
             let _cleanup = temp_cleanup;
@@ -753,10 +830,11 @@ pub(crate) async fn spawn_script(
             let status = tokio::select! {
                 status = &mut wait => status.ok().flatten(),
                 _ = kill_rx => {
-                    killer();
+                    killer.end();
                     wait.await.ok().flatten()
                 }
             };
+            killer.waited();
             // Closing the terminal lets the last output be read, and ends it if children still hold it.
             control_wait.close();
             if tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut flusher)
@@ -772,9 +850,10 @@ pub(crate) async fn spawn_script(
         (handle, Some(control))
     } else {
         let spec = Spec::new(&executable)
-            .args(pwsh_args.iter().cloned())
-            // Nothing can answer a prompt without a terminal, so fail instead of waiting forever.
+            // Nothing can answer a prompt without a terminal, so fail instead of waiting forever. Before `-File`, since
+            // everything after the file is the script's own parameters.
             .arg("-NonInteractive")
+            .args(pwsh_args.iter().cloned())
             .envs(env.iter().map(|(name, value)| (name.clone(), Some(value.clone()))))
             .cwd(&working_dir)
             .piped_out()
@@ -1053,6 +1132,43 @@ mod tests {
         assert_eq!(text, "first\r\nbad \u{FFFD} byte\r\nlast\r\n");
     }
 
+    /// A script printing no line ends is shown in parts of at most `PIPED_MOST_LINE`, never held whole, and a
+    /// character split at the limit comes whole in the next part.
+    #[tokio::test]
+    async fn a_piped_line_with_no_end_is_shown_in_parts_of_a_bounded_size() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut input = vec![b'a'; PIPED_MOST_LINE - 1];
+        input.extend_from_slice("✓".as_bytes());
+        input.extend(std::iter::repeat_n(b'b', 3 * PIPED_MOST_LINE));
+        pump_piped(&input[..], false, tx).await;
+        let mut parts = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            parts.push(String::from_utf8(chunk).unwrap());
+        }
+        assert!(parts.len() > 3, "{} parts", parts.len());
+        assert!(parts.iter().all(|p| p.len() <= PIPED_MOST_LINE + 2), "each part is cut at the limit");
+        let whole: String = parts.iter().map(|p| p.trim_end_matches("\r\n")).collect();
+        assert_eq!(whole.as_bytes(), &input[..], "nothing lost, and the split character kept whole");
+    }
+
+    /// A line exactly as long as the limit, or cut between its `\r` and `\n`, shows no empty line after it.
+    #[tokio::test]
+    async fn a_line_cut_at_the_limit_by_its_line_end_shows_no_empty_line() {
+        for end in ["\n", "\r\n"] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let at = PIPED_MOST_LINE - end.len() + 1;
+            let mut input = vec![b'a'; at];
+            input.extend_from_slice(end.as_bytes());
+            input.extend_from_slice(b"next\n");
+            pump_piped(&input[..], false, tx).await;
+            let mut text = String::new();
+            while let Some(chunk) = rx.recv().await {
+                text.push_str(&String::from_utf8(chunk).unwrap());
+            }
+            assert_eq!(text, format!("{}\r\nnext\r\n", "a".repeat(at)), "ending {end:?}");
+        }
+    }
+
     #[tokio::test]
     async fn piped_error_lines_are_colored_red() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1103,6 +1219,29 @@ mod tests {
 
     use crate::os::{Call, Played};
     use crate::services::runs::{RunInfo, Runs};
+
+    /// An install that never ends (a password asked on a terminal nobody sees) is ended at its limit instead of
+    /// holding a runtime thread forever, which the app's runtime waits for as it closes.
+    #[test]
+    fn an_install_that_never_ends_is_stopped_at_its_limit() {
+        let played = Played::new();
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        played.program(shell, |call| {
+            call.wait_until_ended();
+            0
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let installing = played.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(install_with(&installing, "yay -S powershell-bin", Duration::from_millis(50)));
+        });
+        let ended = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the install was never stopped");
+        assert!(ended.unwrap_err().contains("stopped"));
+        // (So what the install started is ended with it)
+        assert!(played.calls_of(shell)[0].spec.tree, "run as a tree");
+    }
 
     /// An app on a played computer whose PowerShell plays `pwsh`, and a project folder to run in.
     fn played_app(
@@ -1318,6 +1457,53 @@ mod tests {
         assert!(!played.is_running(child), "its process group was ended");
         assert!(output.contains("out\r\n"), "{output:?}");
         assert!(output.contains("\x1b[31moops\x1b[0m\r\n"), "{output:?}");
+    }
+
+    /// `-NonInteractive` is PowerShell's own, so it comes before `-File`: after it, PowerShell handed it to the script
+    /// as one of its parameters, and a prompt in a piped script waited forever.
+    #[tokio::test]
+    async fn without_a_terminal_powershell_itself_is_told_nothing_can_answer_a_prompt() {
+        let (app, played, target, _dir) = played_app(|_| 0);
+        played.without_terminals();
+        let (info, _) = run_to_end(&app, &target, "Read-Host").await;
+        assert!(!info.interactive);
+        let call = played.calls_of("pwsh").into_iter().find(|call| call.args.contains(&String::from("-File"))).unwrap();
+        let file = call.arg_after("-File").unwrap().to_string();
+        assert_eq!(call.args, ["-NonInteractive", "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", file.as_str(), "-Fast"]);
+    }
+
+    /// A test that fails (here, its runtime dropped) while a played script still runs ends, rather than waiting on
+    /// the script forever: the runtime's drop waited for the thread waiting on the script, so a failing test hung.
+    #[test]
+    fn a_runtime_dropped_while_a_played_script_runs_ends() {
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let started_tx = Mutex::new(started_tx);
+            let (app, _played, target, dir) = played_app(move |call| {
+                let _ = started_tx.lock().unwrap().send(());
+                call.wait_until_ended();
+                0
+            });
+            runtime.block_on(async {
+                runs::start_now(&app, &target, &request("npm run dev")).await.unwrap();
+                // (The run's own task starts waiting on the script once this one lets it run)
+                while started_rx.try_recv().is_err() {
+                    tokio::task::yield_now().await;
+                }
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            drop(runtime);
+            drop((app, dir));
+            let _ = dropped_tx.send(());
+        });
+        assert!(
+            dropped_rx.recv_timeout(Duration::from_secs(60)).is_ok(),
+            "the runtime never finished dropping while the played script ran"
+        );
     }
 
     #[tokio::test]

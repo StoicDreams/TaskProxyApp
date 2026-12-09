@@ -3,6 +3,18 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Support.ps1')
     function Get-Manifest([string]$Name, [string]$Version) { "[package]`nname = `"$Name`"`nversion = `"$Version`"`n`n[dependencies]`nserde = { version = `"1.0`" }`n" }
+    <# A project with the version scripts and SharedMethods.ps1 they load, and these files. #>
+    function New-VersionProject([hashtable]$Files) {
+        $dir = New-TempFolder 'increment-version-'
+        New-Item -ItemType Directory -Path (Join-Path $dir 'PowerShell') | Out-Null
+        foreach ($name in 'IncrementVersion.ps1', 'BuildSetup.ps1', 'SharedMethods.ps1') { Copy-Item (Join-Path $Scripts $name) (Join-Path $dir 'PowerShell' $name) }
+        foreach ($path in $Files.Keys) { Write-File $dir $path $Files[$path] }
+        $dir
+    }
+    # The deploy workflow's version and build jobs' switches, some on and some off
+    function Get-Deploy([string]$Version, [string[]]$Ifs) {
+        "env:`n  VERSION: $Version`njobs:`n" + (($Ifs | ForEach-Object -Begin { $i = 0 } -Process { $i++; "  job$($i):`n    if: $_`n" }) -join '')
+    }
 }
 
 AfterAll { Remove-TestTemps }
@@ -30,5 +42,27 @@ Describe 'IncrementVersion.ps1' {
         Read-File $dir 'Cargo.toml' | Should -BeExactly $workspace
         Read-File $dir 'spikes/a/Cargo.toml' | Should -BeExactly $spike
         Read-File $dir 'spikes/z/Cargo.toml' | Should -BeExactly (Get-Manifest 'later' '9.0.0')
+    }
+
+    It "a dependency of the app's manifest at the app's own version is left as it is" {
+        $native = (Get-Manifest 'taskproxy-native' '2.3.4') + "taskproxy = { path = `"../services`", version = `"2.3.4`" }`n"
+        $dir = New-VersionProject @{ 'native/Cargo.toml' = $native; 'services/Cargo.toml' = (Get-Manifest 'taskproxy' '2.3.4') }
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'IncrementVersion.ps1')
+        $result.Code | Should -Be 0 -Because $result.Output
+        (Read-File $dir 'native/Cargo.toml').Trim() | Should -BeExactly ((Get-Manifest 'taskproxy-native' '2.3.5') + "taskproxy = { path = `"../services`", version = `"2.3.4`" }").Trim()
+    }
+
+    It "turns every one of the deploy workflow's build jobs on, and BuildSetup.ps1 every one off, whichever each was" {
+        $dir = New-VersionProject @{
+            'native/Cargo.toml'            = (Get-Manifest 'taskproxy-native' '2.3.4')
+            '.github/workflows/deploy.yml' = (Get-Deploy '2.3.4' 'true', 'false', 'true')
+        }
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'IncrementVersion.ps1')
+        $result.Code | Should -Be 0 -Because $result.Output
+        (Read-File $dir '.github/workflows/deploy.yml').Trim() | Should -BeExactly (Get-Deploy '2.3.5' 'true', 'true', 'true').Trim()
+        Write-File $dir '.github/workflows/deploy.yml' (Get-Deploy '2.3.5' 'false', 'true', 'false')
+        $setup = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'BuildSetup.ps1')
+        $setup.Code | Should -Be 0 -Because $setup.Output
+        (Read-File $dir '.github/workflows/deploy.yml').Trim() | Should -BeExactly (Get-Deploy '2.3.5' 'false', 'false', 'false').Trim()
     }
 }

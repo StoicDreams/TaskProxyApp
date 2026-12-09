@@ -166,6 +166,22 @@ fn platform() -> String {
     self_update::platform()
 }
 
+/// A program started for the desktop, waited for once it ends.
+trait Ends: Send + 'static {
+    fn wait_to_end(self);
+}
+
+impl Ends for std::process::Child {
+    fn wait_to_end(mut self) {
+        let _ = self.wait();
+    }
+}
+
+/// Waits for `program` to end on a thread of its own: one never waited for stays a zombie as long as the app runs.
+fn reap(program: impl Ends) {
+    std::thread::spawn(move || program.wait_to_end());
+}
+
 /// Shows a file or folder in the system's file manager, selected where the file manager can.
 fn reveal(path: &Path) -> Result<(), String> {
     let result = if cfg!(target_os = "macos") {
@@ -173,14 +189,14 @@ fn reveal(path: &Path) -> Result<(), String> {
             .arg("-R")
             .arg(path)
             .spawn()
-            .map(|_| ())
+            .map(reap)
     } else if cfg!(windows) {
         let mut select = std::ffi::OsString::from("/select,");
         select.push(path);
         std::process::Command::new("explorer")
             .arg(select)
             .spawn()
-            .map(|_| ())
+            .map(reap)
     } else {
         let folder = if path.is_dir() {
             path
@@ -277,6 +293,20 @@ impl Host for TestHost {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// The file manager started to show a file is waited for once it ends, never left a zombie.
+    #[test]
+    fn a_program_started_for_the_desktop_is_waited_for() {
+        struct Program(std::sync::mpsc::Sender<()>);
+        impl Ends for Program {
+            fn wait_to_end(self) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let (ended, waited) = std::sync::mpsc::channel();
+        reap(Program(ended));
+        waited.recv_timeout(std::time::Duration::from_secs(30)).expect("waited for");
+    }
 
     #[derive(Default)]
     struct Sent(Mutex<Vec<UiMessage>>);

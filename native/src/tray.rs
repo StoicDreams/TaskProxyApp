@@ -6,8 +6,9 @@
 //! - Windows: the notification area's icon (`Shell_NotifyIconW`) and a popup menu, on a thread with a window of its own;
 //! - macOS: not yet (its menu bar item needs checking on a Mac), so Settings doesn't offer it there.
 //!
-//! A window starts it with `Tray::start` and keeps it current with `Tray::set_favorites`; what's chosen comes back as
-//! a `TrayAction` through the callback it was given, on another thread.
+//! A window starts it with `Tray::start` (which shows the icon from a thread of its own: Linux's waits on the desktop's
+//! D-Bus) and keeps it current with `Tray::set_favorites`; what's chosen comes back as a `TrayAction` through the
+//! callback it was given, on another thread.
 
 use std::sync::{Arc, Mutex};
 
@@ -75,20 +76,86 @@ fn icon() -> (u32, u32, Vec<u8>) {
         .unwrap_or((1, 1, vec![0; 4]))
 }
 
-/// The tray icon, while it's shown. Dropped, it goes.
+/// Something started off the window's thread: what it made once it has (None while starting, or when it couldn't
+/// start), and whether what asked for it was dropped meanwhile (what's made then is dropped at once).
+struct Slot<I> {
+    made: Option<I>,
+    dropped: bool,
+}
+
+/// Starts `start` on a thread of its own, returning at once: what it makes goes in the slot returned, and why it
+/// couldn't to `failed`, unless the slot was let go of (`let_go`) first. `done` is called after either.
+fn begin<I: Send + 'static>(start: impl FnOnce() -> Result<I, String> + Send + 'static, failed: impl FnOnce(String) + Send + 'static, done: impl FnOnce() + Send + 'static) -> Arc<Mutex<Slot<I>>> {
+    let slot = Arc::new(Mutex::new(Slot { made: None, dropped: false }));
+    let filled = slot.clone();
+    let spawned = std::thread::Builder::new().name(String::from("tray-start")).spawn(move || {
+        let result = start();
+        // (Decided under the slot's lock, so a drop meanwhile either sees it made or makes it go)
+        let mut late = None;
+        if let Ok(mut slot) = filled.lock() {
+            match result {
+                Ok(made) if slot.dropped => late = Some(made),
+                Ok(made) => slot.made = Some(made),
+                Err(_) if slot.dropped => {}
+                Err(err) => failed(err),
+            }
+        }
+        drop(late);
+        done();
+    });
+    if let Err(err) = spawned {
+        set_problem(Some(format!("The tray couldn't start: {err}")));
+    }
+    slot
+}
+
+/// Lets go of what `slot` holds or will: it goes now, or as soon as it's made.
+fn let_go<I>(slot: &Mutex<Slot<I>>) {
+    let made = slot.lock().ok().and_then(|mut slot| {
+        slot.dropped = true;
+        slot.made.take()
+    });
+    drop(made);
+}
+
+/// What shows the menu, told when its entries changed.
+trait MenuChanged {
+    fn menu_changed(&self);
+}
+
+impl MenuChanged for os::Icon {
+    fn menu_changed(&self) {
+        os::Icon::menu_changed(self);
+    }
+}
+
+/// Tells the icon in `slot`, if it's made, that its menu changed, from a thread of its own (telling the system may
+/// wait on it, and the window never does).
+fn tell_changed<I: MenuChanged + Send + Sync + 'static>(slot: &Mutex<Slot<Arc<I>>>) {
+    let Some(icon) = slot.lock().ok().and_then(|slot| slot.made.clone()) else {
+        return;
+    };
+    let spawned = std::thread::Builder::new().name(String::from("tray-menu")).spawn(move || icon.menu_changed());
+    if let Err(err) = spawned {
+        set_problem(Some(format!("The tray's menu couldn't change: {err}")));
+    }
+}
+
+/// The tray icon, while it's shown. Dropped, it goes (once its menu's last change was told, when one still is).
 pub struct Tray {
     entries: Arc<Mutex<Vec<MenuEntry>>>,
     favorites: Vec<(String, String)>,
-    #[allow(dead_code)]
-    os: os::Icon,
+    os: Arc<Mutex<Slot<Arc<os::Icon>>>>,
 }
 
 impl Tray {
-    /// Shows the icon, its menu made for `favorites`; what's chosen is given to `on`.
-    pub fn start(favorites: &[(String, String)], on: OnAction) -> Result<Tray, String> {
+    /// Shows the icon, its menu made for `favorites`, from a thread of its own (so the window never waits on the
+    /// system); what's chosen is given to `on`. Why it couldn't show goes to `problem()`, then `wake` is called.
+    pub fn start(favorites: &[(String, String)], on: OnAction, wake: Arc<dyn Fn() + Send + Sync>) -> Tray {
         let entries = Arc::new(Mutex::new(menu(favorites)));
-        let os = os::Icon::start(entries.clone(), on)?;
-        Ok(Tray { entries, favorites: favorites.to_vec(), os })
+        let shown = entries.clone();
+        let os = begin(move || os::Icon::start(shown, on).map(Arc::new), |err| set_problem(Some(err)), move || wake());
+        Tray { entries, favorites: favorites.to_vec(), os }
     }
 
     /// The favorites the menu runs are now `favorites` (the open project changed, or its favorites did).
@@ -100,7 +167,14 @@ impl Tray {
         if let Ok(mut entries) = self.entries.lock() {
             *entries = menu(favorites);
         }
-        self.os.menu_changed();
+        // (Still starting: it reads the entries as they are once it shows)
+        tell_changed(&self.os);
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        let_go(&self.os);
     }
 }
 
@@ -114,7 +188,7 @@ mod os {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use zbus::object_server::SignalEmitter;
-    use zbus::zvariant::{ObjectPath, OwnedValue, Structure, Value};
+    use zbus::{ObjectPath, OwnedVariant, Structure, Variant};
 
     struct Item {
         pixmap: Vec<(i32, i32, Vec<u8>)>,
@@ -170,38 +244,38 @@ mod os {
     }
 
     /// An entry's properties, as DBusMenu names them.
-    fn properties(entry: &MenuEntry) -> HashMap<String, OwnedValue> {
+    fn properties(entry: &MenuEntry) -> HashMap<String, OwnedVariant> {
         let mut out = HashMap::new();
-        let mut put = |k: &str, v: Value<'_>| {
-            if let Ok(v) = OwnedValue::try_from(v) {
+        let mut put = |k: &str, v: Variant<'_>| {
+            if let Ok(v) = OwnedVariant::try_from(v) {
                 out.insert(k.to_string(), v);
             }
         };
         match entry {
-            MenuEntry::Separator => put("type", Value::from("separator")),
+            MenuEntry::Separator => put("type", Variant::from("separator")),
             MenuEntry::Item { label, action } => {
-                put("label", Value::from(label.as_str()));
-                put("enabled", Value::from(action.is_some()));
+                put("label", Variant::from(label.as_str()));
+                put("enabled", Variant::from(action.is_some()));
             }
         }
         out
     }
 
     /// A DBusMenu layout node: its id, its properties, and its children (each a node, in a variant).
-    pub(super) type Node = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+    pub(super) type Node = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
     /// The menu's layout: the root (0), and each entry under it, numbered from 1.
     pub(super) fn layout(entries: &[MenuEntry]) -> Node {
-        let children: Vec<OwnedValue> = entries
+        let children: Vec<OwnedVariant> = entries
             .iter()
             .enumerate()
             .filter_map(|(i, entry)| {
-                let node = Structure::from((i as i32 + 1, properties(entry), Vec::<OwnedValue>::new()));
-                OwnedValue::try_from(Value::from(node)).ok()
+                let node = Structure::from((i as i32 + 1, properties(entry), Vec::<OwnedVariant>::new()));
+                OwnedVariant::try_from(Variant::from(node)).ok()
             })
             .collect();
         let mut root = HashMap::new();
-        if let Ok(v) = OwnedValue::try_from(Value::from("submenu")) {
+        if let Ok(v) = OwnedVariant::try_from(Variant::from("submenu")) {
             root.insert(String::from("children-display"), v);
         }
         (0, root, children)
@@ -229,21 +303,21 @@ mod os {
             let entries = self.entries.lock().map(|e| e.clone()).unwrap_or_default();
             (self.revision.load(Ordering::SeqCst), layout(&entries))
         }
-        fn get_group_properties(&self, ids: Vec<i32>, _property_names: Vec<String>) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+        fn get_group_properties(&self, ids: Vec<i32>, _property_names: Vec<String>) -> Vec<(i32, HashMap<String, OwnedVariant>)> {
             let entries = self.entries.lock().map(|e| e.clone()).unwrap_or_default();
             ids.into_iter()
                 .filter_map(|id| entries.get((id as usize).checked_sub(1)?).map(|entry| (id, properties(entry))))
                 .collect()
         }
-        fn get_property(&self, id: i32, name: String) -> OwnedValue {
+        fn get_property(&self, id: i32, name: String) -> OwnedVariant {
             let entries = self.entries.lock().map(|e| e.clone()).unwrap_or_default();
             (id as usize)
                 .checked_sub(1)
                 .and_then(|i| entries.get(i))
                 .and_then(|entry| properties(entry).remove(&name))
-                .unwrap_or_else(|| OwnedValue::from(0u32))
+                .unwrap_or_else(|| OwnedVariant::from(0u32))
         }
-        fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
+        fn event(&self, id: i32, event_id: String, _data: OwnedVariant, _timestamp: u32) {
             if event_id != "clicked" {
                 return;
             }
@@ -255,7 +329,7 @@ mod os {
                 (self.on)(action);
             }
         }
-        fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+        fn event_group(&self, events: Vec<(i32, String, OwnedVariant, u32)>) -> Vec<i32> {
             for (id, event_id, data, timestamp) in events {
                 self.event(id, event_id, data, timestamp);
             }
@@ -275,7 +349,7 @@ mod os {
     const MENU: &str = "/MenuBar";
 
     pub struct Icon {
-        connection: zbus::blocking::Connection,
+        connection: zbus::Connection,
     }
 
     /// RGBA as StatusNotifierItem's pixmaps want it: ARGB, each pixel big-endian.
@@ -290,23 +364,30 @@ mod os {
             let menu = Menu { entries, revision: AtomicU32::new(1), on };
             let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
             let unavailable = |err: zbus::Error| format!("The tray isn't available here: {err}");
-            let connection = zbus::blocking::connection::Builder::session()
-                .and_then(|b| b.name(name.as_str()))
-                .and_then(|b| b.serve_at(ITEM, item))
-                .and_then(|b| b.serve_at(MENU, menu))
-                .and_then(|b| b.build())
-                .map_err(unavailable)?;
-            connection
-                .call_method(Some("org.kde.StatusNotifierWatcher"), "/StatusNotifierWatcher", Some("org.kde.StatusNotifierWatcher"), "RegisterStatusNotifierItem", &(name.as_str(),))
-                .map_err(|_| String::from("This desktop shows no tray icons (it has no StatusNotifierWatcher)."))?;
-            Ok(Icon { connection })
+            // (Once this returns, zbus's helper thread serves the item and its menu until the connection is dropped)
+            zbus::block_on(async {
+                let connection = zbus::connection::Builder::session()
+                    .name(name.as_str())
+                    .serve_at(ITEM, item)
+                    .serve_at(MENU, menu)
+                    .build()
+                    .await
+                    .map_err(unavailable)?;
+                connection
+                    .call_method(Some("org.kde.StatusNotifierWatcher"), "/StatusNotifierWatcher", Some("org.kde.StatusNotifierWatcher"), "RegisterStatusNotifierItem", &(name.as_str(),))
+                    .await
+                    .map_err(|_| String::from("This desktop shows no tray icons (it has no StatusNotifierWatcher)."))?;
+                Ok(Icon { connection })
+            })
         }
 
         pub fn menu_changed(&self) {
-            if let Ok(menu) = self.connection.object_server().interface::<_, Menu>(MENU) {
-                let revision = menu.get().revision.fetch_add(1, Ordering::SeqCst) + 1;
-                let _ = zbus::block_on(Menu::layout_updated(menu.signal_emitter(), revision, 0));
-            }
+            zbus::block_on(async {
+                if let Ok(menu) = self.connection.object_server().interface::<_, Menu>(MENU).await {
+                    let revision = menu.get().await.revision.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = Menu::layout_updated(menu.signal_emitter(), revision, 0).await;
+                }
+            });
         }
     }
 }
@@ -506,6 +587,107 @@ mod tests {
         assert_eq!(entries[3], MenuEntry::Item { label: String::from("Clean"), action: Some(TrayAction::Run(String::from("f2"))) });
         // With none, a line saying so that does nothing
         assert_eq!(menu(&[])[2], MenuEntry::Item { label: String::from("No favorite scripts for this project"), action: None });
+    }
+
+    /// Waits, up to a deadline, until `done`.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Starting the icon never holds up the window's thread: `begin` returns while the system is still being asked,
+    /// and what it makes is kept once made; why it couldn't start is said; and one made after it was let go of goes
+    /// at once, saying nothing.
+    #[test]
+    fn the_icon_starts_off_the_windows_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+        struct Made(Arc<AtomicUsize>);
+        impl Drop for Made {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let ended = Arc::new(AtomicUsize::new(0));
+        let start = |result: Result<(), String>| {
+            let (go, gate) = channel::<()>();
+            let (dropped, said, ended) = (dropped.clone(), said.clone(), ended.clone());
+            let slot = begin(
+                move || {
+                    // (Held until the test lets it go, after `begin` returned; a `begin` waiting for it gives up after a
+                    // while, failing the test rather than hanging it)
+                    gate.recv_timeout(std::time::Duration::from_secs(2)).map_err(|_| String::from("begin waited for the start"))?;
+                    result.map(|_| Made(dropped))
+                },
+                move |err| said.lock().unwrap().push(err),
+                move || {
+                    ended.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            (go, slot)
+        };
+        // Returned while the system is still asked; kept once made
+        let (go, slot) = start(Ok(()));
+        assert!(slot.lock().unwrap().made.is_none());
+        let _ = go.send(());
+        until("made", || slot.lock().unwrap().made.is_some());
+        let_go(&slot);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "let go of, it goes");
+        // Couldn't start: said
+        let (go, _slot) = start(Err(String::from("no tray here")));
+        let _ = go.send(());
+        until("said", || ended.load(Ordering::SeqCst) == 2);
+        assert_eq!(*said.lock().unwrap(), ["no tray here"]);
+        // Let go of while starting: what's made goes at once, and a failure says nothing
+        let (go, slot) = start(Ok(()));
+        let_go(&slot);
+        let _ = go.send(());
+        until("made late", || ended.load(Ordering::SeqCst) == 3);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        assert!(slot.lock().unwrap().made.is_none());
+        let (go, slot) = start(Err(String::from("too late")));
+        let_go(&slot);
+        let _ = go.send(());
+        until("failed late", || ended.load(Ordering::SeqCst) == 4);
+        assert_eq!(said.lock().unwrap().len(), 1);
+    }
+
+    /// A change to the menu never holds up the window's thread: it's told from a thread of its own, and only to an
+    /// icon that's made.
+    #[test]
+    fn a_menu_change_is_told_off_the_windows_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::{Receiver, channel};
+        struct Held {
+            gate: Mutex<Receiver<()>>,
+            told: AtomicUsize,
+        }
+        impl MenuChanged for Held {
+            fn menu_changed(&self) {
+                // (Held until the test lets it go, after `tell_changed` returned; told in place, it gives up after a
+                // while, failing the test rather than hanging it)
+                let waited = self.gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(2));
+                if waited.is_ok() {
+                    self.told.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let (go, gate) = channel::<()>();
+        let icon = Arc::new(Held { gate: Mutex::new(gate), told: AtomicUsize::new(0) });
+        // Not made yet: nothing to tell
+        let slot = Mutex::new(Slot { made: None::<Arc<Held>>, dropped: false });
+        tell_changed(&slot);
+        // Made: returned while still telling, then told
+        slot.lock().unwrap().made = Some(icon.clone());
+        tell_changed(&slot);
+        assert_eq!(icon.told.load(Ordering::SeqCst), 0, "returned before the change was told");
+        go.send(()).expect("still telling");
+        until("told", || icon.told.load(Ordering::SeqCst) == 1);
     }
 
     #[cfg(target_os = "linux")]

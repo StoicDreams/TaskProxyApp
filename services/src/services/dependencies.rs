@@ -250,19 +250,34 @@ fn ecosystem(manager: &str) -> &'static str {
     }
 }
 
-/// The command that updates a dependency to `to`, run in the folder of the file naming it.
-pub fn update_command(d: &Dependency, to: &str) -> String {
-    match d.manager {
-        "npm" => format!("npm install {}@{to}{}", d.name, if d.dev { " --save-dev" } else { "" }),
-        "cargo" if fits("cargo", &d.range, &version(to).unwrap_or(semver::Version::new(0, 0, 0))) => format!("cargo update -p {} --precise {to}", d.name),
-        "cargo" => format!("cargo add {}@{to}{}", d.name, if d.dev { " --dev" } else { "" }),
-        "nuget" => format!("dotnet add package {} --version {to}", d.name),
-        _ => format!("pip install {}=={to}", d.name),
+/// An argument of an update command as PowerShell reads it: as written when it's only a package's name and version
+/// characters, else quoted, so a name from the project's files (`x;Remove-Item ...`, or npm's `@scope/name`, which
+/// PowerShell would read as splatting `$scope`) is never run as code.
+fn argument(text: &str) -> String {
+    let plain = !text.is_empty() && !text.starts_with(['@', '-']) && text.chars().all(|c| c.is_ascii_alphanumeric() || "._-+/@=".contains(c));
+    if plain { text.to_string() } else { crate::common::powershell_quoted(text) }
+}
+
+/// The command that updates a dependency to `to`, run in the folder of the file naming it. None for a name starting
+/// with `-`, which no package has: quoted, PowerShell won't run it, but the package manager would still read it as
+/// one of its options (`--registry=...`).
+pub fn update_command(d: &Dependency, to: &str) -> Option<String> {
+    if d.name.trim_start().starts_with('-') {
+        return None;
     }
+    let a = argument;
+    Some(match d.manager {
+        "npm" => format!("npm install {}{}", a(&format!("{}@{to}", d.name)), if d.dev { " --save-dev" } else { "" }),
+        "cargo" if fits("cargo", &d.range, &version(to).unwrap_or(semver::Version::new(0, 0, 0))) => format!("cargo update -p {} --precise {}", a(&d.name), a(to)),
+        "cargo" => format!("cargo add {}{}", a(&format!("{}@{to}", d.name)), if d.dev { " --dev" } else { "" }),
+        "nuget" => format!("dotnet add package {} --version {}", a(&d.name), a(to)),
+        _ => format!("pip install {}", a(&format!("{}=={to}", d.name))),
+    })
 }
 
 /// Looks one dependency up: `{manager, file, name, range, current, dev, inRange, newest, step, vulnerable: [{id,
-/// summary, fixed}], update?}`.
+/// summary, fixed, ...advisory}], notices: [{id, summary, kind, ...advisory}], update?}` (see `advisory`): `notices` are informational advisories (a crate no
+/// longer maintained), never counted as vulnerable.
 async fn look_up(app: &AppCtx, d: Dependency) -> Value {
     let os = crate::os::of(app);
     let (url, headers) = registry(d.manager, &d.name);
@@ -276,7 +291,7 @@ async fn look_up(app: &AppCtx, d: Dependency) -> Value {
         _ => "",
     };
     // Notices against the version used
-    let mut vulnerable = Vec::new();
+    let (mut vulnerable, mut notices) = (Vec::new(), Vec::new());
     if !d.current.is_empty() {
         let body = json!({ "version": d.current, "package": { "name": d.name, "ecosystem": ecosystem(d.manager) } }).to_string();
         let send = HttpSend { method: String::from("POST"), url: String::from("https://api.osv.dev/v1/query"), headers: vec![(String::from("Content-Type"), String::from("application/json"))], body: body.into_bytes(), most: MOST, timeout: Duration::from_secs(20), via: None };
@@ -285,18 +300,55 @@ async fn look_up(app: &AppCtx, d: Dependency) -> Value {
         {
             for v in found["vulns"].as_array().into_iter().flatten() {
                 let fixed = v["affected"].as_array().into_iter().flatten().flat_map(|a| a["ranges"].as_array().into_iter().flatten()).flat_map(|r| r["events"].as_array().into_iter().flatten()).filter_map(|e| e["fixed"].as_str()).next().unwrap_or_default();
-                vulnerable.push(json!({ "id": v["id"], "summary": v["summary"].as_str().unwrap_or_default(), "fixed": fixed }));
+                let mut notice = advisory(v);
+                notice["fixed"] = json!(fixed);
+                // (RustSec's informational advisories, such as a crate no longer maintained, aren't vulnerabilities)
+                match informational(v) {
+                    Some(kind) => {
+                        notice["kind"] = json!(kind);
+                        notices.push(notice);
+                    }
+                    None => vulnerable.push(notice),
+                }
             }
         }
     }
     let newer = |v: &semver::Version| current.as_ref().is_some_and(|c| v > c);
     let target = in_range.as_ref().filter(|r| newer(r)).or(newest.as_ref().filter(|n| newer(n)));
-    let update = target.map(|t| update_command(&d, &t.to_string()));
-    let update_in_range = in_range.as_ref().filter(|r| newer(r)).map(|r| update_command(&d, &r.to_string()));
+    let update = target.and_then(|t| update_command(&d, &t.to_string()));
+    let update_in_range = in_range.as_ref().filter(|r| newer(r)).and_then(|r| update_command(&d, &r.to_string()));
     json!({
         "manager": d.manager, "file": d.file, "name": d.name, "range": d.range, "current": d.current, "dev": d.dev,
         "inRange": in_range.map(|v| v.to_string()), "newest": newest.map(|v| v.to_string()), "step": step_to,
-        "vulnerable": vulnerable, "update": update, "updateInRange": update_in_range,
+        "vulnerable": vulnerable, "notices": notices, "update": update, "updateInRange": update_in_range,
+    })
+}
+
+/// What's shown of OSV entry `v` when its notice is opened: `{id, summary, details, aliases, published, modified,
+/// severity, references: [url], url}`, the references only web addresses, and `url` its page on osv.dev.
+fn advisory(v: &Value) -> Value {
+    let text = |key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let id = text("id");
+    let aliases: Vec<&str> = v["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let references: Vec<&str> = v["references"].as_array().into_iter().flatten().filter_map(|r| r["url"].as_str()).filter(|u| u.starts_with("https://") || u.starts_with("http://")).collect();
+    let severity: Vec<String> = v["severity"].as_array().into_iter().flatten().filter_map(|s| Some(format!("{} {}", s["type"].as_str()?, s["score"].as_str()?))).collect();
+    let url = if id.is_empty() { String::new() } else { format!("https://osv.dev/vulnerability/{}", encode_component(&id)) };
+    json!({
+        "id": id, "summary": text("summary"), "details": text("details"), "aliases": aliases, "published": text("published"),
+        "modified": text("modified"), "severity": severity.join(", "), "references": references, "url": url,
+    })
+}
+
+/// `text` safe in a URL's path.
+fn encode_component(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// What kind of informational advisory OSV entry `v` is (RustSec's `unmaintained`, `unsound`, `notice`), or None for a
+/// vulnerability.
+fn informational(v: &Value) -> Option<String> {
+    v["affected"].as_array().into_iter().flatten().find_map(|a| {
+        [&a["database_specific"], &a["ecosystem_specific"]].into_iter().find_map(|d| d["informational"].as_str().filter(|k| !k.is_empty()).map(String::from))
     })
 }
 
@@ -455,7 +507,7 @@ pub fn update_branch(name: &str, to: &str) -> String {
 }
 
 /// What updating runs, in PowerShell from the project's folder: onto a branch of its own first (`branch`), the
-/// update in the folder of the file, then (`test`) the project's tests, its exit code the run's.
+/// update in the folder of the file, then (`test`) the project's tests, the last one's exit code the run's.
 pub fn update_script(folder: &str, command: &str, manager: &str, branch: Option<&str>, test: bool) -> String {
     let q = crate::common::powershell_quoted;
     let mut lines = Vec::new();
@@ -469,8 +521,10 @@ pub fn update_script(folder: &str, command: &str, manager: &str, branch: Option<
         lines.push(String::from("if ($LASTEXITCODE) { exit $LASTEXITCODE }"));
         lines.push(String::from("Write-Host 'Running the tests after the update…'"));
         lines.push(test_command(manager).to_string());
-        lines.push(String::from("exit $LASTEXITCODE"));
     }
+    // (Always the last command's exit code: a script run with -File that ends on a failing command exits 0, and a
+    // failed update was said to be Updated)
+    lines.push(String::from("exit $LASTEXITCODE"));
     lines.join("\n")
 }
 
@@ -487,13 +541,13 @@ pub async fn dependency_update(app: AppCtx, file: String, name: String, to: Stri
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{file} names no dependency {name}."))?;
-    let command = update_command(&dependency, &to);
+    let command = update_command(&dependency, &to).ok_or_else(|| format!("{name} isn't a package's name: it would be read as an option."))?;
     super::page_scripts::require_confirmed_in(&app, &[None], confirmed).await?;
     let folder = crate::common::safe_relative_path(&file).map_err(|_| format!("{file} isn't a path inside the project."))?;
     let folder = folder.parent().map(|p| p.to_string_lossy().replace('\\', "/")).filter(|p| !p.is_empty()).unwrap_or_else(|| String::from("."));
     let target = super::runs::run_target(app.state(), app.state(), None)?;
     super::runs::require_trusted(&app, &target)?;
-    let terminal = format!("Update: {}", command.split_whitespace().nth(2).unwrap_or("dependency"));
+    let terminal = format!("Update: {}", dependency.name);
     let branch_name = branch.then(|| update_branch(&dependency.name, &to));
     let script = update_script(&folder, &command, dependency.manager, branch_name.as_deref(), test);
     // (On a branch of its own: the commit message drafted for the Git Controller)

@@ -200,7 +200,8 @@ fn secret_values(
 
 /// Every secret value to mask, the longest first, so one that holds another is masked whole.
 fn longest_first(mut values: Vec<String>) -> Vec<String> {
-    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    // (Equal values sorted next to each other, so each is masked once)
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     values.dedup();
     values
 }
@@ -335,9 +336,34 @@ pub(crate) fn restore_markers(incoming: &Value, current: Option<&Value>) -> Opti
     }
 }
 
+/// Masks every secret known in each text of `value`, keys included. Masking its JSON text instead missed a secret
+/// written with escapes (a quote or a backslash in it), and a secret found across an escape broke the JSON.
+pub(crate) fn redact_strings(value: &mut Value, known: &[String]) {
+    match value {
+        Value::String(text) => *text = redact_text(text, known),
+        Value::Array(items) => items.iter_mut().for_each(|item| redact_strings(item, known)),
+        Value::Object(fields) => {
+            let taken = std::mem::take(fields);
+            for (key, mut item) in taken {
+                redact_strings(&mut item, known);
+                fields.insert(redact_text(&key, known), item);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same value known twice (a global variable's and a filled script's) is masked once: equal values of one
+    /// length sorted apart weren't taken out.
+    #[test]
+    fn each_secret_value_is_kept_once_however_it_was_known() {
+        let values = longest_first(vec!["aaaa".into(), "bbbb".into(), "aaaa".into(), "longer".into()]);
+        assert_eq!(values, ["longer", "aaaa", "bbbb"]);
+    }
 
     #[test]
     fn output_for_devices_hides_every_secret_value_known() {

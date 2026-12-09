@@ -1,6 +1,6 @@
 use crate::prelude::*;
-use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{Aead, Generate, KeyInit, Nonce};
 use keyring::Entry;
 use std::sync::Mutex;
 
@@ -306,9 +306,10 @@ pub(crate) fn parse_or_preserve<T: DeserializeOwned>(
     path: &Path,
     decrypted: &[u8],
 ) -> Result<T, String> {
-    serde_json::from_slice::<T>(decrypted).map_err(|err| {
-        let _ = quarantine_file(path);
-        format!("{} {:?}, so it was kept aside: {}", PRESERVED, path, err)
+    serde_json::from_slice::<T>(decrypted).map_err(|err| match quarantine_file(path) {
+        Ok(()) => format!("{} {:?}, so it was kept aside: {}", PRESERVED, path, err),
+        // (Not moved aside: it's still where the next save would write, so it must not read as blank)
+        Err(moved) => format!("{:?} couldn't be read ({}), nor kept aside ({}), so it was left as it is.", path, err, moved),
     })
 }
 
@@ -329,10 +330,7 @@ pub(crate) async fn save_json_to_local_storage(
     .await;
     let result = result.map_err(|err| format!("Task failed: {}", err))?;
     match result {
-        Ok(msg) => {
-            eprintln!("Successfully saved {}!", data_type);
-            Ok(msg)
-        }
+        Ok(msg) => Ok(msg),
         Err(err) => {
             eprintln!("Failed to save {}!", data_type);
             Err(err)
@@ -348,16 +346,13 @@ pub(crate) async fn get_data_from_local_storage(
     let result = task::spawn_blocking(move || {
         let encrypted_data = match fs::read(&file_path) {
             Ok(data) => data,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                println!("Data file not found at {:?}.", file_path);
-                return Ok(Vec::new());
-            }
+            // Nothing saved yet, as on a first run or a fresh data folder: read as empty, which is not worth a line
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => {
                 return Err(format!("Error reading data file {:?}: {}", file_path, e));
             }
         };
         if encrypted_data.is_empty() {
-            println!("Data file {:?} is empty.", file_path);
             return Ok(Vec::new());
         }
         let passphrase = get_passphrase()?;
@@ -407,7 +402,7 @@ fn cipher_for(passphrase: &str) -> Aes256Gcm {
 
 fn encrypt_bytes(passphrase: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = cipher_for(passphrase);
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng); // 96-bits; 12 bytes
+    let nonce = Nonce::<Aes256Gcm>::generate(); // 96-bits; 12 bytes
     let ciphertext = cipher
         .encrypt(&nonce, plain)
         .map_err(|err| format!("Failed to encrypt: {}", err))?;
@@ -422,7 +417,7 @@ fn decrypt_bytes(passphrase: &str, encrypted: &[u8]) -> Result<Vec<u8>, String> 
     }
     let (nonce_bytes, ciphertext) = encrypted.split_at(NONCE_LENGTH);
     cipher_for(passphrase)
-        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+        .decrypt(&Nonce::<Aes256Gcm>::try_from(nonce_bytes).map_err(|_| String::from("Data file is corrupted."))?, ciphertext)
         .map_err(|err| format!("Failed to decrypt file: {}", err))
 }
 
@@ -660,6 +655,19 @@ mod tests {
                 .join(format!("{}{}", APPDATA_FILENAME, UNREADABLE_SUFFIX))
                 .exists()
         );
+    }
+
+    /// Data that can't be parsed nor moved aside isn't said to be kept aside: the callers would carry on blank, and
+    /// their next save would write over it.
+    #[test]
+    fn data_that_cannot_be_parsed_nor_moved_aside_is_never_said_to_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        // (A folder that is a file: nothing in it can be moved, whoever runs the test)
+        let not_a_folder = dir.path().join("not-a-folder");
+        fs::write(&not_a_folder, b"").unwrap();
+        let result = parse_or_preserve::<TaskProxyData>(&not_a_folder.join(APPDATA_FILENAME), b"{\"unexpected\": true");
+        let err = result.unwrap_err();
+        assert!(!err.starts_with(PRESERVED), "{err}");
     }
 
     #[test]

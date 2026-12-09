@@ -33,7 +33,15 @@ pub fn server_line(pack: &Value) -> String {
 enum Incoming {
     Loaded { installed: Result<Vec<Value>, String>, catalog: Result<Vec<Value>, String> },
     Note(String, &'static str),
+    /// A pack installed or removed (or why not): said, and the packs read again now that it's done.
+    Changed(String, &'static str),
     Started(String),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the packs were read on this thread, for tests that check when they are.
+    pub static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Packs as listed (installed, or in the catalog), or why they couldn't be.
@@ -77,6 +85,8 @@ impl Languages {
     /// Reads the packs installed and the catalog again (Check Again).
     pub fn load(&mut self) {
         self.asked = true;
+        #[cfg(test)]
+        LOADS.with(|n| n.set(n.get() + 1));
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn(async move {
             let ask = |name: &'static str| {
@@ -102,6 +112,10 @@ impl Languages {
                 Incoming::Loaded { installed, catalog } => self.loaded = Some((installed, catalog)),
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
+                Incoming::Changed(text, variant) => {
+                    self.note = Some((text, variant));
+                    self.load();
+                }
                 Incoming::Started(name) => self.started = Some(name),
             }
         }
@@ -250,11 +264,11 @@ impl Languages {
             let answer = ui.confirm_dialog(&mut open, "Remove Language Pack", &format!("Remove {name}? Its server stays installed on this computer, and you can install the pack again."), "Remove", "Cancel");
             if answer == Some(true) {
                 let msg = format!("{name} was removed. Its server stays installed on this computer.");
+                // (Read again once it's removed: read at once, the list could come back before the pack went)
                 self.call("language_remove", json!({ "id": pack["id"] }), move |r| Some(match r {
-                    Ok(_) => Incoming::Note(msg, "success"),
-                    Err(err) => Incoming::Note(err, "danger"),
+                    Ok(_) => Incoming::Changed(msg, "success"),
+                    Err(err) => Incoming::Changed(err, "danger"),
                 }));
-                self.load();
             }
             if answer.is_some() || !open {
                 self.confirm_remove = None;
@@ -264,8 +278,9 @@ impl Languages {
 
     fn install(&mut self, id: &Value) {
         let id = id.clone();
+        // (Read again once it's installed: read at once, the list could come back before the pack was there)
         self.call("language_install", json!({ "id": id }), |r| Some(match r {
-            Ok(done) => Incoming::Note(
+            Ok(done) => Incoming::Changed(
                 format!(
                     "{} {} is installed.{}",
                     done["name"].as_str().unwrap_or_default(),
@@ -274,9 +289,8 @@ impl Languages {
                 ),
                 "success",
             ),
-            Err(err) => Incoming::Note(err, "danger"),
+            Err(err) => Incoming::Changed(err, "danger"),
         }));
-        self.load();
     }
 
     /// Runs a step's command in Terminals (named for the pack), in the open project.
@@ -387,6 +401,31 @@ mod tests {
         harness.click(fabric_ui::Role::Button, "Update biome").step();
         harness.get(fabric_ui::Role::Button, "Run");
         harness.get_label("npm install --global @biomejs/biome@latest");
+    }
+
+    /// A pack installed is read again once its install is done, not as it starts: read at once, the list came back
+    /// before the pack was there, and showed it missing until checked again.
+    #[test]
+    fn the_packs_are_read_again_once_an_install_is_done_not_as_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let languages = std::rc::Rc::new(std::cell::RefCell::new(Languages::new(app, Arc::new(|| {}))));
+        languages.borrow_mut().asked = true;
+        let before = LOADS.with(|n| n.get());
+        languages.borrow_mut().install(&json!("rust"));
+        assert_eq!(LOADS.with(|n| n.get()), before, "not while it installs");
+        // Its answer arrives (here a refusal: the played computer has no network): said, and read again
+        let inbox = languages.borrow().inbox.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while inbox.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the install answered");
+            std::thread::yield_now();
+        }
+        let drawn = languages.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.step();
+        assert_eq!(LOADS.with(|n| n.get()), before + 1);
+        assert!(languages.borrow().note.is_some(), "what the install said shows");
     }
 
     #[test]

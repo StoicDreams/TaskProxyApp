@@ -31,6 +31,10 @@ pub(crate) struct AuditLog {
     /// Whether there are entries not saved yet.
     #[serde(skip)]
     dirty: bool,
+    /// Set when the saved log couldn't be read (and wasn't moved aside), as when the keychain didn't answer. It's
+    /// never saved then, since this log would replace the one saved.
+    #[serde(skip)]
+    unread: bool,
 }
 
 impl AuditLog {
@@ -54,11 +58,29 @@ impl AuditLog {
 
     /// The log as JSON to save, when it changed since it was last saved.
     fn take_changes(&mut self) -> Option<String> {
-        if !self.dirty {
+        if !self.dirty || self.unread {
             return None;
         }
         self.dirty = false;
         serde_json::to_string(self).ok()
+    }
+}
+
+/// Reads the saved log into `log`, at startup. A log that couldn't be parsed was moved aside, so starting blank loses
+/// nothing; any other failure leaves the log unread, which is never saved.
+pub(crate) async fn load_into(app: &AppCtx, log: &Mutex<AuditLog>) {
+    let read = load(app).await;
+    let Ok(mut current) = log.lock() else {
+        return;
+    };
+    match read {
+        Ok(read) => *current = read,
+        Err(err) => {
+            eprintln!("{}", err);
+            if !err.starts_with(crate::appdata::PRESERVED) {
+                current.unread = true;
+            }
+        }
     }
 }
 
@@ -67,19 +89,24 @@ pub(crate) async fn load(app: &AppCtx) -> Result<AuditLog, String> {
     if bytes.is_empty() {
         return Ok(AuditLog::default());
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|err| format!("The remote log could not be read: {}", err))
+    // A log that can't be parsed is moved aside, as the other saved files are, rather than written over by the next save
+    parse_or_preserve(&app_data_dir(app)?.join(FILE), &bytes)
 }
 
 /// Saves the log if it changed. Called on the autosave interval and on close, not after every command.
 pub(crate) async fn save(app: &AppCtx, log: &Mutex<AuditLog>) -> Result<(), String> {
     let json = log.lock().map_err(|err| err.to_string())?.take_changes();
-    match json {
-        Some(json) => save_json_to_local_storage("Remote log", app, json, FILE)
-            .await
-            .map(|_| ()),
-        None => Ok(()),
+    let Some(json) = json else {
+        return Ok(());
+    };
+    let saved = save_json_to_local_storage("Remote log", app, json, FILE).await.map(|_| ());
+    // (Not saved: still to save, so the next autosave tries again)
+    if saved.is_err()
+        && let Ok(mut log) = log.lock()
+    {
+        log.dirty = true;
     }
+    saved
 }
 
 #[cfg(test)]
@@ -129,6 +156,43 @@ mod tests {
         let read: AuditLog = serde_json::from_str(old).unwrap();
         assert_eq!(read.latest()[0].cmd, "get_runs");
         assert_eq!(read.latest()[0].browser_name, "");
+    }
+
+    /// A save that failed is tried again on the next autosave, rather than the entries counting as saved.
+    #[tokio::test]
+    async fn a_log_that_could_not_be_saved_is_saved_next_time() {
+        let app = crate::app::AppCtx::builder().build(Err(String::from("no folder")), crate::app::tests::TestHost::default());
+        let log = Mutex::new(AuditLog::default());
+        log.lock().unwrap().record(entry(1));
+        assert!(save(&app, &log).await.is_err());
+        assert!(log.lock().unwrap().take_changes().is_some(), "still to save");
+    }
+
+    /// A saved log that can't be parsed is moved aside, not written over by the next save.
+    #[tokio::test]
+    async fn a_log_that_cannot_be_read_is_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        save_json_to_local_storage("Remote log", &app, String::from("{\"entries\": 5}"), FILE).await.unwrap();
+        assert!(load(&app).await.unwrap_err().starts_with(crate::appdata::PRESERVED));
+        assert!(!dir.path().join(FILE).exists());
+        assert!(dir.path().join(format!("{FILE}.unreadable")).exists());
+    }
+
+    /// A saved log that couldn't be read, and wasn't moved aside, is never written over by the log kept since.
+    #[tokio::test]
+    async fn a_log_that_could_not_be_read_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let saved = b"not a log this key can read".to_vec();
+        std::fs::write(dir.path().join(FILE), &saved).unwrap();
+        let log = Mutex::new(AuditLog::default());
+        load_into(&app, &log).await;
+        log.lock().unwrap().record(entry(1));
+        assert!(save(&app, &log).await.is_ok());
+        assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), saved);
+        assert!(!dir.path().join(format!("{FILE}.unreadable")).exists());
+        assert_eq!(log.lock().unwrap().latest(), vec![entry(1)], "still shown");
     }
 
     #[test]

@@ -137,8 +137,13 @@ pub fn changes_since_page(root: &Path, id: &str) -> Result<String, String> {
     }
     let page_commit = page_commit.ok_or_else(|| String::from("The page isn't committed yet."))?;
     let head = repo.head().and_then(|h| h.peel_to_tree()).map_err(|e| e.to_string())?;
+    let named: Vec<String> = named.iter().filter_map(|n| in_repo(n)).collect();
+    // (Naming none of the project's files now, it has no changes: a diff with no paths would be every file's)
+    if named.is_empty() {
+        return Ok(String::new());
+    }
     let mut options = git2::DiffOptions::new();
-    for path in named.iter().filter_map(|n| in_repo(n)) {
+    for path in &named {
         options.pathspec(path);
     }
     options.disable_pathspec_match(true);
@@ -241,5 +246,23 @@ mod tests {
         assert!(diff.contains("-Deploy-Site -Slot blue") && diff.contains("+Deploy-Site -Slot green"), "{diff}");
         assert!(!diff.contains("other.txt"), "only the files it names");
         assert!(changes_since_page(root, "../secret").is_err());
+    }
+
+    /// A page whose named files are all gone has no changes to show, never the diff of every other file.
+    #[test]
+    fn a_page_naming_no_file_now_has_no_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = git2::Repository::init(root).unwrap();
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/deploy.ps1"), "Deploy-Site\n").unwrap();
+        std::fs::write(root.join("secrets.txt"), "a\n").unwrap();
+        std::fs::write(root.join(".taskproxy/pages/p1.md"), "Run `scripts/deploy.ps1`.\n").unwrap();
+        commit(&repo, "Start", 1_000);
+        std::fs::remove_file(root.join("scripts/deploy.ps1")).unwrap();
+        std::fs::write(root.join("secrets.txt"), "b\n").unwrap();
+        commit(&repo, "Remove the script", 2_000);
+        assert_eq!(changes_since_page(root, "p1").unwrap(), "");
     }
 }

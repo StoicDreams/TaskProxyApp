@@ -214,7 +214,8 @@ pub fn typed_char(editor: &CodeEditor, before: Pos) -> Option<char> {
         return None;
     }
     let line = editor.line(head.line)?;
-    let typed = &line[before.ch..head.ch];
+    // (`before` is a place in the text before the edit, which may be inside a character of the text now)
+    let typed = line.get(before.ch..head.ch)?;
     let mut chars = typed.chars();
     let c = chars.next()?;
     chars.next().is_none().then_some(c)
@@ -254,5 +255,14 @@ mod tests {
             "two typed (a paste)"
         );
         assert_eq!(typed_char(&editor, Pos::new(0, 4)), None);
+    }
+
+    /// A place from before an edit that's inside a character now (an edit before it on the line) tells nothing, never
+    /// cutting the character in two.
+    #[test]
+    fn a_place_inside_a_character_tells_no_character_typed() {
+        let mut editor = CodeEditor::new("éaaa");
+        editor.set_selections(vec![fabric_ui::widgets::code_editor::Selection::caret(Pos::new(0, 3))], None, false);
+        assert_eq!(typed_char(&editor, Pos::new(0, 1)), None);
     }
 }

@@ -214,9 +214,10 @@ pub fn rows(processes: &[Process], settings: &Settings, search: &str, now: u64) 
     #[cfg(test)]
     ROWS_MADE.with(|n| n.set(n.get() + 1));
     let filter = settings.current();
+    let matcher = filters::Matcher::new(&filter);
     let mut kept: Vec<&Process> = processes
         .iter()
-        .filter(|p| filters::filter_matches(&filter, p, now) && filters::search_matches(search, p))
+        .filter(|p| matcher.matches(p, now) && filters::search_matches(search, p))
         .collect();
     let (key, desc) = settings.sort();
     kept.sort_by(|a, b| {

@@ -111,12 +111,15 @@ pub fn text_pages(plugins: &Value) -> Vec<TextPage> {
         .collect()
 }
 
-type Listed = (Vec<taskproxy::shell_view::NavLink>, Vec<TextPage>);
+/// What was listed, for the project it was asked in.
+type Listed = (Option<String>, Vec<taskproxy::shell_view::NavLink>, Vec<TextPage>);
 
 /// The plugins' part of the nav, listed again when the project changes, a plugin changes, or its settings do; and
 /// the pages they offer where text is selected.
 pub struct PluginNav {
     app: AppCtx,
+    /// Its listener for plugins changing, let go with it (a remote screen's shell comes and goes).
+    listener: u64,
     listed: Arc<Mutex<Option<Listed>>>,
     stale: Arc<Mutex<bool>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -125,10 +128,16 @@ pub struct PluginNav {
     pub text_pages: Vec<TextPage>,
 }
 
+impl Drop for PluginNav {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl PluginNav {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PluginNav {
         let stale = Arc::new(Mutex::new(true));
-        {
+        let listener = {
             let (stale, wake) = (stale.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, _| {
                 if event == "plugins-changed" {
@@ -137,9 +146,9 @@ impl PluginNav {
                     }
                     wake();
                 }
-            });
-        }
-        PluginNav { app, listed: Arc::default(), stale, wake, for_project: None, links: Vec::new(), text_pages: Vec::new() }
+            })
+        };
+        PluginNav { app, listener, listed: Arc::default(), stale, wake, for_project: None, links: Vec::new(), text_pages: Vec::new() }
     }
 
     /// Lists them again now.
@@ -151,11 +160,12 @@ impl PluginNav {
 
     /// The links as they are now, asking again when they may have changed.
     pub fn links(&mut self) -> &[taskproxy::shell_view::NavLink] {
-        if let Some((links, text_pages)) = self.listed.lock().ok().and_then(|mut l| l.take()) {
+        let project = taskproxy::shell_view::open_project_path(&self.app);
+        // (Only a list asked in the project open now: one asked before another opened can answer after its own)
+        if let Some((_, links, text_pages)) = self.listed.lock().ok().and_then(|mut l| l.take()).filter(|(asked_in, _, _)| *asked_in == project) {
             self.links = links;
             self.text_pages = text_pages;
         }
-        let project = taskproxy::shell_view::open_project_path(&self.app);
         let stale = self.stale.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or(false);
         if stale || project != self.for_project {
             self.for_project = project.clone();
@@ -166,9 +176,10 @@ impl PluginNav {
                 let (app, listed, wake) = (self.app.clone(), self.listed.clone(), self.wake.clone());
                 taskproxy::app::spawn(async move {
                     if let Ok(list) = taskproxy::commands::from_window(&app, crate::host::WINDOW, "plugin_list", Args::new(json!({})).expect("args")).await
+                        && taskproxy::shell_view::open_project_path(&app) == project
                         && let Ok(mut l) = listed.lock()
                     {
-                        *l = Some((plugin_nav(&list), text_pages(&list)));
+                        *l = Some((project, plugin_nav(&list), text_pages(&list)));
                     }
                     wake();
                 });
@@ -409,9 +420,10 @@ enum Image {
 enum Incoming {
     Listed(u64, Result<Value, String>),
     Rendered(u64, String, Result<Value, String>),
-    Answered { result: Result<Value, String>, ctx: Ctx, trigger: String },
-    Host { result: Result<Value, String>, trigger: String },
-    Options { result: Result<Value, String>, owner: String, anchor: Rect, current: String, pick: Pick },
+    /// An action's answer, for the page it was run on (`here`'s address then).
+    Answered { result: Result<Value, String>, ctx: Ctx, trigger: String, at: String },
+    Host { result: Result<Value, String>, trigger: String, at: String },
+    Options { result: Result<Value, String>, owner: String, anchor: Rect, current: String, pick: Pick, at: String },
     Suggested { result: Result<Value, String>, ask: u64, form: String, field: String, anchor: Rect },
     Copied(String, Result<Value, String>),
     Image(String, Option<fabric_ui::images::DecodedImage>),
@@ -456,11 +468,18 @@ pub struct PluginPage {
     confirm: Option<(String, Run)>,
     menu: Option<Menu>,
     images: HashMap<String, Image>,
+    /// Images no longer on the page or its dialog, to free from the context when next drawn.
+    unused_textures: Vec<fabric_ui::TextureId>,
+    /// Frees the images of the context they were loaded in once this page is dropped: a card another screen let go
+    /// of is never drawn again to free them.
+    freer: Option<fabric_ui::ImageFreer>,
     /// The image opened larger.
     pub large: Option<(String, String)>,
     /// A mention field's last ask, and when typing in it last changed what's asked.
     mention_ask: u64,
     mention_due: Option<(Instant, String, String, String, Rect)>,
+    /// The inline form whose field had focus when last drawn, and that field (where Enter sends from).
+    typed_in: Option<(String, fabric_ui::Id)>,
     /// Reorder lists as moved here, by path, the item to focus again once drawn, and an order waiting to be sent.
     reorders: HashMap<String, Vec<String>>,
     refocus: Option<String>,
@@ -480,6 +499,21 @@ pub struct PluginPage {
     /// a refresh is handed to that screen and a page it opens is navigated to.
     card: bool,
     asks: Asks,
+}
+
+impl Drop for PluginPage {
+    /// Its images are freed with the context's next frame (a side page frees its own as it drops).
+    fn drop(&mut self) {
+        let Some(freer) = &self.freer else { return };
+        for texture in self.unused_textures.drain(..) {
+            freer.free(texture);
+        }
+        for image in self.images.values() {
+            if let Image::Shown { texture, .. } = image {
+                freer.free(*texture);
+            }
+        }
+    }
 }
 
 impl PluginPage {
@@ -509,9 +543,12 @@ impl PluginPage {
             confirm: None,
             menu: None,
             images: HashMap::new(),
+            unused_textures: Vec::new(),
+            freer: None,
             large: None,
             mention_ask: 0,
             mention_due: None,
+            typed_in: None,
             reorders: HashMap::new(),
             refocus: None,
             reorder_due: None,
@@ -541,6 +578,7 @@ impl PluginPage {
     /// cards again (an action answered with a refresh).
     pub fn card_ui(&mut self, ui: &mut Ui) -> (Asks, bool) {
         self.take_incoming();
+        self.free_images(ui);
         let mut runs = Vec::new();
         if let Some(Ok(node)) = self.shown.clone() {
             self.node_ui(ui, &node, "p", Ctx::Page, None, &mut runs);
@@ -567,6 +605,30 @@ impl PluginPage {
             }
             wake();
         });
+    }
+
+    /// The address of the page shown, which an action's answer is for.
+    fn here(&self) -> String {
+        page_url(&self.plugin, &self.page, &self.params)
+    }
+
+    /// An answer for a page no longer shown (`at`, the page it was asked on): the page waits no more, and what it said
+    /// goes to the alerts, since nothing it would change is shown.
+    fn answered_elsewhere(&mut self, at: &str, result: &Result<Value, String>) -> bool {
+        if at == self.here() {
+            return false;
+        }
+        self.running = false;
+        self.busy = None;
+        match result {
+            Ok(answer) => {
+                if let Some(text) = answer["message"]["text"].as_str().filter(|t| !t.is_empty()) {
+                    self.asks.alerts.push((text.to_string(), theme(&answer["message"]["theme"]).unwrap_or("info").to_string()));
+                }
+            }
+            Err(err) => self.asks.alerts.push((err.clone(), String::from("danger"))),
+        }
+        true
     }
 
     fn cache_key(&self) -> String {
@@ -624,6 +686,35 @@ impl PluginPage {
         self.editing.clear();
         self.shown = Some(Ok(node));
         self.shown_key = key;
+        self.forget_images();
+    }
+
+    /// Lets go of the images neither the page nor its dialog has any more (nor the one opened larger), their
+    /// textures freed when next drawn: each page drawn again with others kept every one before.
+    fn forget_images(&mut self) {
+        if self.images.is_empty() {
+            return;
+        }
+        let page = match &self.shown {
+            Some(Ok(node)) => node.to_string(),
+            _ => String::new(),
+        };
+        let dialog = self.dialog.as_ref().map(|(_, node)| node.to_string()).unwrap_or_default();
+        let large = self.large.as_ref().map(|(uri, _)| uri.clone());
+        let gone: Vec<String> = self.images.keys().filter(|uri| large.as_ref() != Some(*uri) && !page.contains(uri.as_str()) && !dialog.contains(uri.as_str())).cloned().collect();
+        for uri in gone {
+            if let Some(Image::Shown { texture, .. }) = self.images.remove(&uri) {
+                self.unused_textures.push(texture);
+            }
+        }
+    }
+
+    /// Frees the textures of images let go of.
+    fn free_images(&mut self, ui: &mut Ui) {
+        self.freer.get_or_insert_with(|| ui.ctx().image_freer());
+        for texture in self.unused_textures.drain(..) {
+            ui.ctx().free_image(texture);
+        }
     }
 
     fn sections(&self) -> Value {
@@ -769,7 +860,10 @@ impl PluginPage {
                         }
                     }
                 }
-                Incoming::Answered { result, ctx, trigger } => {
+                // (An answer for a page left meanwhile is that page's: drawn here, it would draw over this one)
+                Incoming::Answered { result, at, .. } | Incoming::Host { result, at, .. } if self.answered_elsewhere(&at, &result) => {}
+                Incoming::Options { result, at, .. } if self.answered_elsewhere(&at, &result) => {}
+                Incoming::Answered { result, ctx, trigger, .. } => {
                     self.running = false;
                     self.busy = None;
                     match result {
@@ -779,7 +873,7 @@ impl PluginPage {
                         }
                     }
                 }
-                Incoming::Host { result, trigger } => {
+                Incoming::Host { result, trigger, .. } => {
                     self.running = false;
                     self.busy = None;
                     match result {
@@ -793,7 +887,7 @@ impl PluginPage {
                         }
                     }
                 }
-                Incoming::Options { result, owner, anchor, current, pick } => {
+                Incoming::Options { result, owner, anchor, current, pick, .. } => {
                     self.running = false;
                     self.busy = None;
                     match result {
@@ -827,8 +921,11 @@ impl PluginPage {
                         },
                     );
                 }
+                // (Unless the image was let go of while it was decoded)
                 Incoming::Image(uri, decoded) => {
-                    self.images.insert(uri, decoded.map(Image::Decoded).unwrap_or(Image::Failed));
+                    if let Some(image) = self.images.get_mut(&uri) {
+                        *image = decoded.map(Image::Decoded).unwrap_or(Image::Failed);
+                    }
                 }
             }
         }
@@ -930,8 +1027,8 @@ impl PluginPage {
         }
         self.begin(&run.trigger);
         let request = json!({ "page": self.page, "pageParams": self.params, "action": run.action["id"], "params": run.action["params"].as_object().cloned().unwrap_or_default(), "form": run.form.unwrap_or_default() });
-        let (ctx, trigger) = (run.ctx, run.trigger);
-        self.call("plugin_action", json!({ "id": self.plugin, "request": request }), move |result| Some(Incoming::Answered { result, ctx, trigger }));
+        let (ctx, trigger, at) = (run.ctx, run.trigger, self.here());
+        self.call("plugin_action", json!({ "id": self.plugin, "request": request }), move |result| Some(Incoming::Answered { result, ctx, trigger, at }));
     }
 
     /// A call started by the control `trigger`: the page waits for it, and the control shows it's loading.
@@ -964,7 +1061,8 @@ impl PluginPage {
             }
             _ => {
                 self.begin(&trigger);
-                self.call("plugin_host_action", json!({ "id": self.plugin, "action": host }), move |result| Some(Incoming::Host { result, trigger }));
+                let at = self.here();
+                self.call("plugin_host_action", json!({ "id": self.plugin, "action": host }), move |result| Some(Incoming::Host { result, trigger, at }));
             }
         }
     }
@@ -1015,6 +1113,7 @@ impl PluginPage {
         // (The keymap's actions, as bound now, for drawing on its own too)
         crate::keys::apply(ui, &self.app);
         self.take_incoming();
+        self.free_images(ui);
         let mut runs = Vec::new();
         if self.side.is_some() && !self.is_side {
             let ratio = self.sections()[&self.plugin]["split:ratio"].as_f64().filter(|r| *r > 0.0 && *r < 1.0).unwrap_or(0.5) as f32;
@@ -1181,6 +1280,7 @@ impl PluginPage {
             let title = if alt.is_empty() { String::from("Image") } else { alt };
             // Close at the left, Copy Image at the right, what copying said above them
             let said = self.notes.get("large-image").cloned();
+            let mut copy_asked = false;
             let form = crate::layout::DialogForm::new(&title, &[crate::widgets::Action::icon("Copy image", "copy", "secondary")])
                 .width(940.0)
                 .cancel("Close")
@@ -1188,11 +1288,16 @@ impl PluginPage {
                 .show(ui, &mut open, |ui| {
                     if let Some(Image::Shown { texture, width, height }) = self.images.get(&uri) {
                         let scale = (900.0 / width).min(600.0 / height).min(1.0);
-                        ui.image_labeled(*texture, vec2(width * scale, height * scale), &title);
+                        let r = ui.image_labeled(*texture, vec2(width * scale, height * scale), &title);
+                        // (Right-clicked: Copy Image, as a browser's picture has)
+                        let r = ui.interact(r.rect, ui.make_id("large-image-menu"), Sense::CLICK);
+                        if let Some(true) = ui.context_menu(&r, |ui| ui.menu_item("Copy Image").clicked()) {
+                            copy_asked = true;
+                        }
                     }
                 });
-            if form.pressed == Some(0) {
-                self.copy_image(&uri);
+            if form.pressed == Some(0) || copy_asked {
+                self.copy_image(&uri, "large-image");
             }
             if form.alert_closed {
                 self.notes.remove("large-image");
@@ -1228,20 +1333,15 @@ impl PluginPage {
                 self.menu = None;
             }
         }
-        self.send_reorder(runs);
-        // A mention's letters, asked once typing pauses
+        self.send_reorder(ui, runs);
+        // A mention's letters, asked once typing pauses (a frame asked for then, not a waker spawned each frame)
         if let Some((at, form, field, query, anchor)) = self.mention_due.clone() {
             let wait = Duration::from_millis(200);
             if at.elapsed() >= wait {
                 self.mention_due = None;
                 self.ask_mentions(&form, &field, &query, anchor);
             } else {
-                let wake = self.wake.clone();
-                let left = wait - at.elapsed();
-                taskproxy::app::spawn(async move {
-                    tokio::time::sleep(left).await;
-                    wake();
-                });
+                ui.ctx().request_repaint_after((wait - at.elapsed()).as_secs_f64());
             }
         }
     }
@@ -1265,14 +1365,15 @@ impl PluginPage {
         self.forms.get(form).and_then(|f| f.drawn.get(&format!("{field}.suggest"))).cloned()
     }
 
-    fn copy_image(&mut self, uri: &str) {
+    /// Copies the picture at `uri` to the clipboard, what that said kept under note `note`.
+    fn copy_image(&mut self, uri: &str, note: &str) {
         let bytes = uri.split_once(',').and_then(|(_, data)| base64::engine::general_purpose::STANDARD.decode(data).ok());
         let Some(bytes) = bytes else { return };
-        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let (app, inbox, wake, note) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), note.to_string());
         taskproxy::app::spawn(async move {
             let result = taskproxy::commands::from_window(&app, crate::host::WINDOW, "copy_image", Args::raw(bytes, HashMap::new())).await;
             if let Ok(mut i) = inbox.lock() {
-                i.push(Incoming::Copied(String::from("large-image"), result.map(|_| Value::Null)));
+                i.push(Incoming::Copied(note, result.map(|_| Value::Null)));
             }
             wake();
         });
@@ -1364,8 +1465,8 @@ impl PluginPage {
                     self.begin(path);
                     let options = node["options"].clone();
                     let request = json!({ "page": self.page, "pageParams": self.params, "action": options["id"], "params": options["params"].as_object().cloned().unwrap_or_default(), "form": {} });
-                    let (owner, anchor, current, pick) = (path.to_string(), r.rect, text.to_string(), Pick::Select(node["action"].clone(), ctx));
-                    self.call("plugin_action", json!({ "id": self.plugin, "request": request }), move |result| Some(Incoming::Options { result, owner, anchor, current, pick }));
+                    let (owner, anchor, current, pick, at) = (path.to_string(), r.rect, text.to_string(), Pick::Select(node["action"].clone(), ctx), self.here());
+                    self.call("plugin_action", json!({ "id": self.plugin, "request": request }), move |result| Some(Incoming::Options { result, owner, anchor, current, pick, at }));
                 }
                 self.note_ui(ui, path);
             }
@@ -1490,14 +1591,25 @@ impl PluginPage {
             let top = ui.cursor();
             let (switched, label_bottom) = {
                 let mut c = ui.child_ui(Rect::from_min_size(top, vec2(label_w, 1e5)), fabric_ui::Direction::Vertical);
-                let switched = if item["edit"].is_null() {
-                    strong_text(&mut c, label, true);
-                    false
-                } else {
+                let switched = if !item["edit"].is_null() {
                     let ink = c.theme().strong_text;
                     let r = text_link(&mut c, label, ink, false, true);
                     c.tooltip(&r, &format!("Edit {label}"));
                     r.clicked()
+                } else if item["action"].is_object() {
+                    // Spec 0.1.7: a label with an action runs it, as a link does.
+                    let ink = c.theme().strong_text;
+                    let r = text_link(&mut c, label, ink, false, true);
+                    if let Some(about) = item["action"]["label"].as_str().filter(|about| !about.is_empty()) {
+                        c.tooltip(&r, about);
+                    }
+                    if r.clicked() {
+                        runs.push(Run { action: item["action"].clone(), form: None, ctx, trigger: format!("{at}/label") });
+                    }
+                    false
+                } else {
+                    strong_text(&mut c, label, true);
+                    false
                 };
                 (switched, c.used_rect().max.y)
             };
@@ -1640,6 +1752,7 @@ impl PluginPage {
             && let Some(Image::Decoded(image)) = self.images.remove(uri)
         {
             let (w, h) = (image.width as f32, image.height as f32);
+            self.freer.get_or_insert_with(|| ui.ctx().image_freer());
             let shown = match ui.ctx().load_image(image.width, image.height, image.rgba) {
                 Some(texture) => Image::Shown { texture, width: w, height: h },
                 None => Image::Failed,
@@ -1651,17 +1764,37 @@ impl PluginPage {
                 let scale = (160.0 / height).min(ui.available_width() / width).min(1.0);
                 let r = ui.image_labeled(*texture, vec2(width * scale, height * scale), if alt.is_empty() { "Image" } else { alt });
                 let r = ui.interact(r.rect, ui.make_id(("plugin-image", uri.len(), alt)), Sense::CLICK);
-                ui.tooltip(&r, "Open the image larger");
-                if r.clicked() {
-                    self.large = Some((uri.to_string(), alt.to_string()));
-                    self.notes.remove("large-image");
+                ui.tooltip(&r, "Open the image larger. Right-click to copy it");
+                // (Right-clicked: Copy Image and Open Larger, as a browser's picture has its menu)
+                let chosen = ui.context_menu(&r, |ui| {
+                    if ui.menu_item("Copy Image").clicked() {
+                        Some(true)
+                    } else if ui.menu_item("Open Larger").clicked() {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
+                let note = image_note(uri);
+                match chosen.flatten() {
+                    Some(true) => self.copy_image(uri, &note),
+                    Some(false) => self.open_large(uri, alt),
+                    None if r.clicked() => self.open_large(uri, alt),
+                    None => {}
                 }
+                self.note_ui(ui, &note);
             }
             Some(Image::Failed) => {}
             _ => {
                 ui.weak("Loading image…");
             }
         }
+    }
+
+    /// Opens the picture at `uri` larger, in a dialog.
+    fn open_large(&mut self, uri: &str, alt: &str) {
+        self.large = Some((uri.to_string(), alt.to_string()));
+        self.notes.remove("large-image");
     }
 
     fn table_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>) {
@@ -1833,8 +1966,8 @@ impl PluginPage {
         }
     }
 
-    /// One field of a form, its value kept in the form's state.
-    fn field_ui(&mut self, ui: &mut Ui, field: &Value, form: &str, ctx: Ctx) {
+    /// One field of a form, its value kept in the form's state; its id when it's a field typed in that has focus.
+    fn field_ui(&mut self, ui: &mut Ui, field: &Value, form: &str, ctx: Ctx) -> Option<fabric_ui::Id> {
         let name = field["name"].as_str().unwrap_or_default().to_string();
         let label = field["label"].as_str().unwrap_or_default();
         let help = field["help"].as_str().unwrap_or_default();
@@ -1859,6 +1992,7 @@ impl PluginPage {
             }
         }
         let value = state.values.entry(name.clone()).or_insert(Value::Null);
+        let mut focused = None;
         match kind {
             "hidden" => {}
             "checkbox" => {
@@ -1914,6 +2048,7 @@ impl PluginPage {
                     _ => crate::widgets::text_field(ui, label, &mut text, placeholder, kind == "password"),
                 };
                 let changed = r.changed();
+                focused = r.has_focus.then_some(r.id);
                 *value = json!(text);
                 if !help.is_empty() {
                     ui.small(help);
@@ -1932,6 +2067,7 @@ impl PluginPage {
                 let _ = ctx;
             }
         }
+        focused
     }
 
     /// What a form sends: its fields' values, and each mention field's mentions still written in it.
@@ -1993,6 +2129,11 @@ impl PluginPage {
         let submit = if changed && node["changed"].is_object() { node["changed"].clone() } else { node["submit"].clone() };
         let label = submit["label"].as_str().unwrap_or("Submit").to_string();
         let busy = self.busy.as_deref() == Some(path);
+        // Enter in an inline form's one-line field sends the form, as the web form's submit does: taken before the
+        // field (which would take it to end its edit), and only while that field has focus, so only the form typed in
+        // is sent (it sent the first inline form on the page wherever Enter was pressed, and never from its field)
+        let typed_here = self.typed_in.as_ref().is_some_and(|(form, id)| form == path && ui.ctx().has_focus(*id));
+        let entered = inline && typed_here && ui.consume_plain_key(fabric_ui::Key::Enter);
         if inline {
             // One line, as the web page's inline form: the field (its label, then the input across the width left)
             // and then its buttons, the submit last, at the right; the buttons under the field, still at the right,
@@ -2018,8 +2159,14 @@ impl PluginPage {
             let start = ui.cursor();
             let fields_bottom = {
                 let mut c = ui.child_ui(Rect::from_min_size(start, vec2(if one_line { fields_w } else { width }, 1e5)), fabric_ui::Direction::Vertical);
+                let mut focused = None;
                 for field in &fields {
-                    self.field_ui(&mut c, field, path, ctx);
+                    focused = self.field_ui(&mut c, field, path, ctx).or(focused);
+                }
+                match focused {
+                    Some(id) => self.typed_in = Some((path.to_string(), id)),
+                    None if self.typed_in.as_ref().is_some_and(|(form, _)| form == path) => self.typed_in = None,
+                    None => {}
                 }
                 c.used_rect().max.y.max(start.y)
             };
@@ -2071,8 +2218,7 @@ impl PluginPage {
         }
         self.note_ui(ui, path);
         self.children_ui(ui, &node["children"], &format!("{path}/c"), ctx, Some(path), runs);
-        // Enter in a one-line field sends the form, as the web form's submit does
-        let entered = inline && ui.consume_plain_key(fabric_ui::Key::Enter) && self.forms.contains_key(path);
+        let entered = entered && self.forms.contains_key(path);
         if submit_clicked || entered {
             let values = self.form_values(path);
             let all = fields.iter().cloned().chain(collect_fields(&node["children"]));
@@ -2153,16 +2299,13 @@ impl PluginPage {
     }
 
     /// Sends a list's new order once moves have paused (400 ms), and not while another action runs.
-    fn send_reorder(&mut self, runs: &mut Vec<Run>) {
+    fn send_reorder(&mut self, ui: &mut Ui, runs: &mut Vec<Run>) {
         let Some((at, path, action, ctx, drawn)) = self.reorder_due.clone() else { return };
         let wait = Duration::from_millis(400);
         if at.elapsed() < wait || self.running {
-            let wake = self.wake.clone();
+            // (A frame asked for then, not a waker spawned each frame; an action's answer wakes the window itself)
             let left = wait.saturating_sub(at.elapsed()).max(Duration::from_millis(20));
-            taskproxy::app::spawn(async move {
-                tokio::time::sleep(left).await;
-                wake();
-            });
+            ui.ctx().request_repaint_after(left.as_secs_f64());
             return;
         }
         self.reorder_due = None;
@@ -2188,9 +2331,154 @@ fn value_text(value: &Value) -> String {
     }
 }
 
+/// The note a picture's copy says under it, by its address (a picture's address is its data, so by a hash of it).
+fn image_note(uri: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    uri.hash(&mut h);
+    format!("image-{:x}", h.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page's images stayed loaded after the plugin drew the page without them, each new one adding a texture
+    /// that was never freed.
+    #[test]
+    fn images_gone_from_a_redrawn_page_are_let_go_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app, Arc::new(|| {}))));
+        let (kept, gone) = (String::from("data:image/png;base64,AAAA"), String::from("data:image/png;base64,BBBB"));
+        let drawn = page.clone();
+        let (a, b) = (kept.clone(), gone.clone());
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let mut p = drawn.borrow_mut();
+            if p.images.is_empty() {
+                for uri in [&a, &b] {
+                    let texture = ui.ctx().load_image(1, 1, vec![0; 4]).unwrap();
+                    p.images.insert(uri.clone(), Image::Shown { texture, width: 1.0, height: 1.0 });
+                }
+            }
+            let _ = p.card_ui(ui);
+        });
+        harness.step();
+        page.borrow_mut().draw(json!({ "type": "markdown", "text": "![a](a)", "images": { "a": kept } }), None);
+        assert!(page.borrow().images.contains_key(&kept));
+        assert!(!page.borrow().images.contains_key(&gone), "the image the page no longer has");
+        assert_eq!(page.borrow().unused_textures.len(), 1);
+        harness.step();
+        assert!(page.borrow().unused_textures.is_empty(), "its texture freed");
+    }
+
+    /// A plugin's picture has a right-click menu, as a browser's has: Copy Image copies it (what that said under it)
+    /// and Open Larger opens it in a dialog, whose picture has Copy Image too, and whose Close closes it.
+    #[test]
+    fn a_pictures_menu_copies_it_and_opens_it_larger() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let uri = String::from("data:image/png;base64,AAAA");
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::card(app, Arc::new(|| {}), "jira", json!({ "type": "markdown", "text": "![Screen](a)", "images": { "a": uri } }))));
+        let drawn = page.clone();
+        let shown = uri.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let mut p = drawn.borrow_mut();
+            if !matches!(p.images.get(&shown), Some(Image::Shown { .. })) {
+                let texture = ui.ctx().load_image(1, 1, vec![0; 4]).unwrap();
+                p.images.insert(shown.clone(), Image::Shown { texture, width: 1.0, height: 1.0 });
+            }
+            let _ = p.card_ui(ui);
+        });
+        harness.set_size(vec2(1000.0, 700.0)).steps(2);
+        let picture = harness.get(Role::Image, "Screen").rect;
+        harness.right_click_at(picture.center()).steps(2);
+        harness.click(Role::MenuItem, "Copy Image").steps(2);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !page.borrow().notes.contains_key(&image_note(&uri)) {
+            assert!(Instant::now() < until, "copying said nothing: {}", harness.tree().dump());
+            std::thread::yield_now();
+            harness.step();
+        }
+        harness.right_click_at(picture.center()).steps(2);
+        harness.click(Role::MenuItem, "Open Larger").steps(2);
+        assert!(page.borrow().large.is_some(), "opened larger");
+        harness.pass_time(1.0).steps(2);
+        let large = harness.all(Role::Image).into_iter().map(|i| i.rect).max_by(|a, b| a.width().total_cmp(&b.width())).expect("the larger picture");
+        harness.right_click_at(large.center()).steps(2);
+        assert!(harness.query(Role::MenuItem, "Copy Image").is_some(), "its own menu: {}", harness.tree().dump());
+        harness.press(fabric_ui::Key::Escape).steps(2);
+        // (The dialog's Close button, among its close buttons drawn as icons)
+        let close = harness.all(Role::Button).into_iter().filter(|b| b.label == "Close").map(|b| b.rect).max_by(|a, b| a.width().total_cmp(&b.width())).expect("Close");
+        harness.click_at(close.center()).steps(2);
+        assert!(page.borrow().large.is_none(), "Close closes it");
+    }
+
+    /// A card another screen lets go of (the Git Controller's cards, read again) is never drawn again to free its
+    /// images: they were kept in the context for as long as the app ran.
+    #[test]
+    fn a_dropped_cards_images_are_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let card = std::rc::Rc::new(std::cell::RefCell::new(Some(PluginPage::card(app, Arc::new(|| {}), "jira", json!({ "type": "text", "text": "Card" })))));
+        let drawn = card.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            if let Some(p) = drawn.borrow_mut().as_mut() {
+                if p.images.is_empty() {
+                    let texture = ui.ctx().load_image(1, 1, vec![0; 4]).unwrap();
+                    p.images.insert(String::from("data:image/png;base64,AAAA"), Image::Shown { texture, width: 1.0, height: 1.0 });
+                }
+                let _ = p.card_ui(ui);
+            }
+        });
+        harness.step();
+        assert_eq!(harness.output().images.len(), 1, "its image loaded");
+        *card.borrow_mut() = None;
+        harness.step();
+        assert!(harness.output().images.is_empty(), "freed once the card was let go of");
+    }
+
+    /// Waiting to ask for a mention's names, or to send a list's new order, asks for a frame then: it spawned a
+    /// waker every frame it waited (hundreds of timers at 240 Hz).
+    #[test]
+    fn waiting_to_ask_asks_for_a_frame_rather_than_a_waker_each_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::card(app, wake.clone(), "jira", json!({ "type": "text", "text": "Card" }))));
+        {
+            let mut p = page.borrow_mut();
+            // (Typed "later" than now, so however slow the frames, neither is due while this runs)
+            let later = Instant::now() + Duration::from_secs(600);
+            let anchor = Rect::from_min_size(vec2(0.0, 0.0), vec2(10.0, 10.0));
+            p.mention_due = Some((later, String::from("f"), String::from("to"), String::from("al"), anchor));
+            p.reorder_due = Some((later, String::from("p/0"), json!({}), Ctx::Page, Vec::new()));
+        }
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let _ = drawn.borrow_mut().card_ui(ui);
+        });
+        for _ in 0..5 {
+            let asked = harness.step().repaint_after;
+            assert!(asked.is_some_and(|after| after <= 0.4), "a frame asked for when it's due");
+        }
+        assert_eq!(Arc::strong_count(&wake), 2, "no waker spawned: only the page's and this one");
+        assert!(page.borrow().mention_due.is_some() && page.borrow().reorder_due.is_some(), "still waiting");
+    }
+
+    /// Let go (a remote screen's shell closing), the plugins' nav stops listening for plugins changing.
+    #[test]
+    fn the_plugin_nav_let_go_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let nav = PluginNav::new(app.clone(), Arc::new(|| {}));
+        let stale = nav.stale.clone();
+        assert_eq!(Arc::strong_count(&stale), 3, "its own, its listener's and this one");
+        drop(nav);
+        assert_eq!(Arc::strong_count(&stale), 1, "only this one, the app still running");
+        drop(app);
+    }
 
     /// A plugin's page is titled with the plugin's name, then the page's, as the web page handler titles it.
     #[test]
@@ -2220,6 +2508,19 @@ mod tests {
         assert_eq!(parse_url("/files"), None);
         assert_eq!(page_url("my plugin", "a/b", &Map::new()), "/plugin/my%20plugin/a%2Fb");
         assert_eq!(parse_url("/plugin/my%20plugin/a%2Fb").unwrap().0, "my plugin");
+    }
+
+    /// A plugin list asked in one project, answering after another opened, put the first project's plugins in the
+    /// other's nav.
+    #[test]
+    fn a_plugin_list_asked_in_another_project_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let mut nav = PluginNav::new(app, Arc::new(|| {}));
+        assert!(nav.links().is_empty());
+        let link = taskproxy::shell_view::NavLink { name: String::from("Jira"), icon: String::from("jira"), url: None, children: Vec::new() };
+        *nav.listed.lock().unwrap() = Some((Some(String::from("/projects/other")), vec![link], Vec::new()));
+        assert!(nav.links().is_empty(), "the other project's plugins");
     }
 
     #[test]
@@ -2291,6 +2592,87 @@ mod tests {
         assert_eq!(page.shown, Some(Ok(json!({ "type": "empty", "text": "Nothing" }))));
     }
 
+    /// An action's answer that came once another page showed drew its page over that one (or opened its dialog
+    /// there): it's the page it was run on's, and what it said goes to the alerts.
+    #[tokio::test]
+    async fn an_answer_for_a_page_left_meanwhile_is_not_drawn_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = PluginPage::new(app, Arc::new(|| {}));
+        page.plugin = String::from("jira");
+        page.page = String::from("issue");
+        let left = page.here();
+        page.page = String::from("board");
+        page.shown = Some(Ok(json!({ "type": "text", "text": "The board" })));
+        page.running = true;
+        let answer = json!({ "message": { "text": "Moved to Done" }, "ui": { "type": "text", "text": "The issue" }, "dialog": { "title": "Edit", "ui": { "type": "text", "text": "hi" } } });
+        page.inbox.lock().unwrap().push(Incoming::Answered { result: Ok(answer), ctx: Ctx::Page, trigger: String::from("p/0"), at: left });
+        page.take_incoming();
+        assert_eq!(page.shown, Some(Ok(json!({ "type": "text", "text": "The board" }))), "the page shown now kept");
+        assert!(page.dialog.is_none());
+        assert!(!page.running, "no longer waiting");
+        assert_eq!(page.asks.alerts, vec![(String::from("Moved to Done"), String::from("info"))]);
+    }
+
+    /// Enter in an inline form's field sends that form: it sent the first inline form on the page wherever Enter was
+    /// pressed, and never from the field itself, which took it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enter_sends_only_the_inline_form_typed_in() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("jira");
+            page.page = String::from("issue");
+            page.shown = Some(Ok(json!({ "type": "stack", "children": [
+                { "type": "form", "inline": true, "fields": [{ "name": "q", "label": "Search", "kind": "text" }], "submit": { "id": "search", "label": "Search" } },
+                { "type": "form", "inline": true, "fields": [{ "name": "c", "label": "Comment", "kind": "text" }], "submit": { "id": "comment", "label": "Add" } },
+            ] })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, &mut plugins);
+        });
+        harness.set_size(vec2(900.0, 600.0)).step();
+        // Enter with no field typed in sends nothing
+        harness.press(fabric_ui::Key::Enter).step();
+        assert!(page.borrow().started.is_empty(), "{:?}", page.borrow().started);
+        harness.focus(Role::TextInput, "Comment");
+        harness.type_text("Looks good");
+        harness.press(fabric_ui::Key::Enter).step();
+        assert_eq!(page.borrow().started, vec![String::from("p/1")], "the comment's form only");
+    }
+
+    /// A property's label with an action (spec 0.1.7) runs it when clicked, as Jira's Comment label opens its comment
+    /// dialog; a label with neither an action nor an editor is plain text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_property_label_with_an_action_runs_it_when_clicked() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.plugin = String::from("jira");
+            page.page = String::from("issue");
+            page.shown = Some(Ok(json!({ "type": "properties", "items": [
+                { "label": "Reporter", "value": { "type": "text", "text": "Priya Shah" } },
+                { "label": "Comment", "value": { "type": "text", "text": "No comments yet" },
+                  "action": { "id": "comment.write", "label": "Add a comment to P-1", "params": { "key": "P-1" } } },
+            ] })));
+        }
+        let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| { drawn.borrow_mut().ui(ui, &mut plugins); });
+        harness.set_size(vec2(900.0, 600.0)).step();
+        assert!(harness.query(Role::Link, "Reporter").is_none(), "a label with nothing to do isn't a link");
+        harness.click(Role::Link, "Comment").step();
+        assert_eq!(page.borrow().started, vec![String::from("p/1/label")]);
+    }
+
     /// A plugin's Start Timer (spec 0.1.7's `timer.start` host action) starts the header's timer on its ticket.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_plugins_start_timer_starts_the_headers_timer() {
@@ -2344,7 +2726,8 @@ mod tests {
         harness.set_size(vec2(1200.0, 700.0)).step();
         // The run's Show log answered: the job's log, beside the list in the run's place
         let answer = json!({ "navigate": { "page": "log", "params": { "job": "66001" } } });
-        page.borrow().side.as_ref().unwrap().inbox.lock().unwrap().push(Incoming::Answered { result: Ok(answer), ctx: Ctx::Page, trigger: String::from("p/0") });
+        let at = page.borrow().side.as_ref().unwrap().here();
+        page.borrow().side.as_ref().unwrap().inbox.lock().unwrap().push(Incoming::Answered { result: Ok(answer), ctx: Ctx::Page, trigger: String::from("p/0"), at });
         harness.step();
         harness.step();
         {

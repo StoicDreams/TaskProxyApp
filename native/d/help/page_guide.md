@@ -283,6 +283,8 @@ A code block in `powershell`, `pwsh`, `ps1` or `ps` gets a run button. Scripts r
 
 The run takes its name from the block's title (`pwsh:Install the tools`), or else from the line just above the block.
 
+Beside the run button are two more. The star, **Favorite**, opens a dialog to add the script to your favorite scripts, run from the bar at the bottom of the window: name it (it starts as the block's title, or the line above it) and choose whether it shows in this project or in every project, then **Add to Favorites**. A star filled means it's one already: its dialog renames it, or **Remove Favorite** (asked first). Set up its parameters and icon in Tools' **Favorites**. The bolt, **Trigger**, opens the Triggers screen's **Add Trigger** dialog with the script as what it runs, to choose when it runs on its own (a schedule, files changing, a git event, the project opening, …); a bolt filled means the project has a trigger for it, and the dialog edits that one. Both find the script on the page as saved, so save a new script first.
+
 ````md:A step with a script
 Install the tools
 

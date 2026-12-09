@@ -71,9 +71,9 @@ function Invoke-Program([string]$file, [string[]]$arguments, [string]$where, [Ti
     if ($timeout -gt [TimeSpan]::Zero) {
         if (-not $process.WaitForExit([int]$timeout.TotalMilliseconds)) {
             Write-Step "$file took longer than $([int]$timeout.TotalMinutes) minutes: stopping it." 'Yellow'
+            # (With what it started: a stuck link's rust-lld is in the build's tree. Never every linker by name, which
+            # stopped other projects' builds too, 2026-12-09)
             $process.Kill($true)
-            # (A stuck link is rust-lld, started by the build)
-            if (-not $IsWindows) { Get-Process -Name 'rust-lld', 'ld.lld' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
             return 'stuck'
         }
     } else {

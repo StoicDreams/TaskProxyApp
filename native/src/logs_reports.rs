@@ -34,7 +34,8 @@ pub struct Search {
     /// How many entries the index had when it was asked.
     asked_entries: u64,
     changed_at: Option<Instant>,
-    pub answer: Option<Result<Value, String>>,
+    /// The search's answer, shared with each frame that draws it (it can hold 2,000 entries of 32 KB each).
+    pub answer: Option<Result<std::rc::Rc<Value>, String>>,
     /// How each indexed source is going.
     pub status: Vec<Value>,
     indexing: bool,
@@ -95,7 +96,8 @@ impl Logs {
         }
         self.search = Search { project: self.project.clone(), ..Default::default() };
         if self.project.is_some() {
-            self.call("logs_reports", json!({}), |r| Incoming::Reports(r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
+            let project = self.project.clone();
+            self.call("logs_reports", json!({}), move |r| Incoming::Reports(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
         }
     }
 
@@ -107,7 +109,8 @@ impl Logs {
         self.search.indexing = true;
         self.search.index_at = Some(Instant::now());
         let offset = crate::clock::now().offset().local_minus_utc() as i64 / 60;
-        self.call("logs_index", json!({ "offset": offset }), Incoming::Index);
+        let project = self.project.clone();
+        self.call("logs_index", json!({ "offset": offset }), move |r| Incoming::Index(project, r));
     }
 
     /// Asks the search when it changed and typing has rested, or again every `REFRESH_EVERY`.
@@ -140,7 +143,7 @@ impl Logs {
         if new_entries {
             self.search.version += 1;
         }
-        self.search.answer = Some(result);
+        self.search.answer = Some(result.map(std::rc::Rc::new));
     }
 
     pub(super) fn take_index(&mut self, result: Result<Value, String>) {
@@ -158,10 +161,10 @@ impl Logs {
     }
 
     fn save_reports(&mut self, reports: Reports, said: String) {
-        let sent = reports.clone();
+        let (sent, project) = (reports.clone(), self.project.clone());
         self.call("logs_save_reports", json!({ "reports": reports }), move |r| match r {
-            Ok(_) => Incoming::ReportsSaved(Ok(sent), said),
-            Err(err) => Incoming::ReportsSaved(Err(format!("The reports couldn't be saved: {err}")), said),
+            Ok(_) => Incoming::ReportsSaved(project, Ok(sent), said),
+            Err(err) => Incoming::ReportsSaved(project, Err(format!("The reports couldn't be saved: {err}")), said),
         });
     }
 
@@ -392,7 +395,7 @@ impl Logs {
 
     /// Counts over time as bars; a bar clicked narrows the search to its time.
     fn chart_ui(&mut self, ui: &mut Ui, answer: &Value) {
-        let buckets: Vec<Value> = answer["buckets"].as_array().cloned().unwrap_or_default();
+        let Some(buckets) = answer["buckets"].as_array() else { return };
         if buckets.is_empty() {
             return;
         }
@@ -410,7 +413,7 @@ impl Logs {
 
     /// The counts by the field chosen: each a button narrowing the search to it, with its first and last time.
     fn groups_ui(&mut self, ui: &mut Ui, answer: &Value) {
-        let groups: Vec<Value> = answer["groups"].as_array().cloned().unwrap_or_default();
+        let Some(groups) = answer["groups"].as_array() else { return };
         if self.search.query.group.is_empty() || groups.is_empty() {
             return;
         }
@@ -439,7 +442,8 @@ impl Logs {
     /// How many were found, the newest listed (chosen by click, Ctrl and Shift for more), copied, exported, and the
     /// file the chosen one names opened.
     fn entries_ui(&mut self, ui: &mut Ui, answer: &Value) {
-        let entries: Vec<Value> = answer["entries"].as_array().cloned().unwrap_or_default();
+        let no_entries = Vec::new();
+        let entries: &Vec<Value> = answer["entries"].as_array().unwrap_or(&no_entries);
         let total = answer["total"].as_u64().unwrap_or(0);
         let chosen: Vec<usize> = self.search.selection.selected().filter(|i| *i < entries.len()).collect();
         let file = chosen.first().and_then(|i| fields(&entries[*i]).into_iter().find(|(k, _)| k == "file").map(|(_, v)| v));
@@ -630,6 +634,28 @@ mod tests {
         let follow = logs.borrow().follow.clone().unwrap();
         assert!(follow.starts_with("/plugin/jira/create?project=WEB&summary="), "{follow}");
         assert!(crate::plugin_page::parse_url(&follow).unwrap().2["description"].as_str().unwrap().contains("error occurred"), "{follow}");
+    }
+
+    /// Each frame draws the answer kept, never a copy of it (an answer can hold 2,000 entries of 32 KB each).
+    #[test]
+    fn the_tab_draws_the_answer_kept_without_copying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, std::sync::Arc::new(|| {}));
+        logs.settings = Some(Ok(taskproxy::services::logs::LogSettings { sources: vec![taskproxy::services::logs::LogSource { id: String::from("app"), name: String::from("App"), index: true, ..Default::default() }], ..Default::default() }));
+        // (Asked already, so no search replaces it)
+        logs.search.asked = Some(Query::default());
+        logs.search.asked_at = Some(Instant::now());
+        logs.take_answer(Query::default(), Ok(json!({ "total": 1, "entries": [{ "t": 0, "text": "ERROR boom", "fields": [["message", "ERROR boom"]] }] })));
+        let Some(Ok(held)) = logs.search.answer.clone() else { panic!("an answer") };
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(logs));
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().search_ui(ui));
+        h.set_size(vec2(1000.0, 800.0)).steps(3);
+        h.get(Role::ListBox, "Log entries");
+        let kept = logs.borrow();
+        let Some(Ok(answer)) = kept.search.answer.as_ref() else { panic!("still the answer") };
+        assert!(std::rc::Rc::ptr_eq(answer, &held) && std::rc::Rc::strong_count(&held) == 2, "drawn from the answer kept, none kept besides");
     }
 
     #[test]

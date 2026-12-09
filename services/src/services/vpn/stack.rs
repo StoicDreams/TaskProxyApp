@@ -9,6 +9,9 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+/// The least MTU: the datagram every IPv4 host must take (RFC 791).
+const LEAST_MTU: usize = 576;
+
 /// Each TCP connection's buffers, each way.
 const TCP_BUFFER: usize = 256 * 1024;
 
@@ -91,8 +94,15 @@ pub fn at(ms: u64) -> smoltcp::time::Instant {
 
 impl Stack {
     /// A stack at `address` in a subnet of `prefix` bits, reaching the rest through `gateway`.
-    pub fn new(address: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>, mtu: u16, now_ms: u64) -> Stack {
-        let mut tun = Tun { mtu: mtu as usize, ..Tun::default() };
+    /// Refused for an address that isn't one host's (broadcast or multicast): the server gives it, and the network
+    /// stack panics on one.
+    pub fn new(address: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>, mtu: u16, now_ms: u64) -> Result<Stack, String> {
+        if address.is_broadcast() || address.is_multicast() {
+            return Err(format!("The server gave this client the address {address}, which isn't one host's."));
+        }
+        // (At least what every IPv4 host takes: the server pushes the MTU, and one too small for a packet's headers
+        // (`tun-mtu 0`) panicked smoltcp working out how much a TCP segment carries)
+        let mut tun = Tun { mtu: usize::from(mtu).max(LEAST_MTU), ..Tun::default() };
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = rand::random();
         let mut iface = Interface::new(config, &mut tun, at(now_ms));
@@ -106,7 +116,7 @@ impl Stack {
             if first == address { Ipv4Addr::from(network + 2) } else { first }
         });
         let _ = iface.routes_mut().add_default_ipv4_route(gateway);
-        Stack {
+        Ok(Stack {
             tun,
             iface,
             sockets: SocketSet::new(Vec::new()),
@@ -120,7 +130,7 @@ impl Stack {
             next_lookup: rand::random(),
             #[cfg(test)]
             served: None,
-        }
+        })
     }
 
     fn port(&mut self) -> u16 {
@@ -353,10 +363,37 @@ mod tests {
         }
     }
 
+    /// An address the server gives that isn't one host's is refused, never a panic in the network stack (which
+    /// takes only a host's address) or in working out its gateway.
+    #[test]
+    fn an_address_that_isnt_one_hosts_is_refused() {
+        for address in [Ipv4Addr::BROADCAST, Ipv4Addr::new(224, 0, 0, 1), Ipv4Addr::new(239, 1, 2, 3)] {
+            assert!(Stack::new(address, 32, None, 1400, 0).is_err(), "{address}");
+        }
+        assert!(Stack::new(Ipv4Addr::new(255, 255, 255, 254), 32, None, 1400, 0).is_ok());
+    }
+
+    /// A pushed MTU too small for a packet's headers (`tun-mtu 0`) is taken as the least every IPv4 host takes, never
+    /// a panic working out how much a packet can carry.
+    #[test]
+    fn an_mtu_too_small_for_a_packet_is_raised_to_the_least_there_is() {
+        for mtu in [0, 20, 40, 60] {
+            let mut client = Stack::new(Ipv4Addr::new(10, 8, 0, 2), 24, None, mtu, 0).unwrap();
+            let mut server = Stack::new(Ipv4Addr::new(10, 8, 0, 1), 24, None, 1400, 0).unwrap();
+            let listening = server.listen(5432);
+            let stream = client.connect(SocketAddrV4::new(Ipv4Addr::new(10, 8, 0, 1), 5432)).unwrap();
+            pass(&mut client, &mut server, 1);
+            assert!(client.connected(stream) && server.connected(listening), "{mtu}");
+            assert_eq!(client.write(stream, &[7u8; 3000]), 3000);
+            pass(&mut client, &mut server, 2);
+            assert_eq!(server.read(listening, 10_000).map(|r| r.len()), Some(3000), "{mtu}");
+        }
+    }
+
     #[test]
     fn a_connection_carries_bytes_both_ways_and_ends() {
-        let mut client = Stack::new(Ipv4Addr::new(10, 8, 0, 2), 24, None, 1400, 0);
-        let mut server = Stack::new(Ipv4Addr::new(10, 8, 0, 1), 24, None, 1400, 0);
+        let mut client = Stack::new(Ipv4Addr::new(10, 8, 0, 2), 24, None, 1400, 0).unwrap();
+        let mut server = Stack::new(Ipv4Addr::new(10, 8, 0, 1), 24, None, 1400, 0).unwrap();
         let listening = server.listen(5432);
         let stream = client.connect(SocketAddrV4::new(Ipv4Addr::new(10, 8, 0, 1), 5432)).unwrap();
         pass(&mut client, &mut server, 1);
@@ -378,14 +415,14 @@ mod tests {
 
     #[test]
     fn a_connection_beyond_the_subnet_goes_to_the_gateway_and_a_closed_port_is_refused() {
-        let mut client = Stack::new(Ipv4Addr::new(192, 168, 128, 34), 27, Some(Ipv4Addr::new(192, 168, 128, 1)), 1400, 0);
+        let mut client = Stack::new(Ipv4Addr::new(192, 168, 128, 34), 27, Some(Ipv4Addr::new(192, 168, 128, 1)), 1400, 0).unwrap();
         let stream = client.connect(SocketAddrV4::new(Ipv4Addr::new(10, 0, 4, 5), 1433)).unwrap();
         client.poll(1);
         let sent = client.take_outgoing();
         assert_eq!(sent.len(), 1, "a SYN, sent into the tunnel");
         assert_eq!(&sent[0][16..20], &[10, 0, 4, 5]);
         // A server stack at that address with nothing listening refuses it
-        let mut server = Stack::new(Ipv4Addr::new(10, 0, 4, 5), 16, None, 1400, 0);
+        let mut server = Stack::new(Ipv4Addr::new(10, 0, 4, 5), 16, None, 1400, 0).unwrap();
         sent.into_iter().for_each(|p| server.receive(p));
         server.poll(2);
         server.take_outgoing().into_iter().for_each(|p| client.receive(p));

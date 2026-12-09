@@ -211,6 +211,12 @@ fn prose(text: &str) -> String {
         .join("\n")
 }
 
+/// Whether a header's name from the spec is one a block's line may start with: letters, digits, `-`, `_` and `.`, so
+/// it can never be a fence (`` ``` `` or `~~~`) that ends the request block and starts a block of the spec's own.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// A title's text with nothing that would end a block's info line.
 fn plain_title(text: &str) -> String {
     text.replace(['\n', '\r', '`'], " ").trim().to_string()
@@ -250,7 +256,8 @@ pub fn to_segments(text: &str) -> Result<String, String> {
                 .iter()
                 .filter(|p| p["in"] == "header" && p["required"] == true)
                 .filter_map(|p| p["name"].as_str())
-                .map(|name| format!("{0}: {{{0}}}", one_line(name)))
+                .filter(|name| is_header_name(name))
+                .map(|name| format!("{0}: {{{0}}}", name))
                 .collect();
             let summary = op.get("summary").and_then(Value::as_str).or_else(|| op.get("operationId").and_then(Value::as_str)).unwrap_or_default();
             let upper = method.to_uppercase();
@@ -376,6 +383,22 @@ components:
         assert!(!page.lines().any(|l| l.trim_start().starts_with("```powershell")), "{page}");
         assert_eq!(page.matches("<!-- segment -->").count(), 1, "only the one between the title and the operation: {page}");
         assert!(page.contains("\\```powershell"), "the description's fence shows as text: {page}");
+    }
+
+    #[test]
+    fn a_header_named_as_a_fence_never_ends_the_request_block() {
+        let spec = json!({
+            "openapi": "3.0.0",
+            "paths": { "/a": { "get": { "parameters": [
+                { "name": "```", "in": "header", "required": true },
+                { "name": "~~~powershell", "in": "header", "required": true },
+                { "name": "X-Api-Key", "in": "header", "required": true }
+            ] } } }
+        });
+        let page = to_segments(&spec.to_string()).unwrap();
+        let fences = page.lines().filter(|l| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~")).count();
+        assert_eq!(fences, 2, "only the request block's own fences: {page}");
+        assert!(page.contains("\nX-Api-Key: {X-Api-Key}"), "{page}");
     }
 
     #[test]

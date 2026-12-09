@@ -341,10 +341,8 @@ impl PageMedia {
             });
         }
         match self.includes.get(&path) {
-            Some(Some(Ok(text))) => {
-                let text = text.clone();
-                crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), &text, crate::webui_md::Reading::WEB)
-            }
+            // (Drawn from what's kept, never a copy of it each frame: a file included can be a megabyte)
+            Some(Some(Ok(text))) => crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), text, crate::webui_md::Reading::WEB),
             Some(Some(Err(err))) => {
                 crate::widgets::alert(ui, &format!("{path} can't be included: {err}"), "warning", false);
                 None

@@ -321,7 +321,7 @@ commands! {
     View tasks_stories => tasks::tasks_stories(app, task_scope(a)?, &a.get::<Option<String>>("search")?.unwrap_or_default());
     View tasks_all_projects => tasks::tasks_all_projects(app, a.get::<Option<tasks::FilterArg>>("filter")?.unwrap_or_default()).await;
     Work tasks_import_preview => tasks::tasks_import_preview(app, a.get::<Option<tasks::ImportPages>>("pages")?.unwrap_or_default()).await;
-    Work tasks_import => tasks::tasks_import(app, a.get("items")?).await;
+    Work tasks_import => tasks::tasks_import(app, a.get("items")?, from.is_browser()).await;
     View parts_list => parts::parts_list(app);
     Work parts_save => parts::parts_save(app, a.get("parts")?);
     View parts_commits => { let (app2, id, limit) = (app.clone(), a.get("id")?, a.get("limit")?); log_reports::off_thread(move || parts::parts_commits(&app2, id, limit)).await };
@@ -585,7 +585,14 @@ commands! {
     Work plugin_notification_read => crate::plugins::commands::plugin_notification_read(
         app.clone(), a.get("id")?, a.get("notification")?,
     ).await;
-    Work plugin_save_settings => crate::plugins::commands::plugin_save_settings(app.clone(), a.get("id")?, a.get("values")?).await;
+    Work plugin_save_settings => {
+        let (id, values): (String, HashMap<String, String>) = (a.get("id")?, a.get("values")?);
+        // (A plugin's server setting says where its sign-in goes: desktop only)
+        if from.is_browser() {
+            crate::plugins::commands::check_browser_settings(app, &id, &values)?;
+        }
+        crate::plugins::commands::plugin_save_settings(app.clone(), id, values).await
+    };
     Work plugin_use_sign_in => crate::plugins::commands::plugin_use_sign_in(app.clone(), a.get("id")?, a.get("signIn")?).await;
     Work plugin_use_in_project => crate::plugins::commands::plugin_use_in_project(app.clone(), a.get("id")?, a.get("used")?).await;
 

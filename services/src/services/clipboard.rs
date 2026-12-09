@@ -186,7 +186,8 @@ pub async fn copy_image_url(app: &crate::app::AppCtx, url: String) -> Result<(),
             url: url.clone(),
             headers: Vec::new(),
             most: MAX_DOWNLOAD,
-            https_only: false,
+            // (An https image never redirects to plain http, which could reach this computer's own services)
+            https_only: url.starts_with("https://"),
             timeout: Duration::from_secs(30),
         })
         .await
@@ -271,5 +272,18 @@ mod tests {
         assert!(matches!(played.clipboard(), Some(Clip::Image { width: 3, height: 3, .. })));
         assert!(copy_image_url(&app, String::from("https://example.com/missing.png")).await.is_err());
         assert!(copy_image_url(&app, String::from("http://example.com/a.png")).await.is_err());
+    }
+
+    /// An image from an https website is downloaded over https only, so a redirect can't lead it to plain http.
+    #[tokio::test]
+    async fn an_https_image_is_downloaded_over_https_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let played = crate::os::play(&app);
+        played.answer("https://example.com/a.png", 200, png(1, 1));
+        copy_image_url(&app, String::from("https://example.com/a.png")).await.unwrap();
+        let asked = played.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].https_only, "{:?}", asked[0].url);
     }
 }

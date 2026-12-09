@@ -130,6 +130,20 @@ async fn a_port_forward_reaches_a_private_host_through_the_tunnel() {
     assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "the forward stopped listening");
 }
 
+/// A host that isn't a name the VPN's DNS can be asked for (a typo, `db..corp.example`) is answered at once, never
+/// waited on for good: Task Proxy's own connection to it goes directly, as for a name the VPN doesn't know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_cant_be_looked_up_is_answered_at_once() {
+    let w = world("right").await;
+    vpn_import(&w.app).await.unwrap();
+    vpn_save(&w.app, VpnSettings { username: String::from("erik@corp"), password: String::from("vpnPassword"), ..VpnSettings::default() }).await.unwrap();
+    assert_eq!(vpn_connect(&w.app, None, None).await.unwrap()["state"], "connected");
+    for bad in ["db..corp.example", &format!("{}.corp.example", "x".repeat(64))] {
+        let answered = tokio::time::timeout(Duration::from_secs(10), through(&w.app, bad, 5432)).await;
+        assert_eq!(answered.expect("answered, never waited on for good").unwrap(), None, "{bad}");
+    }
+}
+
 /// A wrong password is refused by the server and said, and nothing stays connected.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_password_is_refused() {
@@ -236,4 +250,12 @@ fn a_browser_cant_change_the_vpn() {
     assert!(crate::remote::dispatch::check_project_patch(&app, &removed).is_err());
     let other = crate::services::shared_data::DataPatch { set: HashMap::from([(String::from("dbPassword"), json!("x"))]), ..Default::default() };
     assert!(crate::remote::dispatch::check_project_patch(&app, &other).is_ok());
+}
+
+/// Idle minutes too many to count in seconds (`vpn_save` takes any number) are waited for as long as can be counted,
+/// never an overflow multiplying them.
+#[test]
+fn idle_minutes_too_many_to_count_never_overflow() {
+    assert_eq!(idle_for(15), Duration::from_secs(15 * 60));
+    assert_eq!(idle_for(u64::MAX), Duration::from_secs(u64::MAX));
 }

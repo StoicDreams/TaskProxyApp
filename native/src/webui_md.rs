@@ -49,7 +49,9 @@ pub fn dedent(text: &str) -> String {
         .map(|l| l.len() - l.trim_start().len())
         .min()
         .unwrap_or(0);
-    let out: Vec<&str> = lines.iter().map(|l| if l.len() >= indent { &l[indent..] } else { l.trim_start() }).collect();
+    // (Taken off only where it's whitespace that ends on a character's edge: a line indented with a wider space, such
+    // as U+3000, panicked when cut inside it)
+    let out: Vec<&str> = lines.iter().map(|l| l.get(..indent).filter(|lead| lead.trim().is_empty()).map_or_else(|| l.trim_start(), |_| &l[indent..])).collect();
     out.join("\n").trim_matches('\n').to_string()
 }
 
@@ -59,20 +61,22 @@ fn closing(text: &str, name: &str, from: usize) -> Option<(usize, usize)> {
     let (open, close) = (format!("<{name}"), format!("</{name}>"));
     let mut depth = 0usize;
     let mut at = from;
+    // (Each closing tag looked for once, and opening ones only before it: looked for again from each opening tag,
+    // elements nested thousands deep took minutes)
+    let mut next_close = text[at..].find(&close).map(|i| i + at)?;
     loop {
-        let next_open = text[at..].find(&open).map(|i| i + at);
-        let next_close = text[at..].find(&close).map(|i| i + at)?;
-        match next_open {
-            Some(o) if o < next_close => {
+        match text[at..next_close].find(&open).map(|i| i + at) {
+            Some(o) => {
                 depth += 1;
                 at = o + open.len();
             }
-            _ => {
-                depth -= 1;
+            None => {
+                depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some((next_close, next_close + close.len()));
                 }
                 at = next_close + close.len();
+                next_close = text[at..].find(&close).map(|i| i + at)?;
             }
         }
     }
@@ -331,7 +335,7 @@ thread_local! {
 
 /// Wakes every window that asked to be (`init`): something they draw is ready.
 fn wake_all() {
-    let wakes = LOADER.lock().map(|loader| loader.wakes.clone()).unwrap_or_default();
+    let wakes = LOADER.lock().map(|mut loader| loader.live_wakes()).unwrap_or_default();
     for wake in wakes {
         wake();
     }
@@ -346,8 +350,22 @@ pub fn highlighted() -> bool {
 /// The elements read as blocks of their own.
 const ELEMENTS: [&str; 7] = ["webui-tabs", "webui-alert", "webui-page-segment", "webui-data", "webui-content", "webui-quote", "webui-page-help"];
 
+/// How deep elements are read inside each other: deeper, what's inside is read as markdown (its tags showing only
+/// their text). A project's page nesting thousands read each inside the last until the window's thread ran out of
+/// stack, and ended the app.
+const MOST_DEPTH: usize = 24;
+
 /// Reads a file into blocks.
 pub fn parse(text: &str) -> Vec<Block> {
+    parse_in(text, 0)
+}
+
+/// Reads `text` into blocks, `depth` elements inside others.
+fn parse_in(text: &str, depth: usize) -> Vec<Block> {
+    if depth >= MOST_DEPTH {
+        let text = dedent(text);
+        return if text.trim().is_empty() { Vec::new() } else { vec![Block::Markdown(text)] };
+    }
     // (Tags are found in `text` with its code's `<` hidden, so an element written as an example, in a code block or a
     // `code` span, is shown, never read: 2026-12-07, the page guide's `<webui-tabs>` in a code span broke its tabs)
     let masked = mask_code(text);
@@ -396,16 +414,16 @@ pub fn parse(text: &str) -> Vec<Block> {
                 subtitle: app_name(attr(tag, "data-page-subtitle").unwrap_or_default()),
             },
             "webui-quote" => Block::Quote { variant: attr(tag, "theme").unwrap_or_else(|| String::from("info")), text: dedent(inner) },
-            "webui-page-help" => Block::Help { heading: attr(tag, "heading").unwrap_or_default(), blocks: parse(inner) },
+            "webui-page-help" => Block::Help { heading: attr(tag, "heading").unwrap_or_default(), blocks: parse_in(inner, depth + 1) },
             app if app.starts_with("app-") => Block::Component(app.to_string()),
             "webui-content" => match attr(tag, "src") {
                 Some(src) => Block::Remote(src),
-                None => Block::Segment(parse(inner)),
+                None => Block::Segment(parse_in(inner, depth + 1)),
             },
             // (`data-subscribe="app-os-tab:setTab"`: opened on the tab named for this computer's system)
-            "webui-tabs" => Block::Tabs { theme: attr(tag, "theme").unwrap_or_default(), tabs: tabs(inner, &masked[tag_end + 1..inner_end]), by_os: attr(tag, "data-subscribe").is_some_and(|s| s.contains("app-os-tab")) },
+            "webui-tabs" => Block::Tabs { theme: attr(tag, "theme").unwrap_or_default(), tabs: tabs(inner, &masked[tag_end + 1..inner_end], depth + 1), by_os: attr(tag, "data-subscribe").is_some_and(|s| s.contains("app-os-tab")) },
             "webui-alert" => Block::Alert { variant: attr(tag, "variant").or_else(|| attr(tag, "theme")).unwrap_or_else(|| String::from("info")), text: dedent(inner) },
-            _ => Block::Segment(parse(inner)),
+            _ => Block::Segment(parse_in(inner, depth + 1)),
         });
         rest = end;
     }
@@ -516,7 +534,7 @@ fn find_outside(text: &str, from: usize, pat: &str, fenced: &[(usize, usize)]) -
 }
 
 /// A `<webui-tabs>`'s tabs: each `<webui-button slot="tabs">`'s text, and the `<webui-content slot="content">` after it.
-fn tabs(inner: &str, masked: &str) -> Vec<(String, Vec<Block>)> {
+fn tabs(inner: &str, masked: &str, depth: usize) -> Vec<(String, Vec<Block>)> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(b) = masked[at..].find("<webui-button").map(|i| i + at) {
@@ -530,7 +548,7 @@ fn tabs(inner: &str, masked: &str) -> Vec<(String, Vec<Block>)> {
             && let Some(c_tag_end) = masked[c..].find('>').map(|i| i + c)
             && let Some((c_end, c_after)) = closing(masked, "webui-content", c)
         {
-            content = parse(&inner[c_tag_end + 1..c_end]);
+            content = parse_in(&inner[c_tag_end + 1..c_end], depth);
             at = c_after;
         }
         out.push((name, content));
@@ -554,12 +572,21 @@ pub fn os_tab<'a>(names: impl Iterator<Item = &'a str>) -> usize {
 #[derive(Default)]
 struct Loader {
     app: Option<AppCtx>,
-    wakes: Vec<Arc<dyn Fn() + Send + Sync>>,
+    /// Each screen's wake, held no longer than its screen (a remote browser's goes when its screen closes).
+    wakes: Vec<std::sync::Weak<dyn Fn() + Send + Sync>>,
     /// Documents by address: None while read, then what they hold or why they couldn't be.
     docs: HashMap<String, Option<Result<Vec<Block>, String>>>,
 }
 
 static LOADER: LazyLock<Mutex<Loader>> = LazyLock::new(Mutex::default);
+
+impl Loader {
+    /// The wakes of screens still shown, letting go of the rest.
+    fn live_wakes(&mut self) -> Vec<Arc<dyn Fn() + Send + Sync>> {
+        self.wakes.retain(|w| w.strong_count() > 0);
+        self.wakes.iter().filter_map(std::sync::Weak::upgrade).collect()
+    }
+}
 
 /// Lets Web UI's shared documents be read for `app`; `wake` draws again once one has been.
 pub fn init(app: &AppCtx, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -568,7 +595,8 @@ pub fn init(app: &AppCtx, wake: Arc<dyn Fn() + Send + Sync>) {
         if loader.app.is_none() || app.browser_key().is_none() {
             loader.app = Some(app.clone());
         }
-        loader.wakes.push(wake);
+        loader.wakes.retain(|w| w.strong_count() > 0);
+        loader.wakes.push(Arc::downgrade(&wake));
     }
 }
 
@@ -588,7 +616,7 @@ fn remote(url: &str) -> Option<Result<Vec<Block>, String>> {
         let wakes = match LOADER.lock() {
             Ok(mut loader) => {
                 loader.docs.insert(url, Some(read));
-                loader.wakes.clone()
+                loader.live_wakes()
             }
             Err(_) => return,
         };
@@ -722,6 +750,14 @@ mod tests {
         assert_eq!(blocks[0], Block::Data { title: String::from("About Task Proxy"), subtitle: String::new() });
         assert_eq!(blocks[1], Block::Markdown(String::from("Text")));
         assert_eq!(blocks[2], Block::Remote(String::from("https://cdn.myfi.ws/d/contact.md")));
+    }
+
+    /// Lines indented with spaces of different widths in bytes (an ideographic space, U+3000, is three) are taken out
+    /// of their indent without cutting inside a character: a page holding one panicked.
+    #[test]
+    fn a_wide_space_in_an_indent_is_never_cut_inside() {
+        assert_eq!(dedent("  one\n\u{3000}two\n   three"), "one\ntwo\n three");
+        assert_eq!(parse("<webui-alert>\n  Hi\n\u{3000}there\n</webui-alert>"), vec![Block::Alert { variant: String::from("info"), text: String::from("Hi\nthere") }]);
     }
 
     #[test]
@@ -908,5 +944,33 @@ Inner text
         let Block::Tabs { tabs, .. } = &blocks[0] else { panic!("{blocks:?}") };
         assert_eq!(tabs.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
         assert!(matches!(&tabs[0].1[..], [Block::Markdown(m)] if m.contains("`<webui-tabs>`") && m.contains("</webui-content>")), "{:?}", tabs[0].1);
+    }
+
+    /// Elements nested thousands deep in a project's page are read only so deep, the rest as markdown: each was read
+    /// inside the last until the thread ran out of stack, which ended the app.
+    #[test]
+    fn elements_nested_without_end_are_read_only_so_deep() {
+        let depth = 20_000;
+        let text = format!("{}deepest{}", "<webui-page-segment>\n".repeat(depth), "\n</webui-page-segment>".repeat(depth));
+        let mut blocks = parse(&text);
+        let mut levels = 0;
+        while let [Block::Segment(inner)] = &blocks[..] {
+            levels += 1;
+            blocks = inner.clone();
+        }
+        assert_eq!(levels, MOST_DEPTH);
+        assert!(matches!(&blocks[..], [Block::Markdown(rest)] if rest.contains("deepest")), "{blocks:?}");
+    }
+
+    /// A screen's wake is held no longer than its screen: a remote browser's screen goes, and its wake with it.
+    #[test]
+    fn the_loader_holds_no_screens_wake_after_its_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        init(&app, wake.clone());
+        assert_eq!(Arc::strong_count(&wake), 1, "only the screen's own");
+        let held = LOADER.lock().unwrap().wakes.iter().filter(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &wake))).count();
+        assert_eq!(held, 1, "still woken while its screen lives");
     }
 }

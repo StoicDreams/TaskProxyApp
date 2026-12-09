@@ -73,7 +73,7 @@ pub fn servers_save(app: &AppCtx, servers: Servers) -> Result<(), String> {
     }
     let root = super::logs::root(app)?;
     let text = serde_json::to_string_pretty(&servers).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_atomic(&root.join(SERVERS_FILE), text.as_bytes()).map_err(|err| format!("{SERVERS_FILE} can't be saved: {err}"))
+    crate::common::write_in_project(&root, &root.join(SERVERS_FILE), text.as_bytes()).map_err(|err| format!("{SERVERS_FILE} can't be saved: {err}"))
 }
 
 /// `text` as a PowerShell string that stays as written: single quotes, a quote in it doubled.

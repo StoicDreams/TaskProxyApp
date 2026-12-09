@@ -170,6 +170,12 @@ async fn browsers_read_at_view_change_at_work_and_never_set_done() {
     let edit = json!({ "id": id, "tags": ["status:done"] });
     assert!(as_browser("tasks_save", json!({ "item": edit, "base": null })).await.unwrap_err().contains("Only a person"));
     assert!(as_browser("tasks_new", json!({ "kind": "task", "name": "x", "filter": { "statuses": ["status:done"] } })).await.unwrap_err().contains("Only a person"));
+    let problem = item["tags"].as_array().unwrap().iter().find(|t| t.as_str().unwrap().starts_with("problem:")).unwrap().clone();
+    let done = json!({ "kind": "solution", "name": "Imported done", "tags": [problem, "status:done"], "fields": [] });
+    let refused = as_browser("tasks_import", json!({ "items": [done.clone()] })).await.unwrap_err();
+    assert!(refused.contains("Only a person"), "{refused}");
+    assert!(!names(&call(&app, "tasks_list", json!({})).await.unwrap()).contains(&String::from("Imported done")));
+    call(&app, "tasks_import", json!({ "items": [done] })).await.unwrap();
     assert_eq!(call(&app, "tasks_get", json!({ "id": id })).await.unwrap()["status"], "status:in-review");
 }
 
@@ -313,4 +319,22 @@ fn ai_suggestions_are_read_for_listed_ids_only() {
     assert!(import::read_suggestions("no json", &problems, &solutions).is_empty());
     let context = import::ai_context(&[(String::from("p1"), String::from("Slow"), String::from("It takes long"))], &[(String::from("s1"), String::from("Cache"), String::new())]);
     assert!(context.contains("- p1: Slow. It takes long") && context.contains("- s1: Cache."));
+}
+
+/// A repository's `.taskproxy` that's a link out of the project is never written through: no item lands there.
+#[cfg(unix)]
+#[tokio::test]
+async fn tasks_behind_a_taskproxy_link_out_of_the_project_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("pages")).unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.join(".taskproxy")).unwrap();
+    let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+    let path = root.to_string_lossy().replace('\\', "/");
+    call(&app, "get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await.unwrap();
+    let refused = call(&app, "tasks_new", json!({ "kind": "problem", "name": "Logs are hard to read" })).await.unwrap_err();
+    assert!(refused.contains("outside the project"), "{refused}");
+    assert!(!elsewhere.join("data").exists(), "nothing written through the link");
 }

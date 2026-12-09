@@ -81,7 +81,9 @@ impl Home {
     }
 
     pub(super) fn icon_picture(&mut self, project: String, path: String, image: Option<fabric_ui::images::DecodedImage>) {
-        if let Some(chooser) = self.chooser.as_mut().filter(|c| c.project == project) {
+        // (A picture already shown keeps its texture: one read for a chooser opened before this one would replace it,
+        // and the texture it replaced would never be let go)
+        if let Some(chooser) = self.chooser.as_mut().filter(|c| c.project == project && !c.shown.contains_key(&path)) {
             chooser.decoded.insert(path, image);
         }
     }
@@ -195,5 +197,22 @@ mod tests {
     fn images_are_named_by_their_file_or_their_path_when_names_repeat() {
         let paths = ["assets/logo.svg", "public/logo.svg", "src/icon.png"].map(String::from);
         assert_eq!(names_for(&paths), ["assets/logo.svg", "public/logo.svg", "icon.png"]);
+    }
+
+    /// A picture read twice (the chooser opened again while the first reads were on their way) keeps the texture it
+    /// has, never replacing it with one more that's never let go.
+    #[test]
+    fn a_picture_read_again_never_replaces_the_texture_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut home = Home::new(app, std::sync::Arc::new(|| {}));
+        let mut chooser = Chooser { project: String::from("/p"), ..Default::default() };
+        chooser.shown.insert(String::from("logo.png"), Some(TextureId(7)));
+        home.chooser = Some(chooser);
+        let picture = || Some(fabric_ui::images::DecodedImage { width: 1, height: 1, rgba: vec![0, 0, 0, 255] });
+        home.icon_picture(String::from("/p"), String::from("logo.png"), picture());
+        assert!(home.chooser.as_ref().unwrap().decoded.is_empty(), "the texture shown is kept");
+        home.icon_picture(String::from("/p"), String::from("icon.png"), picture());
+        assert!(home.chooser.as_ref().unwrap().decoded.contains_key("icon.png"), "one not shown yet is taken");
     }
 }

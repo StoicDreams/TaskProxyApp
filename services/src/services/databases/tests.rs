@@ -60,6 +60,22 @@ fn connections_are_checked_before_theyre_saved() {
 }
 
 /// A project with a SQLite database and a connection to it, its environments `dev` and `prod` (protected).
+/// Connections are never saved through a `.taskproxy` that's a link out of the project.
+#[cfg(unix)]
+#[test]
+fn connections_are_never_saved_through_a_link_out_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = sqlite_project(dir.path());
+    let root = std::path::PathBuf::from(root);
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::remove_dir_all(root.join(".taskproxy")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".taskproxy")).unwrap();
+    let databases = Databases { connections: vec![Connection { id: String::from("shop"), name: String::from("Shop"), kind: String::from("sqlite"), environments: std::collections::BTreeMap::from([(String::from("*"), Place { file: String::from("shop.db"), ..Place::default() })]) }] };
+    assert!(databases_save(&app, databases).unwrap_err().contains("outside the project"));
+    assert!(!outside.join("databases.json").exists());
+}
+
 fn sqlite_project(dir: &std::path::Path) -> (AppCtx, String) {
     let (app, _) = crate::app::tests::test_app(dir);
     let root = dir.join("repo");
@@ -106,6 +122,46 @@ async fn a_query_runs_with_its_values_as_parameters_and_is_kept_with_its_page() 
     assert_eq!(none["sets"][0]["rows"], json!([]));
     let missing = db_query(&app, String::from("SELECT * FROM orders WHERE id = {ORDER_ID}"), None, None, false, false, false).await.unwrap_err();
     assert!(missing.contains("{ORDER_ID} has no value"), "{missing}");
+}
+
+/// A secret in a failed query's error is masked in what ran from the page, and for a browser in the error too.
+#[tokio::test]
+async fn a_secret_in_an_error_is_masked_where_its_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = sqlite_project(dir.path());
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([root]));
+    {
+        let mut project = app.state::<CurrentProject>().lock().unwrap();
+        project.data.insert(String::from("tableToken"), json!("hidden_table_s3cret"));
+        project.variables = vec![String::from("tableToken|secret|")];
+    }
+    let query = String::from("SELECT * FROM hidden_table_s3cret");
+    let failed = db_query(&app, query.clone(), Some(String::from("page1")), None, false, false, false).await.unwrap_err();
+    assert!(failed.contains("hidden_table_s3cret"), "this computer sees its own error: {failed}");
+    let log = db_query_log(&app, String::from("page1")).unwrap();
+    let error = log[0]["error"].as_str().unwrap();
+    assert!(error.contains("no such table") && !error.contains("s3cret"), "{error}");
+    let browser = db_query(&app, query, None, None, false, false, true).await.unwrap_err();
+    assert!(!browser.contains("s3cret"), "{browser}");
+}
+
+/// A browser's answer masks a secret written with escapes in JSON, and one found across an escape, value by value,
+/// never turning the answer into nothing.
+#[tokio::test]
+async fn a_browsers_answer_masks_secrets_with_quotes_and_across_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = sqlite_project(dir.path());
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([root]));
+    {
+        let mut project = app.state::<CurrentProject>().lock().unwrap();
+        project.data.insert(String::from("quoted"), json!("say \"s3cret\" now"));
+        project.data.insert(String::from("plain"), json!("nb2c3d4e5"));
+        project.variables = vec![String::from("quoted|secret|"), String::from("plain|secret|")];
+    }
+    let query = String::from("SELECT 'say \"s3cret\" now' AS a, 'a' || char(10) || 'b2c3d4e5' AS b");
+    let answer = db_query(&app, query, None, None, false, false, true).await.unwrap();
+    assert_eq!(answer["sets"][0]["rows"], json!([["***", "a\nb2c3d4e5"]]));
+    assert_eq!(answer["environment"], "dev");
 }
 
 /// A query that changes data runs only when asked to, and in a protected environment only once confirmed too.

@@ -127,6 +127,9 @@ impl Look {
 /// Names and what they show: icons, or emojis and their characters.
 type Listing = Vec<(String, String)>;
 
+/// What a search found, shared with each frame that draws it.
+type Found = std::rc::Rc<Listing>;
+
 /// A row of the look: its label, its options (value, name), and which part of the look it is.
 type LookRow = (&'static str, &'static [(&'static str, &'static str)], usize);
 
@@ -160,6 +163,14 @@ pub struct IconSearch {
     top_h: f32,
     /// The text last copied (what `copy_text` was sent).
     pub copied: Option<String>,
+    /// The icons the search found, by the search they were found for, until it or the list changes.
+    icons_found: Option<(String, Found)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the icons were searched on this thread, for tests that check a search is kept.
+    pub static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl IconSearch {
@@ -181,6 +192,7 @@ impl IconSearch {
             highlights: crate::code_block::Highlights::new(Arc::new(|| {})),
             top_h: 0.0,
             copied: None,
+            icons_found: None,
         }
     }
 
@@ -221,6 +233,7 @@ impl IconSearch {
     fn take_incoming(&mut self) {
         if let Some(list) = self.inbox.lock().ok().and_then(|mut i| i.pop()) {
             self.list = Some(list);
+            self.icons_found = None;
         }
         if let Some(found) = self.emoji_inbox.lock().ok().and_then(|mut i| i.take()) {
             self.emoji_found = Some(found);
@@ -272,18 +285,26 @@ impl IconSearch {
 
     /// What the search finds now: each icon's name and what's shown under it (an icon's name with spaces for its
     /// dashes, as the web search shows it).
-    fn found(&mut self) -> Vec<(String, String)> {
+    fn found(&mut self) -> Found {
         if self.emojis {
             if self.query.trim().is_empty() {
-                return Vec::new();
+                return std::rc::Rc::default();
             }
             self.ask_emojis();
-            return self.emoji_found.as_ref().filter(|(q, _)| *q == self.query).map(|(_, l)| l.clone()).unwrap_or_default();
+            return std::rc::Rc::new(self.emoji_found.as_ref().filter(|(q, _)| *q == self.query).map(|(_, l)| l.clone()).unwrap_or_default());
         }
-        match &self.list {
-            Some(Ok(list)) => search(list, &self.query).into_iter().map(|(n, _)| (n.clone(), n.split(['-', '_']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))).collect(),
-            _ => Vec::new(),
+        // (Searched again only when the search changes: the list has thousands of icons, and this runs every frame)
+        if let Some((query, found)) = &self.icons_found
+            && *query == self.query
+        {
+            return found.clone();
         }
+        let Some(Ok(list)) = &self.list else { return std::rc::Rc::default() };
+        #[cfg(test)]
+        SEARCHED.with(|n| n.set(n.get() + 1));
+        let found: Found = std::rc::Rc::new(search(list, &self.query).into_iter().map(|(n, _)| (n.clone(), n.split(['-', '_']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))).collect());
+        self.icons_found = Some((self.query.clone(), found.clone()));
+        found
     }
 
     /// Copies `text`, as the code blocks' Copy does.
@@ -644,6 +665,19 @@ mod tests {
         assert_eq!(h.state().copied.as_deref(), Some(r#"<webui-icon icon="icon-0|fill"></webui-icon>"#));
         h.click(Role::Button, "Copy piped value").step();
         assert_eq!(h.state().copied.as_deref(), Some("icon-0|fill"));
+    }
+
+    /// The icons are searched once for each search typed, not again every frame the page draws.
+    #[test]
+    fn the_icons_are_searched_once_a_search_not_every_frame() {
+        let before = SEARCHED.with(|n| n.get());
+        let mut h = many(45);
+        h.steps(5);
+        assert_eq!(SEARCHED.with(|n| n.get()) - before, 1, "kept between frames");
+        h.focus(Role::TextInput, "Search / Filter Icons").type_text("4").step();
+        h.steps(3);
+        assert!(h.query(Role::Label, "Total: 9").is_some());
+        assert_eq!(SEARCHED.with(|n| n.get()) - before, 2, "searched again for what was typed");
     }
 
     #[test]

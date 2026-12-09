@@ -331,14 +331,7 @@ pub(crate) async fn load(app: AppCtx) {
             }
         }
     }
-    match audit::load(&app).await {
-        Ok(log) => {
-            if let Ok(mut current) = app.state::<Remote>().log.lock() {
-                *current = log;
-            }
-        }
-        Err(err) => eprintln!("{}", err),
-    }
+    audit::load_into(&app, &app.state::<Remote>().log).await;
     variable_sync::load(&app).await;
     service::resume(app).await;
 }

@@ -1,4 +1,4 @@
-//! The Setup page's part of the header's **AI Guide** (a child of `setup.rs`): building the requirements asks `setup_suggest` (AI reading the project's
+//! The Setup page's part of the **AI Guide**, a tab of Tools (a child of `setup.rs`): building the requirements asks `setup_suggest` (AI reading the project's
 //! manifests, CI workflows, scripts and README, secrets masked), then shows what it proposes in a dialog: each new or
 //! changed requirement checked, with its kind, name, versions, why and from which file, and what a changed one
 //! changes; those listed now that AI didn't find, unchecked, to remove. Apply saves the checked ones with
@@ -41,7 +41,7 @@ impl Proposing {
 }
 
 impl SetupPage {
-    /// What the header's AI Guide offers on this page: (id, label, one line on what it does). Nothing while no
+    /// What the AI Guide (a tab of Tools) offers on this page: (id, label, one line on what it does). Nothing while no
     /// project is open.
     pub fn guide_actions(&self) -> Vec<(&'static str, String, String)> {
         if self.project.is_none() {

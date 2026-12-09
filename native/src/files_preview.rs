@@ -120,7 +120,8 @@ enum Made {
     Rich(RichText),
     Icon(Result<Icon, String>),
     Picture(Result<Picture, String>),
-    Html,
+    /// The HTML, shared with the web view's request each frame rather than copied.
+    Html(std::sync::Arc<str>),
 }
 
 /// Where a link in a markdown file at `from` leads: a web address as it is, or a file of the project from the
@@ -221,7 +222,7 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
             // (In full colour, gradients and filters included, as a browser shows it)
             Drawn::Svg => Made::Picture(svg_picture(text)),
             Drawn::WebUiIcon => Made::Icon(Icon::from_webui(text).map_err(|err| err.to_string())),
-            Drawn::Html => Made::Html,
+            Drawn::Html => Made::Html(std::sync::Arc::from(text)),
         };
         *drawing = Some(Drawing { text: text.to_string(), made });
     }
@@ -234,9 +235,9 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
     }
     match drawing.as_ref().map(|d| &d.made) {
         // HTML in the isolated web view, as tall as the room there is
-        Some(Made::Html) => {
+        Some(Made::Html(html)) => {
             let height = ui.available_height().max(120.0);
-            sites.html_ui(ui, key, text, height, "previews");
+            sites.html_ui(ui, key, html.clone(), height, "previews");
         }
         Some(Made::Rich(rich)) => {
             ui.scroll_area(("preview", path), f32::INFINITY, |ui| {

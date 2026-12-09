@@ -20,7 +20,8 @@ enum State {
 struct Store {
     app: Option<AppCtx>,
     icons: HashMap<String, State>,
-    wakes: Vec<Arc<dyn Fn() + Send + Sync>>,
+    /// Each screen's wake, held no longer than its screen (a remote browser's goes when its screen closes).
+    wakes: Vec<std::sync::Weak<dyn Fn() + Send + Sync>>,
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
@@ -32,7 +33,8 @@ pub fn init(app: &AppCtx, wake: Arc<dyn Fn() + Send + Sync>) {
         if store.app.is_none() || app.browser_key().is_none() {
             store.app = Some(app.clone());
         }
-        store.wakes.push(wake);
+        store.wakes.retain(|w| w.strong_count() > 0);
+        store.wakes.push(Arc::downgrade(&wake));
     }
 }
 
@@ -47,7 +49,8 @@ fn settle(name: &str, text: Option<&str>) {
     let wakes = match STORE.lock() {
         Ok(mut store) => {
             store.icons.insert(name.to_string(), State::Ready(icon));
-            store.wakes.clone()
+            store.wakes.retain(|w| w.strong_count() > 0);
+            store.wakes.iter().filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>()
         }
         Err(_) => return,
     };
@@ -132,6 +135,33 @@ pub fn paint(ui: &mut Ui, spec: &str, rect: Rect, color: Color) {
     ui.paint_styled_icon(&glyph, &spec.style, rect, &colors);
 }
 
+/// `paint` in `color` alone: a filled icon's inside the same colour as its outline, never mixed toward what's behind
+/// it (Web UI's `fill` shades it), so one marked as in use stands out.
+pub fn paint_solid(ui: &mut Ui, spec: &str, rect: Rect, color: Color) {
+    let spec = IconSpec::parse(spec);
+    let Some(glyph) = glyph(&spec.name) else { return };
+    let colors = IconColors { main: color, offset: color, ..colors(ui, &spec, color) };
+    ui.paint_styled_icon(&glyph, &spec.style, rect, &colors);
+}
+
+/// `button_tip` with its icon drawn solid in `color` when `solid` is Some (a script's star while it's a favorite).
+pub fn button_tip_solid(ui: &mut Ui, spec: &str, size: f32, label: &str, tip: &str, solid: Option<Color>) -> Response {
+    let Some(color) = solid else { return button_tip(ui, spec, size, label, tip) };
+    let rect = ui.allocate(vec2(size, size));
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::CLICK);
+    let theme = ui.theme().clone();
+    if r.hovered && r.enabled {
+        ui.paint_rect(rect, theme.button.hovered.bg.alpha(0.5), theme.radius);
+        ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+    }
+    let pad = (size * 0.12).round();
+    paint_solid(ui, spec, rect.expand(-pad), color);
+    ui.access(&r, Role::Button, label);
+    ui.tooltip(&r, tip);
+    r
+}
+
 /// A button showing only `spec`'s icon, `size` points square, named `label` (and showing it as a tooltip), as the
 /// web app's icon buttons are.
 pub fn button(ui: &mut Ui, spec: &str, size: f32, label: &str) -> Response {
@@ -198,6 +228,27 @@ mod tests {
         });
         harness.ctx().theme = Theme::dark();
         harness.step();
+    }
+
+    /// A screen's wake is held only while its screen is: a remote browser's screens come and go, and each one's
+    /// stayed in the store for good.
+    #[test]
+    fn a_screens_wake_goes_with_its_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let held = Arc::downgrade(&wake);
+        init(&app, wake);
+        assert!(held.upgrade().is_none(), "not kept once its screen let it go");
+        // One still held is woken when an icon arrives
+        let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake: Arc<dyn Fn() + Send + Sync> = {
+            let woke = woke.clone();
+            Arc::new(move || woke.store(true, std::sync::atomic::Ordering::SeqCst))
+        };
+        init(&app, wake.clone());
+        put("test-wakes", "WEBUI-ICON-WAKES\nM0 0L10 10");
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

@@ -24,7 +24,8 @@ const ERRORS_EVERY: Duration = Duration::from_secs(3);
 
 enum Incoming {
     Parts(String, Result<Parts, String>),
-    Saved(Result<Parts, String>),
+    /// Saved, in the project it was saved in.
+    Saved(Option<String>, Result<Parts, String>),
     Commits(Option<String>, String, Result<Value, String>),
     Errors(Option<String>, String, Result<Value, String>),
     /// A part's open tickets, from the ticket plugins.
@@ -82,9 +83,7 @@ pub fn nav_pages(nav: &Value) -> Vec<(String, String)> {
 
 /// An id for a part named `name` that no other part has.
 fn id_for(name: &str, parts: &Parts) -> String {
-    let base: String = name.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').to_string();
-    let base = if base.is_empty() { String::from("part") } else { base };
-    (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|id| !parts.parts.iter().any(|p| p.id == *id)).unwrap_or(base)
+    crate::pickers::unique_id(name, "part", |id| parts.parts.iter().any(|p| p.id == id))
 }
 
 impl PartsPage {
@@ -127,6 +126,8 @@ impl PartsPage {
         self.open_tickets = None;
         self.asking_errors = false;
         self.editing = None;
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
+        self.confirm_delete = None;
         if let Some(project) = project {
             self.call("parts_list", json!({}), move |r| Incoming::Parts(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
         }
@@ -141,7 +142,9 @@ impl PartsPage {
                         self.parts = Some(result);
                     }
                 }
-                Incoming::Saved(result) => match result {
+                // (A save answered once another project opened is that one's no longer: its parts aren't these)
+                Incoming::Saved(project, _) if project != self.project => {}
+                Incoming::Saved(_, result) => match result {
                     Ok(parts) => {
                         if self.chosen.as_ref().is_some_and(|c| !parts.parts.iter().any(|p| p.id == *c)) {
                             self.chosen = None;
@@ -190,8 +193,8 @@ impl PartsPage {
     }
 
     fn save(&self, parts: Parts) {
-        let sent = parts.clone();
-        self.call("parts_save", json!({ "parts": parts }), move |r| Incoming::Saved(r.map(|_| sent)));
+        let (sent, project) = (parts.clone(), self.project.clone());
+        self.call("parts_save", json!({ "parts": parts }), move |r| Incoming::Saved(project, r.map(|_| sent)));
     }
 
     /// Asks for the part's commits once, and its errors every `ERRORS_EVERY`.
@@ -607,6 +610,19 @@ mod tests {
     use super::*;
     use fabric_ui::{Role, vec2};
 
+    /// A Delete asked about in one project stayed asked once another opened, and Yes deleted that one's part with
+    /// the same id.
+    #[test]
+    fn a_delete_asked_about_in_another_project_is_not_asked_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = PartsPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/before"));
+        page.confirm_delete = Some(String::from("checkout"));
+        page.load();
+        assert!(page.confirm_delete.is_none());
+    }
+
     #[test]
     fn a_new_parts_id_is_its_own_and_pages_keep_their_names() {
         let parts = Parts { parts: vec![Part { id: String::from("contact-form"), ..Default::default() }] };
@@ -615,6 +631,22 @@ mod tests {
         assert_eq!(nav_pages(&nav), [(String::from("Guide"), String::from("/a")), (String::from("Forms"), String::from("/b"))]);
         let full = Part { code: vec![String::from("a")], docs: vec![String::from("/a"), String::from("/b")], logs: String::from("form=contact"), ..Default::default() };
         assert_eq!(summary(&full), "1 code path · 2 pages · logs: form=contact");
+    }
+
+    /// Parts saved in one project, answered once another opened, became that project's list, so its next save wrote
+    /// the first project's parts into it.
+    #[test]
+    fn parts_saved_in_another_project_are_not_shown_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = PartsPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/open-now"));
+        page.parts = Some(Ok(Parts::default()));
+        let other = Parts { parts: vec![Part { id: String::from("shop"), name: String::from("Shop"), ..Default::default() }] };
+        page.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/projects/before")), Ok(other)));
+        page.receive();
+        assert_eq!(page.parts, Some(Ok(Parts::default())), "this project's parts kept");
+        assert!(page.note.is_none());
     }
 
     /// Steps `h` until `done`, a frame at a time.

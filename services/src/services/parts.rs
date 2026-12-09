@@ -86,7 +86,7 @@ pub fn parts_save(app: &AppCtx, parts: Parts) -> Result<(), String> {
     }
     let root = super::logs::root(app)?;
     let text = serde_json::to_string_pretty(&parts).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_atomic(&root.join(PARTS_FILE), text.as_bytes()).map_err(|err| format!("{PARTS_FILE} can't be saved: {err}"))
+    crate::common::write_in_project(&root, &root.join(PARTS_FILE), text.as_bytes()).map_err(|err| format!("{PARTS_FILE} can't be saved: {err}"))
 }
 
 /// The recent commits (newest first, at most `limit`) that touched any of `code` (paths or patterns from `root`), in
@@ -400,6 +400,35 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
         app
+    }
+
+    /// Every save of a project's own `.taskproxy` file refuses one a repository brought as a link out of the project,
+    /// writing nothing there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saves_into_a_taskproxy_link_out_of_the_project_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("repo/.taskproxy")).unwrap();
+        let saves = [
+            ("parts_save", serde_json::json!({ "parts": { "parts": [] } })),
+            ("triggers_save", serde_json::json!({ "triggers": { "triggers": [] } })),
+            ("project_services_save", serde_json::json!({ "services": { "services": [] } })),
+            ("servers_save", serde_json::json!({ "servers": { "servers": [] } })),
+            ("setup_save", serde_json::json!({ "setup": { "requirements": [] } })),
+            ("logs_save_settings", serde_json::json!({ "settings": { "sources": [] } })),
+            ("logs_save_formats", serde_json::json!({ "formats": [] })),
+            ("logs_save_reports", serde_json::json!({ "reports": { "reports": [] } })),
+            ("databases_save", serde_json::json!({ "databases": { "connections": [] } })),
+        ];
+        for (name, args) in saves {
+            let said = crate::commands::from_window(&app, "taskproxy", name, crate::commands::Args::new(args).unwrap()).await;
+            let refused = said.expect_err(name);
+            assert!(refused.contains("outside the project"), "{name}: {refused}");
+        }
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing written through the link");
     }
 
     /// Commits `files` (path, text) to `repo` with `message`, at `time` seconds.

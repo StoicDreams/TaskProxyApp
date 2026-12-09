@@ -82,17 +82,24 @@ pub async fn run_favorite(app: &AppCtx, target: &Match, favorite: &Value) -> Res
     Ok(started(target, &run))
 }
 
+/// The computers found with the open project too, and the project they were found for.
+type Found = (Option<String>, Vec<Match>);
+
 /// The choice of where to run, kept up to date as computers connect and projects open.
 pub struct RunOn {
     app: AppCtx,
     wake: Arc<dyn Fn() + Send + Sync>,
-    matches: Arc<Mutex<Option<Vec<Match>>>>,
+    /// The computers found, and the project they were asked for (an answer for one open before can come last).
+    matches: Arc<Mutex<Option<Found>>>,
     /// Asked again on the next frame.
     stale: Arc<std::sync::atomic::AtomicBool>,
     /// The project the matches are for.
     asked_for: Option<String>,
     /// The computer chosen: 0 for this one, else one of the matches.
     pub chosen: usize,
+    /// The computer chosen, by its id: the list can change under `chosen` (one disconnects), and a run must never go to
+    /// another than the one chosen.
+    picked: Option<String>,
     /// What hears computers connect, let go with it (each page shown in a pane has a choice of its own).
     listener: u64,
 }
@@ -115,7 +122,7 @@ impl RunOn {
                 }
             })
         };
-        RunOn { app, wake, matches: Arc::default(), stale, asked_for: None, chosen: 0, listener }
+        RunOn { app, wake, matches: Arc::default(), stale, asked_for: None, chosen: 0, picked: None, listener }
     }
 
     /// Asks for the matches again when computers connected or the open project changed.
@@ -125,26 +132,33 @@ impl RunOn {
         if !stale && open == self.asked_for {
             return;
         }
-        self.asked_for = open;
+        self.asked_for = open.clone();
         let (app, matches, wake) = (self.app.clone(), self.matches.clone(), self.wake.clone());
         taskproxy::app::spawn(async move {
             let found = taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_matches", Args::default()).await;
             let list: Vec<Match> = found.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(Match::from_value).collect();
-            if let Ok(mut m) = matches.lock() {
-                *m = Some(list);
+            // (Not over the answer for a project opened since)
+            if taskproxy::shell_view::open_project_path(&app) == open
+                && let Ok(mut m) = matches.lock()
+            {
+                *m = Some((open, list));
             }
             wake();
         });
     }
 
-    /// The computers with the open project too.
+    /// The computers with the open project too: none while those found were for another.
     pub fn matches(&self) -> Vec<Match> {
-        self.matches.lock().ok().and_then(|m| m.clone()).unwrap_or_default()
+        self.matches.lock().ok().and_then(|m| m.as_ref().filter(|(asked, _)| *asked == self.asked_for).map(|(_, list)| list.clone())).unwrap_or_default()
     }
 
     /// Where to run: None for this computer.
     pub fn target(&self) -> Option<Match> {
-        self.chosen.checked_sub(1).and_then(|at| self.matches().get(at).cloned())
+        let matches = self.matches();
+        match &self.picked {
+            Some(peer) => matches.into_iter().find(|m| m.peer == *peer),
+            None => self.chosen.checked_sub(1).and_then(|at| matches.get(at).cloned()),
+        }
     }
 
     /// The choice, labelled `label`, shown only while another computer has the open project too.
@@ -153,12 +167,18 @@ impl RunOn {
         let matches = self.matches();
         if matches.is_empty() {
             self.chosen = 0;
+            self.picked = None;
             return;
+        }
+        // (The computer chosen kept by its id; one gone from the list is this computer again, never the next one)
+        match &self.picked {
+            Some(peer) => self.chosen = matches.iter().position(|m| m.peer == *peer).map_or(0, |at| at + 1),
+            None => self.chosen = self.chosen.min(matches.len()),
         }
         let options: Vec<String> = std::iter::once(String::from("This computer")).chain(matches.iter().map(|m| m.name.clone())).collect();
         let labels: Vec<&str> = options.iter().map(String::as_str).collect();
-        self.chosen = self.chosen.min(matches.len());
         ui.horizontal(|ui| crate::widgets::select(ui, label, &mut self.chosen, &labels));
+        self.picked = self.chosen.checked_sub(1).and_then(|at| matches.get(at)).map(|m| m.peer.clone());
     }
 
     /// Sets the matches, as `peer_matches` gives them, for tests.
@@ -167,7 +187,7 @@ impl RunOn {
         self.asked_for = taskproxy::shell_view::open_project_path(&self.app);
         self.stale.store(false, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut m) = self.matches.lock() {
-            *m = Some(list);
+            *m = Some((self.asked_for.clone(), list));
         }
     }
 }
@@ -196,6 +216,40 @@ mod tests {
         assert_eq!(Arc::strong_count(&stale), 3, "the choice's, its listener's and this one");
         drop(run_on);
         assert_eq!(Arc::strong_count(&stale), 1, "only this one");
+    }
+
+    /// Computers found for the project open before stayed offered once another opened, so a script could run in
+    /// the other computer's copy of the wrong project.
+    #[test]
+    fn computers_found_for_another_project_are_not_offered() {
+        let (app, _dir) = app();
+        let mut run_on = RunOn::new(app, Arc::new(|| {}));
+        run_on.set_matches(vec![studio(true)]);
+        assert_eq!(run_on.matches().len(), 1);
+        run_on.asked_for = Some(String::from("/projects/opened-since"));
+        assert!(run_on.matches().is_empty());
+        run_on.chosen = 1;
+        assert_eq!(run_on.target(), None);
+    }
+
+    /// The computer chosen to run on was kept by its place in the list: one before it disconnecting moved the choice
+    /// onto the next computer, and a script ran there.
+    #[test]
+    fn a_computer_chosen_stays_chosen_while_the_list_changes() {
+        let (app, _dir) = app();
+        let run_on = std::rc::Rc::new(std::cell::RefCell::new(RunOn::new(app, Arc::new(|| {}))));
+        let laptop = Match { peer: "d2".into(), name: "Laptop".into(), ..studio(true) };
+        run_on.borrow_mut().set_matches(vec![studio(true), laptop.clone()]);
+        run_on.borrow_mut().chosen = 1;
+        let drawn = run_on.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui, "Run on"));
+        h.step();
+        assert_eq!(run_on.borrow().target(), Some(studio(true)));
+        // Studio disconnects: the Laptop is the only other computer now, and wasn't chosen
+        run_on.borrow_mut().set_matches(vec![laptop]);
+        assert_eq!(run_on.borrow().target(), None, "this computer, not the Laptop");
+        h.step();
+        assert_eq!((run_on.borrow().chosen, run_on.borrow().target()), (0, None));
     }
 
     #[test]

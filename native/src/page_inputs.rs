@@ -112,7 +112,8 @@ impl Pages {
             ui.weak("Reading the project's files…");
             return;
         };
-        let Some(files) = found.clone() else {
+        // (Drawn from the list kept, never a copy of it each frame: `*` lists every file of the project)
+        let Some(files) = found else {
             ui.weak("Reading the project's files…");
             return;
         };
@@ -121,7 +122,7 @@ impl Pages {
             return;
         }
         let search = self.input_files.1.entry(label.to_string()).or_default();
-        if let Some(chosen) = choose_file(ui, label, &files, search, value) {
+        if let Some(chosen) = choose_file(ui, label, files, search, value) {
             *value = chosen;
         }
     }

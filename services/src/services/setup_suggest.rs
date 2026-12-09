@@ -1,4 +1,4 @@
-//! Building the Setup page's requirements with AI (the header's AI Guide on Setup): the project's own signs of what it needs (manifests and toolchain files, CI
+//! Building the Setup page's requirements with AI (the AI Guide, a tab of Tools, on Setup): the project's own signs of what it needs (manifests and toolchain files, CI
 //! workflows, its PowerShell scripts and the programs they start, the setup parts of its README and CONTRIBUTING, and
 //! its `setup.json`), each cut short and every known secret value masked, sent to AI (the `setup` integration), whose
 //! answer is read as requirements, checked as `setup_save` checks them, and compared with those listed now: new,

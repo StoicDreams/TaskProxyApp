@@ -64,6 +64,11 @@ fn checked_image(root: &Path, icon: &str) -> Result<PathBuf, String> {
     }
     let path = root.join(&relative);
     ensure_inside_root(root, &path)?;
+    if crate::common::reaches_git_dir(root, &path) {
+        return Err(String::from(
+            "A file inside .git can't be the project's icon.",
+        ));
+    }
     if image_type(&path).is_none() {
         return Err(format!(
             "'{}' isn't an image Task Proxy can show. Choose an SVG, PNG, WebP, JPEG, GIF, ICO, or AVIF file.",
@@ -126,7 +131,7 @@ pub(crate) fn set_icon(root: &Path, icon: Option<&str>) -> Result<(), String> {
     let mut text =
         serde_json::to_string_pretty(&Value::Object(settings)).map_err(|err| err.to_string())?;
     text.push('\n');
-    write_atomic(&file, text.as_bytes())
+    crate::common::write_in_project(root, &file, text.as_bytes())
         .map_err(|err| format!("Error saving {}: {}", file.display(), err))
 }
 
@@ -325,6 +330,17 @@ mod tests {
             !dir.path().join(".taskproxy/Project.json").exists(),
             "a refused icon saves nothing"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_through_a_link_to_the_git_folder_cant_be_the_icon() {
+        let dir = project();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git/logo.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+        std::os::unix::fs::symlink(".git", dir.path().join("g")).unwrap();
+        assert!(set_icon(dir.path(), Some("g/logo.svg")).is_err());
+        set_icon(dir.path(), Some("img/logo.svg")).unwrap();
     }
 
     #[test]

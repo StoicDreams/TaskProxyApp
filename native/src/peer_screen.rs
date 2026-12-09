@@ -110,6 +110,20 @@ pub fn events(input: &UiInput, origin: Vec2, scale: f32, keys: bool, last: &mut 
     out
 }
 
+/// The most pixels a side of another computer's frame is drawn with (its frames are made for a screen).
+const MOST_SIDE: u32 = 16384;
+
+/// The pixels a frame `points` big at `ppp` is drawn with, or why it isn't: a size the other computer sent that no
+/// screen has (too big, or not a number) would ask the renderer for more memory than there is.
+pub fn frame_pixels(points: [f32; 2], ppp: f32) -> Result<[u32; 2], String> {
+    let side = |p: f32| (p * ppp).round().max(1.0);
+    let (w, h) = (side(points[0]), side(points[1]));
+    if !points.iter().all(|p| p.is_finite()) || !ppp.is_finite() || w > MOST_SIDE as f32 || h > MOST_SIDE as f32 {
+        return Err(String::from("A frame from the other computer was too big to draw here."));
+    }
+    Ok([w as u32, h as u32])
+}
+
 /// Only web and mail links are opened from another computer's screen.
 pub fn opens(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
@@ -132,6 +146,8 @@ pub struct PeerScreen {
     stop: Arc<AtomicBool>,
     input: Option<UnboundedSender<Value>>,
     texture: Option<(fabric_ui::TextureId, [f32; 2])>,
+    /// Frees the frame's texture in the context it was loaded in, once the screen shown closes or this goes.
+    freer: Option<fabric_ui::ImageFreer>,
     last_pointer: Option<Vec2>,
     /// The size and pixels per point the screen was opened at, or last sent.
     sent: Option<([f32; 2], f32)>,
@@ -144,6 +160,7 @@ pub struct PeerScreen {
 impl Drop for PeerScreen {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.let_go_of_frame();
     }
 }
 
@@ -158,6 +175,7 @@ impl PeerScreen {
             stop: Arc::new(AtomicBool::new(false)),
             input: None,
             texture: None,
+            freer: None,
             last_pointer: None,
             sent: None,
             released: false,
@@ -194,6 +212,15 @@ impl PeerScreen {
         self.sent = None;
         self.last_pointer = None;
         self.released = false;
+        // (Its last frame goes with it: kept, it showed under the next computer's name until that one's first frame)
+        self.let_go_of_frame();
+    }
+
+    /// Frees the frame shown, which no longer shows.
+    fn let_go_of_frame(&mut self) {
+        if let (Some((texture, _)), Some(freer)) = (self.texture.take(), &self.freer) {
+            freer.free(texture);
+        }
     }
 
     /// Opens the screen on the other computer `size` points big, and starts asking for its frames.
@@ -256,8 +283,7 @@ impl PeerScreen {
                 let drawn = match decoder.decode(&bytes) {
                     Ok(decoded) => {
                         let (points, ppp) = (decoded.state.size, decoded.state.pixels_per_point.max(0.1));
-                        let px = [(points[0] * ppp).round().max(1.0) as u32, (points[1] * ppp).round().max(1.0) as u32];
-                        painter.paint(&decoded.atlas_updates, decoded.output, px, ppp).map(|rgba| Picture { width: px[0], height: px[1], rgba, points })
+                        frame_pixels(points, ppp).and_then(|px| painter.paint(&decoded.atlas_updates, decoded.output, px, ppp).map(|rgba| Picture { width: px[0], height: px[1], rgba, points }))
                     }
                     Err(err) => Err(format!("A frame from the other computer couldn't be read: {err}.")),
                 };
@@ -325,6 +351,7 @@ impl PeerScreen {
             _ => {}
         }
         // The newest frame, given to the context once it changes
+        self.freer.get_or_insert_with(|| ui.ctx().image_freer());
         let picture = self.shared.lock().ok().and_then(|mut s| s.picture.take());
         if let Some(picture) = picture
             && let Some(texture) = ui.ctx().load_image(picture.width, picture.height, picture.rgba)
@@ -415,6 +442,15 @@ mod tests {
         let quiet = events(&input, vec2(10.0, 10.0), 0.5, false, &mut last);
         assert!(quiet.iter().all(|e| e["t"] != "key" && e["t"] != "move"));
         assert_eq!(modifiers(Modifiers { shift: true, alt: true, command: true, ctrl: false }), 1 | 4 | 8);
+    }
+
+    /// A frame size the other computer sent that no screen has was drawn as asked, asking the renderer for gigabytes.
+    #[test]
+    fn a_frame_too_big_for_any_screen_is_not_drawn() {
+        assert_eq!(frame_pixels([400.0, 300.0], 2.0), Ok([800, 600]));
+        assert!(frame_pixels([1.0e7, 300.0], 1.0).is_err());
+        assert!(frame_pixels([400.0, f32::NAN], 1.0).is_err());
+        assert!(frame_pixels([400.0, 300.0], f32::INFINITY).is_err());
     }
 
     #[test]
@@ -539,6 +575,22 @@ mod tests {
         let input = sent.lock().unwrap().iter().find(|(cmd, args)| cmd == "remote_screen_input" && args["input"]["events"].as_array().is_some_and(|e| e.iter().any(|e| e["t"] == "button"))).cloned();
         let input = input.expect("the click was sent");
         assert_eq!(input.1["id"], 4);
+        screen.borrow_mut().close();
+        drop(hold);
+    }
+
+    /// Another computer's screen opened in place of one shown kept the last frame of the one before, shown under the
+    /// new one's name until its own first frame (and never freed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opening_another_computers_screen_lets_go_of_the_last_ones_frame() {
+        let Opened { _dir, screen, mut harness, hold, .. } = opened().await;
+        harness.step();
+        assert!(screen.borrow().texture.is_some(), "Studio's frame shown");
+        assert_eq!(harness.output().images.len(), 1);
+        screen.borrow_mut().open("d2", "Laptop");
+        harness.step();
+        assert!(screen.borrow().texture.is_none(), "Studio's frame no longer shown");
+        assert!(harness.output().images.is_empty(), "and freed");
         screen.borrow_mut().close();
         drop(hold);
     }

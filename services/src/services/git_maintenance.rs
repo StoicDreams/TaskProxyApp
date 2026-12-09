@@ -95,7 +95,7 @@ fn note_before(repo: &Repository, what: &str) {
     let mut lines = vec![format!("{} {what}", chrono::Utc::now().to_rfc3339())];
     if let Ok(refs) = repo.references() {
         for r in refs.flatten() {
-            if let (Some(name), Some(target)) = (r.name(), r.target())
+            if let (Ok(name), Some(target)) = (r.name(), r.target())
                 && (name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
             {
                 lines.push(format!("  {name} {target}"));
@@ -156,12 +156,19 @@ pub fn remove_from_history(repo: &Repository, paths: &[String]) -> Result<usize,
         changed += 1;
     }
     move_refs(repo, &moved)?;
+    // The files taken out stay on disk, no longer tracked: the index (clean before, so as HEAD was) follows HEAD's new
+    // tree, else they'd show as staged to be added again.
+    if let Ok(head) = repo.head().and_then(|h| h.peel_to_tree()) {
+        let mut index = repo.index().map_err(|e| e.to_string())?;
+        index.read_tree(&head).map_err(|e| e.to_string())?;
+        index.write().map_err(|e| e.to_string())?;
+    }
     Ok(changed)
 }
 
 /// Points every local branch and tag at the commit its commit became (annotated tags made again, as they were).
 fn move_refs(repo: &Repository, moved: &HashMap<Oid, Oid>) -> Result<(), String> {
-    let refs: Vec<(String, Oid)> = repo.references().map_err(|e| e.to_string())?.flatten().filter_map(|r| Some((r.name()?.to_string(), r.target()?))).collect();
+    let refs: Vec<(String, Oid)> = repo.references().map_err(|e| e.to_string())?.flatten().filter_map(|r| Some((r.name().ok()?.to_string(), r.target()?))).collect();
     for (name, target) in refs {
         if name.starts_with("refs/heads/") {
             if let Some(new) = moved.get(&target) {
@@ -175,7 +182,7 @@ fn move_refs(repo: &Repository, moved: &HashMap<Oid, Oid>) -> Result<(), String>
             {
                 let object = repo.find_object(*new, None).map_err(|e| e.to_string())?;
                 let tagger = tag.tagger().unwrap_or_else(|| Signature::now("Task Proxy", "taskproxy@localhost").expect("a signature"));
-                repo.tag(tag_name, &object, &tagger, tag.message().unwrap_or_default(), true).map_err(|e| e.to_string())?;
+                repo.tag(tag_name, &object, &tagger, tag.message().ok().flatten().unwrap_or_default(), true).map_err(|e| e.to_string())?;
             }
         }
     }
@@ -187,7 +194,7 @@ fn move_refs(repo: &Repository, moved: &HashMap<Oid, Oid>) -> Result<(), String>
 pub fn squash_history(repo: &Repository, message: &str) -> Result<String, String> {
     require_clean(repo)?;
     let head = repo.head().map_err(|e| e.to_string())?;
-    let name = head.name().ok_or("The branch checked out has no name.")?.to_string();
+    let name = head.name().map_err(|_| "The branch checked out has no name.")?.to_string();
     if !name.starts_with("refs/heads/") {
         return Err(String::from("Check out a branch first: HEAD is detached."));
     }
@@ -216,6 +223,32 @@ fn folder_size(dir: &Path) -> u64 {
     total
 }
 
+/// The repositories a maintenance action is running in now, by their real paths: two at once in one repository (a
+/// rewrite while compacting, or a push of half-rewritten branches) could lose its history.
+static WORKING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A repository held for one maintenance action, let go when dropped.
+struct Working(PathBuf);
+
+impl Working {
+    fn take(path: &Path) -> Result<Working, String> {
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut working = WORKING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if working.contains(&real) {
+            return Err(String::from("A maintenance action is already running in this repository."));
+        }
+        working.push(real.clone());
+        Ok(Working(real))
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        let mut working = WORKING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        working.retain(|held| held != &self.0);
+    }
+}
+
 fn repo_path(app: &AppCtx, repo: &str) -> Result<std::path::PathBuf, String> {
     crate::services::git_controller::repo_path_of(app, repo)
 }
@@ -227,13 +260,23 @@ pub(crate) async fn git_big_files(app: AppCtx, repo: String) -> Result<Vec<Value
 
 pub(crate) async fn git_remove_from_history(app: AppCtx, repo: String, paths: Vec<String>) -> Result<String, String> {
     let path = repo_path(&app, &repo)?;
-    let changed = tokio::task::spawn_blocking(move || remove_from_history(&Repository::open(&path).map_err(|e| e.to_string())?, &paths)).await.map_err(|e| e.to_string())??;
+    let held = Working::take(&path)?;
+    let changed = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        remove_from_history(&Repository::open(&path).map_err(|e| e.to_string())?, &paths)
+    })
+    .await.map_err(|e| e.to_string())??;
     Ok(format!("Rewrote {changed} commit{}. Compact the repository to free the room, and force push to send it.", if changed == 1 { "" } else { "s" }))
 }
 
 pub(crate) async fn git_squash_history(app: AppCtx, repo: String, message: String) -> Result<String, String> {
     let path = repo_path(&app, &repo)?;
-    let branch = tokio::task::spawn_blocking(move || squash_history(&Repository::open(&path).map_err(|e| e.to_string())?, &message)).await.map_err(|e| e.to_string())??;
+    let held = Working::take(&path)?;
+    let branch = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        squash_history(&Repository::open(&path).map_err(|e| e.to_string())?, &message)
+    })
+    .await.map_err(|e| e.to_string())??;
     Ok(format!("{branch} is one commit now. Compact the repository to free the room, and force push to send it."))
 }
 
@@ -241,17 +284,13 @@ pub(crate) async fn git_squash_history(app: AppCtx, repo: String, message: Strin
 /// before and after.
 pub(crate) async fn git_compact(app: AppCtx, repo: String) -> Result<String, String> {
     let path = repo_path(&app, &repo)?;
-    let opened = path.clone();
-    let (git_dir, before) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), String> {
-        let git_dir = Repository::open(&opened).map_err(|e| e.to_string())?.path().to_path_buf();
-        let size = folder_size(&git_dir);
-        Ok((git_dir, size))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let held = Working::take(&path)?;
     let os = crate::os::of(&app);
-    let dir = path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let (before, after) = tokio::task::spawn_blocking(move || -> Result<(u64, u64), String> {
+        let _held = held;
+        let git_dir = Repository::open(&path).map_err(|e| e.to_string())?.path().to_path_buf();
+        let before = folder_size(&git_dir);
+        let dir = path;
         for args in [vec!["reflog", "expire", "--expire=now", "--all"], vec!["gc", "--prune=now", "--quiet"]] {
             let spec = crate::os::Spec::new("git").args(args.iter().map(|a| a.to_string())).cwd(&dir).start_env(crate::os::StartEnv::User);
             let out = os.run(&spec, Some(std::time::Duration::from_secs(30 * 60))).map_err(|err| format!("git couldn't be started ({err}): compacting needs git installed."))?;
@@ -259,11 +298,10 @@ pub(crate) async fn git_compact(app: AppCtx, repo: String) -> Result<String, Str
                 return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
             }
         }
-        Ok(())
+        Ok((before, folder_size(&git_dir)))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let after = tokio::task::spawn_blocking(move || folder_size(&git_dir)).await.unwrap_or(0);
     let mb = |b: u64| format!("{:.1} MB", b as f64 / 1_048_576.0);
     Ok(format!("Compacted: {} before, {} now.", mb(before), mb(after)))
 }
@@ -272,12 +310,14 @@ pub(crate) async fn git_compact(app: AppCtx, repo: String) -> Result<String, Str
 pub(crate) async fn git_force_push(app: AppCtx, repo: String) -> Result<String, String> {
     let path = repo_path(&app, &repo)?;
     let token = crate::services::git_controller::credentials_for(app.clone(), None);
+    let held = Working::take(&path)?;
     tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let _held = held;
         let repository = Repository::open(&path).map_err(|e| e.to_string())?;
         let mut remote = repository.find_remote("origin").map_err(|_| String::from("This repository has no remote named origin."))?;
         let mut specs = Vec::new();
         for r in repository.references().map_err(|e| e.to_string())?.flatten() {
-            if let Some(name) = r.name()
+            if let Ok(name) = r.name()
                 && (name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
             {
                 specs.push(format!("+{name}:{name}"));
@@ -295,6 +335,19 @@ pub(crate) async fn git_force_push(app: AppCtx, repo: String) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_maintenance_action_in_one_repository_is_refused_until_the_first_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let held = Working::take(dir.path()).unwrap();
+        let refused = Working::take(&dir.path().join(".")).err().unwrap();
+        assert_eq!(refused, "A maintenance action is already running in this repository.");
+        let elsewhere = Working::take(other.path()).unwrap();
+        drop(held);
+        Working::take(dir.path()).unwrap();
+        drop(elsewhere);
+    }
 
     fn sig() -> Signature<'static> {
         Signature::new("Pat", "pat@example.com", &git2::Time::new(1_000, 0)).unwrap()
@@ -362,6 +415,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_checked_out_and_removed_from_history_stays_on_disk_untracked() {
+        let (dir, repo) = repo();
+        remove_from_history(&repo, &[String::from("README.md")]).unwrap();
+        assert!(dir.path().join("README.md").exists(), "left on disk");
+        let mut options = git2::StatusOptions::new();
+        options.include_untracked(true);
+        let statuses = repo.statuses(Some(&mut options)).unwrap();
+        let readme = statuses.iter().find(|s| s.path().ok() == Some("README.md")).map(|s| s.status());
+        assert_eq!(readme, Some(git2::Status::WT_NEW), "untracked, not staged to be added again");
+        assert_eq!(statuses.iter().count(), 1, "nothing else changed");
+    }
+
+    #[test]
     fn rewriting_is_refused_with_changes_not_committed_and_a_path_outside_isnt_taken() {
         let (dir, repo) = repo();
         std::fs::write(dir.path().join("README.md"), "changed").unwrap();
@@ -378,7 +444,7 @@ mod tests {
         assert_eq!(squash_history(&repo, "Fresh start").unwrap(), repo.head().unwrap().shorthand().unwrap());
         let head = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(head.parent_count(), 0);
-        assert_eq!(head.message(), Some("Fresh start"));
+        assert_eq!(head.message().ok(), Some("Fresh start"));
         assert_eq!(head.tree().unwrap().id(), before, "the same files");
     }
 

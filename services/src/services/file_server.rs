@@ -25,6 +25,10 @@ pub(crate) enum Body {
     },
 }
 
+/// The most a request's line and headers may take, as the script API allows: any program here can connect, and a
+/// request without an end would otherwise be held in memory until it ran out.
+const MAX_HEAD: usize = 16 * 1024;
+
 /// The server's address and token, as `http://127.0.0.1:<port>/<token>`, once it has started.
 static BASE: OnceLock<String> = OnceLock::new();
 
@@ -260,15 +264,21 @@ fn serve_connection(
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    let mut head = (&mut reader).take(MAX_HEAD as u64);
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    head.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
     let mut range = None;
+    let mut ended = false;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+        if head.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            ended = true;
             break;
         }
         if let Some((name, value)) = line.split_once(':')
@@ -277,13 +287,24 @@ fn serve_connection(
             range = Some(value.trim().to_string());
         }
     }
+    // (Cut off by the limit before the blank line that ends the headers: too large)
+    let too_long = !ended && head.limit() == 0;
     let path = target.split(['?', '#']).next().unwrap_or("");
     let prefix = format!("/{}/", token);
     let response = match path.strip_prefix(&prefix) {
+        _ if too_long => error(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "The request's headers are too large."),
         Some(file) => route(&method, file, range.as_deref(), open, saved),
         None => error(StatusCode::NOT_FOUND, "Not found"),
     };
-    write_response(&mut stream, response)
+    write_response(&mut stream, response)?;
+    if too_long {
+        // Closed gracefully, as the script API does: what the client still sends is read and dropped (up to a
+        // limit) before the socket goes, since closing with it unread resets the connection, and the client could
+        // lose the answer before reading it.
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = io::copy(&mut reader.take(1024 * 1024), &mut io::sink());
+    }
+    Ok(())
 }
 
 /// The open project's root folder.
@@ -300,7 +321,6 @@ fn saved_project_root(app: &AppCtx, path: &str) -> Option<PathBuf> {
     crate::services::project_icons::saved_project_root(&projects, path)
 }
 
-/// Starts the server on a free port. Each connection gets its own thread, since a video player opens several.
 /// A made-up address for the file server, for tests of what's shown from it (nothing listens there): the one the
 /// server was started on, if it was.
 #[cfg(feature = "test-support")]
@@ -308,6 +328,7 @@ pub(crate) fn play_base() -> String {
     BASE.get_or_init(|| String::from("http://127.0.0.1:9/played")).clone()
 }
 
+/// Starts the server on a free port. Each connection gets its own thread, since a video player opens several.
 pub(crate) fn start(app: AppCtx) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|err| err.to_string())?;
     let port = listener.local_addr().map_err(|err| err.to_string())?.port();
@@ -537,6 +558,23 @@ mod tests {
             }
         });
         (port, token)
+    }
+
+    /// A request line and headers past `MAX_HEAD` are refused once read that far, never held whole.
+    #[test]
+    fn headers_too_large_are_refused_without_being_read_whole() {
+        let dir = setup();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let token = random_token();
+        write!(stream, "GET /{token}/a.txt HTTP/1.1\r\nX-Long: {}", "x".repeat(MAX_HEAD + 4 * 1024)).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        let root = dir.path().to_path_buf();
+        serve_connection(served, &token, || Some(root.clone()), |_| None).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 431"), "{answer}");
     }
 
     fn get(port: u16, path: &str, range: Option<&str>) -> (String, Vec<u8>) {

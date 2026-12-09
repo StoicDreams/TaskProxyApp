@@ -2608,6 +2608,9 @@ fn read_repo_file(root: &Path, relative: &Path, limit: u64) -> Result<Vec<u8>, &
         return Err("not a file");
     }
     ensure_inside_root(root, &path).map_err(|_| "outside the repo, not sent")?;
+    if crate::common::reaches_git_dir(root, &path) {
+        return Err("inside .git, not sent");
+    }
     if meta.len() > limit {
         return Err("too large to send");
     }
@@ -2865,7 +2868,7 @@ fn project_blocks(repository: &Repository) -> Result<Vec<Block>, String> {
         .map_err(|e| e.to_string())?;
     for status in statuses.iter() {
         if status.status().contains(git2::Status::WT_NEW)
-            && let Some(path) = status.path()
+            && let Ok(path) = status.path()
         {
             paths.push(path.replace('\\', "/"));
         }
@@ -5186,6 +5189,17 @@ mod tests {
                 file
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_through_a_link_to_the_git_folder_is_never_sent() {
+        let folder = tempfile::tempdir().unwrap();
+        Repository::init(folder.path()).unwrap();
+        std::os::unix::fs::symlink(".git", folder.path().join("g")).unwrap();
+        assert!(read_repo_file(folder.path(), Path::new("g/config"), 1 << 20).is_err());
+        fs::write(folder.path().join("main.rs"), "fn main() {}\n").unwrap();
+        assert!(read_repo_file(folder.path(), Path::new("main.rs"), 1 << 20).is_ok());
     }
 
     #[cfg(unix)]

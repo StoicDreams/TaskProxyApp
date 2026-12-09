@@ -321,7 +321,7 @@ pub fn setup_save(app: &AppCtx, setup: Setup) -> Result<(), String> {
     }
     let root = super::logs::root(app)?;
     let text = serde_json::to_string_pretty(&setup).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_atomic(&root.join(SETUP_FILE), text.as_bytes()).map_err(|err| format!("{SETUP_FILE} can't be saved: {err}"))
+    crate::common::write_in_project(&root, &root.join(SETUP_FILE), text.as_bytes()).map_err(|err| format!("{SETUP_FILE} can't be saved: {err}"))
 }
 
 /// Checks every requirement of the open project on this computer, in order (each as `check` says it).

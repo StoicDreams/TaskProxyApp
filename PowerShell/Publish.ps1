@@ -154,7 +154,10 @@ function Start-Screenshots {
     }
     $log = Join-Path ([System.IO.Path]::GetTempPath()) 'taskproxy-website-media.log'
     $pwsh = (Get-Process -Id $PID).Path
-    Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-NonInteractive', '-File', $script) `
+    # (One line with each argument quoted: Start-Process joins a list with spaces as it is, so a folder with a space in
+    # its name split the script's path)
+    $arguments = @('-NoProfile', '-NonInteractive', '-File', $script) | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
+    Start-Process -FilePath $pwsh -ArgumentList ($arguments -join ' ') `
         -WorkingDirectory (Get-Location).ProviderPath -RedirectStandardOutput $log -RedirectStandardError "$log.errors" | Out-Null
     Write-Host "Recording in the background. Its output is in $log, and any errors in $log.errors."
 }

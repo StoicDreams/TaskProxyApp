@@ -317,7 +317,7 @@ pub fn databases_save(app: &AppCtx, databases: Databases) -> Result<(), String> 
     check(&databases)?;
     let root = super::logs::root(app)?;
     let text = serde_json::to_string_pretty(&databases).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_atomic(&root.join(DATABASES_FILE), text.as_bytes()).map_err(|err| format!("{DATABASES_FILE} can't be saved: {err}"))
+    crate::common::write_in_project(&root, &root.join(DATABASES_FILE), text.as_bytes()).map_err(|err| format!("{DATABASES_FILE} can't be saved: {err}"))
 }
 
 /// The connection a block names (by name or id, any case), or the only one.
@@ -493,12 +493,13 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
         Err(_) => Err(format!("The query took longer than {} s, and was stopped.", block.timeout.as_secs())),
     };
     let ms = started.elapsed().as_millis() as u64;
+    let known = crate::services::secrets::known_values_now(app);
     if let Some(page) = page.filter(|p| !p.is_empty()) {
         let entry = json!({
             "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "connection": connection.name, "environment": env, "changes": changing, "ms": ms,
             "rows": ran.as_ref().map(|sets| sets.iter().map(|s| s.rows.len()).sum::<usize>()).unwrap_or(0),
-            "error": ran.as_ref().err(),
-            "query": crate::services::secrets::redact_text(&block.sql.chars().take(400).collect::<String>(), &crate::services::secrets::known_values_now(app)),
+            "error": ran.as_ref().err().map(|err| crate::services::secrets::redact_text(err, &known)),
+            "query": crate::services::secrets::redact_text(&block.sql.chars().take(400).collect::<String>(), &known),
         });
         let _ = crate::services::shared_data::change_project_value(app, LOG_KEY, "databases", |kept| {
             let mut all = kept.and_then(Value::as_object).cloned().unwrap_or_default();
@@ -509,12 +510,10 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
             Some(Value::Object(all))
         });
     }
-    let sets = ran?;
+    let sets = ran.map_err(|err| if redact { crate::services::secrets::redact_text(&err, &known) } else { err })?;
     let mut answer = json!({ "sets": sets, "ms": ms, "changes": changing, "connection": connection.name, "environment": env });
     if redact {
-        let known = crate::services::secrets::known_values_now(app);
-        let text = crate::services::secrets::redact_text(&answer.to_string(), &known);
-        answer = serde_json::from_str(&text).unwrap_or(Value::Null);
+        crate::services::secrets::redact_strings(&mut answer, &known);
     }
     Ok(answer)
 }

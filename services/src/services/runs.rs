@@ -151,7 +151,8 @@ impl Output {
             .map(|(seq, _)| *seq)
             .unwrap_or(self.seq + 1);
         match since {
-            Some(since) if since + 1 >= first && since <= self.seq => (
+            // (`since` comes from a screen or a browser: one past the end is never added to)
+            Some(since) if since <= self.seq && since.saturating_add(1) >= first => (
                 self.chunks
                     .iter()
                     .filter(|(seq, _)| *seq > since)
@@ -867,7 +868,6 @@ pub(crate) struct RunStarted {
     pub run: Option<RunInfo>,
 }
 
-/// Runs a script in a terminal of the open project, or of the saved project at `project`. With `queue`, it
 /// Refuses to run one of a project's own script files until the project is trusted: a project's files can come from
 /// anywhere, and a script can do anything the user can. A terminal named otherwise runs what the user typed or what
 /// Task Proxy itself wrote, which needs no trust.
@@ -908,6 +908,7 @@ pub(crate) fn require_trusted(app: &AppCtx, target: &RunTarget) -> Result<(), St
     }
 }
 
+/// Runs a script in a terminal of the open project, or of the saved project at `project`. With `queue`, it
 /// waits for whatever is running in that project to end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_script(
@@ -954,6 +955,27 @@ pub(crate) async fn run_script(
                 result: "Started".into(),
                 run: Some(info),
             })
+        }
+    }
+}
+
+/// Runs a script in a terminal of the project `target` names, returning its run once it has started; with `queue`,
+/// queued after a run there still going (None then), else refused while one goes.
+pub(crate) async fn start(
+    app: &AppCtx,
+    target: &RunTarget,
+    request: &RunRequest,
+    queue: bool,
+) -> Result<Option<RunInfo>, String> {
+    if !queue {
+        return start_now(app, target, request).await.map(Some);
+    }
+    let begun = app.state::<Runs>().lock()?.start(target, request, true, now_ms())?;
+    match begun {
+        Begun::Queued => Ok(None),
+        Begun::Started(info) => {
+            emit_changed(app, &info);
+            launch(app, target, request, *info).await.map(Some)
         }
     }
 }
@@ -1420,6 +1442,16 @@ mod tests {
             .unwrap();
         assert!(other.reset);
         assert!(store.output("p", "missing", None, None).is_none());
+    }
+
+    /// A batch number past any there could be (a browser can send any) gets all that's kept, never a panic.
+    #[test]
+    fn a_batch_number_past_the_last_reads_all_that_is_kept() {
+        let mut store = RunStore::default();
+        let a = started(store.start(&target("p"), &request("a.ps1"), false, 0));
+        store.append("p", "a.ps1", a.run, "one".into());
+        let all = store.output("p", "a.ps1", Some(a.run), Some(u64::MAX)).unwrap();
+        assert_eq!((all.data.as_str(), all.reset), ("one", true));
     }
 
     #[test]

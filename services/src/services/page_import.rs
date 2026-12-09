@@ -19,6 +19,9 @@ const PAGES_FOLDER: &str = ".taskproxy/pages";
 const TO_ROOT: &str = "../../";
 /// The most files one import takes, so choosing a huge folder by mistake can't flood the navigation.
 const MAX_FILES: usize = 1000;
+/// The most navigation folders an override puts a page in, one inside another: the navigation is read and drawn
+/// folder by folder, so thousands sent would run out of stack.
+const MOST_NAV_FOLDERS: usize = 32;
 const FOLDER_ICON: &str = "folder";
 const PAGE_ICON: &str = "file";
 
@@ -218,9 +221,12 @@ fn percent_decode(text: &str) -> String {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
+        // (Read from the bytes: the two after a `%` may be the start of a character, not hex)
         if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&text[index + 1..index + 3], 16)
+            && let Some(byte) = bytes
+                .get(index + 1..index + 3)
+                .and_then(|pair| std::str::from_utf8(pair).ok())
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
         {
             decoded.push(byte);
             index += 3;
@@ -868,6 +874,7 @@ fn import_folder(
                 .into_iter()
                 .map(|name| name.trim().to_string())
                 .filter(|n| !n.is_empty())
+                .take(MOST_NAV_FOLDERS)
                 .collect(),
             None => default_nav_path(&prefix, file),
         };
@@ -899,7 +906,7 @@ fn import_folder(
         if !markdown.ends_with('\n') {
             markdown.push('\n');
         }
-        if let Err(err) = write_atomic(&page_file, markdown.as_bytes()) {
+        if let Err(err) = crate::common::write_in_project(root, &page_file, markdown.as_bytes()) {
             failure = Some(format!("{}: {}", file, err));
             return None;
         }
@@ -1045,6 +1052,13 @@ mod tests {
             url: Some("/old".into()),
             children: None,
         }
+    }
+
+    #[test]
+    fn a_percent_before_a_character_of_more_than_one_byte_is_kept_as_written() {
+        assert_eq!(percent_decode("a%a\u{e9}b"), "a%a\u{e9}b");
+        assert_eq!(percent_decode("%\u{e9}"), "%\u{e9}");
+        assert_eq!(percent_decode("my%20file%2"), "my file%2");
     }
 
     #[test]
@@ -1324,6 +1338,25 @@ mod tests {
         );
         assert!(markdown.contains(r#"data-page-subtitle="From download to first project""#));
         assert!(markdown.contains("Install it."));
+    }
+
+    /// An override putting a page in thousands of folders, one inside another, puts it in only so many.
+    #[test]
+    fn an_override_of_thousands_of_folders_is_kept_to_a_few() {
+        let dir = project(&[("docs/a.md", "# A")]);
+        let overrides = HashMap::from([(
+            "docs/a.md".to_string(),
+            ImportOverride { nav_path: Some(vec![String::from("F"); 200_000]), ..Default::default() },
+        )]);
+        let result = import_folder(dir.path(), "docs", None, vec![], &overrides).unwrap();
+        let mut depth = 0;
+        let mut items = &result.navigation;
+        while let Some(children) = items.first().and_then(|item| item.children.as_ref()) {
+            depth += 1;
+            items = children;
+        }
+        assert_eq!(depth, MOST_NAV_FOLDERS);
+        assert_eq!(names(items), vec!["A"]);
     }
 
     #[test]

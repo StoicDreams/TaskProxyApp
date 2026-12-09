@@ -3,11 +3,11 @@ id: "xfbyejthgd"
 type: "task"
 name: "What's left before a story, said on each item"
 tags:
-  - "status:in-review"
   - "solution:tasks-the-built-in-task-system"
+  - "status:done"
 order: "170VY"
 created: "2026-12-09T03:56:46Z"
-updated: "2026-12-09T03:56:46Z"
+updated: "2026-12-09T22:44:13Z"
 ---
 
 ## Summary

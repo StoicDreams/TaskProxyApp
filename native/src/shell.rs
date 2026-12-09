@@ -93,19 +93,19 @@ pub fn help_window_grab(at: Vec2, size: Vec2) -> Option<HelpGrab> {
 
 /// The project's own screens, as icons at the bottom of the nav.
 pub const PROJECT_LINKS: &[(&str, &str, &str)] = &[
-    ("Navigation Manager", "/nav-manager", "circle_list-tree|fill|bordered|theme:success|backing"),
-    ("Git Controller", "/git-controller", "circle_git|fill|theme:success|inverted"),
-    ("Files", "/files", "circle_folder-tree|fill|bordered|theme:success|backing"),
-    ("Logs", "/logs", "circle_scroll|fill|bordered|theme:success|backing"),
-    ("Parts", "/parts", "circle_cube|fill|bordered|theme:success|backing"),
+    ("Navigation Manager", "/nav-manager", "list-tree|fill|bordered|theme:success|backing"),
+    ("Git Controller", "/git-controller", "git|fill|bordered|theme:success|backing"),
+    ("Files", "/files", "folder-open|fill|bordered|theme:success|backing"),
+    ("Logs", "/logs", "scroll|fill|bordered|theme:success|backing"),
+    ("Parts", "/parts", "window|fill|bordered|theme:success|backing"),
     ("Servers", "/servers", "server|fill|bordered|theme:info|backing"),
     ("Databases", "/databases", "database|fill|bordered|theme:info|backing"),
     ("VPN", "/vpn", "shield|fill|bordered|theme:info|backing"),
-    ("Setup", "/setup", "list-check|fill|bordered|theme:success|backing"),
-    ("Services", "/services", "layers|fill|bordered|theme:success|backing"),
-    ("Triggers", "/triggers", "clock|fill|bordered|theme:info|backing"),
-    ("Dependencies", "/dependencies", "cube|fill|bordered|theme:warning|backing"),
-    ("Runbooks", "/runbooks", "list-check|fill|bordered|theme:danger|backing"),
+    ("Setup", "/setup", "toolbox|fill|bordered|theme:info|backing"),
+    ("Services", "/services", "heartbeat|fill|bordered|theme:info|backing"),
+    ("Triggers", "/triggers", "bolt|fill|bordered|theme:warning|backing"),
+    ("Dependencies", "/dependencies", "package|fill|bordered|theme:warning|backing"),
+    ("Runbooks", "/runbooks", "book-open|fill|bordered|theme:warning|backing"),
     ("Agents", "/agents", "robot|fill|bordered|theme:primary|backing"),
     ("Tasks", "/tasks", "kanban|fill|bordered|theme:primary|backing"),
 ];
@@ -126,6 +126,17 @@ pub struct BottomLayout {
     pub logo: Vec2,
     pub height: f32,
 }
+
+impl BottomLayout {
+    /// The same, right to left across `width`: the logo at the bottom right.
+    pub fn mirrored(self, width: f32) -> BottomLayout {
+        let flip = |at: Vec2, side: f32| vec2(width - at.x - side, at.y);
+        BottomLayout { buttons: self.buttons.into_iter().map(|b| flip(b, LINK_CELL)).collect(), logo: flip(self.logo, LOGO_SIDE), height: self.height }
+    }
+}
+
+/// The project picker's width in the favorites bar, beside the logo, at most.
+const BAR_PICKER_W: f32 = 260.0;
 
 pub fn bottom_layout(width: f32, count: usize) -> BottomLayout {
     let fits = |room: f32| ((room - 8.0) / LINK_CELL).floor().max(1.0) as usize;
@@ -387,7 +398,7 @@ pub struct Shell {
     pub timer: crate::ticket_timer::TimerView,
     /// The header's Search, a floating panel over the page.
     pub search: crate::search::SearchPanel,
-    /// The header's AI Guide, a floating panel over the page beside Search's.
+    /// The AI Guide, a tab of Tools.
     pub ai_guide: crate::ai_guide::GuidePanel,
     pub runbooks: crate::runbooks::RunbooksPage,
     pub agents: crate::agents::AgentsPage,
@@ -467,8 +478,9 @@ pub struct Shell {
     pub native_page: Option<NativePage>,
     /// The page area's panes, and every tab's page but the focused one's.
     pub panes: page_panes::PagePanes,
-    /// Whether the nav shows (its close button hides it, the header's menu button shows it again), and on which
-    /// side the nav and the Tools drawer are.
+    /// Whether the nav shows docked beside the page (its close button hides it; while it's hidden the favorites bar's
+    /// logo opens the start menu, whose Dock shows it again; it's never open undocked), and on which side the nav and
+    /// the Tools drawer are.
     pub nav_open: bool,
     /// The nav's width: its content's (the widest link shown), at least `nav_least` (`nav_ui`).
     pub nav_w: f32,
@@ -510,6 +522,9 @@ pub struct Shell {
     drawers_restored: bool,
     /// The nav's project picker.
     pub project_picker: crate::project_picker::ProjectPicker,
+    /// The project picker in the favorites bar beside its logo while the nav isn't docked open (a picker of its own:
+    /// its icons are given to the bar's context, an area of its own in GTK's window).
+    pub bar_picker: crate::project_picker::ProjectPicker,
     /// The nav's folders that are open, by name.
     pub open_groups: std::collections::HashSet<String>,
     /// The project whose folders `open_groups` was read from (`NAV_OPEN_KEY`).
@@ -518,6 +533,12 @@ pub struct Shell {
     nav_opened_for: (String, usize),
     /// The nav's logo, once given to the nav's context (None until then, or when it can't be).
     logo: Option<Option<fabric_ui::TextureId>>,
+    /// The logo at the left of the favorites bar while the nav isn't docked open, given to that bar's context (an area
+    /// of its own in GTK's window, so a texture of its own).
+    bar_logo: Option<Option<fabric_ui::TextureId>>,
+    /// The start menu: the nav's links, projects and screens in a panel sized to them over the favorites bar, opened
+    /// by the bar's logo while the nav isn't docked open (the nav panel itself only ever shows docked).
+    pub start_menu: bool,
 }
 
 /// The Stoic Dreams logo with Task Proxy's name, as the web nav's `webui-stoic-dreams-logo` draws it (a picture of it,
@@ -618,7 +639,10 @@ impl Shell {
             open_groups_for: None,
             nav_opened_for: (String::new(), 0),
             project_picker: crate::project_picker::ProjectPicker::new(app.clone(), wake.clone()),
+            bar_picker: crate::project_picker::ProjectPicker::new(app.clone(), wake.clone()),
             logo: None,
+            bar_logo: None,
+            start_menu: false,
             panel: None,
             app,
             page: PageInfo {
@@ -711,8 +735,6 @@ impl Shell {
         self.page.path = path.to_string();
     }
 
-    /// The isolated web views the native page wants this frame, what was asked of them, addresses to open in the
-    /// browser, and where the web views tell what they did. None wanted while no native page with sites shows.
     /// What the core did, acted on: the app's data read, a project opened (shown on its last page) or closed, and
     /// what to say; a project closed when it's no longer the current one; and the page shown kept as the project's.
     pub fn tick(&mut self) {
@@ -781,6 +803,8 @@ impl Shell {
         self.terminals.ai.instructions.flush();
     }
 
+    /// The isolated web views the native page wants this frame, what was asked of them, addresses to open in the
+    /// browser, and where the web views tell what they did. None wanted while no native page with sites shows.
     pub fn take_sites(&mut self) -> SiteFrame {
         // (Each screen's sites; only the one shown wants its web views)
         // (Every pane's page shares one place for what its websites did)
@@ -953,6 +977,9 @@ impl Shell {
         }
         if !self.nav_docked && own != Some("nav") && self.nav_open {
             self.nav_open = false;
+        }
+        if own != Some("menu") {
+            self.start_menu = false;
         }
     }
 
@@ -1560,7 +1587,11 @@ impl Shell {
         // page's edge; a page shown fades out and the next fades in, as Web UI's do, so a change to a page much like the
         // last is seen (`page_panes`)
         let mut area = ui.child_ui(page, Direction::Vertical);
+        // (The favorites bar's logo stands up over the page's bottom corner while the nav isn't docked open: what's at
+        // the bottom of the page's scroll areas scrolls up clear of it)
+        area.ctx().set_covered_below((!self.nav_open).then_some(page.max.y - (LOGO_SIDE + 4.0 - FAVORITES_H)));
         self.panes_ui(&mut area);
+        area.ctx().set_covered_below(None);
         // What shows over the page, for the focused pane's
         let mut padded = ui.child_ui(page_inner(page), Direction::Vertical);
         self.over_page_ui(&mut padded);
@@ -2095,6 +2126,10 @@ impl Shell {
         if nav.as_object().is_some_and(|n| !n.is_empty()) {
             self.nav_docked = is_docked(&nav);
         }
+        // (The nav panel only shows docked: undocked, it's the favorites bar's start menu)
+        if !self.nav_docked {
+            self.nav_open = false;
+        }
         if tools.as_object().is_some_and(|t| !t.is_empty()) {
             self.tools_docked = is_docked(&tools);
             self.tools_dock_on_open = !self.tools_docked && tools["dock-on-open"] == "true";
@@ -2401,10 +2436,8 @@ impl Shell {
                         wake();
                     }
                 });
-                match crate::tray::Tray::start(&favorites, on_action) {
-                    Ok(tray) => self.tray = Some(tray),
-                    Err(err) => crate::tray::set_problem(Some(err)),
-                }
+                // (Shown from a thread of its own; why it couldn't goes to `tray::problem`, then the window wakes)
+                self.tray = Some(crate::tray::Tray::start(&favorites, on_action, self.wake.clone()));
             }
             // (Turned off after it couldn't start: it may be tried again)
             (None, false) => crate::tray::set_problem(None),
@@ -2446,9 +2479,7 @@ impl Shell {
         self.terminals.take_incoming();
         let mut row = ui.child_ui(full.expand(-6.0), Direction::Horizontal { wrap: false });
         let ui = &mut row;
-        if !self.nav_open && crate::icons::button(ui, "hamburger", 36.0, "open navigation menu").clicked() {
-            self.nav_open = true;
-        }
+        // (The nav, when it isn't docked open, opens from the logo at the left of the favorites bar)
         ui.add_space(4.0);
         let (title, subtitle) = match self.native_page {
             Some(NativePage::Page) => self.pages.title().unwrap_or_default(),
@@ -2654,7 +2685,35 @@ impl Shell {
             self.follow_remote(&run);
         }
         self.route_favorite_trust();
-        let mut row = ui.child_ui(full.expand(-4.0), Direction::Horizontal { wrap: false });
+        // The nav not docked open: the logo at the bar's left, as tall as the nav's (over the page above the bar),
+        // opening the start menu
+        let logo_shown = !self.nav_open;
+        if !logo_shown {
+            self.start_menu = false;
+        }
+        // (On the nav's side: the logo in the corner, the project picker beside it, toward the favorites)
+        let right = self.nav_right;
+        let logo_x = if right { full.max.x - 4.0 - LOGO_SIDE } else { full.min.x + 4.0 };
+        let logo_at = Rect::from_min_size(vec2(logo_x, full.max.y - 4.0 - LOGO_SIDE), vec2(LOGO_SIDE, LOGO_SIDE));
+        let projects = shell_view::projects(&self.app);
+        let picker_w = if logo_shown && !projects.is_empty() { BAR_PICKER_W.min((full.width() - LOGO_SIDE - 16.0) / 2.0).max(0.0) } else { 0.0 };
+        let taken = if logo_shown { LOGO_SIDE + 4.0 + picker_w + if picker_w > 0.0 { 8.0 } else { 0.0 } } else { 0.0 };
+        let inner = full.expand(-4.0);
+        let bar_rect = if right { Rect::from_min_max(inner.min, vec2(inner.max.x - taken, inner.max.y)) } else { Rect::from_min_max(vec2(inner.min.x + taken, inner.min.y), inner.max) };
+        if picker_w > 0.0 {
+            let x = if right { logo_at.min.x - 8.0 - picker_w } else { logo_at.max.x + 8.0 };
+            let mut p = ui.child_ui(Rect::from_min_size(vec2(x, inner.min.y), vec2(picker_w, inner.height())), Direction::Vertical);
+            if std::mem::take(&mut self.home.icons_changed) {
+                self.project_picker.read_icons();
+                self.bar_picker.read_icons();
+            }
+            let open = shell_view::open_project(&self.app);
+            if let Some(project) = self.bar_picker.ui(&mut p, &projects, open.as_ref().map(|o| o.path.as_str())).and_then(|at| projects.get(at)) {
+                let (name, path) = (project.name.clone(), project.path.clone());
+                self.core.open_project(&name, &path);
+            }
+        }
+        let mut row = ui.child_ui(bar_rect, Direction::Horizontal { wrap: false });
         if self.favorites.bar_ui(&mut row) {
             if self.native_page == Some(NativePage::Favorites) {
                 let back = self.page.path.clone();
@@ -2662,6 +2721,63 @@ impl Shell {
             } else {
                 self.go(NativePage::Favorites.path());
             }
+        }
+        drop(row);
+        if logo_shown {
+            self.start_menu_ui(ui, full, logo_at);
+        }
+    }
+
+    /// The start menu over the favorites bar (`bar`) while it's open, then the logo (`logo_at`) that opens and closes
+    /// it, over the menu's bottom left corner as the nav's logo is in the nav. Going anywhere from it closes it, as do
+    /// Escape and a press anywhere else.
+    fn start_menu_ui(&mut self, ui: &mut Ui, bar: Rect, logo_at: Rect) {
+        let logo = *self.bar_logo.get_or_insert_with(|| fabric_ui::images::decode(LOGO).ok().and_then(|image| ui.ctx().load_image(image.width, image.height, image.rgba)));
+        if self.start_menu {
+            // As tall as what it holds (the nav's links as last measured), up to the room under the header
+            let open = shell_view::open_project(&self.app);
+            let screens = if open.is_some() { PROJECT_LINKS.len() } else { 0 };
+            let width = self.nav_w.max(nav_least(ui));
+            let laid = bottom_layout(width, screens + 1);
+            let list_h = if open.is_some() { self.nav_list_h } else { 0.0 };
+            let want = 36.0 + list_h + 4.0 + laid.height + 4.0;
+            let window = ui.ctx().host_window_rect().or(ui.ctx().window_rect()).unwrap_or(bar);
+            let room = (bar.max.y - (window.min.y + HEADER_H + 8.0)).max(LOGO_SIDE + 80.0);
+            let height = want.min(room).ceil();
+            let x = if self.nav_right { bar.max.x - width } else { bar.min.x };
+            let rect = Rect::from_min_size(vec2(x, bar.max.y - height), vec2(width, height));
+            let (before, before_page) = (self.page.path.clone(), self.native_page);
+            let before_project = open.map(|o| o.path);
+            ui.floating_area("start-menu", rect, |ui| {
+                self.nav_body(ui, true);
+                let line = ui.theme().text.alpha(0.25);
+                ui.paint_stroke(rect, line, 1.0, 0.0);
+                if ui.consume_plain_key(fabric_ui::Key::Escape) {
+                    self.start_menu = false;
+                }
+                ui.area_motion(Motion::grow(logo_at.center()));
+            });
+            // (Going anywhere from it closes it: a page, a screen, another project)
+            if self.page.path != before || self.native_page != before_page || shell_view::open_project(&self.app).map(|o| o.path) != before_project {
+                self.start_menu = false;
+            }
+        }
+        let opened = ui.floating_area("start-logo", logo_at, |ui| {
+            let id = ui.make_id("start-logo");
+            let r = ui.interact(logo_at, id, Sense::CLICK);
+            match logo {
+                Some(logo) => ui.paint_image(logo, logo_at.expand(-4.0), Color::WHITE),
+                None => crate::icons::paint(ui, "hamburger", logo_at.expand(-20.0), ui.theme().text),
+            }
+            if r.hovered {
+                ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
+            }
+            ui.access(&r, Role::Button, if self.start_menu { "Close the start menu" } else { "Open the start menu" });
+            ui.tooltip(&r, "Task Proxy: projects, pages and screens");
+            r.clicked()
+        });
+        if opened {
+            self.start_menu = !self.start_menu;
         }
     }
 
@@ -2673,11 +2789,15 @@ impl Shell {
         // Floating in an area of its own, it slides in from its edge as it opens
         let shown = self.drawer_shown(ui, 0);
         let out = if self.nav_right { ui.max_rect().width() } else { -ui.max_rect().width() };
-        ui.transformed(Motion::slide(vec2(out, 0.0)), shown, |ui| self.nav_body(ui));
+        ui.transformed(Motion::slide(vec2(out, 0.0)), shown, |ui| self.nav_body(ui, false));
     }
 
-    fn nav_body(&mut self, ui: &mut Ui) {
-        self.close_floating_on_press(ui, Some("nav"));
+    /// The nav's content: down the window's side, or as the start menu (`menu`), its controls at its top and no logo
+    /// of its own (the favorites bar's is under it).
+    fn nav_body(&mut self, ui: &mut Ui, menu: bool) {
+        if !menu {
+            self.close_floating_on_press(ui, Some("nav"));
+        }
         // (A link dragged says so again below, while it's dragged; one let go of waits for the page area to take it)
         if self.panes.nav_drag.as_ref().is_some_and(|d| !d.dropped) {
             self.panes.nav_drag = None;
@@ -2689,30 +2809,41 @@ impl Shell {
         let projects = shell_view::projects(&self.app);
         // (Settings, and the project's screens while one is open, above the controls, beside and over the logo)
         let screens: &[(&str, &str, &str)] = if open.is_some() { PROJECT_LINKS } else { &[] };
-        let laid = bottom_layout(full.width(), screens.len() + 1);
-        let bottom_h = 4.0 + laid.height + 4.0 + 36.0;
+        let mut laid = bottom_layout(full.width(), screens.len() + 1);
+        // (The start menu on the right has its logo in its bottom right corner, over the bar's, the buttons mirrored)
+        if menu && self.nav_right {
+            laid = laid.mirrored(full.width());
+        }
+        let controls_h = 36.0;
+        let bottom_h = 4.0 + laid.height + 4.0 + if menu { 0.0 } else { controls_h };
         // (Its links and project picker end Web UI's padding short of its edge, so none looks cut off by it)
         // (and start as far in from the other side, so both sides match)
-        let top = Rect::from_min_max(full.min + vec2(NAV_PAD, 0.0), vec2(full.max.x - NAV_PAD, full.max.y - bottom_h));
+        let top = Rect::from_min_max(full.min + vec2(NAV_PAD, if menu { controls_h } else { 0.0 }), vec2(full.max.x - NAV_PAD, full.max.y - bottom_h));
         let mut top_ui = ui.child_ui(top, Direction::Vertical);
         let t = &mut top_ui;
         // (The logo and Settings, the home page, are at the bottom, with the project's screens)
         let home = self.page.path == "/" && matches!(self.native_page, None | Some(NativePage::Home));
-        let logo = *self.logo.get_or_insert_with(|| {
-            fabric_ui::images::decode(LOGO).ok().and_then(|image| t.ctx().load_image(image.width, image.height, image.rgba))
-        });
+        // (The start menu's is the favorites bar's, given to that bar's context, not the nav's: drawn in the menu too, as
+        // a popup opened after the bar's logo covers it where each popup is a surface of its own)
+        let logo = if menu {
+            self.bar_logo.flatten()
+        } else {
+            *self.logo.get_or_insert_with(|| fabric_ui::images::decode(LOGO).ok().and_then(|image| t.ctx().load_image(image.width, image.height, image.rgba)))
+        };
         // From the bottom up: the project picker right above the project's screens, and its pages above that, kept
         // to the bottom while they're fewer than there's room for, in the Navigation Manager's order
-        let picker_h = if projects.is_empty() { 0.0 } else { self.nav_picker_h };
+        // (The start menu's projects are picked in the favorites bar beside the logo)
+        let picker_h = if projects.is_empty() || menu { 0.0 } else { self.nav_picker_h };
         let list = Rect::from_min_max(top.min, vec2(top.max.x, (top.max.y - picker_h).max(top.min.y)));
         let picker = Rect::from_min_max(vec2(top.min.x, list.max.y), top.max);
-        if !projects.is_empty() {
+        if !projects.is_empty() && !menu {
             let mut p = t.child_ui(picker, Direction::Vertical);
             let start = p.cursor().y;
             p.add_space(2.0);
             // (An icon chosen in Settings shows here too)
             if std::mem::take(&mut self.home.icons_changed) {
                 self.project_picker.read_icons();
+                self.bar_picker.read_icons();
             }
             if let Some(project) = self.project_picker.ui(&mut p, &projects, open.as_ref().map(|o| o.path.as_str())).and_then(|at| projects.get(at)) {
                 let (name, path) = (project.name.clone(), project.path.clone());
@@ -2805,9 +2936,13 @@ impl Shell {
             if r.hovered {
                 b.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
             }
-            b.access(&r, Role::Button, "Task Proxy");
+            b.access(&r, Role::Button, if menu { "Close the start menu" } else { "Task Proxy" });
             if r.clicked() {
-                self.go("/");
+                if menu {
+                    self.start_menu = false;
+                } else {
+                    self.go("/");
+                }
             }
         }
         // Settings (named as home is now: Security Key or First Project before there are projects), then the
@@ -2837,6 +2972,32 @@ impl Shell {
             // (Dragged onto the page, it opens in a pane of its own there)
             self.nav_drag_source(&mut cell, &r, path);
         }
+        drop(b);
+        if menu {
+            // The start menu's controls, at its top: dock the nav down the window's side (on the side chosen), or close
+            let controls = Rect::from_min_size(full.min, vec2(full.width(), controls_h));
+            let theme_bg = ui.theme().header_bg;
+            ui.paint_rect(controls, theme_bg, 0.0);
+            let mut row = ui.child_ui(controls.expand(-3.0), Direction::Horizontal { wrap: false });
+            row.add_space((controls.width() - 3.0 * 30.0 - 16.0).max(0.0) / 2.0);
+            let to = if self.nav_right { ("Set navigation to left", "drawer|rotate:90") } else { ("Set navigation to right", "drawer|rotate:-90") };
+            if crate::icons::button(&mut row, to.1, 30.0, to.0).clicked() {
+                self.nav_right = !self.nav_right;
+                self.save_drawer("app-drawer-nav", if self.nav_right { "right" } else { "left" }, None);
+            }
+            let (dock_icon, dock_label) = dock_toggle(false, self.nav_right, "navigation");
+            if crate::icons::button(&mut row, dock_icon, 30.0, &dock_label).clicked() {
+                self.nav_docked = true;
+                self.nav_open = true;
+                self.start_menu = false;
+                self.save_drawer("app-drawer-nav", if self.nav_right { "right" } else { "left" }, None);
+            }
+            if crate::icons::button(&mut row, "xmark", 30.0, "Close menu").clicked() {
+                self.start_menu = false;
+            }
+            return;
+        }
+        let mut b = ui.child_ui(bottom, Direction::Vertical);
         let controls = Rect::from_min_max(vec2(bottom.min.x, bottom.max.y - 36.0), bottom.max);
         let theme_bg = b.theme().header_bg;
         b.paint_rect(controls, theme_bg, 0.0);
@@ -3153,7 +3314,7 @@ mod tests {
         (app, dir)
     }
 
-    /// The header's AI Guide, beside Search while a project is open, opens its panel, which offers the guided actions
+    /// The AI Guide is a tab of Tools (no longer in the header beside Search), and offers the guided actions
     /// of the screen shown: Setup's, Services', Parts', Triggers', Runbooks', Agents' and Logs', and none elsewhere.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_ai_guide_is_a_tools_tab_with_each_screens_actions() {
@@ -3574,6 +3735,20 @@ mod tests {
         assert!(shell.borrow().page.path == "/" && matches!(shell.borrow().native_page, None | Some(NativePage::Home)));
     }
 
+    /// Each of the project's screens has an icon of its own, drawn in the same square look, and bundled with the
+    /// app (2026-12-09: Setup and Runbooks shared one, Parts and Dependencies another, and some were circles).
+    #[tokio::test]
+    async fn each_screen_in_the_nav_has_an_icon_of_its_own_in_one_look() {
+        let (app, _dir) = app();
+        let mut seen = std::collections::HashSet::new();
+        for (name, _, spec) in PROJECT_LINKS {
+            let (icon, flags) = spec.split_once('|').unwrap();
+            assert!(seen.insert(icon), "{name} shares the {icon} icon");
+            assert!(flags.starts_with("fill|bordered|theme:") && flags.ends_with("|backing"), "{name} is drawn as the others are: {spec}");
+            assert!(taskproxy::services::web_icons::icon_definition(&app, icon).await.is_ok(), "{name}'s {icon} is bundled");
+        }
+    }
+
     /// A nav link's menu asks to make a page after it, rename it, or delete it; a folder's to make a page in it or
     /// rename it.
     #[tokio::test]
@@ -3804,12 +3979,56 @@ mod tests {
         let l = layout(size, true, false, false, false);
         assert_eq!(l.page, Rect::from_min_max(vec2(NAV_W, HEADER_H), vec2(1000.0, 700.0 - FAVORITES_H)));
         assert_eq!(l.nav, Some(Rect::from_min_max(vec2(0.0, 0.0), vec2(NAV_W, 700.0))));
-        // Closing the nav gives the page its room, and the header's menu button opens it again
+        // Closing the nav gives the page its room, and the logo at the favorites bar's left opens the start menu: the
+        // nav's content in a panel of its own (the nav panel only ever shows docked), closed by a press elsewhere
+        assert!(window.query(Role::Button, "Open the start menu").is_none(), "no logo in the bar beside a docked nav");
         window.click(Role::Button, "Close navigation").step();
         assert!(!shell.borrow().nav_open);
         window.step();
-        window.click(Role::Button, "open navigation menu").step();
-        assert!(shell.borrow().nav_open);
+        assert!(window.query(Role::Button, "open navigation menu").is_none(), "no menu button in the header");
+        window.click(Role::Button, "Open the start menu").steps(2);
+        assert!(shell.borrow().start_menu && !shell.borrow().nav_open);
+        assert!(window.query(Role::Button, "First Project").is_some(), "its screens: {}", window.tree().dump());
+        window.click_at(vec2(600.0, 300.0)).steps(2);
+        assert!(!shell.borrow().start_menu, "a press on the page closes it");
+        // Its own corner has the logo too (where each popup is a surface of its own, it opens over the bar's)
+        window.click(Role::Button, "Open the start menu").steps(2);
+        let logos = window.all(Role::Button).into_iter().filter(|b| b.label == "Close the start menu").count();
+        assert_eq!(logos, 2, "the bar's logo, and the menu's own: {}", window.tree().dump());
+        window.click(Role::Button, "Close the start menu").steps(2);
+        assert!(!shell.borrow().start_menu);
+        // Docked from the menu, the nav shows down the side again, and the logo goes
+        window.click(Role::Button, "Open the start menu").steps(2);
+        window.click(Role::Button, "Dock navigation").steps(2);
+        assert!(shell.borrow().nav_open && shell.borrow().nav_docked && !shell.borrow().start_menu);
+        assert!(window.query(Role::Button, "Open the start menu").is_none());
+    }
+
+    /// With the nav hidden, the favorites bar has the logo in its corner and the project picker beside it, on the
+    /// nav's side: the left, or with the nav set to the right, the logo in the right corner and the picker left of it,
+    /// the start menu opening on that side too.
+    #[test]
+    fn the_bars_logo_and_project_picker_follow_the_navs_side() {
+        let (app, dir) = app();
+        taskproxy::shell_view::testing::remember_project(&app, "Repo", &dir.path().to_string_lossy().replace('\\', "/"));
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let size = vec2(1000.0, 700.0);
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        window.set_size(size).step();
+        assert_eq!(window.all(Role::ComboBox).into_iter().filter(|c| c.label == "Project").count(), 1, "only the nav's picker while it's docked");
+        window.click(Role::Button, "Close navigation").steps(2);
+        let in_bar = |w: &Harness<'static>| w.all(Role::ComboBox).into_iter().find(|c| c.label == "Project" && c.rect.min.y >= size.y - FAVORITES_H).map(|c| c.rect);
+        let (logo, picker) = (window.get(Role::Button, "Open the start menu").rect, in_bar(&window).expect("the picker in the bar"));
+        assert!(logo.max.x < size.x / 2.0 && picker.min.x >= logo.max.x, "logo, then the picker: {logo:?} {picker:?}");
+        // On the right
+        shell.borrow_mut().nav_right = true;
+        window.steps(2);
+        let (logo, picker) = (window.get(Role::Button, "Open the start menu").rect, in_bar(&window).expect("the picker in the bar"));
+        assert!(logo.min.x > size.x / 2.0 && picker.max.x <= logo.min.x, "the picker, then the logo: {picker:?} {logo:?}");
+        window.click(Role::Button, "Open the start menu").steps(2);
+        let close = window.get(Role::Button, "Close menu").rect;
+        assert!(close.min.x > size.x / 2.0, "the menu opens on the right: {close:?}");
     }
 
     #[test]

@@ -201,7 +201,8 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
         client
     } else {
         let mut make = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(target.trust_cert));
-        let tls = tokio_postgres::tls::MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(&mut make, &target.host).map_err(|err| err.to_string())?;
+        // (Making the connector can't fail: a host name that isn't one fails when connecting)
+        let Ok(tls) = tokio_postgres::tls::MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(&mut make, &target.host);
         let (client, connection) = config.connect_raw(stream, tls).await.map_err(|err| format!("PostgreSQL refused: {err}"))?;
         tokio::spawn(connection);
         client
@@ -458,7 +459,7 @@ pub(crate) fn sqlite(target: &Target, ask: &Ask, most: std::time::Duration) -> R
             for i in 1..=statement.parameter_count() {
                 statement.raw_bind_parameter(i, ask.params.get(i - 1).map(String::as_str))?;
             }
-            let columns: Vec<String> = statement.column_names().into_iter().map(String::from).collect();
+            let columns: Vec<String> = statement.column_names().map(String::from).collect();
             if columns.is_empty() {
                 let n = statement.raw_execute()?;
                 sets.push(ResultSet { affected: Some(n as u64), ..ResultSet::default() });

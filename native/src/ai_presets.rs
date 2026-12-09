@@ -444,17 +444,7 @@ pub fn limit_of(text: &str) -> Option<u64> {
 }
 
 /// A number with thousands separated by commas, as the web tab shows them.
-pub fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
+pub use taskproxy::common::thousands as grouped;
 
 #[cfg(test)]
 mod tests {

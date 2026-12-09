@@ -34,15 +34,16 @@ fn file(dir: &Path) -> PathBuf {
 
 /// The state saved in `dir`, or the default when there is none or it can't be read.
 pub fn load(dir: &Path) -> WindowState {
-    let Ok(text) = std::fs::read_to_string(file(dir)) else {
-        return WindowState::default();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return WindowState::default();
-    };
+    saved(dir).unwrap_or_default()
+}
+
+/// The state saved in `dir`, when there is one that can be read.
+pub fn saved(dir: &Path) -> Option<WindowState> {
+    let text = std::fs::read_to_string(file(dir)).ok()?;
+    let value = serde_json::from_str::<Value>(&text).ok()?;
     let number = |name: &str| value.get(name).and_then(Value::as_i64).map(|n| n as i32);
     let fallback = WindowState::default();
-    WindowState {
+    Some(WindowState {
         position: number("x").zip(number("y")),
         width: number("width").unwrap_or(fallback.width).max(MIN_WIDTH),
         height: number("height").unwrap_or(fallback.height).max(MIN_HEIGHT),
@@ -50,7 +51,43 @@ pub fn load(dir: &Path) -> WindowState {
             .get("maximized")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+    })
+}
+
+/// How much of a window's top edge must be on a monitor for its saved place to be kept, in pixels: enough of its
+/// title bar to see it and drag it.
+const ON_SCREEN_WIDTH: i64 = 100;
+const ON_SCREEN_HEIGHT: i64 = 40;
+
+/// A monitor's place and size, in the desktop's pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Monitor {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The place to open the window at: where it was saved, only when enough of its top edge (`ON_SCREEN_WIDTH` by
+/// `ON_SCREEN_HEIGHT`) lands on one of `monitors`, else None (the system places it). A monitor it was on may be gone
+/// since (unplugged, or another arrangement), which would open it where nobody sees it. With no monitors known it's
+/// kept, since nothing says it's off them.
+pub fn place_on(state: &WindowState, monitors: &[Monitor]) -> Option<(i32, i32)> {
+    let (x, y) = state.position?;
+    if monitors.is_empty() {
+        return Some((x, y));
     }
+    let (left, top) = (i64::from(x), i64::from(y));
+    let right = left + i64::from(state.width.max(1));
+    let bottom = top + ON_SCREEN_HEIGHT.min(i64::from(state.height.max(1)));
+    let shows = monitors.iter().any(|m| {
+        let (m_left, m_top) = (i64::from(m.x), i64::from(m.y));
+        let (m_right, m_bottom) = (m_left + i64::from(m.width), m_top + i64::from(m.height));
+        let across = right.min(m_right) - left.max(m_left);
+        let down = bottom.min(m_bottom) - top.max(m_top);
+        across >= ON_SCREEN_WIDTH.min(right - left) && down >= ON_SCREEN_HEIGHT.min(bottom - top)
+    });
+    shows.then_some((x, y))
 }
 
 /// Saves the state in `dir`.
@@ -92,6 +129,23 @@ mod tests {
         assert_eq!(load(dir.path()).position, None);
         std::fs::write(dir.path().join(FILE), "not json").unwrap();
         assert_eq!(load(dir.path()), WindowState::default());
+    }
+
+    /// A saved place is kept only when the window's top edge lands on a monitor there now: one left on a monitor
+    /// unplugged since, or mostly past every monitor's edge, is placed by the system instead.
+    #[test]
+    fn a_saved_place_is_kept_only_on_a_monitor_there_now() {
+        let at = |x, y| WindowState { position: Some((x, y)), width: 1000, height: 700, maximized: false };
+        let left = Monitor { x: -1920, y: 0, width: 1920, height: 1080 };
+        let main = Monitor { x: 0, y: 0, width: 2560, height: 1440 };
+        assert_eq!(place_on(&at(-1200, 40), &[left, main]), Some((-1200, 40)), "on the left monitor");
+        assert_eq!(place_on(&at(-1200, 40), &[main]), None, "that monitor's gone");
+        assert_eq!(place_on(&at(-850, 40), &[main]), Some((-850, 40)), "enough of it on the main one");
+        assert_eq!(place_on(&at(2500, 40), &[main]), None, "only a sliver past the right edge");
+        assert_eq!(place_on(&at(100, 1420), &[main]), None, "its title bar below the bottom");
+        assert_eq!(place_on(&at(100, -300), &[main]), None, "its title bar above the top");
+        assert_eq!(place_on(&at(100, 100), &[]), Some((100, 100)), "no monitors known: kept");
+        assert_eq!(place_on(&WindowState::default(), &[main]), None, "none saved");
     }
 
     #[test]

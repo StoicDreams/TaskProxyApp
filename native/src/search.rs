@@ -242,10 +242,18 @@ impl SearchPanel {
         });
     }
 
-    /// Every result in order: its group and its match.
-    fn flat(&self) -> Vec<(Value, Value)> {
+    /// Every result in order, as where it is: its group's place and its match's in that group (asked every frame,
+    /// so nothing is copied: a copy of each match's whole group grew with the square of the results).
+    fn flat(&self) -> Vec<(usize, usize)> {
         let Some(Ok(found)) = &self.results else { return Vec::new() };
-        found["groups"].as_array().into_iter().flatten().flat_map(|g| g["matches"].as_array().into_iter().flatten().map(move |m| (g.clone(), m.clone()))).collect()
+        found["groups"].as_array().into_iter().flatten().enumerate().flat_map(|(g, group)| (0..group["matches"].as_array().map_or(0, Vec::len)).map(move |m| (g, m))).collect()
+    }
+
+    /// Where the result at `at` (as `flat` gives it) opens.
+    fn go_at(&self, (g, m): (usize, usize)) -> Option<Go> {
+        let Some(Ok(found)) = &self.results else { return None };
+        let group = found["groups"].get(g)?;
+        go_of(group, group["matches"].get(m)?, self.choices().case_sensitive)
     }
 
     /// The panel, over the page (`area` the whole of it, the window when it's known): what was chosen to open.
@@ -358,9 +366,9 @@ impl SearchPanel {
                         self.selected = self.selected.saturating_sub(1);
                     }
                     if content.consume_plain_key(fabric_ui::Key::Enter)
-                        && let Some((g, m)) = flat.get(self.selected)
+                        && let Some(at) = flat.get(self.selected)
                     {
-                        go = go_of(g, m, self.choices().case_sensitive);
+                        go = self.go_at(*at);
                     }
                 }
                 let field = content.text_edit(&mut self.text, "Search the project");
@@ -535,6 +543,22 @@ mod tests {
         assert!(panel.borrow().open, "it stays open");
         h.press(fabric_ui::Key::Escape).step();
         assert!(!panel.borrow().open);
+    }
+
+    /// Results are listed in order by where they are, groups first to last.
+    #[test]
+    fn results_are_listed_in_order_by_where_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut panel = SearchPanel::new(app, Arc::new(|| {}));
+        panel.results = Some(Ok(json!({ "groups": [
+            { "scope": "files", "path": "a.rs", "matches": [{ "line": 1, "text": "x" }, { "line": 2, "text": "x" }] },
+            { "scope": "files", "path": "b.rs", "matches": [{ "line": 3, "text": "x" }] },
+        ] })));
+        let flat = panel.flat();
+        assert_eq!(flat, vec![(0, 0), (0, 1), (1, 0)]);
+        assert_eq!(panel.go_at(flat[2]), Some(Go::File { path: String::from("b.rs"), line: 3, ch: 0, end_ch: 0, found: Found::new("x", false) }));
+        assert_eq!(panel.go_at((5, 0)), None);
     }
 
     /// Dragged by its header and let go, it stays where it was dropped (it went back to where it was taken from).

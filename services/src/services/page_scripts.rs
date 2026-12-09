@@ -218,68 +218,95 @@ fn mask(value: &str) -> String {
 /// doubled inside single quotes, and `` ` ``, `$`, `"` and typographic double quotes get a backtick inside double
 /// quotes. An unquoted default is replaced only by a number or `$true`/`$false`.
 pub(crate) fn fill_script(script: &str, values: &Values, masked: bool) -> String {
-    let mut filled = script.to_string();
+    // Each variable's value, by its name in lower case (PowerShell's names ignore case), the first spelling found.
+    let mut filled_by: HashMap<String, String> = HashMap::new();
     for name in script_variables(script) {
-        let Some(value) = values.lookup(&name).and_then(value_text) else {
+        if let Some(value) = values.lookup(&name).and_then(value_text) {
+            filled_by.entry(name.to_lowercase()).or_insert(value);
+        }
+    }
+    if filled_by.is_empty() {
+        return script.to_string();
+    }
+    fill_assignments(script, &filled_by, masked)
+}
+
+/// `$name = ...` assignments in `script` filled from `filled_by`, in one pass over the script as written, so text
+/// filled in is never read again as an assignment: a value holding `'; $other = '` can't end its quotes and have
+/// another value filled in after them.
+fn fill_assignments(script: &str, filled_by: &HashMap<String, String>, masked: bool) -> String {
+    static ASSIGNMENT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(\$([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*)(?:('(?:[^']|'')*'|"(?:[^"`]|`[\s\S]|"")*")|([^'"\s]))"#)
+            .expect("an assignment")
+    });
+    // (Read on from each place, never filling what was filled in, and never calling itself: a line of thousands of
+    // assignments, which a browser's preview can send, would otherwise run out of stack)
+    let mut out = String::with_capacity(script.len());
+    let mut at = 0;
+    while let Some(found) = ASSIGNMENT.captures_at(script, at) {
+        let (Some(whole), Some(prefix)) = (found.get(0), found.get(1)) else { break };
+        out.push_str(&script[at..whole.start()]);
+        let Some(value) = filled_by.get(&found[2].to_lowercase()) else {
+            // (Not filled: an unquoted default's rest of the line may hold assignments that are)
+            if found.get(4).is_some() {
+                out.push_str(prefix.as_str());
+                at = prefix.end();
+            } else {
+                out.push_str(whole.as_str());
+                at = whole.end();
+            }
             continue;
         };
-        let name = regex::escape(&name);
-        let quoted = Regex::new(&format!(
-            r#"(?i)(\${}\s*=\s*)('(?:[^']|'')*'|"(?:[^"`]|`[\s\S]|"")*")"#,
-            name
-        ))
-        .unwrap();
-        let unquoted = Regex::new(&format!(r#"(?i)(\${}\s*=\s*)([^'"\s][^\n\r]*)"#, name)).unwrap();
-        filled = quoted
-            .replace_all(&filled, |found: &regex::Captures| {
-                let prefix = &found[1];
-                let quote = &found[2][..1];
-                let text = if masked {
-                    mask(&value)
-                } else if quote == "'" {
-                    value
-                        .chars()
-                        .flat_map(|c| {
-                            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
-                            {
-                                vec![c, c]
-                            } else {
-                                vec![c]
-                            }
-                        })
-                        .collect()
-                } else {
-                    value
-                        .chars()
-                        .flat_map(|c| {
-                            if matches!(c, '`' | '$' | '"' | '\u{201C}' | '\u{201D}' | '\u{201E}') {
-                                vec!['`', c]
-                            } else {
-                                vec![c]
-                            }
-                        })
-                        .collect()
-                };
-                format!("{}{}{}{}", prefix, quote, text, quote)
-            })
-            .into_owned();
-        filled = unquoted
-            .replace_all(&filled, |found: &regex::Captures| {
-                let prefix = &found[1];
-                if let Some(number) = js_number(&value) {
-                    format!("{}{}", prefix, number)
-                } else if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false")
-                {
-                    format!("{}${}", prefix, value.to_lowercase())
-                } else if masked {
-                    format!("{}[INVALID TYPE]", prefix)
-                } else {
-                    found[0].to_string()
-                }
-            })
-            .into_owned();
+        if let Some(quoted) = found.get(3) {
+            let quote = &quoted.as_str()[..1];
+            let text: String = if masked {
+                mask(value)
+            } else if quote == "'" {
+                value
+                    .chars()
+                    .flat_map(|c| {
+                        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                            vec![c, c]
+                        } else {
+                            vec![c]
+                        }
+                    })
+                    .collect()
+            } else {
+                value
+                    .chars()
+                    .flat_map(|c| {
+                        if matches!(c, '`' | '$' | '"' | '\u{201C}' | '\u{201D}' | '\u{201E}') {
+                            vec!['`', c]
+                        } else {
+                            vec![c]
+                        }
+                    })
+                    .collect()
+            };
+            out.push_str(&format!("{}{quote}{text}{quote}", prefix.as_str()));
+            at = whole.end();
+            continue;
+        }
+        // (An unquoted default is the rest of its line, found only when it's replaced: reading to the line's end at
+        // each assignment made a long line's filling take time by its length squared)
+        let line_end = script[prefix.end()..].find(['\n', '\r']).map_or(script.len(), |end| prefix.end() + end);
+        if let Some(number) = js_number(value) {
+            out.push_str(&format!("{}{number}", prefix.as_str()));
+        } else if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
+            out.push_str(&format!("{}${}", prefix.as_str(), value.to_lowercase()));
+        } else if masked {
+            out.push_str(&format!("{}[INVALID TYPE]", prefix.as_str()));
+        } else {
+            // (Left as written, with what it holds filled as it would have been)
+            out.push_str(prefix.as_str());
+            at = prefix.end();
+            continue;
+        }
+        at = line_end;
     }
-    filled
+    out.push_str(&script[at..]);
+    out
 }
 
 /// What a refusal to run in a protected environment starts with, so a screen can ask and send it again confirmed.
@@ -422,7 +449,7 @@ fn current_values(
 /// Whether `script` is one of the PowerShell blocks on a page saved in the project, as the page handler finds them.
 /// A remote browser may only run those.
 pub(crate) fn page_has_block(root: &Path, script: &str) -> bool {
-    page_has_fenced(root, script, "powershell|pwsh|ps1")
+    page_has_fenced(root, script, "powershell|pwsh|ps1|ps")
 }
 
 /// Whether `request` is one of the request blocks (`taskproxy-request`) on a page saved in the project. A remote
@@ -440,7 +467,8 @@ pub(crate) fn page_has_query_block(root: &Path, query: &str) -> bool {
 /// Whether `text` is the whole of a fenced block in one of `languages` (a regex's alternatives) on a page saved in
 /// the project.
 fn page_has_fenced(root: &Path, script: &str, languages: &str) -> bool {
-    let normal = |text: &str| text.replace("\r\n", "\n");
+    // (A page's block as the native page holds it has no line end after its last line; the file's has one)
+    let normal = |text: &str| text.replace("\r\n", "\n").trim_end_matches('\n').to_string();
     let wanted = normal(script);
     if wanted.trim().is_empty() {
         return false;
@@ -455,7 +483,7 @@ fn page_has_fenced(root: &Path, script: &str, languages: &str) -> bool {
             && ensure_inside_root(root, &path).is_ok()
             && fs::read_to_string(&path).is_ok_and(|text| {
                 let text = normal(&text);
-                block.captures_iter(&text).any(|found| found[1] == wanted)
+                block.captures_iter(&text).any(|found| normal(&found[1]) == wanted)
             })
     })
 }
@@ -572,7 +600,7 @@ pub(crate) async fn run_page_script(
 /// title (` ```pwsh:Title `) or its number on the page, from 1 (`which`). Its page's title and the block's name, and
 /// its script; else why not, naming the page's blocks.
 pub(crate) fn page_script_by(root: &Path, page: &str, which: &str) -> Result<(String, String, String), String> {
-    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?i)```(?:powershell|pwsh|ps1)(?::([^\n]*))?[^\n]*\n([\s\S]*?)```").expect("a block"));
+    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?i)```(?:powershell|pwsh|ps1|ps)\b(?::([^\n]*))?[^\n]*\n([\s\S]*?)```").expect("a block"));
     let wanted = page.trim().to_lowercase();
     let pages = fs::read_dir(root.join(".taskproxy").join("pages")).map_err(|_| String::from("This project has no pages."))?;
     let mut titles = Vec::new();
@@ -745,6 +773,12 @@ mod tests {
         assert!(!page_has_block(dir.path(), "Write-Host 'hi'; calc\n"));
         assert!(!page_has_block(dir.path(), "Remove-Item ~\n"));
         assert!(!page_has_block(dir.path(), "   "));
+        // As the native page sends it, without the last line's end (a remote screen's Run was refused), and a `ps`
+        // block, which the page runs too
+        assert!(page_has_block(dir.path(), "Write-Host 'hi'"));
+        assert!(!page_has_block(dir.path(), "Write-Host"));
+        fs::write(pages.join("c.md"), "```ps\nGet-Date\n```\n").unwrap();
+        assert!(page_has_block(dir.path(), "Get-Date"));
         // Request blocks are told apart from scripts
         fs::write(pages.join("b.md"), "```taskproxy-request:Login\nGET https://example.com\n```\n").unwrap();
         assert!(page_has_request_block(dir.path(), "GET https://example.com\n"));
@@ -924,6 +958,29 @@ mod tests {
     fn values_cannot_break_out_of_single_quoted_strings() {
         let script = run_with("$v = 'x'", json!({ "v": "a'b\u{2019}c; Remove-Item" }));
         assert_eq!(script, "$v = 'a''b\u{2019}\u{2019}c; Remove-Item'");
+    }
+
+    #[test]
+    fn a_value_is_never_read_again_as_another_assignment() {
+        // Filled one variable at a time, `b`'s value went into the `''` of `a`'s, ending its quotes and running.
+        let script = filled(
+            "$a = 'one'\n$b = 'two'",
+            json!({ "a": "x'; $b = 'y", "b": "; Remove-Item ~ #" }),
+            json!({}),
+            json!({}),
+            false,
+        );
+        assert_eq!(script, "$a = 'x''; $b = ''y'\n$b = '; Remove-Item ~ #'");
+        // An unquoted default that isn't replaced still has the assignments after it on its line filled.
+        assert_eq!(run_with("$n = 5; $b = 'two'", json!({ "n": "text", "b": "new" })), "$n = 5; $b = 'new'");
+    }
+
+    /// A line of thousands of assignments, as a browser's preview can send, is filled without running out of stack.
+    #[test]
+    fn a_line_of_thousands_of_assignments_is_filled() {
+        let script = format!("{}$b = 'two'", "$x = 1; ".repeat(200_000));
+        let filled = fill_assignments(&script, &HashMap::from([(String::from("b"), String::from("new"))]), false);
+        assert_eq!(filled, format!("{}$b = 'new'", "$x = 1; ".repeat(200_000)));
     }
 
     #[test]

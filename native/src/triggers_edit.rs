@@ -1,8 +1,8 @@
 //! The Triggers page's dialog for adding or editing a trigger (a child of `triggers.rs`), made of choices: what it
-//! runs (a script of the project picked from its `.ps1` files, an agent of the project, or a command typed), and
-//! when (a time each day or an interval chosen from lists, files chosen from the project's folders with a pattern
-//! typed only to narrow them, git events, log searches from the project's saved reports, pipelines, new tickets, the
-//! project opening). Saved with `triggers_save`, as `.taskproxy/triggers.json` the team shares.
+//! runs (a script of the project picked from its `.ps1` files, an agent of the project, a command typed, one of
+//! this computer's favorite scripts, or a page's script block, set from that block's Trigger button), and when (a time each day or an interval chosen from lists, files chosen from the
+//! project's folders with a pattern typed only to narrow them, git events, log searches from the project's saved
+//! reports, pipelines, new tickets, the project opening, Task Proxy opening). Saved with `triggers_save`, as `.taskproxy/triggers.json` the team shares.
 
 use super::{Incoming, TriggersPage};
 use crate::pickers::{PathPicker, choose, log_searches, pattern_ui, schedule_ui, script_ui};
@@ -11,8 +11,34 @@ use crate::layout::DialogForm;
 use serde_json::{Value, json};
 use taskproxy::services::triggers::{Schedule, Trigger};
 
-/// What a trigger runs, as the dialog offers it.
-pub const DOES: [&str; 3] = ["A script of the project", "An agent", "A command"];
+/// What a trigger runs, as the dialog offers it (the last only for a trigger set up from a page's script block).
+pub const DOES: [&str; 5] = ["A script of the project", "An agent", "A command", "A favorite script", "A page's script"];
+
+/// Which of `DOES` runs one of this computer's favorite scripts.
+const FAVORITE: usize = 3;
+
+/// Which of `DOES` runs a script block on one of the project's pages.
+const PAGE: usize = 4;
+
+/// The favorites a trigger can run, from this computer's (`app-favorite-scripts`): (id, as shown), each named, and by
+/// its project's folder when that isn't the project open (`open`).
+pub fn favorite_choices(list: &Value, open: &str) -> Vec<(String, String)> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let id = f["id"].as_str().filter(|id| !id.is_empty())?.to_string();
+            let name = f["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(String::from).or_else(|| f["source"]["path"].as_str().map(String::from)).unwrap_or_else(|| format!("Favorite {id}"));
+            let project = f["project"].as_str().unwrap_or_default();
+            let shown = if project.is_empty() || crate::favorites::normalize(project) == crate::favorites::normalize(open) {
+                name
+            } else {
+                format!("{name} ({})", project.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(project))
+            };
+            Some((id, shown))
+        })
+        .collect()
+}
 
 /// The pipeline choices, as kept and as shown.
 const PIPELINES: [(&str, &str); 4] = [("", "No"), ("failed", "Failing"), ("passed", "Passing"), ("any", "Finishing either way")];
@@ -22,6 +48,8 @@ const PIPELINES: [(&str, &str); 4] = [("", "No"), ("failed", "Failing"), ("passe
 pub struct Editing {
     /// Which trigger it replaces; None for a new one.
     pub at: Option<usize>,
+    /// The trigger as it was when opened (None for a new one): what Delete finds again in the list.
+    pub was: Option<Trigger>,
     pub trigger: Trigger,
     /// What it runs: an index of `DOES`.
     pub does: usize,
@@ -31,12 +59,19 @@ pub struct Editing {
     pub weekdays: bool,
     /// New tickets it runs for: none (0), every one (1), those matching a search (2).
     pub tickets: usize,
+    /// Whether it's on here, on this computer (a trigger runs only where it is): on for a new one, since it's being
+    /// made here (2026-12-09: one made from a script's bolt was never turned on, so it never ran).
+    pub on_here: bool,
 }
 
 impl Editing {
     /// The dialog on `trigger`, at `at` in the list (None: a new one).
     pub fn of(at: Option<usize>, trigger: &Trigger) -> Editing {
-        let does = if !trigger.agent.is_empty() {
+        let does = if !trigger.favorite.is_empty() {
+            FAVORITE
+        } else if trigger.page.is_some() {
+            PAGE
+        } else if !trigger.agent.is_empty() {
             1
         } else if trigger.run.is_empty() || trigger.run.trim().to_lowercase().ends_with(".ps1") {
             0
@@ -49,18 +84,35 @@ impl Editing {
             "*" => 1,
             _ => 2,
         };
-        Editing { at, trigger: trigger.clone(), does, time: schedule.at, every: schedule.every.map(|e| e.to_string()).unwrap_or_default(), weekdays: schedule.weekdays, tickets }
+        Editing { at, was: at.map(|_| trigger.clone()), trigger: trigger.clone(), does, time: schedule.at, every: schedule.every.map(|e| e.to_string()).unwrap_or_default(), weekdays: schedule.weekdays, tickets, on_here: at.is_none() }
     }
 
     /// The trigger saved: what it runs as chosen (the others cleared), its schedule when one's chosen.
     pub fn trigger(&self) -> Trigger {
         let mut t = self.trigger.clone();
         t.name = t.name.trim().to_string();
-        if self.does == 1 {
-            t.run.clear();
-        } else {
-            t.agent.clear();
-            t.run = t.run.trim().to_string();
+        match self.does {
+            1 => {
+                t.run.clear();
+                t.favorite.clear();
+                t.page = None;
+            }
+            FAVORITE => {
+                t.run.clear();
+                t.agent.clear();
+                t.page = None;
+            }
+            PAGE if t.page.is_some() => {
+                t.run.clear();
+                t.agent.clear();
+                t.favorite.clear();
+            }
+            _ => {
+                t.agent.clear();
+                t.favorite.clear();
+                t.page = None;
+                t.run = t.run.trim().to_string();
+            }
         }
         let every = self.every.trim().parse::<u32>().ok().filter(|n| *n > 0);
         t.schedule = (!self.time.is_empty() || every.is_some()).then(|| Schedule { at: self.time.clone(), every, weekdays: self.weekdays });
@@ -82,12 +134,33 @@ impl Editing {
     }
 }
 
+/// The open project's triggers turned on here, on this computer.
+pub fn on_here(app: &taskproxy::app::AppCtx) -> Vec<String> {
+    taskproxy::shell_view::project_value(app, taskproxy::services::triggers::ON_KEY).and_then(|(_, v)| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
 /// An id for a new trigger named `name`, not one of `taken`.
 pub fn id_for(name: &str, taken: &[Trigger]) -> String {
-    let base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let base = base.trim_matches('-').to_string();
-    let base = if base.is_empty() { String::from("trigger") } else { base };
-    (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|id| !taken.iter().any(|t| t.id == *id)).unwrap_or(base)
+    crate::pickers::unique_id(name, "trigger", |id| taken.iter().any(|t| t.id == id))
+}
+
+/// The triggers with `t` saved: in the place of the one it edits (`at` when it was opened), found by its id, since the
+/// list may have changed meanwhile (a pull, or another screen), else added; a new one given an id first.
+pub fn placed(triggers: &[Trigger], at: Option<usize>, mut t: Trigger) -> Vec<Trigger> {
+    let mut next = triggers.to_vec();
+    let place = match at {
+        Some(_) if !t.id.is_empty() => next.iter().position(|old| old.id == t.id),
+        Some(at) => Some(at).filter(|at| *at < next.len()),
+        None => None,
+    };
+    if t.id.is_empty() {
+        t.id = id_for(&t.name, triggers);
+    }
+    match place {
+        Some(at) => next[at] = t,
+        None => next.push(t),
+    }
+    next
 }
 
 /// What the dialog chooses from: the project's scripts and folders, and its agents and saved log searches once read.
@@ -98,19 +171,26 @@ pub struct Form {
     /// The project's agents: (id, name).
     pub(super) agents: Option<Vec<(String, String)>>,
     pub(super) searches: Option<Vec<String>>,
+    /// This computer's favorite scripts, read as the dialog opened: (id, as shown).
+    favorites: Vec<(String, String)>,
 }
 
 impl TriggersPage {
     /// Opens the dialog on `trigger` (at `at`; None for a new one), asking for the agents and saved log searches it
     /// offers.
     pub(super) fn open_editor(&mut self, at: Option<usize>, trigger: &Trigger) {
-        self.editing = Some(Editing::of(at, trigger));
+        let mut editing = Editing::of(at, trigger);
+        if at.is_some() {
+            editing.on_here = on_here(&self.app).contains(&trigger.id);
+        }
+        self.editing = Some(editing);
         self.form = Some(Form {
             script: PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]),
             files: PathPicker::new(self.app.clone(), self.wake.clone()),
             changed: PathPicker::new(self.app.clone(), self.wake.clone()),
             agents: None,
             searches: None,
+            favorites: favorite_choices(&taskproxy::shell_view::app_value(&self.app, taskproxy::services::triggers::FAVORITES_KEY), &taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default()),
         });
         self.call("agents_list", json!({}), |r| {
             let listed = r.unwrap_or(Value::Null);
@@ -133,8 +213,11 @@ impl TriggersPage {
             .hint(ready.as_ref().err().map(String::as_str))
             .show(ui, &mut open, |ui| {
                 crate::widgets::text_field(ui, "Name", &mut e.trigger.name, "Install packages", false);
+                ui.checkbox(&mut e.on_here, "On here: it runs on this computer");
                 crate::layout::section(ui, "What it runs", None, |_| {});
-                ui.segmented(&mut e.does, &DOES);
+                // (A page's script only for a trigger set up from its block: it keeps the block while another is chosen)
+                let offered = if e.trigger.page.is_some() { DOES.len() } else { PAGE };
+                ui.segmented(&mut e.does, &DOES[..offered]);
                 match e.does {
                     0 => {
                         if script_ui(ui, &mut form.script, "Find a script", &mut e.trigger.run) && e.trigger.name.trim().is_empty() {
@@ -160,6 +243,32 @@ impl TriggersPage {
                             }
                         }
                     },
+                    FAVORITE if form.favorites.is_empty() => {
+                        ui.small("There are no favorite scripts yet: add one in Tools' Favorites.");
+                    }
+                    FAVORITE => {
+                        let names: Vec<&str> = form.favorites.iter().map(|(_, n)| n.as_str()).collect();
+                        let mut at = form.favorites.iter().position(|(id, _)| *id == e.trigger.favorite).unwrap_or(usize::MAX);
+                        let mut chosen = at == usize::MAX;
+                        if chosen {
+                            at = 0;
+                        }
+                        chosen |= ui.combo("Favorite", &mut at, &names).changed();
+                        // (Named after the favorite chosen, while it has no name of its own)
+                        if chosen {
+                            e.trigger.favorite = form.favorites[at].0.clone();
+                            if e.trigger.name.trim().is_empty() {
+                                e.trigger.name = form.favorites[at].1.clone();
+                            }
+                        }
+                        ui.small("It runs as the favorites bar runs it, with its parameters, in the project it came from.");
+                    }
+                    PAGE if e.trigger.page.is_some() => {
+                        let block = e.trigger.page.clone().unwrap_or_default();
+                        let named = if block.label.trim().is_empty() { format!("script {} of its page", block.index + 1) } else { format!("“{}”", block.label.trim()) };
+                        ui.wrapped_label(&format!("Runs the page's script {named}, as its Run button runs it: filled with the page's values, then the project's and the global ones, in this project."));
+                        ui.small("Choose another page's script with the Trigger button beside its Run button.");
+                    }
                     _ => {
                         crate::widgets::text_field(ui, "Command", &mut e.trigger.run, "npm ci", false);
                     }
@@ -169,7 +278,11 @@ impl TriggersPage {
                     schedule_ui(ui, &mut e.time, &mut e.every);
                     ui.checkbox(&mut e.weekdays, "Weekdays only");
                 });
-                ui.checkbox(&mut e.trigger.open, "When the project opens");
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut e.trigger.open, "When the project opens");
+                    let r = ui.checkbox(&mut e.trigger.app_open, "When Task Proxy opens");
+                    ui.tooltip(&r, "Once each time Task Proxy starts, whichever project is open, in this project.");
+                });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("After a");
                     for event in ["pull", "checkout", "commit"] {
@@ -211,21 +324,18 @@ impl TriggersPage {
             });
         // Delete: the dialog closes, and it's asked first
         if answer.danger {
-            self.confirm_delete = e.at;
+            self.confirm_delete = e.was.clone();
             return;
         }
         let save = answer.pressed == Some(0) && taskproxy::services::triggers::check(&e.trigger()).is_ok();
         if save {
-            let mut next = triggers.to_vec();
-            let mut t = e.trigger();
-            if t.id.is_empty() {
-                t.id = id_for(&t.name, triggers);
-            }
-            match e.at {
-                Some(at) if at < next.len() => next[at] = t,
-                _ => next.push(t),
-            }
+            let next = placed(triggers, e.at, e.trigger());
+            // (A new one is given its id as it's placed, last)
+            let id = if e.trigger.id.is_empty() { next.last().map(|t| t.id.clone()).unwrap_or_default() } else { e.trigger.id.clone() };
             self.save(next);
+            if !id.is_empty() && on_here(&self.app).contains(&id) != e.on_here {
+                self.switch(&id, e.on_here);
+            }
         }
         if open && answer.stays_open() && !save {
             self.editing = Some(e);
@@ -235,15 +345,12 @@ impl TriggersPage {
 
     /// Asks before deleting the trigger asked to be (from its Edit dialog).
     pub(super) fn delete_ui(&mut self, ui: &mut Ui, triggers: &[Trigger]) {
-        let Some(at) = self.confirm_delete else { return };
+        let Some(was) = self.confirm_delete.clone() else { return };
         let mut open = true;
-        let name = triggers.get(at).map(|t| t.name.clone()).unwrap_or_default();
+        let name = edited_at(triggers, Some(&was)).map_or(was.name.clone(), |at| triggers[at].name.clone());
         if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Trigger", &format!("Delete {name} from the project's triggers? What it runs is left as it is."), "Delete", "Cancel") {
-            if yes {
-                let mut next = triggers.to_vec();
-                if at < next.len() {
-                    next.remove(at);
-                }
+            // (Gone meanwhile: nothing to delete)
+            if let Some(next) = without(triggers, &was).filter(|_| yes) {
                 self.save(next);
             }
             self.confirm_delete = None;
@@ -253,9 +360,37 @@ impl TriggersPage {
     }
 }
 
+/// Where `was` (the trigger a dialog opened on) is in `triggers` now, found by its id, since the list may have
+/// changed meanwhile.
+fn edited_at(triggers: &[Trigger], was: Option<&Trigger>) -> Option<usize> {
+    crate::pickers::edited_at(triggers, was, |t| t.id.as_str())
+}
+
+/// The triggers without `was`, found again by its id; None when it's gone meanwhile, so nothing else is deleted.
+pub(super) fn without(triggers: &[Trigger], was: &Trigger) -> Option<Vec<Trigger>> {
+    let at = edited_at(triggers, Some(was))?;
+    let mut next = triggers.to_vec();
+    next.remove(at);
+    Some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Delete removed whichever trigger was at the place the dialog had opened on, though a pull had moved the list
+    /// meanwhile; one gone meanwhile deleted nothing.
+    #[test]
+    fn delete_removes_the_trigger_asked_about_though_the_list_changed_meanwhile() {
+        let named = |id: &str, name: &str| Trigger { id: id.into(), name: name.into(), run: String::from("a.ps1"), ..Default::default() };
+        let was = named("deps", "Packages");
+        assert_eq!(Editing::of(Some(0), &was).was.as_ref(), Some(&was));
+        assert_eq!(Editing::of(None, &was).was, None);
+        let now = vec![named("lint", "Lint"), was.clone()];
+        let left = without(&now, &was).unwrap();
+        assert_eq!(left.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["lint"]);
+        assert_eq!(without(&[named("lint", "Lint")], &was), None, "gone meanwhile: nothing deleted");
+    }
 
     #[test]
     fn the_dialog_reads_a_trigger_and_makes_it_again() {
@@ -269,5 +404,58 @@ mod tests {
         let made = agent.trigger();
         assert_eq!((made.run.as_str(), made.changed.as_str(), made.schedule.and_then(|s| s.every)), ("", "", Some(30)));
         assert_eq!(id_for("Install packages", &[Trigger { id: String::from("install-packages"), ..Default::default() }]), "install-packages-2");
+    }
+
+    /// A favorite script to run is read back as one, with Task Proxy opening, and what else it ran is cleared;
+    /// favorites are offered by name, another project's with its folder's name.
+    #[test]
+    fn a_favorite_trigger_is_read_and_made_again() {
+        let t = Trigger { id: String::from("serve"), name: String::from("Serve"), favorite: String::from("fav-serve"), app_open: true, ..Default::default() };
+        let e = Editing::of(Some(0), &t);
+        assert_eq!(e.does, FAVORITE);
+        assert_eq!(e.trigger(), t);
+        let switched = Editing { does: 0, trigger: Trigger { run: String::from("a.ps1"), ..t.clone() }, ..e.clone() };
+        assert_eq!((switched.trigger().favorite.as_str(), switched.trigger().run.as_str()), ("", "a.ps1"));
+        let list = json!([
+            { "id": "a", "name": "Serve", "project": "/work/site" },
+            { "id": "b", "name": " ", "project": "/work/api/", "source": { "kind": "file", "path": "scripts/Up.ps1" } },
+            { "id": "c", "project": "/work/site" },
+            { "name": "No id" },
+        ]);
+        assert_eq!(favorite_choices(&list, "/work/site"), vec![(String::from("a"), String::from("Serve")), (String::from("b"), String::from("scripts/Up.ps1 (api)")), (String::from("c"), String::from("Favorite c"))]);
+    }
+
+    /// A page's script block to run is read back as one, keeping the block while another kind is chosen and clearing
+    /// it once another is saved; it's offered only for a trigger that has a block.
+    #[test]
+    fn a_page_block_trigger_is_read_and_made_again() {
+        let block = taskproxy::services::triggers::PageScript { page: String::from("dev"), index: 1, text: String::from("Write-Host hi\n"), count: Some(2), label: String::from("Say hi") };
+        let t = Trigger { id: String::from("hi"), name: String::from("Say hi"), page: Some(block.clone()), open: true, ..Default::default() };
+        let e = Editing::of(None, &t);
+        assert_eq!(e.does, PAGE);
+        assert_eq!(e.trigger(), t);
+        let command = Editing { does: 2, trigger: Trigger { run: String::from("npm ci"), ..t.clone() }, ..e.clone() };
+        assert_eq!((command.trigger().page, command.trigger().run.as_str()), (None, "npm ci"));
+        assert_eq!(command.trigger.page.as_ref(), Some(&block), "kept while the dialog is open");
+        let back = Editing { does: PAGE, ..command };
+        assert_eq!((back.trigger().page, back.trigger().run.as_str()), (Some(block), ""));
+        // Without a block, the page's choice isn't one: a command
+        assert_eq!(Editing { does: PAGE, trigger: Trigger { run: String::from("npm ci"), ..Default::default() }, ..Default::default() }.trigger().run, "npm ci");
+    }
+
+    /// A trigger edited replaces itself, found by its id, even when the list changed while its dialog was open: it
+    /// replaced whichever trigger was at the place it had then.
+    #[test]
+    fn an_edited_trigger_replaces_itself_though_the_list_changed_meanwhile() {
+        let named = |id: &str, name: &str| Trigger { id: id.into(), name: name.into(), run: String::from("a.ps1"), ..Default::default() };
+        // Opened on "deps" at 1; a pull put "lint" first since
+        let now = vec![named("lint", "Lint"), named("build", "Build"), named("deps", "Packages")];
+        let saved = placed(&now, Some(1), named("deps", "Install packages"));
+        let names: Vec<&str> = saved.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Lint", "Build", "Install packages"]);
+        // Removed meanwhile: kept as a new one; a new one gets an id
+        assert_eq!(placed(&now[..2], Some(1), named("deps", "Packages")).len(), 3);
+        let added = placed(&now, None, named("", "Build"));
+        assert_eq!((added.len(), added[3].id.as_str()), (4, "build-2"));
     }
 }

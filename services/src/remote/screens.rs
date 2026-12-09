@@ -46,6 +46,28 @@ pub trait Screens: Send + Sync + 'static {
 pub(crate) struct RemoteScreens {
     runner: Mutex<Option<Arc<dyn Screens>>>,
     owners: Mutex<HashMap<u64, String>>,
+    /// The screens each browser is opening now, not yet in `owners`: counted with them, so requests sent together
+    /// can't open more than `MOST_SCREENS` between them. Locked after `owners`.
+    opening: Mutex<HashMap<String, usize>>,
+}
+
+/// A screen being opened for a browser, counted in `RemoteScreens::opening` until dropped.
+struct Opening<'a> {
+    screens: &'a RemoteScreens,
+    key: String,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut opening) = self.screens.opening.lock()
+            && let Some(count) = opening.get_mut(&self.key)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                opening.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Gives the app what runs remote screens. Without one (as in the services' tests) a browser can't open any.
@@ -137,6 +159,17 @@ pub(crate) fn close_browser(app: &AppCtx, key: &str) {
     }
 }
 
+/// Ends every browser's screens, as when Remote Connections turns off.
+pub(crate) fn close_all(app: &AppCtx) {
+    let Some(screens) = app.try_state::<RemoteScreens>() else { return };
+    let ids: Vec<u64> = screens.owners.lock().map(|mut owners| owners.drain().map(|(id, _)| id).collect()).unwrap_or_default();
+    if let Ok(runner) = runner(app) {
+        for id in ids {
+            runner.close(id);
+        }
+    }
+}
+
 /// The screen `id`, when the browser asking owns it.
 fn owned(app: &AppCtx, caller: &Caller, id: u64) -> Result<Arc<dyn Screens>, String> {
     let owns = app
@@ -154,17 +187,40 @@ fn caller_of(from: &crate::commands::Sender) -> Result<&Caller, String> {
     from.browser().ok_or_else(|| String::from("Only for remote browsers."))
 }
 
+/// The most screens one browser may have open here at once: each is a window's work on a thread of its own, so a
+/// browser can't fill this computer's memory by opening them.
+pub(crate) const MOST_SCREENS: usize = 8;
+
 pub(crate) fn open(app: &AppCtx, from: &crate::commands::Sender, width: f32, height: f32, pixels_per_point: f32) -> Result<Value, String> {
     let caller = caller_of(from)?;
     let fine = |v: f32, most: f32| v.is_finite() && v > 0.0 && v <= most;
     if !fine(width, 16_384.0) || !fine(height, 16_384.0) || !fine(pixels_per_point, 8.0) {
         return Err(String::from("A screen's size must be a positive number of points."));
     }
+    let screens = app.state::<RemoteScreens>();
+    let opening = {
+        let owners = screens.owners.lock().map_err(|_| String::from("The screens are unavailable."))?;
+        let mut opening = screens.opening.lock().map_err(|_| String::from("The screens are unavailable."))?;
+        let open_now = owners.values().filter(|owner| **owner == caller.key).count() + opening.get(&caller.key).copied().unwrap_or(0);
+        if open_now >= MOST_SCREENS {
+            return Err(format!("This browser has {} screens open on this computer already: close one first.", MOST_SCREENS));
+        }
+        *opening.entry(caller.key.clone()).or_default() += 1;
+        Opening { screens, key: caller.key.clone() }
+    };
     let runner = runner(app)?;
     let id = runner.open(app.for_browser(&caller.key), [width, height], pixels_per_point)?;
-    if let Ok(mut owners) = app.state::<RemoteScreens>().owners.lock() {
-        owners.insert(id, caller.key.clone());
+    match screens.owners.lock() {
+        Ok(mut owners) => {
+            owners.insert(id, caller.key.clone());
+        }
+        // (Not kept, nothing could close it: end it now)
+        Err(_) => {
+            runner.close(id);
+            return Err(String::from("The screens are unavailable."));
+        }
     }
+    drop(opening);
     Ok(serde_json::json!({ "id": id, "frames": runner.frame_version() }))
 }
 
@@ -289,6 +345,77 @@ mod tests {
         fn frame_version(&self) -> u8 {
             3
         }
+    }
+
+    /// Screens that number what's opened, running `while_opening` (once) inside the next open.
+    #[derive(Default)]
+    struct Numbered {
+        next: std::sync::atomic::AtomicU64,
+        while_opening: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Screens for Numbered {
+        fn open(&self, _app: AppCtx, _size: [f32; 2], _ppp: f32) -> Result<u64, String> {
+            // (Taken out before it runs: it opens again, which would wait on this lock forever)
+            let during = self.while_opening.lock().unwrap().take();
+            if let Some(during) = during {
+                during();
+            }
+            Ok(self.next.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+        fn input(&self, _id: u64, _input: Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn frame(&self, _id: u64, since: u64) -> BoxFuture<'_, Result<ScreenFrame, String>> {
+            Box::pin(async move { Ok(ScreenFrame { seq: since, frame: None, asks: Vec::new() }) })
+        }
+        fn close(&self, _id: u64) {}
+        fn frame_version(&self) -> u8 {
+            3
+        }
+    }
+
+    /// A browser can't open screens without end (each is a thread here): past the most, it's refused until it closes
+    /// one, and another browser's count is its own.
+    #[test]
+    fn a_browser_opens_at_most_so_many_screens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = approved(dir.path(), super::super::browsers::Level::View);
+        app.state::<super::super::Remote>().store.lock().unwrap().approve("tablet", "Safari on iPad", 1);
+        serve(&app, Arc::new(Numbered::default()));
+        let phone = crate::commands::Sender::Browser(approved_caller(&app, "phone").unwrap());
+        let tablet = crate::commands::Sender::Browser(approved_caller(&app, "tablet").unwrap());
+        let ids: Vec<u64> = (0..MOST_SCREENS).map(|_| open(&app, &phone, 800.0, 600.0, 1.0).unwrap()["id"].as_u64().unwrap()).collect();
+        assert!(open(&app, &phone, 800.0, 600.0, 1.0).unwrap_err().contains("close one first"));
+        assert!(open(&app, &tablet, 800.0, 600.0, 1.0).is_ok(), "another browser's are counted apart");
+        close(&app, &phone, ids[0]).unwrap();
+        assert!(open(&app, &phone, 800.0, 600.0, 1.0).is_ok());
+    }
+
+    /// A screen still opening counts toward the most: a request sent while the last allowed one opens is refused,
+    /// rather than both seeing room for one more.
+    #[test]
+    fn a_screen_still_opening_counts_toward_the_most() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = approved(dir.path(), super::super::browsers::Level::View);
+        let screens = Arc::new(Numbered::default());
+        serve(&app, screens.clone());
+        let phone = crate::commands::Sender::Browser(approved_caller(&app, "phone").unwrap());
+        for _ in 1..MOST_SCREENS {
+            open(&app, &phone, 800.0, 600.0, 1.0).unwrap();
+        }
+        let during = Arc::new(Mutex::new(None));
+        {
+            let (app, phone, during) = (app.clone(), phone.clone(), during.clone());
+            *screens.while_opening.lock().unwrap() = Some(Box::new(move || {
+                *during.lock().unwrap() = Some(open(&app, &phone, 800.0, 600.0, 1.0));
+            }));
+        }
+        assert!(open(&app, &phone, 800.0, 600.0, 1.0).is_ok(), "the last allowed");
+        let during = during.lock().unwrap().take().expect("asked while the last opened");
+        assert!(during.unwrap_err().contains("close one first"));
+        assert_eq!(app.state::<RemoteScreens>().owners.lock().unwrap().len(), MOST_SCREENS);
+        assert!(app.state::<RemoteScreens>().opening.lock().unwrap().is_empty(), "nothing left opening");
     }
 
     #[test]

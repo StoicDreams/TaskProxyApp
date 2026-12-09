@@ -306,12 +306,19 @@ impl Git {
                 if Some(&repo) == self.repo.as_ref()
                     && self.tabs.ignore_file.as_deref() == Some(file.as_str())
                 {
-                    let text = result
-                        .ok()
-                        .and_then(|t| t.as_str().map(String::from))
-                        .unwrap_or_default();
-                    self.tabs.ignore_text = text.clone();
-                    self.tabs.ignore_saved = Some(text);
+                    match result.map(|t| t.as_str().map(String::from)) {
+                        Ok(Some(text)) => {
+                            self.tabs.ignore_text = text.clone();
+                            self.tabs.ignore_saved = Some(text);
+                        }
+                        // (Unread, it isn't shown as empty: saving then would write over what it holds)
+                        failed => {
+                            self.tabs.ignore_text.clear();
+                            self.tabs.ignore_saved = None;
+                            let why = failed.err().unwrap_or_else(|| format!("{file} couldn't be read."));
+                            self.say(Tab::Ignore, why, Variant::Error);
+                        }
+                    }
                 }
             }
             Incoming::Checked { path, result } => {
@@ -1226,9 +1233,11 @@ impl Git {
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn(async move {
             let contents = taskproxy::services::page_format::write(&page);
-            let saved = match taskproxy::commands::Args::new(json!({ "filePath": file, "contents": contents })) {
-                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_page_file", args).await.map(|_| ()),
-                Err(err) => Err(err),
+            // (Only into the project it was asked in: one opened meanwhile never gets it)
+            let saved = match (crate::page_manage::require_open(&app, &project.id), taskproxy::commands::Args::new(json!({ "filePath": file, "contents": contents }))) {
+                (Err(_), _) => Err(String::from("another project was opened first.")),
+                (Ok(()), Ok(args)) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_page_file", args).await.map(|_| ()),
+                (Ok(()), Err(err)) => Err(err),
             };
             let said = match saved {
                 Err(err) => (format!("The review couldn't be saved: {err}"), Variant::Error),
@@ -1236,7 +1245,7 @@ impl Git {
                     None => (format!("The review was saved as {file}, but another project was opened before it was added to the navigation."), Variant::Warning),
                     Some(open) => {
                         let nav = git_model::with_review(&open.navigation, &page.title, &id);
-                        match taskproxy::shell_view::save_navigation(&app, &nav).await {
+                        match crate::page_manage::save_navigation_in(&app, &project.id, crate::page_manage::Navigation::Links(nav)).await {
                             Ok(_) => (format!("Saved the review as {}, under {}.", page.title, git_model::REVIEWS_FOLDER), Variant::Success),
                             Err(err) => (format!("The review couldn't be added to the navigation: {err} The page itself was saved as {file}."), Variant::Error),
                         }
@@ -1588,6 +1597,23 @@ fn review_heading(report: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A .gitignore that couldn't be read (too large to edit here) says so, and can't be saved over as if empty.
+    #[test]
+    fn a_gitignore_that_couldnt_be_read_is_never_saved_over_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut git = Git::new(app, std::sync::Arc::new(|| {}));
+        git.repo = Some(String::new());
+        git.tabs.ignore_file = Some(String::from(".gitignore"));
+        let err = String::from(".gitignore is too large to edit here.");
+        git.receive_tab(Incoming::IgnoreText { repo: String::new(), file: String::from(".gitignore"), result: Err(err.clone()) });
+        assert_eq!(git.tabs.ignore_saved, None, "nothing read, so nothing to save over");
+        assert_eq!(git.tabs.said.as_ref().map(|(_, text, _)| text.clone()), Some(err));
+        // Typing in it doesn't make it saveable
+        git.tabs.ignore_text = String::from("target/");
+        assert!(!git.tabs.ignore_saved.as_ref().is_some_and(|saved| *saved != git.tabs.ignore_text));
+    }
 
     #[test]
     fn tokens_hosts_and_checks_read_as_the_web_one_says_them() {

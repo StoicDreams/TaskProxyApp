@@ -32,6 +32,9 @@ enum Incoming {
 pub struct Editing {
     /// Which server it replaces; None for a new one.
     pub at: Option<usize>,
+    /// The server as the dialog opened on it (None for a new one): it's found again by its id, or as it was, since
+    /// the list may have changed meanwhile.
+    pub was: Option<Server>,
     pub server: Server,
     /// A port other than SSH's own, as typed (only when `other_port`).
     pub port: String,
@@ -45,7 +48,7 @@ pub struct Editing {
 impl Editing {
     /// The dialog on `server`, at `at` in the list (None: a new one).
     pub fn of(at: Option<usize>, server: &Server) -> Editing {
-        Editing { at, server: server.clone(), port: server.port.map(|p| p.to_string()).unwrap_or_default(), other_port: server.port.is_some_and(|p| p != 22), commands: server.actions.clone(), error: None }
+        Editing { at, was: at.map(|_| server.clone()), server: server.clone(), port: server.port.map(|p| p.to_string()).unwrap_or_default(), other_port: server.port.is_some_and(|p| p != 22), commands: server.actions.clone(), error: None }
     }
 
     /// The port typed, when one is: None when it's SSH's own; Err when it isn't a port.
@@ -55,6 +58,16 @@ impl Editing {
             return Ok(None);
         }
         typed.parse::<u16>().ok().filter(|p| *p > 0).map(Some).ok_or(())
+    }
+
+    /// `servers` with this one saved: in the place of the one it edits, wherever that is now, else added; a new one
+    /// given an id first.
+    pub fn saved_in(&self, servers: &Servers) -> Servers {
+        let mut server = self.server();
+        if server.id.is_empty() {
+            server.id = id_for(&server.name, servers);
+        }
+        Servers { servers: crate::pickers::put(&servers.servers, edited_at(servers, self.was.as_ref()), server) }
     }
 
     /// The server saved: trimmed, its commands those with a command (a command without a name named by it).
@@ -72,6 +85,11 @@ impl Editing {
             .collect();
         server
     }
+}
+
+/// Where `was` (a server an Edit dialog opened on) is in `servers` now.
+fn edited_at(servers: &Servers, was: Option<&Server>) -> Option<usize> {
+    crate::pickers::edited_at(&servers.servers, was, |s| s.id.as_str())
 }
 
 /// What the dialog offers: hosts and users the project names, and a key file picker.
@@ -123,7 +141,8 @@ pub struct ServersPage {
     /// The server edited in the dialog.
     pub editing: Option<Editing>,
     form: Option<Form>,
-    confirm_delete: Option<usize>,
+    /// The server asked to be deleted, as its dialog had it (found again by its id).
+    confirm_delete: Option<Server>,
     pub note: Option<(String, &'static str)>,
     /// A command started, for the shell to show in Terminals.
     pub started: Option<String>,
@@ -133,10 +152,7 @@ pub struct ServersPage {
 
 /// An id for a new server named `name`, not one the project has.
 fn id_for(name: &str, servers: &Servers) -> String {
-    let base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let base = base.trim_matches('-').to_string();
-    let base = if base.is_empty() { String::from("server") } else { base };
-    (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|id| !servers.servers.iter().any(|s| s.id == *id)).unwrap_or(base)
+    crate::pickers::unique_id(name, "server", |id| servers.servers.iter().any(|s| s.id == id))
 }
 
 /// Where a server is, as people write it: `user@host:port`.
@@ -174,6 +190,8 @@ impl ServersPage {
         self.servers = None;
         self.editing = None;
         self.form = None;
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
+        self.confirm_delete = None;
         if let Some(project) = project {
             self.call("servers_list", json!({}), move |r| Incoming::Servers(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
         }
@@ -377,8 +395,8 @@ impl ServersPage {
     fn editor_ui(&mut self, ui: &mut Ui, servers: &Servers) {
         let Some(mut e) = self.editing.take() else { return };
         let mut form = self.form.take().unwrap_or_else(|| Form { key: PathPicker::new(self.app.clone(), self.wake.clone()).files_only().with_ignored(), db_hosts: None });
-        let hosts = hosts_offered(servers, form.db_hosts.as_deref().unwrap_or_default(), e.at);
-        let users = users_offered(servers, e.at);
+        let hosts = hosts_offered(servers, form.db_hosts.as_deref().unwrap_or_default(), edited_at(servers, e.was.as_ref()));
+        let users = users_offered(servers, edited_at(servers, e.was.as_ref()));
         let remote = crate::remote_screens::is_remote();
         let (mut open, mut pick) = (true, false);
         let port = e.port();
@@ -462,20 +480,12 @@ impl ServersPage {
         }
         // Delete: the dialog closes, and it's asked first
         if answer.danger {
-            self.confirm_delete = e.at;
+            self.confirm_delete = e.was.clone();
             self.form = None;
             return;
         }
         if answer.pressed == Some(0) && ready {
-            let mut next = servers.clone();
-            let mut server = e.server();
-            if server.id.is_empty() {
-                server.id = id_for(&server.name, servers);
-            }
-            match e.at {
-                Some(at) if at < next.servers.len() => next.servers[at] = server,
-                _ => next.servers.push(server),
-            }
+            let next = e.saved_in(servers);
             e.error = None;
             self.save(next);
         }
@@ -489,16 +499,18 @@ impl ServersPage {
 
     /// Asks before deleting the server asked to be.
     fn delete_ui(&mut self, ui: &mut Ui, servers: &Servers) {
-        let Some(at) = self.confirm_delete else { return };
+        let Some(was) = self.confirm_delete.clone() else { return };
+        let at = edited_at(servers, Some(&was));
         let mut open = true;
-        let name = servers.servers.get(at).map(|s| s.name.clone()).unwrap_or_default();
+        let name = at.map_or(was.name, |at| servers.servers[at].name.clone());
         if let Some(yes) = ui.confirm_dialog(&mut open, "Delete Server", &format!("Delete {name} and its commands from the project's servers? Nothing on the server changes."), "Delete", "Cancel") {
             if yes {
-                let mut next = servers.clone();
-                if at < next.servers.len() {
+                // (Gone meanwhile: nothing to delete)
+                if let Some(at) = at {
+                    let mut next = servers.clone();
                     next.servers.remove(at);
+                    self.save(next);
                 }
-                self.save(next);
             }
             self.confirm_delete = None;
         } else if !open {
@@ -512,6 +524,34 @@ mod tests {
     use super::*;
     use fabric_ui::{Harness, Role, vec2};
     use std::time::{Duration, Instant};
+
+    /// A Delete asked about in one project stayed asked once another opened, and Yes deleted that one's server with
+    /// the same id.
+    #[test]
+    fn a_delete_asked_about_in_another_project_is_not_asked_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = ServersPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/before"));
+        page.confirm_delete = Some(Server { id: String::from("db"), ..Default::default() });
+        page.load();
+        assert!(page.confirm_delete.is_none());
+    }
+
+    /// A server edited replaces itself even when the list changed while its dialog was open, never the server now at
+    /// the place it had then; Delete finds it the same way.
+    #[test]
+    fn an_edited_server_replaces_itself_though_the_list_changed_meanwhile() {
+        let named = |id: &str, name: &str| Server { id: id.into(), name: name.into(), host: format!("{id}.example.com"), ..Default::default() };
+        let was = named("db", "Database");
+        let mut e = Editing::of(Some(0), &was);
+        e.server.name = String::from("Postgres");
+        // A pull put "web" first since
+        let now = Servers { servers: vec![named("web", "Web"), was.clone()] };
+        assert_eq!(e.saved_in(&now).servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Web", "Postgres"]);
+        assert_eq!(edited_at(&now, Some(&was)), Some(1));
+        assert_eq!(e.saved_in(&Servers { servers: vec![named("web", "Web")] }).servers.len(), 2, "removed meanwhile: kept as a new one");
+    }
 
     #[test]
     fn servers_are_named_and_offer_what_the_project_knows() {
@@ -527,7 +567,7 @@ mod tests {
         assert_eq!(key_path(&home.join(".ssh/id_ed25519"), Some(home)), "~/.ssh/id_ed25519");
         assert_eq!(key_path(std::path::Path::new("/keys/web.pem"), Some(home)), "/keys/web.pem");
         // A command with no name is named by itself; an empty row is left out; SSH's own port saves none
-        let e = Editing { server: Server { name: String::from("Web"), host: String::from(" web1 "), ..Default::default() }, port: String::from("2222"), other_port: false, commands: vec![ServerAction { name: String::new(), command: String::from("uptime") }, ServerAction::default()], at: None, error: None };
+        let e = Editing { server: Server { name: String::from("Web"), host: String::from(" web1 "), ..Default::default() }, port: String::from("2222"), other_port: false, commands: vec![ServerAction { name: String::new(), command: String::from("uptime") }, ServerAction::default()], at: None, was: None, error: None };
         let saved = e.server();
         assert_eq!((saved.host.as_str(), saved.port, saved.actions.len(), saved.actions[0].name.as_str()), ("web1", None, 1, "uptime"));
         assert_eq!(Editing { other_port: true, port: String::from("70000"), ..e }.port(), Err(()));

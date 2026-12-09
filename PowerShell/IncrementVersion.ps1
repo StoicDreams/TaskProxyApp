@@ -52,7 +52,8 @@ if ($null -ne $version) {
     Write-Host Path: "Root Path Start: $rootpath"
 
     foreach ($manifest in $manifests) {
-        UpdateProjectVersion $manifest $version '(?m)^version = "([0-9\.]+)"' "version = ""$version"""
+        # (Only the first, the [package]'s, as read above)
+        UpdateProjectVersion $manifest $version '(?m)^version = "([0-9\.]+)"' "version = ""$version""" 1
     }
     FilteredFileUpdate "$projectRoot/Docs" README.md '\[Version: ([0-9\.]+)\]' "[Version: $version]"
     FilteredFileUpdate "$projectRoot" deploy.yml ' VERSION: ([0-9\.]+)' " VERSION: $version"

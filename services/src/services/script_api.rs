@@ -19,6 +19,9 @@ pub(crate) const MODULE: &str = include_str!("../../resources/powershell/TaskPro
 const MODULE_DIR: &str = "ps-modules";
 const KEY_HEADER: &str = "x-taskproxy-run";
 const MAX_BODY: usize = 64 * 1024;
+/// The most a request's line and headers may be: any program on this computer can connect, and a line read with no
+/// end held all it sent in memory.
+const MAX_HEAD: usize = 16 * 1024;
 const MAX_NAME: usize = 80;
 /// How long Replace waits for a terminal's command to stop.
 const REPLACE_WAIT: Duration = Duration::from_secs(15);
@@ -259,8 +262,9 @@ fn serve_connection(
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    let mut head = (&mut reader).take(MAX_HEAD as u64);
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    head.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts
@@ -272,9 +276,15 @@ fn serve_connection(
         .to_string();
     let mut key = None;
     let mut length = 0usize;
+    let mut ended = false;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+        if head.read_line(&mut line)? == 0 {
+            break;
+        }
+        // (A blank line read whole: one cut by the limit after its `\r` isn't the headers' end)
+        if line.trim().is_empty() && line.ends_with('\n') {
+            ended = true;
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
@@ -286,7 +296,11 @@ fn serve_connection(
             }
         }
     }
-    let response = if length > MAX_BODY {
+    // (Cut off by the limit before the blank line that ends the headers: too large)
+    let too_long = !ended && head.limit() == 0;
+    let response = if too_long {
+        reply(431, "Request Header Fields Too Large", "The request's headers are too large.")
+    } else if length > MAX_BODY {
         reply(413, "Payload Too Large", "The request is too large.")
     } else {
         // A request without a known key is answered before its body is read.
@@ -767,6 +781,41 @@ mod tests {
         let mut answer = String::new();
         stream.read_to_string(&mut answer).unwrap();
         assert!(answer.starts_with("HTTP/1.1 401") || answer.starts_with("HTTP/1.1 403"), "{answer}");
+    }
+
+    /// Headers past `MAX_HEAD` are refused once read that far, never held whole: any program here can connect.
+    #[test]
+    fn headers_too_large_are_refused_without_being_read_whole() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let mut stream = TcpStream::connect(&host).unwrap();
+        write!(stream, "POST /terminal HTTP/1.1\r\nX-Long: {}", "x".repeat(MAX_HEAD + 4 * 1024)).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        serve_connection(served, |_| None, |_, _| unreachable!("refused before anything opens")).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 431"), "{answer}");
+    }
+
+    /// Headers whose blank line is cut by `MAX_HEAD` after its `\r` are too large too, never read as ended there
+    /// (which left the `\n` to be read as the body's first byte).
+    #[test]
+    fn headers_cut_inside_their_blank_line_are_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let mut stream = TcpStream::connect(&host).unwrap();
+        let line = "POST /terminal HTTP/1.1\r\n";
+        let filler = MAX_HEAD - line.len() - "X-Long: \r\n".len() - 1;
+        let head = format!("{line}X-Long: {}\r\n\r", "x".repeat(filler));
+        assert_eq!(head.len(), MAX_HEAD);
+        writeln!(stream, "{head}").unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        serve_connection(served, |_| None, |_, _| unreachable!("refused before anything opens")).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 431"), "{answer}");
     }
 
     #[test]

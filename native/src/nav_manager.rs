@@ -107,6 +107,11 @@ pub struct NavManager {
     pub chosen: Option<At>,
     pub icons: IconSearch,
     note: Arc<Mutex<Option<(String, &'static str)>>>,
+    /// A save's answer, taken by the next frame.
+    done: Arc<Mutex<Option<SaveDone>>>,
+    /// A save is going: another waits for its answer, or the second's would take the first's place before it's read
+    /// (and the pages a failed first kept for the trash with it).
+    saving: bool,
     /// Where the item being dragged was, while one is.
     dragging: Option<At>,
     /// A page whose Delete was pressed: whether to delete its file too is asked first.
@@ -115,6 +120,14 @@ pub struct NavManager {
     pub trash: Vec<String>,
     /// The item last shown, so a new choice brings its pane forward when only one fits.
     shown: Option<At>,
+}
+
+/// A save's answer: the project it was made in, the navigation it saved (None: it wasn't saved), and the pages whose
+/// files it didn't send to the trash, kept for the next save.
+struct SaveDone {
+    project: String,
+    saved: Option<Vec<NavLink>>,
+    trash: Vec<String>,
 }
 
 /// How tall a place to drop an item into a folder, or before or after it, is.
@@ -131,6 +144,8 @@ impl NavManager {
             nav: Vec::new(),
             chosen: None,
             note: Arc::default(),
+            done: Arc::default(),
+            saving: false,
             dragging: None,
             ask_delete: None,
             trash: Vec::new(),
@@ -152,19 +167,49 @@ impl NavManager {
         self.trash.clear();
     }
 
+    /// Takes a save's answer: what it saved is the navigation as saved, and a failed one's pages are kept for the
+    /// trash; one for a project left since changes nothing here.
+    fn take_done(&mut self) {
+        let Some(done) = self.done.lock().ok().and_then(|mut d| d.take()) else { return };
+        self.saving = false;
+        if self.project.as_deref() != Some(done.project.as_str()) {
+            return;
+        }
+        match done.saved {
+            Some(saved) => self.saved = saved,
+            None => {
+                for url in done.trash {
+                    if !self.trash.contains(&url) {
+                        self.trash.push(url);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn changed(&self) -> bool {
         self.nav != self.saved
     }
 
     fn save(&mut self) {
-        let (app, wake, note, nav) = (self.app.clone(), self.wake.clone(), self.note.clone(), self.nav.clone());
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        let (app, wake, note, done, nav) = (self.app.clone(), self.wake.clone(), self.note.clone(), self.done.clone(), self.nav.clone());
+        // (Saved in the project it was made in, and only while that's the one open)
+        let project = self.project.clone().unwrap_or_default();
         // (A page deleted, then put back before saving, keeps its file)
         let trash: Vec<String> = std::mem::take(&mut self.trash).into_iter().filter(|url| crate::page_manage::find_url(&nav, url).is_none()).collect();
-        self.saved = self.nav.clone();
+        // (What's saved is kept as saved only once the save says so: one that fails leaves the changes to save again)
         taskproxy::app::spawn(async move {
-            let mut result = taskproxy::shell_view::save_navigation(&app, &nav).await;
-            // The pages deleted: their files to the system's trash, once the navigation no longer names them
-            if result.is_ok() {
+            let mut result = crate::page_manage::save_navigation_in(&app, &project, crate::page_manage::Navigation::Links(nav.clone())).await;
+            let saved = result.is_ok().then_some(nav);
+            // The pages deleted: their files to the system's trash, once the navigation no longer names them (kept for
+            // the next save when this one failed)
+            let left = if saved.is_none() {
+                trash
+            } else {
                 for url in trash {
                     let file = crate::page_manage::page_file(&url);
                     let args = |v: serde_json::Value| taskproxy::commands::Args::new(v);
@@ -177,6 +222,10 @@ impl NavManager {
                         result = Err(err);
                     }
                 }
+                Vec::new()
+            };
+            if let Ok(mut d) = done.lock() {
+                *d = Some(SaveDone { project, saved, trash: left });
             }
             if let Ok(mut n) = note.lock() {
                 *n = Some(match result {
@@ -193,6 +242,7 @@ impl NavManager {
         // (The keymap's actions, as bound now, for drawing on its own too)
         crate::keys::apply(ui, &self.app);
         self.load(false);
+        self.take_done();
         let open = self.project.is_some();
         let changed = open && self.changed();
         // The title, then Revert, Add Folder, Add Page and Save (the primary action, last) at its right
@@ -200,7 +250,7 @@ impl NavManager {
             Action::icon("Revert", "undo", "warning").enabled(changed),
             Action::icon("Add Folder", "folder-plus", "secondary").enabled(open),
             Action::icon("Add Page", "plus", "secondary").enabled(open),
-            Action::new("Save", "success").enabled(changed),
+            Action::new("Save", "success").enabled(changed && !self.saving),
         ];
         let pressed = crate::layout::screen_header(ui, "Project Navigation", Some("The project's pages and folders, in the order the navigation shows them. Drag them, or move them with Alt+Up and Alt+Down."), &actions);
         if !open {
@@ -649,7 +699,14 @@ mod tests {
         manager.borrow_mut().nav = vec![link("C", Some("/c"), vec![])];
         h.step();
         h.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S);
-        assert!(!manager.borrow().changed(), "saved");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while manager.borrow().changed() {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("kept as saved once saved");
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while taskproxy::shell_view::open_project(&app).map(|o| o.navigation.len()) != Some(1) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -657,5 +714,59 @@ mod tests {
         })
         .await
         .expect("saved");
+    }
+
+    /// A Save while another was still going took the pages deleted since, and its answer took the first's place before
+    /// it was read, so the pages a failed first save kept for the trash were lost: one save goes at a time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_save_waits_for_the_first_and_keeps_its_pages_for_the_trash() {
+        let (app, dir) = project().await;
+        std::fs::create_dir_all(dir.path().join("repo/.taskproxy/Navigation.json")).unwrap();
+        let mut manager = NavManager::new(app, Arc::new(|| {}));
+        manager.load(false);
+        manager.nav = vec![link("A", Some("/a"), vec![])];
+        manager.trash = vec![String::from("/b")];
+        manager.save();
+        manager.trash.push(String::from("/c"));
+        manager.save();
+        assert_eq!(manager.trash, vec![String::from("/c")], "the second waits");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while manager.saving {
+                manager.take_done();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first answered");
+        assert_eq!(manager.trash, vec![String::from("/c"), String::from("/b")], "the failed save's page kept for the next");
+    }
+
+    /// A save that fails leaves the changes to save again and says why, and keeps the pages deleted for the next save
+    /// (it took the navigation as saved before the save answered, so a failed one looked saved).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_save_keeps_the_changes_and_says_why() {
+        use fabric_ui::Harness;
+        let (app, dir) = project().await;
+        // (Its file can't be written: a folder holds its place)
+        std::fs::create_dir_all(dir.path().join("repo/.taskproxy/Navigation.json")).unwrap();
+        let manager = std::rc::Rc::new(std::cell::RefCell::new(NavManager::new(app, Arc::new(|| {}))));
+        let drawn = manager.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(900.0, 800.0)).step();
+        manager.borrow_mut().nav = vec![link("A", Some("/a"), vec![])];
+        manager.borrow_mut().trash = vec![String::from("/b")];
+        h.step();
+        h.click(Role::Button, "Save").step();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !manager.borrow().note.lock().unwrap().as_ref().is_some_and(|(_, variant)| *variant == "danger") {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the failure said");
+        h.step();
+        assert!(manager.borrow().changed(), "still to save");
+        assert_eq!(manager.borrow().trash, vec![String::from("/b")]);
     }
 }

@@ -95,7 +95,8 @@ pub fn run(
         crate::window_state::MIN_WIDTH,
         crate::window_state::MIN_HEIGHT,
     );
-    if let Some((x, y)) = state.position {
+    // (Only where enough of it lands on a monitor there now: one it was on may be gone since)
+    if let Some((x, y)) = crate::window_state::place_on(&state, &gdk_monitors()) {
         window.move_(x, y);
     }
     if state.maximized {
@@ -406,8 +407,7 @@ pub fn run(
             let ui = ui.clone();
             // What the screens keep once typing pauses is sent first, then the backend is told it may save
             // (it waits for the window, as it did for the web page)
-            taskproxy::app::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            crate::winit_window::after_sends(async move {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "close_ready", taskproxy::commands::Args::new(serde_json::json!({})).expect("args")).await;
                 taskproxy::lifecycle::save_on_close(&app).await;
                 ui.send(UiMessage::Closed);
@@ -419,6 +419,18 @@ pub fn run(
     gtk::main();
     taskproxy::lifecycle::shutdown(&app);
     0
+}
+
+/// The display's monitors now, in GDK's coordinates (those the window's place is saved in).
+fn gdk_monitors() -> Vec<crate::window_state::Monitor> {
+    let Some(display) = gtk::gdk::Display::default() else { return Vec::new() };
+    (0..display.n_monitors())
+        .filter_map(|n| display.monitor(n))
+        .map(|m| {
+            let g = m.geometry();
+            crate::window_state::Monitor { x: g.x(), y: g.y(), width: g.width().max(0) as u32, height: g.height().max(0) as u32 }
+        })
+        .collect()
 }
 
 /// Whether GTK runs on Wayland, where an app can't place its windows or know where they are.

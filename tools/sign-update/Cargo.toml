@@ -11,8 +11,8 @@ publish = false
 [workspace]
 
 [dependencies]
-minisign = "0.7"
-base64 = "0.22"
+minisign = "0.10.0"
+base64 = "0.23.1"
 
 [dev-dependencies]
 minisign-verify = "0.3"

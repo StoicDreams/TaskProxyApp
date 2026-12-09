@@ -534,10 +534,10 @@ pub(crate) fn git_repos(root: &Path, selected: Option<&str>) -> Vec<GitRepoInfo>
                     let names = repository.remotes().ok();
                     names
                         .iter()
-                        .flat_map(|names| names.iter().flatten())
+                        .flat_map(|names| names.iter().flatten().flatten())
                         .filter_map(|name| {
                             let remote = repository.find_remote(name).ok()?;
-                            Some(GitRemoteInfo { name: name.to_string(), url: without_userinfo(remote.url()?) })
+                            Some(GitRemoteInfo { name: name.to_string(), url: without_userinfo(remote.url().ok()?) })
                         })
                         .collect()
                 })
@@ -575,7 +575,7 @@ pub(crate) fn without_userinfo(url: &str) -> String {
 pub(crate) fn current_branch(repo: &Path) -> Option<String> {
     let repository = git2::Repository::open(repo).ok()?;
     let head = repository.find_reference("HEAD").ok()?;
-    head.symbolic_target()?
+    head.symbolic_target().ok()??
         .strip_prefix("refs/heads/")
         .map(String::from)
 }

@@ -242,9 +242,26 @@ pub struct KeymapTab {
     sort: Option<fabric_ui::widgets::TableSort>,
     /// Reset All asking first.
     pub confirm_reset: bool,
+    /// Draws the window again once an answer arrives.
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl KeymapTab {
+    /// The tab, drawn again by `wake` once an answer it asked for arrives.
+    pub fn new(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> KeymapTab {
+        KeymapTab { wake: Some(wake), ..KeymapTab::default() }
+    }
+
+    /// The waker to call once an answer has been kept (none for a tab made with `default`).
+    fn waker(&self) -> impl Fn() + Send + 'static {
+        let wake = self.wake.clone();
+        move || {
+            if let Some(wake) = &wake {
+                wake();
+            }
+        }
+    }
+
     /// Saves the bindings set (`custom`) with the app, in order with other changes.
     fn save(app: &AppCtx, custom: HashMap<String, Vec<String>>) {
         let args = json!({ "patch": { "set": { KEY: { "bindings": custom } } }, "screen": "native-keymap" });
@@ -258,7 +275,7 @@ impl KeymapTab {
 
     /// Asks whether the keymap syncs, or switches it (`on`), keeping the answer in `synced`.
     fn ask_sync(&self, app: &AppCtx, on: Option<bool>) {
-        let (app, synced) = (app.clone(), self.synced.clone());
+        let (app, synced, wake) = (app.clone(), self.synced.clone(), self.waker());
         crate::ui::spawn_command(false, async move {
             let (name, args) = match on {
                 Some(on) => ("sync_set", json!({ "scope": "app", "name": KEY, "on": on })),
@@ -275,6 +292,7 @@ impl KeymapTab {
                     (None, Err(_)) => {}
                 }
             }
+            wake();
         });
     }
 
@@ -466,7 +484,11 @@ impl KeymapTab {
             fabric_ui::widgets::Column::new("keys", "Keys", (rest * 0.55).max(200.0)),
             fabric_ui::widgets::Column::new("change", "", actions_w).unsortable(),
         ];
-        let height = ui.available_height().max(240.0);
+        // (As tall as its rows: Settings draws its tabs in a place far taller than the window and scrolls the page,
+        // so the height left there was screens of empty rows; the header, the gap under it and a sideways
+        // scrollbar's room on top)
+        let theme = ui.theme();
+        let height = (theme.row_height + 2.0 + theme.item_spacing.y + theme.scrollbar_width + rows.len() as f32 * theme.row_height + 4.0).max(240.0);
         let mut selection = fabric_ui::widgets::Selection::new();
         let mut sort = self.sort.take();
         let recording_now = self.recording.clone();
@@ -592,25 +614,28 @@ impl KeymapTab {
         let custom = ui.ctx().keymap.custom();
         let text = serde_json::to_string_pretty(&json!({ "keymap": "Task Proxy", "bindings": custom })).unwrap_or_default();
         let headers = HashMap::from([(String::from("x-export-title"), crate::pages::bar::encode_component("Task Proxy Keymap")), (String::from("x-export-kind"), String::from("json"))]);
-        let (app, inbox) = (app.clone(), self.inbox.clone());
+        let (app, inbox, wake) = (app.clone(), self.inbox.clone(), self.waker());
         taskproxy::app::spawn(async move {
             if let Err(err) = taskproxy::commands::from_window(&app, crate::host::WINDOW, "export_save", taskproxy::commands::Args::raw(text.into_bytes(), headers)).await
                 && let Ok(mut inbox) = inbox.lock()
             {
                 inbox.push(Err(format!("The keymap couldn't be saved: {err}")));
+                drop(inbox);
+                wake();
             }
         });
     }
 
     /// Reads a keymap file the person chooses.
     fn import(&mut self) {
-        let inbox = self.inbox.clone();
+        let (inbox, wake) = (self.inbox.clone(), self.waker());
         taskproxy::app::spawn(async move {
             let Some(file) = rfd::AsyncFileDialog::new().set_title("Import a keymap").add_filter("Keymap", &["json"]).pick_file().await else { return };
             let read = String::from_utf8(file.read().await).map_err(|_| String::from("That isn't a keymap file.")).and_then(|t| read_file(&t));
             if let Ok(mut inbox) = inbox.lock() {
                 inbox.push(read);
             }
+            wake();
         });
     }
 }
@@ -747,6 +772,30 @@ mod tests {
         h.get(Role::Button, "Add a key to Search");
     }
 
+    /// Settings draws its tabs in a very tall place (the page scrolls instead): the table ends at its last row, not
+    /// at the bottom of that place, or the page went on scrolling for screens of empty columns (2026-12-09).
+    #[test]
+    fn the_shortcuts_table_ends_at_its_last_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let tab = std::rc::Rc::new(std::cell::RefCell::new(KeymapTab::default()));
+        let drawn = tab.clone();
+        let mut h = Harness::new(move |ui| {
+            // (As Settings' content: a child as tall as home's)
+            let at = ui.cursor();
+            let mut c = ui.child_ui(fabric_ui::Rect::from_min_size(at, fabric_ui::vec2(1200.0, 10_000.0)), fabric_ui::Direction::Vertical);
+            drawn.borrow_mut().ui(&mut c, &app);
+        });
+        h.set_size(fabric_ui::vec2(1400.0, 12_000.0)).step();
+        h.step();
+        let table = h.get(Role::Table, "Keyboard shortcuts").rect;
+        let rows = h.all(Role::Row);
+        let last = rows.iter().map(|r| r.rect.max.y).fold(f32::MIN, f32::max);
+        let row_h = rows.last().unwrap().rect.height();
+        assert_eq!(rows.len(), h.ctx().keymap.actions().len() + 1, "every action's row is drawn, and the header");
+        assert!(table.max.y - last < row_h * 3.0, "the table ends near its last row: it ends {} below it", table.max.y - last);
+    }
+
     /// A remote browser's screen offers no Import: its file dialog would open on this computer's desktop.
     #[test]
     fn a_browsers_screen_has_no_import() {
@@ -810,5 +859,26 @@ mod tests {
         assert_eq!(kept.get("files.find"), Some(&vec![String::from("Alt+F")]));
         let both = bindings_in(&json!({ "bindings": { "files.searchAll": ["Ctrl+Alt+F"], "search.open": ["Ctrl+K"] } })).unwrap();
         assert_eq!(both.get("search.open"), Some(&vec![String::from("Ctrl+K")]));
+    }
+
+    /// Whether the keymap syncs is asked off the window's thread: its answer draws the window again, or the switch
+    /// showed only once something else did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sync_answer_wakes_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tab = {
+            let woken = woken.clone();
+            KeymapTab::new(std::sync::Arc::new(move || woken.store(true, std::sync::atomic::Ordering::SeqCst)))
+        };
+        tab.ask_sync(&app, None);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !woken.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("woken once answered");
     }
 }

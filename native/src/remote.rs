@@ -42,6 +42,8 @@ enum Incoming {
 }
 
 pub struct Remote {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -99,10 +101,16 @@ pub fn peer_state_text(computer: &Value) -> String {
     }
 }
 
+impl Drop for Remote {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl Remote {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Remote {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
                 if event == "peer-changed" {
@@ -123,10 +131,11 @@ impl Remote {
                     i.push(Incoming::Changed(notice));
                 }
                 wake();
-            });
-        }
+            })
+        };
         let sync = crate::sync::SyncView::new(app.clone(), wake.clone());
         Remote {
+            listener,
             app,
             inbox,
             wake,
@@ -644,5 +653,28 @@ mod tests {
         assert_eq!(when(None), "never");
         crate::clock::set_zone(chrono::FixedOffset::east_opt(2 * 3600).unwrap());
         assert_eq!(when(Some(1_700_000_000_000)), "2023-11-15 00:13:20");
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_remote_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::remote::Remote::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "peer-changed", serde_json::json!({}));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "peer-changed", serde_json::json!({}));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

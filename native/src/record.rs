@@ -260,7 +260,8 @@ impl<'a> Recorder<'a> {
 
     /// Drags the slider named `label` from `from` to `to`, each a share of its track (0 to 1).
     pub fn drag_slider(&mut self, label: &str, from: f32, to: f32) -> Result<(), String> {
-        let rect = self.find(Role::Slider, label)?;
+        // Scrolled into view first, as a hand would, or the drag happens where nobody watching can see it
+        let rect = self.scroll_into_view(Role::Slider, label)?;
         let at = |share: f32| vec2(rect.min.x + 8.0 + (rect.width() - 16.0) * share, rect.center().y);
         self.drag(at(from), at(to))
     }
@@ -295,11 +296,35 @@ impl<'a> Recorder<'a> {
         let Some(mut rect) = nth(self) else {
             return Err(format!("No {role:?} {label:?} number {} showed.", n + 1));
         };
-        let (top, bottom) = (60.0, H as f32 - 70.0);
+        // Shown only within every scroll area it's in, as well as below the header and above the favorites bar: a
+        // tab's own scroll area can start well down the window, and a widget above it is clipped, so a click there
+        // reaches whatever is drawn over it (2026-12-09: Settings' AI tab, under the Start With One Job card)
+        let (mut top, mut bottom) = (60.0f32, H as f32 - 70.0);
+        let tree = self.harness.tree();
+        if let Some(node) = tree.all(role).into_iter().filter(|node| node.label == label).nth(n) {
+            let mut parent = node.parent;
+            while let Some(id) = parent {
+                let Some(up) = tree.get(id) else { break };
+                if up.role == Role::ScrollView {
+                    top = top.max(up.rect.min.y + 8.0);
+                    bottom = bottom.min(up.rect.max.y - 8.0);
+                }
+                parent = up.parent;
+            }
+        }
+        // Clear of the Help bubble floating over the bottom right too, which a click there opens instead (2026-12-09:
+        // Tasks' Save Item, which then left Help over Choose This Solution)
+        if let Some(help) = tree.find(Role::Button, "Help").filter(|_| !(role == Role::Button && label == "Help"))
+            && rect.max.x > help.rect.min.x
+            && rect.min.x < help.rect.max.x
+        {
+            bottom = bottom.min(help.rect.min.y - 8.0);
+        }
         if rect.min.y >= top && rect.max.y <= bottom {
             return Ok(rect);
         }
-        self.move_to_point(vec2(rect.center().x.clamp(220.0, W as f32 - 40.0), H as f32 * 0.5))?;
+        // (The wheel turned over the middle of the area it scrolls)
+        self.move_to_point(vec2(rect.center().x.clamp(220.0, W as f32 - 40.0), (top + bottom) * 0.5))?;
         let mut still = 0;
         for _ in 0..80 {
             if rect.min.y >= top && rect.max.y <= bottom {
@@ -323,7 +348,8 @@ impl<'a> Recorder<'a> {
             rect = now;
         }
         self.wait(200)?;
-        Ok(rect)
+        // Measured again once it has settled: a scroll still easing moved it on, and a click where it was misses
+        Ok(nth(self).unwrap_or(rect))
     }
 
     /// Clicks where the pointer is, held as a hand would.
@@ -513,6 +539,9 @@ pub fn demo(runtime: &tokio::runtime::Runtime) -> Result<Demo, String> {
     // (A key of its own, so nothing here reads or writes the OS keychain)
     taskproxy::shell_view::testing::use_throwaway_key();
     let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(data.clone()), crate::host::NativeHost::default());
+    // PowerShell on the played computer, or Terminals says PowerShell Not Found in place of every played run
+    // (2026-12-09: every terminal loop showed it). Runs are played by the loops themselves, so a real one does nothing.
+    taskproxy::os::play(&app).pwsh(|_| 0);
     // Icons from the app's own kept copies, so a loop needn't wait for the CDN
     if let Ok(kept) = crate::data_dir().map(|dir| dir.join("icons"))
         && let Ok(entries) = std::fs::read_dir(kept)
@@ -691,6 +720,37 @@ fn tasks_page(r: &mut Recorder) -> Result<(), String> {
     r.find(Role::ToggleButton, "Problem Cart total rounds the wrong way").map(|_| ())
 }
 
+/// The open project trusted (its scripts, triggers, servers and services run only then); its folder.
+fn trust(r: &Recorder) -> Result<String, String> {
+    let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
+    call(&r.app, "patch_app_data", serde_json::json!({ "patch": { "set": { "app-trusted-projects": [root.clone()] } }, "screen": "record" }))?;
+    Ok(root)
+}
+
+/// Writes `text` to `path` in the open project, its folder made.
+fn write_in_project(r: &Recorder, path: &str, text: &str) -> Result<(), String> {
+    let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
+    let file = std::path::Path::new(&root).join(path);
+    std::fs::create_dir_all(file.parent().ok_or("No folder")?).map_err(|err| err.to_string())?;
+    std::fs::write(&file, text).map_err(|err| err.to_string())
+}
+
+/// The project trusted, with the demo's orders database (`demo::ORDERS_SQL`) made in it through the app's own query
+/// command; its connection kept only with `keep` (the databases loop makes it on screen).
+fn orders_db(r: &mut Recorder, keep: bool) -> Result<(), String> {
+    let app = r.app.clone();
+    trust(r)?;
+    // (An empty file is an empty SQLite database)
+    write_in_project(r, crate::demo::ORDERS_DB, "")?;
+    write_in_project(r, taskproxy::services::databases::DATABASES_FILE, &crate::demo::orders_connection().to_string())?;
+    call(&app, "db_query", serde_json::json!({ "query": crate::demo::ORDERS_SQL, "changes": true }))?;
+    if !keep {
+        let root = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
+        std::fs::remove_file(std::path::Path::new(&root).join(taskproxy::services::databases::DATABASES_FILE)).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
 /// The loops, by the name of the file each writes: what's set up before, and what's recorded.
 pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("git-changes", git_page, |r| {
@@ -867,6 +927,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.wait(400)?;
         let app = r.app.clone();
         r.play_test_run(&app)?;
+        r.find(Role::Terminal, "Terminal output")?;
         r.wait(800)
     }),
     ("terminal-finished", |r| {
@@ -938,10 +999,15 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to(Role::Button, "Start Now")
     }),
     ("script-performance", |r| route(r, "/"), |r| {
-        r.click(Role::Tab, "Performance", 900)?;
+        // Performance is one of Settings' quick settings, a card under its heading, not a tab
+        r.move_to(Role::Heading, "Performance")?;
+        r.wait(700)?;
         r.click(Role::RadioButton, "Low", 900)?;
         r.click(Role::RadioButton, "Lowest", 900)?;
+        // The note under the slider in view too, so the thread count beside it is clear of the Help bubble
+        r.scroll_into_view(Role::Label, "Tools that size themselves to the computer, such as cargo, see only these threads and start fewer jobs.")?;
         r.drag_slider("CPU threads scripts may use", 1.0, 0.45)?;
+        r.move_to_point(vec2(700.0, 420.0))?;
         r.wait(600)
     }),
     ("accessibility", onboarding, |r| {
@@ -1547,6 +1613,441 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Tab, "Stories", 900)?;
         r.click(Role::ToggleButton, "Story Cart total rounds the wrong way", 2400)
     }),
+    // TaskProxy.com's tutorials: each page's steps, done
+    ("setup", |r| {
+        // (Written before the first frame: Setup checks a project once, as it opens)
+        write_in_project(r, taskproxy::services::setup_checks::SETUP_FILE, r#"{ "requirements": [{ "tool": "node", "min": "22" }, { "tool": "docker" }, { "tool": "git" }] }"#)?;
+        crate::demo::play_setup(&r.app);
+        // (Checked again: the page checked the project as the app opened, before its file was written)
+        r.shell.borrow_mut().setup.check();
+        route(r, "/setup")?;
+        r.find(Role::Button, "Install All")?;
+        // (The first check's alert of what's missing gone from the corner)
+        r.wait(6000)
+    }, |r| {
+        r.move_to(Role::Button, "Update Node.js")?;
+        r.wait(700)?;
+        r.move_to(Role::Button, "Install Docker")?;
+        r.wait(700)?;
+        r.click(Role::Button, "Install All", 4500)?;
+        r.click(Role::Button, "Close Tools", 900)?;
+        r.click(Role::Button, "Check Again", 0)?;
+        r.find_starting(Role::Label, "3 of 3 ready")?;
+        r.wait(1200)
+    }),
+    ("dependencies", |r| {
+        write_in_project(r, "package.json", crate::demo::PACKAGE_JSON)?;
+        route(r, "/dependencies")
+    }, |r| {
+        // (The check played: npm and osv.dev are never asked)
+        r.move_to(Role::Button, "Check Dependencies")?;
+        r.show_click()?;
+        r.shell.borrow_mut().dependencies.checking = true;
+        r.wait(1600)?;
+        {
+            let mut shell = r.shell.borrow_mut();
+            shell.dependencies.listed = Some(Ok(crate::demo::dependency_rows()));
+            shell.dependencies.checking = false;
+        }
+        r.wait(1500)?;
+        r.click(Role::ToggleButton, "Vulnerable", 1200)?;
+        r.move_to(Role::Label, "GHSA-35jh-r3h4-6jhm")?;
+        r.wait(1800)
+    }),
+    ("triggers-add", |r| {
+        trust(r)?;
+        write_in_project(r, "scripts/install.ps1", "npm ci\n")?;
+        write_in_project(r, "package.json", crate::demo::PACKAGE_JSON)?;
+        write_in_project(r, "package-lock.json", "{\n  \"name\": \"acme-storefront\",\n  \"lockfileVersion\": 3,\n  \"packages\": {}\n}\n")?;
+        route(r, "/triggers")?;
+        r.find(Role::Button, "Add Trigger").map(|_| ())
+    }, |r| {
+        r.click(Role::Button, "Add Trigger", 900)?;
+        r.type_into(Role::TextInput, "Name", "Install packages", 45)?;
+        r.wait(300)?;
+        r.find(Role::Button, "scripts/install.ps1")?;
+        r.wait(500)?;
+        r.click(Role::Button, "scripts/install.ps1", 700)?;
+        r.click(Role::CheckBox, "pull", 700)?;
+        r.type_into(Role::TextInput, "Find a folder or file for only when these files changed", "package-lock", 60)?;
+        r.find(Role::Button, "package-lock.json")?;
+        r.wait(600)?;
+        r.click(Role::Button, "package-lock.json", 900)?;
+        r.click(Role::Button, "Save Trigger", 1400)?;
+        r.click(Role::Switch, "Run Install packages on this computer", 1500)
+    }),
+    ("servers", |r| {
+        trust(r)?;
+        // (ssh played through PowerShell: nothing reaches a server)
+        taskproxy::os::play(&r.app).pwsh(|mut call| {
+            for (pause, text) in [(500, "\x1b[2mdeploy@web1.acme.test\x1b[0m $ sudo systemctl restart web\r\n"), (900, "\x1b[32m●\x1b[0m web.service - Acme storefront\r\n     Active: \x1b[32mactive (running)\x1b[0m since just now\r\n"), (300, "Connection to web1.acme.test closed.\r\n")] {
+                std::thread::sleep(Duration::from_millis(pause));
+                call.print(text);
+            }
+            0
+        });
+        route(r, "/servers")?;
+        r.find(Role::Button, "Add Server").map(|_| ())
+    }, |r| {
+        r.click(Role::Button, "Add Server", 900)?;
+        r.type_into(Role::TextInput, "Name", "Web 1", 60)?;
+        r.type_into(Role::TextInput, "Host", "web1.acme.test", 45)?;
+        r.type_into(Role::TextInput, "User", "deploy", 60)?;
+        r.click(Role::Button, "Add Command", 700)?;
+        r.type_into(Role::TextInput, "Name of command 1", "Restart web", 50)?;
+        r.type_into(Role::TextInput, "Command 1", "sudo systemctl restart web", 35)?;
+        r.wait(400)?;
+        r.click(Role::Button, "Save Server", 1400)?;
+        r.click(Role::Button, "Restart web", 3000)
+    }),
+    ("services", |r| {
+        trust(r)?;
+        write_in_project(r, taskproxy::services::project_services::SERVICES_FILE, crate::demo::SERVICES_JSON)?;
+        crate::demo::play_services(&r.app);
+        // (Read again: the page read the project's services as the app opened, before the file was written)
+        taskproxy::shell_view::testing::send_event(&r.app, "services-changed", serde_json::json!({}));
+        route(r, "/services")?;
+        r.find(Role::Button, "Start All").map(|_| ())
+    }, |r| {
+        r.wait(600)?;
+        r.click(Role::Button, "Start All", 4500)?;
+        // (Database, then the API once it's healthy, then Web: a check a second)
+        r.find_starting(Role::Label, "3 of 3 healthy")?;
+        r.wait(1200)?;
+        r.click(Role::Button, "Show Web's Output", 400)?;
+        // (Off Terminals as it opens, so no tooltip covers its output)
+        r.move_to_point(vec2(640.0, 560.0))?;
+        r.wait(2000)
+    }),
+    // A database on the project's SQLite file: PostgreSQL and the others can't be played, as nothing answers them
+    ("databases", |r| {
+        orders_db(r, false)?;
+        route(r, "/databases")?;
+        r.find(Role::Button, "New Connection").map(|_| ())
+    }, |r| {
+        r.click(Role::Button, "New Connection", 900)?;
+        r.type_into(Role::TextInput, "Name", "Orders", 70)?;
+        r.click(Role::ComboBox, "Kind", 500)?;
+        r.click(Role::ListBoxOption, "SQLite", 900)?;
+        r.move_to(Role::ComboBox, "Database file")?;
+        r.wait(700)?;
+        r.click(Role::Button, "Save Connection", 1200)?;
+        r.click(Role::Button, "Test Orders", 0)?;
+        let tested = r.find_starting(Role::Label, "Connected: ")?;
+        r.move_to_point(tested.center())?;
+        r.wait(1200)
+    }),
+    ("page-query", |r| {
+        orders_db(r, true)?;
+        write_in_project(r, &format!(".taskproxy/pages/{}.md", crate::demo::QUERY), crate::demo::QUERY_PAGE)?;
+        route(r, &format!("/{}", crate::demo::QUERY))?;
+        r.find(Role::Button, "Run query: Recent orders").map(|_| ())
+    }, |r| {
+        r.click(Role::Button, "Run query: Recent orders", 0)?;
+        r.find(Role::ColumnHeader, "total")?;
+        r.wait(1500)?;
+        // (Up, then down: the largest first)
+        r.click(Role::ColumnHeader, "total", 700)?;
+        r.click(Role::ColumnHeader, "total", 1500)
+    }),
+    ("vpn", |r| {
+        // (A secret for the password, made up)
+        call(&r.app, "patch_app_data", serde_json::json!({ "patch": { "fields": { "variables": ["github_pat|secret|", "deployToken|secret|", "vpn_password|secret|"] }, "set": { "vpn_password": "demo-vpn-password" } }, "screen": "record" }))?;
+        route(r, "/vpn")?;
+        r.find(Role::Button, "Import Profile").map(|_| ())
+    }, |r| {
+        let app = r.app.clone();
+        // Imported as choosing the demo's profile in the file dialog does: the desktop's dialog never opens in a recording
+        r.move_to(Role::Button, "Import Profile")?;
+        r.show_click()?;
+        let status = taskproxy::app::block_on(taskproxy::services::vpn::import_text(&app, crate::demo::VPN_PROFILE_NAME, crate::demo::VPN_PROFILE))?;
+        taskproxy::shell_view::testing::send_event(&app, taskproxy::services::vpn::CHANGED, status);
+        r.wait(1200)?;
+        r.type_into(Role::TextInput, "Username", "sam.rivera@acme.test", 45)?;
+        r.click(Role::ComboBox, "Password from", 500)?;
+        r.click(Role::ListBoxOption, "vpn_password", 800)?;
+        r.click(Role::Button, "Save Sign In", 1200)?;
+        // Connecting played: the demo's server is never reached, so its state is sent as the VPN sends it
+        r.move_to(Role::Button, "Connect")?;
+        r.show_click()?;
+        let mut status = call(&app, "vpn_status", serde_json::json!({}))?;
+        status["state"] = serde_json::json!("connecting");
+        taskproxy::shell_view::testing::send_event(&app, taskproxy::services::vpn::CHANGED, status.clone());
+        r.wait(1400)?;
+        status["state"] = serde_json::json!("connected");
+        status["since"] = serde_json::json!(chrono::Utc::now().to_rfc3339());
+        status["address"] = serde_json::json!("10.20.0.38/27");
+        status["routes"] = serde_json::json!(["10.20.0.0/16", "172.31.0.0/16"]);
+        status["everything"] = serde_json::json!(false);
+        status["dns"] = serde_json::json!(["10.20.0.2"]);
+        status["domains"] = serde_json::json!(["acme.internal"]);
+        taskproxy::shell_view::testing::send_event(&app, taskproxy::services::vpn::CHANGED, status);
+        let connected = r.find_starting(Role::Label, "Connected for ")?;
+        r.move_to_point(connected.center())?;
+        r.wait(1200)
+    }),
+    ("agents", |r| with_ai(r, |r| {
+        crate::demo::play_agent(&r.app, crate::demo::AGENT_STEPS);
+        route(r, "/agents")?;
+        r.find(Role::Button, "New Agent").map(|_| ())
+    }), |r| {
+        r.click(Role::Button, "New Agent", 900)?;
+        r.type_into(Role::TextInput, "Name", "Release notes", 60)?;
+        r.type_into(Role::MultilineTextInput, "Instructions", "Read the newest commits and the README, and sum up what changed since the last release.", 20)?;
+        r.click(Role::CheckBox, "git_log", 500)?;
+        r.click(Role::CheckBox, "read_file", 700)?;
+        r.click(Role::Button, "Save Agent", 1200)?;
+        r.click(Role::Button, "Run Release notes", 0)?;
+        let running = r.find(Role::Label, "Running")?;
+        r.move_to_point(running.center())?;
+        r.find(Role::Label, "Done")?;
+        r.wait(800)?;
+        r.click_starting(Role::Button, "Steps (", 1800)
+    }),
+    ("agents-approve", |r| with_ai(r, |r| {
+        let app = r.app.clone();
+        crate::demo::play_agent(&app, crate::demo::CHANGELOG_STEPS);
+        write_in_project(r, ".taskproxy/agents/changelog.json", crate::demo::CHANGELOG_AGENT)?;
+        // (Read again: the page listed the project's agents as the app opened, before the file was written)
+        taskproxy::shell_view::testing::send_event(&app, "agent-jobs-changed", serde_json::json!({}));
+        route(r, "/agents")?;
+        r.find(Role::Button, "Run Changelog")?;
+        call(&app, "agent_run", serde_json::json!({ "id": "changelog" }))?;
+        r.find(Role::Label, "Waiting for you").map(|_| ())
+    }), |r| {
+        let asked = r.find_starting(Role::Label, "It wants to use write_file")?;
+        r.move_to_point(asked.center())?;
+        r.wait(1800)?;
+        r.click(Role::Button, "Approve", 0)?;
+        r.find(Role::Label, "Done")?;
+        r.wait(600)?;
+        r.click_starting(Role::Button, "Steps (", 1800)
+    }),
+    ("ai-guide", |r| with_ai(r, |r| {
+        route(r, "/parts")?;
+        r.find(Role::Button, "Add Part").map(|_| ())
+    }), |r| {
+        r.click(Role::Button, "Tools", 700)?;
+        r.click(Role::ToggleButton, "AI Guide", 1400)?;
+        r.click(Role::Button, "Suggest the project's parts", 300)?;
+        // (Tools closed while AI answers, so the dialog and the list show whole)
+        r.click(Role::Button, "Close Tools", 0)?;
+        r.find(Role::Dialog, "Suggest Parts with AI")?;
+        r.wait(1600)?;
+        // (Left out: only what's ticked is saved)
+        r.click(Role::CheckBox, "Navigation", 900)?;
+        r.click(Role::Button, "Apply", 0)?;
+        r.find(Role::Label, "Parts saved.")?;
+        r.wait(1200)
+    }),
+    ("parts", |r| {
+        let app = r.app.clone();
+        let root = trust(r)?;
+        let dir = std::path::Path::new(&root);
+        // The contact form's code, in two commits a second apart (git keeps times in seconds)
+        write_in_project(r, "forms/contact.cfm", "<cfform action=\"contact.cfm\">\n  <cfinput name=\"message\">\n</cfform>\n")?;
+        crate::demo::commit_all(dir, "Feature: The contact form")?;
+        std::thread::sleep(Duration::from_millis(1100));
+        write_in_project(r, "forms/contact.cfm", "<cfform action=\"contact.cfm\" enctype=\"multipart/form-data\">\n  <cfinput name=\"message\">\n  <cfinput type=\"file\" name=\"attachment\">\n</cfform>\n<cfif structKeyExists(form, \"message\")>\n  <cffile action=\"upload\" fileField=\"FILEUPLOAD\" destination=\"#uploads#\">\n</cfif>\n")?;
+        write_in_project(r, "forms/contact-upload.cfc", "component {\n  function save(file) {}\n}\n")?;
+        crate::demo::commit_all(dir, "Feature: Attach a file to the contact form")?;
+        let parts = serde_json::json!({ "parts": [
+            { "id": "contact-form", "name": "Contact form", "group": "Forms", "description": "The site's contact form: a message, and a file to attach.",
+              "code": ["forms/contact.cfm", "forms/contact-upload.cfc"], "logs": "file:contact.cfm",
+              "docs": [format!("/{}", crate::demo::HEALTH), format!("/{}", crate::demo::DEPLOY)],
+              "tickets": [{ "name": "FORMS board", "to": "https://acme.atlassian.test/jira/software/projects/FORMS/boards/3" }],
+              "scripts": [".taskproxy/scripts/deploy.ps1"] },
+            { "id": "cart", "name": "Cart", "group": "Storefront", "code": ["src/cart.js", "src/discounts.js"], "docs": [format!("/{}", crate::demo::RELEASE)], "scripts": [".taskproxy/scripts/test.ps1"] }
+        ] });
+        write_in_project(r, ".taskproxy/parts.json", &serde_json::to_string_pretty(&parts).unwrap_or_default())?;
+        // The demo's logs from the played server, read into the index as the app does when a project opens
+        crate::demo::play_log_server(&app);
+        write_in_project(r, taskproxy::services::logs::SETTINGS_FILE, &serde_json::to_string_pretty(&crate::demo::log_sources()).unwrap_or_default())?;
+        let offset = crate::clock::now().offset().local_minus_utc() as i64 / 60;
+        call(&app, "logs_index", serde_json::json!({ "offset": offset }))?;
+        route(r, "/parts")?;
+        r.find(Role::Button, "Open Contact form").map(|_| ())
+    }, |r| {
+        r.click(Role::Button, "Open Contact form", 600)?;
+        r.find(Role::Heading, "Contact form")?;
+        // (Its errors once the index answers)
+        for _ in 0..600 {
+            if r.harness.all(Role::Label).iter().any(|n| n.label.ends_with(" errors")) {
+                break;
+            }
+            r.wait(17)?;
+        }
+        r.wait(1500)?;
+        r.move_to(Role::Button, "Open in Files")?;
+        r.wait(1500)?;
+        r.click(Role::Button, "Open in Logs", 2500)
+    }),
+    ("files-language", |r| {
+        let app = r.app.clone();
+        // The JavaScript pack installed, and its server played on a computer of its own (PowerShell kept for terminals)
+        let data = app.data_dir()?.join("languages");
+        std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+        std::fs::write(data.join("javascript.json"), crate::demo::language_pack().to_string()).map_err(|e| e.to_string())?;
+        let played = taskproxy::os::play(&app);
+        played.pwsh(|_| 0);
+        crate::demo::play_language_server(&played);
+        // (The installed packs read again from this app's data folder, as removing one does)
+        call(&app, "language_remove", serde_json::json!({ "id": "none" }))?;
+        files_on(r, "src/cart.js")?;
+        r.find(Role::Button, "Trust and Start").map(|_| ())
+    }, |r| {
+        r.wait(800)?;
+        r.click(Role::Button, "Trust and Start", 700)?;
+        r.click(Role::Button, "Trust", 0)?;
+        r.find_starting(Role::RadioButton, "Problems (1)")?;
+        r.wait(1500)?;
+        // (The problem chosen: the editor goes to it)
+        r.click_starting(Role::ToggleButton, "4:31", 1800)
+    }),
+    ("keymap", |r| {
+        // (Start With One Job put away, as once a first job is chosen, so the tab has the page)
+        let id = taskproxy::shell_view::open_project(&r.app).map(|p| p.id).unwrap_or_default();
+        call(&r.app, "patch_project_data", serde_json::json!({ "id": id, "patch": { "set": { "_startHereDone": true } }, "screen": "record" }))?;
+        route(r, "/")?;
+        r.click(Role::Tab, "Keymap", 900)
+    }, |r| {
+        r.click(Role::ComboBox, "Ready-made set", 500)?;
+        r.click(Role::ListBoxOption, "JetBrains", 700)?;
+        r.click(Role::Button, "Use This Set", 1200)?;
+        r.type_into(Role::TextInput, "Find an action or key", "Files", 70)?;
+        r.wait(700)?;
+        // Replace's Ctrl+R pressed as Ctrl+F, which Find has
+        r.click(Role::Button, "Ctrl+R", 500)?;
+        r.press(fabric_ui::Key::F, CTRL, 600)?;
+        // (Done is in the table's last column, out of view to the right until the wheel, turned sideways over the
+        // row, scrolls the table's columns there)
+        let row = r.find_starting(Role::Row, "Replace")?;
+        let table = r.find(Role::Table, "Keyboard shortcuts")?;
+        r.move_to_point(vec2(row.min.x + 120.0, row.center().y))?;
+        for _ in 0..30 {
+            if r.harness.query(Role::Button, "Done").is_some_and(|n| n.rect.min.x > table.min.x && n.rect.max.x < table.max.x - 24.0) {
+                break;
+            }
+            r.frame(UiInput { wheel: vec2(-60.0, 0.0), ..Default::default() })?;
+            r.wait(40)?;
+        }
+        r.wait(300)?;
+        r.click(Role::Button, "Done", 0)?;
+        r.find(Role::AlertDialog, "Key Already Used")?;
+        r.wait(1800)?;
+        r.click(Role::Button, "Swap", 900)?;
+        // (Scrolled back to the actions' names, to show which has which key now: over the row, where it was)
+        r.move_to_point(vec2(row.min.x + 120.0, row.center().y))?;
+        for _ in 0..30 {
+            r.frame(UiInput { wheel: vec2(60.0, 0.0), ..Default::default() })?;
+            r.wait(30)?;
+        }
+        r.wait(1200)
+    }),
+    ("page-request", |r| {
+        let app = r.app.clone();
+        trust(r)?;
+        write_in_project(r, &format!(".taskproxy/pages/{}.md", crate::demo::ORDERS), crate::demo::ORDERS_PAGE)?;
+        let played = taskproxy::os::play(&app);
+        played.pwsh(|_| 0);
+        played.reply("https://dev.api.acme.test/orders?status=open&limit=3", taskproxy::os::HttpReply { status: 200, headers: vec![(String::from("Content-Type"), String::from("application/json"))], body: crate::demo::ORDERS_JSON.as_bytes().to_vec() });
+        route(r, &format!("/{}", crate::demo::ORDERS))?;
+        r.find(Role::Button, "Send request: Recent orders").map(|_| ())
+    }, |r| {
+        r.wait(600)?;
+        r.click(Role::Button, "Send request: Recent orders", 0)?;
+        let status = r.find_starting(Role::Label, "200 OK")?;
+        r.move_to_point(status.center())?;
+        r.wait(1500)?;
+        r.move_to(Role::RadioButton, "Tree")?;
+        r.wait(1500)
+    }),
+    ("team-notifications", |r| {
+        // The webhook's address a project value, and the webhook played: nothing reaches Slack
+        let app = r.app.clone();
+        let hook = "https://hooks.slack.com/services/T0ACME/B0STORE/demo";
+        let id = taskproxy::shell_view::open_project(&app).map(|p| p.id).unwrap_or_default();
+        // (Start With One Job put away, as once a first job is chosen, so the tab has the page)
+        call(&app, "patch_project_data", serde_json::json!({ "id": id, "patch": { "set": { "slack_hook": hook, "_startHereDone": true } }, "screen": "record" }))?;
+        taskproxy::os::play(&app).pwsh(|_| 0).reply(hook, taskproxy::os::HttpReply { status: 200, ..Default::default() });
+        route(r, "/")?;
+        r.click(Role::Tab, "Team Notifications", 900)
+    }, |r| {
+        r.click(Role::Switch, "Send from this computer", 600)?;
+        r.click(Role::ComboBox, "Service", 500)?;
+        r.click(Role::ListBoxOption, "Slack", 600)?;
+        r.click(Role::ComboBox, "Webhook address (a variable)", 500)?;
+        r.click(Role::ListBoxOption, "slack_hook", 700)?;
+        r.click(Role::Switch, "Commits pushed", 400)?;
+        r.click(Role::Switch, "Scripts failing", 600)?;
+        r.click(Role::Button, "Send a Test", 0)?;
+        r.find_starting(Role::Label, "Sent. Look for it")?;
+        r.wait(1400)?;
+        r.click(Role::Button, "Messages", 900)?;
+        r.type_into(Role::MultilineTextInput, "Commit pushed", ":rocket: ", 60)?;
+        r.click(Role::Button, "Add {branch} to Commit pushed", 500)?;
+        r.click(Role::Button, "Add {message} to Commit pushed", 900)?;
+        r.click(Role::Button, "Save Messages", 0)?;
+        r.find(Role::Label, "The messages' wording is saved.")?;
+        let saved = r.scroll_into_view(Role::Label, "The messages' wording is saved.")?;
+        r.move_to_point(saved.center())?;
+        r.wait(600)
+    }),
+    ("jira/start-timer", |r| {
+        crate::demo::show_jira_with(&r.app, true)?;
+        route(r, "/plugin/jira/issue?key=ATL-142")
+    }, |r| {
+        r.click(Role::Button, "Start Timer", 900)?;
+        // (The header's timer running on the issue)
+        let timer = r.find_starting(Role::Button, "ATL-142 0:")?;
+        r.move_to_point(timer.center())?;
+        r.wait(3500)?;
+        r.click(Role::Button, "Stop the ticket's timer", 900)?;
+        r.move_to(Role::TextInput, "Minutes")?;
+        r.click_here()?;
+        r.press(fabric_ui::Key::A, CTRL, 100)?;
+        r.type_text("25", 90)?;
+        r.type_into(Role::MultilineTextInput, "What was done", "Added the CI status column to the dashboard", 30)?;
+        // (On unless turned off: shown, not clicked)
+        r.move_to(Role::CheckBox, "Lower the remaining estimate")?;
+        r.wait(900)?;
+        // (Logged by the played plugin; said in the corner's alert)
+        r.click(Role::Button, "Log Time", 2200)
+    }),
+    ("logs-add-source", |r| {
+        let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
+        crate::demo::make_app_logs(std::path::Path::new(&root))?;
+        route(r, "/logs")?;
+        r.find(Role::Button, "Add Log Source").map(|_| ())
+    }, |r| {
+        r.click(Role::Button, "Add Log Source", 900)?;
+        r.type_into(Role::TextInput, "Name", "Web app", 60)?;
+        r.click(Role::RadioButton, "A folder's newest file", 900)?;
+        r.click(Role::Button, "Choose logs", 900)?;
+        r.click(Role::ToggleButton, "*.log", 700)?;
+        r.click(Role::ComboBox, "Format", 500)?;
+        r.click(Role::ListBoxOption, "JSON lines", 700)?;
+        r.click(Role::CheckBox, "Index for searches and reports", 900)?;
+        r.click(Role::Button, "Save Source", 1500)?;
+        // (Its lines shown, once chosen)
+        r.click(Role::ComboBox, "Log source", 500)?;
+        r.click(Role::ListBoxOption, "Web app", 1800)
+    }),
+    ("git-maintenance", |r| {
+        let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
+        crate::demo::make_large_history(std::path::Path::new(&root))?;
+        git_page(r)
+    }, |r| {
+        r.click(Role::Tab, "Maintenance", 1200)?;
+        r.find_starting(Role::CheckBox, "assets/promo-video.mp4")?;
+        r.wait(900)?;
+        r.click_starting(Role::CheckBox, "assets/promo-video.mp4", 900)?;
+        r.click(Role::Button, "Remove from History", 900)?;
+        r.find(Role::AlertDialog, "Remove from History")?;
+        // (Stopped on the question: nothing is rewritten)
+        r.move_to(Role::Button, "Remove")?;
+        r.wait(600)
+    }),
 ];
 
 /// The narrated videos, by the name of the file each writes:
@@ -1737,5 +2238,16 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), LOOPS.len() + VIDEOS.len());
+    }
+
+    /// The demo's played computer has PowerShell, so Terminals shows a played run's terminal rather than PowerShell
+    /// Not Found (2026-12-09: every terminal loop and video recorded the warning).
+    #[test]
+    fn the_demo_computer_has_powershell() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let demo = demo(&runtime).unwrap();
+        let args = taskproxy::commands::Args::new(serde_json::json!({})).unwrap();
+        let status = runtime.block_on(taskproxy::commands::from_window(&demo.app, crate::host::WINDOW, "get_powershell_status", args)).unwrap();
+        assert_eq!(status["installed"], true, "{status}");
     }
 }

@@ -3,11 +3,11 @@ id: "854y23enpq"
 type: "task"
 name: "The flow: a problem, proposals, one chosen, its tasks"
 tags:
-  - "status:in-review"
   - "solution:tasks-the-built-in-task-system"
+  - "status:done"
 order: "170VZ"
 created: "2026-12-09T03:56:46Z"
-updated: "2026-12-09T03:56:46Z"
+updated: "2026-12-09T22:44:25Z"
 ---
 
 ## Summary

@@ -183,6 +183,7 @@ fn script_file(app: &AppCtx, project: Option<&str>, path: &str) -> Result<PathBu
         || targets_git_dir(&relative)
         || !file.is_file()
         || ensure_inside_root(&root, &file).is_err()
+        || crate::common::reaches_git_dir(&root, &file)
     {
         return Err(refused());
     }
@@ -235,10 +236,80 @@ fn names_desktop_only_key(patch: &DataPatch) -> bool {
     })
 }
 
+/// Values a browser may read but never change, since each says where something it can't read is sent: the server
+/// the git token goes to, each installed plugin's server setting (where its sign-in goes), and the variable holding
+/// the open project's team webhook (where its messages go).
+fn guarded_names(app: &AppCtx) -> Result<Vec<String>, String> {
+    let mut names = vec![crate::services::git_controller::PAT_HOST_KEY.to_string()];
+    names.extend(crate::plugins::commands::server_variable_keys(app));
+    let webhook = lock(app.state::<CurrentProject>())?
+        .data
+        .get(crate::services::team_notify::SETTINGS_KEY)
+        .and_then(|settings| settings.get("webhook"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|webhook| !webhook.is_empty())
+        .map(String::from);
+    names.extend(webhook);
+    Ok(names)
+}
+
+/// Whether a value a browser sends leaves what was there: the same value, or the secret marker, which keeps it.
+fn kept(before: Option<&Value>, after: Option<&Value>) -> bool {
+    after.is_some_and(crate::services::secrets::is_marker) || before == after
+}
+
+/// Refuses a patch changing one of the `guarded` values in `data`.
+fn keeps_guarded(data: &HashMap<String, Value>, patch: &DataPatch, guarded: &[String]) -> Result<(), String> {
+    for name in guarded {
+        let changed = match patch.set.get(name) {
+            Some(after) => !kept(data.get(name), Some(after)),
+            None => patch.remove.contains(name) && data.contains_key(name),
+        };
+        if changed {
+            return Err(guarded_refusal(name));
+        }
+    }
+    Ok(())
+}
+
+fn guarded_refusal(name: &str) -> String {
+    format!("Only the desktop can change {name}: it says where a sign-in or the team's messages are sent.")
+}
+
+/// Refuses a change to the project's environments that loosens them: a protected one turned off, renamed or removed,
+/// or a guarded value changed in any of them (a new environment holding one is a change too, since switching to it
+/// would use it).
+fn keeps_environments(before: Option<&Value>, after: Option<&Value>, guarded: &[String]) -> Result<(), String> {
+    let list = |value: Option<&Value>| value.and_then(Value::as_array).cloned().unwrap_or_default();
+    let (before, after) = (list(before), list(after));
+    let named = |list: &[Value], name: &str| list.iter().find(|env| env.get("name").and_then(Value::as_str) == Some(name)).cloned();
+    let protected = |env: &Value| env.get("protected").and_then(Value::as_bool).unwrap_or(false);
+    for env in before.iter().filter(|env| protected(env)) {
+        let name = env.get("name").and_then(Value::as_str).unwrap_or_default();
+        if !named(&after, name).is_some_and(|now| protected(&now)) {
+            return Err(String::from("Only the desktop can turn off, rename or remove a protected environment."));
+        }
+    }
+    let value_in = |env: &Option<Value>, key: &str| env.as_ref().and_then(|env| env.get("variables")).and_then(|vars| vars.get(key)).cloned();
+    for env in after.iter().chain(before.iter()) {
+        let name = env.get("name").and_then(Value::as_str).unwrap_or_default();
+        let (was, now) = (named(&before, name), named(&after, name));
+        for key in guarded {
+            if !kept(value_in(&was, key).as_ref(), value_in(&now, key).as_ref()) && (now.is_some() || value_in(&was, key).is_some()) {
+                return Err(guarded_refusal(key));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_app_patch(app: &AppCtx, patch: &DataPatch) -> Result<(), String> {
     if names_desktop_only_key(patch) {
         return Err(String::from("Only the desktop can trust a project."));
     }
+    let guarded = guarded_names(app)?;
+    keeps_guarded(&lock(app.state::<SharedAppData>())?.data, patch, &guarded)?;
     if let Some(variables) = patch.fields.get("variables") {
         let after: Vec<String> =
             serde_json::from_value(variables.clone()).map_err(|err| err.to_string())?;
@@ -257,6 +328,20 @@ pub(crate) fn check_project_patch(app: &AppCtx, patch: &DataPatch) -> Result<(),
     let vpn = crate::services::vpn::SETTINGS_KEY;
     if patch.set.contains_key(vpn) || patch.remove.iter().any(|removed| removed == vpn) {
         return Err(String::from("Only the desktop can change the project's VPN."));
+    }
+    // (Where the team's messages go, and whether they go)
+    let notify = crate::services::team_notify::SETTINGS_KEY;
+    if patch.set.contains_key(notify) || patch.remove.iter().any(|removed| removed == notify) {
+        return Err(String::from("Only the desktop can change Team Notifications."));
+    }
+    let guarded = guarded_names(app)?;
+    {
+        let project = lock(app.state::<CurrentProject>())?;
+        keeps_guarded(&project.data, patch, &guarded)?;
+        let environments = "_environments";
+        if patch.set.contains_key(environments) || patch.remove.iter().any(|removed| removed == environments) {
+            keeps_environments(project.data.get(environments), patch.set.get(environments), &guarded)?;
+        }
     }
     if let Some(variables) = patch.fields.get("variables") {
         let after: Vec<String> =
@@ -293,6 +378,7 @@ pub(crate) fn check_host_action(caller: &Caller, action: &Value) -> Result<(), S
 mod tests {
     use super::*;
     use crate::commands::COMMANDS;
+    use serde_json::json;
 
     /// Every command a browser may send, and the level it needs.
     fn browser_commands() -> Vec<(&'static str, Level)> {
@@ -725,6 +811,28 @@ mod tests {
         assert!(origin().is_empty());
     }
 
+    /// A script reached through a link into `.git` (a hook) isn't one of the project's own scripts.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_through_a_link_into_the_git_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        fs::write(root.join(".git/hooks/hook.ps1"), "Write-Host hook").unwrap();
+        fs::write(root.join("own.ps1"), "Write-Host own").unwrap();
+        std::os::unix::fs::symlink(".git", root.join("g")).unwrap();
+        std::os::unix::fs::symlink(".git/hooks/hook.ps1", root.join("linked.ps1")).unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        {
+            let mut project = app.state::<crate::datatypes::CurrentProject>().lock().unwrap();
+            project.id = String::from("p1");
+            project.path = root.to_string_lossy().into_owned();
+        }
+        assert!(require_script_file(&app, None, "g/hooks/hook.ps1").is_err());
+        assert!(require_script_file(&app, None, "linked.ps1").is_err());
+        require_script_file(&app, None, "own.ps1").unwrap();
+    }
+
     /// A preview of a script or request shows this computer a secret's ends; a browser sees none of it.
     #[tokio::test]
     async fn previews_show_a_browser_none_of_a_secret() {
@@ -763,6 +871,76 @@ mod tests {
         // A line added to the commit message only writes the message, as Work may
         let line = serde_json::json!({ "type": "git.commitMessage", "text": "Fixes #12" });
         assert!(check_host_action(&caller(Level::Work), &line).is_ok());
+    }
+
+    fn patch_of(value: serde_json::Value) -> DataPatch {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// A browser can't change the server the git token is sent to, in the project's values, the global ones or an
+    /// environment's: the token is masked from it, but pointed at its own server, Task Proxy would send it there.
+    #[test]
+    fn a_browser_cant_change_where_the_git_token_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        app.state::<CurrentProject>().lock().unwrap().data.insert(String::from("git_pat_host"), json!("github.com"));
+        let moved = patch_of(json!({ "set": { "git_pat_host": "git.evil.example.com" } }));
+        assert!(check_project_patch(&app, &moved).unwrap_err().contains("git_pat_host"));
+        assert!(check_app_patch(&app, &moved).is_err(), "nor the global one");
+        assert!(check_project_patch(&app, &patch_of(json!({ "remove": ["git_pat_host"] }))).is_err(), "nor removed, which falls back to the global one");
+        // Sent back as it was, or as the secret marker, it's kept
+        assert!(check_project_patch(&app, &patch_of(json!({ "set": { "git_pat_host": "github.com", "region": "eu" } }))).is_ok());
+        assert!(check_project_patch(&app, &patch_of(json!({ "set": { "git_pat_host": { "$secret": true } } }))).is_ok());
+        assert!(check_project_patch(&app, &patch_of(json!({ "set": { "region": "eu" }, "remove": ["other"] }))).is_ok());
+    }
+
+    /// A browser can't change Team Notifications, or the variable holding its webhook: pointed at its own address,
+    /// the team's messages would go there.
+    #[test]
+    fn a_browser_cant_change_where_the_teams_messages_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        app.state::<CurrentProject>().lock().unwrap().data.insert(
+            String::from(crate::services::team_notify::SETTINGS_KEY),
+            json!({ "on": true, "kind": "slack", "webhook": "slack_hook" }),
+        );
+        let off = patch_of(json!({ "set": { "_teamNotify": { "on": false } } }));
+        assert!(check_project_patch(&app, &off).unwrap_err().contains("Team Notifications"));
+        assert!(check_project_patch(&app, &patch_of(json!({ "remove": ["_teamNotify"] }))).is_err());
+        let hook = patch_of(json!({ "set": { "slack_hook": "https://hooks.evil.example.com/x" } }));
+        assert!(check_project_patch(&app, &hook).is_err());
+        assert!(check_app_patch(&app, &hook).is_err(), "nor the global value it falls back to");
+    }
+
+    /// A browser may change the values in the project's environments, never loosen them: a protected one stays
+    /// protected, and a guarded value stays as it is in each, a new environment included.
+    #[test]
+    fn a_browser_cant_loosen_the_projects_environments() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let before = json!([
+            { "name": "dev", "variables": { "region": "eu" } },
+            { "name": "live", "protected": true, "variables": { "region": "us", "git_pat_host": "github.com" } }
+        ]);
+        app.state::<CurrentProject>().lock().unwrap().data.insert(String::from("_environments"), before);
+        let with = |environments: serde_json::Value| check_project_patch(&app, &patch_of(json!({ "set": { "_environments": environments } })));
+        // Values changed, an environment added, and one made protected: fine
+        assert!(with(json!([
+            { "name": "dev", "protected": true, "variables": { "region": "ap" } },
+            { "name": "live", "protected": true, "variables": { "region": "ca", "git_pat_host": "github.com" } },
+            { "name": "test", "variables": { "region": "eu" } }
+        ])).is_ok());
+        let refused = "Only the desktop can turn off, rename or remove a protected environment.";
+        assert_eq!(with(json!([{ "name": "dev" }, { "name": "live", "variables": { "git_pat_host": "github.com" } }])).unwrap_err(), refused);
+        assert_eq!(with(json!([{ "name": "dev" }])).unwrap_err(), refused, "removed");
+        assert_eq!(with(json!([{ "name": "dev" }, { "name": "prod", "protected": true }])).unwrap_err(), refused, "renamed");
+        assert_eq!(check_project_patch(&app, &patch_of(json!({ "remove": ["_environments"] }))).unwrap_err(), refused);
+        // A guarded value, changed in one, or added to one, a new one included
+        let live = |host: serde_json::Value| json!({ "name": "live", "protected": true, "variables": { "git_pat_host": host } });
+        assert!(with(json!([{ "name": "dev" }, live(json!("git.evil.example.com"))])).unwrap_err().contains("git_pat_host"));
+        assert!(with(json!([{ "name": "dev", "variables": { "git_pat_host": "git.evil.example.com" } }, live(json!("github.com"))])).is_err());
+        assert!(with(json!([{ "name": "dev" }, live(json!("github.com")), { "name": "new", "variables": { "git_pat_host": "git.evil.example.com" } }])).is_err());
+        assert!(with(json!([{ "name": "dev" }, live(json!({ "$secret": true }))])).is_ok(), "the marker keeps it");
     }
 
     #[test]

@@ -26,6 +26,8 @@ enum Incoming {
 }
 
 pub struct ProjectPicker {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     app: AppCtx,
     wake: Arc<dyn Fn() + Send + Sync>,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -49,10 +51,16 @@ fn key(path: &str) -> String {
     path.replace('\\', "/")
 }
 
+impl Drop for ProjectPicker {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl ProjectPicker {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> ProjectPicker {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             // Each project's markers as they're read, rather than all of them once the slowest is
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
@@ -62,9 +70,10 @@ impl ProjectPicker {
                     inbox.push(Incoming::One(ci, path, value));
                     wake();
                 }
-            });
-        }
+            })
+        };
         ProjectPicker {
+            listener,
             app,
             wake,
             inbox,
@@ -293,5 +302,28 @@ mod tests {
             ["xmark|theme:danger", "code-commit|theme:info|count:3", "upload|theme:success|count:1"]
         );
         assert!(crate::widgets::git_marker_specs(&Value::Null, &Value::Null).is_empty());
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_projectpicker_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::project_picker::ProjectPicker::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "project-git-status", serde_json::json!({ "path": "/project", "status": {} }));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "project-git-status", serde_json::json!({ "path": "/project", "status": {} }));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

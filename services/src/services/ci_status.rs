@@ -441,13 +441,13 @@ async fn cached_status(
 fn pushed_commit(path: &Path) -> Option<(CiServer, String)> {
     let repository = Repository::open(path).ok()?;
     let remote = repository.find_remote("origin").ok()?;
-    let server = CiServer::from_remote_url(remote.url()?)?;
+    let server = CiServer::from_remote_url(remote.url().ok()?)?;
     let head = repository.head().ok()?;
     if !head.is_branch() {
         return None;
     }
     let branch = repository
-        .find_branch(head.shorthand()?, git2::BranchType::Local)
+        .find_branch(head.shorthand().ok()?, git2::BranchType::Local)
         .ok()?;
     let sha = branch.upstream().ok()?.get().target()?.to_string();
     Some((server, sha))

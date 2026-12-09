@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.4.8"
+version = "0.4.9"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -39,17 +39,17 @@ keyring = { version = "4.2", features = [
     "dbus-secret-service-keyring-store",
 ] }
 tokio = { version = "1.44", features = ["full"] }
-aes-gcm = "0.10"
+aes-gcm = "0.11.1"
 secrecy = { version = "0.10", features = ["serde"] }
 rand = "0.10"
 hex = "0.4"
 thiserror = "2.0"
 sha2 = "0.11"
 uuid = { version = "1.16", features = ["v4", "v7"] }
-base64 = "0.23"
-fastembed = { version = "6.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
+base64 = "0.23.1"
+fastembed = { version = "7.8.2", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "onig"] }
 emojis = "0.9"
-git2 = { version = "0.19", features = ["vendored-openssl"] }
+git2 = { version = "0.21.0", features = ["vendored-openssl"] }
 # zlib built in rather than the system's, so no build (the tests' included) needs a libz installed to load
 libz-sys = { version = "1", features = ["static"] }
 chrono = "0.4"
@@ -64,22 +64,22 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime", "with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 futures-util = "0.3"
 bytes = "1"
-tokio-postgres-rustls = "0.13"
-tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono"] }
+tokio-postgres-rustls = "0.14.0"
+tiberius = { version = "0.13.0", default-features = false, features = ["tds73", "rustls", "chrono"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 # (Steps through a SQLite batch's statements)
 fallible-iterator = "0.3"
 rustls-native-certs = "0.8"
 # A project's VPN (services/vpn): an OpenVPN client of our own, with tls-crypt's AES-256-CTR and HMAC-SHA256, the
 # key method 2 PRF's MD5 and SHA-1, and a network stack in the process (smoltcp), so nothing on the computer changes.
-aes = "0.8"
-ctr = "0.9"
+aes = "0.9.4"
+ctr = "0.10.1"
 hmac = "0.13"
 md-5 = "0.11"
 sha1 = "0.11"
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
 # Checks the signatures of updates, and of plugins and language packs from their catalogs.
 minisign-verify = "0.3"
 # Runs plugins. Without its own HTTP and file access, so a plugin only reaches Task Proxy through its host calls.
@@ -94,7 +94,7 @@ ring = "0.17"
 keepawake = "0.6"
 # Remote Connections: WebRTC to a browser. Its OpenSSL backend reuses the OpenSSL git2 already vendors, so it adds the
 # least to the app.
-str0m = { version = "0.25", default-features = false, features = ["openssl", "vendored"] }
+str0m = { version = "0.26.0", default-features = false, features = ["openssl", "vendored"] }
 # Copies images to the system clipboard, which WebKitGTK's own Copy Image leaves empty on Wayland.
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 # Reads the images copied, in more formats than arboard's own PNG.
@@ -105,7 +105,7 @@ syntect = { version = "5.3", default-features = false, features = ["parsing", "r
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 # The File Explorer deletes to the system's trash.
 trash = "5.4"
-notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }
 # The file preview server's responses.
 http = "1"
 # Opens links in the computer's browser.
@@ -123,4 +123,4 @@ libc = "0.2"
 # Limits the scripts Task Proxy runs to the CPU threads and priority chosen in Settings (services/performance.rs).
 # Also ends what an AI command leaves running, in a job object (services/ai.rs), and renames without replacing
 # what is there (services/explorer.rs).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }

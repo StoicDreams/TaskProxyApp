@@ -15,7 +15,8 @@ use taskproxy::commands::Args;
 
 enum Incoming {
     Listed(String, Result<Value, String>),
-    Started(String, Result<String, String>),
+    /// An update started: the dependency, whether its tests run after it, and its terminal (or why not).
+    Started(String, bool, Result<String, String>),
     Notes(String, Result<Value, String>),
     /// An update's run ended: its terminal and exit code.
     Ended(String, Option<i64>),
@@ -49,6 +50,48 @@ pub fn vulnerable_in(listed: &Value) -> usize {
     listed["dependencies"].as_array().into_iter().flatten().filter(|d| d["vulnerable"].as_array().is_some_and(|v| !v.is_empty())).count()
 }
 
+/// Dependency `d` updated to version `to`: it's at that version, its update in range gone once it's reached (or passed), and its
+/// update to the newest once that's reached (a later one still offered, by its version).
+fn updated(d: &mut Value, to: &str) {
+    d["current"] = json!(to);
+    if d["inRange"].as_str().is_none_or(|r| numbers(r) <= numbers(to)) {
+        d["updateInRange"] = Value::Null;
+    }
+    if d["newest"].as_str() == Some(to) {
+        d["update"] = Value::Null;
+        d["step"] = json!("");
+    } else if d["update"].is_string() {
+        d["update"] = json!(format!("To {}", d["newest"].as_str().unwrap_or_default()));
+    }
+    // (A vulnerability fixed by the version it's at now is gone; the rest, and notices for every version, stay)
+    if let Some(list) = d["vulnerable"].as_array_mut() {
+        list.retain(|v| v["fixed"].as_str().filter(|f| !f.is_empty()).is_none_or(|fixed| numbers(fixed) > numbers(to)));
+    }
+}
+
+/// A version's numbers, compared as versions are (`1.10.0` after `1.9.2`).
+fn numbers(version: &str) -> Vec<u64> {
+    version.trim().trim_start_matches(['v', '=']).split(['-', '+']).next().unwrap_or_default().split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+/// An informational advisory's badge (a crate no longer maintained): its id, in the warning colour, its kind and
+/// summary as its tooltip. Never counted as vulnerable.
+fn notice_badge(n: &Value) -> (String, &'static str, String) {
+    let kind = match n["kind"].as_str().unwrap_or_default() {
+        "unmaintained" => "No longer maintained",
+        "unsound" => "Unsound",
+        _ => "Notice",
+    };
+    (n["id"].as_str().unwrap_or("Notice").to_string(), "warning", format!("{kind} (not a vulnerability): {}", n["summary"].as_str().unwrap_or_default()))
+}
+
+/// The line under the toggles: how many dependencies, with an update, vulnerable, and with other notices.
+fn summary_line(rows: &[Value], outdated: usize, vulnerable: usize) -> String {
+    let notices = rows.iter().filter(|d| d["notices"].as_array().is_some_and(|n| !n.is_empty())).count();
+    let others = if notices > 0 { format!(", {notices} with other notices") } else { String::new() };
+    format!("{} dependencies: {outdated} with an update, {vulnerable} vulnerable{others}", rows.len())
+}
+
 /// The filters: all, outdated, vulnerable, or a major update waiting.
 pub const SHOWING: [&str; 4] = ["All", "Outdated", "Vulnerable", "Major Updates"];
 
@@ -66,6 +109,8 @@ pub fn shown(d: &Value, at: usize, manager: &str) -> bool {
 }
 
 pub struct DependenciesPage {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     app: AppCtx,
     wake: Arc<dyn Fn() + Send + Sync>,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -79,8 +124,9 @@ pub struct DependenciesPage {
     pub started: Option<String>,
     /// What the daily check found vulnerable, for the shell's alerts.
     pub alerts: Vec<(String, String)>,
-    /// An update waiting for the protected environment's question.
-    pub confirm: crate::protect::Confirm<Value>,
+    /// Updates waiting for the protected environment's question: one, or every one Update in Range started, asked
+    /// about once.
+    pub confirm: crate::protect::Confirm<Vec<Value>>,
     /// When the daily check was last started here (ms): one that failed, or whose time hasn't been kept yet, isn't
     /// started again until `RETRY_MS` has gone by.
     tried: Option<i64>,
@@ -88,10 +134,17 @@ pub struct DependenciesPage {
     pub pending: Option<Pending>,
     /// Each update started: its dependency's name by terminal, and what its run said once ended, by name.
     updating: std::collections::HashMap<String, (String, bool)>,
+    /// Each update sent, by its dependency's name: its file and the version it goes to, so the row shows that version
+    /// once its run ends well, and no longer offers it.
+    targets: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// Each update started, by its terminal: its file and version (from `targets`).
+    updating_to: std::collections::HashMap<String, (String, String)>,
     pub results: std::collections::HashMap<String, (String, &'static str)>,
     /// The update choices as last chosen here, until the project's values have them (two quick clicks read the values
     /// before the first was kept, and lost it).
     chosen: Option<(bool, bool)>,
+    /// A notice opened from its badge: the dependency's row and which of its notices (vulnerabilities first).
+    pub opened: Option<(Value, usize)>,
 }
 
 /// How long a daily check that failed waits before it's tried again.
@@ -99,24 +152,31 @@ const RETRY_MS: i64 = 60 * 60 * 1000;
 
 const MANAGERS: [(&str, &str); 5] = [("", "Every manager"), ("npm", "npm"), ("cargo", "Cargo"), ("nuget", "NuGet"), ("pip", "pip")];
 
+impl Drop for DependenciesPage {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl DependenciesPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> DependenciesPage {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             // An update's run ending says how it went beside its row
             let (inbox, wake) = (inbox.clone(), wake.clone());
+            let finished = crate::pages::FinishedRuns::default();
             taskproxy::events::listen(&app, move |event, payload| {
                 if event == "run-changed"
                     && let Some(terminal) = payload["terminalId"].as_str().filter(|t| t.starts_with("Update: "))
-                    && payload["run"]["status"] == "Finished"
+                    && finished.first_finish(payload)
                     && let Ok(mut inbox) = inbox.lock()
                 {
                     inbox.push(Incoming::Ended(terminal.to_string(), payload["run"]["exitCode"].as_i64()));
                     wake();
                 }
-            });
-        }
-        DependenciesPage { app, wake, inbox, project: None, listed: None, checking: false, showing: 0, manager: 0, note: None, started: None, alerts: Vec::new(), tried: None, confirm: crate::protect::Confirm::default(), pending: None, updating: Default::default(), results: Default::default(), chosen: None }
+            })
+        };
+        DependenciesPage { listener, app, wake, inbox, project: None, listed: None, checking: false, showing: 0, manager: 0, note: None, started: None, alerts: Vec::new(), tried: None, confirm: crate::protect::Confirm::default(), pending: None, updating: Default::default(), targets: Default::default(), updating_to: Default::default(), results: Default::default(), chosen: None, opened: None }
     }
 
     /// The update choices kept for the open project: on a branch of its own, and the tests run after.
@@ -194,7 +254,7 @@ impl DependenciesPage {
             self.keep_choices(branch, test);
         }
         if let Some(url) = read_more {
-            self.call("open_url", json!({ "url": url }), |r| Incoming::Started(String::new(), r.map(|_| String::new())));
+            self.call("open_url", json!({ "url": url }), |r| Incoming::Started(String::new(), false, r.map(|_| String::new())));
         }
         if go {
             self.update_with(&pending.dependency, &pending.to, branch, test);
@@ -225,21 +285,33 @@ impl DependenciesPage {
     }
 
     /// Updates a dependency to version `to` (the services make its command), asking first in a protected environment.
-    fn update(&mut self, d: &Value, to: &str) {
-        self.update_with(d, to, false, false);
-    }
-
     fn update_with(&mut self, d: &Value, to: &str, branch: bool, test: bool) {
         let args = json!({ "file": d["file"], "name": d["name"], "version": to, "branch": branch, "test": test });
-        if let Some(args) = self.confirm.check(&self.app, args) {
-            self.send_update(args, false);
+        self.update_batch(vec![args]);
+    }
+
+    /// Updates every dependency in `in_range` to its newest in range, asked about once in a protected environment.
+    fn update_in_range(&mut self, in_range: &[Value]) {
+        let batch = in_range.iter().map(|d| json!({ "file": d["file"], "name": d["name"], "version": d["inRange"].as_str().unwrap_or_default(), "branch": false, "test": false })).collect();
+        self.update_batch(batch);
+    }
+
+    fn update_batch(&mut self, batch: Vec<Value>) {
+        if let Some(batch) = self.confirm.check(&self.app, batch) {
+            for args in batch {
+                self.send_update(args, false);
+            }
         }
     }
 
     fn send_update(&mut self, mut args: Value, confirmed: bool) {
         args["confirmed"] = json!(confirmed);
         let name = args["name"].as_str().unwrap_or_default().to_string();
-        self.call("dependency_update", args, move |r| Incoming::Started(name, r.map(|v| v.as_str().unwrap_or_default().to_string())));
+        // (Whether this update runs the tests: Update in Range never does, whatever the dialog's choice)
+        let tested = args["test"] == true;
+        let (file, to) = (args["file"].as_str().unwrap_or_default().to_string(), args["version"].as_str().unwrap_or_default().to_string());
+        self.targets.entry(name.clone()).or_default().push((file, to));
+        self.call("dependency_update", args, move |r| Incoming::Started(name, tested, r.map(|v| v.as_str().unwrap_or_default().to_string())));
     }
 
     /// The daily check's settings for the open project (none: off).
@@ -280,7 +352,11 @@ impl DependenciesPage {
             self.checking = false;
             self.tried = None;
             self.pending = None;
+            // (An update asked about in the other project's protected environment is never sent in this one)
+            self.confirm = crate::protect::Confirm::default();
             self.results.clear();
+            // (An update running in the other project says nothing here when it ends)
+            self.updating.clear();
             self.chosen = None;
         }
         for item in self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default() {
@@ -303,21 +379,32 @@ impl DependenciesPage {
                     }
                 }
                 // (Read More's answer: nothing to show)
-                Incoming::Started(name, Ok(_)) if name.is_empty() => {}
-                Incoming::Started(name, Ok(terminal)) => {
-                    let tested = self.choices().1;
+                Incoming::Started(name, _, Ok(_)) if name.is_empty() => {}
+                Incoming::Started(name, tested, Ok(terminal)) => {
                     self.results.insert(name.clone(), (String::from("Updating…"), "info"));
+                    if let Some(target) = self.targets.get_mut(&name).filter(|t| !t.is_empty()).map(|t| t.remove(0)) {
+                        self.updating_to.insert(terminal.clone(), target);
+                    }
                     self.updating.insert(terminal.clone(), (name, tested));
                     self.started = Some(terminal);
                 }
-                Incoming::Started(_, Err(err)) => self.note = Some((err, "danger")),
+                Incoming::Started(_, _, Err(err)) => self.note = Some((err, "danger")),
                 Incoming::Notes(name, notes) => {
                     if let Some(pending) = self.pending.as_mut().filter(|p| p.dependency["name"] == name.as_str()) {
                         pending.notes = Some(notes);
                     }
                 }
                 Incoming::Ended(terminal, code) => {
+                    let target = self.updating_to.remove(&terminal);
                     if let Some((name, tested)) = self.updating.remove(&terminal) {
+                        // (Updated: its row shows the version it's at now, and offers no update it's had)
+                        if code == Some(0)
+                            && let (Some((file, to)), Some(Ok(listed))) = (&target, self.listed.as_mut())
+                        {
+                            for d in listed["dependencies"].as_array_mut().into_iter().flatten().filter(|d| d["name"] == name.as_str() && d["file"] == file.as_str()) {
+                                updated(d, to);
+                            }
+                        }
                         let said = match (code, tested) {
                             (Some(0), true) => (String::from("Updated, tests passed"), "success"),
                             (Some(0), false) => (String::from("Updated"), "success"),
@@ -343,10 +430,17 @@ impl DependenciesPage {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.watch();
-        if let Some(args) = self.confirm.ui(ui, "update this dependency") {
-            self.send_update(args, true);
+        let what = match self.confirm.pending.as_ref().map_or(0, |(batch, _)| batch.len()) {
+            1 => String::from("update this dependency"),
+            n => format!("update these {n} dependencies"),
+        };
+        if let Some(batch) = self.confirm.ui(ui, &what) {
+            for args in batch {
+                self.send_update(args, true);
+            }
         }
         self.pending_ui(ui);
+        self.notice_ui(ui);
         const WHAT: &str = "The project's npm, Cargo, NuGet and pip dependencies, with newer versions and security notices.";
         if self.project.is_none() {
             crate::layout::screen_header(ui, "Dependencies", Some(WHAT), &[]);
@@ -365,9 +459,7 @@ impl DependenciesPage {
         actions.push(crate::widgets::Action::icon(check, "refresh", "success").enabled(!self.checking));
         let pressed = crate::layout::screen_header(ui, "Dependencies", Some(WHAT), &actions);
         if !in_range.is_empty() && pressed[0].clicked() {
-            for d in &in_range {
-                self.update(d, d["inRange"].as_str().unwrap_or_default());
-            }
+            self.update_in_range(&in_range);
         }
         if pressed.last().is_some_and(|p| p.clicked()) && !self.checking {
             self.check();
@@ -377,21 +469,10 @@ impl DependenciesPage {
         {
             self.note = None;
         }
-        // The daily check, then what shows
-        crate::layout::toolbar(
-            ui,
-            |ui| {
-                // (Once a day, wherever the window is; it asks the registries, so it's chosen per project)
-                let (id, watch) = self.watching().unwrap_or_default();
-                let mut on = watch["on"] == true;
-                if !id.is_empty() && ui.toggle(&mut on, "Check Once a Day").changed() {
-                    let mut watch = if watch.is_object() { watch } else { json!({}) };
-                    watch["on"] = json!(on);
-                    self.keep_watch(&id, watch);
-                }
-            },
-            &[],
-        );
+        // The daily check, then what shows: bordered boxes side by side (the checks, with the filters once listed)
+        if !matches!(self.listed, Some(Ok(_))) {
+            crate::layout::boxes(ui, "dependency-check", 1, |_, ui| self.watch_toggle_ui(ui));
+        }
         match &self.listed {
             None if self.checking => {
                 ui.weak("Looking every dependency up in its registry…");
@@ -408,18 +489,24 @@ impl DependenciesPage {
             }
             Some(Ok(_)) => {}
         }
-        let chips: Vec<crate::layout::Chip> = SHOWING.iter().enumerate().map(|(i, n)| crate::layout::Chip::new(n, i == self.showing)).collect();
-        if let (Some(at), _) = crate::layout::chip_toggles(ui, Some("Show"), &chips, |_| {}) {
+        let showing: Vec<crate::layout::Chip> = SHOWING.iter().enumerate().map(|(i, n)| crate::layout::Chip::new(n, i == self.showing)).collect();
+        let managers: Vec<crate::layout::Chip> = MANAGERS.iter().enumerate().map(|(i, (_, n))| crate::layout::Chip::new(n, i == self.manager)).collect();
+        let (mut show, mut manager) = (None, None);
+        crate::layout::boxes(ui, "dependency-filters", 3, |at, ui| match at {
+            0 => self.watch_toggle_ui(ui),
+            1 => show = crate::layout::chip_toggles(ui, Some("Show"), &showing, |_| {}).0,
+            _ => manager = crate::layout::chip_toggles(ui, Some("Manager"), &managers, |_| {}).0,
+        });
+        if let Some(at) = show {
             self.showing = at;
         }
-        let chips: Vec<crate::layout::Chip> = MANAGERS.iter().enumerate().map(|(i, (_, n))| crate::layout::Chip::new(n, i == self.manager)).collect();
-        if let (Some(at), _) = crate::layout::chip_toggles(ui, Some("Manager"), &chips, |_| {}) {
+        if let Some(at) = manager {
             self.manager = at;
         }
         let vulnerable = rows.iter().filter(|d| d["vulnerable"].as_array().is_some_and(|v| !v.is_empty())).count();
         let outdated = rows.iter().filter(|d| d["update"].is_string()).count();
         ui.add_space(crate::layout::ROW_GAP);
-        ui.weak(&format!("{} dependencies: {outdated} with an update, {vulnerable} vulnerable", rows.len()));
+        ui.weak(&summary_line(&rows, outdated, vulnerable));
         let manager = MANAGERS[self.manager.min(MANAGERS.len() - 1)].0;
         let shown_rows: Vec<Value> = rows.iter().filter(|d| shown(d, self.showing, manager)).cloned().collect();
         if shown_rows.is_empty() {
@@ -427,6 +514,17 @@ impl DependenciesPage {
             return;
         }
         self.table_ui(ui, &shown_rows);
+    }
+
+    /// Check Once a Day (once a day, wherever the window is; it asks the registries, so it's chosen per project).
+    fn watch_toggle_ui(&mut self, ui: &mut Ui) {
+        let (id, watch) = self.watching().unwrap_or_default();
+        let mut on = watch["on"] == true;
+        if !id.is_empty() && ui.toggle(&mut on, "Check Once a Day").changed() {
+            let mut watch = if watch.is_object() { watch } else { json!({}) };
+            watch["on"] = json!(on);
+            self.keep_watch(&id, watch);
+        }
     }
 
     /// The dependencies shown, a row each: the version used, the newest in its range and overall, notices, its
@@ -456,16 +554,17 @@ impl DependenciesPage {
         let height = (rows.len() as f32 + 1.0) * (ui.theme().row_height + 10.0) + 8.0;
         let (mut selection, mut sort) = (fabric_ui::widgets::Selection::new(), None);
         let mut asked: Option<(Value, String)> = None;
+        let mut opened: Option<(Value, usize)> = None;
         let results = &self.results;
         ui.table("dependencies", fabric_ui::widgets::ListOptions::new("Dependencies", rows.len()).height(height).not_selectable(), &columns, &mut sort, &mut selection, |ui, cell| {
             let Some(d) = rows.get(cell.row) else { return };
             let name = d["name"].as_str().unwrap_or_default();
             match cell.column {
                 0 => {
-                    crate::terminals::bold_label(ui, name);
+                    crate::widgets::fitted_label(ui, name, false, true);
                 }
                 1 => {
-                    ui.weak(&format!("{} · {}{}", d["manager"].as_str().unwrap_or_default(), d["file"].as_str().unwrap_or_default(), if d["dev"] == true { " · dev" } else { "" }));
+                    crate::widgets::fitted_label(ui, &format!("{} · {}{}", d["manager"].as_str().unwrap_or_default(), d["file"].as_str().unwrap_or_default(), if d["dev"] == true { " · dev" } else { "" }), true, false);
                 }
                 2 => {
                     ui.label(d["current"].as_str().filter(|c| !c.is_empty()).unwrap_or("?"));
@@ -495,10 +594,12 @@ impl DependenciesPage {
                             let fixed = v["fixed"].as_str().filter(|f| !f.is_empty()).map(|f| format!(", fixed in {f}")).unwrap_or_default();
                             (v["id"].as_str().unwrap_or("Vulnerable").to_string(), "danger", format!("{}{fixed}", v["summary"].as_str().unwrap_or_default()))
                         })
+                        .chain(d["notices"].as_array().into_iter().flatten().map(notice_badge))
                         .collect();
-                    ui.horizontal(|ui| {
-                        crate::widgets::badges_fitted(ui, &notices);
-                    });
+                    // (Each a button: its notice opened in a dialog)
+                    if let Some(at) = ui.horizontal(|ui| crate::widgets::badge_buttons_fitted(ui, &notices)) {
+                        opened = Some((d.clone(), at));
+                    }
                 }
                 6 => {
                     if let Some((text, variant)) = results.get(name) {
@@ -538,7 +639,98 @@ impl DependenciesPage {
         if let Some((d, to)) = asked {
             self.ask_update(&d, &to);
         }
+        if opened.is_some() {
+            self.opened = opened;
+        }
     }
+
+    /// The notice opened: what it is, what it affects and what fixes it, its details as markdown, where to read more,
+    /// and Previous and Next through the dependency's other notices.
+    fn notice_ui(&mut self, ui: &mut Ui) {
+        let Some((d, at)) = self.opened.take() else { return };
+        let all = advisories(&d);
+        let Some((notice, vulnerability)) = all.get(at).cloned() else { return };
+        let text = |key: &str| notice[key].as_str().unwrap_or_default().to_string();
+        let (id, name) = (text("id"), d["name"].as_str().unwrap_or_default().to_string());
+        let title = if id.is_empty() { String::from("Notice") } else { id.clone() };
+        let mut actions = Vec::new();
+        if all.len() > 1 {
+            actions.push(crate::widgets::Action::icon("Previous", "chevron|rotate:180", "secondary").enabled(at > 0));
+            actions.push(crate::widgets::Action::icon("Next", "chevron", "secondary").enabled(at + 1 < all.len()));
+        }
+        let url = text("url");
+        if url.starts_with("https://") {
+            actions.push(crate::widgets::Action::icon("Open on OSV", "arrow-corner-from-square", "primary"));
+        }
+        let mut open = true;
+        let mut link = None;
+        let answer = crate::layout::DialogForm::new(&title, &actions).width(760.0).cancel("Close").show(ui, &mut open, |ui| {
+            let (kind, variant) = if vulnerability { (String::from("Vulnerability"), "danger") } else { (notice_badge(&notice).2.split(':').next().unwrap_or("Notice").to_string(), "warning") };
+            ui.horizontal_wrapped(|ui| {
+                crate::widgets::badge(ui, &kind, variant);
+                if all.len() > 1 {
+                    ui.weak(&format!("{} of {}", at + 1, all.len()));
+                }
+            });
+            let summary = text("summary");
+            if !summary.is_empty() {
+                crate::terminals::bold_label(ui, &summary);
+            }
+            crate::layout::section(ui, "Affects", None, |ui| {
+                crate::widgets::term(ui, "Dependency:", &format!("{name} {} ({})", d["current"].as_str().unwrap_or("?"), d["file"].as_str().unwrap_or_default()));
+                let fixed = text("fixed");
+                crate::widgets::term(ui, "Fixed in:", if fixed.is_empty() { "No fixed version is named" } else { &fixed });
+                for (label, key) in [("Severity:", "severity"), ("Published:", "published"), ("Changed:", "modified")] {
+                    let value = text(key);
+                    if !value.is_empty() {
+                        crate::widgets::term(ui, label, &value);
+                    }
+                }
+                let aliases: Vec<&str> = notice["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                if !aliases.is_empty() {
+                    crate::widgets::term(ui, "Also known as:", &aliases.join(", "));
+                }
+            });
+            let details = text("details");
+            if !details.is_empty() {
+                // (The advisory database's text: drawn as markdown, never run or loaded)
+                crate::layout::section(ui, "Details", None, |ui| {
+                    if let Some(url) = crate::webui_md::markdown_read_ui(ui, &details, crate::webui_md::Reading { joined: true, front_matter: false, base: None }) {
+                        link = Some(url);
+                    }
+                });
+            }
+            let references: Vec<String> = notice["references"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            if !references.is_empty() {
+                crate::layout::section(ui, "Read More", None, |ui| {
+                    for (n, r) in references.iter().enumerate() {
+                        if ui.push_id(("reference", n), |ui| crate::widgets::link(ui, r)).clicked() {
+                            link = Some(r.clone());
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(url) = link {
+            crate::layout::open_link(&self.app, &url);
+        }
+        let mut at = at;
+        match answer.pressed.map(|p| (p, actions[p].text)) {
+            Some((_, "Previous")) => at = at.saturating_sub(1),
+            Some((_, "Next")) => at += 1,
+            Some((_, "Open on OSV")) => crate::layout::open_link(&self.app, &url),
+            _ => {}
+        }
+        if open && !answer.cancelled {
+            self.opened = Some((d, at));
+        }
+    }
+}
+
+/// A dependency's notices in the order its badges show them: vulnerabilities (true), then the others.
+fn advisories(d: &Value) -> Vec<(Value, bool)> {
+    let listed = |key: &str, vulnerable: bool| d[key].as_array().cloned().unwrap_or_default().into_iter().map(move |n| (n, vulnerable));
+    listed("vulnerable", true).chain(listed("notices", false)).collect()
 }
 
 #[cfg(test)]
@@ -556,6 +748,62 @@ mod tests {
         assert_eq!(vulnerable_in(&json!({ "dependencies": [{ "vulnerable": [{ "id": "GHSA-1" }] }, { "vulnerable": [] }] })), 1);
     }
 
+    /// An update asked about in one project's protected environment is let go when another project opens, so it's
+    /// never sent there.
+    #[test]
+    fn an_update_waiting_to_be_confirmed_is_let_go_when_another_project_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = DependenciesPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/elsewhere/first"));
+        page.confirm.ask(vec![json!({ "file": "Cargo.toml", "name": "serde", "version": "2.1.0" })], String::from("Production"), false);
+        page.watch();
+        assert_eq!(page.project, None);
+        assert!(page.confirm.pending.is_none());
+    }
+
+    /// An informational advisory (RustSec's "unmaintained") shows as a warning notice, never as a vulnerability: not
+    /// counted, filtered or alerted as one (2026-12-09: chrono and paste showed as "2 vulnerable" in red).
+    #[test]
+    fn an_unmaintained_notice_is_never_counted_as_vulnerable() {
+        let chrono = json!({ "name": "chrono", "manager": "cargo", "vulnerable": [], "notices": [{ "id": "RUSTSEC-2026-0543", "summary": "chrono is unmaintained", "kind": "unmaintained" }] });
+        assert_eq!(vulnerable_in(&json!({ "dependencies": [chrono.clone()] })), 0);
+        assert!(!shown(&chrono, 2, ""), "not under Vulnerable");
+        assert_eq!(summary_line(std::slice::from_ref(&chrono), 0, 0), "1 dependencies: 0 with an update, 0 vulnerable, 1 with other notices");
+        let (id, variant, tip) = notice_badge(&chrono["notices"][0]);
+        assert_eq!((id.as_str(), variant), ("RUSTSEC-2026-0543", "warning"));
+        assert!(tip.starts_with("No longer maintained (not a vulnerability)"), "{tip}");
+    }
+
+    /// A notice's badge is a button: it opens the notice in a dialog, with what it is, what fixes it, its details and
+    /// where to read more, and Next goes on to the dependency's other notices.
+    #[test]
+    fn a_notices_badge_opens_its_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(DependenciesPage::new(app, Arc::new(|| {}))));
+        let rows = vec![json!({ "name": "chrono", "manager": "cargo", "file": "Cargo.toml", "current": "0.4.45", "range": "0.4", "newest": "0.4.45",
+            "vulnerable": [{ "id": "GHSA-9", "summary": "Bad parse", "details": "Reads **past** the end.", "fixed": "0.4.46", "aliases": ["CVE-2026-1"], "references": ["https://example.com/advisory"], "url": "https://osv.dev/vulnerability/GHSA-9" }],
+            "notices": [{ "id": "RUSTSEC-2026-0543", "summary": "chrono is unmaintained", "kind": "unmaintained", "details": "All versions are affected.", "url": "https://osv.dev/vulnerability/RUSTSEC-2026-0543" }] })];
+        let drawn = page.clone();
+        let mut harness = Harness::new(move |ui| {
+            let mut p = drawn.borrow_mut();
+            p.table_ui(ui, &rows);
+            p.notice_ui(ui);
+        });
+        harness.set_size(vec2(1600.0, 900.0)).steps(2);
+        harness.click(Role::Button, "GHSA-9").steps(2);
+        let all = harness.tree().dump();
+        for shown in ["Bad parse", "past", "0.4.46", "CVE-2026-1", "https://example.com/advisory", "Vulnerability", "1 of 2"] {
+            assert!(all.contains(shown), "{shown}: {all}");
+        }
+        harness.click(Role::Button, "Next").steps(2);
+        let all = harness.tree().dump();
+        assert!(all.contains("chrono is unmaintained") && all.contains("All versions are affected.") && all.contains("No longer maintained"), "{all}");
+        harness.click(Role::Button, "Close").steps(2);
+        assert!(page.borrow().opened.is_none(), "closed");
+    }
+
     /// A row's notices and its newest version's step stay in their cells (2026-12-08: four notices ran past the
     /// Notices column, and "major" was cut by the Last Update column): as many notices as fit, then "+N" for the rest.
     #[test]
@@ -564,7 +812,7 @@ mod tests {
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let page = std::rc::Rc::new(std::cell::RefCell::new(DependenciesPage::new(app, Arc::new(|| {}))));
         let vulnerable: Vec<Value> = (0..4).map(|n| json!({ "id": format!("RUSTSEC-2026-00{n}{n}"), "summary": "Bad" })).collect();
-        let rows = vec![json!({ "name": "git2", "manager": "cargo", "file": "native/Cargo.toml", "current": "0.19.0", "inRange": "0.19.0", "range": "0.19", "newest": "0.21.0", "step": "major", "vulnerable": vulnerable })];
+        let rows = vec![json!({ "name": "git2", "manager": "cargo", "file": "native/Cargo.toml", "current": "2.19.0", "inRange": "2.19.0", "range": "2.19", "newest": "2.21.0", "step": "major", "vulnerable": vulnerable })];
         let drawn = page.clone();
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().table_ui(ui, &rows));
         harness.set_size(vec2(1400.0, 400.0)).steps(2);
@@ -572,10 +820,10 @@ mod tests {
         let (notices, last) = (header("Notices"), header("Last Update"));
         let step = harness.get_label("major").rect;
         assert!(step.max.x <= notices.min.x, "major in Newest: {step:?} {notices:?}");
-        let shown: Vec<Rect> = harness.all(Role::Label).into_iter().filter(|l| l.label.starts_with("RUSTSEC")).map(|l| l.rect).collect();
+        let shown: Vec<Rect> = harness.all(Role::Button).into_iter().filter(|l| l.label.starts_with("RUSTSEC")).map(|l| l.rect).collect();
         assert!(!shown.is_empty() && shown.len() < 4, "{shown:?}");
         assert!(shown.iter().all(|r| r.max.x <= last.min.x), "in Notices: {shown:?} {last:?}");
-        let more = harness.all(Role::Label).into_iter().find(|l| l.label.contains("more: RUSTSEC")).expect("+N for the rest");
+        let more = harness.all(Role::Button).into_iter().find(|l| l.label.contains("more: RUSTSEC")).expect("+N for the rest");
         assert!(more.rect.max.x <= last.min.x, "{more:?}");
     }
 
@@ -688,5 +936,137 @@ mod tests {
         // Its result beside the row once its run ends, and the commit drafted
         until(&mut h, "result shown", &|h| h.tree().dump().contains("Updated, tests passed"));
         until(&mut h, "the commit drafted", &|_| taskproxy::shell_view::project_value(&app, "_gitCommitMessages").is_some_and(|(_, v)| v.to_string().contains("Update lodash from 4.17.20 to 4.17.21")));
+    }
+
+    /// An update started in one project says nothing in the next one opened when it ends (it said "Updated" beside a
+    /// dependency of the same name there).
+    #[test]
+    fn an_update_ending_after_another_project_opened_says_nothing_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = DependenciesPage::new(app, Arc::new(|| {}));
+        page.inbox.lock().unwrap().push(Incoming::Started(String::from("lodash"), false, Ok(String::from("Update: lodash"))));
+        page.watch();
+        assert_eq!(page.results.get("lodash"), Some(&(String::from("Updating…"), "info")));
+        // (The page's project was another, and the one open now is none)
+        page.project = Some(String::from("/elsewhere/first"));
+        page.inbox.lock().unwrap().push(Incoming::Ended(String::from("Update: lodash"), Some(0)));
+        page.watch();
+        assert_eq!(page.project, None);
+        assert_eq!(page.results.get("lodash"), None);
+    }
+
+    /// An update that ends well shows in its row: the version it's at now, no update it's had offered, a newer one still
+    /// offered, and a vulnerability that version fixes gone; one that failed changes nothing (2026-12-09: rows kept the
+    /// old version and their In Range buttons after updating).
+    #[test]
+    fn an_update_that_ends_well_shows_its_new_version_and_offers_it_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = DependenciesPage::new(app, Arc::new(|| {}));
+        let row = |file: &str| json!({ "name": "xunit", "manager": "nuget", "file": file, "current": "4.0.1", "inRange": "4.0.2", "newest": "5.1.0", "step": "major",
+            "update": "dotnet add package xunit --version 4.0.2", "updateInRange": "dotnet add package xunit --version 4.0.2",
+            "vulnerable": [{ "id": "GHSA-1", "fixed": "4.0.2" }, { "id": "GHSA-2", "fixed": "4.10.0" }], "notices": [] });
+        page.listed = Some(Ok(json!({ "dependencies": [row("A/A.csproj"), row("B/B.csproj")] })));
+        page.targets.insert(String::from("xunit"), vec![(String::from("A/A.csproj"), String::from("4.0.2"))]);
+        page.inbox.lock().unwrap().extend([Incoming::Started(String::from("xunit"), false, Ok(String::from("Update: xunit"))), Incoming::Ended(String::from("Update: xunit"), Some(0))]);
+        page.watch();
+        let listed = page.listed.clone().unwrap().unwrap();
+        let (a, b) = (&listed["dependencies"][0], &listed["dependencies"][1]);
+        assert_eq!((a["current"].as_str(), a["updateInRange"].is_null()), (Some("4.0.2"), true));
+        assert!(a["update"].is_string(), "the newest still offered: {a}");
+        assert_eq!(a["vulnerable"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["GHSA-2"]);
+        assert_eq!(b["current"], "4.0.1", "the same package in another file isn't the one updated");
+        // To the newest: nothing left to offer
+        page.targets.insert(String::from("xunit"), vec![(String::from("B/B.csproj"), String::from("5.1.0"))]);
+        page.inbox.lock().unwrap().extend([Incoming::Started(String::from("xunit"), false, Ok(String::from("Update: xunit 2"))), Incoming::Ended(String::from("Update: xunit 2"), Some(0))]);
+        page.watch();
+        let b = page.listed.clone().unwrap().unwrap()["dependencies"][1].clone();
+        assert!(b["update"].is_null() && b["updateInRange"].is_null() && b["step"] == "", "{b}");
+        // Failed: as it was
+        page.targets.insert(String::from("xunit"), vec![(String::from("A/A.csproj"), String::from("5.1.0"))]);
+        page.inbox.lock().unwrap().extend([Incoming::Started(String::from("xunit"), false, Ok(String::from("Update: xunit 3"))), Incoming::Ended(String::from("Update: xunit 3"), Some(1))]);
+        page.watch();
+        assert_eq!(page.listed.clone().unwrap().unwrap()["dependencies"][0]["current"], "4.0.2");
+    }
+
+    /// An update started without its tests (Update in Range) never says its tests passed, though the dialog's Run the
+    /// Tests After is on (it said what the dialog's choice was when the update started, not the update's).
+    #[test]
+    fn an_update_says_tests_passed_only_when_it_ran_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = DependenciesPage::new(app, Arc::new(|| {}));
+        page.chosen = Some((false, true));
+        page.inbox.lock().unwrap().extend([
+            Incoming::Started(String::from("lodash"), false, Ok(String::from("Update: lodash"))),
+            Incoming::Started(String::from("serde"), true, Ok(String::from("Update: serde"))),
+            Incoming::Ended(String::from("Update: lodash"), Some(0)),
+            Incoming::Ended(String::from("Update: serde"), Some(0)),
+        ]);
+        page.watch();
+        assert_eq!(page.results.get("lodash"), Some(&(String::from("Updated"), "success")));
+        assert_eq!(page.results.get("serde"), Some(&(String::from("Updated, tests passed"), "success")));
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_dependenciespage_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::dependencies::DependenciesPage::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "run-changed", serde_json::json!({ "terminalId": "Update: lodash", "run": { "run": 1, "status": "Finished", "exitCode": 0 } }));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "run-changed", serde_json::json!({ "terminalId": "Update: lodash", "run": { "run": 2, "status": "Finished", "exitCode": 0 } }));
+        assert_eq!(woken_now(), before, "not heard once dropped");
+    }
+
+    /// A run that says Finished again (its output cleared, say) is acted on once; the terminal's next run is heard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_finishing_again_is_heard_once_by_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = DependenciesPage::new(app.clone(), Arc::new(|| {}));
+        let ended = |run: u64| taskproxy::shell_view::testing::send_event(&app, "run-changed", json!({ "projectId": "p", "terminalId": "Update: lodash", "run": { "run": run, "status": "Finished", "exitCode": 1 } }));
+        let heard = || page.inbox.lock().unwrap().len();
+        ended(1);
+        ended(1);
+        assert_eq!(heard(), 1, "once for the run");
+        ended(2);
+        assert_eq!(heard(), 2, "the next run heard");
+    }
+
+    /// Update in Range in a protected environment asks once for every update in range (it asked about each in turn,
+    /// each question replacing the last, so only the last was sent).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_in_range_asks_once_for_the_whole_batch_in_a_protected_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("get_project_data", json!({ "project": { "name": "Repo", "path": root.to_string_lossy() } })).await;
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        call("patch_project_data", json!({ "id": id, "patch": { "set": { "_environments": [{ "name": "prod", "protected": true }] } }, "screen": "test" })).await;
+        let mut page = DependenciesPage::new(app, Arc::new(|| {}));
+        let in_range = [json!({ "file": "package.json", "name": "lodash", "inRange": "4.17.21" }), json!({ "file": "package.json", "name": "react", "inRange": "18.3.1" })];
+        page.update_in_range(&in_range);
+        let (batch, _) = page.confirm.pending.clone().expect("asked first");
+        let names: Vec<&str> = batch.iter().filter_map(|b| b["name"].as_str()).collect();
+        assert_eq!(names, ["lodash", "react"]);
     }
 }

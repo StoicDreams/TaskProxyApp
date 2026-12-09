@@ -272,7 +272,7 @@ impl Settings {
         // A track with a thumb landing on whole threads, the count beside it, as the web one has it (what it is in
         // its tooltip and for a screen reader)
         let r = ui.horizontal(|ui| {
-            let count_w = ui.layout_text(&format!("All {all} threads"), ui.theme().text_size, None).size.x + ui.theme().item_spacing.x;
+            let count_w = Self::count_room(ui, all) + ui.theme().item_spacing.x;
             let w = (ui.available_width() - count_w).max(80.0);
             let r = ui.add_enabled(can, |ui| ui.range_slider(&mut shown, 1.0..=all as f32, 1.0, w, "CPU threads scripts may use"));
             ui.tooltip(&r, "CPU threads scripts may use");
@@ -291,6 +291,15 @@ impl Settings {
         } else {
             "This computer can't keep scripts to some CPU threads, so only their priority can be lowered."
         });
+    }
+
+    /// The room the thread count beside the slider takes: its widest reading, "12 of 12 threads" being wider than the
+    /// "All 12 threads" it was once measured from (2026-12-09: "2 of 4 thre…").
+    pub(crate) fn count_room(ui: &mut Ui, all: u64) -> f32 {
+        let size = ui.theme().text_size;
+        let all_w = ui.layout_text(&format!("All {all} threads"), size, None).size.x;
+        let most_w = ui.layout_text(&format!("{all} of {all} threads"), size, None).size.x;
+        all_w.max(most_w)
     }
 
     /// Asks whether there's a newer app, saying so while it does.
@@ -650,6 +659,28 @@ mod tests {
         harness.steps(2);
         assert!(harness.all(Role::Dialog).is_empty());
         assert_eq!(settings.borrow_mut().said.take().map(|s| s.1), Some("danger"));
+    }
+
+    /// The thread count beside the slider has room for every way it reads, so none is cut short (2026-12-09: "2 of 4
+    /// thre…", its room measured from "All 4 threads").
+    #[test]
+    fn the_thread_count_has_room_for_every_reading() {
+        let short = std::cell::Cell::new(Vec::new());
+        let mut harness = Harness::new(|ui| {
+            let mut cut = Vec::new();
+            for all in [2u64, 4, 12, 64] {
+                let room = Settings::count_room(ui, all);
+                let size = ui.theme().text_size;
+                for text in std::iter::once(format!("All {all} threads")).chain((1..all).map(|n| format!("{n} of {all} threads"))) {
+                    if ui.layout_text(&text, size, None).size.x > room {
+                        cut.push(text);
+                    }
+                }
+            }
+            short.set(cut);
+        });
+        harness.step();
+        assert_eq!(short.take(), Vec::<String>::new());
     }
 
     /// Plugins the catalog has newer versions of are offered with the app's update, to apply together; a plugin

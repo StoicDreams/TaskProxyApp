@@ -368,11 +368,12 @@ fn parameter_help(script: &str) -> BTreeMap<String, String> {
             trimmed.starts_with('.') && trimmed[1..].starts_with(|c: char| c.is_ascii_uppercase());
         if directive || trimmed.starts_with("#>") {
             finish(&mut current, &mut help);
+            // (By `get`: a directive's word can be followed by any character, one of several bytes too)
             if let Some(rest) = trimmed.strip_prefix('.')
                 && rest.len() > 10
-                && rest[..9].eq_ignore_ascii_case("PARAMETER")
+                && let Some(name) = rest.get(..9).filter(|word| word.eq_ignore_ascii_case("PARAMETER")).and_then(|_| rest.get(9..))
             {
-                let name = rest[9..].split_whitespace().next().unwrap_or_default();
+                let name = name.split_whitespace().next().unwrap_or_default();
                 current = Some((name.to_lowercase(), Vec::new()));
             }
             continue;
@@ -453,7 +454,8 @@ pub fn script_params(script: &str) -> Vec<ScriptParam> {
             let choices: Vec<String> = attributes
                 .iter()
                 .find(|a| a.to_lowercase().starts_with("validateset"))
-                .and_then(|a| Some(&a[a.find('(')? + 1..a.rfind(')')?]))
+                // (By `get`: a `)` before the `(` is no choices, never a panic)
+                .and_then(|a| a.get(a.find('(')? + 1..a.rfind(')')?))
                 .map(|inside| {
                     split_top_level(inside)
                         .into_iter()
@@ -932,5 +934,23 @@ mod tests {
         );
         toggle_all(&mut changes, &[0]);
         assert_eq!(changes[0].include, Inclusion::Include);
+    }
+
+    /// A help directive whose word runs into a character of several bytes (`.EXAMPLE—`) is read, not a panic.
+    #[test]
+    fn a_help_directive_followed_by_a_wide_character_is_read_without_a_panic() {
+        let script = "<#\n.EXAMPLE\u{2014}run it\n.PARAMETER Name\nWho to greet.\n#>\nparam([string]$Name)\n";
+        let params = script_params(script);
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].help, "Who to greet.");
+    }
+
+    /// A ValidateSet whose `)` comes before its `(` (`[ValidateSet['x)(']]`) is read as having no choices, not a panic.
+    #[test]
+    fn a_validate_set_with_its_brackets_out_of_order_is_read_without_a_panic() {
+        let params = script_params("param([ValidateSet['x)(']][string]$Name)\n");
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].name, "Name");
+        assert!(params[0].choices.is_empty());
     }
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
-const KEY: &str = "app-favorite-scripts";
+pub const KEY: &str = "app-favorite-scripts";
 
 /// A path as favorites compare them: forward slashes, lower case only where paths ignore it (Windows, macOS).
 pub fn normalize(path: &str) -> String {
@@ -24,6 +24,43 @@ pub fn is_shown(favorite: &Value, open: &str) -> bool {
         || projects
             .iter()
             .any(|p| p.as_str().is_some_and(|p| normalize(p) == normalize(open)))
+}
+
+/// A new favorite (`id`, named `name`) of block `at` of a page's PowerShell blocks (`blocks`, as `favorite_candidates`
+/// lists them) on page `page` of the project at `project`, shown in that project, its parameters from data.
+pub fn page_favorite(id: &str, name: &str, project: &str, page: &str, at: usize, blocks: &[Value]) -> Value {
+    let chosen = blocks.get(at).cloned().unwrap_or(Value::Null);
+    let text = chosen["text"].as_str().unwrap_or_default();
+    let label = chosen["label"].as_str().filter(|l| !l.is_empty()).map(String::from).unwrap_or_else(|| format!("Script {}", at + 1));
+    let found: Vec<(String, bool)> = page_params(text).into_iter().map(|n| (n, false)).collect();
+    let preview = text.lines().find(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).unwrap_or_default().trim().to_string();
+    json!({
+        "id": id, "name": name, "icon": null, "project": project,
+        "source": { "kind": "page", "page": page, "index": at, "text": text, "count": blocks.len(), "label": label },
+        "params": params_for(&[], &found),
+        "scopes": { "page": true, "project": true, "global": true }, "projects": [project], "preview": preview,
+    })
+}
+
+/// The favorite in `list` that runs block `at` (with `text`) of page `page` of the project at `project`: one at that
+/// place with that text, else the only one with that text on that page.
+pub fn for_block<'a>(list: &'a [Value], project: &str, page: &str, at: usize, text: &str) -> Option<&'a Value> {
+    let on_page: Vec<&Value> = list
+        .iter()
+        .filter(|f| f["source"]["kind"] == "page" && f["source"]["page"] == page && normalize(f["project"].as_str().unwrap_or_default()) == normalize(project))
+        .filter(|f| taskproxy::services::triggers::same_script(f["source"]["text"].as_str().unwrap_or_default(), text))
+        .collect();
+    on_page.iter().find(|f| f["source"]["index"].as_u64() == Some(at as u64)).copied().or_else(|| (on_page.len() == 1).then(|| on_page[0]))
+}
+
+/// Whether one of `list` runs a block with `text` on page `page` of the project at `project` (the page's star filled).
+pub fn has_block(list: &[Value], project: &str, page: &str, text: &str) -> bool {
+    list.iter().any(|f| {
+        f["source"]["kind"] == "page"
+            && f["source"]["page"] == page
+            && normalize(f["project"].as_str().unwrap_or_default()) == normalize(project)
+            && taskproxy::services::triggers::same_script(f["source"]["text"].as_str().unwrap_or_default(), text)
+    })
 }
 
 /// A page script's parameters: the variables it sets (`$name =`), the app's own left out (`pageScriptParams`).
@@ -611,27 +648,15 @@ impl Favorites {
                 .map(|d| d.as_nanos())
                 .unwrap_or_default()
         );
-        let (name, source, params, preview) = if let Some(at) = block {
+        let favorite = if let Some(at) = block {
             let blocks = candidates["blocks"].as_array().cloned().unwrap_or_default();
             let Some(chosen) = blocks.get(at) else { return };
-            let text = chosen["text"].as_str().unwrap_or_default();
             let label = chosen["label"]
                 .as_str()
                 .filter(|l| !l.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| format!("Script {}", at + 1));
-            let found: Vec<(String, bool)> =
-                page_params(text).into_iter().map(|n| (n, false)).collect();
-            (
-                label.clone(),
-                json!({ "kind": "page", "page": candidates["page"], "index": at, "text": text, "count": blocks.len(), "label": label }),
-                params_for(&[], &found),
-                text.lines()
-                    .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string(),
-            )
+            page_favorite(&id, &label, project, candidates["page"].as_str().unwrap_or_default(), at, &blocks)
         } else if let Some(path) = file {
             let name = path
                 .rsplit('/')
@@ -639,19 +664,14 @@ impl Favorites {
                 .unwrap_or(path)
                 .trim_end_matches(".ps1")
                 .to_string();
-            (
-                name,
-                json!({ "kind": "file", "path": path }),
-                Vec::new(),
-                String::new(),
-            )
+            json!({
+                "id": id, "name": name, "icon": null, "project": project, "source": { "kind": "file", "path": path }, "params": [],
+                "scopes": { "page": true, "project": true, "global": true }, "projects": [project], "preview": "",
+            })
         } else {
             return;
         };
-        let favorite = json!({
-            "id": id, "name": name, "icon": null, "project": project, "source": source, "params": params,
-            "scopes": { "page": true, "project": true, "global": true }, "projects": [project], "preview": preview,
-        });
+        let name = favorite["name"].as_str().unwrap_or_default().to_string();
         let mut list = self.all();
         list.push(favorite.clone());
         self.save(list);

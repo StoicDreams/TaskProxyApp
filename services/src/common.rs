@@ -208,6 +208,10 @@ pub(crate) fn ensure_inside_root(root: &Path, target: &Path) -> Result<(), Strin
     let root = fs::canonicalize(root).map_err(|err| err.to_string())?;
     let mut existing = target;
     while fs::symlink_metadata(existing).is_err() {
+        // (A `..` after a folder that isn't there yet climbs once it's made: `root/new/../../x` is outside)
+        if matches!(existing.components().next_back(), Some(std::path::Component::ParentDir)) {
+            return Err(outside());
+        }
         existing = existing.parent().ok_or_else(outside)?;
     }
     let resolved = fs::canonicalize(existing).map_err(|_| outside())?;
@@ -243,6 +247,12 @@ pub(crate) fn real_relative(root: &Path, target: &Path) -> Option<PathBuf> {
     resolved.strip_prefix(&root).ok().map(Path::to_path_buf)
 }
 
+/// Whether `target` is inside a `.git` folder once links are followed, or can't be placed inside `root` at all. A
+/// path's words can't say: `g/config`, `g` a link a repository brought to `.git`, is `.git/config`.
+pub(crate) fn reaches_git_dir(root: &Path, target: &Path) -> bool {
+    real_relative(root, target).is_none_or(|real| targets_git_dir(&real))
+}
+
 /// Replace a file in one step, so a crash mid-write cannot leave it truncated.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -263,6 +273,28 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     write_result
+}
+
+/// A count with thousands apart: 1,234,567.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Write one of a project's own files (`.taskproxy/...`) in one step, refusing a path a link leads outside the
+/// project: a repository can bring `.taskproxy` (or a file in it) as a link to anywhere.
+pub(crate) fn write_in_project(root: &Path, file: &Path, contents: &[u8]) -> io::Result<()> {
+    if ensure_inside_root(root, file).is_err() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it leads outside the project"));
+    }
+    write_atomic(file, contents)
 }
 
 /// Visit every file below a project root. Honors `.gitignore` and never follows symbolic links.
@@ -436,6 +468,18 @@ mod tests {
         assert!(ensure_inside_root(dir.path(), &dir.path().join("new/folder/file.txt")).is_ok());
     }
 
+    /// A `..` after a folder not made yet leads out once the folders are made (`create_dir_all` makes `new`, then
+    /// climbs twice), so it's refused, though nothing on the way exists to say so.
+    #[test]
+    fn climbing_out_past_a_folder_not_made_yet_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        assert!(ensure_inside_root(&root, &root.join("new/../../outside.txt")).is_err());
+        assert!(ensure_inside_root(&root, &root.join("new/../inside.txt")).is_err(), "a climb past one not made yet isn't followed");
+        assert!(ensure_inside_root(&root, &root.join("new/inside.txt")).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn symbolic_links_out_of_the_root_are_refused() {
@@ -446,6 +490,32 @@ mod tests {
         assert!(ensure_inside_root(&root, &root.join("up/x.txt")).is_err());
         std::os::unix::fs::symlink(&root, root.join("self")).unwrap();
         assert!(ensure_inside_root(&root, &root.join("self/x.txt")).is_ok());
+    }
+
+    #[test]
+    fn counts_have_their_thousands_apart() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
+        assert_eq!(thousands(1234567), "1,234,567");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_behind_a_taskproxy_link_out_of_the_project_isnt_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(".taskproxy")).unwrap();
+        let err = write_in_project(&root, &root.join(".taskproxy/parts.json"), b"{}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!elsewhere.join("parts.json").exists());
+
+        let inside = tempfile::tempdir().unwrap();
+        write_in_project(inside.path(), &inside.path().join(".taskproxy/parts.json"), b"{}").unwrap();
+        assert_eq!(fs::read_to_string(inside.path().join(".taskproxy/parts.json")).unwrap(), "{}");
     }
 
     #[test]

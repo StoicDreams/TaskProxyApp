@@ -2,7 +2,7 @@
 //! HMAC-SHA256 with a static key), key method 2's PRF (TLS 1.0's, MD5 and SHA-1), the data channel's keys and its
 //! AES-256-GCM packets, and the replay window both use.
 
-use aes_gcm::aead::AeadInPlace;
+use aes_gcm::aead::{AeadInOut, Nonce, Tag};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use hmac::Mac;
 
@@ -108,7 +108,7 @@ impl TlsCrypt {
         header.extend_from_slice(&now_secs.to_be_bytes());
         let tag = hmac_sha256(&self.send.hmac[..32], &[&header, inner]);
         let mut body = inner.to_vec();
-        let mut cipher = Aes256Ctr::new((&self.send.cipher[..32]).into(), (&tag[..16]).into());
+        let mut cipher = Aes256Ctr::new_from_slices(&self.send.cipher[..32], &tag[..16]).expect("a 32-byte key and a 16-byte IV");
         cipher.apply_keystream(&mut body);
         let mut packet = header;
         packet.extend_from_slice(&tag);
@@ -125,7 +125,7 @@ impl TlsCrypt {
         let header = &packet[..head_len + 8];
         let tag = &packet[head_len + 8..head_len + 40];
         let mut body = packet[head_len + 40..].to_vec();
-        let mut cipher = Aes256Ctr::new((&self.receive.cipher[..32]).into(), (&tag[..16]).into());
+        let mut cipher = Aes256Ctr::new_from_slices(&self.receive.cipher[..32], &tag[..16]).expect("a 32-byte key and a 16-byte IV");
         cipher.apply_keystream(&mut body);
         let expected = hmac_sha256(&self.receive.hmac[..32], &[header, &body]);
         if !same(&expected, tag) {
@@ -271,7 +271,7 @@ impl DataKeys {
         // (P_DATA_V2's opcode and peer id are authenticated with the packet id; P_DATA_V1's opcode isn't)
         let aad = if peer_id.is_some() { packet.clone() } else { id.to_be_bytes().to_vec() };
         let mut body = plain.to_vec();
-        let tag = self.send.cipher.encrypt_in_place_detached((&self.send.nonce(id)).into(), &aad, &mut body).map_err(|_| String::from("A data packet couldn't be encrypted."))?;
+        let tag = self.send.cipher.encrypt_inout_detached(&Nonce::<aes_gcm::Aes256Gcm>::from(self.send.nonce(id)), &aad, body.as_mut_slice().into()).map_err(|_| String::from("A data packet couldn't be encrypted."))?;
         packet.extend_from_slice(&tag);
         packet.extend_from_slice(&body);
         Ok(packet)
@@ -291,7 +291,7 @@ impl DataKeys {
         let mut body = packet[head + 20..].to_vec();
         self.receive
             .cipher
-            .decrypt_in_place_detached((&self.receive.nonce(id)).into(), aad, &mut body, tag.into())
+            .decrypt_inout_detached(&Nonce::<aes_gcm::Aes256Gcm>::from(self.receive.nonce(id)), aad, body.as_mut_slice().into(), &Tag::<aes_gcm::Aes256Gcm>::try_from(tag).map_err(|_| String::from("A data packet too short."))?)
             .map_err(|_| String::from("A data packet's tag didn't check."))?;
         if !self.replay.accept(id as u64) {
             return Err(String::from("A data packet was replayed."));

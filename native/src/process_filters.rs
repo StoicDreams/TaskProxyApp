@@ -206,8 +206,31 @@ fn has_kind(kind: &str, p: &Process) -> Option<bool> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many rules' patterns were compiled on this thread, for tests that check it's once a filter, not once a
+    /// process.
+    pub static PATTERNS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A "matches pattern" rule's pattern, compiled: None for another rule, or a pattern that can't be read.
+fn pattern_of(rule: &Rule) -> Option<regex::Regex> {
+    if rule.op != "regex" || field_kind(&rule.field) != Some(FieldKind::Text) {
+        return None;
+    }
+    #[cfg(test)]
+    PATTERNS_BUILT.with(|n| n.set(n.get() + 1));
+    regex::RegexBuilder::new(rule.value.trim()).case_insensitive(true).build().ok()
+}
+
 /// Whether a process passes one rule. A rule that can't be read, such as a broken pattern, passes everything.
+#[cfg(test)]
 pub fn rule_matches(rule: &Rule, p: &Process, now: u64) -> bool {
+    rule_matches_with(rule, pattern_of(rule).as_ref(), p, now)
+}
+
+/// `rule_matches` with the rule's pattern compiled already (`pattern_of`).
+fn rule_matches_with(rule: &Rule, pattern: Option<&regex::Regex>, p: &Process, now: u64) -> bool {
     let Some(kind) = field_kind(&rule.field) else {
         return true;
     };
@@ -262,11 +285,7 @@ pub fn rule_matches(rule: &Rule, p: &Process, now: u64) -> bool {
             match rule.op.as_str() {
                 "set" => !text.is_empty(),
                 "unset" => text.is_empty(),
-                "regex" => regex::RegexBuilder::new(wanted)
-                    .case_insensitive(true)
-                    .build()
-                    .map(|pattern| pattern.is_match(value))
-                    .unwrap_or(true),
+                "regex" => pattern.is_none_or(|pattern| pattern.is_match(value)),
                 "is" => text == needle,
                 "isnt" => text != needle,
                 "starts" => text.starts_with(&needle),
@@ -278,14 +297,28 @@ pub fn rule_matches(rule: &Rule, p: &Process, now: u64) -> bool {
     }
 }
 
+#[cfg(test)]
 pub fn filter_matches(filter: &Filter, p: &Process, now: u64) -> bool {
-    if filter.rules.is_empty() {
-        return true;
+    Matcher::new(filter).matches(p, now)
+}
+
+/// A filter ready to test many processes: its patterns compiled once, not once for each process.
+pub struct Matcher<'a> {
+    filter: &'a Filter,
+    patterns: Vec<Option<regex::Regex>>,
+}
+
+impl<'a> Matcher<'a> {
+    pub fn new(filter: &'a Filter) -> Matcher<'a> {
+        Matcher { filter, patterns: filter.rules.iter().map(pattern_of).collect() }
     }
-    if filter.any {
-        filter.rules.iter().any(|rule| rule_matches(rule, p, now))
-    } else {
-        filter.rules.iter().all(|rule| rule_matches(rule, p, now))
+
+    pub fn matches(&self, p: &Process, now: u64) -> bool {
+        if self.filter.rules.is_empty() {
+            return true;
+        }
+        let mut each = self.filter.rules.iter().zip(&self.patterns).map(|(rule, pattern)| rule_matches_with(rule, pattern.as_ref(), p, now));
+        if self.filter.any { each.any(|yes| yes) } else { each.all(|yes| yes) }
     }
 }
 
@@ -514,6 +547,16 @@ mod tests {
         };
         more(&mut process);
         process
+    }
+
+    /// A pattern rule was compiled again for every process, each time the rows were worked out.
+    #[test]
+    fn a_filters_pattern_is_compiled_once_for_every_process() {
+        let settings = Settings::read(&json!({ "filter": "custom", "tree": false, "custom": { "match": "all", "rules": [{ "field": "command", "op": "regex", "value": r"--port \d+" }, { "field": "name", "op": "contains", "value": "v" }] } }));
+        let processes: Vec<Process> = (0..5).map(|pid| p(|p| p.pid = pid)).collect();
+        let before = PATTERNS_BUILT.with(std::cell::Cell::get);
+        assert_eq!(crate::processes::rows(&processes, &settings, "", 0).len(), 5);
+        assert_eq!(PATTERNS_BUILT.with(std::cell::Cell::get) - before, 1);
     }
 
     #[test]

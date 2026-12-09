@@ -342,13 +342,10 @@ impl Media {
         {
             self.note = Some(err.to_string());
         }
-        // While it plays, drawn again for its next frame
+        // While it plays, drawn again for its next frame (a frame asked for, never a task per frame, which piled up
+        // a waking task for every frame drawn meanwhile)
         if state == State::Playing {
-            let wake = self.wake.clone();
-            taskproxy::app::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                wake();
-            });
+            ui.ctx().request_repaint_after(0.015);
         }
         true
     }
@@ -420,6 +417,42 @@ mod tests {
         let (width, height) = crate::media_codecs::stand_in::PICTURE;
         assert_eq!((shown.index, shown.width, shown.height, shown.rgba.len()), (0, width, height, (width * height * 4) as usize));
         assert_eq!(FRAMES_DECODED_HERE.with(|n| n.get()), 0, "nothing decoded on the asking thread");
+    }
+
+    /// While a video plays, each frame asks the window for the next one (a task a frame waking the window piled up:
+    /// every frame drawn meanwhile added another).
+    #[test]
+    fn a_playing_video_asks_for_its_next_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let media = std::rc::Rc::new(std::cell::RefCell::new(Media::new(app, Arc::new(|| {}))));
+        // (Silent, so the computer's clock plays it)
+        let clip = read_clip(include_bytes!("../tests/fixtures/clip-av1.mp4")).unwrap_or_else(|why| panic!("{why}"));
+        assert!(clip.audio.is_none());
+        let wake = media.borrow().wake.clone();
+        media.borrow_mut().video = Some((String::from("clip-av1.mp4"), Watch::Ready(Box::new(Ready::new(clip, wake)))));
+        let drawn = media.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, "clip-av1.mp4");
+        });
+        h.set_size(vec2(800.0, 600.0)).step();
+        // (Its clock is held at the start before each frame: the computer's clock would end the short clip on a
+        // machine busy enough to take that long between frames)
+        let hold = |media: &std::cell::RefCell<Media>| {
+            if let Some((_, Watch::Ready(ready))) = &mut media.borrow_mut().video
+                && ready.since.is_some()
+            {
+                ready.since = Some(std::time::Instant::now());
+            }
+        };
+        h.click(fabric_ui::Role::Button, "Play");
+        hold(&media);
+        h.step();
+        assert!(h.query(fabric_ui::Role::Button, "Pause").is_some(), "{}", h.tree().dump());
+        for _ in 0..5 {
+            hold(&media);
+            assert!(h.step().repaint_after.is_some_and(|s| s <= 0.05), "the next frame asked for");
+        }
     }
 
     #[test]

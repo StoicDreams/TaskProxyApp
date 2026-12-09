@@ -77,8 +77,22 @@ impl OllamaState {
 }
 
 struct Pull {
+    /// Which pull of its model this is, so a pull that ends forgets only itself, never one started after it.
+    id: u64,
     progress: PullProgress,
     stop: Option<tokio::task::AbortHandle>,
+}
+
+/// The pulls started, numbered.
+static PULLS_STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Forgets pull `id` of `model`, once it ended: one cancelled and started again is another pull, kept.
+fn forget_pull(state: &OllamaState, model: &str, id: u64) {
+    if let Ok(mut pulls) = state.pulls.lock()
+        && pulls.get(model).is_some_and(|pull| pull.id == id)
+    {
+        pulls.remove(model);
+    }
 }
 
 /// A pull's progress, as `ollama-pull` events and `ollama_pulls` say it.
@@ -607,6 +621,10 @@ impl PullReader {
                 progress.completed = progress.total;
             }
         }
+        // (A line never ended: a broken server can't fill the memory)
+        if self.partial.len() > BODY_LIMIT {
+            return Err(String::from("Ollama's answer was too large to read."));
+        }
         Ok(())
     }
 }
@@ -689,7 +707,8 @@ pub(crate) fn ollama_pull(app: AppCtx, model: String) -> Result<PullProgress, St
         return Ok(going.progress.clone());
     }
     let progress = PullProgress { model: model.clone(), phase: String::from("Starting"), ..Default::default() };
-    pulls.insert(model.clone(), Pull { progress: progress.clone(), stop: None });
+    let id = PULLS_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    pulls.insert(model.clone(), Pull { id, progress: progress.clone(), stop: None });
     let (worker, name) = (app.clone(), model.clone());
     let base = state.base();
     let played = state.shown().is_some();
@@ -706,9 +725,7 @@ pub(crate) fn ollama_pull(app: AppCtx, model: String) -> Result<PullProgress, St
                 end.error = Some(err);
             }
         }
-        if let Ok(mut pulls) = worker.state::<OllamaState>().pulls.lock() {
-            pulls.remove(&name);
-        }
+        forget_pull(worker.state::<OllamaState>(), &name, id);
         if end.done {
             super::ai::refresh_ollama_providers(&worker, &base).await;
         }
@@ -974,6 +991,41 @@ pub(crate) mod tests {
         drop(listener);
     }
 
+    /// A pull's stream that never ends a line is refused once it's larger than an answer may be, never kept growing.
+    #[test]
+    fn a_pull_line_that_never_ends_is_refused() {
+        let mut reader = PullReader::default();
+        let mut progress = PullProgress::default();
+        let chunk = vec![b'x'; 1024 * 1024];
+        let mut refused = None;
+        for _ in 0..(BODY_LIMIT / chunk.len() + 2) {
+            if let Err(err) = reader.read(&chunk, &mut progress) {
+                refused = Some(err);
+                break;
+            }
+        }
+        assert_eq!(refused.as_deref(), Some("Ollama's answer was too large to read."));
+        assert!(reader.partial.len() <= BODY_LIMIT + chunk.len());
+    }
+
+    /// A pull cancelled and started again is a new pull: the first one ending (it can, once past its last wait, before
+    /// the cancel stops it) never forgets the second.
+    #[tokio::test]
+    async fn a_pull_that_ends_never_forgets_one_started_after_it() {
+        // (A server that never answers)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (app, _host, _dir) = app_at(&base);
+        ollama_pull(app.clone(), "gemma3:4b".into()).unwrap();
+        let first = app.state::<OllamaState>().pulls.lock().unwrap()["gemma3:4b"].id;
+        ollama_pull_cancel(app.clone(), "gemma3:4b".into()).unwrap();
+        ollama_pull(app.clone(), "gemma3:4b".into()).unwrap();
+        forget_pull(app.state::<OllamaState>(), "gemma3:4b", first);
+        assert_eq!(ollama_pulls(app.clone()).unwrap().len(), 1, "the second pull is still going");
+        ollama_pull_cancel(app, "gemma3:4b".into()).unwrap();
+        drop(listener);
+    }
+
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_tests_ollama_is_never_the_computers_and_one_installed_but_not_running_says_its_version() {
@@ -982,27 +1034,27 @@ pub(crate) mod tests {
         assert_eq!(app.state::<OllamaState>().base(), PLAYED_BASE);
         let played = crate::os::play(&app);
         played.program("/usr/local/bin/ollama", |mut call| {
-            call.print("Warning: could not connect to a running Ollama instance\nWarning: client version is 0.12.3\n");
+            call.print("Warning: could not connect to a running Ollama instance\nWarning: client version is 2.12.3\n");
             0
         });
         let status = ollama_status(app).await.unwrap();
         assert!(!status.running);
         assert_eq!(status.installed.as_deref(), Some("/usr/local/bin/ollama"));
-        assert_eq!(status.version.as_deref(), Some("0.12.3"));
+        assert_eq!(status.version.as_deref(), Some("2.12.3"));
         assert_eq!(played.calls()[0].args, ["--version"]);
     }
 
     #[tokio::test]
     async fn status_says_whether_it_runs_and_its_version_with_this_computers_steps() {
-        let (base, _sent) = fake_ollama(vec![("GET /api/version", r#"{"version":"0.13.1"}"#)], 1).await;
+        let (base, _sent) = fake_ollama(vec![("GET /api/version", r#"{"version":"2.13.1"}"#)], 1).await;
         let (app, _host, _dir) = app_at(&base);
         let status = ollama_status(app).await.unwrap();
         assert!(status.running);
-        assert_eq!(status.version.as_deref(), Some("0.13.1"));
+        assert_eq!(status.version.as_deref(), Some("2.13.1"));
         assert!(!status.install.is_empty() && !status.update.is_empty());
         assert_eq!(status.keep_alive, DEFAULT_KEEP_ALIVE);
-        assert_eq!(version_in("Warning: could not connect to a running Ollama instance\nWarning: client version is 0.12.3\n").as_deref(), Some("0.12.3"));
-        assert_eq!(version_in("ollama version is 0.13.0-rc1").as_deref(), Some("0.13.0-rc1"));
+        assert_eq!(version_in("Warning: could not connect to a running Ollama instance\nWarning: client version is 2.12.3\n").as_deref(), Some("2.12.3"));
+        assert_eq!(version_in("ollama version is 2.13.0-rc1").as_deref(), Some("2.13.0-rc1"));
         for os in ["linux", "macos", "windows"] {
             let (install, update) = install_steps(os);
             assert!(install[0].command.contains("ollama") || install[0].command.contains("Ollama"), "{os}");
@@ -1035,7 +1087,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn context_lengths_are_asked_only_of_an_ollama() {
-        let (base, _sent) = fake_ollama(vec![("GET /api/version", r#"{"version":"0.13.1"}"#), ("POST /api/show", SHOW)], 2).await;
+        let (base, _sent) = fake_ollama(vec![("GET /api/version", r#"{"version":"2.13.1"}"#), ("POST /api/show", SHOW)], 2).await;
         let found = context_lengths(&format!("{base}/v1"), &[String::from("qwen2.5-coder:7b")]).await;
         assert_eq!(found.get("qwen2.5-coder:7b"), Some(&32768));
         let (other, _sent) = fake_ollama(vec![], 1).await;
@@ -1047,7 +1099,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_recordings_ollama_plays_pulls_and_never_asks_ollama() {
         let (app, host, _dir) = app_at("http://127.0.0.1:9");
-        let shown = Shown { installed: true, running: true, version: "0.13.1".into(), loaded: vec![LoadedModel { name: "llama3.2:3b".into(), ..Default::default() }], pace_ms: Some(0), ..Default::default() };
+        let shown = Shown { installed: true, running: true, version: "2.13.1".into(), loaded: vec![LoadedModel { name: "llama3.2:3b".into(), ..Default::default() }], pace_ms: Some(0), ..Default::default() };
         *app.state::<OllamaState>().shown.lock().unwrap() = Some(shown);
         assert!(ollama_status(app.clone()).await.unwrap().running);
         ollama_pull(app.clone(), "gemma3:12b".into()).unwrap();

@@ -245,7 +245,8 @@ fn edit_ui(ui: &mut Ui, page: &mut TasksPage, id: &str, base: &Option<String>, n
     }
     if answer.pressed == Some(0) {
         let kind = LISTED[(*kind).min(LISTED.len() - 1)];
-        page.call("tasks_save", json!({ "scope": page.scope_name(), "item": { "id": id, "name": name.trim(), "kind": kind.name() }, "base": base }), Incoming::Saved);
+        let saved = id.to_string();
+        page.call("tasks_save", json!({ "scope": page.scope_name(), "item": { "id": id, "name": name.trim(), "kind": kind.name() }, "base": base }), move |r| Incoming::Saved(saved, None, r));
         return false;
     }
     answer.stays_open()

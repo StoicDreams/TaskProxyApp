@@ -172,11 +172,12 @@ impl Emulator {
         grid.cursor = TerminalCursor {
             col: cursor.point.column.0,
             row: row.max(0) as usize,
+            // (Scrolled out of sight, whatever its shape: a bar or an underline drew on the top row)
             shape: match cursor.shape {
+                _ if row < 0 || row as usize >= self.rows => CursorShape::Hidden,
                 AnsiCursor::Underline => CursorShape::Underline,
                 AnsiCursor::Beam => CursorShape::Bar,
                 AnsiCursor::Hidden => CursorShape::Hidden,
-                _ if row < 0 || row as usize >= self.rows => CursorShape::Hidden,
                 _ => CursorShape::Block,
             },
             blinking: false,
@@ -367,6 +368,22 @@ mod tests {
         emulator.to_grid(&mut grid);
         assert_eq!((text(&grid, 0), text(&grid, 1)), ("2".into(), "3".into()));
         assert_eq!(emulator.scroll(-5), -1);
+    }
+
+    /// A cursor scrolled out of sight is hidden whatever its shape (a program's bar or underline cursor drew on the
+    /// top row while the lines above were shown).
+    #[test]
+    fn a_cursor_scrolled_out_of_sight_is_hidden_whatever_its_shape() {
+        for (asked, shown) in [("", CursorShape::Block), ("\x1b[6 q", CursorShape::Bar), ("\x1b[4 q", CursorShape::Underline)] {
+            let mut emulator = Emulator::new(10, 2);
+            emulator.feed(&format!("{asked}1\r\n2\r\n3\r\n4"));
+            let mut grid = TerminalGrid::default();
+            emulator.to_grid(&mut grid);
+            assert_eq!(grid.cursor.shape, shown, "in sight: {asked:?}");
+            emulator.scroll(2);
+            emulator.to_grid(&mut grid);
+            assert_eq!(grid.cursor.shape, CursorShape::Hidden, "scrolled back: {asked:?}");
+        }
     }
 
     #[test]

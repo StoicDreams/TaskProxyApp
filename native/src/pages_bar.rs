@@ -86,9 +86,10 @@ pub struct BarState {
     pub import_kind: usize,
     /// The project's API descriptions, once listed (for the open dialog).
     pub api_files: Option<Result<Vec<String>, String>>,
-    /// Write with AI for the whole page: what's asked, and the request being written (its id, and the page as sent).
+    /// Write with AI for the whole page: what's asked, and the request being written (its id, the page's id, and its
+    /// segments as sent).
     pub asking: Option<String>,
-    pub page_job: Option<(String, Vec<String>)>,
+    pub page_job: Option<(String, String, Vec<String>)>,
     /// What was asked of the request going, given back to the dialog if it fails.
     pub asked_last: Option<String>,
     /// The model chosen in the bar's picker, when one was: `(provider, model)`.
@@ -154,7 +155,7 @@ impl Pages {
             match crate::ai_instructions::action_ui(ui, &crate::ai_instructions::WRITE, crate::ai_instructions::State::of(busy, false), &mut self.ai.instructions, &self.app, &self.wake, "pages") {
                 Some(crate::ai_instructions::Pressed::Write) => self.bar.asking = Some(self.bar.asking.take().unwrap_or_default()),
                 Some(crate::ai_instructions::Pressed::Cancel) => {
-                    if let Some((id, _)) = self.bar.page_job.take() {
+                    if let Some((id, _, _)) = self.bar.page_job.take() {
                         self.call("ai_cancel", json!({ "requestId": id }), |_| None);
                     }
                     self.note = Some((String::from("Cancelled writing with AI."), "info"));
@@ -249,10 +250,10 @@ impl Pages {
         next.segments.retain(|s| !s.trim().is_empty());
         let text = page_format::write(&next);
         let saved = text.clone();
-        let (name, file) = (name.to_string(), l.file.clone());
+        let (name, file, id, project) = (name.to_string(), l.file.clone(), l.id.clone(), self.project.clone());
         self.call("save_page_file", json!({ "filePath": file, "contents": text }), move |result| {
             Some(match result {
-                Ok(_) => Incoming::ImportSaved { text: saved, name },
+                Ok(_) => Incoming::ImportSaved { id, project, text: saved, name },
                 Err(err) => Incoming::Note(err, "danger"),
             })
         });
@@ -332,7 +333,7 @@ impl Pages {
             context.push_str(&format!("\n\n{more}"));
         }
         let id = format!("ai-native-page-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
-        self.bar.page_job = Some((id.clone(), l.now.segments.clone()));
+        self.bar.page_job = Some((id.clone(), l.id.clone(), l.now.segments.clone()));
         let request = json!({
             "requestId": id,
             "integration": "pages",
@@ -346,7 +347,7 @@ impl Pages {
 
     /// A whole-page draft that came back: the page's segments, unless the page changed meanwhile.
     pub(super) fn page_written(&mut self, id: String, result: Result<String, String>) {
-        let Some((_, from)) = self.bar.page_job.take_if(|(job, _)| *job == id) else { return };
+        let Some((_, page, from)) = self.bar.page_job.take_if(|(job, _, _)| *job == id) else { return };
         let answer = match result {
             Ok(answer) => answer,
             Err(err) => {
@@ -358,7 +359,8 @@ impl Pages {
         };
         self.bar.asked_last = None;
         let Some(l) = self.loaded.as_mut() else { return };
-        if l.now.segments != from {
+        // (Another page shown meanwhile, even one with the same text, such as two empty pages, is left alone)
+        if l.id != page || l.now.segments != from {
             self.note = Some((String::from("This page changed while AI was writing, so the draft wasn't used, to keep your changes. Write with AI again to start from it as it is now."), "warning"));
             return;
         }
@@ -397,5 +399,17 @@ mod tests {
         let saved = vec![String::from("# Setup"), String::from("Old text")];
         let draft = page_draft("# Setup\n\n<!-- segment -->\n\nNew text\n\n<!-- segment -->\n\nMore", &saved);
         assert_eq!(draft, vec![(String::from("# Setup"), String::from("# Setup")), (String::from("New text"), String::from("Old text")), (String::from("More"), String::new())]);
+    }
+
+    /// A whole page written with AI on one empty page, answered once another empty page showed, went into that one.
+    #[tokio::test]
+    async fn a_page_written_with_ai_goes_only_into_the_page_it_was_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut pages = Pages::new(app, std::sync::Arc::new(|| {}));
+        pages.show_for_test(Vec::new(), Vec::new());
+        pages.bar.page_job = Some((String::from("job"), String::from("an empty page before"), Vec::new()));
+        pages.page_written(String::from("job"), Ok(String::from("Written for the page before")));
+        assert!(pages.loaded.as_ref().is_some_and(|l| l.now.segments.is_empty()), "this page left as it was");
     }
 }

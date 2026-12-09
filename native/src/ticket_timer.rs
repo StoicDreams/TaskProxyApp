@@ -29,6 +29,8 @@ const LOG_DAYS: i64 = 60;
 pub const BRANCHES_KEY: &str = "app-ticket-branches";
 /// Whether checking out a branch linked to another ticket moves the timer to it.
 pub const FOLLOW_KEY: &str = "app-ticket-follow-branch";
+/// How often a frame looks for the answer to time logged or sent, while it's awaited (seconds).
+const ANSWER_EVERY: f64 = 0.2;
 /// How often the branch checked out is looked at, while following it.
 const BRANCH_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 pub use taskproxy::shell_view::LOWER_REMAINING_KEY;
@@ -309,6 +311,7 @@ impl Default for TimerView {
 impl TimerView {
     /// The ticket's key and time, clicked to pause or go on, and Stop; nothing without a timer.
     pub fn header_ui(&mut self, ui: &mut Ui, app: &AppCtx) {
+        self.await_answers(ui);
         if let Some(answer) = self.answer.lock().ok().and_then(|mut a| a.take()) {
             self.logging = false;
             match answer {
@@ -372,6 +375,15 @@ impl TimerView {
             ui.ctx().request_repaint_after(1.0);
         }
         self.stop_ui(ui, app, &timer);
+    }
+
+    /// Frames asked for while logging or sending waits for its answer, which comes off the window's thread with
+    /// nothing to wake it: without them, "Sent" and "Time logged" waited for the next input (no timer runs then to
+    /// ask for frames).
+    fn await_answers(&self, ui: &mut Ui) {
+        if self.logging || self.sending {
+            ui.ctx().request_repaint_after(ANSWER_EVERY);
+        }
     }
 
     /// With `FOLLOW_KEY` on, looks at the branch checked out every `BRANCH_EVERY` (off the window's thread), and when it
@@ -483,6 +495,7 @@ impl TimerView {
                 let seconds = minutes.trim().parse::<u64>().unwrap_or(1) * 60;
                 self.logging_one = Some(Logged { key: timer.key.clone(), seconds, day: day_of(timer.started) });
                 let args = json!({ "plugin": timer.plugin, "key": timer.key, "seconds": seconds, "started": timer.started, "comment": comment.trim() });
+                self.await_answers(ui);
                 let (app, answer) = (app.clone(), self.answer.clone());
                 crate::ui::spawn_command(false, async move {
                     let got = match Args::new(args) {
@@ -609,6 +622,7 @@ impl TimerView {
         }
         if send {
             self.sending = true;
+            self.await_answers(ui);
             self.sending_list = left.clone();
             let jobs: Vec<(Value, Logged)> = left
                 .iter()
@@ -701,6 +715,24 @@ mod tests {
         assert_eq!(counted.elapsed(1_860_000), 1_860_000);
         // A paused timer isn't away
         assert_eq!(away.went_away(900_000), away);
+    }
+
+    /// While time logged or sent waits for its answer, frames are asked for, so the answer shows without input
+    /// (2026-12-09: with no timer running, nothing asked for one, and "Sent" waited for the pointer to move).
+    #[test]
+    fn frames_are_asked_for_while_an_answer_is_awaited() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut view = TimerView { idle: Arc::new(|| None), ..TimerView::default() };
+        view.sending = true;
+        let view = std::rc::Rc::new(std::cell::RefCell::new(view));
+        let drawn = view.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().header_ui(ui, &app));
+        h.step();
+        assert!(h.step().repaint_after.is_some(), "a frame asked for while sending");
+        view.borrow_mut().sending = false;
+        h.step();
+        assert!(h.step().repaint_after.is_none(), "none once answered");
     }
 
     /// Idle past `AWAY`: the timer pauses as away; back, it asks, and Count It keeps the time away.

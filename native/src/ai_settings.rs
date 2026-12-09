@@ -21,7 +21,7 @@ pub const INTEGRATIONS: [(&str, &str, &str); 10] = [
     ("plugins", "Plugins", "Lets plugins set up for a project write drafts with AI, such as a pull request's description, sending what they ask about to your provider."),
     ("tasks", "Tasks", "Suggests which problem each solution answers when pages are imported on the Tasks page."),
     ("setup", "Setup", "The AI Guide on a project's Setup page reads its manifests, CI workflows, scripts and README, and proposes the requirements to add or change."),
-    ("ai-guide", "AI Guide", "The header's AI Guide answers questions about the screen shown and Task Proxy, and proposes a project's services, parts, triggers and agents from its files, saved only as you choose."),
+    ("ai-guide", "AI Guide", "The AI Guide, a tab of Tools, answers questions about the screen shown and Task Proxy, and proposes a project's services, parts, triggers and agents from its files, saved only as you choose."),
 ];
 const PRIVACY: &str = "AI drafts send what you are working on to the provider you choose: the files you include in a commit or review, the page or script you are editing, or the files you import. Ollama and LM Studio keep it on this computer. The tools you use with a subscription, such as Claude Code, Codex, and GitHub Copilot, and the API and cloud providers send it to their servers. Task Proxy's variables and their values, secrets included, are never sent, but with Look at the project on, Claude Code can read any file in the project, such as a .env file or a key kept there, and send it too, as Codex, GitHub Copilot, Cursor, and Qwen Code always can. Every draft lands where you can change it before anything is saved or committed.";
 const UNSAVED: &str = "You have changes that aren't saved. Choose Save Providers to keep them. Until then they are lost when Task Proxy closes.";
@@ -56,6 +56,11 @@ pub struct Card {
     pub limits: BTreeMap<String, (String, String)>,
     pub status: Option<(String, &'static str)>,
     pub step_inputs: HashMap<usize, String>,
+    /// A setup step's problem, by step.
+    pub step_problems: HashMap<usize, String>,
+    /// This card's own number, never another's: a step's answer finds its card by it, as places change when one's
+    /// removed.
+    uid: u64,
     pub busy: bool,
     /// What it read as when drawn, to tell whether it has changes; None for one new or kept unsaved.
     saved: Option<Value>,
@@ -97,6 +102,11 @@ impl Card {
             limits: provider["limits"].as_object().into_iter().flatten().map(|(model, set)| (model.clone(), (set["timeoutSecs"].as_u64().map(|n| n.to_string()).unwrap_or_default(), set["maxChars"].as_u64().map(|n| n.to_string()).unwrap_or_default()))).collect(),
             status: provider["lastError"].as_str().map(|err| (format!("Last call failed: {err}"), "danger")),
             step_inputs: HashMap::new(),
+            step_problems: HashMap::new(),
+            uid: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             busy: false,
             saved: None,
             preset,
@@ -286,7 +296,8 @@ enum Incoming {
     Refreshed(String, Result<Value, String>),
     Tested(String, Result<String, String>),
     Started(String),
-    StepFailed(usize, usize, String),
+    /// A setup step's command couldn't start: the card's `uid`, the step, and why.
+    StepFailed(u64, usize, String),
     Changed(Value),
     /// The computers connected, for an Another computer provider.
     Computers(Vec<(String, String)>),
@@ -295,6 +306,8 @@ enum Incoming {
 }
 
 pub struct AiSettings {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -312,8 +325,6 @@ pub struct AiSettings {
     edits: usize,
     pub saving: bool,
     pub note: Option<(String, &'static str)>,
-    /// A step's problem, by card and step.
-    step_problems: HashMap<(usize, usize), String>,
     /// A step just started: its terminal, for Terminals to show.
     pub started: Option<String>,
     /// Manage Ollama and Its Models was chosen, for Settings to show its Local Models tab.
@@ -328,10 +339,16 @@ pub struct AiSettings {
     confirm_remove: Option<usize>,
 }
 
+impl Drop for AiSettings {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl AiSettings {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> AiSettings {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
                 if event != "ai-settings-changed" {
@@ -341,9 +358,10 @@ impl AiSettings {
                     i.push(Incoming::Changed(payload.clone()));
                 }
                 wake();
-            });
-        }
+            })
+        };
         AiSettings {
+            listener,
             instructions: crate::ai_instructions::Editor::all(app.clone(), wake.clone()),
             app,
             inbox,
@@ -360,7 +378,6 @@ impl AiSettings {
             edits: 0,
             saving: false,
             note: None,
-            step_problems: HashMap::new(),
             started: None,
             open_local_models: false,
             computers: None,
@@ -514,8 +531,10 @@ impl AiSettings {
                     }
                 }
                 Incoming::Started(name) => self.started = Some(name),
-                Incoming::StepFailed(card, step, err) => {
-                    self.step_problems.insert((card, step), err);
+                Incoming::StepFailed(uid, step, err) => {
+                    if let Some(card) = self.cards.iter_mut().find(|c| c.uid == uid) {
+                        card.step_problems.insert(step, err);
+                    }
                 }
             }
         }
@@ -694,7 +713,7 @@ impl AiSettings {
                 {
                     run = Some((n, step.name, command.clone()));
                 }
-                if let Some(problem) = self.step_problems.get(&(at, n)) {
+                if let Some(problem) = card.step_problems.get(&n) {
                     crate::widgets::alert(ui, problem, "warning", false);
                 }
                 if let (Some(url), Some(label)) = (step.url, step.site_label())
@@ -899,7 +918,7 @@ impl AiSettings {
                 actions.push(crate::widgets::Action::icon("Refresh Models", "refresh", "").enabled(!card.busy));
             }
             actions.push(crate::widgets::Action::icon("Test", "play", "").enabled(!card.busy));
-            actions.push(crate::widgets::Action::icon("Remove Provider", "trash", ""));
+            actions.push(crate::widgets::Action::icon("Remove Provider", "trash", "").enabled(!self.saving));
             ui.add_space(crate::layout::ROW_GAP);
             let pressed = crate::widgets::action_row(ui, |_| {}, &actions).1;
             let clicked = |name: &str| actions.iter().position(|a| a.text == name).is_some_and(|i| pressed[i].clicked() && actions[i].enabled);
@@ -951,6 +970,9 @@ impl AiSettings {
     }
 
     fn finish(&mut self, at: usize, dirty: bool, remove: bool) {
+        // (Never while saving: the save's answer is matched to the cards by their places, so a card removed meanwhile
+        // gave each one after it the next one's id, and its key)
+        let remove = remove && !self.saving;
         if remove {
             self.cards.remove(at);
             self.shown = self.shown.min(self.cards.len().saturating_sub(1));
@@ -985,9 +1007,11 @@ impl AiSettings {
 
     /// Runs a setup step's command in Terminals, where it can be watched and answered.
     fn run_step(&mut self, card: usize, step: usize, name: &str, command: &str) {
-        self.step_problems.remove(&(card, step));
+        let Some(shown) = self.cards.get_mut(card) else { return };
+        shown.step_problems.remove(&step);
+        let card = shown.uid;
         if taskproxy::shell_view::open_project(&self.app).is_none() {
-            self.step_problems.insert((card, step), String::from("Open a project first. Its commands run in Terminals."));
+            shown.step_problems.insert(step, String::from("Open a project first. Its commands run in Terminals."));
             return;
         }
         let terminal = name.to_string();
@@ -1247,6 +1271,36 @@ fn limits_table(ui: &mut Ui, view: &Value, models: &[(String, String)], contexts
 mod tests {
     use super::*;
 
+    /// A setup step's problem was kept by the card's place, so once a card before it was removed it showed on the
+    /// card after (or a new one), and an answer for a removed card landed on whichever card took its place.
+    #[test]
+    fn a_steps_problem_stays_with_its_card_when_another_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let mut settings = AiSettings::new(app, Arc::new(|| {}));
+        settings.asked = true;
+        let card = |id: &str| Card::new(json!({ "id": id, "name": id, "kind": "openAi", "baseUrl": "http://localhost:11434/v1", "command": "", "keySet": false, "models": [], "hidden": [], "limits": {} }), false);
+        settings.cards = vec![card("p1"), card("p2")];
+        // No project open: the step's problem is said at once
+        settings.run_step(1, 0, "Install", "echo hi");
+        let gone = settings.cards[0].uid;
+        settings.finish(0, false, true);
+        assert_eq!(settings.cards[0].provider["id"], "p2");
+        assert!(settings.cards[0].step_problems.contains_key(&0), "still on its own card");
+        settings.cards.push(card("p3"));
+        settings.inbox.lock().unwrap().push(Incoming::StepFailed(gone, 2, String::from("no")));
+        settings.take_incoming();
+        assert!(settings.cards.iter().all(|c| !c.step_problems.contains_key(&2)), "a removed card's answer lands on no other");
+    }
+
+    /// Use AI For names where each use is found: the AI Guide is a tab of Tools, not the header's (2026-12-09: it
+    /// still said "The header's AI Guide" after it moved).
+    #[test]
+    fn use_ai_for_says_where_the_ai_guide_is() {
+        let (_, _, said) = INTEGRATIONS.iter().find(|(id, _, _)| *id == "ai-guide").unwrap();
+        assert!(said.contains("a tab of Tools") && !said.contains("header"), "{said}");
+    }
+
     #[test]
     fn a_card_reads_back_what_it_was_saved_as_so_it_has_no_changes() {
         let saved = json!({ "id": "p1", "name": "Ollama", "kind": "openAi", "baseUrl": "http://localhost:11434/v1", "command": "", "keySet": false, "models": [{ "id": "llama3", "name": "" }], "hidden": [], "limits": { "llama3": { "timeoutSecs": 300 } } });
@@ -1349,6 +1403,26 @@ mod tests {
         assert_eq!(asked, Some(true), "its models were asked for");
     }
 
+    /// A provider can't be removed while the providers are saved: the save's answer is matched to the cards by their
+    /// places, so a card removed meanwhile gave each card after it the next one's id (and its key).
+    #[test]
+    fn a_provider_is_never_removed_while_the_providers_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let mut settings = AiSettings::new(app, Arc::new(|| {}));
+        settings.asked = true;
+        let provider = |id: &str| json!({ "id": id, "name": id, "kind": "openAi", "baseUrl": "http://localhost:11434/v1", "command": "", "keySet": true, "models": [], "hidden": [] });
+        settings.cards = vec![Card::new(provider("p1"), false), Card::new(provider("p2"), false), Card::new(provider("p3"), false)];
+        settings.saving = true;
+        settings.finish(0, false, true);
+        let ids: Vec<Value> = settings.cards.iter().map(|c| c.provider["id"].clone()).collect();
+        assert_eq!(ids, vec![json!("p1"), json!("p2"), json!("p3")], "kept while saving");
+        settings.saving = false;
+        settings.finish(0, false, true);
+        let ids: Vec<Value> = settings.cards.iter().map(|c| c.provider["id"].clone()).collect();
+        assert_eq!(ids, vec![json!("p2"), json!("p3")], "removed once saved");
+    }
+
     /// Each place AI can be turned on for, Plugins among them, has its built-in instructions and its own tab of
     /// instructions, so its default model, instructions and switch all resolve as the others do.
     #[test]
@@ -1392,5 +1466,28 @@ mod tests {
         harness.click(fabric_ui::Role::Button, "More: Most characters sent to llama3");
         assert_eq!(settings.borrow().cards[0].read()["limits"], json!({ "llama3": { "timeoutSecs": 450, "maxChars": 31000 } }));
         assert!(settings.borrow().cards[0].changed());
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_aisettings_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::ai_settings::AiSettings::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "ai-settings-changed", serde_json::json!({}));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, "ai-settings-changed", serde_json::json!({}));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

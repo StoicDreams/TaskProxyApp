@@ -3,9 +3,9 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Support.ps1')
     <# A temporary parent folder, holding a project folder with these files, so the website's place beside it can be tested. #>
-    function New-Project([hashtable]$Files) {
+    function New-Project([hashtable]$Files, [string]$Folder = 'TaskProxyApp') {
         $parent = New-TempFolder 'screenshots-tests-'
-        $dir = Join-Path $parent 'Desktop' 'TaskProxyApp'
+        $dir = Join-Path $parent 'Desktop' $Folder
         foreach ($path in $Files.Keys) { Write-File $dir $path $Files[$path] }
         [pscustomobject]@{ Parent = $parent; Dir = $dir }
     }
@@ -85,10 +85,14 @@ Describe 'screenshots.ps1' {
 
 Describe 'Publish.ps1 with screenshots.ps1' {
     BeforeAll {
-        # PUBLISH_DELAY makes the screenshots take that many seconds, to show Publish doesn't wait for them.
+        # PUBLISH_GATE makes the screenshots wait until that file is there, to show Publish doesn't wait for them. (A
+        # minute at most, so one a failed test never opens still ends.)
         function Get-Stub([string]$Name) {
             @'
-if ('{name}' -eq 'screenshots' -and $env:PUBLISH_DELAY) { Start-Sleep -Seconds $env:PUBLISH_DELAY }
+if ('{name}' -eq 'screenshots' -and $env:PUBLISH_GATE) {
+    $deadline = [DateTime]::UtcNow.AddMinutes(1)
+    while (-not (Test-Path -LiteralPath $env:PUBLISH_GATE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+}
 "{name}" | Add-Content -Path $env:PUBLISH_LOG
 if ($env:PUBLISH_FAIL -eq '{name}') { exit 3 }
 '@.Replace('{name}', $Name)
@@ -100,10 +104,10 @@ function Start-TaskProxyTerminal { param($Name, $Command, $WorkingDirectory, [sw
     "terminal $Name replace=$([bool]$Replace) $Command" | Add-Content -Path $env:PUBLISH_LOG }
 Export-ModuleMember -Function Test-TaskProxy, Start-TaskProxyTerminal
 '@
-        function Invoke-Publish([string[]]$Arguments = @(), [hashtable]$Environment = @{}, [bool]$WithScreenshots = $true, [switch]$InTaskProxy) {
+        function Invoke-Publish([string[]]$Arguments = @(), [hashtable]$Environment = @{}, [bool]$WithScreenshots = $true, [switch]$InTaskProxy, [string]$Folder = 'TaskProxyApp') {
             $files = @{}
             foreach ($step in @('Minify', 'IncrementVersion') + @(if ($WithScreenshots) { 'screenshots' })) { $files["PowerShell/$step.ps1"] = Get-Stub $step }
-            $project = New-Project $files
+            $project = New-Project $files $Folder
             Copy-Item (Join-Path $Scripts 'Publish.ps1') (Join-Path $project.Dir 'PowerShell' 'Publish.ps1')
             $log = Join-Path $project.Parent 'publish.log'
             $modules = Join-Path $project.Parent 'modules'
@@ -120,13 +124,21 @@ Export-ModuleMember -Function Test-TaskProxy, Start-TaskProxyTerminal
     }
 
     It 'records the screenshots last, once everything else has passed, without Publish waiting for them' {
-        $result = Invoke-Publish -Environment @{ PUBLISH_DELAY = '3' }
+        $gate = Join-Path (New-TempFolder 'screenshots-gate-') 'open'
+        $result = Invoke-Publish -Environment @{ PUBLISH_GATE = $gate }
         $result.Code | Should -Be 0 -Because $result.Output
         $result.Ran -join ', ' | Should -Be 'Minify, IncrementVersion' -Because 'Publish ended before the screenshots did'
         $result.Output | Should -MatchExactly (Text 'Recording in the background.')
         $result.Output | Should -MatchExactly (Text 'Ready to commit.')
-        # The background recording finishes after Publish, so its line is waited for.
+        # The background recording finishes only once let go, after Publish, so its line is waited for.
+        Write-File (Split-Path $gate -Parent) 'open' ''
         Wait-Until { ((Read-Lines $result.Log) -join ', ') -eq 'Minify, IncrementVersion, screenshots' } 'the screenshots were recorded after Publish'
+    }
+
+    It "a project in a folder whose name has spaces still records them in the background" {
+        $result = Invoke-Publish -Folder "Task Proxy's App"
+        $result.Code | Should -Be 0 -Because $result.Output
+        Wait-Until { ((Read-Lines $result.Log) -join ', ') -eq 'Minify, IncrementVersion, screenshots' } "the screenshots were recorded from the folder with spaces: $(Get-Content -Raw -LiteralPath "$($result.MediaLog).errors" -ErrorAction SilentlyContinue)"
     }
 
     It 'run by Task Proxy, they record in its Website media terminal, replacing one still running' {

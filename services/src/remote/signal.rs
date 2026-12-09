@@ -51,6 +51,19 @@ pub(crate) fn offer_lines(desktop_id: &str, time: u64, sdp: &str) -> [String; 4]
     ]
 }
 
+/// The line a computer's offer signs after a browser's four, so its `kind` can't be changed on the way: a browser's
+/// offer marked `"kind": "computer"` fails its signature, as does a computer's with its `kind` taken off.
+const COMPUTER_LINE: &str = "computer";
+
+/// The lines an offer of `kind` is signed with: a browser's four, and a computer's with `computer` after them.
+fn signed_lines(desktop_id: &str, time: u64, sdp: &str, kind: super::browsers::Kind) -> Vec<String> {
+    let mut lines = offer_lines(desktop_id, time, sdp).to_vec();
+    if kind == super::browsers::Kind::Computer {
+        lines.push(COMPUTER_LINE.to_string());
+    }
+    lines
+}
+
 /// Reads the `offer` text of a connection request for the computer `desktop_id`, at `now` (milliseconds since
 /// 1970). It is accepted only when `v` is 1 and every field is there, its signature verifies with its own key for
 /// this computer, and its time is within 2 minutes of this computer's clock.
@@ -81,8 +94,10 @@ pub(crate) fn read_offer(text: &str, desktop_id: &str, now: u64) -> Result<Offer
             "The browser's name must be 1 to 60 characters on one line.",
         ));
     }
-    let lines = offer_lines(desktop_id, time, sdp);
-    if !keys::verify(key, &lines.each_ref().map(String::as_str), signature) {
+    // (`kind` is signed too: a computer's offer signs it as a fifth line)
+    let kind = super::browsers::Kind::of_offer(text_of("kind"));
+    let lines = signed_lines(desktop_id, time, sdp, kind);
+    if !keys::verify(key, &lines.iter().map(String::as_str).collect::<Vec<_>>(), signature) {
         return Err(refuse("The offer's signature is not its browser's."));
     }
     if now.abs_diff(time) > OFFER_TIME_MS {
@@ -95,15 +110,16 @@ pub(crate) fn read_offer(text: &str, desktop_id: &str, now: u64) -> Result<Offer
         key: key.to_string(),
         name: name.to_string(),
         time,
-        kind: super::browsers::Kind::of_offer(text_of("kind")),
+        kind,
     })
 }
 
 /// The `offer` text this computer sends to connect to the computer `desktop_id`, as a browser makes its own: signed
-/// with this computer's key, named `name` (cut to 60 characters on one line), and marked `"kind": "computer"`.
+/// with this computer's key, named `name` (cut to 60 characters on one line), and marked `"kind": "computer"`, which
+/// its signature covers.
 pub(crate) fn make_offer(key: &SigningKey, desktop_id: &str, name: &str, time: u64, sdp: &str) -> Result<String, String> {
-    let lines = offer_lines(desktop_id, time, sdp);
-    let signature = key.sign(&lines.each_ref().map(String::as_str))?;
+    let lines = signed_lines(desktop_id, time, sdp, super::browsers::Kind::Computer);
+    let signature = key.sign(&lines.iter().map(String::as_str).collect::<Vec<_>>())?;
     let name: String = name.chars().filter(|c| !c.is_control()).take(NAME_CHARS).collect();
     let name = if name.trim().is_empty() { String::from("Task Proxy") } else { name };
     Ok(serde_json::json!({
@@ -429,6 +445,20 @@ pub(crate) mod tests {
         assert_eq!(offer.name.chars().count(), NAME_CHARS, "cut to a browser name's length, on one line");
         // Without `kind`, an offer is a browser's.
         assert_eq!(read_offer(&super::tests::offer().to_string(), DESK, TIME).unwrap().kind, crate::remote::browsers::Kind::Browser);
+    }
+
+    /// An offer's `kind` is signed: a browser's offer can't be passed off as a computer's (the sync between
+    /// computers takes only computers), and a computer's can't be passed off as a browser's.
+    #[test]
+    fn an_offers_kind_cant_be_changed_on_the_way() {
+        let mut browser = super::tests::offer();
+        browser["kind"] = json!("computer");
+        assert_eq!(reason(&browser, TIME), "The offer's signature is not its browser's.");
+        let mut computer: Value = serde_json::from_str(&make_offer(&fixed::key(), DESK, "Studio", TIME, SDP).unwrap()).unwrap();
+        computer.as_object_mut().unwrap().remove("kind");
+        assert_eq!(reason(&computer, TIME), "The offer's signature is not its browser's.");
+        computer["kind"] = json!("browser");
+        assert_eq!(reason(&computer, TIME), "The offer's signature is not its browser's.");
     }
 
     #[test]

@@ -169,7 +169,7 @@ const NAV_AFTER: &str = "{\n  \"links\": [\"Home\", \"Shop\", \"Deals\", \"Cart\
 /// The dev server's start, as a favorite's run shows it: `npm run dev` with Vite
 /// ready, left running.
 pub const DEV_RUN: &[(u64, &str)] = &[
-    (300, "\r\n> acme-storefront@1.4.2 dev\r\n> vite\r\n\r\n"),
+    (300, "\r\n> acme-storefront@2.4.2 dev\r\n> vite\r\n\r\n"),
     (500, "  \x1b[32m\x1b[1mVITE\x1b[22m v6.0.7\x1b[39m  \x1b[2mready in \x1b[0m\x1b[1m412\x1b[22m\x1b[2m\x1b[0m ms\x1b[22m\r\n\r\n"),
     (120, "  \x1b[32m➜\x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\r\n"),
     (120, "  \x1b[32m➜\x1b[39m  \x1b[2mNetwork: use \x1b[22m\x1b[1m--host\x1b[22m\x1b[2m to expose\x1b[22m\r\n"),
@@ -192,7 +192,7 @@ pub fn favorites(root: &str) -> serde_json::Value {
 
 pub const TEST_RUN: &[(u64, &str)] = &[
     (0, "\x1b[36mRunning e2e tests\x1b[0m\r\n"),
-    (300, "\r\n> acme-storefront@1.4.2 test:e2e\r\n> playwright test -g checkout\r\n\r\n"),
+    (300, "\r\n> acme-storefront@2.4.2 test:e2e\r\n> playwright test -g checkout\r\n\r\n"),
     (0, "Running 6 tests using 3 workers\r\n\r\n"),
     (300, "  \x1b[32m✓\x1b[0m  1 checkout.spec.ts:8:1 › the cart shows each item \x1b[2m(812ms)\x1b[0m\r\n"),
     (250, "  \x1b[32m✓\x1b[0m  2 checkout.spec.ts:16:1 › quantities count toward the total \x1b[2m(640ms)\x1b[0m\r\n"),
@@ -242,11 +242,13 @@ pub fn processes(now: u64, root: &str) -> serde_json::Value {
 /// What AI "writes" in the loops, by the model asked (each integration has a model of its own in the demo): a commit
 /// message, a code review, and a part of the release page.
 pub const AI_REPLIES: &[(&str, &str)] = &[
+    // The AI Guide's parts for the project, each with its code, docs and scripts
+    ("haiku", r#"[{"name":"Cart","group":"Storefront","description":"Totals the cart, with quantities and discounts.","code":["src/cart.js","src/discounts.js","tests/checkout.test.js"],"docs":["/7a4e8b10-2c3d-4f6a-8e9b-0c1d2e3f4a02"],"scripts":[".taskproxy/scripts/test.ps1"],"reason":"src/cart.js and src/discounts.js total the cart, and tests/checkout.test.js tests them"},{"name":"Navigation","group":"Storefront","code":["src/nav.json"],"reason":"src/nav.json lists the site's links"},{"name":"Deploys","group":"Operations","code":["docs/runbooks"],"docs":["/c8d9e0f1-a2b3-4c5d-9e6f-7a8b9c0d1e04"],"scripts":[".taskproxy/scripts/deploy.ps1"],"reason":"the deploy and rollback runbooks, and scripts/deploy.ps1"}]"#),
     // Suggested titles, subtitles and places for imported markdown files
     ("opus", r#"[{"file":"docs/architecture.md","title":"Architecture","subtitle":"How the storefront fits together","navPath":["Guides"]},{"file":"docs/contributing.md","title":"Contributing","subtitle":"Branches, pull requests, and tests","navPath":["Guides"]},{"file":"docs/runbooks/deploy.md","title":"Deploy to Production","subtitle":"Ship a tagged release","navPath":["Runbooks"]},{"file":"docs/runbooks/rollback.md","title":"Roll Back a Release","subtitle":"Return to the last good tag","navPath":["Runbooks"]}]"#),
     ("qwen2.5-coder:7b", "Apply discounts to the cart total\n\nFeature: The cart total takes an optional discount, and never goes below zero\nFeature: The nav links to the new Deals page\nBug: Item quantities were left out of the cart total\nTests: checkout.test.js covers quantities and discounts"),
     ("sonnet", "## Summary\n\nThe cart now counts quantities and takes a discount, and the new tests cover both. Two things to look at before merging.\n\n## Findings\n\n1. **src/cart.js**: `item.quantity` is used without a default, so an item saved before this change (with no quantity) makes the total `NaN`. Use `item.quantity ?? 1`.\n2. **src/cart.js**: a negative `discount` raises the total. Clamp it with `Math.max(0, discount)`, or reject it.\n3. **tests/checkout.test.js**: add a case for an item with no quantity, which would have caught the first finding.\n\n## Looks good\n\n- `Math.max(0, total - discount)` keeps the total from going below zero.\n- The README now points new developers at the Team Onboarding page."),
-    ("llama3.2:3b", "Check these before tagging a release:\n\n- All tests pass on `main`, and CI is green for the last push.\n- The changelog lists every **Feature** and **Bug** since the last release.\n- Product has signed off on the release notes.\n\nThen tag and publish it:\n\n1. Run **Bump the version** below, and commit the change as `Release 1.5.0`.\n2. Push the tag with `git push --tags`, which deploys it to **staging**.\n3. Check the storefront on staging, then run the **Deploy** page for `prod`."),
+    ("llama3.2:3b", "Check these before tagging a release:\n\n- All tests pass on `main`, and CI is green for the last push.\n- The changelog lists every **Feature** and **Bug** since the last release.\n- Product has signed off on the release notes.\n\nThen tag and publish it:\n\n1. Run **Bump the version** below, and commit the change as `Release 2.5.0`.\n2. Push the tag with `git push --tags`, which deploys it to **staging**.\n3. Check the storefront on staging, then run the **Deploy** page for `prod`."),
 ];
 
 /// AI set up for the loops that show it: providers named as the web demo's (Ollama, Claude Code) whose command only
@@ -256,15 +258,16 @@ pub fn ai_settings(answers: &str) -> (serde_json::Value, serde_json::Value) {
     let command = format!("Start-Sleep -Milliseconds 1800; Get-Content -Raw -LiteralPath (Join-Path '{answers}' ($env:TASKPROXY_AI_MODEL + '.md'))");
     let providers = serde_json::json!({ "providers": [
         { "id": "ollama", "name": "Ollama", "kind": "command", "command": command, "models": [{ "id": "qwen2.5-coder:7b", "name": "" }, { "id": "llama3.2:3b", "name": "" }] },
-        { "id": "claude", "name": "Claude Code", "kind": "command", "command": command, "models": [{ "id": "sonnet", "name": "Claude Sonnet" }, { "id": "opus", "name": "Claude Opus" }] },
+        { "id": "claude", "name": "Claude Code", "kind": "command", "command": command, "models": [{ "id": "sonnet", "name": "Claude Sonnet" }, { "id": "opus", "name": "Claude Opus" }, { "id": "haiku", "name": "Claude Haiku" }] },
     ] });
     let app_data = serde_json::json!({
-        "app-ai-integrations": { "git": true, "review": true, "pages": true, "scripts": true, "files": true, "markdown": true },
+        "app-ai-integrations": { "git": true, "review": true, "pages": true, "scripts": true, "files": true, "markdown": true, "ai-guide": true },
         "app-ai-models": {
             "default": { "provider": "ollama", "model": "qwen2.5-coder:7b" },
             "pages": { "provider": "ollama", "model": "llama3.2:3b" },
             "review": { "provider": "claude", "model": "sonnet" },
             "markdown": { "provider": "claude", "model": "opus" },
+            "ai-guide": { "provider": "claude", "model": "haiku" },
         },
     });
     (providers, app_data)
@@ -553,9 +556,18 @@ fn show_plugin(
 /// The Jira plugin shown in `app` with its demo's screens in place of running it: its
 /// pages, its answers to the actions the loops take, and its card for a branch named for an issue.
 pub fn show_jira(app: &taskproxy::app::AppCtx) -> Result<(), String> {
+    show_jira_with(app, false)
+}
+
+/// The Jira plugin as `show_jira` shows it, its issue offering Start Timer too when `timer` is set, as the plugin
+/// does where Task Proxy has spec 0.1.7's `timer.start` (its demo's screens are drawn for 0.1.3, without it).
+pub fn show_jira_with(app: &taskproxy::app::AppCtx, timer: bool) -> Result<(), String> {
     let manifest = plugin_file("jira", "plugin.json")?;
-    let screens = plugin_screens("jira", &["issues", "all", "issue", "views", "view-editor", "view-editor-added", "create", "status-options", "comments", "mentions"])?;
+    let mut screens = plugin_screens("jira", &["issues", "all", "issue", "views", "view-editor", "view-editor-added", "create", "status-options", "comments", "mentions"])?;
     let card = plugin_file("jira", "demo/branch-card.json")?;
+    if timer && let Some(issue) = screens.get_mut("issue") {
+        with_start_timer(issue);
+    }
     let render_screens = screens.clone();
     let render = move |_: &str, page: &str, params: &serde_json::Value| {
         let name = if page == "views" && !params["edit"].is_null() { "view-editor" } else { page };
@@ -581,6 +593,41 @@ pub fn show_jira(app: &taskproxy::app::AppCtx) -> Result<(), String> {
         if open_branch(app).starts_with("ATL-142") { vec![serde_json::json!({ "id": "jira", "name": "Jira", "card": card })] } else { Vec::new() }
     };
     show_plugin(app, manifest, render, action, cards)
+}
+
+/// Adds Start Timer to the issue screen's toolbar as the Jira plugin draws it (`pages.rs`), for the header's timer on
+/// the issue: its key and summary from the screen's heading. Whether it found the toolbar.
+fn with_start_timer(screen: &mut serde_json::Value) -> bool {
+    fn heading(screen: &serde_json::Value) -> Option<String> {
+        match screen {
+            serde_json::Value::Object(map) if map.get("type").and_then(|t| t.as_str()) == Some("heading") => map.get("text").and_then(|t| t.as_str()).map(String::from),
+            serde_json::Value::Object(map) => map.values().find_map(heading),
+            serde_json::Value::Array(list) => list.iter().find_map(heading),
+            _ => None,
+        }
+    }
+    fn add(screen: &mut serde_json::Value, key: &str, title: &str) -> bool {
+        match screen {
+            serde_json::Value::Object(map) => {
+                if map.get("type").and_then(|t| t.as_str()) == Some("toolbar")
+                    && let Some(children) = map.get_mut("children").and_then(|c| c.as_array_mut())
+                    && children.iter().any(|c| c["action"]["id"] == "issue.refresh")
+                {
+                    if !children.iter().any(|c| c["action"]["label"] == "Start Timer") {
+                        children.push(serde_json::json!({ "type": "button", "action": { "id": "", "label": "Start Timer", "icon": "clock", "host": { "type": "timer.start", "key": key, "title": title } } }));
+                    }
+                    return true;
+                }
+                map.values_mut().any(|v| add(v, key, title))
+            }
+            serde_json::Value::Array(list) => list.iter_mut().any(|v| add(v, key, title)),
+            _ => false,
+        }
+    }
+    let shown = heading(screen).unwrap_or_default();
+    let (key, title) = shown.split_once(' ').unwrap_or(("ATL-142", "Show CI status on the dashboard"));
+    let (key, title) = (key.to_string(), title.to_string());
+    add(screen, &key, &title)
 }
 
 /// The branch the GitHub plugin's demo is on, for its issue #12 and pull request #31.
@@ -860,6 +907,330 @@ pub fn make_tasks(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Plays the computer the Setup loop checks: an Ubuntu (so Node.js and Docker install with apt), Node.js 20 where the
+/// project needs 22, no Docker, and Git; PowerShell runs each install, after which Node.js is 22 and Docker is there.
+/// Nothing is installed: each install prints as apt does.
+pub fn play_setup(app: &taskproxy::app::AppCtx) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let played = taskproxy::os::play(app);
+    played.set_os_release("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n");
+    let updated = std::sync::Arc::new(AtomicBool::new(false));
+    let node = updated.clone();
+    played.program("node", move |mut call| {
+        call.print(if node.load(Ordering::SeqCst) { "v22.12.0\n" } else { "v20.11.1\n" });
+        0
+    });
+    played.program("git", |mut call| {
+        call.print("git version 2.47.1\n");
+        0
+    });
+    // (Docker only once it's installed)
+    let computer = played.clone();
+    played.pwsh(move |mut call| {
+        let script = call.arg_after("-File").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let (package, version) = if script.contains("nodejs") {
+            ("nodejs", "22.12.0-1nodesource1")
+        } else if script.contains("docker") {
+            ("docker.io", "27.3.1-0ubuntu1")
+        } else {
+            return 0;
+        };
+        let get = format!("Get:1 http://archive.ubuntu.com/ubuntu noble/main amd64 {package} {version}\r\n");
+        let set = format!("Setting up {package} ({version}) ...\r\n");
+        for (pause, text) in [(300, "Reading package lists... Done\r\n"), (400, "Building dependency tree... Done\r\n"), (300, get.as_str()), (900, set.as_str()), (300, "\x1b[32mDone.\x1b[0m\r\n")] {
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+            call.print(text);
+        }
+        if package == "nodejs" {
+            updated.store(true, Ordering::SeqCst);
+        } else {
+            computer.program("docker", |mut call| {
+                call.print("Docker version 27.3.1, build ce12230\n");
+                0
+            });
+        }
+        0
+    });
+}
+
+/// The storefront's npm packages, as the Dependencies and Triggers loops have them.
+pub const PACKAGE_JSON: &str = "{\n  \"name\": \"acme-storefront\",\n  \"private\": true,\n  \"dependencies\": {\n    \"axios\": \"^1.6.0\",\n    \"express\": \"^4.21.0\",\n    \"lodash\": \"^4.17.15\",\n    \"react\": \"^18.2.0\",\n    \"react-dom\": \"^18.2.0\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^5.4.0\",\n    \"vitest\": \"^2.1.0\"\n  }\n}\n";
+
+/// What the Dependencies loop shows checked: the storefront's npm packages, lodash and axios with notices against the
+/// versions used (played, as `dependencies_list` answers: nothing reaches npm or osv.dev).
+pub fn dependency_rows() -> serde_json::Value {
+    let row = |name: &str, range: &str, current: &str, in_range: &str, newest: &str, step: &str, dev: bool, vulnerable: serde_json::Value| {
+        let update_in_range = (in_range != current).then(|| format!("npm install {name}@{in_range}"));
+        let update = update_in_range.clone().or_else(|| (newest != current).then(|| format!("npm install {name}@{newest}")));
+        serde_json::json!({ "manager": "npm", "file": "package.json", "name": name, "range": range, "current": current, "dev": dev,
+            "inRange": in_range, "newest": newest, "step": step, "vulnerable": vulnerable, "update": update, "updateInRange": update_in_range })
+    };
+    let none = serde_json::json!([]);
+    serde_json::json!({ "dependencies": [
+        row("axios", "^1.6.0", "1.6.0", "1.7.9", "1.7.9", "minor", false, serde_json::json!([{ "id": "GHSA-8hc4-vh64-cxmj", "summary": "Server-side request forgery in axios", "fixed": "1.7.4" }])),
+        row("express", "^4.21.0", "4.21.2", "4.21.2", "5.0.1", "major", false, none.clone()),
+        row("lodash", "^4.17.15", "4.17.20", "4.17.21", "4.17.21", "patch", false, serde_json::json!([{ "id": "GHSA-35jh-r3h4-6jhm", "summary": "Command injection in lodash's template", "fixed": "4.17.21" }])),
+        row("react", "^18.2.0", "18.2.0", "18.3.1", "19.0.0", "major", false, none.clone()),
+        row("react-dom", "^18.2.0", "18.2.0", "18.3.1", "19.0.0", "major", false, none.clone()),
+        row("vite", "^5.4.0", "5.4.11", "5.4.11", "6.0.3", "major", true, none.clone()),
+        row("vitest", "^2.1.0", "2.1.8", "2.1.8", "2.1.8", "", true, none),
+    ] })
+}
+
+/// Plays the services the Services loop starts: each prints as it starts, then the line its health check waits for,
+/// and runs until stopped. Nothing runs.
+pub fn play_services(app: &taskproxy::app::AppCtx) {
+    taskproxy::os::play(app).pwsh(|mut call| {
+        let script = call.arg_after("-File").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let lines: &[(u64, &str)] = if script.contains("docker compose up db") {
+            &[(200, "\x1b[36mdb-1\x1b[0m  | PostgreSQL init process complete; ready for start up.\r\n"), (700, "\x1b[36mdb-1\x1b[0m  | LOG:  listening on IPv4 address \"0.0.0.0\", port 5432\r\n"), (400, "\x1b[36mdb-1\x1b[0m  | LOG:  database system is ready to accept connections\r\n")]
+        } else if script.contains("npm run api") {
+            &[(200, "\r\n> acme-api@1.4.0 api\r\n> node server.js\r\n\r\n"), (800, "Connected to postgres://localhost:5432/acme\r\n"), (300, "\x1b[32mAPI listening\x1b[0m on http://localhost:5000\r\n")]
+        } else if script.contains("npm run dev") {
+            &[(200, "\r\n> acme-storefront@1.4.0 dev\r\n> vite\r\n\r\n"), (900, "  \x1b[32mVITE v5.4.11\x1b[0m  ready in 412 ms\r\n\r\n  ➜  Local:   http://localhost:5173/\r\n  ➜  Network: use --host to expose\r\n")]
+        } else {
+            &[]
+        };
+        for (pause, text) in lines {
+            std::thread::sleep(std::time::Duration::from_millis(*pause));
+            call.print(text);
+        }
+        // (Running until stopped, or for as long as a loop could want it: one left running would keep the recorder
+        // from ending, as its runtime waits for it)
+        for _ in 0..600 {
+            if call.killed() {
+                return 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        0
+    });
+}
+
+/// The services the Services loop starts, as `.taskproxy/services.json` holds them: the API waits for the database,
+/// and the web app for the API, each healthy once its output says so (no ports: nothing binds this computer's).
+pub const SERVICES_JSON: &str = r#"{
+  "compose": false,
+  "services": [
+    { "id": "web", "name": "Web", "run": "npm run dev", "health": { "line": "ready in" }, "after": ["api"] },
+    { "id": "api", "name": "API", "run": "npm run api", "health": { "line": "API listening" }, "after": ["db"] },
+    { "id": "db", "name": "Database", "run": "docker compose up db", "health": { "line": "ready to accept connections" } }
+  ]
+}
+"#;
+
+/// The demo's orders database: a SQLite file in the project, filled by the loops through the app's own query command
+/// (`ORDERS_SQL`), with nothing reaching a database server.
+pub const ORDERS_DB: &str = "db/orders.db";
+
+pub const ORDERS_SQL: &str = "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT, total REAL, status TEXT, placed TEXT);
+INSERT INTO customers VALUES (1, 'Jo Kim', 'jo.kim@acme.test'), (2, 'Dana Ortiz', 'dana.ortiz@acme.test'), (3, 'Priya Shah', 'priya.shah@acme.test'), (4, 'Sam Rivera', 'sam@acme.test');
+INSERT INTO orders VALUES (1048, 'Jo Kim', 128.40, 'paid', '2026-12-09 09:41'), (1047, 'Dana Ortiz', 42.00, 'shipped', '2026-12-09 08:15'), (1046, 'Priya Shah', 310.75, 'shipped', '2026-12-08 17:52'), (1045, 'Sam Rivera', 18.99, 'refunded', '2026-12-08 14:03'), (1044, 'Jo Kim', 76.20, 'delivered', '2026-12-08 10:27'), (1043, 'Dana Ortiz', 219.00, 'delivered', '2026-12-07 16:40'), (1042, 'Priya Shah', 54.50, 'delivered', '2026-12-07 11:12'), (1041, 'Sam Rivera', 96.30, 'delivered', '2026-12-06 15:58');";
+
+/// The connection to it, as `.taskproxy/databases.json` keeps it.
+pub fn orders_connection() -> serde_json::Value {
+    serde_json::json!({ "connections": [{ "id": "orders", "name": "Orders", "kind": "sqlite", "environments": { "*": { "file": ORDERS_DB } } }] })
+}
+
+/// A page with a query block on the orders database, as the `page-query` loop runs it.
+pub const QUERY: &str = "e1f2a3b4-c5d6-4e7f-8a9b-0c1d2e3f4a06";
+
+pub const QUERY_PAGE: &str = r##"---
+title: "Orders Today"
+subtitle: "What customers ordered, from the orders database"
+---
+
+### Recent orders
+
+The newest orders, from the **Orders** connection in the active environment.
+
+```taskproxy-query:Recent orders
+@connection Orders
+SELECT id, customer, total, status, placed FROM orders ORDER BY placed DESC
+```
+"##;
+
+/// The demo's VPN profile, shaped as AWS Client VPN's: its certificate authority a throwaway made for the demo (no
+/// key kept), and a server never reached (the loop plays connecting).
+pub const VPN_PROFILE_NAME: &str = "acme-vpn.ovpn";
+
+pub const VPN_PROFILE: &str = "client
+dev tun
+proto udp
+remote cvpn-endpoint-0a1b2c3d4e5f.prod.clientvpn.us-east-1.amazonaws.com 443
+remote-random-hostname
+nobind
+remote-cert-tls server
+cipher AES-256-GCM
+auth-user-pass
+reneg-sec 0
+<ca>
+-----BEGIN CERTIFICATE-----
+MIIBazCCARKgAwIBAgIUaiyr8ymM3UK1YOYxWLXmIxOtgPYwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQQWNtZSBEZW1vIFZQTiBDQTAgFw0yNjEyMDkwOTM0NTRaGA8y
+MTI2MTExNTA5MzQ1NFowGzEZMBcGA1UEAwwQQWNtZSBEZW1vIFZQTiBDQTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABAzk/Nb0R9GEi8O2Dw2dwP+8Rjv2cTnDeHdG
+/pzDS0fM1iKXqez5dHIBB+/aFSabFtmbKNdmdG2zboQcUMKQX1qjMjAwMB0GA1Ud
+DgQWBBQaxENBKEPBNpEvx4cO+JkBF6T0QTAPBgNVHRMBAf8EBTADAQH/MAoGCCqG
+SM49BAMCA0cAMEQCIAdk6Qa8NiQeD6CRzOXDcIG+Am19jRw5OWwkm7axA/zCAiB4
+pD245E6wK7HN/ox5UXKJiKt8LxxWqxpRBx0+kZEvzg==
+-----END CERTIFICATE-----
+</ca>
+";
+
+/// What the demo's agent's model answers, a step at a time: the first answer, then the next as each tool returns.
+pub const AGENT_STEPS: &[&str] = &[
+    r#"{"tool": "git_log", "args": {"limit": 5}}"#,
+    r#"{"tool": "read_file", "args": {"path": "README.md"}}"#,
+    r#"{"done": "Since the last release: discounts lower the cart total, never below zero; item quantities count in the total; and the nav links to the new Deals page. The README now points new developers at Team Onboarding."}"#,
+];
+
+/// An agent that asks before it writes, as the `agents-approve` loop runs it, and its model's answers.
+pub const CHANGELOG_AGENT: &str = r#"{ "name": "Changelog", "instructions": "Add the work merged since the last release to CHANGELOG.md.", "tools": ["git_log", "write_file"] }"#;
+
+pub const CHANGELOG_STEPS: &[&str] = &[
+    r#"{"tool": "git_log", "args": {"limit": 5}}"#,
+    r##"{"tool": "write_file", "args": {"path": "CHANGELOG.md", "text": "# Changelog\n\n## Unreleased\n\n- Discounts lower the cart total, never below zero\n- Item quantities count in the cart total\n- The nav links to the new Deals page\n"}}"##,
+    r#"{"done": "Added the three unreleased changes to CHANGELOG.md."}"#,
+];
+
+/// Plays the PowerShell the demo's AI command runs in, for an agent's job: after a moment, as a model takes, the
+/// answer of `steps` for the step it's on (how many tools have returned in the prompt), so nothing reaches a provider.
+pub fn play_agent(app: &taskproxy::app::AppCtx, steps: &'static [&'static str]) {
+    taskproxy::os::play(app).pwsh(move |mut call| {
+        let prompt = call.read_input();
+        let at = prompt.matches("returned, as data").count();
+        for _ in 0..24 {
+            if call.killed() {
+                return 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        call.print(steps.get(at).or(steps.last()).copied().unwrap_or_default());
+        0
+    });
+}
+
+/// Where the made-up JavaScript language server is on the played computer.
+pub const LSP_SERVER: &str = "/usr/local/bin/typescript-language-server";
+
+/// The language pack the files-language loop has installed (installed packs are read as they are).
+pub fn language_pack() -> serde_json::Value {
+    serde_json::json!({ "id": "javascript", "name": "JavaScript", "version": "2.1.0", "description": "JavaScript, with typescript-language-server.",
+        "languages": [{ "id": "javascript", "extensions": [".js", ".mjs"] }],
+        "server": { "command": "typescript-language-server", "args": ["--stdio"], "paths": [LSP_SERVER], "check": ["--version"] } })
+}
+
+/// Plays the pack's server on `played`: answers its check, initialize, and every other request with nothing, and
+/// warns about `item.quantity` in cart.js when it's opened.
+pub fn play_language_server(played: &taskproxy::os::Played) {
+    played.program(LSP_SERVER, |mut call| {
+        use std::io::Read;
+        if call.args.iter().any(|a| a == "--version") {
+            call.print("4.3.3\n");
+            return 0;
+        }
+        loop {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match call.stdin.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => return 0,
+                }
+            }
+            let len = String::from_utf8_lossy(&head).lines().find_map(|l| l.strip_prefix("Content-Length:").and_then(|n| n.trim().parse::<usize>().ok())).unwrap_or(0);
+            let mut body = vec![0u8; len];
+            if call.stdin.read_exact(&mut body).is_err() {
+                return 0;
+            }
+            let Ok(m) = serde_json::from_slice::<serde_json::Value>(&body) else { continue };
+            let reply = match (m["method"].as_str().unwrap_or_default(), m.get("id").cloned()) {
+                ("exit", _) => return 0,
+                ("initialize", Some(id)) => Some(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": { "textDocumentSync": 1, "hoverProvider": true, "definitionProvider": true, "referencesProvider": true }, "serverInfo": { "name": "typescript-language-server", "version": "4.3.3" } } })),
+                ("textDocument/didOpen", None) if m["params"]["textDocument"]["uri"].as_str().is_some_and(|u| u.ends_with("src/cart.js")) => Some(serde_json::json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": { "uri": m["params"]["textDocument"]["uri"], "diagnostics": [{
+                    "range": { "start": { "line": 3, "character": 30 }, "end": { "line": 3, "character": 43 } }, "severity": 2, "source": "ts",
+                    "message": "item.quantity is undefined for items saved before quantities: use item.quantity ?? 1." }] } })),
+                (_, Some(id)) => Some(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": null })),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                let text = reply.to_string();
+                call.print(&format!("Content-Length: {}\r\n\r\n{text}", text.len()));
+            }
+        }
+    });
+}
+
+/// A page with a request block on the orders API, as the `page-request` loop sends it.
+pub const ORDERS: &str = "e6f7a8b9-c0d1-4e2f-8a3b-4c5d6e7f8a07";
+
+pub const ORDERS_PAGE: &str = r##"---
+title: "Orders API"
+subtitle: "Check the orders the API returns"
+---
+
+### Recent open orders
+
+Sends the request from this computer, with the environment's API address. Choose another environment in Variables to ask staging or prod.
+
+```taskproxy-request:Recent orders
+GET {apiBaseUrl}/orders?status=open&limit=3
+Accept: application/json
+```
+"##;
+
+/// What the played API answers it.
+pub const ORDERS_JSON: &str = r#"{"total":3,"orders":[{"id":"A-1042","customer":"Dana Ortiz","items":2,"total":58.4,"status":"open"},{"id":"A-1041","customer":"Lee Park","items":1,"total":19.99,"status":"open"},{"id":"A-1039","customer":"Jo Kim","items":4,"total":112.0,"status":"open"}]}"#;
+
+/// The storefront's own logs in its `logs` folder, a file a day as JSON lines, for the logs-add-source loop.
+pub fn make_app_logs(root: &Path) -> Result<(), String> {
+    let now = crate::clock::now().naive_local();
+    let entries = [("info", "GET /cart 200"), ("info", "POST /checkout 201"), ("warn", "Slow query: products by code (812 ms)"), ("error", "Payment gateway timed out after 30 s"), ("info", "GET /deals 200")];
+    for days in [2i64, 1, 0] {
+        let day = now - chrono::Duration::days(days);
+        let mut text = String::new();
+        for (i, (level, message)) in entries.iter().enumerate() {
+            let at = day - chrono::Duration::minutes(60 - i as i64 * 7);
+            text.push_str(&serde_json::json!({ "time": at.format("%Y-%m-%dT%H:%M:%S").to_string(), "level": level, "message": message }).to_string());
+            text.push('\n');
+        }
+        write(root, &format!("logs/web-{}.log", day.format("%Y-%m-%d")), &text)?;
+    }
+    Ok(())
+}
+
+/// Large files committed to the demo project and deleted since, as a repository that once held a video and a data
+/// export: what the git-maintenance loop finds taking room in its history. Only those paths are committed, so the
+/// demo's changes waiting to be committed stay as they are (zeros: the history counts their size uncompressed).
+pub fn make_large_history(root: &Path) -> Result<(), String> {
+    let e = |err: git2::Error| err.to_string();
+    let repo = git2::Repository::open(root).map_err(e)?;
+    let sam = git2::Signature::now(SAM.name, SAM.email).map_err(e)?;
+    let commit = |index: &mut git2::Index, message: &str| -> Result<(), String> {
+        index.write().map_err(e)?;
+        let tree = repo.find_tree(index.write_tree().map_err(e)?).map_err(e)?;
+        let parent = repo.head().and_then(|h| h.peel_to_commit()).map_err(e)?;
+        repo.commit(Some("HEAD"), &sam, &sam, message, &tree, &[&parent]).map(|_| ()).map_err(e)
+    };
+    let mut index = repo.index().map_err(e)?;
+    let files = [("assets/promo-video.mp4", 50_646_000usize), ("data/products-export.csv", 10_066_000)];
+    for (path, bytes) in files {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().ok_or("No folder for a large file")?).map_err(|err| err.to_string())?;
+        std::fs::write(&file, vec![b'0'; bytes]).map_err(|err| err.to_string())?;
+        index.add_path(Path::new(path)).map_err(e)?;
+    }
+    commit(&mut index, "Feature: The launch promo video, and the product export it was cut from")?;
+    for (path, _) in files {
+        std::fs::remove_file(root.join(path)).map_err(|err| err.to_string())?;
+        index.remove_path(Path::new(path)).map_err(e)?;
+    }
+    let _ = std::fs::remove_dir(root.join("data"));
+    commit(&mut index, "Feature: Stream the promo video from the CDN")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,7 +1280,7 @@ mod tests {
         // Its remote shows as GitHub's, and libgit2 (as the app reads it) fetches from the folder beside it
         let repo = git2::Repository::open(&root).unwrap();
         let origin = repo.find_remote("origin").unwrap();
-        assert_eq!(origin.url(), Some(remote_of(&root).as_str()));
+        assert_eq!(origin.url().ok(), Some(remote_of(&root).as_str()));
         let config = std::fs::read_to_string(root.join(".git/config")).unwrap();
         assert!(config.contains("url = https://github.com/acme/storefront.git"), "{config}");
     }

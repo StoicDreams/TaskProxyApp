@@ -12,8 +12,9 @@ use taskproxy::commands::Args;
 use taskproxy::services::vpn::{PortForward, VpnSettings};
 
 enum Incoming {
-    /// The status, from a command (with the project it was asked for) or an event.
-    Status(Option<String>, Result<Value, String>),
+    /// The status, from a command (with the project it was asked for, and whether it was `vpn_status` itself) or an
+    /// event.
+    Status(Option<String>, Result<Value, String>, bool),
     Changed(Value),
     /// The database connections' places, to make forwards from: (label, host, port).
     Places(Vec<(String, String, u16)>),
@@ -29,6 +30,8 @@ pub struct Editing {
 }
 
 pub struct VpnPage {
+    /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
+    listener: u64,
     app: AppCtx,
     wake: Arc<dyn Fn() + Send + Sync>,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -107,10 +110,16 @@ pub fn connected_for(since: &str, now: chrono::DateTime<chrono::Utc>) -> String 
     }
 }
 
+impl Drop for VpnPage {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl VpnPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> VpnPage {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
                 if event == taskproxy::services::vpn::CHANGED
@@ -119,9 +128,9 @@ impl VpnPage {
                     inbox.push(Incoming::Changed(payload.clone()));
                     wake();
                 }
-            });
-        }
-        VpnPage { app, wake, inbox, project: None, status: None, draft: None, editing: None, places: None, password: String::new(), code: String::new(), busy: false, note: None, removing: None }
+            })
+        };
+        VpnPage { listener, app, wake, inbox, project: None, status: None, draft: None, editing: None, places: None, password: String::new(), code: String::new(), busy: false, note: None, removing: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -142,7 +151,8 @@ impl VpnPage {
     fn act(&mut self, name: &str, args: Value) {
         self.busy = true;
         let project = self.project.clone();
-        self.call(name, args, move |r| Incoming::Status(project, r));
+        let read = name == "vpn_status";
+        self.call(name, args, move |r| Incoming::Status(project, r, read));
     }
 
     fn load(&mut self) {
@@ -161,17 +171,20 @@ impl VpnPage {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
             match item {
-                Incoming::Status(project, _) if project != self.project => {}
-                Incoming::Status(_, result) => {
+                Incoming::Status(project, ..) if project != self.project => {}
+                Incoming::Status(_, result, read) => {
                     self.busy = false;
                     match result {
                         Ok(status) => {
                             let profile = self.status.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s["profile"].clone());
                             self.take_status(status, profile);
                         }
+                        // (What an action left read again, but never a failed read itself: that asked again forever)
                         Err(err) => {
                             self.note = Some((err, "danger"));
-                            self.act("vpn_status", json!({}));
+                            if !read {
+                                self.act("vpn_status", json!({}));
+                            }
                         }
                     }
                 }
@@ -641,6 +654,30 @@ mod tests {
         assert!(h.query(Role::Button, "VPN connected").is_none());
     }
 
+    /// A status that can't be read is said, and not asked for again at once: it was, forever, each answer asking
+    /// again (an action that fails still reads the status after it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_status_that_cant_be_read_isnt_asked_for_again_and_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let mut page = VpnPage::new(app, Arc::new(|| {}));
+        // (A project as the page last saw it, no longer open: the services refuse to read its status)
+        page.project = Some(String::from("/gone"));
+        page.act("vpn_status", json!({}));
+        let started = Instant::now();
+        while page.note.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the refusal never came");
+            page.receive();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!page.busy, "not asked again");
+        // An action refused reads the status after it
+        page.note = None;
+        page.inbox.lock().unwrap().push(Incoming::Status(page.project.clone(), Err(String::from("refused")), false));
+        page.receive();
+        assert!(page.busy, "the status read again after an action");
+    }
+
     #[test]
     fn time_connected_reads_as_people_say_it() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
@@ -711,5 +748,28 @@ mod tests {
         h.get(Role::AlertDialog, "Delete Port Forward");
         h.click(Role::Button, "Delete").step();
         until(&mut h, "the forward deleted", &|_, p| p.status.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s["settings"]["forwards"].as_array().is_some_and(Vec::is_empty)));
+    }
+
+    /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_vpnpage_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let woken = woken.clone();
+            std::sync::Arc::new(move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let woken_now = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::vpn::VpnPage::new(app.clone(), wake);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, taskproxy::services::vpn::CHANGED, serde_json::json!({}));
+        assert!(woken_now() > before, "heard while shown");
+        drop(shown);
+        let before = woken_now();
+        taskproxy::shell_view::testing::send_event(&app, taskproxy::services::vpn::CHANGED, serde_json::json!({}));
+        assert_eq!(woken_now(), before, "not heard once dropped");
     }
 }

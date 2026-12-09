@@ -150,8 +150,8 @@ fn get_git_credentials(app_handle: &AppCtx) -> Option<Pat> {
         .or_else(|| global_git_credentials(app_handle))
 }
 
-/// Saved values of projects that aren't open, by path, with the file's modified time and size they were read at, or
-/// why they couldn't be read.
+/// Saved values of projects that aren't open, by their file (the data folder's, then the project's), with the file's
+/// modified time and size they were read at, or why they couldn't be read.
 type SavedValues = (
     Option<std::time::SystemTime>,
     u64,
@@ -190,8 +190,10 @@ pub(crate) async fn read_saved_project_values(
             .map(|metadata| metadata.len())
             .unwrap_or(0),
     );
+    // (By the file, not the project's path alone: another data folder's file for the same project is another's)
+    let key = file.to_string_lossy().to_string();
     if let Ok(cache) = SAVED_VALUES.lock()
-        && let Some((modified, len, values)) = cache.get(path)
+        && let Some((modified, len, values)) = cache.get(&key)
         && (*modified, *len) == stamp
         && stamp.0.is_some()
     {
@@ -206,8 +208,14 @@ pub(crate) async fn read_saved_project_values(
             serde_json::from_slice::<HashMap<String, Value>>(&bytes).map_err(|err| err.to_string())
         })
         .map(Arc::new);
+    // (Only values read are kept: a file that couldn't be read may be readable at the same time and size later, once
+    // its key is entered again or it's restored from aside)
     if let Ok(mut cache) = SAVED_VALUES.lock() {
-        cache.insert(path.to_string(), (stamp.0, stamp.1, values.clone()));
+        if values.is_ok() {
+            cache.insert(key, (stamp.0, stamp.1, values.clone()));
+        } else {
+            cache.remove(&key);
+        }
     }
     values
 }
@@ -367,7 +375,6 @@ fn merge_and_commit(
     repository.cleanup_state().map_err(|e| e.to_string())
 }
 
-/// Integrate the fetched remote branch into the current branch.
 /// The remote and the branch on it that a local branch tracks, as Git's config says: `branch.<name>.remote` and
 /// `branch.<name>.merge`. None when it tracks nothing.
 fn upstream_of(repository: &Repository, branch_name: &str) -> Option<(String, String)> {
@@ -375,7 +382,8 @@ fn upstream_of(repository: &Repository, branch_name: &str) -> Option<(String, St
     let remote = repository
         .branch_upstream_remote(&refname)
         .ok()?
-        .as_str()?
+        .as_str()
+        .ok()?
         .to_string();
     let merge = repository
         .config()
@@ -508,7 +516,7 @@ fn merge_branch_into_head(repository: &Repository, branch: &str) -> Result<Strin
         }
         let refname = head_ref
             .name()
-            .ok_or("Invalid current branch name")?
+            .map_err(|_| "Invalid current branch name")?
             .to_string();
         fast_forward(repository, &refname, annotated_commit.id())?;
         Ok(String::from("Fast-forward merge successful."))
@@ -556,7 +564,7 @@ fn switch_branch(repository: &Repository, branch: &str) -> Result<String, String
         let refname = local
             .get()
             .name()
-            .ok_or("Invalid local branch reference")?
+            .map_err(|_| "Invalid local branch reference")?
             .to_string();
         switch_to_reference(repository, &refname, &commit)?;
     } else if let Ok(remote) = repository.find_branch(branch, git2::BranchType::Remote) {
@@ -570,7 +578,7 @@ fn switch_branch(repository: &Repository, branch: &str) -> Result<String, String
             let refname = local
                 .get()
                 .name()
-                .ok_or("Invalid local branch reference")?
+                .map_err(|_| "Invalid local branch reference")?
                 .to_string();
             switch_to_reference(repository, &refname, &commit)?;
         } else {
@@ -582,7 +590,7 @@ fn switch_branch(repository: &Repository, branch: &str) -> Result<String, String
             let refname = local
                 .get()
                 .name()
-                .ok_or("Invalid local branch reference")?
+                .map_err(|_| "Invalid local branch reference")?
                 .to_string();
             if let Err(err) = switch_to_reference(repository, &refname, &commit) {
                 let _ = local.delete();
@@ -759,7 +767,7 @@ pub(crate) fn push_repo(git_path: &Path, token: impl Fn() -> Option<Pat>) -> Res
         .find_remote("origin")
         .map_err(|e| e.to_string())?;
     let head = repository.head().map_err(|e| e.to_string())?;
-    let branch_name = head.shorthand().ok_or("Invalid branch name")?;
+    let branch_name = head.shorthand().map_err(|_| "Invalid branch name")?;
     let refspec = format!("refs/heads/{}:refs/heads/{}", branch_name, branch_name);
     push_refspec(&mut remote, &refspec, token)?;
     if let Ok(mut local_branch) = repository.find_branch(branch_name, git2::BranchType::Local) {
@@ -791,7 +799,7 @@ pub(crate) const NO_UPSTREAM: &str = "No remote tracking branch set. Skipping pu
 pub(crate) fn pull_repo(git_path: &Path, token: impl Fn() -> Option<Pat>) -> Result<String, String> {
     let repository = Repository::open(git_path).map_err(|e| e.to_string())?;
     let head = repository.head().map_err(|e| e.to_string())?;
-    let branch_name = head.shorthand().ok_or("Invalid branch name")?;
+    let branch_name = head.shorthand().map_err(|_| "Invalid branch name")?;
     // The branch it tracks, wherever that is, as Git would pull: not always origin's branch of the same name.
     let Some(tracking) = fetch_upstream(&repository, branch_name, token)? else {
         return Ok(String::from(NO_UPSTREAM));
@@ -809,7 +817,7 @@ pub(crate) async fn git_pull_overwrite(
     let result = task::spawn_blocking(move || {
         let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
         let head = repository.head().map_err(|e| e.to_string())?;
-        let branch_name = head.shorthand().ok_or("Invalid branch name")?;
+        let branch_name = head.shorthand().map_err(|_| "Invalid branch name")?;
         let Some(tracking) = fetch_upstream(&repository, branch_name, || {
             get_git_credentials(&app_handle_clone)
         })?
@@ -1236,7 +1244,6 @@ pub(crate) fn ignored_files(data: &HashMap<String, Value>) -> std::collections::
         .unwrap_or_default()
 }
 
-/// Counts the changed files in every repo of a project, or None when it has no repo that can be read.
 /// What the project and repo dropdowns show for a repo.
 #[derive(Serialize, Default, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1511,7 +1518,7 @@ fn list_branches(repository: &Repository) -> Result<GitBranchInfo, String> {
     let mut branches = Vec::new();
     let mut current_branch = String::new();
     let head = repository.head().ok();
-    let head_name = head.as_ref().and_then(|h| h.name());
+    let head_name = head.as_ref().and_then(|h| h.name().ok());
     let iterator = repository.branches(None).map_err(|e| e.to_string())?;
     for (branch, _branch_type) in iterator.flatten() {
         // A symbolic reference such as origin/HEAD is an alias, not a branch.
@@ -1519,7 +1526,7 @@ fn list_branches(repository: &Repository) -> Result<GitBranchInfo, String> {
             continue;
         }
         if let Ok(Some(name)) = branch.name() {
-            let is_current = head_name == branch.get().name();
+            let is_current = head_name == branch.get().name().ok();
             if is_current {
                 current_branch = name.to_string();
             }
@@ -1589,7 +1596,7 @@ pub(crate) fn create_branch(
     let mut new_branch = repository
         .branch(branch, &target_commit, false)
         .map_err(|e| format!("Failed to create branch: {}", e))?;
-    if let Some(name) = new_branch.get().name().map(str::to_string)
+    if let Ok(name) = new_branch.get().name().map(str::to_string)
         && let Err(err) = switch_to_reference(repository, &name, &target_commit)
     {
         let _ = new_branch.delete();
@@ -1609,7 +1616,7 @@ pub(crate) fn branch_in(repository: &Repository, branch: &str) -> Result<String,
     let current = repository
         .head()
         .ok()
-        .and_then(|head| head.shorthand().map(String::from));
+        .and_then(|head| head.shorthand().ok().map(String::from));
     if current.as_deref() == Some(branch) {
         return Ok(format!("Already on {}.", branch));
     }
@@ -1735,7 +1742,7 @@ fn remote_status(repository: &Repository) -> Result<GitRemoteStatus, String> {
         .unwrap_or_default();
     if let Ok(head) = repository.head()
         && head.is_branch()
-        && let Some(branch_name) = head.shorthand()
+        && let Ok(branch_name) = head.shorthand()
         && let Ok(local_branch) = repository.find_branch(branch_name, git2::BranchType::Local)
         && let Ok(upstream) = local_branch.upstream()
     {
@@ -1879,6 +1886,9 @@ fn delete_file(repository: &Repository, git_path: &Path, file: &str) -> Result<S
     // Only the folder needs checking. Deleting a symbolic link removes the link, not its target.
     let parent = target_path.parent().unwrap_or(git_path);
     ensure_inside_root(git_path, parent)?;
+    if crate::common::reaches_git_dir(git_path, parent) {
+        return Err(format!("Cannot delete inside a .git folder: {}", file));
+    }
     if fs::symlink_metadata(&target_path).is_err() {
         return Err(format!("File {} does not exist", file));
     }
@@ -1952,7 +1962,7 @@ fn restore_all(
     if let Ok(statuses) = repository.statuses(Some(&mut status_opts)) {
         for entry in statuses.iter() {
             if entry.status().contains(git2::Status::WT_NEW)
-                && let Some(path_str) = entry.path()
+                && let Ok(path_str) = entry.path()
             {
                 let target_path = git_path.join(path_str);
                 if is_kept(Path::new(path_str.trim_end_matches('/'))) {
@@ -1990,7 +2000,7 @@ fn unmerged_commits(repository: &Repository, branch: &git2::Branch) -> usize {
     let name = branch.get().name().unwrap_or_default().to_string();
     let mut others: Vec<git2::Oid> = Vec::new();
     if let Ok(head) = repository.head()
-        && head.name() != Some(name.as_str())
+        && head.name().ok() != Some(name.as_str())
         && let Some(head) = head.target()
     {
         others.push(head);
@@ -2004,7 +2014,7 @@ fn unmerged_commits(repository: &Repository, branch: &git2::Branch) -> usize {
     }
     if let Ok(branches) = repository.branches(Some(git2::BranchType::Local)) {
         for (other, _) in branches.flatten() {
-            if other.get().name() != Some(name.as_str())
+            if other.get().name().ok() != Some(name.as_str())
                 && let Some(target) = other.get().target()
             {
                 others.push(target);
@@ -2046,6 +2056,12 @@ fn gitignore_path(git_path: &Path, file: &str) -> Result<PathBuf, String> {
     let target = git_path.join(&relative);
     let parent = target.parent().unwrap_or(git_path);
     ensure_inside_root(git_path, parent)?;
+    if crate::common::reaches_git_dir(git_path, parent) {
+        return Err(format!(
+            "Cannot change a file inside a .git folder: {}",
+            file
+        ));
+    }
     if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(format!(
             "{} is a symbolic link, so it is not changed.",
@@ -2172,6 +2188,49 @@ mod tests {
             name: String::from("Saved"),
             path: String::from(path),
         }
+    }
+
+    /// A saved file that couldn't be read is read again, never answered with that error from memory, once it can be
+    /// read at the same time and size.
+    #[tokio::test]
+    async fn a_saved_file_that_couldnt_be_read_is_read_again_once_readable_at_the_same_time_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let path = "/work/read-again";
+        let file = format!("{}.enc", get_hash_code(path));
+        let json = serde_json::json!({ "a": "kept" }).to_string();
+        crate::appdata::save_json_to_local_storage("Project secrets", &app, json, &file).await.unwrap();
+        let on_disk = app_data_dir(&app).unwrap().join(&file);
+        let readable = fs::read(&on_disk).unwrap();
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000);
+        let put = |bytes: &[u8]| {
+            fs::write(&on_disk, bytes).unwrap();
+            fs::File::options().write(true).open(&on_disk).unwrap().set_modified(at).unwrap();
+        };
+        // (Another key's file, then the same file put back as it was, as restoring it from aside does)
+        put(&vec![7u8; readable.len()]);
+        assert!(read_saved_project_values(&app, path).await.is_err());
+        put(&readable);
+        assert_eq!(read_saved_project_values(&app, path).await.unwrap().get("a"), Some(&serde_json::json!("kept")));
+    }
+
+    /// A saved project's values are read from this app's own data folder, never taken from another app's read of the
+    /// same project's file that happened to have the same time and size.
+    #[tokio::test]
+    async fn saved_values_are_kept_apart_by_data_folder() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (first, _) = crate::app::tests::test_app(one.path());
+        let (second, _) = crate::app::tests::test_app(two.path());
+        let path = "/work/kept-apart";
+        let file = format!("{}.enc", get_hash_code(path));
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for (app, value) in [(&first, "one"), (&second, "two")] {
+            let json = serde_json::json!({ "a": value }).to_string();
+            crate::appdata::save_json_to_local_storage("Project secrets", app, json, &file).await.unwrap();
+            fs::File::options().write(true).open(app_data_dir(app).unwrap().join(&file)).unwrap().set_modified(at).unwrap();
+        }
+        assert_eq!(read_saved_project_values(&first, path).await.unwrap().get("a"), Some(&serde_json::json!("one")));
+        assert_eq!(read_saved_project_values(&second, path).await.unwrap().get("a"), Some(&serde_json::json!("two")));
     }
 
     #[test]
@@ -2872,7 +2931,7 @@ mod tests {
         assert_eq!(committed_files(&repo), ["a.txt", "b.txt"]);
         assert_eq!(all_changes(&repo), ["?? c.txt"]);
         assert_eq!(
-            repo.head().unwrap().peel_to_commit().unwrap().message(),
+            repo.head().unwrap().peel_to_commit().unwrap().message().ok(),
             Some("msg")
         );
     }
@@ -3136,6 +3195,17 @@ mod tests {
         delete_file(&repo, &root_of(&repo), "link").unwrap();
         assert!(fs::symlink_metadata(root_of(&repo).join("link")).is_err());
         assert_eq!(fs::read_to_string(outside).unwrap(), "keep\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_through_a_link_to_the_git_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = new_repo(dir.path());
+        let root = root_of(&repo);
+        std::os::unix::fs::symlink(".git", root.join("g")).unwrap();
+        assert!(delete_file(&repo, &root, "g/config").is_err());
+        assert!(root.join(".git/config").exists());
     }
 
     #[cfg(unix)]
@@ -3623,6 +3693,19 @@ mod tests {
         assert!(save_gitignore(root, "../.gitignore", "x").is_err());
         assert!(save_gitignore(root, ".git/.gitignore", "x").is_err());
         assert!(save_gitignore(root, "/etc/.gitignore", "x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gitignore_through_a_link_to_the_git_folder_is_never_touched() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        Repository::init(root).unwrap();
+        fs::write(root.join(".git/info/.gitignore"), "keep").unwrap();
+        std::os::unix::fs::symlink(".git", root.join("g")).unwrap();
+        assert!(read_gitignore(root, "g/info/.gitignore").is_err());
+        assert!(save_gitignore(root, "g/info/.gitignore", "x").is_err());
+        assert_eq!(fs::read_to_string(root.join(".git/info/.gitignore")).unwrap(), "keep");
     }
 
     #[test]

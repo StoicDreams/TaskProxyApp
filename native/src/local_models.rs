@@ -120,6 +120,8 @@ enum Incoming {
 
 pub struct LocalModels {
     app: AppCtx,
+    /// Its listener for Ollama's events, let go with it (a remote screen's Settings comes and goes).
+    listener: u64,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     pub tab: usize,
@@ -147,10 +149,16 @@ pub struct LocalModels {
     pub open_ai: bool,
 }
 
+impl Drop for LocalModels {
+    fn drop(&mut self) {
+        taskproxy::events::unlisten(&self.app, self.listener);
+    }
+}
+
 impl LocalModels {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> LocalModels {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        {
+        let listener = {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
                 let item = match event {
@@ -163,10 +171,11 @@ impl LocalModels {
                     i.push(item);
                 }
                 wake();
-            });
-        }
+            })
+        };
         LocalModels {
             app,
+            listener,
             inbox,
             wake,
             tab: 0,
@@ -709,6 +718,19 @@ mod tests {
     use super::*;
     use fabric_ui::{Harness, Role};
     use std::cell::RefCell;
+
+    /// Let go (a remote screen's Settings closing), it stops listening for Ollama's events.
+    #[test]
+    fn local_models_let_go_stop_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let models = LocalModels::new(app.clone(), Arc::new(|| {}));
+        let inbox = models.inbox.clone();
+        assert_eq!(Arc::strong_count(&inbox), 3, "its own, its listener's and this one");
+        drop(models);
+        assert_eq!(Arc::strong_count(&inbox), 1, "only this one, the app still running");
+        drop(app);
+    }
     use std::rc::Rc;
 
     fn app() -> (AppCtx, tempfile::TempDir) {

@@ -73,6 +73,17 @@ const POLL_WAIT: Duration = Duration::from_secs(20);
 const IDLE: Duration = Duration::from_secs(60);
 /// The most a screen draws a second while something animates.
 const FRAME: Duration = Duration::from_millis(33);
+/// The most a browser's paste gives a screen, in bytes: more is cut (at a character's start).
+const MOST_PASTED: usize = 1024 * 1024;
+
+/// `text`, cut to at most `most` bytes at a character's start.
+fn cut_to(text: &str, most: usize) -> &str {
+    if text.len() <= most {
+        return text;
+    }
+    let end = (0..=most).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+    &text[..end]
+}
 
 /// Where a frame request's answer goes.
 type Reply = tokio::sync::oneshot::Sender<Result<ScreenFrame, String>>;
@@ -88,12 +99,13 @@ enum Message {
 pub struct NativeScreens {
     app: AppCtx,
     next: AtomicU64,
-    screens: Mutex<HashMap<u64, Sender<Message>>>,
+    /// Each open screen's way in, let go of when its thread ends (closed, or nobody asked a frame for `IDLE`).
+    screens: Arc<Mutex<HashMap<u64, Sender<Message>>>>,
 }
 
 impl NativeScreens {
     pub fn new(app: AppCtx) -> NativeScreens {
-        NativeScreens { app, next: AtomicU64::new(1), screens: Mutex::new(HashMap::new()) }
+        NativeScreens { app, next: AtomicU64::new(1), screens: Arc::default() }
     }
 
     fn send(&self, id: u64, message: Message) -> Result<(), String> {
@@ -120,6 +132,9 @@ impl Screens for NativeScreens {
         };
         let runtime = tokio::runtime::Handle::try_current().ok();
         let desktop = self.app.clone();
+        // (Held before the thread starts, so a screen ending at once is still let go of)
+        let mut open = self.screens.lock().map_err(|_| String::from("The screens are unavailable."))?;
+        let screens = self.screens.clone();
         std::thread::Builder::new()
             .name(format!("remote screen {id}"))
             .spawn(move || {
@@ -127,12 +142,13 @@ impl Screens for NativeScreens {
                 let _open = Counted::new();
                 REMOTE.with(|r| r.set(true));
                 run(app, size, pixels_per_point, receiver, wake);
+                if let Ok(mut screens) = screens.lock() {
+                    screens.remove(&id);
+                }
                 taskproxy::remote::screens::closed(&desktop, id);
             })
             .map_err(|err| format!("The screen couldn't start: {err}"))?;
-        if let Ok(mut screens) = self.screens.lock() {
-            screens.insert(id, sender);
-        }
+        open.insert(id, sender);
         Ok(id)
     }
 
@@ -237,7 +253,7 @@ fn apply(queue: &mut InputQueue, held: &mut UiInput, ctx: &mut Context, size: &m
             }
             "paste" => {
                 if let Some(text) = e["text"].as_str() {
-                    queue.push(InputEvent::Paste(text.to_string()));
+                    queue.push(InputEvent::Paste(cut_to(text, MOST_PASTED).to_string()));
                 }
             }
             "blur" => {
@@ -419,6 +435,22 @@ mod tests {
         assert!(screens.input(id, json!({})).is_err());
     }
 
+    /// A screen that ended by itself (nobody asked for its frames) stayed in the list of open screens for good.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_screen_that_ends_is_let_go_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let screens = NativeScreens::new(app.clone());
+        let id = screens.open(app.for_browser("phone"), [600.0, 400.0], 1.0).unwrap();
+        // (Ended on its own thread, as one nobody polls ends, not through `close`)
+        screens.send(id, Message::Close).unwrap();
+        let started = Instant::now();
+        while screens.screens.lock().unwrap().contains_key(&id) {
+            assert!(started.elapsed() < Duration::from_secs(10), "still listed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[test]
     fn sound_plays_on_the_computer_only_from_its_own_window() {
         let mut note = None;
@@ -462,5 +494,27 @@ mod tests {
         assert!(events.contains(&InputEvent::Key(fabric_ui::Key::A)));
         assert!(events.contains(&InputEvent::Text(String::from("é"))));
         assert!(events.contains(&InputEvent::Paste(String::from("pasted"))));
+    }
+
+    /// A browser's paste is cut to `MOST_PASTED` bytes, at a character's start, so a huge one can't fill the screen's
+    /// memory.
+    #[test]
+    fn a_browsers_paste_is_cut_to_a_most() {
+        assert_eq!(cut_to("héllo", 2), "h", "never inside a character");
+        assert_eq!(cut_to("héllo", 3), "hé");
+        assert_eq!(cut_to("short", 99), "short");
+        let mut queue = InputQueue::new();
+        let mut held = UiInput::default();
+        let mut ctx = Context::new();
+        ctx.fonts.set_system_fonts(false);
+        let mut size = [10.0, 10.0];
+        let huge = "é".repeat(MOST_PASTED);
+        apply(&mut queue, &mut held, &mut ctx, &mut size, &json!({ "events": [{ "t": "paste", "text": huge }] }));
+        let mut pasted = Vec::new();
+        while queue.has_events() {
+            pasted.extend(queue.take(&mut held).events.into_iter().filter_map(|e| if let InputEvent::Paste(text) = e { Some(text) } else { None }));
+        }
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(pasted[0].len(), MOST_PASTED);
     }
 }

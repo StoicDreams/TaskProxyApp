@@ -98,7 +98,7 @@ pub struct ImportItem {
 }
 
 /// Saves the items checked in the preview, each new and last in order, in the order given. The items saved.
-pub async fn tasks_import(app: &AppCtx, items: Vec<ImportItem>) -> Result<Value, String> {
+pub async fn tasks_import(app: &AppCtx, items: Vec<ImportItem>, from_browser: bool) -> Result<Value, String> {
     let saved = with_store(app, Scope::Project, |store| {
         // Every item is made first, so a solution may link to a problem imported with it, and nothing is saved when
         // one would be left without a problem or feature.
@@ -118,6 +118,8 @@ pub async fn tasks_import(app: &AppCtx, items: Vec<ImportItem>) -> Result<Value,
             for field in &import.fields {
                 item.set_field(&field.name, &field.value);
             }
+            // (Only a person at the computer sets one Done, imported or not)
+            super::check_done(from_browser, None, &item)?;
             made.push(item);
         }
         super::require_links(store, &made, &[])?;

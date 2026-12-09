@@ -350,7 +350,7 @@ fn serve(mut link: Link, port: u16, setup: Setup, names: Vec<(String, Ipv4Addr)>
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let ms = |now: Instant| now.duration_since(started).as_millis() as u64;
-        let mut stack = Stack::new(Ipv4Addr::new(10, 8, 0, 1), 24, None, 1400, 0);
+        let mut stack = Stack::new(Ipv4Addr::new(10, 8, 0, 1), 24, None, 1400, 0).expect("a host's address");
         // (The echo's own address too, behind the server)
         stack.add_address(ECHO, 16);
         let mut buf = vec![0u8; 65536];

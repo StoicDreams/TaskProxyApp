@@ -137,7 +137,7 @@ impl Author {
 pub fn current_branch(dir: &Path) -> Result<String, String> {
     let repo = open(dir)?;
     let head = repo.find_reference("HEAD").map_err(|e| err("rev-parse", dir, e))?;
-    let target = head.symbolic_target().map(String::from).unwrap_or_default();
+    let target = head.symbolic_target().ok().flatten().map(String::from).unwrap_or_default();
     Ok(target.strip_prefix("refs/heads/").unwrap_or(&target).to_string())
 }
 
@@ -147,7 +147,7 @@ pub fn subjects(dir: &Path) -> Vec<String> {
     let repo = open(dir).unwrap();
     let mut walk = repo.revwalk().unwrap();
     walk.push_head().unwrap();
-    walk.map(|oid| repo.find_commit(oid.unwrap()).unwrap().summary().unwrap_or_default().to_string()).collect()
+    walk.map(|oid| repo.find_commit(oid.unwrap()).unwrap().summary().ok().flatten().unwrap_or_default().to_string()).collect()
 }
 
 /// What's changed in `dir` against what's committed, as `status --porcelain` names them (` M a.txt`, `?? new/`,
@@ -218,9 +218,9 @@ mod tests {
         TEST.fetch(&work).unwrap();
         let repo = Repository::open(&work).unwrap();
         let theirs = repo.find_reference("refs/remotes/origin/feature").unwrap().peel_to_commit().unwrap();
-        assert_eq!(theirs.summary(), Some("Theirs"));
+        assert_eq!(theirs.summary().unwrap(), Some("Theirs"));
         let upstream = repo.find_branch("feature", BranchType::Local).unwrap().upstream().unwrap();
         assert_eq!(upstream.name().unwrap(), Some("origin/feature"));
-        assert_eq!(theirs.author().name(), Some("Test"));
+        assert_eq!(theirs.author().name().ok(), Some("Test"));
     }
 }

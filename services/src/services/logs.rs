@@ -151,6 +151,37 @@ impl Follower {
     }
 }
 
+/// Lines out of bytes as they come. A line longer than `MOST_LINE` is given cut there and the rest of it let go up to
+/// its end, so a file or server writing no line ends never fills memory.
+#[derive(Default)]
+struct LineBuffer {
+    partial: Vec<u8>,
+    cutting: bool,
+}
+
+impl LineBuffer {
+    fn feed(&mut self, bytes: &[u8], mut line: impl FnMut(&[u8])) {
+        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+            let ends = chunk.ends_with(b"\n");
+            if self.cutting {
+                self.cutting = !ends;
+                continue;
+            }
+            self.partial.extend_from_slice(chunk);
+            if ends || self.partial.len() > MOST_LINE {
+                line(&self.partial);
+                self.partial.clear();
+                self.cutting = !ends;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.partial.clear();
+        self.cutting = false;
+    }
+}
+
 /// The sources followed, by project root and source id.
 #[derive(Default)]
 pub struct LogsState(Mutex<HashMap<(String, String), Arc<Follower>>>);
@@ -161,25 +192,34 @@ pub(crate) fn root(app: &AppCtx) -> Result<PathBuf, String> {
     if path.is_empty() { Err(String::from("Open a project to read its logs.")) } else { Ok(PathBuf::from(path)) }
 }
 
-/// `text` with each `{NAME}` of `values` (their names any case) filled with its value.
+/// `text` with each `{NAME}` of `values` (their names any case) filled with its value, in one pass: a value naming a
+/// `{NAME}` is left as it is, never filled in turn.
 pub(crate) fn fill(text: &str, values: &[(String, Value)]) -> String {
-    let mut out = text.to_string();
-    for (name, value) in values {
-        let value = match value {
-            Value::String(s) => s.clone(),
-            Value::Null => continue,
-            other => other.to_string(),
-        };
-        // (Every place it's named, read on past each value put in, so a value naming it is left as it is)
-        let token = format!("{{{name}}}");
-        let mut from = 0;
-        while let Some(at) = (from..=out.len().saturating_sub(token.len()))
-            .find(|&i| out.is_char_boundary(i) && out.len() >= i + token.len() && out.as_bytes()[i..i + token.len()].eq_ignore_ascii_case(token.as_bytes()))
-        {
-            out.replace_range(at..at + token.len(), &value);
-            from = at + value.len();
+    let value_of = |name: &str| {
+        values.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).find_map(|(_, value)| match value {
+            Value::String(s) => Some(s.clone()),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let filled = after.find(['{', '}']).filter(|end| after.as_bytes()[*end] == b'}').and_then(|end| value_of(&after[..end]).map(|value| (value, end)));
+        match filled {
+            Some((value, end)) => {
+                out.push_str(&value);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -216,9 +256,9 @@ pub fn save_log_settings(app: &AppCtx, settings: LogSettings) -> Result<(), Stri
         }
         check_source(source)?;
     }
-    let file = root(app)?.join(SETTINGS_FILE);
+    let root = root(app)?;
     let text = serde_json::to_string_pretty(&settings).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_atomic(&file, text.as_bytes()).map_err(|err| format!("{SETTINGS_FILE} can't be saved: {err}"))
+    crate::common::write_in_project(&root, &root.join(SETTINGS_FILE), text.as_bytes()).map_err(|err| format!("{SETTINGS_FILE} can't be saved: {err}"))
 }
 
 /// One source as saving checks it: named, with somewhere to read, its plugin, server and user name as they must be.
@@ -321,7 +361,7 @@ pub fn logs_lines(app: &AppCtx, source: String, since: u64) -> Result<Value, Str
     };
     *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let lines = follower.lines.lock().unwrap_or_else(|e| e.into_inner());
-    let missed = lines.front().is_some_and(|first| first.seq > since + 1) && since > 0;
+    let missed = lines.front().is_some_and(|first| first.seq > since.saturating_add(1)) && since > 0;
     let after: Vec<&Line> = lines.iter().filter(|l| l.seq > since).collect();
     let status = follower.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(serde_json::json!({ "lines": after, "status": status, "following": !follower.stopped(), "missed": missed }))
@@ -410,7 +450,7 @@ fn follow_local(f: &Follower, root: &Path, home: Option<&Path>, source: &LogSour
     let path = local_path(root, home, &source.path);
     // The file followed, how far it's been read, and a line not ended yet
     let mut current: Option<(PathBuf, u64)> = None;
-    let mut partial: Vec<u8> = Vec::new();
+    let mut partial = LineBuffer::default();
     let mut waiting = None;
     while !f.stopped() {
         let target = match source.kind {
@@ -451,11 +491,7 @@ fn follow_local(f: &Follower, root: &Path, home: Option<&Path>, source: &LogSour
                     match read_from(&file, *offset, len) {
                         Ok(bytes) => {
                             *offset += bytes.len() as u64;
-                            partial.extend_from_slice(&bytes);
-                            while let Some(end) = partial.iter().position(|b| *b == b'\n') {
-                                let line: Vec<u8> = partial.drain(..=end).collect();
-                                f.push(&String::from_utf8_lossy(&line), false);
-                            }
+                            partial.feed(&bytes, |line| f.push(&String::from_utf8_lossy(line), false));
                         }
                         Err(err) => f.set_status(format!("{} can't be read: {err}", file.display())),
                     }
@@ -565,10 +601,18 @@ fn follow_ssh(f: &Follower, os: &dyn crate::os::Os, spec: &crate::os::Spec, sour
         let reader = out.map(|out| {
             scope.spawn(move || {
                 let mut out = std::io::BufReader::new(out);
-                let mut line = Vec::new();
-                while matches!(out.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-                    f.push(&String::from_utf8_lossy(&line), false);
-                    line.clear();
+                let mut lines = LineBuffer::default();
+                loop {
+                    let got = match out.fill_buf() {
+                        Ok([]) | Err(_) => break,
+                        Ok(got) => got,
+                    };
+                    lines.feed(got, |line| f.push(&String::from_utf8_lossy(line), false));
+                    let used = got.len();
+                    out.consume(used);
+                }
+                if !lines.partial.is_empty() {
+                    f.push(&String::from_utf8_lossy(&lines.partial), false);
                 }
             })
         });
@@ -600,6 +644,38 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&root).unwrap();
         app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
         app
+    }
+
+    /// A line with no end is given cut at `MOST_LINE`, the rest of it let go up to its end: what's kept never grows
+    /// with it.
+    #[test]
+    fn a_line_with_no_end_is_cut_and_never_fills_memory() {
+        let mut buffer = LineBuffer::default();
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..50 {
+            buffer.feed(&[b'x'; 4096], |line| lines.push(line.to_vec()));
+            assert!(buffer.partial.len() <= MOST_LINE + 4096, "kept {}", buffer.partial.len());
+        }
+        buffer.feed(b"more\nnext\npart", |line| lines.push(line.to_vec()));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].len() > MOST_LINE && lines[0].iter().all(|b| *b == b'x'), "the long line, cut");
+        assert_eq!(lines[1], b"next\n");
+        assert_eq!(buffer.partial, b"part");
+    }
+
+    /// Lines asked for after any number, the largest too, never panic.
+    #[test]
+    fn lines_after_the_largest_number_are_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let key = (root(&app).unwrap().to_string_lossy().to_string(), String::from("app"));
+        let follower = Arc::new(Follower::default());
+        follower.push("one", false);
+        app.state::<LogsState>().0.lock().unwrap().insert(key, follower.clone());
+        let got = logs_lines(&app, String::from("app"), u64::MAX).unwrap();
+        assert_eq!(got["lines"], serde_json::json!([]));
+        assert_eq!(got["missed"], serde_json::json!(false));
+        follower.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Trusts the open project, as its own sources outside it need.
@@ -754,6 +830,9 @@ pub(crate) mod tests {
         assert_eq!(fill("~/.ssh/{env}/{ENV}.pem é {Env}", &values), "~/.ssh/prod/prod.pem é prod");
         assert_eq!(fill("{loop}-{loop}", &values), "{LOOP}-{LOOP}");
         assert_eq!(fill("{", &values), "{");
+        // (A value naming another's token is never filled in turn)
+        let chained = vec![(String::from("a"), Value::from("{b}")), (String::from("b"), Value::from("secret"))];
+        assert_eq!(fill("{a} {B}", &chained), "{b} secret");
     }
 
     #[test]

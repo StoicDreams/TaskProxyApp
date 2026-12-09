@@ -115,6 +115,9 @@ pub(crate) fn with_store<T>(app: &AppCtx, scope: Scope, work: impl FnOnce(&mut S
             let root = open_root(app)?;
             let mut held = state.project.lock().map_err(|e| e.to_string())?;
             if held.as_ref().is_none_or(|(at, _)| *at != root) {
+                // (`.taskproxy` may be a link a repository brought, leading out of the project)
+                crate::common::ensure_inside_root(&root, &root.join(DATA_DIR))
+                    .map_err(|_| format!("{DATA_DIR} leads outside the project, so its tasks aren't read or written."))?;
                 let store = Store::open(root.join(DATA_DIR)).map_err(|err| format!("The project's tasks can't be read: {err}"))?;
                 *held = Some((root, store));
             }

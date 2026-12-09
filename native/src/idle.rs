@@ -228,20 +228,17 @@ mod os {
         use super::super::IdleSource;
         use std::time::Duration;
 
-        pub struct Source(zbus::blocking::Connection);
+        pub struct Source(zbus::Connection);
 
         impl IdleSource for Source {
             fn idle(&self) -> Option<Duration> {
-                let reply = self
-                    .0
-                    .call_method(Some("org.gnome.Mutter.IdleMonitor"), "/org/gnome/Mutter/IdleMonitor/Core", Some("org.gnome.Mutter.IdleMonitor"), "GetIdletime", &())
-                    .ok()?;
+                let reply = zbus::block_on(self.0.call_method(Some("org.gnome.Mutter.IdleMonitor"), "/org/gnome/Mutter/IdleMonitor/Core", Some("org.gnome.Mutter.IdleMonitor"), "GetIdletime", &())).ok()?;
                 reply.body().deserialize::<u64>().ok().map(Duration::from_millis)
             }
         }
 
         pub fn start() -> Option<Source> {
-            let source = Source(zbus::blocking::Connection::session().ok()?);
+            let source = Source(zbus::block_on(zbus::Connection::session()).ok()?);
             source.idle().map(|_| source)
         }
     }

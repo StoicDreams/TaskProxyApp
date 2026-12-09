@@ -2,13 +2,23 @@
 //! port it writes to `native-instance` in the app's data folder; a copy started after it asks it to show its window,
 //! and ends.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
 const FILE: &str = "native-instance";
 const SHOW: &str = "show";
+/// The most read of a line on the port: `show` and its line end fit many times over, and whatever else connects can't
+/// make this copy keep more.
+const MOST_LINE: u64 = 64;
+
+/// Reads one line of at most `MOST_LINE` bytes.
+fn read_short_line(from: impl Read) -> std::io::Result<String> {
+    let mut line = String::new();
+    BufReader::new(from.take(MOST_LINE)).read_line(&mut line)?;
+    Ok(line)
+}
 
 /// Whether this copy is the one to run.
 pub enum Claim {
@@ -27,11 +37,8 @@ pub fn claim(dir: &Path) -> Claim {
     {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         // Only a copy of this app answers what it was asked; anything else on the port isn't one.
-        if writeln!(stream, "{SHOW}").is_ok() {
-            let mut answer = String::new();
-            if BufReader::new(stream).read_line(&mut answer).is_ok() && answer.trim() == SHOW {
-                return Claim::Other;
-            }
+        if writeln!(stream, "{SHOW}").is_ok() && read_short_line(stream).is_ok_and(|answer| answer.trim() == SHOW) {
+            return Claim::Other;
         }
     }
     match TcpListener::bind(("127.0.0.1", 0)) {
@@ -77,9 +84,7 @@ pub fn listen(listener: TcpListener, show: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut line = String::new();
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_ok() && line.trim() == SHOW {
+            if read_short_line(&stream).is_ok_and(|line| line.trim() == SHOW) {
                 let _ = writeln!(&stream, "{SHOW}");
                 show();
             }
@@ -91,6 +96,14 @@ pub fn listen(listener: TcpListener, show: impl Fn() + Send + 'static) {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// Whatever connects to the port can't make this copy keep a line without end.
+    #[test]
+    fn a_line_on_the_port_is_read_only_so_far() {
+        let endless = std::io::repeat(b'x').take(1 << 20);
+        assert_eq!(read_short_line(endless).unwrap().len() as u64, MOST_LINE);
+        assert_eq!(read_short_line(&b"show\nmore"[..]).unwrap(), "show\n");
+    }
 
     #[test]
     fn a_second_copy_asks_the_first_to_show_its_window_and_ends() {
@@ -123,9 +136,7 @@ mod tests {
                     if let Ok((stream, _)) = old.accept() {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                        let mut line = String::new();
-                        let _ = BufReader::new(&stream).read_line(&mut line);
-                        let _ = asked.send(line);
+                        let _ = asked.send(read_short_line(&stream).unwrap_or_default());
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }

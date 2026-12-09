@@ -581,7 +581,6 @@ pub(crate) async fn myfi_account() -> Result<Option<MyFiStatus>, String> {
     }
 }
 
-/// Starts signing in, opens the approval page in the user's browser, and returns the code it should show.
 /// Sends feedback to Stoic Dreams, with the account signed in to when there is one.
 pub(crate) async fn send_feedback(message: String) -> Result<String, String> {
     let message = message.trim();
@@ -598,6 +597,7 @@ pub(crate) async fn send_feedback(message: String) -> Result<String, String> {
     }
 }
 
+/// Starts signing in, opens the approval page in the user's browser, and returns the code it should show.
 pub(crate) async fn myfi_sign_in_start() -> Result<SignInStarted, String> {
     if played().is_some() {
         if let Ok(mut played) = PLAYED.lock() {
@@ -1034,6 +1034,12 @@ pub(crate) mod tests {
     const SIGNED_IN: (u16, &str, &str) = (200, r#"{"expiresIn":7776000}"#, COOKIE);
     const FAST: Duration = Duration::from_millis(10);
 
+    /// Once the fake API has been asked: the wait has begun.
+    async fn asked(received: mpsc::Receiver<Received>) {
+        let got = tokio::task::spawn_blocking(move || received.recv_timeout(Duration::from_secs(10))).await.unwrap();
+        assert!(got.is_ok(), "the API was never asked");
+    }
+
     fn unreachable_api() -> MyFiApi {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1105,11 +1111,12 @@ pub(crate) mod tests {
         sign_ins
             .begin("req".into(), "secret".into(), Duration::from_secs(60))
             .unwrap();
+        let (base, received) = fake_api(vec![Answer::from((202, "Waiting"))]);
         let waiting = {
             let sign_ins = sign_ins.clone();
-            tokio::spawn(async move { sign_ins.wait(&unreachable_api(), FAST).await })
+            tokio::spawn(async move { sign_ins.wait(&MyFiApi::new(&base).unwrap(), FAST).await })
         };
-        sleep(Duration::from_millis(50)).await;
+        asked(received).await;
         sign_ins.cancel().unwrap();
         assert!(!waiting.await.unwrap().unwrap());
     }
@@ -1120,11 +1127,12 @@ pub(crate) mod tests {
         sign_ins
             .begin("first".into(), "s1".into(), Duration::from_secs(60))
             .unwrap();
+        let (first, received) = fake_api(vec![Answer::from((202, "Waiting"))]);
         let waiting = {
             let sign_ins = sign_ins.clone();
-            tokio::spawn(async move { sign_ins.wait(&unreachable_api(), FAST).await })
+            tokio::spawn(async move { sign_ins.wait(&MyFiApi::new(&first).unwrap(), FAST).await })
         };
-        sleep(Duration::from_millis(50)).await;
+        asked(received).await;
         sign_ins
             .begin("second".into(), "s2".into(), Duration::from_secs(60))
             .unwrap();
