@@ -212,7 +212,7 @@ impl Core {
         let (app, inbox, wake, changing) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone());
         self.kept_page = None;
         self.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let _turn = changing.lock().await;
             let _ = taskproxy::lifecycle::save_now(&app).await;
             let _ = Core::run(&app, "clear_current_project", json!({})).await;
@@ -233,7 +233,7 @@ impl Core {
         self.kept_page = Some((id.clone(), path.to_string()));
         let app = self.app.clone();
         let path = path.to_string();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let _ = Core::run(&app, "patch_project_data", json!({ "id": id, "patch": { "fields": { "currentPage": path } }, "screen": "native-core" })).await;
         });
     }

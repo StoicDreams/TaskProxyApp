@@ -532,12 +532,15 @@ fn strong(ui: &mut Ui, text: &str, min_w: f32) -> Response {
     let galley = ui.layout_text(text, t.text_size, None);
     let rect = ui.allocate(vec2((galley.size.x + 1.0).max(min_w), t.row_height.max(galley.size.y)));
     let at = vec2(rect.min.x, rect.center().y - galley.size.y / 2.0);
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::HOVER);
+    let selected = ui.select_painted(&r, at, &galley, text);
     // (Drawn twice, a little apart, as the default font has no bold face)
     ui.paint_galley(at, &galley, t.strong_text);
     ui.paint_galley(at + vec2(0.6, 0.0), &galley, t.strong_text);
-    let id = ui.next_id();
-    let r = ui.interact(rect, id, Sense::HOVER);
-    ui.access(&r, Role::Heading, text).level = Some(6);
+    let node = ui.access(&r, Role::Heading, text);
+    node.level = Some(6);
+    node.text_selection = selected;
     r
 }
 

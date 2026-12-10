@@ -282,7 +282,7 @@ impl PageMedia {
         let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, web_media::CHOICE) else { return };
         let (app, wake) = (self.app.clone(), self.wake.clone());
         let notes = self.copy_notes.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let args = taskproxy::commands::Args::new(serde_json::json!({ "id": id, "patch": { "set": { web_media::CHOICE: on } }, "screen": "native-pages" }));
             let result = match args {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),

@@ -437,7 +437,7 @@ impl Logs {
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -608,7 +608,7 @@ impl Logs {
                         }
                         // (And the team, where the project's set to)
                         let (app, said) = (self.app.clone(), format!("{name}: {text}"));
-                        crate::ui::spawn_command(false, async move {
+                        crate::ui::spawn_command(app.turns(), false, async move {
                             if let Ok(args) = taskproxy::commands::Args::new(serde_json::json!({ "text": said })) {
                                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "team_notify_log_alert", args).await;
                             }
@@ -1369,17 +1369,29 @@ mod tests {
         let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         h.set_size(vec2(1200.0, 1400.0)).step();
         wait_for(&mut h, "settings read", |h| h.query(Role::Button, "Add Log Source").is_some());
-        h.click(Role::Button, "Add Log Source").step();
-        h.click(Role::RadioButton, "A folder's newest file").step();
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Add Log Source");
+        crate::ui::settle(&mut h);
+        crate::ui::settle(&mut h);
+        h.click(Role::RadioButton, "A folder's newest file");
+        crate::ui::settle(&mut h);
         wait_for(&mut h, "the project's folders", |h| h.query(Role::Button, "var").is_some());
-        h.click(Role::Button, "var").step();
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "var");
+        crate::ui::settle(&mut h);
         wait_for(&mut h, "var's folders", |h| h.query(Role::Button, "Choose var/logs").is_some());
-        h.click(Role::Button, "Choose var/logs").step();
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Choose var/logs");
+        crate::ui::settle(&mut h);
         assert_eq!(logs.borrow().editing.as_ref().map(|(_, s)| (s.path.clone(), s.name.clone())), Some((String::from("var/logs"), String::from("logs"))), "named after it while unnamed");
         wait_for(&mut h, "its files' patterns", |h| h.query(Role::ToggleButton, "*.log").is_some());
         assert!(h.query(Role::ToggleButton, "web-2.log").is_some());
-        h.click(Role::ToggleButton, "*.log").step();
-        h.click(Role::Button, "Save Source").step();
+        crate::ui::settle(&mut h);
+        h.click(Role::ToggleButton, "*.log");
+        crate::ui::settle(&mut h);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Save Source");
+        crate::ui::settle(&mut h);
         wait_for(&mut h, "saved", |_| logs.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 1)));
         let saved = logs.borrow().settings.clone().unwrap().unwrap().sources[0].clone();
         assert_eq!((saved.kind, saved.path.as_str(), saved.pattern.as_str(), saved.name.as_str()), (SourceKind::Folder, "var/logs", "*.log", "logs"));

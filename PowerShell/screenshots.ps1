@@ -13,10 +13,14 @@ this out.
 
 .PARAMETER OutputPath
 Write the videos under this folder instead.
+
+.PARAMETER Only
+Record only the loop or video with this name (such as dependencies, or jira/issue), leaving the rest as they are.
 #>
 [CmdletBinding()]
 param(
-    [string]$OutputPath
+    [string]$OutputPath,
+    [string]$Only
 )
 $ErrorActionPreference = 'Stop'
 
@@ -41,7 +45,9 @@ try {
     if ($LASTEXITCODE) { throw "Building the native recorder failed with exit code $LASTEXITCODE." }
     $recorder = Join-Path $root 'target/debug/taskproxy-native'
     if ($IsWindows) { $recorder += '.exe' }
-    & $recorder --record (Join-Path $out 'video/loops') --videos (Join-Path $out 'video')
+    $recordArgs = @('--record', (Join-Path $out 'video/loops'), '--videos', (Join-Path $out 'video'))
+    if ($Only) { $recordArgs += @('--only', $Only) }
+    & $recorder @recordArgs
     if ($LASTEXITCODE) { throw "Recording the loops and videos failed with exit code $LASTEXITCODE." }
     Write-Host "Videos updated in $out. Commit them in the website's repo." -ForegroundColor Green
 }

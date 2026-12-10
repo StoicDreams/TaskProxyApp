@@ -206,6 +206,8 @@ pub struct TasksPage {
     saving: bool,
     /// The pane to bring forward while the list and the item can't both show: the item once one is chosen.
     reveal: Option<fabric_ui::widgets::SplitPane>,
+    /// The story's pane to show once one is chosen (when narrow, one pane at a time).
+    story_reveal: Option<fabric_ui::widgets::SplitPane>,
 }
 
 impl Drop for TasksPage {
@@ -256,13 +258,14 @@ impl TasksPage {
             confirm_delete: None,
             saving: false,
             reveal: None,
+            story_reveal: None,
         }
     }
 
     pub(crate) fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -518,6 +521,12 @@ impl TasksPage {
             self.stories_ui(ui);
             return;
         }
+        if self.every_project() {
+            // (Every project's items run long: scrolled under the header)
+            let me = &mut *self;
+            ui.scroll_area("tasks-every-project", f32::INFINITY, |ui| me.every_project_ui(ui));
+            return;
+        }
         self.dashboard_ui(ui);
     }
 
@@ -667,10 +676,6 @@ impl TasksPage {
     }
 
     fn dashboard_ui(&mut self, ui: &mut Ui) {
-        if self.every_project() {
-            self.every_project_ui(ui);
-            return;
-        }
         let list = match &self.list {
             None => {
                 ui.weak("Reading the items…");
@@ -1019,21 +1024,46 @@ impl TasksPage {
             ui.weak(if self.story_search.trim().is_empty() { "No stories yet: a problem is published as one once its solutions are all Done or Cancelled." } else { "No stories match." });
             return;
         }
-        let mut chosen = None;
-        for story in &stories {
-            let id = story["id"].as_str().unwrap_or_default();
-            if ui.push_id(("story", id), |ui| row_ui(ui, story, self.story_chosen.as_deref() == Some(id))).clicked() {
-                chosen = Some(id.to_string());
-            }
-        }
-        if chosen.is_some() {
-            self.story_chosen = chosen;
-        }
-        if let Some(story) = stories.iter().find(|s| s["id"].as_str() == self.story_chosen.as_deref()) {
-            ui.add_space(8.0);
-            ui.heading(story["name"].as_str().unwrap_or_default());
-            crate::webui_md::markdown_ui(ui, &details_markdown(story));
-        }
+        ui.add_space(crate::layout::ROW_GAP);
+        // The stories beside the one chosen, each scrolled on its own; one at a time when narrow
+        let reveal = self.story_reveal.take();
+        let me = std::cell::RefCell::new(&mut *self);
+        crate::layout::list_detail(
+            ui,
+            "stories-split",
+            crate::layout::ListDetail::new("Stories and the story chosen", ("Stories", "Story")),
+            reveal,
+            |ui| {
+                ui.scroll_area("stories-list", f32::INFINITY, |ui| {
+                    let mut me = me.borrow_mut();
+                    let mut chosen = None;
+                    for story in &stories {
+                        let id = story["id"].as_str().unwrap_or_default();
+                        if ui.push_id(("story", id), |ui| row_ui(ui, story, me.story_chosen.as_deref() == Some(id))).clicked() {
+                            chosen = Some(id.to_string());
+                        }
+                    }
+                    if chosen.is_some() {
+                        me.story_chosen = chosen;
+                        me.story_reveal = Some(fabric_ui::widgets::SplitPane::Second);
+                    }
+                })
+            },
+            |ui| {
+                ui.scroll_area("stories-story", f32::INFINITY, |ui| {
+                    let me = me.borrow();
+                    match stories.iter().find(|s| s["id"].as_str() == me.story_chosen.as_deref()) {
+                        Some(story) => {
+                            ui.heading(story["name"].as_str().unwrap_or_default());
+                            crate::webui_md::markdown_ui(ui, &details_markdown(story));
+                        }
+                        None => {
+                            ui.weak("Choose a story to read it.");
+                        }
+                    }
+                })
+            },
+        );
     }
 
     /// Every saved project's items and the computer's, read only, by project.

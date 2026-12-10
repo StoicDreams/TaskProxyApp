@@ -193,7 +193,7 @@ impl DependenciesPage {
         self.chosen = Some((branch, test));
         let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, CHOICES_KEY) else { return };
         let app = self.app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = Args::new(json!({ "id": id, "patch": { "set": { CHOICES_KEY: { "branch": branch, "test": test } } }, "screen": "native-dependencies" })) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }
@@ -265,7 +265,7 @@ impl DependenciesPage {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -322,7 +322,7 @@ impl DependenciesPage {
     /// Keeps the daily check's settings.
     fn keep_watch(&self, id: &str, watch: Value) {
         let (app, id) = (self.app.clone(), id.to_string());
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = Args::new(json!({ "id": id, "patch": { "set": { WATCH_KEY: watch } }, "screen": "native-dependencies" })) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }

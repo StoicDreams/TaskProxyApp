@@ -93,7 +93,8 @@ pub fn peer_state_text(computer: &Value) -> String {
             Some("commit") => format!("Connected. {name} lets this computer look, edit, run trusted scripts, commit, pull, push, and change branches there."),
             _ => String::from("Connected."),
         },
-        "refused" => format!("{name} refused this computer. Someone there can allow it to ask again."),
+        // (It's only told it was refused: by someone there, or by a check, which that computer says in its alerts)
+        "refused" => format!("{name} refused this computer. Most often the two run different versions of Task Proxy (update both), or their clocks differ by more than 2 minutes. If someone there refused it, they can allow it to ask again. {name}'s alerts say which."),
         "keyChanged" => format!("{name}'s key changed since this computer first connected to it."),
         "failed" => computer["reason"].as_str().unwrap_or("It couldn't connect.").to_string(),
         _ if computer["active"].as_bool() == Some(false) => format!("{name} isn't on right now. Last seen {}.", when(computer["lastSeen"].as_i64())),
@@ -159,7 +160,7 @@ impl Remote {
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -645,6 +646,8 @@ mod tests {
     fn a_computers_state_says_what_it_may_do_or_why_not() {
         assert_eq!(peer_state_text(&json!({ "name": "Studio", "state": "connected", "level": "view" })), "Connected. Studio lets this computer look at its projects, changes, and runs.");
         assert!(peer_state_text(&json!({ "name": "Studio", "state": "failed", "reason": "Gone." })) == "Gone.");
+        let refused = peer_state_text(&json!({ "name": "Studio", "state": "refused" }));
+        assert!(refused.contains("different versions of Task Proxy") && refused.contains("clocks") && refused.contains("Studio's alerts say which"), "{refused}");
         assert!(peer_state_text(&json!({ "name": "Studio", "state": "off", "active": false })).starts_with("Studio isn't on right now."));
     }
 

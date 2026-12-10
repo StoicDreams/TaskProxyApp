@@ -205,12 +205,13 @@ pub fn bold_label(ui: &mut Ui, text: &str) -> fabric_ui::Response {
     let galley = ui.layout_text(text, t.text_size, None);
     let rect = ui.allocate(fabric_ui::vec2(galley.size.x + 1.0, t.row_height.max(galley.size.y)));
     let at = fabric_ui::vec2(rect.min.x, rect.center().y - galley.size.y / 2.0);
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, fabric_ui::Sense::HOVER);
+    let selected = ui.select_painted(&r, at, &galley, text);
     // (Drawn twice, a little apart, as the default font has no bold face)
     ui.paint_galley(at, &galley, t.strong_text);
     ui.paint_galley(at + fabric_ui::vec2(0.6, 0.0), &galley, t.strong_text);
-    let id = ui.next_id();
-    let r = ui.interact(rect, id, fabric_ui::Sense::HOVER);
-    ui.access(&r, fabric_ui::Role::Label, text);
+    ui.access(&r, fabric_ui::Role::Label, text).text_selection = selected;
     r
 }
 
@@ -395,6 +396,8 @@ type Key = (String, String);
 #[derive(Debug, PartialEq)]
 enum Incoming {
     Runs(Vec<Value>),
+    /// The runs asked for at the start couldn't be read (why, when it says).
+    RunsUnread(Option<String>),
     Changed {
         key: Key,
         run: Option<Value>,
@@ -490,6 +493,9 @@ pub struct Terminals {
     /// What went wrong with the last command, said in the panel.
     pub problem: Option<String>,
     started: bool,
+    /// The runs' changes heard while the runs asked for at the start are on their way, laid over them once they
+    /// arrive: that answer was read before them (2026-12-09: it replaced the runs, dropping a run heard of since).
+    heard_while_asking: Option<Vec<(Key, Option<Value>)>>,
     /// Whether the kinds the list includes were read as kept (`read_kept`).
     kept_read: bool,
     /// A terminal to show once its run is heard of, as one just started: its project (any, when none was open) and
@@ -596,6 +602,7 @@ impl Terminals {
             confirm_kill: false,
             problem: None,
             started: false,
+            heard_while_asking: None,
             kept_read: false,
             pending_select: None,
             in_flight: Arc::default(),
@@ -656,7 +663,7 @@ impl Terminals {
             None => (name, args),
         };
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -699,10 +706,11 @@ impl Terminals {
             return;
         }
         self.started = true;
+        self.heard_while_asking = Some(Vec::new());
         self.call("get_runs", json!({}), |result| match result {
             Ok(Value::Array(runs)) => Some(Incoming::Runs(runs)),
-            Ok(_) => None,
-            Err(err) => Some(Incoming::Failed(err)),
+            Ok(_) => Some(Incoming::RunsUnread(None)),
+            Err(err) => Some(Incoming::RunsUnread(Some(err))),
         });
         self.refresh_scripts();
         self.call("get_powershell_status", json!({}), |result| Some(Incoming::PowerShell(result)));
@@ -774,11 +782,23 @@ impl Terminals {
 
     fn receive(&mut self, item: Incoming) {
         match item {
+            Incoming::RunsUnread(err) => {
+                self.heard_while_asking = None;
+                if let Some(err) = err {
+                    self.receive(Incoming::Failed(err));
+                }
+            }
             Incoming::Runs(list) => {
                 self.runs = list.iter().filter_map(Run::from_value).collect();
                 self.sort();
+                for (key, run) in self.heard_while_asking.take().unwrap_or_default() {
+                    self.receive(Incoming::Changed { key, run });
+                }
             }
             Incoming::Changed { key, run } => {
+                if let Some(heard) = &mut self.heard_while_asking {
+                    heard.push((key.clone(), run.clone()));
+                }
                 self.runs.retain(|known| known.key() != key);
                 match run.as_ref().and_then(Run::from_value) {
                     Some(run) => {
@@ -1020,7 +1040,7 @@ impl Terminals {
     fn set_setting(&self, key: &str, on: bool) {
         let args = json!({ "patch": { "set": { key: on } }, "screen": "native-terminals" });
         let app = self.app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
             }
@@ -1087,7 +1107,7 @@ impl Terminals {
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         let in_flight = self.in_flight.clone();
         in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let ask = |name: &'static str, args: Value| {
                 let app = app.clone();
                 async move { taskproxy::commands::from_window(&app, WINDOW, name, Args::new(args)?).await }
@@ -2169,6 +2189,8 @@ mod tests {
         let open = taskproxy::shell_view::open_project(&app).unwrap().id;
         // (Only saved scripts listed, as kept from before)
         call("patch_app_data", json!({ "patch": { "set": { FILTER_KEY: ["Saved"] } }, "screen": "test" })).await;
+        let mut terminals = terminals;
+        read_runs(&mut terminals).await;
         let terminals = std::rc::Rc::new(std::cell::RefCell::new(terminals));
         let mut page = run("Repo - Dev - Run it:", false, 5, 1);
         page["isPageScript"] = json!(true);
@@ -2371,6 +2393,33 @@ mod tests {
         );
         panel.click(Role::Button, "Close").step();
         assert_eq!(terminals.borrow().problem, None);
+    }
+
+    /// Starts `terminals` and waits until the services' runs it asked for have landed, so a run a test then hands in
+    /// is heard after them, as a run started later is (2026-12-09: their answer, landing after a test's run, replaced
+    /// it on a slow computer). The limit only ends a test that would otherwise wait forever.
+    async fn read_runs(terminals: &mut Terminals) {
+        terminals.start();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while terminals.heard_while_asking.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the runs were never read");
+            tokio::task::yield_now().await;
+            terminals.take_incoming();
+        }
+    }
+
+    /// A run heard of while the runs asked for at the start are on their way stays, once their answer (read before
+    /// it) arrives.
+    #[test]
+    fn a_run_heard_of_while_the_runs_are_read_stays_once_they_arrive() {
+        let (mut terminals, _dir) = terminals();
+        terminals.start();
+        terminals.receive(Incoming::Changed { key: key("deploy.ps1"), run: Some(run("deploy.ps1", true, 0, 1)) });
+        terminals.receive(Incoming::Runs(vec![run("build", false, 0, 1)]));
+        let ids: Vec<&str> = terminals.runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["deploy.ps1", "build"]);
+        // Changes heard after are no longer kept for it
+        assert!(terminals.heard_while_asking.is_none());
     }
 
     /// The panel drawn by a harness `width` wide, with the runs given and nothing asked of the services.

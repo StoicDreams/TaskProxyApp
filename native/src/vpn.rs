@@ -135,7 +135,7 @@ impl VpnPage {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -714,7 +714,8 @@ mod tests {
             }
         };
         until(&mut h, "read", &|h, _| h.query(Role::Button, "Import Profile").is_some());
-        h.click(Role::Button, "Import Profile").step();
+        h.click(Role::Button, "Import Profile");
+        crate::ui::settle(&mut h);
         until(&mut h, "the dialog asked", &|_, _| host.asked.lock().unwrap().iter().any(|a| a.starts_with("pick file")));
         // (The test host's dialog is cancelled: the profile comes as if chosen)
         // (A certificate authority made for this test, which only signs nothing)
@@ -722,31 +723,44 @@ mod tests {
         taskproxy::services::vpn::import_text(&app, "corp.ovpn", &format!("remote vpn.example.com 443\nproto udp\nauth-user-pass\n<ca>\n{ca}</ca>\n")).await.unwrap();
         page.borrow_mut().project = None;
         until(&mut h, "the profile", &|h, _| h.query(Role::Button, "Remove Profile").is_some());
-        h.click(Role::ComboBox, "Password from").steps(2);
-        h.click(Role::ListBoxOption, "vpnPassword").steps(2);
+        h.click(Role::ComboBox, "Password from");
+        crate::ui::settle(&mut h);
+        h.click(Role::ListBoxOption, "vpnPassword");
+        crate::ui::settle(&mut h);
         h.focus(Role::TextInput, "Username");
         h.type_text("erik");
         h.step();
-        h.click(Role::Button, "Save Sign In").step();
+        h.click(Role::Button, "Save Sign In");
+        crate::ui::settle(&mut h);
         until(&mut h, "saved", &|_, p| p.status.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s["settings"]["password"] == "vpnPassword"));
-        h.click(Role::Button, "Add Port Forward").step();
-        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Add Port Forward");
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
         until(&mut h, "the connections", &|h, _| h.query(Role::ComboBox, "Leads to").is_some());
-        h.click(Role::ComboBox, "Leads to").steps(2);
-        h.click(Role::ListBoxOption, "Orders: orders.db.internal:5432").steps(2);
+        h.click(Role::ComboBox, "Leads to");
+        crate::ui::settle(&mut h);
+        h.click(Role::ListBoxOption, "Orders: orders.db.internal:5432");
+        crate::ui::settle(&mut h);
         assert_eq!(page.borrow().editing.as_ref().unwrap().local, "15432");
-        h.click(Role::Button, "Save Forward").step();
+        h.click(Role::Button, "Save Forward");
+        crate::ui::settle(&mut h);
         until(&mut h, "the forward saved", &|_, p| p.status.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s["settings"]["forwards"][0]["localPort"] == 15432));
         assert_eq!(page.borrow().draft.as_ref().unwrap().forwards[0].host, "orders.db.internal");
         // Deleted from its Edit dialog, asked first
         until(&mut h, "listed", &|h, _| h.query(Role::Button, "Edit Orders").is_some());
-        h.click(Role::Button, "Edit Orders").step();
-        h.pass_time(1.0).steps(2);
-        h.click(Role::Button, "Delete Forward").step();
-        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Edit Orders");
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Delete Forward");
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
         assert!(page.borrow().editing.is_none(), "the Edit dialog closed for the question");
         h.get(Role::AlertDialog, "Delete Port Forward");
-        h.click(Role::Button, "Delete").step();
+        h.click(Role::Button, "Delete");
+        crate::ui::settle(&mut h);
         until(&mut h, "the forward deleted", &|_, p| p.status.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s["settings"]["forwards"].as_array().is_some_and(Vec::is_empty)));
     }
 

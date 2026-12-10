@@ -155,6 +155,11 @@ impl AppCtx {
     }
 
     /// The shared state of type `T`, or None when the app has none.
+    /// This app's turns for `spawn_ordered`: its data patches land in the order sent, apart from every other app's.
+    pub fn turns(&self) -> Arc<OrderedTurns> {
+        self.try_state::<Arc<OrderedTurns>>().cloned().unwrap_or_else(|| UNMANAGED_TURNS.clone())
+    }
+
     pub fn try_state<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.0
             .shared
@@ -263,6 +268,7 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
     #[cfg(any(test, feature = "test-support"))]
     crate::os::keep_git_to_its_repos();
     builder
+        .manage(Arc::new(OrderedTurns::default()))
         .manage(crate::os::OsState::default())
         .manage(Arc::new(Mutex::new(Vec::<Project>::new())))
         .manage(Arc::new(Mutex::new(TaskProxyData::new())))
@@ -340,65 +346,205 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    #[cfg(any(test, feature = "test-support"))]
+    let future = settle::counted(future);
     runtime().spawn(future)
 }
 
-/// `spawn_ordered`'s turns: the next given out, the one whose turn it is, what's told when it moves on, and turns
-/// given up (their work dropped with its runtime before it ran), which are passed over.
-static ORDERED_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ORDERED_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ORDERED_MOVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-static ORDERED_GIVEN_UP: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+/// What a test waits for before it checks what its actions did: the background work started from its thread
+/// (`spawn`, `spawn_blocking`, `spawn_ordered`), and the work that work starts in turn, counted until it ends. A test
+/// that checks a fixed number of frames after an action passes or fails with the computer's speed (2026-12-09: a
+/// test checking two frames after a click failed on CI's slower computers and passed here); one that waits until
+/// nothing it started is still going checks the same thing on any computer. Only in test builds.
+#[cfg(any(test, feature = "test-support"))]
+pub mod settle {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The work started from one test's thread and still going.
+    #[derive(Default)]
+    pub struct Work {
+        going: AtomicUsize,
+    }
+
+    impl Work {
+        /// How much of it is still going.
+        pub fn going(&self) -> usize {
+            self.going.load(Ordering::SeqCst)
+        }
+    }
+
+    thread_local! {
+        /// The work started from this thread.
+        static HERE: Arc<Work> = Arc::default();
+        /// The work a blocking job on this thread belongs to, while it runs.
+        static BLOCKING_FOR: RefCell<Option<Arc<Work>>> = const { RefCell::new(None) };
+    }
+
+    tokio::task_local! {
+        /// The work a task belongs to.
+        static TASK_FOR: Arc<Work>;
+    }
+
+    /// The work started from the calling thread: a test's, and what its work started in turn.
+    pub fn here() -> Arc<Work> {
+        HERE.with(Arc::clone)
+    }
+
+    /// The work what's started now belongs to: the task's, the blocking job's, else this thread's.
+    fn current() -> Arc<Work> {
+        TASK_FOR
+            .try_with(Arc::clone)
+            .ok()
+            .or_else(|| BLOCKING_FOR.with(|w| w.borrow().clone()))
+            .unwrap_or_else(here)
+    }
+
+    /// Counts one piece of work as going until it's dropped.
+    struct Going(Arc<Work>);
+
+    impl Going {
+        fn start() -> Going {
+            let work = current();
+            work.going.fetch_add(1, Ordering::SeqCst);
+            Going(work)
+        }
+    }
+
+    impl Drop for Going {
+        fn drop(&mut self) {
+            self.0.going.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// `future`, counted as going from now until it ends or is dropped, and what it starts counted with it.
+    pub(crate) fn counted<F: Future>(future: F) -> impl Future<Output = F::Output> {
+        let going = Going::start();
+        let work = going.0.clone();
+        TASK_FOR.scope(work, async move {
+            let _going = going;
+            future.await
+        })
+    }
+
+    /// `job`, counted as going from now until it ends or is dropped, and what it starts counted with it.
+    pub(crate) fn counted_blocking<R>(job: impl FnOnce() -> R) -> impl FnOnce() -> R {
+        let going = Going::start();
+        move || {
+            let _going = going;
+            let before = BLOCKING_FOR.with(|w| w.borrow_mut().replace(_going.0.clone()));
+            let result = job();
+            BLOCKING_FOR.with(|w| *w.borrow_mut() = before);
+            result
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Work started from a test's thread is counted until it ends, with the work it starts in turn, blocking
+        /// jobs included; another thread's isn't.
+        #[test]
+        fn work_is_counted_until_it_ends_with_what_it_starts() {
+            let work = here();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (started, inner_started) = std::sync::mpsc::channel::<()>();
+            let job = crate::app::spawn(async move {
+                drop(crate::app::spawn_blocking(move || {
+                    drop(crate::app::spawn(async move {
+                        let _ = started.send(());
+                        let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+                    }));
+                }));
+            });
+            inner_started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+            // (The outer two may have ended; the inner one holds on until let go)
+            assert!(work.going() >= 1);
+            let other = std::thread::spawn(|| here().going()).join().unwrap();
+            assert_eq!(other, 0, "another thread's work is its own");
+            drop(release);
+            crate::app::block_on(job).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while work.going() > 0 {
+                assert!(std::time::Instant::now() < deadline, "the work never ended");
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// `spawn_ordered`'s turns for one app: the next given out, the one whose turn it is, what's told when it moves on,
+/// and turns given up (their work dropped with its runtime before it ran), which are passed over. Each app has its
+/// own (2026-12-09: one queue for the whole process made a test's patches wait behind every other test's, so a
+/// test checking a choice a few frames after making it passed alone and failed beside the others, on CI).
+#[derive(Default)]
+pub struct OrderedTurns {
+    next: std::sync::atomic::AtomicU64,
+    turn: std::sync::atomic::AtomicU64,
+    moved: tokio::sync::Notify,
+    given_up: Mutex<std::collections::BTreeSet<u64>>,
+}
+
+/// The turns of work given for no app's state (an app built without `with_app_states`).
+static UNMANAGED_TURNS: LazyLock<Arc<OrderedTurns>> = LazyLock::new(|| Arc::new(OrderedTurns::default()));
 
 /// A turn of `spawn_ordered`'s: done, it moves the turn on; dropped undone, it's given up, so the turns after it
 /// never wait for it.
 struct Turn {
+    turns: Arc<OrderedTurns>,
     at: u64,
     done: bool,
 }
 
-impl Turn {
-    /// Moves the turn on from this one, past any given up (under the lock that guards turns).
-    fn pass(given_up: &mut std::collections::BTreeSet<u64>, at: u64) {
+impl OrderedTurns {
+    /// Moves the turn on from `at`, past any given up (under the lock that guards turns).
+    fn pass(&self, given_up: &mut std::collections::BTreeSet<u64>, at: u64) {
         let mut next = at + 1;
         while given_up.remove(&next) {
             next += 1;
         }
-        ORDERED_TURN.store(next, std::sync::atomic::Ordering::SeqCst);
+        self.turn.store(next, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        let mut given_up = ORDERED_GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
-        if self.done || ORDERED_TURN.load(std::sync::atomic::Ordering::SeqCst) == self.at {
-            Turn::pass(&mut given_up, self.at);
+        let turns = &self.turns;
+        let mut given_up = turns.given_up.lock().unwrap_or_else(|e| e.into_inner());
+        if self.done || turns.turn.load(std::sync::atomic::Ordering::SeqCst) == self.at {
+            turns.pass(&mut given_up, self.at);
         } else {
             given_up.insert(self.at);
         }
         drop(given_up);
-        ORDERED_MOVED.notify_waiters();
+        turns.moved.notify_waiters();
     }
 }
 
-/// Runs `future` on the app's runtime after every future given here before it has finished, so changes sent one
-/// after another land in that order. The window's data patches go this way: each spawned alone, two quick changes
-/// to one value could land the older last and undo the newer (2026-12-07, the screen saver's choices). Each takes a
-/// turn and runs on a task of its own once it's its turn; one dropped with its runtime before its turn is passed
-/// over (2026-12-07: one task running them all ended with a test's runtime, and nothing given after ran).
-pub fn spawn_ordered<F>(future: F)
+/// Runs `future` on the app's runtime after every future given here with the same app's `turns` (`AppCtx::turns`) before it has finished, so changes
+/// sent one after another land in that order. The window's data patches go this way: each spawned alone, two quick
+/// changes to one value could land the older last and undo the newer (2026-12-07, the screen saver's choices). Each
+/// takes a turn and runs on a task of its own once it's its turn; one dropped with its runtime before its turn is
+/// passed over (2026-12-07: one task running them all ended with a test's runtime, and nothing given after ran).
+pub fn spawn_ordered<F>(turns: Arc<OrderedTurns>, future: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let turn = Turn { at: ORDERED_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst), done: false };
+    let at = turns.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let turn = Turn { turns, at, done: false };
+    #[cfg(any(test, feature = "test-support"))]
+    let future = settle::counted(future);
     runtime().spawn(async move {
         // (The whole turn, not its fields: it's dropped with the work, and gives up its turn if the work never runs)
         let mut turn = turn;
         loop {
-            let moved = ORDERED_MOVED.notified();
+            let moved = turn.turns.moved.notified();
             tokio::pin!(moved);
             moved.as_mut().enable();
-            if ORDERED_TURN.load(std::sync::atomic::Ordering::SeqCst) == turn.at {
+            if turn.turns.turn.load(std::sync::atomic::Ordering::SeqCst) == turn.at {
                 break;
             }
             moved.await;
@@ -414,6 +560,8 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    #[cfg(any(test, feature = "test-support"))]
+    let work = settle::counted_blocking(work);
     runtime().spawn_blocking(work)
 }
 
@@ -490,11 +638,13 @@ pub(crate) mod tests {
     /// Work given to `spawn_ordered` finishes in the order it was given, however long each takes.
     #[test]
     fn ordered_work_finishes_in_the_order_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(dir.path());
         let done = Arc::new(Mutex::new(Vec::new()));
         let (tell, finished) = std::sync::mpsc::channel();
         for (i, wait) in [(0, 30u64), (1, 0), (2, 10)] {
             let (done, tell) = (done.clone(), tell.clone());
-            spawn_ordered(async move {
+            spawn_ordered(app.turns(), async move {
                 tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                 done.lock().unwrap().push(i);
                 let _ = tell.send(());
@@ -510,11 +660,13 @@ pub(crate) mod tests {
     /// them all ended with a test's runtime, and every later test's saves never ran).
     #[test]
     fn ordered_work_still_runs_after_an_earlier_runtime_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(dir.path());
         // Work that never ends on its own, on a runtime that ends while it waits or runs
         {
             let first = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             first.block_on(async {
-                spawn_ordered(std::future::pending::<()>());
+                spawn_ordered(app.turns(), std::future::pending::<()>());
                 tokio::task::yield_now().await;
             });
         }
@@ -522,11 +674,32 @@ pub(crate) mod tests {
         let (tell, finished) = std::sync::mpsc::channel();
         let second = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         second.block_on(async move {
-            spawn_ordered(async move {
+            spawn_ordered(app.turns(), async move {
                 let _ = tell.send("after");
             });
         });
         assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "after");
+    }
+
+    /// One app's work waiting its turn never holds up another app's (2026-12-09: the turns were the whole
+    /// process's, so a test's patches waited behind every other test's and its checks failed beside them on CI).
+    #[test]
+    fn one_apps_ordered_work_never_waits_for_anothers() {
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ((first, _), (second, _)) = (test_app(dirs.0.path()), test_app(dirs.1.path()));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        spawn_ordered(first.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        let (tell, told) = std::sync::mpsc::channel();
+        spawn_ordered(second.turns(), async move {
+            let _ = tell.send(());
+        });
+        // (Received while the first app's work still holds its turn, whatever the computer's speed; the limit only
+        // ends a test that would otherwise wait forever)
+        let ran = told.recv_timeout(std::time::Duration::from_secs(60));
+        drop(release);
+        assert!(ran.is_ok(), "the second app's work ran while the first's held its turn");
     }
 
     #[test]

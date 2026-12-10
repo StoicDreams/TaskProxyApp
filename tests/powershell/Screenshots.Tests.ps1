@@ -61,6 +61,14 @@ Describe 'screenshots.ps1' {
             $result.Ran -join ' | ' | Should -BeExactly ((Get-Recorded (Join-Path $project.Parent 'media')) -join ' | ')
         }
 
+        It '-Only records just that loop or video' {
+            $project = New-Project $native
+            $media = Join-Path $project.Parent 'media'
+            $result = Invoke-Screenshots $project '-OutputPath', $media, '-Only', 'jira/issue'
+            $result.Code | Should -Be 0 -Because $result.Output
+            $result.Ran[1] | Should -BeExactly "$((Get-Recorded $media)[1]) --only jira/issue"
+        }
+
         It 'a recorder that fails to build or to record makes the script fail' {
             $project = New-Project $native
             $media = '-OutputPath', (Join-Path $project.Parent 'media')

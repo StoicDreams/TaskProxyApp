@@ -243,7 +243,7 @@ impl Terminals {
         }
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         // (Written once the trust is saved, so the provider's check sees it)
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let result = match taskproxy::commands::Args::new(json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-terminals" })) {
                 Ok(args) => taskproxy::commands::from_window(&app, super::WINDOW, "patch_app_data", args).await,
                 Err(err) => Err(err),

@@ -131,7 +131,7 @@ impl Tickets {
     fn ask(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>) {
         self.asking = true;
         let (app, answer, wake, search) = (app.clone(), self.answer.clone(), wake.clone(), self.search.trim().to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let got = match Args::new(json!({ "search": search })) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "tickets_list", args).await,
                 Err(err) => Err(err),
@@ -146,7 +146,7 @@ impl Tickets {
     /// Reads the team's format (none kept: the default).
     fn read_format(&self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>) {
         let (app, answer, wake) = (app.clone(), self.format_answer.clone(), wake.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let got = match Args::new(json!({ "filePath": FORMAT_FILE })) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_file", args).await,
                 Err(err) => Err(err),
@@ -163,7 +163,7 @@ impl Tickets {
     fn save_format(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>) {
         let text = serde_json::to_string_pretty(&self.format).unwrap_or_default() + "\n";
         let (app, answer, wake, format) = (app.clone(), self.format_answer.clone(), wake.clone(), self.format.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let got = match Args::new(json!({ "filePath": FORMAT_FILE, "contents": text })) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_project_file", args).await,
                 Err(err) => Err(err),
@@ -234,7 +234,7 @@ impl Tickets {
     fn ask_moves(&self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, plugin: &str, key: &str) {
         let (app, answer, wake) = (app.clone(), self.moves_answer.clone(), wake.clone());
         let (plugin, key) = (plugin.to_string(), key.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let got = match Args::new(json!({ "plugin": plugin, "key": key })) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "ticket_moves", args).await,
                 Err(err) => Err(err),

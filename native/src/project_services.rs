@@ -114,7 +114,7 @@ impl ServicesPage {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -309,7 +309,7 @@ impl ServicesPage {
                     && let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, ON_OPEN)
                 {
                     let patch = json!({ "id": id, "patch": { "set": { ON_OPEN: on } }, "screen": "native-services" });
-                    crate::ui::spawn_command(true, {
+                    crate::ui::spawn_command(self.app.turns(), true, {
                         let app = self.app.clone();
                         async move {
                             if let Ok(args) = Args::new(patch) {

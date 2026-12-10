@@ -876,7 +876,7 @@ impl Pages {
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -1232,7 +1232,7 @@ impl Pages {
             sent.insert(project.clone(), (seq, fields["_pageDrafts"].clone()));
         }
         let app = self.app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let patch = json!({ "id": project, "patch": { "set": fields }, "screen": "native-pages" });
             if let Ok(args) = Args::new(patch) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
@@ -1516,7 +1516,7 @@ impl Pages {
             });
             return;
         }
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(self.app.turns(), async move {
             let call = |name: &'static str, args: Value| {
                 let app = app.clone();
                 async move { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, Args::new(args)?).await }
@@ -3847,7 +3847,7 @@ mod tests {
         assert!(shown(&harness, "In the first.") && !shown(&harness, "In the second."));
         // (The saves wait behind this one until it's let go)
         let (release, held) = std::sync::mpsc::channel::<()>();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let _ = tokio::task::spawn_blocking(move || held.recv()).await;
         });
         harness.click(Role::Tab, "Second").step();
@@ -3870,7 +3870,7 @@ mod tests {
         let mut pages = Pages::new(app.clone(), Arc::new(|| {}));
         // (The saves wait behind this one until it's let go)
         let (release, held) = std::sync::mpsc::channel::<()>();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let _ = tokio::task::spawn_blocking(move || held.recv()).await;
         });
         pages.keep_tab("page:p#0#tabs1", "Linux");

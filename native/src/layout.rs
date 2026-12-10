@@ -393,7 +393,7 @@ pub fn set_markdown_view(app: &AppCtx, view: MarkdownView) {
     });
     let args = json!({ "patch": { "set": { MARKDOWN_VIEW_KEY: view.kept() } }, "screen": "native-markdown" });
     let app = app.clone();
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(app.turns(), async move {
         if let Ok(args) = taskproxy::commands::Args::new(args) {
             let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
         }

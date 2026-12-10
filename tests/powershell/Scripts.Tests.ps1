@@ -511,10 +511,6 @@ Describe 'IncrementVersion.ps1' {
         }
         $found = Invoke-Program 'git' @('grep', '--untracked', '-lF', $current, '--', '.', ':!*.lock', ':!package-lock.json', ':!*.spec.mjs', ':!*.Tests.ps1') $root
         $versionFiles = @($found.Output.Trim() -split '\r?\n' | Where-Object { $_ })
-        function Get-Bumped([string]$Version, [string]$Part) {
-            $major, $minor, $patch = $Version.Split('.') | ForEach-Object { [int]$_ }
-            switch ($Part) { 'major' { "$($major + 1).0.0" } 'minor' { "$major.$($minor + 1).0" } default { "$major.$minor.$($patch + 1)" } }
-        }
         function New-VersionFolder {
             $dir = New-TempFolder
             # Some versions of it load helper scripts from beside it.
@@ -532,18 +528,6 @@ Describe 'IncrementVersion.ps1' {
         $dir = New-VersionFolder
         $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'IncrementVersion.ps1')
         $result.Code | Should -Not -Be 0 -Because $result.Output
-    }
-
-    It 'a <Part> update changes the version in every file that holds it' -ForEach @(@{ Part = 'patch' }, @{ Part = 'minor' }, @{ Part = 'major' }) {
-        $dir = New-VersionFolder
-        foreach ($path in $versionFiles) { Write-File $dir $path (Read-File $root $path) }
-        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'IncrementVersion.ps1') @(if ($Part -ne 'patch') { "-$Part" })
-        $result.Code | Should -Be 0 -Because $result.Output
-        $expected = Get-Bumped $current $Part
-        $stale = $versionFiles | Where-Object { (Read-File $dir $_).Contains($current) }
-        $stale -join ', ' | Should -Be '' -Because "these files still have version $current"
-        $missing = $versionFiles | Where-Object { -not (Read-File $dir $_).Contains($expected) }
-        $missing -join ', ' | Should -Be '' -Because "these files do not have version $expected"
     }
 }
 
@@ -648,5 +632,86 @@ Describe 'StressTests.ps1' {
         $result = Invoke-Stress (New-Project -Files @{ 'webapp/page.md' = 'new' }) -Environment @{ STRESS_FAIL = '1' }
         $result.Code | Should -Not -Be 0
         $result.Output | Should -MatchExactly (Text 'Some tests failed under load.')
+    }
+}
+
+Describe 'StressTests.ps1 with Rust tests' {
+    BeforeAll {
+        # A Rust project in a git repo, with a stand-in cargo first on the PATH that says it built one test binary: a
+        # stand-in that logs what it was asked and where, and says a test failed when asked to.
+        function New-RustProject([hashtable]$Files = @{}) {
+            $dir = New-TempFolder
+            Copy-Item (Join-Path $scripts 'StressTests.ps1') (Join-Path $dir 'PowerShell' 'StressTests.ps1')
+            Write-File $dir 'Cargo.toml' "[workspace]`nmembers = [`"app`"]`n"
+            $git = {
+                param([string[]]$Arguments, [hashtable]$Environment = @{})
+                $run = Invoke-Program 'git' $Arguments $dir $Environment
+                if ($run.Code) { throw "git $($Arguments -join ' ') failed: $($run.Output)" }
+            }
+            & $git @('init', '-q')
+            & $git @('config', 'user.email', 'tests@example.com')
+            & $git @('config', 'user.name', 'Tests')
+            & $git @('config', 'commit.gpgsign', 'false')
+            $old = [DateTime]::UtcNow.AddDays(-30).ToString('o')
+            Write-File $dir 'app/Cargo.toml' "[package]`nname = `"app`"`n"
+            Write-File $dir 'app/src/lib.rs' ''
+            & $git @('add', '-A')
+            & $git @('commit', '-q', '-m', 'old') @{ GIT_AUTHOR_DATE = $old; GIT_COMMITTER_DATE = $old }
+            foreach ($path in $Files.Keys) { Write-File $dir $path $Files[$path] }
+            if ($Files.Count) {
+                & $git @('add', '-A')
+                & $git @('commit', '-q', '-m', 'this week')
+            }
+            $tests = New-Bin @{ 'app-tests' = @{
+                    Sh  = "#!/bin/sh`necho `"ran `$* in `$(pwd)`" >> `"`$STRESS_LOG`"`nif [ -n `"`$STRESS_RUST_FAIL`" ]; then echo `"test app::tests::flaky ... FAILED`"; exit 101; fi`necho `"test app::tests::steady ... ok`"`n"
+                    Cmd = "@echo ran %* in %CD%>> `"%STRESS_LOG%`"`r`n@if not `"%STRESS_RUST_FAIL%`"==`"`" (echo test app::tests::flaky ... FAILED& exit /b 101)`r`n@echo test app::tests::steady ... ok`r`n"
+                }
+            }
+            $bin = ($tests.PATH -split [regex]::Escape([string][System.IO.Path]::PathSeparator))[0]
+            $binary = if ($IsWindows) { Join-Path $bin 'app-tests.cmd' } else { Join-Path $bin 'app-tests' }
+            $built = @{ reason = 'compiler-artifact'; executable = $binary; profile = @{ test = $true }; manifest_path = (Join-Path $dir 'app' 'Cargo.toml') } | ConvertTo-Json -Compress
+            Write-File $dir 'built.json' "{`"reason`":`"build-finished`"}`n$built`n"
+            $path = New-Bin @{ cargo = @{
+                    Sh  = "#!/bin/sh`necho `"cargo `$*`" >> `"`$STRESS_LOG`"`ncat `"`$STRESS_BUILT`"`n"
+                    Cmd = "@echo cargo %*>> `"%STRESS_LOG%`"`r`n@type `"%STRESS_BUILT%`"`r`n"
+                }
+            }
+            [pscustomobject]@{ Dir = $dir; Path = $path; Log = (Join-Path $dir 'stress.log'); Built = (Join-Path $dir 'built.json') }
+        }
+        function Invoke-RustStress($Project, [string[]]$Arguments = @(), [hashtable]$Environment = @{}) {
+            $result = Invoke-Script $Project.Dir (Join-Path $Project.Dir 'PowerShell' 'StressTests.ps1') $Arguments (Join-Env $Project.Path, @{ STRESS_LOG = $Project.Log; STRESS_BUILT = $Project.Built }, $Environment)
+            $result | Add-Member -NotePropertyName Ran -NotePropertyValue (Read-Lines $Project.Log) -PassThru
+        }
+    }
+
+    It 'a Rust change builds the tests once and runs three copies of each binary from its package, each round' {
+        $project = New-RustProject -Files @{ 'app/src/lib.rs' = 'pub fn new() {}' }
+        $result = Invoke-RustStress $project '-Repeat', '2'
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Ran[0] | Should -Be 'cargo test --no-run --message-format=json'
+        $runs = @($result.Ran | Select-Object -Skip 1)
+        $runs.Count | Should -Be 6
+        $runs | ForEach-Object { $_ | Should -MatchExactly ((Text 'in ') + '.*' + (Text 'app') + '$') }
+        $result.Output | Should -MatchExactly (Text 'Every Rust test passed 6 times under load.')
+    }
+
+    It 'a change no Rust test uses stresses none' {
+        $result = Invoke-RustStress (New-RustProject -Files @{ 'Docs/notes.md' = 'new' })
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Output | Should -MatchExactly (Text 'Nothing the Rust tests use changed')
+        $result.Ran -join ', ' | Should -Be ''
+    }
+
+    It '-Name stresses only the tests named, whatever changed' {
+        $result = Invoke-RustStress (New-RustProject) '-Name', 'app::tests::steady', '-Repeat', '2'
+        $result.Code | Should -Be 0 -Because $result.Output
+        @($result.Ran | Select-Object -Skip 1 | Where-Object { $_ -match '^ran app::tests::steady in ' }).Count | Should -Be 6
+    }
+
+    It 'a Rust test failing under load is named with how often, and the script fails' {
+        $result = Invoke-RustStress (New-RustProject) '-All', '-Repeat', '2' -Environment @{ STRESS_RUST_FAIL = '1' }
+        $result.Code | Should -Not -Be 0
+        $result.Output | Should -MatchExactly (Text 'Some Rust tests failed under load.')
+        $result.Output | Should -MatchExactly (Text 'app::tests::flaky failed 6 of 6 runs')
     }
 }

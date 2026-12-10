@@ -113,7 +113,7 @@ fn cell_text(v: &Value) -> String {
 impl Queries {
     fn call(&self, app: &taskproxy::app::AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (app.clone(), self.inbox.clone(), wake.clone(), name.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -364,7 +364,7 @@ impl Pages {
         }
         if export {
             let (text, app, title) = (csv(columns, rows), self.app.clone(), self.loaded.as_ref().map(|l| l.now.title.clone()).unwrap_or_default());
-            crate::ui::spawn_command(false, async move {
+            crate::ui::spawn_command(app.turns(), false, async move {
                 let headers = HashMap::from([(String::from("x-export-title"), super::bar::encode_component(&title)), (String::from("x-export-kind"), String::from("csv"))]);
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "export_save", Args::raw(text.into_bytes(), headers)).await;
             });

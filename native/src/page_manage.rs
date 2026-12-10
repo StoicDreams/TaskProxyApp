@@ -41,7 +41,7 @@ pub fn require_open(app: &AppCtx, project: &str) -> Result<(), String> {
 /// in the order made: `taskproxy::app::spawn_ordered`), and only while that project is the one open.
 pub async fn save_navigation_in(app: &AppCtx, project: &str, navigation: Navigation) -> Result<String, String> {
     let (app, project) = (app.clone(), project.to_string());
-    in_turn(async move {
+    in_turn(app.turns(), async move {
         require_open(&app, &project)?;
         match navigation {
             Navigation::Links(nav) => taskproxy::shell_view::save_navigation(&app, &project, &nav).await,
@@ -53,9 +53,9 @@ pub async fn save_navigation_in(app: &AppCtx, project: &str, navigation: Navigat
 
 /// Runs `work` in turn with the data patches sent before it (`taskproxy::app::spawn_ordered`), and gives its answer.
 /// Never awaited from work that is itself in turn, which would wait for itself.
-pub async fn in_turn<T: Send + 'static>(work: impl std::future::Future<Output = Result<T, String>> + Send + 'static) -> Result<T, String> {
+pub async fn in_turn<T: Send + 'static>(turns: std::sync::Arc<taskproxy::app::OrderedTurns>, work: impl std::future::Future<Output = Result<T, String>> + Send + 'static) -> Result<T, String> {
     let (said, heard) = tokio::sync::oneshot::channel();
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(turns, async move {
         let _ = said.send(work.await);
     });
     heard.await.unwrap_or_else(|_| Err(String::from("The app is closing.")))
@@ -323,7 +323,7 @@ impl PageManage {
             {
                 let patch = json!({ "id": project, "patch": { "set": { "_pageDrafts": drafts } }, "screen": "native-page-manage" });
                 let app = app.clone();
-                in_turn(async move { command(&app, "patch_project_data", patch).await }).await?;
+                in_turn(app.turns(), async move { command(&app, "patch_project_data", patch).await }).await?;
             }
             Ok(Done::Deleted(url))
         });
@@ -485,7 +485,7 @@ mod tests {
         let a = open_project_id(&app).unwrap();
         // A patch sent before it, still going while another project opens: the save waits for it, then refuses
         let (release, released) = tokio::sync::oneshot::channel::<()>();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let _ = released.await;
         });
         let saving = {

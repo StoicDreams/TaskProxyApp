@@ -141,7 +141,7 @@ impl SetupPage {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        crate::ui::spawn_command(name.starts_with("patch_"), async move {
+        crate::ui::spawn_command(app.turns(), name.starts_with("patch_"), async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),

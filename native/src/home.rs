@@ -143,6 +143,8 @@ enum Incoming {
     /// A note for a part of the page: which, the text and its variant.
     Note(&'static str, String, &'static str),
     HasKey(bool),
+    /// A tab's save landed.
+    TabSaved(String),
     ImportModels(Vec<crate::ai::AiModel>),
     Suggested { id: String, key: String, result: Result<Vec<import_ai::Row>, String> },
     /// A project's images for its icon chooser, and the one it uses.
@@ -157,6 +159,9 @@ enum Incoming {
 
 pub struct Home {
     app: AppCtx,
+    /// The tab chosen here, shown until its save lands (2026-12-09: the tab shown was read back from app data, so
+    /// the one clicked showed for a frame, then the one before until the save landed).
+    tab_chosen: Option<String>,
     /// Its listener for the projects' markers, let go with it (a remote screen's Settings comes and goes).
     listener: u64,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -237,6 +242,7 @@ impl Home {
         };
         Home {
             listener,
+            tab_chosen: None,
             settings: Settings::new(app.clone(), wake.clone()),
             ai: crate::ai_settings::AiSettings::new(app.clone(), wake.clone()),
             local_models: crate::local_models::LocalModels::new(app.clone(), wake.clone()),
@@ -278,7 +284,7 @@ impl Home {
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -298,8 +304,10 @@ impl Home {
 
     /// Reads the projects' git status, CI results and icons, and whether a key is saved, as the page opens.
     /// Shows Settings' tab `name` when Settings shows next (the AI Guide's Open AI Settings).
-    pub fn show_tab(&self, name: &str) {
-        self.save_app(TAB_KEY, json!(name));
+    pub fn show_tab(&mut self, name: &str) {
+        self.tab_chosen = Some(name.to_string());
+        let saved = name.to_string();
+        self.call("patch_app_data", json!({ "patch": { "set": { TAB_KEY: name } }, "screen": "native-home" }), move |_| Some(Incoming::TabSaved(saved)));
     }
 
     pub fn refresh(&mut self) {
@@ -328,6 +336,11 @@ impl Home {
         match item {
             Incoming::Status(v) => self.status = v,
             Incoming::ImportModels(models) => self.import_ai.models = Some(models),
+            Incoming::TabSaved(name) => {
+                if self.tab_chosen.as_deref() == Some(name.as_str()) {
+                    self.tab_chosen = None;
+                }
+            }
             Incoming::Suggested { id, key, result } => self.suggested(id, key, result),
             Incoming::Ci(v) => self.ci = v,
             Incoming::One(ci, path, value) => crate::git::set_project_value(if ci { &mut self.ci } else { &mut self.status }, path, value),
@@ -558,7 +571,7 @@ impl Home {
         let content_w = (width - tabs_w - 12.0).max(200.0);
         let tabs = Rect::from_min_size(start, vec2(tabs_w, 10_000.0));
         let shown: Vec<usize> = (0..TABS.len()).filter(|at| self.tab_shown(TABS[*at].0, open.is_some())).collect();
-        let mut chosen = tab_kept(&taskproxy::shell_view::app_value(&self.app, TAB_KEY));
+        let mut chosen = tab_kept(&self.tab_chosen.as_ref().map_or_else(|| taskproxy::shell_view::app_value(&self.app, TAB_KEY), |name| json!(name)));
         if !shown.contains(&chosen) {
             chosen = 0;
         }
@@ -580,7 +593,7 @@ impl Home {
             t.access(&r, Role::Tab, name).selected = Some(at == chosen);
             if r.clicked() && at != chosen {
                 chosen = at;
-                self.save_app(TAB_KEY, json!(name));
+                self.show_tab(name);
             }
             t.add_space(4.0);
         }
@@ -608,7 +621,7 @@ impl Home {
             None
         };
         if let Some(name) = jump {
-            self.save_app(TAB_KEY, json!(name));
+            self.show_tab(name);
         }
         let bottom = tabs_used.max.y.max(content_used.max.y);
         ui.reserve(Rect::from_min_max(start, vec2(start.x + width, bottom)));
@@ -723,7 +736,7 @@ impl Home {
         if let Some(go) = chosen {
             match go {
                 "plugins" => self.open_tool = Some("plugins"),
-                "import" => self.save_app(TAB_KEY, json!("Import")),
+                "import" => self.show_tab("Import"),
                 route => self.follow = Some(route.to_string()),
             }
             self.start_done();
@@ -1612,6 +1625,38 @@ mod tests {
         assert!((delete.min.x - row.min.x).abs() < 0.5 && delete.max.x < generate.min.x, "Delete Key, then Generate Key, at the left: {delete:?} {generate:?}");
         assert!((save.max.x - row.max.x).abs() < 0.5, "Save Key at the right edge: {save:?} in {row:?}");
         assert!((save.center().y - delete.center().y).abs() < 0.5, "on one row");
+    }
+
+    /// A tab clicked shows at once and stays shown while its save hasn't landed (2026-12-09: the tab shown was read
+    /// back from app data, so the one before came back until the save landed, and a check a frame or two after a
+    /// click failed on CI).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settings_tab_clicked_stays_shown_before_its_save_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/setup.md"), "# Setup\n").unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", taskproxy::commands::Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));
+        let drawn = home.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 900.0)).step();
+        // (The app's saves wait behind this one until it's let go)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        harness.click(Role::Tab, "Import").steps(3);
+        assert_eq!(harness.get(Role::Tab, "Import").selected, Some(true), "the tab clicked, though its save waits");
+        assert!(harness.tree().dump().contains("Import Pages"), "its content");
+        drop(release);
+        // Once saved, it's the one kept
+        crate::ui::settled(&mut harness).await;
+        assert_eq!(taskproxy::shell_view::app_value(&app, TAB_KEY), json!("Import"));
+        assert_eq!(harness.get(Role::Tab, "Import").selected, Some(true));
     }
 
     /// Import's Suggest with AI has Instructions for AI, opening the markdown import's own, as the web row does

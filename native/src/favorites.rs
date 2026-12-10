@@ -214,7 +214,7 @@ impl Favorites {
             name.to_string(),
         );
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => {
                     taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await
@@ -378,7 +378,7 @@ impl Favorites {
             id.to_string(),
         );
         let _ = page;
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = Args::new(
                 json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-favorites" }),
             ) {

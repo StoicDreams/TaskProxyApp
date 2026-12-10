@@ -364,14 +364,15 @@ pub fn fitted_label(ui: &mut Ui, text: &str, weak: bool, bold: bool) -> Response
     let rect = ui.allocate(vec2(galley.size.x + if bold { 1.0 } else { 0.0 }, t.row_height.max(galley.size.y)));
     let at = vec2(rect.min.x, rect.center().y - galley.size.y / 2.0);
     let color = if weak { t.weak_text } else if bold { t.strong_text } else { t.text };
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::HOVER);
+    let selected = ui.select_painted(&r, at, &galley, text);
     ui.paint_galley(at, &galley, color);
     if bold {
         // (Drawn twice, a little apart, as the default font has no bold face)
         ui.paint_galley(at + vec2(0.6, 0.0), &galley, color);
     }
-    let id = ui.next_id();
-    let r = ui.interact(rect, id, Sense::HOVER);
-    ui.access(&r, Role::Label, text);
+    ui.access(&r, Role::Label, text).text_selection = selected;
     if cut {
         ui.tooltip(&r, text);
     }
@@ -422,12 +423,20 @@ pub fn term(ui: &mut Ui, term: &str, value: &str) -> Response {
     let (bold, cut_term) = ui.layout_text_fitted(term, t.text_size, room);
     let (rest, cut_value) = ui.layout_text_fitted(value, t.text_size, (room - bold.size.x - 5.0).max(0.0));
     let rect = ui.allocate(vec2(bold.size.x + 5.0 + rest.size.x, bold.size.y.max(rest.size.y)));
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::HOVER);
+    // (The term and its value selected as two texts, each over a part of its own)
+    let value_at = vec2(rect.min.x + bold.size.x + 5.0, rect.min.y);
+    let value_id = ui.next_id();
+    let value_r = ui.interact(Rect::from_min_size(value_at, rest.size), value_id, Sense::HOVER);
+    let term_id = ui.next_id();
+    let term_r = ui.interact(Rect::from_min_size(rect.min, bold.size), term_id, Sense::HOVER);
+    ui.select_painted(&term_r, rect.min, &bold, term);
+    ui.select_painted(&value_r, value_at, &rest, value);
     // (Bold drawn twice, a little apart, as the default font has no bold face)
     ui.paint_galley(rect.min, &bold, t.strong_text);
     ui.paint_galley(rect.min + vec2(0.6, 0.0), &bold, t.strong_text);
-    ui.paint_galley(vec2(rect.min.x + bold.size.x + 5.0, rect.min.y), &rest, t.text);
-    let id = ui.next_id();
-    let r = ui.interact(rect, id, Sense::HOVER);
+    ui.paint_galley(value_at, &rest, t.text);
     if cut_term || cut_value {
         ui.tooltip(&r, format!("{term} {value}").trim());
     }
@@ -637,10 +646,12 @@ pub fn quote(ui: &mut Ui, text: &str, variant: &str) {
     let rect = ui.allocate(vec2(width, galley.size.y + pad.y * 2.0));
     ui.paint_rect(rect, theme.text.alpha(0.06), 0.0);
     ui.paint_rect(Rect::from_min_size(rect.min, vec2(bar_w, rect.height())), bar, 0.0);
-    ui.paint_galley(vec2(rect.min.x + bar_w + pad.x, rect.min.y + pad.y), &galley, theme.text);
+    let at = vec2(rect.min.x + bar_w + pad.x, rect.min.y + pad.y);
     let id = ui.next_id();
     let r = ui.interact(rect, id, Sense::HOVER);
-    ui.access(&r, Role::Label, text);
+    let selected = ui.select_painted(&r, at, &galley, text);
+    ui.paint_galley(at, &galley, theme.text);
+    ui.access(&r, Role::Label, text).text_selection = selected;
 }
 
 /// A message in Web UI's colour for `variant` (`info`, `success`, `warning` or `danger`), with its icon, as
@@ -665,10 +676,12 @@ pub fn alert(ui: &mut Ui, text: &str, variant: &str, closable: bool) -> bool {
         ui.paint_styled_icon(&glyph, &style, icon_rect, &colors);
     }
     let at = vec2(icon_rect.max.x + 8.0, rect.center().y - galley.size.y / 2.0);
-    ui.paint_galley(at, &galley, ink);
     let id = ui.next_id();
     let r = ui.interact(rect, id, Sense::HOVER);
-    ui.access(&r, Role::Label, text);
+    // (Selected and copied as a page's text is: an error's whole message, say)
+    let selected = ui.select_painted(&r, at, &galley, text);
+    ui.paint_galley(at, &galley, ink);
+    ui.access(&r, Role::Label, text).text_selection = selected;
     if !closable {
         return false;
     }
@@ -1012,12 +1025,13 @@ pub fn strong_sized(ui: &mut Ui, text: &str, size: f32) -> Response {
     let most = ui.available_width();
     let (g, cut) = if most.is_finite() { ui.layout_text_fitted(text, size, most.max(0.0)) } else { (ui.layout_text(text, size, None), false) };
     let rect = ui.allocate(vec2(g.size.x + 0.6, g.size.y));
+    let id = ui.next_id();
+    let r = ui.interact(rect, id, Sense::HOVER);
+    let selected = ui.select_painted(&r, rect.min, &g, text);
     // (Bold drawn twice, a little apart, as the default font has no bold face)
     ui.paint_galley(rect.min, &g, t.strong_text);
     ui.paint_galley(rect.min + vec2(0.6, 0.0), &g, t.strong_text);
-    let id = ui.next_id();
-    let r = ui.interact(rect, id, Sense::HOVER);
-    ui.access(&r, Role::Label, text);
+    ui.access(&r, Role::Label, text).text_selection = selected;
     if cut {
         ui.tooltip(&r, text);
     }
@@ -1036,10 +1050,11 @@ pub fn weak_sized(ui: &mut Ui, text: &str, size: f32) -> Response {
     let most = ui.available_width();
     let (g, cut) = if most.is_finite() { ui.layout_text_fitted(text, size, most.max(0.0)) } else { (ui.layout_text(text, size, None), false) };
     let rect = ui.allocate(g.size);
-    ui.paint_galley(rect.min, &g, t.weak_text);
     let id = ui.next_id();
     let r = ui.interact(rect, id, Sense::HOVER);
-    ui.access(&r, Role::Label, text);
+    let selected = ui.select_painted(&r, rect.min, &g, text);
+    ui.paint_galley(rect.min, &g, t.weak_text);
+    ui.access(&r, Role::Label, text).text_selection = selected;
     if cut {
         ui.tooltip(&r, text);
     }
@@ -1115,10 +1130,12 @@ pub fn code_chip(ui: &mut Ui, text: &str) -> Response {
     let g = ui.layout_text_in(text, t.code_font, size, None);
     let rect = ui.allocate(vec2(g.size.x + 0.8 * size, g.size.y + 2.0));
     ui.paint_rect(rect, t.text.alpha(0.1), t.radius.min(4.0));
-    ui.paint_galley(vec2(rect.min.x + 0.4 * size, rect.min.y + 1.0), &g, t.text);
+    let at = vec2(rect.min.x + 0.4 * size, rect.min.y + 1.0);
     let id = ui.next_id();
     let r = ui.interact(rect, id, Sense::HOVER);
-    ui.access(&r, Role::Label, text);
+    let selected = ui.select_painted(&r, at, &g, text);
+    ui.paint_galley(at, &g, t.text);
+    ui.access(&r, Role::Label, text).text_selection = selected;
     r
 }
 
@@ -1238,6 +1255,36 @@ pub fn progress_bar(ui: &mut Ui, done: f32, label: &str, theme: &str) -> Respons
 mod tests {
     use super::*;
     use fabric_ui::Harness;
+
+    /// An alert's message is selected with the mouse and copied, as a page's text is, and so are quotes, terms and
+    /// the other text these widgets paint themselves (2026-12-09: a push's long refusal in the Git Controller
+    /// couldn't be copied).
+    #[test]
+    fn text_painted_by_alerts_quotes_and_labels_is_selected_and_copied() {
+        let message = "Push rejected by remote. refs/heads/main: pre-receive hook declined";
+        let mut harness = Harness::new(move |ui| {
+            alert(ui, message, "danger", true);
+            quote(ui, "A quote", "info");
+            term(ui, "Term", "its value");
+            strong(ui, "Strong");
+            weak_sized(ui, "Weak", 14.0);
+            code_chip(ui, "chip");
+            fitted_label(ui, "Fitted", false, false);
+        });
+        let mut drag_over = |name: &str| {
+            let r = harness.get(Role::Label, name).rect;
+            harness.drag_at(vec2(r.min.x + 1.0, r.center().y), vec2(r.max.x - 1.0, r.center().y), 4);
+            harness.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::C);
+            harness.take_copied()
+        };
+        assert_eq!(drag_over(message).as_deref(), Some(message));
+        assert_eq!(drag_over("A quote").as_deref(), Some("A quote"));
+        assert_eq!(drag_over("Strong").as_deref(), Some("Strong"));
+        assert_eq!(drag_over("Weak").as_deref(), Some("Weak"));
+        assert_eq!(drag_over("chip").as_deref(), Some("chip"));
+        assert_eq!(drag_over("Fitted").as_deref(), Some("Fitted"));
+        assert_eq!(drag_over("Term its value").as_deref(), Some("Term\nits value"));
+    }
 
     /// Buttons at a row's right stay on one row when there's room for them all, whatever the text's size and the
     /// row's spacing (2026-12-08: Logs' Copy Shown wrapped under the others on a wide row).

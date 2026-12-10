@@ -150,7 +150,7 @@ impl Settings {
             name.to_string(),
         );
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => {
                     taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await

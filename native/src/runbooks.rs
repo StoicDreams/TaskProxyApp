@@ -105,7 +105,7 @@ impl RunbooksPage {
         self.records = None;
         let Some(project) = project else { return };
         let (app, read, wake) = (self.app.clone(), self.read.clone(), self.wake.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let got = match Args::new(json!({})) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "runbooks_list", args).await,
                 Err(err) => Err(err),
@@ -120,7 +120,7 @@ impl RunbooksPage {
     /// Runs `command`, its answer handed to `then` and kept.
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Drafted + Send + 'static) {
         let (app, drafted, wake, name) = (self.app.clone(), self.drafted.clone(), self.wake.clone(), name.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let got = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),

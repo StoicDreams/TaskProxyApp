@@ -14,7 +14,7 @@ fn ranges_fit_as_each_manager_reads_them() {
     assert!(fits("npm", "1.2.0", &v("1.2.0")) && !fits("npm", "1.2.0", &v("1.2.1")), "a bare npm version is exact");
     assert!(fits("npm", ">=1.0.0 <2.0.0", &v("1.5.0")));
     assert!(fits("cargo", "1.2", &v("1.8.0")) && !fits("cargo", "1.2", &v("2.0.0")), "a bare Cargo version is ^");
-    assert!(fits("cargo", "0.4", &v("0.4.9")) && !fits("cargo", "0.4", &v("0.5.0")));
+    assert!(fits("cargo", "0.37", &v("0.37.9")) && !fits("cargo", "0.37", &v("0.38.0")));
     assert!(fits("nuget", "13.0.1", &v("13.0.3")) && !fits("nuget", "13.0.1", &v("14.0.0")));
     assert!(fits("nuget", "[1.0,2.0)", &v("1.9.0")) && !fits("nuget", "[1.0,2.0)", &v("2.0.0")));
     assert!(fits("pip", "==2.31.0", &v("2.31.0")) && !fits("pip", "==2.31.0", &v("2.32.0")));

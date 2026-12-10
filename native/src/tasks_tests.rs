@@ -209,6 +209,37 @@ async fn a_problem_is_published_as_a_story_from_its_details() {
     until(&mut h, &page, "listed apart", &|h, _| row(h, "Story Slow start"));
 }
 
+/// A long story scrolls in its own pane, so its end can be read (2026-12-09: the Stories tab drew the story under
+/// the list with no scrolling, so its end was out of reach), and the list of every project's items scrolls too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_story_scrolls_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = project(dir.path()).await;
+    let mut text = String::from("---\nid: \"longstory1\"\ntype: \"story\"\nname: \"A long story\"\norder: \"m\"\ncreated: \"2026-12-09T00:00:00Z\"\nupdated: \"2026-12-09T00:00:00Z\"\n---\n\n## Problem\n\n### Summary\n\n");
+    for n in 0..80 {
+        text.push_str(&format!("Paragraph {n} of the story.\n\n"));
+    }
+    text.push_str("The very end of the story.\n");
+    std::fs::create_dir_all(root.join(".taskproxy/data")).unwrap();
+    std::fs::write(root.join(".taskproxy/data/story-longstory1.md"), text).unwrap();
+    let (mut h, page) = harness(&app);
+    h.set_size(vec2(1300.0, 700.0)).step();
+    h.click(Role::Tab, "Stories").step();
+    until(&mut h, &page, "listed", &|h, _| row(h, "Story A long story"));
+    h.click(Role::ToggleButton, "Story A long story").step();
+    until(&mut h, &page, "shown", &|h, _| h.query(Role::Paragraph, "Paragraph 0 of the story.").is_some());
+    let at = h.get(Role::Paragraph, "Paragraph 0 of the story.").rect.center();
+    let in_view = |h: &Harness<'_>| h.query(Role::Paragraph, "The very end of the story.").is_some_and(|n| n.rect.max.y <= 700.0 && n.rect.min.y >= 0.0);
+    assert!(!in_view(&h), "the end starts out of view");
+    for _ in 0..40 {
+        if in_view(&h) {
+            break;
+        }
+        h.scroll_at(at, vec2(0.0, -400.0)).step();
+    }
+    assert!(in_view(&h), "the story scrolled to its end: {}", h.tree().dump());
+}
+
 /// Import Pages chooses the pages named so, previews their sections as items, a solution's problem is chosen, and
 /// the items checked are saved, the pages kept.
 #[tokio::test(flavor = "multi_thread")]

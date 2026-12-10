@@ -169,7 +169,7 @@ impl ServersPage {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -377,7 +377,7 @@ impl ServersPage {
     /// Asks for a key file in the desktop's own dialog (any file: keys rarely have an extension).
     fn pick_key(&self) {
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let home = taskproxy::os::of(&app).home();
             // (Opening in ~/.ssh, where keys are kept)
             let start = home.as_ref().map(|h| h.join(".ssh"));
@@ -605,21 +605,27 @@ mod tests {
             h.step();
         };
         until(&mut h, "read", &|p| p.servers.is_some());
-        h.click(Role::Button, "Add Server").step();
-        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Add Server");
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
         h.focus(Role::TextInput, "Name");
         h.type_text("Web 1");
         h.step();
         until(&mut h, "the hosts the project knows", &|p| p.form.as_ref().is_some_and(|f| f.db_hosts.is_some()));
-        h.click(Role::ComboBox, "A host the project knows").steps(2);
-        h.click(Role::ListBoxOption, "web1.example.com").steps(2);
+        h.click(Role::ComboBox, "A host the project knows");
+        crate::ui::settle(&mut h);
+        h.click(Role::ListBoxOption, "web1.example.com");
+        crate::ui::settle(&mut h);
         h.focus(Role::TextInput, "User");
         h.type_text("deploy");
-        h.click(Role::RadioButton, "Another port").steps(2);
+        h.click(Role::RadioButton, "Another port");
+        crate::ui::settle(&mut h);
         h.focus(Role::TextInput, "Port number");
         h.type_text("2222");
         h.step();
-        h.click(Role::Button, "Choose a Key File on This Computer").step();
+        h.click(Role::Button, "Choose a Key File on This Computer");
+        crate::ui::settle(&mut h);
         let started = Instant::now();
         while !asked.lock().unwrap().iter().any(|a| a == "pick file Choose a key file") {
             assert!(started.elapsed() < Duration::from_secs(10), "the desktop's dialog asked");
@@ -627,25 +633,31 @@ mod tests {
         }
         let ssh = format!("pick file in {}", dir.path().join("home/.ssh").display());
         assert!(asked.lock().unwrap().contains(&ssh), "opened in ~/.ssh: {:?}", asked.lock().unwrap());
-        h.click(Role::Button, "Add Command").steps(2);
+        h.click(Role::Button, "Add Command");
+        crate::ui::settle(&mut h);
         h.focus(Role::TextInput, "Name of command 1");
         h.type_text("Disk");
         h.focus(Role::TextInput, "Command 1");
         h.type_text("df -h /");
         h.step();
-        h.click(Role::Button, "Add Command").steps(2);
-        h.click(Role::Button, "Remove command 2").steps(2);
-        h.click(Role::Button, "Save Server").step();
+        h.click(Role::Button, "Add Command");
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Remove command 2");
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Save Server");
+        crate::ui::settle(&mut h);
         until(&mut h, "saved", &|p| p.editing.is_none() && p.servers.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.servers.len() == 1)));
         let saved = std::fs::read_to_string(root.join(SERVERS_FILE)).unwrap();
         assert!(saved.contains("\"host\": \"web1.example.com\"") && saved.contains("\"command\": \"df -h /\""), "{saved}");
         // Not trusted yet: refused, said by the button
-        h.click(Role::Button, "Disk").step();
+        h.click(Role::Button, "Disk");
+        crate::ui::settle(&mut h);
         until(&mut h, "refused", &|p| p.note.as_ref().is_some_and(|n| n.0.contains("Trust ")));
         // Trusted: ssh runs in Terminals with the command as written
         let patch = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
         taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(patch).unwrap()).await.unwrap();
-        h.click(Role::Button, "Disk").step();
+        h.click(Role::Button, "Disk");
+        crate::ui::settle(&mut h);
         until(&mut h, "started", &|p| p.started.is_some());
         assert_eq!(page.borrow().started.as_deref(), Some("Web 1: Disk"));
         let started = Instant::now();
@@ -654,25 +666,42 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "{:?}", ran());
             std::thread::sleep(Duration::from_millis(5));
         }
+        // (Its run ended before the next, which would otherwise be refused as already running)
+        let started = Instant::now();
+        loop {
+            let runs = taskproxy::commands::from_window(&app, "taskproxy", "get_runs", Args::new(json!({})).unwrap()).await.unwrap();
+            if !runs.as_array().into_iter().flatten().any(|r| r["status"] == "Running") {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "the run never ended: {runs}");
+            tokio::task::yield_now().await;
+        }
         // In a protected environment: asked first, naming it, and run once confirmed
         let id = taskproxy::shell_view::open_project(&app).unwrap().id;
         let protect = json!({ "id": id, "patch": { "set": { "_environments": [{ "name": "prod", "protected": true }] } }, "screen": "test" });
         taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", Args::new(protect).unwrap()).await.unwrap();
         page.borrow_mut().started = None;
         let before = ran().len();
-        h.click(Role::Button, "Disk").step();
+        h.click(Role::Button, "Disk");
+        crate::ui::settle(&mut h);
         until(&mut h, "asked", &|p| p.confirm.pending.is_some());
         assert_eq!(ran().len(), before, "not run before it's confirmed");
         h.steps(2);
-        h.click(Role::Button, "Yes, in prod").step();
+        h.click(Role::Button, "Yes, in prod");
+        crate::ui::settle(&mut h);
         until(&mut h, "started once confirmed", &|p| p.started.is_some());
         // Deleted from its Edit dialog, asked first, leaving what servers are for
-        h.click(Role::Button, "Edit Web 1").step();
-        h.pass_time(1.0).steps(2);
-        h.click(Role::Button, "Delete Server").step();
-        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Edit Web 1");
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Delete Server");
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
         assert!(page.borrow().editing.is_none(), "the Edit dialog closed for the question");
-        h.click(Role::Button, "Delete").step();
+        h.click(Role::Button, "Delete");
+        crate::ui::settle(&mut h);
         until(&mut h, "deleted", &|p| p.servers.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.servers.is_empty())));
         h.get_label("No servers yet");
     }

@@ -407,7 +407,7 @@ pub fn run(
             let ui = ui.clone();
             // What the screens keep once typing pauses is sent first, then the backend is told it may save
             // (it waits for the window, as it did for the web page)
-            crate::winit_window::after_sends(async move {
+            crate::winit_window::after_sends(app.turns(), async move {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "close_ready", taskproxy::commands::Args::new(serde_json::json!({})).expect("args")).await;
                 taskproxy::lifecycle::save_on_close(&app).await;
                 ui.send(UiMessage::Closed);

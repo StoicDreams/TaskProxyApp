@@ -289,7 +289,7 @@ fn set_pending(app: &AppCtx, all: serde_json::Map<String, Value>) {
         p.insert(key.clone(), Value::Object(all));
     }
     let app = app.clone();
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(app.turns(), async move {
         // (One save at a time, so the one reading the latest is the one that lands last)
         let _saving = SAVING_PENDING.lock().await;
         let all = PENDING.lock().ok().and_then(|p| p.get(&key).cloned()).unwrap_or_default();
@@ -367,7 +367,7 @@ pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
             set.insert(String::from("_aiReviews"), Value::Object(reviews));
         }
         let app2 = app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app2.turns(), async move {
             if let Ok(args) = taskproxy::commands::Args::new(json!({ "id": id, "patch": { "set": set }, "screen": "native-git" })) {
                 let _ = taskproxy::commands::from_window(&app2, crate::host::WINDOW, "patch_project_data", args).await;
             }
@@ -566,7 +566,7 @@ impl Git {
             name.to_string(),
         );
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => {
                     taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await
@@ -2458,6 +2458,8 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>], mut f
     let full = Rect::from_min_max(vec2(full.min.x, ui.cursor().y.max(full.min.y)), full.max);
     ui.paint_rect(full, shade, 0.0);
     let mut selection = fabric_ui::widgets::Selection::default();
+    // (Each side's lines selected apart from the other's, down the rows)
+    let regions = [ui.make_id("diff-side-old"), ui.make_id("diff-side-new")];
     let mut options = fabric_ui::widgets::ListOptions::new("Changes", rows.len()).not_selectable().measured();
     if let Some(row) = reveal {
         options = options.reveal(row);
@@ -2511,7 +2513,7 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>], mut f
                 let n = ui.ctx().fonts.layout(&number.to_string(), code, size, None);
                 ui.paint_galley(vec2(cell.min.x + gutter - 8.0 - n.size.x, top + 2.0), &n, numbers);
                 ui.paint_rect(Rect::from_min_size(vec2(cell.min.x + gutter, top), vec2(1.0, height)), if pair.changed { numbers } else { theme.text.alpha(0.12) }, 0.0);
-                if let Some(g) = galley {
+                if let Some(g) = &galley {
                     let at = vec2(cell.min.x + gutter + 8.0, top + 2.0);
                     // (What a search found, on its line as it is now, on the found tint under the text)
                     if let Some(found) = marking.as_ref().filter(|_| *said == "Added: " && Some(*number) == found_number) {
@@ -2522,12 +2524,17 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>], mut f
                             marked += 1;
                         }
                     }
-                    ui.paint_galley(at, &g, theme.text);
                 }
                 // (Colour alone shows what changed, which a screen reader can't see: it's said)
                 let id = ui.make_id(("diff-cell", row.index, k));
                 let r = ui.interact(cell, id, fabric_ui::Sense::HOVER);
-                ui.access(&r, fabric_ui::Role::Label, &if pair.changed { format!("{said}{text}") } else { text.clone() });
+                let selected = galley.map(|g| {
+                    let at = vec2(cell.min.x + gutter + 8.0, top + 2.0);
+                    let selected = ui.text_region_id(regions[k.min(1)], |ui| ui.select_painted(&r, at, &g, text));
+                    ui.paint_galley(at, &g, theme.text);
+                    selected
+                });
+                ui.access(&r, fabric_ui::Role::Label, &if pair.changed { format!("{said}{text}") } else { text.clone() }).text_selection = selected.flatten();
             }
             ui.reserve(Rect::from_min_size(vec2(row.rect.min.x, top), vec2(1.0, height + 2.0)));
         },
@@ -2928,21 +2935,25 @@ mod tests {
         // (No providers: their settings would be read with the keychain)
         git.borrow_mut().tabs.models = Some(Vec::new());
         until(&git, &mut harness, |g| g.changes.len() == 2).await;
-        harness.step();
+        crate::ui::settle(&mut harness);
         assert!(harness.query(Role::Button, "Write with AI").is_some());
-        harness.click(Role::Button, LABEL).step();
-        harness.step();
+        crate::ui::settle(&mut harness);
+        harness.click(Role::Button, LABEL);
+        crate::ui::settle(&mut harness);
         harness.get(Role::Dialog, LABEL);
         assert!(harness.query(Role::Tab, "Commit Messages").is_some(), "the commit message's own instructions");
         assert!(harness.query(Role::Tab, "Code Reviews").is_none());
-        harness.click(Role::Button, "Done").step();
-        harness.step();
+        crate::ui::settle(&mut harness);
+        harness.click(Role::Button, "Done");
+        crate::ui::settle(&mut harness);
         assert!(harness.query(Role::Dialog, LABEL).is_none(), "Done closes it");
-        harness.click(Role::Tab, "Review").step();
-        harness.step();
+        crate::ui::settle(&mut harness);
+        harness.click(Role::Tab, "Review");
+        crate::ui::settle(&mut harness);
         assert!(harness.query(Role::Button, "Review").is_some());
-        harness.click(Role::Button, LABEL).step();
-        harness.step();
+        crate::ui::settle(&mut harness);
+        harness.click(Role::Button, LABEL);
+        crate::ui::settle(&mut harness);
         assert!(harness.query(Role::Tab, "Code Reviews").is_some(), "the review's own instructions");
         assert!(harness.query(Role::Tab, "Commit Messages").is_none());
     }

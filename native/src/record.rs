@@ -752,6 +752,9 @@ fn orders_db(r: &mut Recorder, keep: bool) -> Result<(), String> {
 }
 
 /// The loops, by the name of the file each writes: what's set up before, and what's recorded.
+/// The notice the Dependencies loop opens: lodash's, in `demo::dependency_rows`.
+const DEPENDENCY_NOTICE: &str = "GHSA-35jh-r3h4-6jhm";
+
 pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("git-changes", git_page, |r| {
         r.click(Role::ToggleButton, "Modify README.md", 1200)?;
@@ -1651,8 +1654,9 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         }
         r.wait(1500)?;
         r.click(Role::ToggleButton, "Vulnerable", 1200)?;
-        r.move_to(Role::Label, "GHSA-35jh-r3h4-6jhm")?;
-        r.wait(1800)
+        // (A notice's badge is a button opening the notice)
+        r.click(Role::Button, DEPENDENCY_NOTICE, 2400)?;
+        r.click(Role::Button, "Close", 600)
     }),
     ("triggers-add", |r| {
         trust(r)?;
@@ -2238,6 +2242,27 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), LOOPS.len() + VIDEOS.len());
+    }
+
+    /// The Dependencies loop's notice is a button on the Vulnerable list, and opens the notice (2026-12-09: the
+    /// badges became buttons and the loop, looking for a label, failed the website's media).
+    #[test]
+    fn the_dependencies_loops_notice_opens_from_its_button() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let demo = demo(&runtime).unwrap();
+        let _entered = runtime.enter();
+        let shell = Rc::new(RefCell::new(Shell::new(demo.app.clone(), Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let size = vec2(W as f32, H as f32);
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        harness.set_size(size);
+        shell.borrow_mut().go("/dependencies");
+        shell.borrow_mut().dependencies.listed = Some(Ok(crate::demo::dependency_rows()));
+        harness.steps(3);
+        harness.click(Role::ToggleButton, "Vulnerable").steps(3);
+        harness.click(Role::Button, DEPENDENCY_NOTICE).steps(3);
+        let all = harness.tree().dump();
+        assert!(all.contains("Command injection in lodash's template"), "{all}");
     }
 
     /// The demo's played computer has PowerShell, so Terminals shows a played run's terminal rather than PowerShell

@@ -195,7 +195,7 @@ impl SearchPanel {
         self.chosen = Some((project, choices.clone()));
         let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, CHOICES_KEY) else { return };
         let app = self.app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = Args::new(json!({ "id": id, "patch": { "set": { CHOICES_KEY: choices.value() } }, "screen": "native-search" })) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }
@@ -207,7 +207,7 @@ impl SearchPanel {
         let Some(r) = self.rect else { return };
         let app = self.app.clone();
         let kept = json!({ "left": r.min.x.round(), "top": r.min.y.round(), "width": r.width().round(), "height": r.height().round() });
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = Args::new(json!({ "patch": { "set": { PANEL_KEY: kept } }, "screen": "native-search" })) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
             }
@@ -230,7 +230,7 @@ impl SearchPanel {
             "include": choices.include, "exclude": choices.exclude, "page": here.page, "file": here.file,
         });
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(json!({ "ask": ask })) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "project_search", args).await,
                 Err(err) => Err(err),

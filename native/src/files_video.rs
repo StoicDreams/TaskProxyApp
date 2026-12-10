@@ -431,13 +431,8 @@ mod tests {
         assert!(clip.audio.is_none());
         let wake = media.borrow().wake.clone();
         media.borrow_mut().video = Some((String::from("clip-av1.mp4"), Watch::Ready(Box::new(Ready::new(clip, wake)))));
-        let drawn = media.clone();
-        let mut h = fabric_ui::Harness::new(move |ui| {
-            drawn.borrow_mut().ui(ui, "clip-av1.mp4");
-        });
-        h.set_size(vec2(800.0, 600.0)).step();
-        // (Its clock is held at the start before each frame: the computer's clock would end the short clip on a
-        // machine busy enough to take that long between frames)
+        // (Its clock is held at the start before each frame drawn, the click's own included: the computer's clock
+        // would end the short clip on a machine busy enough to take that long between frames)
         let hold = |media: &std::cell::RefCell<Media>| {
             if let Some((_, Watch::Ready(ready))) = &mut media.borrow_mut().video
                 && ready.since.is_some()
@@ -445,12 +440,16 @@ mod tests {
                 ready.since = Some(std::time::Instant::now());
             }
         };
+        let drawn = media.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            hold(&drawn);
+            drawn.borrow_mut().ui(ui, "clip-av1.mp4");
+        });
+        h.set_size(vec2(800.0, 600.0)).step();
         h.click(fabric_ui::Role::Button, "Play");
-        hold(&media);
         h.step();
         assert!(h.query(fabric_ui::Role::Button, "Pause").is_some(), "{}", h.tree().dump());
         for _ in 0..5 {
-            hold(&media);
             assert!(h.step().repaint_after.is_some_and(|s| s <= 0.05), "the next frame asked for");
         }
     }

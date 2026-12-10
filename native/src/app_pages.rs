@@ -248,7 +248,7 @@ fn keep_tab(app: &AppCtx, key: &str, name: &str) {
     });
     let args = json!({ "patch": { "set": { TABS_KEY: kept } }, "screen": "native-docs" });
     let app = app.clone();
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(app.turns(), async move {
         if let Ok(args) = taskproxy::commands::Args::new(args) {
             let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
         }

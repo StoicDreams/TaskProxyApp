@@ -704,7 +704,7 @@ impl Files {
             name.to_string(),
         );
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => {
                     taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await
@@ -1456,7 +1456,7 @@ impl Files {
         }
         let patch = json!({ "set": { "app-trusted-projects": trusted } });
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             let result = match Args::new(json!({ "patch": patch, "screen": "native-files" })) {
                 Ok(args) => {
                     taskproxy::commands::from_window(
@@ -1785,7 +1785,7 @@ pub fn open_in_files(app: &AppCtx, path: &str) {
     let explorer = taskproxy::shell_view::project_value(app, "_explorer").map(|(_, v)| v).unwrap_or(Value::Null);
     let patch = json!({ "id": project.id, "patch": { "set": { "_explorer": explorer_opening(explorer, path) } }, "screen": "native-open-in-files" });
     let app = app.clone();
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(app.turns(), async move {
         if let Ok(args) = Args::new(patch) {
             let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
         }

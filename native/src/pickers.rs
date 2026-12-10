@@ -186,7 +186,7 @@ impl PathPicker {
         // (Folders are offered while searching for one, or to go into; with extensions, only files)
         let query = json!({ "dir": self.dir, "search": self.search.trim(), "files": self.files, "folders": !self.flat(), "extensions": self.extensions, "ignored": self.ignored, "limit": 60 });
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(json!({ "query": query })) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "project_paths", args).await,
                 Err(err) => Err(err),

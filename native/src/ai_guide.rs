@@ -160,7 +160,7 @@ impl Review {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Reply + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -197,7 +197,7 @@ impl Review {
             Saves::Whole(command, arg) => vec![(command, json!({ arg: taskproxy::services::ai_guide::applied(&open.proposal, &open.take) }))],
             Saves::Each(command, arg) => taskproxy::services::ai_guide::each_applied(&open.proposal, &open.take).into_iter().map(|(item, id)| (command, json!({ arg: item, "id": id }))).collect(),
         };
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let mut result = Ok(());
             for (command, args) in calls {
                 let done = match Args::new(args) {
@@ -388,7 +388,7 @@ impl GuidePanel {
         self.focus_field = true;
         self.models = None;
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let view = match Args::new(json!({})) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "ai_settings", args).await.unwrap_or_default(),
                 Err(_) => Value::Null,
@@ -433,7 +433,7 @@ impl GuidePanel {
         let help: Vec<String> = here.help.iter().filter_map(|path| crate::assets::page(path).map(|b| crate::keys::fill_keys(&String::from_utf8_lossy(b), keymap))).collect();
         let ask = json!({ "question": question, "history": history, "route": here.route, "title": here.title, "help": help.join("\n\n") });
         let (app, inbox, wake, route) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), here.route.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(json!({ "ask": ask })) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "ai_guide_ask", args).await.map(|v| v.as_str().unwrap_or_default().to_string()),
                 Err(err) => Err(err),

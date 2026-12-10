@@ -733,6 +733,14 @@ impl Answering for ApiAnswering<'_> {
     }
 }
 
+/// What this computer says when it refused a request that failed its checks: why, and what usually causes it.
+fn refusal_notice(reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    format!(
+        "Remote Connections refused a request to connect to this computer: {reason}. If it was one of your computers, check that both run the same version of Task Proxy and that their clocks are right."
+    )
+}
+
 /// Answers one connection request, and serves the connection when its browser is approved.
 async fn answer_request(app: &AppCtx, api: &MyFiApi, desktop_id: &str, request: ConnectionRequest) {
     answer_with(app, desktop_id, request, &ApiAnswering(api)).await;
@@ -775,6 +783,8 @@ pub(crate) async fn answer_with(app: &AppCtx, desktop_id: &str, request: Connect
             }
         }
     };
+    // (An offer that failed its checks, as opposed to one from a browser refused here on purpose)
+    let failed_check = checked.offer.is_none();
     let (level, offer) = match (checked.decision, checked.offer) {
         (Decision::Connect(level), Some(offer)) => (level, offer),
         (Decision::Approval { new }, offer) => {
@@ -799,13 +809,14 @@ pub(crate) async fn answer_with(app: &AppCtx, desktop_id: &str, request: Connect
             return;
         }
         _ => {
-            remote.record(
-                &browser_key,
-                &browser_name,
-                "connect",
-                Err(checked.refusal.unwrap_or("Refused.").to_string()),
-            );
+            let reason = checked.refusal.unwrap_or("Refused.");
+            remote.record(&browser_key, &browser_name, "connect", Err(reason.to_string()));
             let _ = reply(Status::Refused, None).await;
+            // Said here too, since the one asking is only told it was refused (2026-12-09: two computers on
+            // different versions refused each other, and neither said why)
+            if failed_check {
+                changed(app, Some(Notice { text: refusal_notice(reason), severity: "warning" }));
+            }
             return;
         }
     };
@@ -813,8 +824,10 @@ pub(crate) async fn answer_with(app: &AppCtx, desktop_id: &str, request: Connect
     let answered = match webrtc::answer_offer(&offer.sdp, &answering.addresses(), stun).await {
         Ok(answered) => answered,
         Err(reason) => {
+            let notice = refusal_notice(&format!("{}'s connection couldn't be set up: {reason}", offer.name));
             remote.record(&browser_key, &browser_name, "connect", Err(reason));
             let _ = reply(Status::Refused, None).await;
+            changed(app, Some(Notice { text: notice, severity: "warning" }));
             return;
         }
     };

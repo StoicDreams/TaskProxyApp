@@ -609,6 +609,27 @@ pub(crate) mod tests {
         assert!(err.contains("remembers"), "{err}");
     }
 
+    /// An offer from a computer that signed it another way (another version of Task Proxy) is refused, and the
+    /// computer refusing it says why in its alerts (2026-12-09: neither computer said why).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_offer_is_said_with_its_reason_on_the_computer_refusing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (desk, host) = crate::app::tests::test_app(dir.path());
+        desk.state::<Remote>().store.lock().unwrap().enabled = true;
+        let laptop = SigningKey::generate().unwrap();
+        // Signed as a computer's, sent without saying it's one, as another version could
+        let offer = signal::make_offer(&laptop, "desk-1", "Laptop", crate::remote::now_ms(), "v=0 sdp").unwrap();
+        let mut offer: Value = serde_json::from_str(&offer).unwrap();
+        offer.as_object_mut().unwrap().remove("kind");
+        let answers = Arc::default();
+        let request = ConnectionRequest { connection_id: String::from("c-1"), offer: offer.to_string() };
+        service::answer_with(&desk, "desk-1", request, &Kept(Arc::clone(&answers))).await;
+        assert!(answers.lock().unwrap().contains_key("c-1"), "answered, refused");
+        let events = host.events.lock().unwrap();
+        let notice = events.iter().filter(|e| e.0 == service::CHANGED).find_map(|e| e.1["notice"]["text"].as_str().map(String::from)).expect("a notice");
+        assert!(notice.contains("signature") && notice.contains("same version of Task Proxy"), "{notice}");
+    }
+
     #[test]
     fn replies_go_to_their_requests_and_events_to_the_listener() {
         let replies: Replies = Arc::default();

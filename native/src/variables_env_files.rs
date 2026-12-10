@@ -171,7 +171,7 @@ impl Variables {
             self.env_files.asked_for = Some(project.clone());
             self.env_files.chosen = 0;
             let (app, files, wake) = (self.app.clone(), self.env_files.files.clone(), self.wake.clone());
-            crate::ui::spawn_command(false, async move {
+            crate::ui::spawn_command(app.turns(), false, async move {
                 let found = match taskproxy::commands::Args::new(json!({ "filter": ".env*", "display": "" })) {
                     Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "search_project_files", args).await,
                     Err(err) => Err(err),
@@ -204,7 +204,7 @@ impl Variables {
                         && let Some(path) = files.get(self.env_files.chosen).cloned()
                     {
                         let (app, read, wake) = (self.app.clone(), self.env_files.read.clone(), self.wake.clone());
-                        crate::ui::spawn_command(false, async move {
+                        crate::ui::spawn_command(app.turns(), false, async move {
                             let got = match taskproxy::commands::Args::new(json!({ "filePath": path.clone() })) {
                                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_file", args).await,
                                 Err(err) => Err(err),
@@ -309,7 +309,7 @@ impl Variables {
         let text = write_env(&rows);
         let headers = HashMap::from([(String::from("x-export-title"), crate::pages::bar::encode_component(name)), (String::from("x-export-kind"), String::from("env"))]);
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let saved = taskproxy::commands::from_window(&app, crate::host::WINDOW, "export_save", taskproxy::commands::Args::raw(text.into_bytes(), headers)).await;
             if let Ok(mut inbox) = inbox.lock() {
                 inbox.push(match saved {

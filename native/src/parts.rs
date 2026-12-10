@@ -95,7 +95,7 @@ impl PartsPage {
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
         let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(ordered, async move {
+        crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -664,9 +664,13 @@ mod tests {
 
     /// Clicks a widget once it's shown, brought into view in the dialog's scrolling form first.
     fn click_shown(h: &mut fabric_ui::Harness<'_>, role: Role, label: &str) {
+        // (Everything asked for landed first, so nothing moves it between the frame it's found in and the click)
+        crate::ui::settle(h);
         until(h, label, &|h| h.query(role, label).is_some());
-        h.request(role, label, fabric_ui::AccessAction::ScrollIntoView).step();
-        h.click(role, label).step();
+        h.request(role, label, fabric_ui::AccessAction::ScrollIntoView);
+        crate::ui::settle(h);
+        h.click(role, label);
+        crate::ui::settle(h);
     }
 
     /// Opens `root` as the project, its log sources indexed, and Parts drawn on it.
@@ -675,6 +679,19 @@ mod tests {
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         taskproxy::commands::from_window(&app, "taskproxy", "logs_index", Args::new(json!({ "offset": 0 })).unwrap()).await.unwrap();
+        // (Its own thread reads the logs: every line in before Parts is drawn, so its choices are read whole once,
+        // never part way; the limit only ends a test whose index never reads them)
+        let lines = std::fs::read_to_string(root.join("logs/app.log")).map(|t| t.lines().count()).unwrap_or(0);
+        let started = Instant::now();
+        loop {
+            let query = Args::new(json!({ "query": { "search": "", "limit": 0 } })).unwrap();
+            let read = taskproxy::commands::from_window(&app, "taskproxy", "logs_query", query).await.map(|v| v["total"].as_u64().unwrap_or(0)).unwrap_or(0);
+            if read as usize >= lines {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "the index read {read} of {lines} lines");
+            tokio::task::yield_now().await;
+        }
         std::rc::Rc::new(std::cell::RefCell::new(PartsPage::new(app, Arc::new(|| {}))))
     }
 
@@ -710,8 +727,8 @@ mod tests {
         h.get(Role::Label, "site/forms/contact.cfm");
         // Its log search, from a field's values the index knows, with its count
         click_shown(&mut h, Role::ComboBox, "Field");
-        h.step();
-        h.click(Role::ListBoxOption, "form").step();
+        h.click(Role::ListBoxOption, "form");
+        crate::ui::settle(&mut h);
         click_shown(&mut h, Role::Button, "form=contact (1)");
         until(&mut h, "its count", &|h| h.query(Role::Label, "1 indexed entry matches").is_some());
         // Its page, by its nav folder, and its script
@@ -720,16 +737,20 @@ mod tests {
         h.type_text("guides");
         click_shown(&mut h, Role::Button, "Guides / Contact Guide");
         click_shown(&mut h, Role::Button, "scripts/Deploy.ps1");
-        h.click(Role::Button, "Save Part").step();
+        h.click(Role::Button, "Save Part");
+        crate::ui::settle(&mut h);
         until(&mut h, "saved and shown", &|h| h.query(Role::Heading, "Contact form").is_some());
         let saved: Parts = serde_json::from_str(&std::fs::read_to_string(root.join(PARTS_FILE)).unwrap()).unwrap();
         let part = &saved.parts[0];
         assert_eq!((part.code.as_slice(), part.logs.as_str(), part.docs.as_slice(), part.scripts.as_slice()), (&[String::from("site/forms/contact.cfm")][..], "form=contact", &[String::from("/guide")][..], &[String::from("scripts/Deploy.ps1")][..]));
         until(&mut h, "its commit", &|h| h.all(Role::Label).iter().any(|n| n.label.contains("Add the contact form")));
         until(&mut h, "its error, not the order form's", &|h| h.query(Role::Label, "1 error").is_some());
-        h.click(Role::Button, "Contact Guide").step();
-        h.click(Role::Button, "Deploy").step();
-        h.click(Role::Button, "Open in Logs").step();
+        h.click(Role::Button, "Contact Guide");
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Deploy");
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Open in Logs");
+        crate::ui::settle(&mut h);
         let asked: Vec<String> = page.borrow_mut().asked.drain(..).map(|a| match a {
             Asked::Go(to) => format!("go {to}"),
             Asked::Logs(search) => format!("logs {search}"),

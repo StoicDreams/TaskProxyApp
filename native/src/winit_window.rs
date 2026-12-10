@@ -734,7 +734,7 @@ impl ApplicationHandler<UiMessage> for App {
                     let (app, ui) = (self.app.clone(), self.ui.clone());
                     // What the screens keep once typing pauses is sent first, then the backend is told it may save
                     // (it waits for the window, as it did for the web page)
-                    after_sends(async move {
+                    after_sends(app.turns(), async move {
                         let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "close_ready", taskproxy::commands::Args::new(serde_json::json!({})).expect("args")).await;
                         taskproxy::lifecycle::save_on_close(&app).await;
                         ui.send(UiMessage::Closed);
@@ -905,9 +905,9 @@ pub fn run(
 /// them in turn): as a window closes, the drafts `Shell::flush_for_close` sent go before `close_ready` and the save,
 /// rather than a guessed wait standing in for them. The queue is let go of at once, so the work's own patches can't
 /// wait on it.
-pub(crate) fn after_sends(work: impl std::future::Future<Output = ()> + Send + 'static) {
+pub(crate) fn after_sends(turns: std::sync::Arc<taskproxy::app::OrderedTurns>, work: impl std::future::Future<Output = ()> + Send + 'static) {
     let (sent, all_sent) = tokio::sync::oneshot::channel::<()>();
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(turns, async move {
         let _ = sent.send(());
     });
     drop(taskproxy::app::spawn(async move {
@@ -926,19 +926,21 @@ mod tests {
     /// went on, so a slow patch landed after the save.
     #[test]
     fn closing_waits_for_the_patches_sent_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let (done, closed) = std::sync::mpsc::channel();
         {
             let order = order.clone();
-            taskproxy::app::spawn_ordered(async move {
+            taskproxy::app::spawn_ordered(app.turns(), async move {
                 let _ = released.await;
                 order.lock().unwrap().push("draft");
             });
         }
         {
             let order = order.clone();
-            after_sends(async move {
+            after_sends(app.turns(), async move {
                 order.lock().unwrap().push("close");
                 done.send(()).unwrap();
             });

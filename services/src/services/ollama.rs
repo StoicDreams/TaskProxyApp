@@ -294,7 +294,10 @@ pub(crate) fn install_steps(os: &str) -> (Vec<PackStep>, Vec<PackStep>) {
             vec![step("Update Ollama with winget", "winget upgrade --exact --id Ollama.Ollama")],
         ),
         "macos" => {
-            let app = "$dmg = Join-Path ([IO.Path]::GetTempPath()) 'Ollama.dmg'; Invoke-WebRequest https://ollama.com/download/Ollama.dmg -OutFile $dmg; hdiutil attach $dmg -nobrowse -mountpoint /Volumes/Ollama; Copy-Item -Recurse -Force /Volumes/Ollama/Ollama.app /Applications/; hdiutil detach /Volumes/Ollama; Remove-Item $dmg; open -a Ollama";
+            // (Copied with ditto, which keeps the bundle as it was signed: Copy-Item lost its links and attributes,
+            // so macOS called the app damaged and wouldn't open it, 2026-12-09. The app copied over is quit and
+            // removed first, so nothing of an older one stays inside the new one)
+            let app = "$ErrorActionPreference = 'Stop'; $dmg = Join-Path ([IO.Path]::GetTempPath()) 'Ollama.dmg'; Invoke-WebRequest https://ollama.com/download/Ollama.dmg -OutFile $dmg; hdiutil attach $dmg -nobrowse -mountpoint /Volumes/Ollama; try { Get-Process -Name Ollama -ErrorAction SilentlyContinue | Stop-Process -Force; if (Test-Path /Applications/Ollama.app) { Remove-Item -Recurse -Force /Applications/Ollama.app }; ditto /Volumes/Ollama/Ollama.app /Applications/Ollama.app; if ($LASTEXITCODE) { throw 'Ollama.app could not be copied into Applications.' } } finally { hdiutil detach /Volumes/Ollama; Remove-Item $dmg }; open -a Ollama";
             (vec![step("Download Ollama's app into Applications and open it", app)], vec![step("Download Ollama's newest app into Applications and open it", app)])
         }
         _ => {
@@ -1059,6 +1062,20 @@ pub(crate) mod tests {
             let (install, update) = install_steps(os);
             assert!(install[0].command.contains("ollama") || install[0].command.contains("Ollama"), "{os}");
             assert!(!update.is_empty());
+        }
+    }
+
+    /// macOS's app is copied whole, as it was signed (2026-12-09: Copy-Item lost the bundle's links and attributes,
+    /// and macOS said Ollama.app was damaged).
+    #[test]
+    fn macos_copies_ollamas_app_with_ditto_over_none_left_from_before() {
+        let (install, update) = install_steps("macos");
+        for command in [&install[0].command, &update[0].command] {
+            assert!(command.contains("ditto /Volumes/Ollama/Ollama.app /Applications/Ollama.app"), "{command}");
+            assert!(!command.contains("Copy-Item"), "{command}");
+            let removed = command.find("Remove-Item -Recurse -Force /Applications/Ollama.app").expect("the old app removed");
+            assert!(removed < command.find("ditto").unwrap(), "before the copy");
+            assert!(command.contains("finally { hdiutil detach /Volumes/Ollama"), "detached even when the copy fails");
         }
     }
 

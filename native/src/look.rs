@@ -168,7 +168,7 @@ pub fn apply(ui: &mut Ui, app: &AppCtx) {
 fn save(app: &AppCtx, key: &str, value: Value) {
     let app = app.clone();
     let key = key.to_string();
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(app.turns(), async move {
         let patch = json!({ "patch": { "set": { key: value } }, "screen": "native-look" });
         if let Ok(args) = taskproxy::commands::Args::new(patch) {
             let _ =

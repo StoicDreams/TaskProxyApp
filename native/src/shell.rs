@@ -1023,7 +1023,7 @@ impl Shell {
         }
         let args = serde_json::json!({ "id": id, "patch": { "set": { key: value } }, "screen": "native-shell" });
         let app = self.app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }
@@ -1400,7 +1400,7 @@ impl Shell {
         kept["detached"] = serde_json::json!(self.help_detached && self.help_open);
         let args = serde_json::json!({ "patch": { "set": { HELP_KEY: kept } }, "screen": "native-shell" });
         let app = self.app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
             }
@@ -2174,7 +2174,7 @@ impl Shell {
         }
         let args = serde_json::json!({ "patch": { "set": { key: state } }, "screen": "native-shell" });
         let app = self.app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
             }

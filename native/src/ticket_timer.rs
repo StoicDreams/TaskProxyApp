@@ -56,7 +56,7 @@ pub fn set_follow(app: &AppCtx, on: bool) {
 /// Links the branch checked out in the open project (read off the window's thread) to a ticket.
 pub fn link_branch(app: &AppCtx, plugin: &str, key: &str, title: &str) {
     let (app, link) = (app.clone(), json!({ "plugin": plugin, "key": key, "title": title }));
-    crate::ui::spawn_command(false, async move {
+    crate::ui::spawn_command(app.turns(), false, async move {
         let read = app.clone();
         let Ok(Some((root, branch))) = taskproxy::app::spawn_blocking(move || taskproxy::shell_view::checked_out_branch(&read)).await else { return };
         let mut all = taskproxy::shell_view::app_value(&app, BRANCHES_KEY);
@@ -126,7 +126,7 @@ fn kept_list<T: serde::de::DeserializeOwned>(app: &AppCtx, key: &str) -> Vec<T> 
 fn keep_value(app: &AppCtx, key: &str, value: Value) {
     let app = app.clone();
     let patch = json!({ "patch": { "set": { key: value } }, "screen": "native-timer" });
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(app.turns(), async move {
         if let Ok(args) = Args::new(patch) {
             let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
         }
@@ -228,7 +228,7 @@ fn keep(app: &AppCtx, timer: Option<&Timer>) {
         None => json!({ "patch": { "remove": [KEY] }, "screen": "native-timer" }),
     };
     let app = app.clone();
-    taskproxy::app::spawn_ordered(async move {
+    taskproxy::app::spawn_ordered(app.turns(), async move {
         if let Ok(args) = Args::new(patch) {
             let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
         }
@@ -409,7 +409,7 @@ impl TimerView {
         if self.branch_asked.is_none_or(|at| time - at >= BRANCH_EVERY.as_secs_f64()) {
             self.branch_asked = Some(time);
             let (app, read, answer) = (app.clone(), self.branch.clone(), self.branch_read.clone());
-            crate::ui::spawn_command(false, async move {
+            crate::ui::spawn_command(app.turns(), false, async move {
                 let got = taskproxy::app::spawn_blocking(move || read(&app)).await.unwrap_or(None);
                 if let Ok(mut answer) = answer.lock() {
                     *answer = Some(got);
@@ -497,7 +497,7 @@ impl TimerView {
                 let args = json!({ "plugin": timer.plugin, "key": timer.key, "seconds": seconds, "started": timer.started, "comment": comment.trim() });
                 self.await_answers(ui);
                 let (app, answer) = (app.clone(), self.answer.clone());
-                crate::ui::spawn_command(false, async move {
+                crate::ui::spawn_command(app.turns(), false, async move {
                     let got = match Args::new(args) {
                         Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "ticket_log_time", args).await,
                         Err(err) => Err(err),
@@ -629,7 +629,7 @@ impl TimerView {
                 .map(|e| (json!({ "plugin": e.plugin, "key": e.key, "seconds": e.seconds, "started": e.started, "comment": e.comment }), Logged { key: e.key.clone(), seconds: e.seconds, day: day_of(e.started) }))
                 .collect();
             let (app, sent) = (app.clone(), self.sent.clone());
-            crate::ui::spawn_command(false, async move {
+            crate::ui::spawn_command(app.turns(), false, async move {
                 let mut results = Vec::new();
                 for (args, logged) in jobs {
                     let got = match Args::new(args) {

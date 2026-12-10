@@ -449,8 +449,7 @@ fn web_view_problem() -> Checked {
 fn note(ui: &mut Ui, rect: Rect, text: &str) {
     let g = ui.layout_text(text, ui.theme().text_size, Some(rect.width() - 24.0));
     let ink = ui.theme().weak_text;
-    ui.paint_galley(rect.center() - g.size * 0.5, &g, ink);
-    ui.access_node(ui.make_id(("web view note", rect.min.x as i32, rect.min.y as i32)), rect, fabric_ui::Role::Label, text);
+    ui.selectable_galley(rect.center() - g.size * 0.5, &g, ink, fabric_ui::Role::Label, text);
 }
 
 #[cfg(test)]

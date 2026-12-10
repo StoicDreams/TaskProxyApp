@@ -101,7 +101,7 @@ impl AgentsPage {
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let result = match Args::new(args) {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
                 Err(err) => Err(err),
@@ -183,7 +183,7 @@ impl AgentsPage {
             list.push(id.to_string());
         }
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = Args::new(json!({ "id": project, "patch": { "set": { ON_KEY: list } }, "screen": "native-agents" })) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
             }
@@ -280,7 +280,7 @@ impl AgentsPage {
             let set = if wanted == 0 { json!({ "remove": [DAY_LIMIT_KEY] }) } else { json!({ "set": { DAY_LIMIT_KEY: wanted } }) };
             let app = self.app.clone();
             let inbox = self.inbox.clone();
-            taskproxy::app::spawn_ordered(async move {
+            taskproxy::app::spawn_ordered(app.turns(), async move {
                 if let Ok(args) = Args::new(json!({ "patch": set, "screen": "native-agents" })) {
                     let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
                 }

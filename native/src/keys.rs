@@ -266,7 +266,7 @@ impl KeymapTab {
     fn save(app: &AppCtx, custom: HashMap<String, Vec<String>>) {
         let args = json!({ "patch": { "set": { KEY: { "bindings": custom } } }, "screen": "native-keymap" });
         let app = app.clone();
-        taskproxy::app::spawn_ordered(async move {
+        taskproxy::app::spawn_ordered(app.turns(), async move {
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
             }
@@ -276,7 +276,7 @@ impl KeymapTab {
     /// Asks whether the keymap syncs, or switches it (`on`), keeping the answer in `synced`.
     fn ask_sync(&self, app: &AppCtx, on: Option<bool>) {
         let (app, synced, wake) = (app.clone(), self.synced.clone(), self.waker());
-        crate::ui::spawn_command(false, async move {
+        crate::ui::spawn_command(app.turns(), false, async move {
             let (name, args) = match on {
                 Some(on) => ("sync_set", json!({ "scope": "app", "name": KEY, "on": on })),
                 None => ("sync_status", json!({})),
