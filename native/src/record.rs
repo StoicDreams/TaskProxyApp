@@ -2180,12 +2180,39 @@ pub const VIDEOS: &[(&str, Loop, Loop)] = &[
     }),
 ];
 
+/// The loop or video `--only` names, none when it isn't given, or why it names none that would be recorded: a name
+/// given empty, or no loop's, or a video's without `--videos` (2026-12-09: a name mistyped recorded nothing and said
+/// the media was updated, and an empty one recorded everything).
+fn only_of(args: &[String], videos: bool) -> Result<Option<&str>, String> {
+    if !args.iter().any(|a| a == "--only") {
+        return Ok(None);
+    }
+    let Some(name) = arg(args, "--only").map(str::trim).filter(|name| !name.is_empty() && !name.starts_with("--")) else {
+        return Err(String::from("--only needs the name of a loop or video."));
+    };
+    let is_video = VIDEOS.iter().any(|video| video.0 == name);
+    if LOOPS.iter().any(|l| l.0 == name) || (videos && is_video) {
+        return Ok(Some(name));
+    }
+    if is_video {
+        return Err(format!("{name} is a video, which is recorded only with --videos."));
+    }
+    Err(format!("No loop or video is named {name}."))
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some(folder) = arg(args, "--record").map(std::path::PathBuf::from) else {
         eprintln!("--record needs a folder to write the loops to.");
         return 2;
     };
-    let only = arg(args, "--only");
+    let videos = arg(args, "--videos").map(std::path::PathBuf::from);
+    let only = match only_of(args, videos.is_some()) {
+        Ok(only) => only,
+        Err(err) => {
+            eprintln!("{err}");
+            return 2;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -2196,7 +2223,6 @@ pub fn run(args: &[String]) -> i32 {
     taskproxy::app::set_runtime(runtime.handle().clone());
     let mut failed = 0;
     // Loops into --record's folder, videos into --videos' (each only when it's given)
-    let videos = arg(args, "--videos").map(std::path::PathBuf::from);
     let lists = [(Some(&folder), LOOPS, (400, 1200)), (videos.as_ref(), VIDEOS, (0, 600))];
     for (into, list, held) in lists {
         let Some(into) = into else { continue };
@@ -2242,6 +2268,22 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), LOOPS.len() + VIDEOS.len());
+    }
+
+    /// `--only` names a loop or video that's recorded, and says why not of a name mistyped, a video's without
+    /// `--videos`, or none.
+    #[test]
+    fn only_names_a_loop_or_video_that_is_recorded() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let (a_loop, a_video) = (LOOPS[0].0, VIDEOS[0].0);
+        assert_eq!(only_of(&args(&["--record", "out"]), false), Ok(None));
+        assert_eq!(only_of(&args(&["--record", "out", "--only", a_loop]), false), Ok(Some(a_loop)));
+        assert_eq!(only_of(&args(&["--record", "out", "--videos", "v", "--only", a_video]), true), Ok(Some(a_video)));
+        assert_eq!(only_of(&args(&["--record", "out", "--only", a_video]), false), Err(format!("{a_video} is a video, which is recorded only with --videos.")));
+        assert_eq!(only_of(&args(&["--record", "out", "--only", "dependancies"]), false), Err(String::from("No loop or video is named dependancies.")));
+        for empty in [&["--record", "out", "--only", " "][..], &["--record", "out", "--only"], &["--only", "--record", "out"]] {
+            assert_eq!(only_of(&args(empty), false), Err(String::from("--only needs the name of a loop or video.")), "{empty:?}");
+        }
     }
 
     /// The Dependencies loop's notice is a button on the Vulnerable list, and opens the notice (2026-12-09: the

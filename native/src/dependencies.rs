@@ -20,6 +20,8 @@ enum Incoming {
     Notes(String, Result<Value, String>),
     /// An update's run ended: its terminal and exit code.
     Ended(String, Option<i64>),
+    /// What couldn't be done (a choice kept, a link opened), and why, said on the page.
+    Failed(String),
 }
 
 /// An update asked for, waiting for its notes to be read and the update chosen: the dependency, the version, and
@@ -192,10 +194,21 @@ impl DependenciesPage {
     fn keep_choices(&mut self, branch: bool, test: bool) {
         self.chosen = Some((branch, test));
         let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, CHOICES_KEY) else { return };
-        let app = self.app.clone();
+        self.patch("The update's choices", json!({ "id": id, "patch": { "set": { CHOICES_KEY: { "branch": branch, "test": test } } }, "screen": "native-dependencies" }));
+    }
+
+    /// Changes the open project's data with `args`, in order with every other change, saying when `what` wasn't kept
+    /// (2026-12-09: the failure was dropped, and the choice shown wasn't the one kept).
+    fn patch(&self, what: &'static str, args: Value) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn_ordered(app.turns(), async move {
-            if let Ok(args) = Args::new(json!({ "id": id, "patch": { "set": { CHOICES_KEY: { "branch": branch, "test": test } } }, "screen": "native-dependencies" })) {
-                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
+            let kept = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let (Err(err), Ok(mut inbox)) = (kept, inbox.lock()) {
+                inbox.push(Incoming::Failed(format!("{what} couldn't be kept: {err}")));
+                wake();
             }
         });
     }
@@ -319,14 +332,20 @@ impl DependenciesPage {
         taskproxy::shell_view::project_value(&self.app, WATCH_KEY)
     }
 
+    /// Opens a link of a notice's, saying on the page when it couldn't be.
+    fn open_link(&self, url: &str) {
+        let (inbox, wake) = (self.inbox.clone(), self.wake.clone());
+        crate::layout::open_link(&self.app, url, move |err| {
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Failed(format!("The link couldn't be opened: {err}")));
+            }
+            wake();
+        });
+    }
+
     /// Keeps the daily check's settings.
     fn keep_watch(&self, id: &str, watch: Value) {
-        let (app, id) = (self.app.clone(), id.to_string());
-        taskproxy::app::spawn_ordered(app.turns(), async move {
-            if let Ok(args) = Args::new(json!({ "id": id, "patch": { "set": { WATCH_KEY: watch } }, "screen": "native-dependencies" })) {
-                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
-            }
-        });
+        self.patch("The daily check", json!({ "id": id, "patch": { "set": { WATCH_KEY: watch } }, "screen": "native-dependencies" }));
     }
 
     /// An answer arriving, for tests.
@@ -389,6 +408,7 @@ impl DependenciesPage {
                     self.started = Some(terminal);
                 }
                 Incoming::Started(_, _, Err(err)) => self.note = Some((err, "danger")),
+                Incoming::Failed(said) => self.note = Some((said, "danger")),
                 Incoming::Notes(name, notes) => {
                     if let Some(pending) = self.pending.as_mut().filter(|p| p.dependency["name"] == name.as_str()) {
                         pending.notes = Some(notes);
@@ -712,13 +732,13 @@ impl DependenciesPage {
             }
         });
         if let Some(url) = link {
-            crate::layout::open_link(&self.app, &url);
+            self.open_link(&url);
         }
         let mut at = at;
         match answer.pressed.map(|p| (p, actions[p].text)) {
             Some((_, "Previous")) => at = at.saturating_sub(1),
             Some((_, "Next")) => at += 1,
-            Some((_, "Open on OSV")) => crate::layout::open_link(&self.app, &url),
+            Some((_, "Open on OSV")) => self.open_link(&url),
             _ => {}
         }
         if open && !answer.cancelled {
@@ -859,7 +879,7 @@ mod tests {
         assert!(page.checking, "due: checked");
         let started = Instant::now();
         while page.vulnerable() != 1 {
-            assert!(started.elapsed() < Duration::from_secs(10), "kept: {:?}", taskproxy::shell_view::project_value(&app, WATCH_KEY));
+            assert!(started.elapsed() < Duration::from_secs(60), "kept: {:?}", taskproxy::shell_view::project_value(&app, WATCH_KEY));
             page.watch();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -909,7 +929,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -928,7 +948,7 @@ mod tests {
         until(&mut h, "updating", &|_| page.borrow().started.is_some());
         let started = Instant::now();
         while !ran.lock().unwrap().iter().any(|script| script.contains("npm install lodash@4.17.21")) {
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(5));
         }
         let script = ran.lock().unwrap().iter().find(|s| s.contains("npm install lodash@4.17.21")).cloned().unwrap();

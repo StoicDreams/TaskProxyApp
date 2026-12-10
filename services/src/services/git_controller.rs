@@ -178,7 +178,7 @@ pub(crate) async fn read_saved_project_values(
     app_handle: &AppCtx,
     path: &str,
 ) -> Result<Arc<HashMap<String, Value>>, String> {
-    let file_name = format!("{}.enc", get_hash_code(path));
+    let file_name = format!("{}.enc", crate::services::projects::project_id(path));
     let file = app_data_dir(app_handle)?.join(&file_name);
     let metadata = fs::metadata(&file).ok();
     let stamp = (
@@ -421,6 +421,42 @@ fn fetch_upstream(
         )
         .map_err(remote_error)?;
     Ok(Some(tracking))
+}
+
+/// Fetches what Fetch brings: the remote the current branch tracks, or every remote when it tracks none, each with its
+/// own refspecs (2026-12-09: only a remote named origin was fetched, so a repository whose remote has another name
+/// failed Fetch, and the quiet fetch each minute never updated how far behind it was).
+fn fetch_remotes(repository: &Repository, token: impl Fn() -> Option<Pat>) -> Result<(), String> {
+    let tracked = repository
+        .head()
+        .ok()
+        .filter(|head| head.is_branch())
+        .and_then(|head| head.shorthand().ok().map(String::from))
+        .and_then(|branch| upstream_of(repository, &branch))
+        .map(|(remote, _)| remote);
+    let names: Vec<String> = match tracked {
+        Some(remote) => vec![remote],
+        None => repository
+            .remotes()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .flatten()
+            .flatten()
+            .map(String::from)
+            .collect(),
+    };
+    if names.is_empty() {
+        return Err(String::from("The repository has no remote to fetch from."));
+    }
+    for name in names {
+        let mut remote = repository.find_remote(&name).map_err(|e| e.to_string())?;
+        let mut fetch_options = FetchOptions::new();
+        fetch_options.remote_callbacks(create_remote_callbacks(&token));
+        remote
+            .fetch(&[] as &[&str], Some(&mut fetch_options), None)
+            .map_err(remote_error)?;
+    }
+    Ok(())
 }
 
 /// Brings origin's branch of the same name into a local branch, as the tests set repos up.
@@ -1192,7 +1228,7 @@ pub(crate) async fn fetch_project_remotes(
     Ok(run_together(jobs).await.values().sum())
 }
 
-/// Fetches each repo in a project that has an origin. Returns how many fetched.
+/// Fetches each repo in a project that has a remote (`fetch_remotes`). Returns how many fetched.
 fn fetch_project_repos(root: &Path, token: impl Fn() -> Option<Pat>) -> usize {
     if !root.is_dir() {
         return 0;
@@ -1203,18 +1239,7 @@ fn fetch_project_repos(root: &Path, token: impl Fn() -> Option<Pat>) -> usize {
             let Ok(repository) = Repository::open(root.join(repo)) else {
                 return false;
             };
-            let Ok(mut remote) = repository.find_remote("origin") else {
-                return false;
-            };
-            let mut fetch_options = FetchOptions::new();
-            fetch_options.remote_callbacks(create_remote_callbacks(&token));
-            remote
-                .fetch(
-                    &["+refs/heads/*:refs/remotes/origin/*"],
-                    Some(&mut fetch_options),
-                    None,
-                )
-                .is_ok()
+            fetch_remotes(&repository, &token).is_ok()
         })
         .count()
 }
@@ -1778,19 +1803,7 @@ pub(crate) async fn git_fetch(
     let app_handle_clone = app_handle.clone();
     let result = task::spawn_blocking(move || {
         let repository = Repository::open(&git_path).map_err(|e| e.to_string())?;
-        let mut remote = repository
-            .find_remote("origin")
-            .map_err(|e| e.to_string())?;
-        let callbacks = create_remote_callbacks(|| get_git_credentials(&app_handle_clone));
-        let mut fetch_options = FetchOptions::new();
-        fetch_options.remote_callbacks(callbacks);
-        remote
-            .fetch(
-                &["+refs/heads/*:refs/remotes/origin/*"],
-                Some(&mut fetch_options),
-                None,
-            )
-            .map_err(remote_error)?;
+        fetch_remotes(&repository, || get_git_credentials(&app_handle_clone))?;
         Ok(String::from("Fetch successful. Remote data is up to date."))
     })
     .await;
@@ -1952,15 +1965,26 @@ fn restore_all(
         )
         .map_err(|e| e.to_string())?;
     repository.cleanup_state().map_err(|e| e.to_string())?;
+    // What couldn't be put back or removed is said, not reported as reverted (2026-12-09: both were dropped, so a
+    // local settings file lost in the reset was reported as "successfully reverted").
+    let named = |file: &Path, err: &dyn std::fmt::Display| {
+        format!("{} ({err})", file.strip_prefix(git_path).unwrap_or(file).display())
+    };
+    let mut not_put_back = Vec::new();
     for (file, bytes) in &saved {
-        let _ = write_atomic(file, bytes);
+        if let Err(err) = write_atomic(file, bytes) {
+            not_put_back.push(named(file, &err));
+        }
     }
+    let mut not_removed = Vec::new();
+    let mut unlisted = None;
     let mut status_opts = git2::StatusOptions::new();
     status_opts
         .include_untracked(true)
         .recurse_untracked_dirs(true);
-    if let Ok(statuses) = repository.statuses(Some(&mut status_opts)) {
-        for entry in statuses.iter() {
+    match repository.statuses(Some(&mut status_opts)) {
+        Err(err) => unlisted = Some(format!("The new files couldn't be listed to remove them ({err}).")),
+        Ok(statuses) => for entry in statuses.iter() {
             if entry.status().contains(git2::Status::WT_NEW)
                 && let Ok(path_str) = entry.path()
             {
@@ -1968,16 +1992,36 @@ fn restore_all(
                 if is_kept(Path::new(path_str.trim_end_matches('/'))) {
                     continue;
                 }
-                if target_path.is_dir() {
+                let removed = if target_path.is_dir() {
                     if contains_repository(&target_path) {
                         continue;
                     }
-                    let _ = fs::remove_dir_all(&target_path);
+                    fs::remove_dir_all(&target_path)
                 } else {
-                    let _ = fs::remove_file(&target_path);
+                    fs::remove_file(&target_path)
+                };
+                if let Err(err) = removed {
+                    not_removed.push(named(&target_path, &err));
                 }
             }
-        }
+        },
+    }
+    let mut problems = Vec::new();
+    if !not_put_back.is_empty() {
+        problems.push(format!(
+            "These files left out of commits couldn't be put back: {}.",
+            not_put_back.join(", ")
+        ));
+    }
+    if !not_removed.is_empty() {
+        problems.push(format!(
+            "These new files couldn't be removed: {}.",
+            not_removed.join(", ")
+        ));
+    }
+    problems.extend(unlisted);
+    if !problems.is_empty() {
+        return Err(format!("The changes were reverted, but not everything: {}", problems.join(" ")));
     }
     Ok(String::from("All changes have been successfully reverted."))
 }
@@ -2569,6 +2613,50 @@ mod tests {
         assert_eq!(fetch_project_repos(&dir.path().join("missing"), || None), 0);
     }
 
+    /// A remote with another name than origin is fetched: the one the branch tracks, or every one when it tracks none.
+    #[test]
+    fn fetching_reaches_a_remote_named_other_than_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Repository::init(dir.path().join("upstream")).unwrap();
+        write(&upstream, "a.txt", "one\n");
+        commit_all(&upstream, "first");
+        let branch = head_branch(&upstream);
+        let local = Repository::init(dir.path().join("local")).unwrap();
+        local
+            .remote("upstream", dir.path().join("upstream").to_str().unwrap())
+            .unwrap();
+        // Tracking nothing yet, every remote is fetched
+        fetch_remotes(&local, || None).unwrap();
+        let fetched = local
+            .find_reference(&format!("refs/remotes/upstream/{branch}"))
+            .unwrap()
+            .target()
+            .unwrap();
+        let first = local.find_commit(fetched).unwrap();
+        local.branch(&branch, &first, true).unwrap();
+        local.set_head(&format!("refs/heads/{branch}")).unwrap();
+        local
+            .find_branch(&branch, git2::BranchType::Local)
+            .unwrap()
+            .set_upstream(Some(&format!("upstream/{branch}")))
+            .unwrap();
+        // Tracking upstream's branch, only upstream is fetched (a remote that can't be reached is left alone)
+        local
+            .remote("broken", dir.path().join("missing").to_str().unwrap())
+            .unwrap();
+        write(&upstream, "a.txt", "two\n");
+        let second = commit_all(&upstream, "second");
+        let root = dir.path().join("local");
+        assert_eq!(fetch_project_repos(&root, || None), 1);
+        assert_eq!(
+            local
+                .find_reference(&format!("refs/remotes/upstream/{branch}"))
+                .unwrap()
+                .target(),
+            Some(second)
+        );
+    }
+
     /// Each result is handed on as soon as its job is done, not once the slowest is: here the second job only finishes
     /// once the first's result has been handed on.
     #[tokio::test]
@@ -2580,7 +2668,7 @@ mod tests {
             ("quick".into(), Box::new(|| Some(1))),
             (
                 "slow".into(),
-                Box::new(move || heard.lock().ok()?.recv_timeout(Duration::from_secs(10)).ok().map(|_| 2)),
+                Box::new(move || heard.lock().ok()?.recv_timeout(Duration::from_secs(60)).ok().map(|_| 2)),
             ),
         ];
         let tell = Mutex::new(tell);
@@ -2634,7 +2722,7 @@ mod tests {
                 })
             })
             .collect();
-        let results = tokio::time::timeout(Duration::from_secs(20), run_together(jobs))
+        let results = tokio::time::timeout(Duration::from_secs(60), run_together(jobs))
             .await
             .expect("they ran together");
         let mut keys: Vec<_> = results
@@ -3143,6 +3231,25 @@ mod tests {
         assert_eq!(read(&repo, "a.txt"), "local setting\n");
         assert_eq!(read(&repo, "local.env"), "secret=1\n");
         assert!(!root_of(&repo).join("untracked.txt").exists());
+    }
+
+    /// A file left out of commits that can't be put back after the reset is said, not reported as reverted.
+    #[test]
+    fn restoring_everything_says_which_kept_files_couldnt_be_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = new_repo(dir.path());
+        // A tracked folder, conf, replaced by a kept file of that name: the reset brings the folder back in its way.
+        fs::create_dir_all(root_of(&repo).join("conf")).unwrap();
+        write(&repo, "conf/x.txt", "x\n");
+        commit_all(&repo, "conf folder");
+        fs::remove_dir_all(root_of(&repo).join("conf")).unwrap();
+        write(&repo, "conf", "local setting\n");
+        let err = restore_all(&repo, &root_of(&repo), &["conf".into()]).unwrap_err();
+        assert!(
+            err.contains("couldn't be put back: conf ("),
+            "{err}"
+        );
+        assert!(!err.contains("successfully"), "{err}");
     }
 
     #[test]

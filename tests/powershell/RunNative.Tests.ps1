@@ -43,12 +43,18 @@ while (`$true) { Start-Sleep -Seconds 1 }
 "@
         # Another build's linker, which this build didn't start
         $other = Start-Process -FilePath $linker -ArgumentList @('-NoProfile', '-File', $wait) -PassThru
-        # The build's time starts only once its linker runs, however long PowerShell takes to start on a busy computer
+        # The build's time starts only once its linker runs, however long PowerShell takes to start on a busy computer.
+        # (The cmdlet itself, taken before the mock: under Pester 5 a module-qualified call inside the mock reaches the
+        # mock again, until the call depth overflows)
+        $realStart = Get-Command -Name 'Start-Process' -CommandType Cmdlet
         Mock Start-Process {
-            $started = Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru
+            $started = & $realStart -FilePath $FilePath -ArgumentList $ArgumentList -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru
             $said = Join-Path $WorkingDirectory 'linker.pid'
-            $deadline = [DateTime]::UtcNow.AddSeconds(30)
-            while (-not (Test-Path -LiteralPath $said) -and -not $started.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            while (-not (Test-Path -LiteralPath $said) -and -not $started.HasExited) {
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'The stand-in linker never said it was running.' }
+                Start-Sleep -Milliseconds 20
+            }
             $started
         }
         $own = $null

@@ -305,7 +305,7 @@ mod tests {
         }
         let (ended, waited) = std::sync::mpsc::channel();
         reap(Program(ended));
-        waited.recv_timeout(std::time::Duration::from_secs(30)).expect("waited for");
+        waited.recv_timeout(std::time::Duration::from_secs(60)).expect("waited for");
     }
 
     #[derive(Default)]

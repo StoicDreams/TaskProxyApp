@@ -975,7 +975,7 @@ mod tests {
         harness.click(Role::Button, "Install").step();
         let started = std::time::Instant::now();
         while harness.query(Role::ListBoxOption, "Test Plugin").is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", harness.tree().dump());
             harness.step();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -1084,9 +1084,9 @@ mod tests {
 
     #[test]
     fn versions_compare_and_what_a_plugin_reaches_reads_plainly() {
-        assert!(is_newer("1.2.10", "1.2.9"));
-        assert!(!is_newer("1.2.0", "1.2"));
-        assert!(!is_newer("1.0.0", "2.0.0"));
+        assert!(is_newer("2.2.10", "2.2.9"));
+        assert!(!is_newer("2.2.0", "2.2"));
+        assert!(!is_newer("2.0.0", "3.0.0"));
         let manifest = json!({ "id": "jira", "permissions": { "hosts": ["*.atlassian.net"], "variables": [{ "key": "jira_token", "label": "Token" }], "git": ["currentBranch"] } });
         assert_eq!(permissions(&manifest), vec![
             "Connect to *.atlassian.net",

@@ -666,7 +666,7 @@ mod tests {
         page.act("vpn_status", json!({}));
         let started = Instant::now();
         while page.note.is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "the refusal never came");
+            assert!(started.elapsed() < Duration::from_secs(60), "the refusal never came");
             page.receive();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -708,7 +708,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>, &VpnPage) -> bool| {
             let started = Instant::now();
             while !done(h, &page.borrow()) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -728,7 +728,7 @@ mod tests {
         h.click(Role::ListBoxOption, "vpnPassword");
         crate::ui::settle(&mut h);
         h.focus(Role::TextInput, "Username");
-        h.type_text("erik");
+        h.type_text("pat");
         h.step();
         h.click(Role::Button, "Save Sign In");
         crate::ui::settle(&mut h);

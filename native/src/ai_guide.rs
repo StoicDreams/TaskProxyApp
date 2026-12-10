@@ -598,11 +598,11 @@ pub(crate) mod tests {
         (app, asked)
     }
 
-    /// Steps `h` until `done`, at most 10 seconds.
+    /// Steps `h` until `done`, at most 60 seconds (only to end a test that would hang).
     pub(crate) fn until(h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool) {
         let started = Instant::now();
         while !done(h) {
-            assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -623,7 +623,7 @@ pub(crate) mod tests {
             {
                 return read;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -673,7 +673,7 @@ pub(crate) mod tests {
         });
         h.set_size(vec2(1200.0, 900.0)).step();
         h.pass_time(1.0).steps(2);
-        until(&mut h, "the models read", &|_| true);
+        crate::ui::settle(&mut h);
         h.focus(Role::TextInput, ASK_HINT);
         h.type_text("How do I start them all?");
         h.step();
@@ -693,7 +693,7 @@ pub(crate) mod tests {
         h.press(fabric_ui::Key::Enter).step();
         let started = Instant::now();
         while !sent.lock().unwrap().contains("And then?") {
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(60));
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }

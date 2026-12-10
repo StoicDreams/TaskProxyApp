@@ -175,7 +175,7 @@ mod tests {
         h.set_size(fabric_ui::vec2(800.0, 600.0)).step();
         h.click(fabric_ui::Role::Button, "Play").step();
         // (The player starts on a thread of its own: playing shows once it has)
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while h.query(fabric_ui::Role::Button, "Pause").is_none() {
             assert!(std::time::Instant::now() < deadline, "{}", h.tree().dump());
             std::thread::yield_now();

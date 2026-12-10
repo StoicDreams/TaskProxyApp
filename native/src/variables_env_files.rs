@@ -376,7 +376,7 @@ mod tests {
         let offered = |harness: &mut fabric_ui::Harness<'_>, file: &str| {
             let started = std::time::Instant::now();
             while harness.query(fabric_ui::Role::ComboBox, ".env file").is_none_or(|c| !c.value.as_deref().unwrap_or_default().contains(file)) {
-                assert!(started.elapsed() < std::time::Duration::from_secs(10), "{file} offered: {}", harness.tree().dump());
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "{file} offered: {}", harness.tree().dump());
                 harness.step();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }

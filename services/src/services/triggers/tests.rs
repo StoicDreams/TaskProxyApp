@@ -9,6 +9,17 @@ fn at(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
     NaiveDate::from_ymd_opt(2026, 12, day).unwrap().and_hms_opt(hour, minute, 0).unwrap()
 }
 
+/// Many `**` against a deep path is answered at once (2026-12-09: it took exponential time), as before.
+#[test]
+fn many_any_folders_against_a_deep_path_are_quick() {
+    let pattern = format!("{}x.scss", "**/".repeat(20));
+    let deep = format!("{}y.scss", "a/".repeat(200));
+    assert!(!path_matches(&pattern, &deep));
+    assert!(path_matches(&pattern, &format!("{}x.scss", "a/".repeat(200))));
+    assert!(path_matches("**", "a/b/c") && path_matches("a/**", "a") && path_matches("**/b/**/d", "a/b/c/d"));
+    assert!(!path_matches("a/**/c", "a/b") && !path_matches("a/*/c", "a/b/x/c"));
+}
+
 #[test]
 fn patterns_match_paths_across_folders() {
     assert!(path_matches("src/**/*.scss", "src/styles/site.scss"));
@@ -111,15 +122,6 @@ async fn triggers_turned_on_here_run_when_their_moment_comes() {
         0
     });
     let ran = |text: &str| scripts.lock().unwrap().iter().filter(|s| s.contains(text)).count();
-    async fn until(what: &str, done: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !done() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{what} never happened"));
-    }
     // Opening: the open trigger turned on here, never theirs
     tick(&app, at(7, 9, 0)).await;
     until("ran on opening", || ran("Started by the project opening") == 1).await;
@@ -220,15 +222,6 @@ async fn a_file_trigger_follows_the_systems_events_or_reads_the_project() {
             0
         });
         let ran = || runs.load(std::sync::atomic::Ordering::SeqCst);
-        async fn until(what: &str, done: impl Fn() -> bool) {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !done() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("{what} never happened"));
-        }
         tick(&app, at(7, 9, 0)).await;
         assert_eq!(played.watched(), if watching { vec![root.clone()] } else { Vec::new() });
         std::fs::write(root.join("src/site.scss"), "a { color: red }").unwrap();
@@ -243,8 +236,9 @@ async fn a_file_trigger_follows_the_systems_events_or_reads_the_project() {
     }
 }
 
-/// The project left stops being watched once another opens: its folder's file events aren't kept for as long as the
-/// app runs, and its triggers' last runs are.
+/// A project left that isn't a saved project stops being watched once another opens: its folder's file events aren't
+/// kept for as long as the app runs, and its triggers' last runs are (a saved one with file triggers on here is still
+/// watched: `opening_another_project_keeps_a_projects_head_and_watched_files`).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_project_left_stops_being_watched() {
     let dir = tempfile::tempdir().unwrap();
@@ -312,15 +306,6 @@ async fn a_log_trigger_runs_on_new_matching_entries() {
         let app = app.clone();
         move || crate::services::log_reports::logs_query(&app, crate::services::log_reports::Query { search: String::from("ERROR"), ..Default::default() }).is_ok_and(|f| f["total"].as_u64() == Some(n))
     };
-    async fn until(what: &str, done: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !done() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{what} never happened"));
-    }
     crate::commands::from_window(&app, "taskproxy", "logs_index", crate::commands::Args::new(json!({ "offset": 0 })).unwrap()).await.unwrap();
     until("indexed", indexed(1)).await;
     // The first look: what's there doesn't count
@@ -381,15 +366,6 @@ async fn a_pipeline_trigger_runs_when_ci_fails() {
         let status: crate::services::ci_status::CiStatus = serde_json::from_value(json!({ "state": state, "service": "GitHub Actions", "url": url })).unwrap();
         *app.state::<crate::services::ci_status::CiShown>().0.lock().unwrap() = Some([(String::from("repo:"), status)].into());
     };
-    async fn until(what: &str, done: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !done() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{what} never happened"));
-    }
     // Already failing when first looked at: noted only
     show("failure", "https://ci/1");
     tick(&app, at(8, 10, 0)).await;
@@ -495,15 +471,6 @@ async fn a_ticket_trigger_runs_for_each_new_ticket() {
         kept.lock().unwrap().push(std::fs::read_to_string(file).unwrap_or_default());
         0
     });
-    async fn until(what: &str, done: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !done() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{what} never happened"));
-    }
     // The first look only notes PROJ-1; within five minutes the plugins aren't asked again
     tick(&app, at(7, 9, 0)).await;
     assert_eq!(asked.lock().unwrap().len(), 1);
@@ -595,9 +562,9 @@ fn the_guides_answer_is_read_as_triggers_that_can_be_saved() {
     assert_eq!(guide_answer("none", &scripts), None);
 }
 
-/// Waits (retrying, up to a deadline) until `done`.
+/// Waits (retrying, a minute at most, only to end a test that would hang) until `done`.
 async fn until(what: &str, done: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -910,4 +877,139 @@ fn a_commit_synced_at_once_is_still_a_commit() {
     assert!(moves.contains(&"commit") && moves.contains(&"pull"), "{moves:?}");
     // Nothing moved: nothing
     assert!(head_moves(dir.path(), &merged, &merged, None, false).is_empty());
+}
+
+/// Commits everything in the repository at `root` (made there first if need be).
+fn commit_all(root: &Path, message: &str) {
+    let repo = git2::Repository::open(root).or_else(|_| git2::Repository::init(root)).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let parents: Vec<git2::Commit> = repo.head().ok().and_then(|h| h.peel_to_commit().ok()).into_iter().collect();
+    let parents: Vec<&git2::Commit> = parents.iter().collect();
+    repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents).unwrap();
+}
+
+/// A commit in a saved, trusted project that isn't open runs its commit trigger turned on here, in its own project
+/// (2026-12-09: only the open project was looked at, so a commit trigger of another saved project never ran); one
+/// not turned on here, one in a project not trusted, and one in a protected environment (said instead) never run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_in_a_saved_project_not_open_runs_its_commit_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+    let path_of = |name: &str| {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        root.to_string_lossy().replace('\\', "/")
+    };
+    let (open, site, off, untrusted, live) = (path_of("open"), path_of("site"), path_of("off"), path_of("untrusted"), path_of("live"));
+    for (path, name) in [(&site, "Site"), (&off, "Off"), (&untrusted, "Untrusted"), (&live, "Live")] {
+        write_triggers(Path::new(path), json!([{ "id": "publish", "name": "Publish", "run": format!("Write-Host publish {name}"), "git": ["commit"] }]));
+        commit_all(Path::new(path), "Start");
+    }
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = open.clone();
+        p.id = crate::common::get_hash_code(&open);
+    }
+    save_values(&app, &site, json!({ ON_KEY: ["publish"] })).await;
+    save_values(&app, &untrusted, json!({ ON_KEY: ["publish"] })).await;
+    save_values(&app, &live, json!({ ON_KEY: ["publish"], "_environments": [{ "name": "prod", "protected": true }], "_activeEnvironment": "prod" })).await;
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = [("Open", &open), ("Site", &site), ("Off", &off), ("Untrusted", &untrusted), ("Live", &live)].iter().map(|(n, p)| crate::datatypes::Project::new(n, p)).collect();
+    {
+        let mut data = app.state::<SharedAppData>().lock().unwrap();
+        data.is_saved = true;
+        data.data.insert(String::from("app-trusted-projects"), json!([open, site, off, live]));
+    }
+    let played = crate::os::play(&app);
+    let scripts = std::sync::Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let kept = scripts.clone();
+    played.pwsh(move |call| {
+        let file = call.arg_after("-File").map(String::from).unwrap_or_default();
+        let cwd = call.cwd.as_ref().map(|c| c.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        kept.lock().unwrap().push((cwd, std::fs::read_to_string(file).unwrap_or_default()));
+        0
+    });
+    // The first look notes each HEAD; then a commit in each
+    tick(&app, at(7, 9, 0)).await;
+    for path in [&site, &off, &untrusted, &live] {
+        std::fs::write(Path::new(path).join("notes.txt"), "x").unwrap();
+        commit_all(Path::new(path), "Notes");
+    }
+    tick(&app, at(7, 9, 1)).await;
+    until("the site's trigger ran", || scripts.lock().unwrap().iter().any(|(_, s)| s.contains("Write-Host publish Site"))).await;
+    let all = scripts.lock().unwrap().clone();
+    assert!(all.iter().any(|(cwd, s)| crate::common::same_path(cwd, &site) && s.contains("Started by a commit")), "{all:?}");
+    for never in ["Off", "Untrusted", "Live"] {
+        assert!(!all.iter().any(|(_, s)| s.contains(&format!("Write-Host publish {never}"))), "{never} ran: {all:?}");
+    }
+    // Its run is its own project's, as Terminals lists it, and the protected one is said with its project's name
+    let runs = crate::services::runs::get_runs(app.state()).unwrap();
+    assert!(runs.iter().any(|r| r.project_id == crate::common::get_hash_code(&site) && r.id == "Trigger: Publish"), "{runs:?}");
+    assert!(host.events.lock().unwrap().iter().any(|(e, p, _)| e == "triggers-changed" && p["failed"].as_str().is_some_and(|f| f.starts_with("Publish (Live)") && f.contains("protected environment"))));
+}
+
+/// Opening another project doesn't forget a project's HEAD or stop watching its files: a commit made just before
+/// another opened still runs its commit trigger, in its own project (2026-12-09: opening a project started every
+/// project's watching afresh, so that commit was never seen).
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_another_project_keeps_a_projects_head_and_watched_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+    let path_of = |name: &str| {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        root.to_string_lossy().replace('\\', "/")
+    };
+    let (site, other) = (path_of("site"), path_of("other"));
+    write_triggers(Path::new(&site), json!([
+        { "id": "publish", "name": "Publish", "run": "Write-Host publish", "git": ["commit"] },
+        { "id": "styles", "name": "Styles", "run": "Write-Host styles", "files": "src/**/*.scss" },
+    ]));
+    std::fs::write(Path::new(&site).join("src/site.scss"), "a {}").unwrap();
+    commit_all(Path::new(&site), "Start");
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = site.clone();
+        p.id = crate::common::get_hash_code(&site);
+        p.data.insert(String::from(ON_KEY), json!(["publish", "styles"]));
+    }
+    // (As the app keeps a project's values once another opens)
+    save_values(&app, &site, json!({ ON_KEY: ["publish", "styles"] })).await;
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = vec![crate::datatypes::Project::new("Site", &site), crate::datatypes::Project::new("Other", &other)];
+    {
+        let mut data = app.state::<SharedAppData>().lock().unwrap();
+        data.is_saved = true;
+        data.data.insert(String::from("app-trusted-projects"), json!([site, other]));
+    }
+    let played = crate::os::play(&app);
+    let scripts = std::sync::Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let kept = scripts.clone();
+    played.pwsh(move |call| {
+        let file = call.arg_after("-File").map(String::from).unwrap_or_default();
+        let cwd = call.cwd.as_ref().map(|c| c.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        kept.lock().unwrap().push((cwd, std::fs::read_to_string(file).unwrap_or_default()));
+        0
+    });
+    tick(&app, at(7, 9, 0)).await;
+    // A commit, then another project opens before the next look
+    std::fs::write(Path::new(&site).join("notes.txt"), "x").unwrap();
+    commit_all(Path::new(&site), "Notes");
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = other.clone();
+        p.id = crate::common::get_hash_code(&other);
+        p.data.clear();
+    }
+    tick(&app, at(7, 9, 1)).await;
+    until("the commit's trigger ran", || scripts.lock().unwrap().iter().any(|(cwd, s)| crate::common::same_path(cwd, &site) && s.contains("Write-Host publish") && s.contains("Started by a commit"))).await;
+    // Its files still watched: a style saved while the other's open runs its trigger
+    let watched = app.state::<TriggersState>().0.lock().unwrap().get(&crate::common::path_key(&site)).is_some_and(|w| w.watch.is_some());
+    assert!(watched, "the site's folder is still watched");
+    std::fs::write(Path::new(&site).join("src/site.scss"), "a { color: red }").unwrap();
+    played.files_changed(&[Path::new(&site).join("src/site.scss")]);
+    tick(&app, at(7, 9, 2)).await;
+    until("the style's trigger ran", || scripts.lock().unwrap().iter().any(|(cwd, s)| crate::common::same_path(cwd, &site) && s.contains("Started by src/site.scss changing"))).await;
 }

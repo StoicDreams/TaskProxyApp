@@ -405,6 +405,14 @@ fn parse_in(text: &str, depth: usize) -> Vec<Block> {
             markdown.push_str(&text[start..]);
             break;
         };
+        // (An opening tag left without its `>` takes the closing tag's as its own, ending after its element does: read
+        // as text, since its inside would run backwards, which panicked and ended the app on any page or preview
+        // holding one, 2026-12-09)
+        if inner_end <= tag_end {
+            markdown.push_str(&text[start..end]);
+            rest = end;
+            continue;
+        }
         let inner = &text[tag_end + 1..inner_end];
         flush(&mut markdown, &mut out);
         let app_name = |t: String| t.replace("{APP_NAME}", "Task Proxy");
@@ -540,13 +548,18 @@ fn tabs(inner: &str, masked: &str, depth: usize) -> Vec<(String, Vec<Block>)> {
     while let Some(b) = masked[at..].find("<webui-button").map(|i| i + at) {
         let Some(tag_end) = masked[b..].find('>').map(|i| i + b) else { break };
         let Some((name_end, after)) = closing(masked, "webui-button", b) else { break };
+        at = after;
+        // (A button whose opening tag has no `>` of its own isn't a tab: its name would run backwards, 2026-12-09)
+        if name_end <= tag_end {
+            continue;
+        }
         let name = inner[tag_end + 1..name_end].trim().to_string();
         let mut content = Vec::new();
-        at = after;
         if let Some(c) = masked[at..].find("<webui-content").map(|i| i + at)
             && masked[at..c].find("<webui-button").is_none()
             && let Some(c_tag_end) = masked[c..].find('>').map(|i| i + c)
             && let Some((c_end, c_after)) = closing(masked, "webui-content", c)
+            && c_end > c_tag_end
         {
             content = parse_in(&inner[c_tag_end + 1..c_end], depth);
             at = c_after;
@@ -933,6 +946,24 @@ Inner text
         assert_eq!(with_emoji("`:rocket:` and :rocket:"), "`:rocket:` and 🚀");
         assert_eq!(with_emoji("```md\n:rocket:\n```\n:rocket:"), "```md\n:rocket:\n```\n🚀");
         assert_eq!(with_emoji("at 10:30:45 and :not_an_emoji_name:"), "at 10:30:45 and :not_an_emoji_name:");
+    }
+
+    /// An opening tag missing its `>` is read as text, never as an element whose inside runs backwards: a page or
+    /// preview holding one panicked and ended the app (2026-12-09).
+    #[test]
+    fn an_opening_tag_without_its_end_is_read_as_text() {
+        let blocks = parse("Before\n<webui-alert\nHi\n</webui-alert>\nAfter\n<webui-quote>\nKept\n</webui-quote>");
+        assert!(matches!(&blocks[0], Block::Markdown(m) if m.contains("Hi") && m.contains("After")), "{blocks:?}");
+        assert_eq!(blocks[1], Block::Quote { variant: String::from("info"), text: String::from("Kept") });
+    }
+
+    /// The same in tabs: a tab's button or content missing its `>` is skipped, never read backwards (2026-12-09).
+    #[test]
+    fn a_tab_whose_tag_has_no_end_is_skipped() {
+        let blocks = parse("<webui-tabs>\n<webui-button slot=\"tabs\"\nOne</webui-button>\n<webui-button slot=\"tabs\">Two</webui-button>\n<webui-content slot=\"content\"\nSecond</webui-content>\n</webui-tabs>");
+        let Block::Tabs { tabs, .. } = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(tabs.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Two"]);
+        assert!(tabs[0].1.is_empty(), "{:?}", tabs[0].1);
     }
 
     /// An element written as an example, in a `code` span or a code block, is shown, not read: the page guide's

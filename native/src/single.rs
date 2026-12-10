@@ -144,13 +144,13 @@ mod tests {
         });
         let (claimed, new) = mpsc::channel();
         let path = dir.path().to_path_buf();
-        std::thread::spawn(move || claimed.send(claim_replacing(&path, Duration::from_secs(30))).unwrap());
+        std::thread::spawn(move || claimed.send(claim_replacing(&path, Duration::from_secs(60))).unwrap());
         // It's waiting while the old copy runs: it has checked the old copy is there at least once
-        heard.recv_timeout(Duration::from_secs(10)).unwrap();
+        heard.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(new.try_recv().is_err(), "it waits for the old copy");
         ended.store(true, std::sync::atomic::Ordering::Relaxed);
         running.join().unwrap();
-        assert!(matches!(new.recv_timeout(Duration::from_secs(10)).unwrap(), Claim::First(Some(_))), "then it runs");
+        assert!(matches!(new.recv_timeout(Duration::from_secs(60)).unwrap(), Claim::First(Some(_))), "then it runs");
         assert!(heard.try_iter().all(|line| line.trim() != SHOW), "the old copy was never asked to show itself");
     }
 

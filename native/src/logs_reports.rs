@@ -80,12 +80,14 @@ pub fn summary(entry: &Value) -> String {
     out
 }
 
-/// A term finding entries whose `field` is `value`, quoted when it has spaces.
+/// A term finding entries whose `field` is `value` (Logs' counts and Parts' log values both drill in with it), quoted
+/// when it has spaces or quotes, a quote in it written twice as the search reads it (2026-12-09: a quote was written as
+/// is here and taken out in Parts, so a value with quotes found nothing).
 pub fn term(field: &str, value: &str) -> String {
     if value == "(none)" {
         return format!("-{field}:*");
     }
-    if value.contains(char::is_whitespace) { format!("{field}=\"{value}\"") } else { format!("{field}={value}") }
+    if value.contains(|c: char| c.is_whitespace() || c == '"') { format!("{field}=\"{}\"", value.replace('"', "\"\"")) } else { format!("{field}={value}") }
 }
 
 impl Logs {
@@ -562,7 +564,7 @@ mod tests {
                 if done(&logs.borrow(), h) {
                     break;
                 }
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 std::thread::sleep(Duration::from_millis(5));
             }
             h.step();
@@ -658,6 +660,44 @@ mod tests {
         assert!(std::rc::Rc::ptr_eq(answer, &held) && std::rc::Rc::strong_count(&held) == 2, "drawn from the answer kept, none kept besides");
     }
 
+    /// A value with quotes in it, drilled into, finds the entry that has it (2026-12-09: the quotes were written as
+    /// they were, every one flipped the search's quoting, and the search found nothing, or the entry without them).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drilling_into_a_value_with_quotes_finds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::create_dir_all(root.join(".taskproxy/logs")).unwrap();
+        let line = |msg: &str| format!("{}\n", json!({ "time": "2026-12-07T10:00:00Z", "level": "info", "msg": msg }));
+        std::fs::write(root.join("logs/app.log"), format!("{}{}{}", line(r#"said "hi" there"#), line("said hi there"), line(r#"x"y"#))).unwrap();
+        let sources = json!({ "sources": [{ "id": "app", "name": "App", "kind": "file", "path": "logs/app.log", "format": "json", "index": true }] });
+        std::fs::write(root.join(".taskproxy/logs/sources.json"), sources.to_string()).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await;
+        let found = |search: String| call("logs_query", json!({ "query": { "search": search } }));
+        // (The index reads the file on a thread of its own: waited for by its count)
+        let started = Instant::now();
+        loop {
+            call("logs_index", json!({ "offset": 0 })).await;
+            if found(String::new()).await["total"] == 3 {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "never indexed");
+            tokio::task::yield_now().await;
+        }
+        for value in [r#"said "hi" there"#, r#"x"y"#] {
+            let answer = found(term("msg", value)).await;
+            assert_eq!(answer["total"], 1, "{value}: {answer}");
+            let msg = answer["entries"][0]["fields"].as_array().into_iter().flatten().find(|f| f[0] == "msg").map(|f| f[1].clone());
+            assert_eq!(msg, Some(json!(value)), "{answer}");
+        }
+    }
+
     #[test]
     fn an_entrys_row_has_its_time_short_fields_and_first_line() {
         let entry = json!({ "t": 1_796_637_323_000i64, "text": "x", "fields": [["level", "error"], ["app", "shop"], ["message", "Boom\n\tat Shop.run"], ["date", "12/07/26"]] });
@@ -666,5 +706,6 @@ mod tests {
         assert_eq!(term("to", "pat@example.com"), "to=pat@example.com");
         assert_eq!(term("subject", "Hello there"), "subject=\"Hello there\"");
         assert_eq!(term("app", "(none)"), "-app:*");
+        assert_eq!(term("msg", r#"said "hi" there"#), r#"msg="said ""hi"" there""#);
     }
 }

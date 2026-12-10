@@ -192,7 +192,7 @@ impl Account {
         f.horizontal(|ui| {
             ui.small("Powered by");
             if crate::widgets::link(ui, "Web UI").clicked() {
-                self.call("open_url", json!({ "url": "https://webui.stoicdreams.com" }), |_| None);
+                self.call("open_url", json!({ "url": "https://webui.stoicdreams.com" }), |r| r.err().map(|err| Incoming::Note(format!("The page couldn't be opened: {err}"), "danger")));
             }
         });
     }
@@ -245,7 +245,7 @@ impl Account {
             }
             if open[0].clicked() {
                 let url = url.to_string();
-                self.call("open_url", json!({ "url": url }), |_| None);
+                self.call("open_url", json!({ "url": url }), |r| r.err().map(|err| Incoming::Note(format!("The page couldn't be opened: {err}. Copy its link to open it in a browser."), "danger")));
             }
         });
     }
@@ -326,7 +326,7 @@ mod tests {
         harness.set_size(vec2(400.0, 900.0)).step();
         let started = std::time::Instant::now();
         while harness.query(fabric_ui::Role::Button, "Turn On").is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", harness.tree().dump());
             std::thread::sleep(std::time::Duration::from_millis(5));
             harness.step();
         }

@@ -206,6 +206,13 @@ fn longest_first(mut values: Vec<String>) -> Vec<String> {
     values
 }
 
+/// A secret's hint, `abc***xyz`: its first and last three characters, for a value longer than 6 (None for a shorter
+/// one, which each place hides its own way). Every hint shown is made here, so `redact_text` knows its form.
+pub fn secret_hint(value: &str) -> Option<String> {
+    let chars: Vec<char> = value.chars().collect();
+    (chars.len() > 6).then(|| format!("{}***{}", chars[..3].iter().collect::<String>(), chars[chars.len() - 3..].iter().collect::<String>()))
+}
+
 /// Output as a remote device is sent it: each secret value in it replaced by `***`.
 pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
     let mut redacted = text.to_string();
@@ -215,12 +222,10 @@ pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
         }
         // (And its hint, `abc***xyz`, as previews and run details show a secret on this computer: a browser sees
         // none of a secret, not even its ends)
-        let chars: Vec<char> = secret.chars().collect();
-        if chars.len() > 6 {
-            let hint = format!("{}***{}", chars[..3].iter().collect::<String>(), chars[chars.len() - 3..].iter().collect::<String>());
-            if redacted.contains(&hint) {
-                redacted = redacted.replace(&hint, "***");
-            }
+        if let Some(hint) = secret_hint(secret)
+            && redacted.contains(&hint)
+        {
+            redacted = redacted.replace(&hint, "***");
         }
     }
     redacted
@@ -356,6 +361,19 @@ pub(crate) fn redact_strings(value: &mut Value, known: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (2026-12-09) A secret's hint is made in one place, so the hint a page's preview or request shows is the one
+    /// output sent to a remote device has taken out; short values have none.
+    #[test]
+    fn a_secrets_hint_is_the_one_redacted() {
+        assert_eq!(secret_hint("tok_abc789").as_deref(), Some("tok***789"));
+        assert_eq!(secret_hint("héllo wörld").as_deref(), Some("hél***rld"));
+        assert_eq!(secret_hint("abcdef"), None);
+        for value in ["tok_abc789", "héllo wörld"] {
+            let hint = secret_hint(value).unwrap();
+            assert_eq!(redact_text(&format!("Bearer {hint}"), &[value.to_string()]), "Bearer ***");
+        }
+    }
 
     /// The same value known twice (a global variable's and a filled script's) is masked once: equal values of one
     /// length sorted apart weren't taken out.

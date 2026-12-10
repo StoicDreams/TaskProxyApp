@@ -23,6 +23,10 @@ pub(crate) const FRAME_DATA: usize = 16 * 1024 - 1;
 /// The largest message a browser may send, so a browser cannot fill this computer's memory. Messages from this
 /// computer, such as a file's contents, are not limited by this.
 pub(crate) const MAX_BROWSER_MESSAGE: usize = 16 * 1024 * 1024;
+/// The largest message this computer takes from another of the account's computers it connected to: their replies,
+/// such as a remote screen's frame, are often larger than a browser's messages (2026-12-09: a frame of a large
+/// screen passed the browser's limit, which ended the whole connection), but are still limited.
+pub(crate) const MAX_COMPUTER_MESSAGE: usize = 64 * 1024 * 1024;
 
 const MORE: u8 = 0;
 const LAST: u8 = 1;

@@ -135,7 +135,7 @@ pub(crate) fn global_definitions(app: &AppCtx) -> Result<Vec<String>, String> {
 /// know the project changed.
 pub(crate) fn current_project(app: &AppCtx, project: Project) -> Result<ProjectData, String> {
     let current = lock(app.state::<CurrentProject>())?.clone();
-    if current.id.is_empty() || get_hash_code(&project.path.replace('\\', "/")) != current.id {
+    if current.id.is_empty() || crate::services::projects::project_id(&project.path) != current.id {
         return Err(String::from("Open that project on the computer first."));
     }
     Ok(redact_project_data(&current, &global_definitions(app)?))
@@ -490,6 +490,8 @@ mod tests {
             "sync_resolve",
             "sync_link",
             "sync_now",
+            // Trusting a project, as a patch naming the trusted list is refused to a browser.
+            "trust_project",
         ] {
             assert!(desktop_only().contains(&name), "{}", name);
         }

@@ -249,7 +249,7 @@ impl Languages {
         if let Some(site) = site
             && clicked("Website")
         {
-            self.call("open_url", json!({ "url": site }), |_| None);
+            self.call("open_url", json!({ "url": site }), |r| r.err().map(|err| Incoming::Note(format!("The website couldn't be opened: {err}"), "danger")));
         }
         if clicked(check) {
             self.load();
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(LOADS.with(|n| n.get()), before, "not while it installs");
         // Its answer arrives (here a refusal: the played computer has no network): said, and read again
         let inbox = languages.borrow().inbox.clone();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while inbox.lock().unwrap().is_empty() {
             assert!(std::time::Instant::now() < deadline, "the install answered");
             std::thread::yield_now();

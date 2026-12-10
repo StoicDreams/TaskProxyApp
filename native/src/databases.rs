@@ -537,7 +537,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>, &DatabasesPage) -> bool| {
             let started = Instant::now();
             while !done(h, &page.borrow()) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }

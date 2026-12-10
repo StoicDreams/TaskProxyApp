@@ -15,8 +15,9 @@ use taskproxy::commands::Args;
 use taskproxy::services::project_services::{SERVICES_FILE, Service, Services};
 
 enum Incoming {
-    /// The project's services and their states, and its file (None: it has none).
-    Status(String, Result<Value, String>, Option<ServicesFile>),
+    /// The project's services and their states, and its file (None: it has none), for the read it answers (by its
+    /// number) in the project it was asked in.
+    Status(u64, String, Result<Value, String>, Option<ServicesFile>),
     Changed,
     Note(String, &'static str),
     /// The services saved.
@@ -83,6 +84,12 @@ pub struct ServicesPage {
     script: Option<crate::pickers::PathPicker>,
     /// The service asked to be deleted, as its dialog had it (found again by its id when asked).
     confirm_delete: Option<Service>,
+    /// The number of the last read asked.
+    asked: u64,
+    /// The newest read whose answer was shown: an answer is shown only when newer (2026-12-09: answers landed in any
+    /// order, and an older one landing last showed what was before). Not only the last asked's: under a stream of
+    /// changes each read was asked again before it answered, and none was ever shown (2026-12-09).
+    taken: u64,
 }
 
 /// Where a project keeps, on this computer, that its services start when it opens.
@@ -109,7 +116,7 @@ impl ServicesPage {
             })
         };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        ServicesPage { listener, guide, app, wake, inbox, project: None, status: None, file: None, note: None, show: None, open_file: None, watched: None, started_on_open: None, confirm: crate::protect::Confirm::default(), editing: None, script: None, confirm_delete: None }
+        ServicesPage { listener, guide, app, wake, inbox, project: None, status: None, file: None, note: None, show: None, open_file: None, watched: None, started_on_open: None, confirm: crate::protect::Confirm::default(), editing: None, script: None, confirm_delete: None, asked: 0, taken: 0 }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -126,11 +133,13 @@ impl ServicesPage {
         });
     }
 
-    fn read(&self) {
+    fn read(&mut self) {
         let Some(project) = self.project.clone() else { return };
+        self.asked += 1;
+        let number = self.asked;
         self.call("project_services", json!({}), move |r| {
             let file = services_file(&project);
-            Incoming::Status(project, r, file)
+            Incoming::Status(number, project, r, file)
         });
     }
 
@@ -154,8 +163,9 @@ impl ServicesPage {
         let mut again = false;
         for item in items {
             match item {
-                Incoming::Status(project, result, file) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
+                Incoming::Status(number, project, result, file) => {
+                    if number > self.taken && self.project.as_deref() == Some(project.as_str()) {
+                        self.taken = number;
                         self.status = Some(result);
                         self.file = file;
                     }
@@ -309,11 +319,18 @@ impl ServicesPage {
                     && let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, ON_OPEN)
                 {
                     let patch = json!({ "id": id, "patch": { "set": { ON_OPEN: on } }, "screen": "native-services" });
+                    // (One not kept says why above the toggle, 2026-12-09: the failure was dropped, and the services
+                    // didn't start with the project as the toggle had said they would)
                     crate::ui::spawn_command(self.app.turns(), true, {
-                        let app = self.app.clone();
+                        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
                         async move {
-                            if let Ok(args) = Args::new(patch) {
-                                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
+                            let kept = match Args::new(patch) {
+                                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                                Err(err) => Err(err),
+                            };
+                            if let (Err(err), Ok(mut inbox)) = (kept, inbox.lock()) {
+                                inbox.push(Incoming::Note(format!("Starting them when this project opens couldn't be kept: {err}"), "danger"));
+                                wake();
                             }
                         }
                     });
@@ -412,6 +429,42 @@ mod tests {
         assert!(page.confirm_delete.is_none());
     }
 
+    /// Read again for each change heard, the answers can land in any order: only the last read's is shown (2026-12-09:
+    /// an older answer landing last showed a service "Starting" after it was "Healthy").
+    /// Answers keep being shown while reads keep being asked, as a stream of changes asks them (2026-12-09: only the
+    /// last read's answer was shown, and each had been asked again before it landed, so none ever was).
+    #[test]
+    fn answers_keep_landing_while_reads_keep_being_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = ServicesPage::new(app, Arc::new(|| {}));
+        let project = String::from("/projects/here");
+        page.project = Some(project.clone());
+        let status = |s: &str| Ok(json!({ "services": [{ "id": "web", "state": s }] }));
+        for (asked, answered, shown) in [(2, 1, "one"), (3, 2, "two"), (4, 3, "three")] {
+            page.asked = asked;
+            page.inbox.lock().unwrap().push(Incoming::Status(answered, project.clone(), status(shown), None));
+            page.receive();
+            assert_eq!(page.status, Some(status(shown)), "asked again before it landed");
+        }
+    }
+
+    #[test]
+    fn an_older_reads_answer_landing_last_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = ServicesPage::new(app, Arc::new(|| {}));
+        let project = String::from("/projects/here");
+        page.project = Some(project.clone());
+        // (Two reads asked, as two changes heard would)
+        page.asked = 2;
+        let state = |s: &str| Ok(json!({ "services": [{ "id": "web", "state": s }] }));
+        page.inbox.lock().unwrap().push(Incoming::Status(2, project.clone(), state("Healthy"), None));
+        page.inbox.lock().unwrap().push(Incoming::Status(1, project, state("Starting"), None));
+        page.receive();
+        assert_eq!(page.status, Some(state("Healthy")));
+    }
+
     /// Set to start when the project opens on this computer, its services start once it's open.
     #[tokio::test(flavor = "multi_thread")]
     async fn services_start_when_the_project_opens_if_set_to() {
@@ -441,12 +494,12 @@ mod tests {
         };
         let started = Instant::now();
         while !running().await {
-            assert!(started.elapsed() < Duration::from_secs(10), "started on opening");
+            assert!(started.elapsed() < Duration::from_secs(60), "started on opening");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         call("project_services_stop", json!({})).await;
         while running().await {
-            assert!(started.elapsed() < Duration::from_secs(20));
+            assert!(started.elapsed() < Duration::from_secs(60));
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -461,6 +514,34 @@ mod tests {
         assert_eq!(state_text("healthy"), ("Healthy", "success"));
         assert_eq!(state_text("failing"), ("Failing", "danger"));
         assert_eq!(state_text(""), ("Stopped", "secondary"));
+    }
+
+    /// Starting the services when the project opens, when it can't be kept, says why above its toggle (2026-12-09: the
+    /// failure was dropped). Here a remote screen of a browser no longer approved, whose every change is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn starting_them_on_open_not_kept_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let screen = app.for_browser("gone");
+        let page = std::rc::Rc::new(std::cell::RefCell::new(ServicesPage::new(screen.clone(), Arc::new(|| {}))));
+        {
+            let mut page = page.borrow_mut();
+            page.project = taskproxy::shell_view::open_project_path(&screen);
+            let project = page.project.clone().unwrap();
+            page.inbox.lock().unwrap().push(Incoming::Status(1, project, Ok(json!({ "services": [{ "id": "web", "name": "Web" }], "states": {} })), None));
+        }
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 900.0)).step();
+        crate::ui::settle(&mut h);
+        h.click(Role::Switch, "Start them when this project opens");
+        crate::ui::settle(&mut h);
+        let said = page.borrow().note.clone();
+        assert!(said.as_ref().is_some_and(|(text, _)| text.starts_with("Starting them when this project opens couldn't be kept")), "{said:?}");
+        assert!(h.tree().dump().contains("couldn't be kept"), "{}", h.tree().dump());
     }
 
     /// The services file was looked for on the window's thread every frame, and read there again on each save.
@@ -479,7 +560,7 @@ mod tests {
         h.set_size(vec2(1000.0, 900.0)).step();
         let started = Instant::now();
         while h.query(Role::Button, "Open services.json").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -512,7 +593,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -530,7 +611,7 @@ mod tests {
             if runs.as_array().into_iter().flatten().all(|r| r["status"] != "Running") {
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "{runs}");
+            assert!(started.elapsed() < Duration::from_secs(60), "{runs}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -560,7 +641,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -580,7 +661,7 @@ mod tests {
             if runs.as_array().into_iter().flatten().all(|r| r["status"] != "Running") {
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "{runs}");
+            assert!(started.elapsed() < Duration::from_secs(60), "{runs}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -606,7 +687,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }

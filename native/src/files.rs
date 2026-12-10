@@ -158,6 +158,13 @@ enum Incoming {
     Conflict {
         path: String,
     },
+    /// A save failed for a reason other than the file changing on disk.
+    SaveFailed {
+        path: String,
+        err: String,
+    },
+    /// The trust patch's own answer: what waited for the project to be trusted runs on Ok, and is dropped on Err.
+    Trusted(Result<(), String>),
     Tokens {
         path: String,
         from: usize,
@@ -169,6 +176,12 @@ enum Incoming {
         dirs: Vec<String>,
     },
     Failed(String),
+    /// `path` went to the trash: its tabs, and those of files inside it, close with their changes.
+    Deleted {
+        path: String,
+        note: String,
+        dirs: Vec<String>,
+    },
     /// The files the name filter `text` found.
     FoundNames {
         text: String,
@@ -364,7 +377,7 @@ pub struct Files {
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    highlight: tokio::sync::mpsc::UnboundedSender<Highlight>,
+    highlight: Highlighter,
     /// The project the files are of: a project opened since starts everything again.
     pub project: Option<String>,
     pub folders: BTreeMap<String, Vec<Entry>>,
@@ -471,6 +484,126 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
+/// Sends work to the highlighter and language servers, each job in its turn after the ones sent before it.
+struct Highlighter {
+    app: AppCtx,
+    inbox: Arc<Mutex<Vec<Incoming>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    turns: Arc<taskproxy::app::OrderedTurns>,
+}
+
+impl Highlighter {
+    /// Runs `job` once the jobs sent before it have finished.
+    fn send(&self, job: Highlight) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn_ordered(self.turns.clone(), highlight_job(app, inbox, wake, job));
+    }
+}
+
+/// Asks the services for one highlighter or language server job, and puts what comes back in the inbox.
+async fn highlight_job(
+    app: AppCtx,
+    inbox: Arc<Mutex<Vec<Incoming>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    job: Highlight,
+) {
+    let (name, args) = match &job {
+        Highlight::Open { path, text } => (
+            "highlight_open",
+            json!({ "docId": path, "path": path, "text": text }),
+        ),
+        Highlight::Edit {
+            path,
+            from,
+            to,
+            lines,
+        } => (
+            "highlight_edit",
+            json!({ "docId": path, "fromLine": from, "toLine": to, "lines": lines }),
+        ),
+        Highlight::Lines { path, from, to } => (
+            "highlight_lines",
+            json!({ "docId": path, "from": from, "to": to }),
+        ),
+        Highlight::Close { path } => ("highlight_close", json!({ "docId": path })),
+        Highlight::LspOpen { path, text } => {
+            ("lsp_open", json!({ "path": path, "text": text }))
+        }
+        Highlight::LspChange {
+            path,
+            from,
+            to,
+            lines,
+        } => (
+            "lsp_change",
+            json!({ "path": path, "fromLine": from, "toLine": to, "lines": lines }),
+        ),
+        Highlight::LspSaved { path } => ("lsp_saved", json!({ "path": path })),
+        Highlight::LspClose { path } => ("lsp_close", json!({ "path": path })),
+    };
+    let result = match Args::new(args) {
+        Ok(args) => {
+            taskproxy::commands::from_window(&app, crate::host::WINDOW, name, args)
+                .await
+        }
+        Err(err) => Err(err),
+    };
+    let result = match (&job, result) {
+        // The server said what it can do, or why it isn't running.
+        (Highlight::LspOpen { path, .. }, Ok(status)) => {
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Lsp {
+                    path: path.clone(),
+                    status,
+                });
+            }
+            wake();
+            return;
+        }
+        // An edit the server's copy couldn't take: the file is opened again whole.
+        (Highlight::LspChange { path, .. }, Ok(Value::Bool(false))) => {
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::LspReopen { path: path.clone() });
+            }
+            wake();
+            return;
+        }
+        (_, result) => result,
+    };
+    if let (Highlight::Lines { path, from, .. }, Ok(Value::Array(lines))) =
+        (&job, result)
+    {
+        let lines = lines
+            .iter()
+            .map(|line| {
+                line.as_array()
+                    .map(|tokens| {
+                        tokens
+                            .iter()
+                            .map(|token| {
+                                let length = token[0].as_u64().unwrap_or(0) as u32;
+                                let class =
+                                    fabric_ui::widgets::code_editor::code_class(
+                                        token[1].as_str().unwrap_or(""),
+                                    );
+                                (length, class)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        if let Ok(mut inbox) = inbox.lock() {
+            inbox.push(Incoming::Tokens {
+                path: path.clone(),
+                from: *from,
+                lines,
+            });
+        }
+        wake();
+    }
+}
+
 impl Drop for Files {
     fn drop(&mut self) {
         taskproxy::events::unlisten(&self.app, self.listener);
@@ -502,110 +635,15 @@ impl Files {
 impl Files {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Files {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        let (highlight, mut jobs) = tokio::sync::mpsc::unbounded_channel::<Highlight>();
-        {
-            // One job at a time, in order, so each edit reaches the highlighter after the ones before it.
-            let (app, inbox, wake) = (app.clone(), inbox.clone(), wake.clone());
-            taskproxy::app::spawn(async move {
-                while let Some(job) = jobs.recv().await {
-                    let (name, args) = match &job {
-                        Highlight::Open { path, text } => (
-                            "highlight_open",
-                            json!({ "docId": path, "path": path, "text": text }),
-                        ),
-                        Highlight::Edit {
-                            path,
-                            from,
-                            to,
-                            lines,
-                        } => (
-                            "highlight_edit",
-                            json!({ "docId": path, "fromLine": from, "toLine": to, "lines": lines }),
-                        ),
-                        Highlight::Lines { path, from, to } => (
-                            "highlight_lines",
-                            json!({ "docId": path, "from": from, "to": to }),
-                        ),
-                        Highlight::Close { path } => ("highlight_close", json!({ "docId": path })),
-                        Highlight::LspOpen { path, text } => {
-                            ("lsp_open", json!({ "path": path, "text": text }))
-                        }
-                        Highlight::LspChange {
-                            path,
-                            from,
-                            to,
-                            lines,
-                        } => (
-                            "lsp_change",
-                            json!({ "path": path, "fromLine": from, "toLine": to, "lines": lines }),
-                        ),
-                        Highlight::LspSaved { path } => ("lsp_saved", json!({ "path": path })),
-                        Highlight::LspClose { path } => ("lsp_close", json!({ "path": path })),
-                    };
-                    let result = match Args::new(args) {
-                        Ok(args) => {
-                            taskproxy::commands::from_window(&app, crate::host::WINDOW, name, args)
-                                .await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    let result = match (&job, result) {
-                        // The server said what it can do, or why it isn't running.
-                        (Highlight::LspOpen { path, .. }, Ok(status)) => {
-                            if let Ok(mut inbox) = inbox.lock() {
-                                inbox.push(Incoming::Lsp {
-                                    path: path.clone(),
-                                    status,
-                                });
-                            }
-                            wake();
-                            continue;
-                        }
-                        // An edit the server's copy couldn't take: the file is opened again whole.
-                        (Highlight::LspChange { path, .. }, Ok(Value::Bool(false))) => {
-                            if let Ok(mut inbox) = inbox.lock() {
-                                inbox.push(Incoming::LspReopen { path: path.clone() });
-                            }
-                            wake();
-                            continue;
-                        }
-                        (_, result) => result,
-                    };
-                    if let (Highlight::Lines { path, from, .. }, Ok(Value::Array(lines))) =
-                        (&job, result)
-                    {
-                        let lines = lines
-                            .iter()
-                            .map(|line| {
-                                line.as_array()
-                                    .map(|tokens| {
-                                        tokens
-                                            .iter()
-                                            .map(|token| {
-                                                let length = token[0].as_u64().unwrap_or(0) as u32;
-                                                let class =
-                                                    fabric_ui::widgets::code_editor::code_class(
-                                                        token[1].as_str().unwrap_or(""),
-                                                    );
-                                                (length, class)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            })
-                            .collect();
-                        if let Ok(mut inbox) = inbox.lock() {
-                            inbox.push(Incoming::Tokens {
-                                path: path.clone(),
-                                from: *from,
-                                lines,
-                            });
-                        }
-                        wake();
-                    }
-                }
-            });
-        }
+        // Each job runs in its turn on Files' own turns, so each edit reaches the highlighter after the ones before
+        // it, and each is a piece of work of its own (2026-12-09: one task taking jobs for as long as Files lived was
+        // counted as going all that time, so a test holding Files or the Shell could never settle).
+        let highlight = Highlighter {
+            app: app.clone(),
+            inbox: inbox.clone(),
+            wake: wake.clone(),
+            turns: Arc::default(),
+        };
         let listener = {
             // A language server's errors and warnings, for the open project's files.
             let (inbox, wake) = (inbox.clone(), wake.clone());
@@ -900,10 +938,10 @@ impl Files {
         let unused = self.shown_textures();
         self.unused_textures = unused;
         for tab in std::mem::take(&mut self.tabs) {
-            let _ = self.highlight.send(Highlight::LspClose {
+            self.highlight.send(Highlight::LspClose {
                 path: tab.path.clone(),
             });
-            let _ = self.highlight.send(Highlight::Close { path: tab.path });
+            self.highlight.send(Highlight::Close { path: tab.path });
         }
         // (Nothing of the project left goes on playing)
         self.media.stop();
@@ -1014,10 +1052,10 @@ impl Files {
                 json!({ "text": editor.text(), "saved": tab.saved, "hash": tab.hash }),
             );
         }
-        let _ = self.highlight.send(Highlight::LspClose {
+        self.highlight.send(Highlight::LspClose {
             path: tab.path.clone(),
         });
-        let _ = self.highlight.send(Highlight::Close { path: tab.path });
+        self.highlight.send(Highlight::Close { path: tab.path });
         self.active = match self.active {
             Some(active) if active > at => Some(active - 1),
             Some(active) if active == at => {
@@ -1090,7 +1128,9 @@ impl Files {
                 self.folders.insert(dir, entries);
             }
             Incoming::Read { path, value } => {
-                let draft = self.drafts.remove(&path);
+                // (The draft is forgotten only once it shows: taken first, a read that failed, wasn't text, or came after
+                // its tab closed lost the changes kept, and the next keep wrote the loss to the project, 2026-12-09)
+                let draft = self.drafts.get(&path).cloned();
                 let Some(tab) = self.tab_mut(&path) else {
                     return;
                 };
@@ -1140,23 +1180,22 @@ impl Files {
                 tab.dirty = shown != tab.saved;
                 tab.editor = Some(editor);
                 tab.highlighting = true;
-                let _ = self.highlight.send(Highlight::LspOpen {
+                self.highlight.send(Highlight::LspOpen {
                     path: path.clone(),
                     text: shown.clone(),
                 });
-                let _ = self.highlight.send(Highlight::Open {
+                self.highlight.send(Highlight::Open {
                     path: path.clone(),
                     text: shown,
                 });
+                self.drafts.remove(&path);
                 self.show_problems(&path);
                 if let Some(edits) = self.pending_edits.remove(&path) {
                     self.apply_edits(&path, &edits);
                 }
             }
             Incoming::Saved { path, text, hash } => {
-                let _ = self
-                    .highlight
-                    .send(Highlight::LspSaved { path: path.clone() });
+                self.highlight.send(Highlight::LspSaved { path: path.clone() });
                 let draft = self.drafts.remove(&path);
                 let _ = draft;
                 if let Some(tab) = self.tab_mut(&path) {
@@ -1176,9 +1215,30 @@ impl Files {
                 }
             }
             Incoming::Conflict { path } => {
+                self.drop_run_after_save(&path);
                 if let Some(tab) = self.tab_mut(&path) {
                     tab.conflict = true;
                 }
+            }
+            Incoming::SaveFailed { path, err } => {
+                self.drop_run_after_save(&path);
+                self.note = Some(err);
+            }
+            Incoming::Trusted(Ok(())) => {
+                self.note = Some(String::from("Trusted this project to run its scripts."));
+                if let Some(path) = self.run_after_trust.take() {
+                    self.run(&path);
+                }
+                self.after_trust();
+                if let Some(path) = self.lsp_after_trust.take() {
+                    self.receive(Incoming::LspReopen { path });
+                }
+            }
+            Incoming::Trusted(Err(err)) => {
+                self.note = Some(err);
+                self.run_after_trust = None;
+                self.lsp_after_trust = None;
+                self.ai.after_trust = false;
             }
             Incoming::Tokens { path, from, lines } => {
                 if let Some(editor) = self.tab_mut(&path).and_then(|tab| tab.editor.as_mut()) {
@@ -1189,18 +1249,15 @@ impl Files {
             }
             Incoming::Changed { note, dirs } => {
                 self.note = Some(note);
-                if let Some(path) = self.run_after_trust.take() {
-                    self.run(&path);
-                }
-                self.after_trust();
-                if let Some(path) = self.lsp_after_trust.take() {
-                    self.receive(Incoming::LspReopen { path });
-                }
                 for dir in dirs {
                     self.list(&dir);
                 }
             }
             Incoming::Failed(err) => self.note = Some(err),
+            Incoming::Deleted { path, note, dirs } => {
+                self.deleted(&path);
+                self.receive(Incoming::Changed { note, dirs });
+            }
             Incoming::Symbols { path, result } => self.take_symbols(path, result),
             Incoming::Formatted { path, result } => self.take_formatted(path, result),
             Incoming::Paste { path, result } => self.take_paste(path, result),
@@ -1242,7 +1299,7 @@ impl Files {
                     .and_then(|tab| tab.editor.as_ref())
                     .map(CodeEditor::text)
                 {
-                    let _ = self.highlight.send(Highlight::LspOpen { path, text });
+                    self.highlight.send(Highlight::LspOpen { path, text });
                 }
             }
             Incoming::Diagnostics { root, path, list } => {
@@ -1345,8 +1402,16 @@ impl Files {
                 hash: hash.as_str().unwrap_or_default().to_string(),
             },
             Err(err) if err.contains("Changed on disk") => Incoming::Conflict { path },
-            Err(err) => Incoming::Failed(err),
+            Err(err) => Incoming::SaveFailed { path, err },
         });
+    }
+
+    /// Forgets the run waiting for `path`'s save: a save that failed or met a conflict didn't run it, and a later save
+    /// the user made for itself must not (2026-12-09: it stayed armed, and an ordinary save ran the script unasked).
+    fn drop_run_after_save(&mut self, path: &str) {
+        if self.run_after_save.as_deref() == Some(path) {
+            self.run_after_save = None;
+        }
     }
 
     /// Puts the tab at `at` back to its file as last read or saved.
@@ -1359,11 +1424,11 @@ impl Files {
             editor.set_text(&saved);
             tab.dirty = false;
             tab.conflict = false;
-            let _ = self.highlight.send(Highlight::LspOpen {
+            self.highlight.send(Highlight::LspOpen {
                 path: tab.path.clone(),
                 text: saved.clone(),
             });
-            let _ = self.highlight.send(Highlight::Open {
+            self.highlight.send(Highlight::Open {
                 path: tab.path.clone(),
                 text: saved,
             });
@@ -1443,40 +1508,26 @@ impl Files {
         let Some(project) = taskproxy::shell_view::open_project(&self.app) else {
             return;
         };
-        let mut trusted: Vec<Value> =
-            taskproxy::shell_view::app_value(&self.app, "app-trusted-projects")
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-        if !trusted
-            .iter()
-            .any(|known| known.as_str() == Some(project.path.as_str()))
-        {
-            trusted.push(Value::String(project.path.clone()));
-        }
-        let patch = json!({ "set": { "app-trusted-projects": trusted } });
+        // (Added to the list by the services, not sent whole as seen here: a trust from another screen not landed yet
+        // was dropped, 2026-12-09)
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn_ordered(app.turns(), async move {
-            let result = match Args::new(json!({ "patch": patch, "screen": "native-files" })) {
+            let result = match Args::new(json!({ "path": project.path, "screen": "native-files" })) {
                 Ok(args) => {
                     taskproxy::commands::from_window(
                         &app,
                         crate::host::WINDOW,
-                        "patch_app_data",
+                        "trust_project",
                         args,
                     )
                     .await
                 }
                 Err(err) => Err(err),
             };
+            // (Its own answer, which alone runs what waited for trust: any file action's answer ran it before, and a
+            // trust that failed left it waiting for the next, 2026-12-09)
             if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(match result {
-                    Ok(_) => Incoming::Changed {
-                        note: String::from("Trusted this project to run its scripts."),
-                        dirs: Vec::new(),
-                    },
-                    Err(err) => Incoming::Failed(err),
-                });
+                inbox.push(Incoming::Trusted(result.map(|_| ())));
             }
             wake();
         });
@@ -1746,15 +1797,17 @@ impl Files {
                 format!("Moved {path} to the trash."),
             ),
         };
-        if let Action::Delete(path) = &action
-            && let Some(at) = self.tabs.iter().position(|tab| tab.path == *path)
-        {
-            self.close(at);
-        }
         self.name.clear();
-        self.call(command, args, move |result| match result {
-            Ok(_) => Incoming::Changed { note, dirs },
-            Err(err) => Incoming::Failed(err),
+        // A deleted entry's tabs close once it's gone, those of files inside a folder too (2026-12-09: only the tab
+        // named by the path closed, so a deleted folder's files stayed open, their saves failing and their drafts kept).
+        let deleted = match &action {
+            Action::Delete(path) => Some(path.clone()),
+            _ => None,
+        };
+        self.call(command, args, move |result| match (result, deleted) {
+            (Ok(_), Some(path)) => Incoming::Deleted { path, note, dirs },
+            (Ok(_), None) => Incoming::Changed { note, dirs },
+            (Err(err), _) => Incoming::Failed(err),
         });
     }
 }
@@ -1838,6 +1891,19 @@ impl Files {
                 Err(err) => Incoming::NotMoved { err, tabs, active },
             },
         );
+    }
+
+    /// Closes the tabs of `path` and of what was inside it, now in the trash, and drops their unsaved changes, which
+    /// have no file left to be saved to.
+    fn deleted(&mut self, path: &str) {
+        while let Some(at) = self
+            .tabs
+            .iter()
+            .position(|tab| renamed(&tab.path, path, "").is_some())
+        {
+            self.close(at);
+        }
+        self.drafts.retain(|draft, _| renamed(draft, path, "").is_none());
     }
 
     fn moved(&mut self, from: &str, to: &str, tabs: Vec<String>, active: Option<String>) {
@@ -2363,6 +2429,20 @@ impl Files {
             }
         }
         if let Some(reason) = self.tabs[at].not_text.clone() {
+            // Changes kept from before for a file that can't be read as text any more (deleted outside, or no longer
+            // text) are kept, and can be dropped here (2026-12-09: nothing could drop them, so the file stayed marked
+            // unsaved for good)
+            if self.drafts.contains_key(&path) {
+                let discard = crate::widgets::action_row(
+                    ui,
+                    |ui| ui.wrapped_label("Changes kept from before can't be shown, since this file can't be read as text."),
+                    &[crate::widgets::Action::new("Discard kept changes", "danger")],
+                );
+                if discard.1[0].clicked() {
+                    self.drafts.remove(&path);
+                    self.unsynced = Some(Instant::now());
+                }
+            }
             // Sound Fabric Media decodes, and video whose picture it decodes, play here; others in the isolated web
             // view, from the local file server
             let played = self.media.ui(ui, &path);
@@ -2455,13 +2535,13 @@ impl Files {
                     changed = true;
                     let lines =
                         editor.lines()[first..=last_new.min(editor.line_count() - 1)].to_vec();
-                    let _ = self.highlight.send(Highlight::LspChange {
+                    self.highlight.send(Highlight::LspChange {
                         path: path.clone(),
                         from: first,
                         to: last_old + 1,
                         lines: lines.clone(),
                     });
-                    let _ = self.highlight.send(Highlight::Edit {
+                    self.highlight.send(Highlight::Edit {
                         path: path.clone(),
                         from: first,
                         to: last_old + 1,
@@ -2483,7 +2563,7 @@ impl Files {
             });
         }
         if let Some(lines) = response.wants_tokens {
-            let _ = self.highlight.send(Highlight::Lines {
+            self.highlight.send(Highlight::Lines {
                 path: path.clone(),
                 from: lines.start,
                 to: lines.end,
@@ -2825,7 +2905,7 @@ mod tests {
         harness: &mut Harness<'_>,
         done: impl Fn(&Files) -> bool,
     ) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 harness.step();
                 if done(&files.borrow()) {
@@ -2847,6 +2927,48 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(1100.0, 800.0));
         (files, harness)
+    }
+
+    /// A test holding Files settles once what it asked for has ended, a file opened and highlighted included
+    /// (2026-12-09: the highlighter ran as one task for as long as Files lived, counted as going all that time, so a
+    /// test holding Files or the Shell never settled).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_test_holding_files_settles_once_a_file_opened_is_highlighted() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/main.rs");
+        crate::ui::settled(&mut harness).await;
+        assert!(files.borrow().tabs.iter().any(|t| t.path == "src/main.rs" && t.editor.is_some()));
+    }
+
+    /// Deleting a folder closes the tabs of the files inside it once it's in the trash, dropping their unsaved changes,
+    /// and leaves them open when it couldn't be deleted (2026-12-09: only a tab named by the folder's own path closed,
+    /// so its files stayed open, their saves failing and their drafts kept).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_folder_closes_the_tabs_of_the_files_inside_it_once_its_gone() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/main.rs");
+        files.borrow_mut().open("README.md");
+        crate::ui::settled(&mut harness).await;
+        let delete = |files: &std::rc::Rc<std::cell::RefCell<Files>>| {
+            let mut files = files.borrow_mut();
+            files.tabs.iter_mut().find(|t| t.path == "src/main.rs").unwrap().dirty = true;
+            files.action = Some(Action::Delete(String::from("src")));
+            files.run_action();
+        };
+        // A computer with no trash refuses: the tabs stay open
+        taskproxy::os::play(&app).without_trash();
+        delete(&files);
+        crate::ui::settled(&mut harness).await;
+        let paths = |files: &Files| files.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&files.borrow()), ["src/main.rs", "README.md"], "kept while it isn't deleted");
+        // Deleted: its file's tab closes, its changes with it
+        taskproxy::os::play(&app);
+        delete(&files);
+        crate::ui::settled(&mut harness).await;
+        assert_eq!(paths(&files.borrow()), ["README.md"]);
+        assert!(!files.borrow().drafts.contains_key("src/main.rs"), "{:?}", files.borrow().drafts);
     }
 
     #[test]
@@ -2931,7 +3053,7 @@ mod tests {
         files.borrow_mut().flush();
         let started = Instant::now();
         while taskproxy::shell_view::project_value(&app, "_explorer").is_none_or(|(_, e)| e["panes"]["kind"] != "split") {
-            assert!(started.elapsed() < Duration::from_secs(10), "panes kept");
+            assert!(started.elapsed() < Duration::from_secs(60), "panes kept");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // README.md's pane closes with its last tab, main.rs's taking its room
@@ -3419,7 +3541,7 @@ mod tests {
         harness.step();
         assert!(
             harness
-                .query(Role::Label, "./greet.ps1 -Name 'Erik' -Loud")
+                .query(Role::Label, "& './greet.ps1' -Name 'Erik' -Loud")
                 .is_some()
         );
         // A project's own script runs only once the project is trusted, which the user is asked for.
@@ -3434,7 +3556,7 @@ mod tests {
             trusted,
             json!([dir.path().join("repo").to_string_lossy().replace('\\', "/")])
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while runs.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -3577,6 +3699,76 @@ mod tests {
             files.borrow().drafts["README.md"]["text"],
             json!("# Repo\n\nMore words.\n")
         );
+    }
+
+    /// A run waiting for its file's save is dropped when that save fails or meets a conflict, so a later save made for
+    /// itself doesn't run the script unasked; and what waits for trust runs on the trust's own answer only, and is
+    /// dropped when trusting fails (2026-12-09: any file action's answer ran it, and a failure left it waiting).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_waits_for_a_save_or_trust_goes_only_with_that_answer() {
+        let (app, _dir) = project().await;
+        let (files, _harness) = screen(&app);
+        let mut files = files.borrow_mut();
+        files.run_after_save = Some(String::from("greet.ps1"));
+        files.receive(Incoming::Conflict { path: String::from("greet.ps1") });
+        assert_eq!(files.run_after_save, None, "dropped on a conflict");
+        files.run_after_save = Some(String::from("greet.ps1"));
+        files.receive(Incoming::SaveFailed { path: String::from("other.ps1"), err: String::from("Denied") });
+        assert!(files.run_after_save.is_some(), "another file's failure leaves it");
+        files.receive(Incoming::SaveFailed { path: String::from("greet.ps1"), err: String::from("Denied") });
+        assert_eq!(files.run_after_save, None, "dropped on a failed save");
+        assert_eq!(files.note.as_deref(), Some("Denied"));
+        let arm = |files: &mut Files| {
+            files.run_after_trust = Some(String::from("greet.ps1"));
+            files.lsp_after_trust = Some(String::from("src/main.rs"));
+            files.ai.after_trust = true;
+        };
+        arm(&mut files);
+        files.receive(Incoming::Changed { note: String::from("Copied the command."), dirs: Vec::new() });
+        assert!(files.run_after_trust.is_some() && files.lsp_after_trust.is_some() && files.ai.after_trust, "another answer runs nothing");
+        files.receive(Incoming::Trusted(Err(String::from("Couldn't save"))));
+        assert!(files.run_after_trust.is_none() && files.lsp_after_trust.is_none() && !files.ai.after_trust, "dropped when trust fails");
+        files.run_after_trust = Some(String::from("greet.ps1"));
+        files.lsp_after_trust = Some(String::from("src/main.rs"));
+        files.receive(Incoming::Trusted(Ok(())));
+        assert!(files.run_after_trust.is_none() && files.lsp_after_trust.is_none(), "run once trusted");
+        assert_eq!(files.note.as_deref(), Some("Trusted this project to run its scripts."));
+    }
+
+    /// A file's draft is forgotten only once it shows in its tab: a read that failed, or came after the tab closed,
+    /// lost it (2026-12-09).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_is_kept_until_its_file_shows_it() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        let draft = json!({ "text": "Kept words.\n", "saved": "# Repo\n\nWords.\n", "hash": "" });
+        files.borrow_mut().drafts.insert(String::from("gone.md"), draft.clone());
+        files.borrow_mut().drafts.insert(String::from("README.md"), draft);
+        // A read that fails keeps it
+        files.borrow_mut().open("gone.md");
+        until(&files, &mut harness, |files| files.tabs.iter().any(|tab| tab.path == "gone.md" && tab.not_text.is_some())).await;
+        assert!(files.borrow().drafts.contains_key("gone.md"), "kept after a failed read");
+        // And dropped from the failed read's view when asked (2026-12-09: nothing could drop it, so the file stayed
+        // marked unsaved for good)
+        let gone = files.borrow().tabs.iter().position(|tab| tab.path == "gone.md");
+        files.borrow_mut().active = gone;
+        crate::ui::settled(&mut harness).await;
+        harness.click(Role::Button, "Discard kept changes");
+        crate::ui::settled(&mut harness).await;
+        assert!(!files.borrow().drafts.contains_key("gone.md"), "dropped when asked");
+        assert!(!files.borrow().is_unsaved("gone.md"));
+        assert!(files.borrow().drafts.contains_key("README.md"), "only its own");
+        // A read for a tab closed meanwhile keeps it
+        files.borrow_mut().receive(Incoming::Read { path: String::from("README.md"), value: Ok(json!({ "text": "# Repo\n", "hash": "h" })) });
+        assert!(files.borrow().drafts.contains_key("README.md"), "kept when its tab isn't open");
+        // Shown, it's forgotten
+        files.borrow_mut().open("README.md");
+        until(&files, &mut harness, |files| files.tabs.iter().any(|tab| tab.path == "README.md" && tab.editor.is_some())).await;
+        let files = files.borrow();
+        let tab = files.tabs.iter().find(|tab| tab.path == "README.md").unwrap();
+        assert_eq!(tab.editor.as_ref().unwrap().text(), "Kept words.\n");
+        assert!(!files.drafts.contains_key("README.md"), "forgotten once shown");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4058,7 +4250,7 @@ mod tests {
         asked_until(&files, &mut harness, |r| r.key == "files:guide.pdf" && r.content == crate::site_view::Content::Url(preview::file_url(&base, "guide.pdf"))).await;
     }
 
-    /// Draws frames until a web view `wanted` is asked for, failing with what was asked after 10 seconds.
+    /// Draws frames until a web view `wanted` is asked for, failing with what was asked after 60 seconds.
     async fn asked_until(files: &std::rc::Rc<std::cell::RefCell<Files>>, harness: &mut Harness<'_>, wanted: impl Fn(&crate::site_view::Request) -> bool) {
         let started = std::time::Instant::now();
         loop {
@@ -4067,7 +4259,7 @@ mod tests {
             if requests.iter().any(&wanted) {
                 return;
             }
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{requests:?}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{requests:?}");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }

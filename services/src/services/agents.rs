@@ -79,7 +79,7 @@ pub struct Memory {
 /// project's folder, encrypted as the app's other data is. `.json` is where it was kept before, unencrypted: read once
 /// when there's no encrypted one yet, and removed when the encrypted one is written.
 fn memory_file(app: &AppCtx, root: &Path) -> Result<std::path::PathBuf, String> {
-    Ok(app.data_dir()?.join("agent-memory").join(format!("{}.enc", crate::common::get_hash_code(&root.to_string_lossy().replace('\\', "/")))))
+    Ok(app.data_dir()?.join("agent-memory").join(format!("{}.enc", crate::services::projects::project_id(&root.to_string_lossy()))))
 }
 
 /// One write of a memory at a time: each reads the notes, changes them and writes them back, so two at once lost one.
@@ -443,6 +443,8 @@ pub fn commit_worktree(worktree: &Path, message: &str) -> Result<Option<String>,
 async fn coding_job(app: &AppCtx, root: &Path, agent: &Agent, id: &str, why: &str) -> Result<String, String> {
     let command = coder_command(&agent.coder).ok_or_else(|| format!("{} isn't a coding agent Task Proxy runs: claude-code or codex.", agent.coder))?;
     let branch = coding_branch(&agent.id, id);
+    // (Where it runs found before anything is made, so failing here leaves no worktree or branch behind)
+    let target = super::runs::run_target(app.state(), app.state(), None)?;
     let worktree = app.data_dir()?.join("agent-worktrees").join(id.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
     let name = branch.replace('/', "-");
     {
@@ -465,9 +467,26 @@ async fn coding_job(app: &AppCtx, root: &Path, agent: &Agent, id: &str, why: &st
     update(app, id, |job| job.steps.push(JobStep { kind: String::from("tool"), text: format!("{} works on the branch {branch}.", agent.name) }));
     let task = if why.is_empty() { agent.instructions.clone() } else { format!("{}\n\nThis job was started by {why}.", agent.instructions) };
     let terminal = format!("Agent: {}", agent.name.trim());
-    let target = super::runs::run_target(app.state(), app.state(), None)?;
     let request = super::runs::RunRequest { terminal_id: terminal.clone(), script_content: coding_script(&worktree, &task, command), args: Vec::new(), in_separate_window: false, is_page_script: true, display_script: None, cols: None, rows: None, content_only: true };
-    let ran = super::runs::run_and_wait(app, &target, &request).await;
+    // Only the run is timed, and on running out of time it's stopped and waited for, then what it changed is committed
+    // and the worktree let go as for any end (2026-12-09: the whole job was timed, so running out dropped it mid run,
+    // leaving its worktree, its registration and the coding agent itself running in Terminals).
+    let running = super::runs::run_and_wait(app, &target, &request);
+    tokio::pin!(running);
+    let (ran, timed_out) = match tokio::time::timeout(coding_time_limit(app), &mut running).await {
+        Ok(ran) => (ran, false),
+        Err(_) => match stop_coding_run(app, &target.project_id, &terminal) {
+            Ok(()) => (running.await, true),
+            // Still running in its worktree, which is kept, and its registration, rather than committed and removed
+            // under it (2026-12-09: a failed stop went on to remove the worktree the coding agent was working in).
+            Err(err) => {
+                return Err(format!(
+                    "It ran out of time, and its run couldn't be stopped ({err}): it's still going in Terminals ({terminal}), working in {} on the branch {branch}.",
+                    worktree.display()
+                ));
+            }
+        },
+    };
     // (Whatever it changed committed on its branch, and the worktree let go: the branch stays, to review)
     let summary = agent.instructions.lines().next().unwrap_or_default().chars().take(60).collect::<String>();
     let message = format!("{}: {summary}", agent.name.trim());
@@ -487,6 +506,12 @@ async fn coding_job(app: &AppCtx, root: &Path, agent: &Agent, id: &str, why: &st
         .await
         .map_err(|e| e.to_string())?
     };
+    if timed_out {
+        return Err(match committed {
+            Ok(Some(commit)) => format!("It ran out of time. {}'s changes so far are on the branch {branch} (commit {}), to review in the Git Controller.", agent.name, &commit[..7]),
+            _ => String::from("It ran out of time."),
+        });
+    }
     let run = ran?;
     match (run.exit_code, committed?) {
         (_, Some(commit)) => Ok(format!("{}'s changes are on the branch {branch} (commit {}), to review in the Git Controller.", agent.name, &commit[..7])),
@@ -532,6 +557,31 @@ pub struct AgentJobs {
     stopped: Mutex<Vec<String>>,
     /// Today's tokens across every job: the day (UTC, `2026-12-08`) and the count.
     today: Mutex<(String, u64)>,
+    /// A test's own time limit for a coding agent's run, in place of `CODING_TIME_LIMIT`.
+    #[cfg(test)]
+    coding_limit: Mutex<Option<std::time::Duration>>,
+    /// Why a test's coding agent's run couldn't be stopped, in place of stopping it.
+    #[cfg(test)]
+    coding_stop_fails: Mutex<Option<String>>,
+}
+
+/// Stops a coding agent's run in Terminals (as `runs::stop`), or says why it couldn't.
+fn stop_coding_run(app: &AppCtx, project_id: &str, terminal: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(err) = jobs(app).coding_stop_fails.lock().ok().and_then(|e| e.clone()) {
+        return Err(err);
+    }
+    super::runs::stop(app, app.state(), app.state(), project_id, terminal)
+}
+
+/// The most a coding agent's run may take in this app.
+fn coding_time_limit(app: &AppCtx) -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(limit) = jobs(app).coding_limit.lock().ok().and_then(|l| *l) {
+        return limit;
+    }
+    let _ = app;
+    CODING_TIME_LIMIT
 }
 
 /// Counts `tokens` to today, refusing when it would pass `limit` (0: none).
@@ -882,7 +932,8 @@ pub fn agent_run_for(app: AppCtx, id: String, asker: Asker, why: String) -> Resu
         let result = if agent.coder.is_empty() {
             tokio::time::timeout(TIME_LIMIT, work(&app, &root, &agent, &id, asker)).await
         } else {
-            tokio::time::timeout(CODING_TIME_LIMIT, coding_job(&app, &root, &agent, &id, &why)).await
+            // (Timed inside, around its run alone, so it always lets its worktree go)
+            Ok(coding_job(&app, &root, &agent, &id, &why).await)
         };
         let stopped = jobs(&app).stopped.lock().map(|s| s.contains(&id)).unwrap_or(false);
         // (What it waited on let go: a stop asked, a question unanswered when it ran out of time)

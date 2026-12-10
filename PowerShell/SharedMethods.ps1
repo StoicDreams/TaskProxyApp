@@ -10,11 +10,12 @@ function UpdateProjectVersion {
         [int] $count = -1
     )
 
-    if (!(Test-Path -Path $projectPath)) {
+    # (Paths as they are: a folder named with [ ] is never read as a wildcard)
+    if (!(Test-Path -LiteralPath $projectPath)) {
         Write-Host "Not found - $projectPath" -BackgroundColor Red -ForegroundColor White
         return;
     }
-    $content = Get-Content -Path $projectPath -Encoding UTF8 -Raw
+    $content = Get-Content -LiteralPath $projectPath -Encoding UTF8 -Raw
     $pattern = [regex]::new($rgxTargetXML)
     if (-not $pattern.IsMatch($content)) { return; }
     Write-Host "Matches '$($pattern.Match($content).Value)'";
@@ -23,7 +24,7 @@ function UpdateProjectVersion {
         Write-Host "Already up to date - $projectPath - $newXML" -ForegroundColor Cyan
         return;
     }
-    $newContent.Trim() | Set-Content -Path $projectPath -Encoding UTF8
+    $newContent.Trim() | Set-Content -LiteralPath $projectPath -Encoding UTF8
     Write-Host "Updated - $projectPath" -ForegroundColor Green
 }
 
@@ -35,9 +36,11 @@ function FilteredFileUpdate {
         [string] $newXML
     )
     $count = 0
-    Get-ChildItem -Path $path -Filter $filter -Recurse -File -Force | ForEach-Object {
-        $count += 1
-        UpdateProjectVersion $_.FullName $version $rgxTargetXML $newXML
+    if (Test-Path -LiteralPath $path) {
+        Get-ChildItem -LiteralPath $path -Filter $filter -Recurse -File -Force | ForEach-Object {
+            $count += 1
+            UpdateProjectVersion $_.FullName $version $rgxTargetXML $newXML
+        }
     }
     if ($count -eq 0) {
         Write-Host "Filter not matched $path -> $filter" -ForegroundColor Red

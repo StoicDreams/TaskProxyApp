@@ -560,7 +560,7 @@ pub fn show_jira(app: &taskproxy::app::AppCtx) -> Result<(), String> {
 }
 
 /// The Jira plugin as `show_jira` shows it, its issue offering Start Timer too when `timer` is set, as the plugin
-/// does where Task Proxy has spec 0.1.7's `timer.start` (its demo's screens are drawn for 0.1.3, without it).
+/// does where Task Proxy's plugin spec has `timer.start` (its demo's screens are drawn for an older spec, without it).
 pub fn show_jira_with(app: &taskproxy::app::AppCtx, timer: bool) -> Result<(), String> {
     let manifest = plugin_file("jira", "plugin.json")?;
     let mut screens = plugin_screens("jira", &["issues", "all", "issue", "views", "view-editor", "view-editor-added", "create", "status-options", "comments", "mentions"])?;

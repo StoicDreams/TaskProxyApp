@@ -192,7 +192,7 @@ commands! {
     View logs_settings => logs::log_settings(app);
     Work logs_save_settings => logs::save_log_settings_from(app, a.get("settings")?, from.is_browser());
     Work logs_follow => logs::logs_follow(app, a.get("source")?);
-    // The logs set-up plugins read from their services, to choose one as a source (spec 0.1.7)
+    // The logs set-up plugins read from their services, to choose one as a source (the spec's `logSources`)
     View logs_plugin_sources => crate::plugins::commands::plugin_log_sources(app.clone()).await;
     Work logs_stop => logs::logs_stop(app, a.get("source")?);
     View logs_lines => logs::logs_lines(app, a.get("source")?, a.get("since")?).map(|mut got| {
@@ -395,6 +395,8 @@ commands! {
     Desktop vpn_save => crate::services::vpn::vpn_save(app, a.get("settings")?).await;
     Desktop vpn_connect => crate::services::vpn::vpn_connect(app, a.get("password")?, a.get("code")?).await;
     Desktop vpn_disconnect => crate::services::vpn::vpn_disconnect(app).await;
+    // Trusting a project to run its own scripts is the desktop's alone, as a patch naming the trusted list is
+    Desktop trust_project => page_scripts::trust_project(app, &a.get::<String>("path")?, &screen(from, a)?, from.window());
     View page_script_preview => page_scripts::page_script_preview(app.state(), app.state(), a.get("script")?, a.get("pageValues")?).map(|text| if from.is_browser() { secrets::redact_text(&text, &secrets::known_values_now(app)) } else { text });
     View read_page_file => page_format::read_page_file(app.state(), a.get("filePath")?).await;
     View get_git_changes => git_controller::get_git_changes(a.get("path")?, a.get("project")?, app.state(), app.state()).await;
@@ -613,16 +615,16 @@ commands! {
             a.get::<Option<Vec<commit_queue::TicketRef>>>("tickets")?.unwrap_or_default(),
         )
     };
-    // The tickets set-up plugins list for linking a commit to (spec 0.1.6), from the plugins' services
+    // The tickets set-up plugins list for linking a commit to (the spec's `tickets`), from the plugins' services
     Work tickets_list => crate::plugins::commands::plugin_tickets(app.clone(), a.get::<Option<String>>("search")?.unwrap_or_default(), a.get::<Option<bool>>("everyone")?.unwrap_or(false)).await;
     // The project's OpenAPI and Swagger files, and one's operations as page segments of request blocks
     View openapi_files => crate::services::openapi::openapi_files(app.clone()).await;
     View openapi_import => crate::services::openapi::openapi_import(app.clone(), a.get("file")?).await;
-    // Where a ticket can be moved once its commit is pushed, through its plugin (spec 0.1.6)
+    // Where a ticket can be moved once its commit is pushed, through its plugin (the spec's `ticket_moves`)
     Work ticket_moves => crate::plugins::commands::ticket_moves_in(app, &a.get::<String>("plugin")?, &a.get::<String>("key")?).await;
-    // Time spent on a ticket, from the header's timer, logged through its plugin (spec 0.1.6)
+    // Time spent on a ticket, from the header's timer, logged through its plugin (the spec's `ticket_time`)
     Work ticket_log_time => {
-        // (The remaining estimate lowered by the time, unless the user turned it off: spec 0.1.7)
+        // (The remaining estimate lowered by the time, unless the user turned it off, as the spec's `ticket_time` says)
         let lower = crate::shell_view::app_value(app, crate::plugins::commands::LOWER_REMAINING_KEY) != false;
         let input = serde_json::json!({ "key": a.get::<String>("key")?, "seconds": a.get::<u64>("seconds")?, "started": a.get::<u64>("started")?, "comment": a.get::<Option<String>>("comment")?.unwrap_or_default(), "lowerRemaining": lower });
         crate::plugins::commands::ticket_time_in(app, &a.get::<String>("plugin")?, input).await
@@ -885,11 +887,11 @@ mod tests {
             &app,
             "taskproxy",
             "greet",
-            Args::new(serde_json::json!({ "name": "Erik" })).unwrap(),
+            Args::new(serde_json::json!({ "name": "Pat" })).unwrap(),
         )
         .await
         .unwrap();
-        assert!(greeting.as_str().unwrap().contains("Erik"), "{greeting}");
+        assert!(greeting.as_str().unwrap().contains("Pat"), "{greeting}");
         assert_eq!(
             from_window(&app, "taskproxy", "get_version", Args::default()).await,
             Ok(Value::String(String::from("2.0.0")))

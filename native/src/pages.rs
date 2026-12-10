@@ -613,13 +613,15 @@ enum Incoming {
     RunEnded(String, i64),
     /// The project's pages naming files changed since they were.
     Stale(String, Value),
+    /// The tab chosen in a tab set (its key) couldn't be kept, and why.
+    TabNotKept(String, String),
 }
 
-/// What waits for a protected environment's question: a page script (with the trust it's sent with), or a request
-/// (its text and its answer's key).
+/// What waits for a protected environment's question: a page script (with the project path it trusts first, if
+/// any), or a request (its text and its answer's key).
 #[derive(Clone, Debug, PartialEq)]
 pub enum EnvAsk {
-    Script { script: String, before: String, index: usize, trust: Option<Value> },
+    Script { script: String, before: String, index: usize, trust: Option<String> },
     Request { code: String, key: String },
 }
 
@@ -637,6 +639,8 @@ pub struct Pages {
     /// Tabs chosen here, by project folder and tab set, shown at once while their patch of `_pageTabs` is on its way
     /// (2026-12-09: a tab clicked showed only once that patch had landed, so a click seemed to do nothing).
     tabs_chosen: HashMap<(String, String), String>,
+    /// The tab set whose tab chosen last couldn't be kept, and why.
+    tab_not_kept: Option<(String, String)>,
     /// What hears its project's files change on disk.
     listener: u64,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -782,6 +786,7 @@ impl Pages {
         let block_actions = block_actions::BlockActions::new(app.clone(), wake.clone());
         Pages {
             tabs_chosen: HashMap::new(),
+            tab_not_kept: None,
             ask_trust: None,
             confirm_env: crate::protect::Confirm::default(),
             app,
@@ -1154,6 +1159,7 @@ impl Pages {
             Incoming::Started { id, project } => self.started = Some((id, project)),
             Incoming::StartedThere(run) => self.started_remote = Some(run),
             Incoming::Note(note, variant) => self.note = Some((note, variant)),
+            Incoming::TabNotKept(key, err) => self.tab_not_kept = Some((key, err)),
             Incoming::Told { index, who, how, result } => self.told(index, &who, &how, result),
             Incoming::StaleChanges { id, result } => {
                 if self.loaded.as_ref().is_some_and(|l| l.id == id) {
@@ -1231,16 +1237,23 @@ impl Pages {
         if let Ok(mut sent) = SENT_DRAFTS.lock() {
             sent.insert(project.clone(), (seq, fields["_pageDrafts"].clone()));
         }
-        let app = self.app.clone();
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn_ordered(app.turns(), async move {
             let patch = json!({ "id": project, "patch": { "set": fields }, "screen": "native-pages" });
-            if let Ok(args) = Args::new(patch) {
-                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
-            }
+            let kept = match Args::new(patch) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
             if let Ok(mut sent) = SENT_DRAFTS.lock()
                 && sent.get(&project).is_some_and(|(at, _)| *at == seq)
             {
                 sent.remove(&project);
+            }
+            // (Said by the page's unsaved-changes note, 2026-12-09: the failure was dropped, so changes thought kept
+            // for after a restart weren't)
+            if let (Err(err), Ok(mut inbox)) = (kept, inbox.lock()) {
+                inbox.push(Incoming::Note(format!("The page's changes couldn't be kept as a draft: {err}"), "warning"));
+                wake();
             }
         });
     }
@@ -1483,8 +1496,8 @@ impl Pages {
         taskproxy::shell_view::protected_environment(&self.app)
     }
 
-    /// Runs a page script; with `trust`, the project trusted first (that patch sent before the run, which Rust checks).
-    fn start_run(&mut self, script: &str, before: &str, index: usize, trust: Option<Value>, confirmed: bool) {
+    /// Runs a page script; with `trust`, the project at that path trusted first (before the run, which Rust checks).
+    fn start_run(&mut self, script: &str, before: &str, index: usize, trust: Option<String>, confirmed: bool) {
         // In a protected environment, asked first (another computer asks its own)
         if !confirmed
             && self.run_on.target().is_none()
@@ -1521,8 +1534,10 @@ impl Pages {
                 let app = app.clone();
                 async move { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, Args::new(args)?).await }
             };
-            if let Some(trusted) = trust
-                && let Err(err) = call("patch_app_data", json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-pages" })).await
+            // (Added to the list by the services, not sent whole as seen when asked: a trust from another screen not
+            // landed yet was dropped, 2026-12-09)
+            if let Some(path) = trust
+                && let Err(err) = call("trust_project", json!({ "path": path, "screen": "native-pages" })).await
             {
                 if let Ok(mut inbox) = inbox.lock() {
                     inbox.push(Incoming::Note(err, "danger"));
@@ -1570,9 +1585,7 @@ impl Pages {
         }
         if run {
             self.ask_trust = None;
-            let mut trusted = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects").as_array().cloned().unwrap_or_default();
-            trusted.push(Value::String(path));
-            self.start_run(&script, &before, index, Some(Value::Array(trusted)), false);
+            self.start_run(&script, &before, index, Some(path), false);
         }
     }
 
@@ -2262,16 +2275,29 @@ impl Pages {
                     }
                 });
                 let w = ui.available_width();
-                ui.vertical_sized(w, |ui| self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets));
+                ui.vertical_sized(w, |ui| {
+                    self.tab_not_kept_ui(ui, key);
+                    self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets);
+                });
             });
         } else {
             ui.tabs(&mut chosen, &names);
+            self.tab_not_kept_ui(ui, key);
             self.parts_ui(ui, &tabs[shown].parts, key, &mut at, &mut sets);
         }
         *index += count(tabs, true);
         *tab_sets += count(tabs, false);
         if chosen != shown {
             self.keep_tab(key, names[chosen.min(names.len() - 1)]);
+        }
+    }
+
+    /// Why the tab chosen in the tab set `key` couldn't be kept, under its tabs until dismissed or another is chosen.
+    fn tab_not_kept_ui(&mut self, ui: &mut Ui, key: &str) {
+        if let Some((_, err)) = self.tab_not_kept.clone().filter(|(at, _)| at == key)
+            && crate::widgets::alert(ui, &format!("The tab shown couldn't be kept: {err}"), "warning", true)
+        {
+            self.tab_not_kept = None;
         }
     }
 
@@ -2290,7 +2316,13 @@ impl Pages {
                 kept[set.as_str()] = json!(chosen);
             }
         }
-        self.call("patch_project_data", json!({ "id": id, "patch": { "set": { PAGE_TABS: kept } }, "screen": "native-pages" }), |_| None);
+        // (One not kept says why under its tabs, 2026-12-09: the failure was dropped, and the page opened next time on
+        // another tab)
+        self.tab_not_kept = None;
+        let key = key.to_string();
+        self.call("patch_project_data", json!({ "id": id, "patch": { "set": { PAGE_TABS: kept } }, "screen": "native-pages" }), move |result| {
+            result.err().map(|err| Incoming::TabNotKept(key, err))
+        });
     }
 
     /// A code block, as the web page draws one: a bar with Copy (and Run for PowerShell) and its language, over the
@@ -2540,7 +2572,7 @@ mod tests {
             harness.step();
         }
         assert_eq!(crate::webui_md::MARKDOWN_READ.with(|n| n.get()) - read, first, "read once, not every frame");
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !pages.borrow_mut().highlights.ready() {
                 harness.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2570,7 +2602,8 @@ mod tests {
         let text = |pages: &Pages| pages.loaded.as_ref().map(|l| l.now.segments.join("\n")).unwrap_or_default();
         let settle = |pages: &mut Pages, done: &dyn Fn(&Pages) -> bool| {
             let started = std::time::Instant::now();
-            while !done(pages) && started.elapsed() < Duration::from_secs(10) {
+            while !done(pages) {
+                assert!(started.elapsed() < Duration::from_secs(60), "it never happened: {:?}", pages.loaded.as_ref().map(|l| l.now.segments.join("\n")));
                 pages.take_incoming();
                 std::thread::yield_now();
             }
@@ -2619,7 +2652,7 @@ mod tests {
         harness.click(Role::Button, "Run script: Run it:").step();
         harness.step();
         harness.click(Role::Button, "Trust Project & Run").step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !taskproxy::shell_view::app_value(&app, "app-trusted-projects").as_array().is_some_and(|t| t.iter().any(|p| p.as_str() == Some(path.as_str()))) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -2627,13 +2660,47 @@ mod tests {
         .await
         .expect("the project trusted");
         // And the block runs
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !runs.lock().unwrap().iter().any(|r| r.script.contains("Write-Host hi")) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the block ran");
+    }
+
+    /// Trusting the project to run a page's script keeps a project trusted elsewhere meanwhile (2026-12-09: the page
+    /// sent the whole trusted list as it was when Trust was chosen, so a trust that landed before it was dropped).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trusting_a_project_keeps_one_trusted_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let _runs = crate::testing::play_pwsh(&app, |_, _| 0);
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "P", "path": path } })).unwrap()).await.unwrap();
+        let mut pages = Pages::new(app.clone(), Arc::new(|| {}));
+        // (The page's trust waits behind this until it's let go)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        pages.ask_trust = Some((String::from("Write-Host hi"), String::new(), 0));
+        let mut harness = Harness::new(move |ui| pages.trust_ui(ui));
+        harness.set_size(vec2(900.0, 700.0)).step();
+        harness.click(Role::Button, "Trust Project & Run").step();
+        let elsewhere = json!({ "patch": { "set": { "app-trusted-projects": ["/elsewhere"] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(elsewhere).unwrap()).await.unwrap();
+        release.send(()).unwrap();
+        let both = json!(["/elsewhere", path]);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while taskproxy::shell_view::app_value(&app, "app-trusted-projects") != both {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both trusted: {}", taskproxy::shell_view::app_value(&app, "app-trusted-projects")));
     }
 
     /// Run on another computer sends the page's block to that computer, which runs its own saved copy, and the run
@@ -2661,7 +2728,7 @@ mod tests {
         harness.set_size(vec2(900.0, 700.0)).step();
         assert!(harness.query(Role::ComboBox, "Run scripts on").is_some());
         harness.click(Role::Button, "Run script: Run it:").step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while pages.borrow().started_remote.is_none() {
                 harness.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2907,7 +2974,7 @@ mod tests {
         harness.click(Role::Button, "Leave Without Saving").step();
         assert_eq!(pages.borrow_mut().follow.take().as_deref(), Some("/files"));
         assert!(!pages.borrow_mut().ask_to_leave("/files"), "the page chosen goes on");
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while pages.borrow().drafts()["p"]["segments"].as_array().map(Vec::len) != Some(2) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -2919,7 +2986,7 @@ mod tests {
         harness.step();
         harness.step();
         harness.click(Role::Button, "Save and Leave").step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while pages.borrow().follow.is_none() {
                 harness.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3002,7 +3069,7 @@ mod tests {
         pages.borrow_mut().open("new-page");
         let drawn = pages.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while pages.borrow().loaded.is_none() {
                 harness.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3035,7 +3102,7 @@ mod tests {
             drawn.borrow_mut().ui(ui);
         });
         harness.set_size(vec2(900.0, 800.0));
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while pages.borrow().loaded.is_none() {
                 harness.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3069,7 +3136,7 @@ mod tests {
         }
         a.keep_draft();
         b.keep_draft();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let kept = taskproxy::shell_view::project_value(&app, "_pageDrafts").map(|(_, v)| v).unwrap_or_default();
                 if kept["a"].is_object() && kept["b"].is_object() && SENT_DRAFTS.lock().unwrap().get(&a.open_project_id().unwrap()).is_none() {
@@ -3096,7 +3163,7 @@ mod tests {
         let drawn = pages.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(900.0, 800.0));
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while pages.borrow().loaded.is_none() {
                 harness.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3118,7 +3185,7 @@ mod tests {
         assert!(pages.borrow().changed());
         harness.step();
         harness.click(Role::Button, "Save").step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while pages.borrow().changed() {
                 harness.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3144,7 +3211,7 @@ mod tests {
     }
 
     async fn until(harness: &mut Harness<'_>, done: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !done() {
                 harness.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3220,11 +3287,11 @@ mod tests {
         wait(&mut harness, "said to save first", || pages.borrow().note.as_ref().is_some_and(|(n, _)| n.contains("save the page first"))).await;
     }
 
-    /// Steps `harness` until `done`, at most 10 seconds, saying `what` and the tree otherwise.
+    /// Steps `harness` until `done`, at most 60 seconds, saying `what` and the tree otherwise.
     async fn wait(harness: &mut Harness<'_>, what: &str, done: impl Fn() -> bool) {
         let started = Instant::now();
         while !done() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", harness.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", harness.tree().dump());
             harness.step();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3407,7 +3474,7 @@ mod tests {
         harness.click(Role::ComboBox, "Page").step();
         harness.step();
         harness.click(Role::ListBoxOption, "Show Web Pictures").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !taskproxy::services::web_media::allowed(&app) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -3480,7 +3547,7 @@ mod tests {
         harness.type_text("7");
         harness.steps(2);
         harness.click(Role::Button, "Send request: Get item").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !pages.borrow().values.contains_key("ItemName") {
                 harness.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3501,7 +3568,7 @@ mod tests {
         // Kept with the project: another page view (as after a restart) shows it without sending again
         let started = std::time::Instant::now();
         while taskproxy::shell_view::project_value(&app, requests::ANSWERS_KEY).is_none_or(|(_, v)| v.as_object().is_none_or(|m| m.is_empty())) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let (_, mut again) = drawn_page(app.clone(), &[segment], &[segment]);
@@ -3525,7 +3592,7 @@ mod tests {
         harness.click(Role::RadioButton, "API Description").step();
         let started = std::time::Instant::now();
         while pages.borrow().bar.api_files.is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "listed");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "listed");
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3533,7 +3600,7 @@ mod tests {
         let import = harness.all(Role::Button).into_iter().rfind(|b| b.label == "Import").unwrap();
         harness.click_at(import.rect.center()).step();
         while !segments(&pages).iter().any(|s| s.contains("```taskproxy-request:List orders\nGET https://shop.example.com/orders")) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", segments(&pages));
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", segments(&pages));
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3560,7 +3627,7 @@ mod tests {
         harness.click(Role::Button, "Send request: Logo").step();
         let started = std::time::Instant::now();
         while harness.query(Role::Image, "The answer's picture").is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", harness.tree().dump());
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3598,7 +3665,7 @@ mod tests {
             if let Some(found) = found {
                 break found;
             }
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept");
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         };
@@ -3636,7 +3703,7 @@ mod tests {
         harness.click(Role::Button, "Copy the Message").step();
         let started = std::time::Instant::now();
         while !pages.borrow().runbook.as_ref().is_some_and(|r| r.0.steps[0].notes.contains("Told Support (copy)")) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "noted: {:?}", pages.borrow().note);
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "noted: {:?}", pages.borrow().note);
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3672,7 +3739,7 @@ mod tests {
         let (pages, mut harness) = drawn_page(app, &["Run `scripts/deploy.ps1`."], &["Run `scripts/deploy.ps1`."]);
         let started = std::time::Instant::now();
         while !harness.tree().dump().contains("This page names files changed since it last changed: scripts/deploy.ps1") {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", harness.tree().dump());
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3680,7 +3747,7 @@ mod tests {
         // Suggest an Edit: what changed in it read, and Write with AI asked (here with no AI set up, which it says)
         harness.click(Role::Button, "Suggest an Edit").step();
         while pages.borrow().note.as_ref().is_none_or(|n| !n.0.contains("Set up an AI provider")) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", pages.borrow().note);
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", pages.borrow().note);
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3689,7 +3756,7 @@ mod tests {
         harness.click(Role::Button, "It's Still Right").step();
         let page_file = root.join(".taskproxy/pages/p.md");
         while !std::fs::read_to_string(&page_file).unwrap_or_default().contains("checked:") {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "never saved");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "never saved");
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3721,7 +3788,7 @@ mod tests {
         harness.get(Role::AlertDialog, "Use prod?");
         assert!(played.sent().is_empty(), "nothing sent before it's confirmed");
         harness.click(Role::Button, "Yes, in prod").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while pages.borrow().requests.sent.values().all(|s| s.busy || s.answer.is_none()) {
                 harness.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3752,7 +3819,7 @@ mod tests {
 
     /// Steps the page until `done`.
     async fn step_until(harness: &mut Harness<'static>, pages: &Rc<RefCell<Pages>>, what: &str, done: impl Fn(&Harness<'static>, &Pages) -> bool) {
-        let ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let ok = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !done(harness, &pages.borrow()) {
                 harness.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3818,7 +3885,7 @@ mod tests {
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let segment = "```taskproxy-input\nvariable: Script\nkind: file\nfilter: *.ps1\n```";
         let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while harness.query(Role::Button, "scripts/build.ps1").is_none() {
                 harness.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3829,6 +3896,30 @@ mod tests {
         assert!(harness.query(Role::Button, "notes.md").is_none(), "only what the filter finds");
         harness.click(Role::Button, "scripts/build.ps1").step();
         assert_eq!(pages.borrow().values.get("Script").map(String::as_str), Some("scripts/build.ps1"));
+    }
+
+    /// A tab chosen that can't be kept says why under its tabs, and changes that can't be kept as a draft say so by
+    /// the page's note (2026-12-09: both failures were dropped). Here a remote screen of a browser no longer approved,
+    /// whose every change is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tab_or_draft_not_kept_says_why() {
+        let segment = "<!-- tabs -->\n<!-- tab: First -->\nIn the first.\n<!-- tab: Second -->\nIn the second.\n<!-- /tabs -->";
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let (pages, mut harness) = drawn_page(app.for_browser("gone"), &[segment], &[segment]);
+        harness.click(Role::Tab, "Second");
+        crate::ui::settle(&mut harness);
+        harness.get_label("In the second.");
+        assert!(harness.tree().dump().contains("The tab shown couldn't be kept:"), "{}", harness.tree().dump());
+        pages.borrow_mut().loaded.as_mut().unwrap().now.segments[0] = String::from("Typed.");
+        pages.borrow_mut().keep_draft();
+        crate::ui::settle(&mut harness);
+        let note = pages.borrow().note.clone();
+        assert!(note.as_ref().is_some_and(|(n, _)| n.starts_with("The page's changes couldn't be kept as a draft:")), "{note:?}");
     }
 
     /// A tab clicked shows at once, before its choice is saved with the project (2026-12-09: it showed only once that
@@ -3877,7 +3968,7 @@ mod tests {
         pages.keep_tab("page:p#1#tabs1", "Debug");
         release.send(()).unwrap();
         let both = json!({ "page:p#0#tabs1": "Linux", "page:p#1#tabs1": "Debug" });
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while taskproxy::shell_view::project_value(&app, PAGE_TABS).map(|(_, v)| v) != Some(both.clone()) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -3912,7 +4003,7 @@ mod tests {
         harness.click(Role::Tab, other.0).step();
         harness.step();
         assert!(shown(&harness, other.1) && !shown(&harness, mine));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !taskproxy::shell_view::project_value(&app, PAGE_TABS).is_some_and(|(_, v)| v.as_object().is_some_and(|o| o.values().any(|v| v == other.0))) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }

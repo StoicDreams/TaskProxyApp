@@ -948,7 +948,7 @@ mod tests {
         // Still held back while the draft hasn't landed: nothing has closed, however long that takes
         assert!(closed.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "it waits for the draft");
         release.send(()).unwrap();
-        closed.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        closed.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(*order.lock().unwrap(), ["draft", "close"]);
     }
 

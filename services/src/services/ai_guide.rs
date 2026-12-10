@@ -146,6 +146,9 @@ pub fn script_named(scripts: &[String], named: &str) -> Option<String> {
 /// read or is over a megabyte.
 pub fn read_cut(root: &Path, path: &str, most: usize, secrets: &[String]) -> Option<String> {
     let file = root.join(path);
+    // A committed link (or `..`) can point out of the project, at ~/.ssh say, and what's read here goes to AI
+    // (2026-12-09: it was read wherever it led).
+    crate::common::ensure_inside_root(root, &file).ok()?;
     if std::fs::metadata(&file).map(|m| m.len()).unwrap_or(u64::MAX) > 1_048_576 {
         return None;
     }
@@ -425,7 +428,12 @@ pub async fn ai_guide_ask(app: AppCtx, ask: Ask) -> Result<String, String> {
     }
     let project = crate::shell_view::open_project(&app).map(|p| p.name);
     let page = match (page_id(&ask.route), super::logs::root(&app)) {
-        (Some(id), Ok(root)) => std::fs::read_to_string(root.join(".taskproxy/pages").join(format!("{id}.md"))).ok(),
+        // Read as the Pages screen reads it, never through a link out of the project: a remote browser can ask, the
+        // project needn't be trusted, and the page goes to AI (2026-12-09: a page linked to ~/.ssh was sent).
+        (Some(id), Ok(root)) => {
+            let path = format!(".taskproxy/pages/{id}.md");
+            crate::app::spawn_blocking(move || super::projects::read_project_file(&root, &path).ok()).await.ok().flatten()
+        }
         _ => None,
     };
     let secrets = super::secrets::known_values_now(&app);
@@ -544,5 +552,37 @@ pub(crate) mod tests {
         let prompt = sent.lock().unwrap().clone();
         assert!(prompt.contains("Task Proxy's AI Guide") && prompt.contains("How do I deploy?") && prompt.contains("Screen: Deploying") && prompt.contains("Project: shop") && prompt.contains("Pages hold steps.") && prompt.contains("Use *** to deploy."), "{prompt}");
         assert!(!prompt.contains("hunter2"), "{prompt}");
+    }
+
+    /// A page committed as a link to a file out of the project isn't read or sent to AI (2026-12-09: it was).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_linked_out_of_the_project_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shop");
+        write_file(dir.path(), "outside/id_key", "PRIVATE-KEY-TEXT");
+        let id = "0f8e2a51-1111-4c2f-8ce7-08e5963ebe92";
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside/id_key"), root.join(format!(".taskproxy/pages/{id}.md"))).unwrap();
+        let (app, sent) = played(dir.path(), &root, "An answer.").await;
+        guide_on(&app);
+        let ask = Ask { question: String::from("What is this?"), route: format!("/{id}"), title: String::from("Page"), ..Default::default() };
+        assert_eq!(ai_guide_ask(app.clone(), ask).await.unwrap(), "An answer.");
+        let prompt = sent.lock().unwrap().clone();
+        assert!(prompt.contains("What is this?") && !prompt.contains("PRIVATE-KEY-TEXT"), "{prompt}");
+    }
+
+    /// A project file read for a guided action is never read through a link (or `..`) out of the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_for_ai_stays_in_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shop");
+        write_file(dir.path(), "outside/id_key", "PRIVATE-KEY-TEXT");
+        write_file(&root, "package.json", "{}");
+        std::os::unix::fs::symlink(dir.path().join("outside/id_key"), root.join("linked.json")).unwrap();
+        assert_eq!(read_cut(&root, "package.json", 100, &[]), Some(String::from("{}")));
+        assert_eq!(read_cut(&root, "linked.json", 100, &[]), None);
+        assert_eq!(read_cut(&root, "../outside/id_key", 100, &[]), None);
     }
 }

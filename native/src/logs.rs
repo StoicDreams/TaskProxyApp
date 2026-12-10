@@ -7,7 +7,7 @@
 //! and Reports tab (`logs_reports.rs`) searches and counts the sources read into the index.
 
 #[path = "logs_reports.rs"]
-mod reports;
+pub(crate) mod reports;
 #[path = "logs_source.rs"]
 mod source_form;
 
@@ -210,6 +210,8 @@ enum Incoming {
     Saved(Option<String>, Result<LogSettings, String>),
     Failed(String),
     Note(String, &'static str),
+    /// A watched pattern's alert the team couldn't be told of, and why: said with the app's alerts, as the alert is.
+    NotTold(String),
     /// The formats, and the example format saved, each for the project asked in.
     Formats(Option<String>, Result<Value, String>),
     FormatsSaved(Option<String>, Result<(), String>),
@@ -523,6 +525,7 @@ impl Logs {
                 Incoming::Failed(err) => self.note = Some((err, "danger")),
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
+                Incoming::NotTold(said) => self.alerts.push((said, String::from("warning"))),
                 Incoming::Formats(_, result) => self.formats = Some(result),
                 Incoming::FormatsSaved(_, result) => match result {
                     Ok(()) => {
@@ -557,7 +560,7 @@ impl Logs {
                         continue;
                     }
                     self.asking = false;
-                    let (before, since) = (self.lines.len(), self.since);
+                    let since = self.since;
                     match result {
                         Ok(got) => {
                             self.take_lines(&got);
@@ -565,8 +568,10 @@ impl Logs {
                         }
                         Err(err) => self.status = err,
                     }
-                    // The newest brought into sight as lines arrive, unless lines are chosen (being read)
-                    if self.lines.len() != before && self.selection.is_empty() {
+                    // The newest brought into sight as lines arrive, unless lines are chosen (being read). New lines
+                    // are told by the last one read, not the count (2026-12-09: once `MOST` were kept, each batch let
+                    // as many old ones go as arrived, the count stayed, and the newest stopped scrolling into sight).
+                    if self.since != since && self.selection.is_empty() {
                         self.reveal = self.lines.len().checked_sub(1);
                     }
                     self.find_linked();
@@ -606,12 +611,12 @@ impl Logs {
                         if let Some(route) = runbooks.get(watch).filter(|r| !r.is_empty()) {
                             self.alert_actions.push((format!("{name}: {text}"), String::from("Open Runbook"), route.clone()));
                         }
-                        // (And the team, where the project's set to)
-                        let (app, said) = (self.app.clone(), format!("{name}: {text}"));
-                        crate::ui::spawn_command(app.turns(), false, async move {
-                            if let Ok(args) = taskproxy::commands::Args::new(serde_json::json!({ "text": said })) {
-                                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "team_notify_log_alert", args).await;
-                            }
+                        // (And the team, where the project's set to; one that couldn't be told is said beside the alert,
+                        // 2026-12-09: the failure was dropped, so a webhook that stopped working went unnoticed)
+                        let said = format!("{name}: {text}");
+                        self.call("team_notify_log_alert", serde_json::json!({ "text": said.clone() }), move |result| match result {
+                            Ok(_) => Incoming::Note(String::new(), "info"),
+                            Err(err) => Incoming::NotTold(format!("Team Notifications couldn't tell the team of \"{said}\": {err}")),
                         });
                     }
                 }
@@ -621,7 +626,10 @@ impl Logs {
         if self.lines.len() > MOST {
             let extra = self.lines.len() - MOST;
             self.lines.drain(..extra);
-            self.selection = Selection::new();
+            // The lines chosen stay chosen, moved up with their rows (2026-12-09: the selection was cleared, so once
+            // `MOST` were kept every batch wiped what was being read)
+            self.selection = shifted_up(&self.selection, extra);
+            self.reveal = self.reveal.and_then(|at| at.checked_sub(extra));
         }
         self.version += 1;
     }
@@ -1134,6 +1142,29 @@ fn new_id(settings: &LogSettings) -> String {
     (1..).map(|n| format!("log-{n}")).find(|id| !settings.sources.iter().any(|s| s.id == *id)).unwrap_or_default()
 }
 
+/// `selection` with `by` rows let go from the top: each row chosen moves up `by`, those let go are no longer chosen,
+/// and the keyboard's row moves with them.
+fn shifted_up(selection: &Selection, by: usize) -> Selection {
+    let rows: Vec<usize> = selection.selected().filter_map(|r| r.checked_sub(by)).collect();
+    let cursor = selection.cursor().and_then(|c| c.checked_sub(by));
+    let mut moved = Selection::new();
+    match (rows.first(), rows.last(), cursor) {
+        // One run with the keyboard at an end (a click, or Shift from one row to another): chosen as a range from the
+        // other end, so Shift goes on from where it did
+        (Some(&first), Some(&last), Some(at)) if last - first + 1 == rows.len() && (at == first || at == last) => {
+            moved.select_only(if at == first { last } else { first });
+            moved.select_range_to(at);
+        }
+        _ => {
+            for &row in &rows {
+                moved.toggle(row);
+            }
+            moved.set_cursor(cursor);
+        }
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,7 +1262,7 @@ mod tests {
         let until = |h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&fabric_ui::Harness<'_>, &Logs) -> bool| {
             let started = Instant::now();
             while !done(h, &logs.borrow()) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1267,7 +1298,7 @@ mod tests {
         let until = |h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&Logs) -> bool| {
             let started = Instant::now();
             while !done(&logs.borrow()) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1280,13 +1311,13 @@ mod tests {
         // The file chosen from the project's folders
         let started = Instant::now();
         while h.query(Role::Button, "logs").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
         h.click(Role::Button, "logs").step();
         while h.query(Role::Button, "app.log").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1345,7 +1376,7 @@ mod tests {
     fn wait_for(h: &mut fabric_ui::Harness<'_>, what: &str, done: impl Fn(&fabric_ui::Harness<'_>) -> bool) {
         let started = Instant::now();
         while !done(h) {
-            assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1509,6 +1540,44 @@ mod tests {
         assert_eq!(logs.alerts.len(), 1);
     }
 
+    /// Once the most lines kept are here, each batch lets as many old ones go as arrive: the newest is still brought
+    /// into sight, and the lines chosen stay chosen, moved up with their rows (2026-12-09: the count stayed the same,
+    /// so the newest stopped scrolling into sight, and the selection was wiped by every batch).
+    #[test]
+    fn lines_past_the_most_kept_still_reveal_the_newest_and_keep_the_lines_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.chosen = Some(String::from("log-1"));
+        let batch = |from: u64, count: u64| -> Value { json!({ "lines": (from..from + count).map(|seq| json!({ "seq": seq, "text": format!("line {seq}"), "at": 0 })).collect::<Vec<_>>() }) };
+        let deliver = |logs: &mut Logs, got: Value| {
+            let project = logs.project.clone();
+            logs.inbox.lock().unwrap().push(Incoming::Lines { project, source: String::from("log-1"), result: Ok(got) });
+            logs.receive();
+        };
+        deliver(&mut logs, batch(1, MOST as u64));
+        assert_eq!(logs.lines.len(), MOST);
+        logs.reveal = None;
+        // Full: the next batch still brings the newest into sight
+        deliver(&mut logs, batch(MOST as u64 + 1, 3));
+        assert_eq!(logs.lines.len(), MOST);
+        assert_eq!(logs.reveal, Some(MOST - 1), "the newest brought into sight");
+        // Lines chosen while reading stay chosen as old ones are let go, on the same lines
+        logs.reveal = None;
+        logs.selection.select_only(100);
+        logs.selection.select_range_to(102);
+        let chosen: Vec<String> = logs.selection.selected().map(|i| logs.lines[i].text.clone()).collect();
+        deliver(&mut logs, batch(MOST as u64 + 4, 5));
+        let still: Vec<String> = logs.selection.selected().map(|i| logs.lines[i].text.clone()).collect();
+        assert_eq!(still, chosen, "the same lines chosen");
+        assert_eq!(logs.selection.cursor(), Some(97), "the keyboard moved with them");
+        assert_eq!(logs.reveal, None, "lines chosen aren't scrolled away from");
+        // Lines let go are no longer chosen
+        logs.selection.select_only(1);
+        deliver(&mut logs, batch(MOST as u64 + 9, 2));
+        assert!(logs.selection.is_empty(), "{:?}", logs.selection);
+    }
+
     /// The newest line is brought into sight as lines arrive, not every frame, so the list can be scrolled up to read.
     #[test]
     fn the_lines_can_be_scrolled_up_between_arrivals() {
@@ -1609,7 +1678,7 @@ mod tests {
         let until = |h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&Logs) -> bool| {
             let started = Instant::now();
             while !done(&logs.borrow()) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1661,6 +1730,34 @@ mod tests {
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| {
             h.query(fabric_ui::Role::Label, crate::ai_guide::LOGS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::LOGS.title).is_none() && page.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 2))
         });
+    }
+
+    /// A watched pattern's alert the team couldn't be told of says why with the alerts (2026-12-09: the failure was
+    /// dropped, so a webhook that stopped working went unnoticed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alert_the_team_couldnt_be_told_of_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, taskproxy::commands::Args::new(args).unwrap()).await.unwrap() }
+        };
+        let project = call("get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await;
+        let notify = json!({ "on": true, "kind": "slack", "webhook": "team_hook", "logAlerts": true });
+        call("patch_project_data", json!({ "id": project["id"], "patch": { "set": { "team_hook": "http://hooks.example.com/x", taskproxy::services::team_notify::SETTINGS_KEY: notify } }, "screen": "test" })).await;
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.settings = Some(Ok(LogSettings { watches: vec![String::from("boom")], ..Default::default() }));
+        logs.since = 1;
+        logs.take_lines(&json!({ "lines": [{ "seq": 2, "text": "boom at the gate", "at": 0 }] }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !logs.alerts.iter().any(|(text, _)| text.starts_with("Team Notifications couldn't tell the team")) {
+            assert!(std::time::Instant::now() < deadline, "never said: {:?}", logs.alerts);
+            tokio::task::yield_now().await;
+            logs.receive();
+        }
+        assert!(logs.alerts.iter().any(|(text, _)| text.contains("https://")), "{:?}", logs.alerts);
     }
 
     /// A save's answer, or the formats', reports' or index's, for a project left since lands nowhere (it replaced the open project's

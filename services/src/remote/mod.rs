@@ -208,8 +208,13 @@ impl Remote {
             .map(|connection| (connection.caller.clone(), connection.ready))
     }
 
-    /// Adds a line to the log of what browsers did.
+    /// Adds a line to the log of what browsers did, except a remote screen's own frames and input, and its opening and
+    /// closing when they work: a screen asks for frames many times a second, and its lines pushed every command that
+    /// mattered out of the log's last entries (2026-12-09). What a screen runs is logged as it runs (`screens::command`).
     pub(crate) fn record(&self, key: &str, name: &str, cmd: &str, result: Result<(), String>) {
+        if result.is_ok() && SCREEN_PLUMBING.contains(&cmd) {
+            return;
+        }
         if let Ok(mut log) = self.log.lock() {
             log.record(audit::Entry {
                 at: now_ms(),
@@ -222,6 +227,9 @@ impl Remote {
         }
     }
 }
+
+/// A remote screen's own commands, which aren't logged when they work (`Remote::record`).
+const SCREEN_PLUMBING: [&str; 4] = ["remote_screen_open", "remote_screen_frame", "remote_screen_input", "remote_screen_close"];
 
 /// A command a browser may run: the browser as it is now, and the request.
 #[derive(Debug, PartialEq)]

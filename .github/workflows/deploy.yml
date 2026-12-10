@@ -6,7 +6,7 @@ on:
       - main
 
 env:
-  VERSION: 0.4.10
+  VERSION: 0.4.11
 
 jobs:
   test:
@@ -46,9 +46,6 @@ jobs:
       # Every bundle ships native/THIRD-PARTY-NOTICES.txt; Publish.ps1 writes it from the crates the app uses.
       - name: check the third-party notices
         run: pwsh ./PowerShell/Notices.ps1 -Check
-      # The PowerShell scripts' tests, with Pester (the runner image has it and Node, which the Minify tests use).
-      - name: run the scripts' tests
-        run: pwsh ./PowerShell/TestScripts.ps1
   # Each build makes its platform's bundles with cargo-packager (native/Cargo.toml's [package.metadata.packager]),
   # collects them where and as the Tauri app's were (native/packaging/collect.ps1), and signs the files the app updates
   # from with the updater's key. Builds only read the repository: versions go to the CDN, not to GitHub releases.

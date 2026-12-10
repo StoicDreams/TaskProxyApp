@@ -284,11 +284,14 @@ mod tests {
             drawn.borrow_mut().ui(ui, &projects, Some(&path));
         });
         let before = crate::widgets::DECODED_HERE.with(|n| n.get());
-        for _ in 0..2000 {
+        // (Decoded off the window's thread: waited for, failing after 60 s only to end a test that would hang)
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
             harness.step();
             if picker.borrow().icons.values().any(Option::is_some) {
                 break;
             }
+            assert!(std::time::Instant::now() < deadline, "the icon never showed");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(picker.borrow().icons.values().any(Option::is_some), "the icon shows");

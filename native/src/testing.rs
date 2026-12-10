@@ -35,7 +35,9 @@ pub fn play_pwsh_on(played: &taskproxy::os::Played, play: impl Fn(&Ran, &mut Cal
     let runs = kept.clone();
     played.pwsh(move |mut call| {
         let file = call.arg_after("-File").map(String::from).unwrap_or_default();
-        let after = call.args.iter().position(|a| a == "-File").map_or(Vec::new(), |at| call.args[at + 2..].to_vec());
+        // `get`, as `-File` may be the last argument, with no script after it (2026-12-09: slicing past the end
+        // panicked the played program)
+        let after = call.args.iter().position(|a| a == "-File").and_then(|at| call.args.get(at + 2..)).map_or(Vec::new(), <[String]>::to_vec);
         let ran = Ran { script: std::fs::read_to_string(&file).unwrap_or_default(), args: after, cwd: call.cwd.clone().unwrap_or_default() };
         if let Ok(mut runs) = runs.lock() {
             runs.push(ran.clone());
@@ -43,4 +45,22 @@ pub fn play_pwsh_on(played: &taskproxy::os::Played, play: impl Fn(&Ran, &mut Cal
         play(&ran, &mut call)
     });
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taskproxy::os::{Os, Spec};
+
+    /// A run with `-File` as its last argument is kept, with no arguments, rather than panicking the played PowerShell.
+    #[test]
+    fn a_run_ending_in_file_is_kept_with_no_arguments() {
+        let played = taskproxy::os::Played::new();
+        let runs = play_pwsh_on(&played, |_, _| 0);
+        let ran = played.run(&Spec::new("pwsh").arg("-File"), None).unwrap();
+        assert!(ran.success(), "it ended well");
+        let runs = runs.lock().unwrap();
+        assert_eq!(runs.len(), 1, "kept");
+        assert!(runs[0].args.is_empty());
+    }
 }

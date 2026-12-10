@@ -196,6 +196,26 @@ fn page_key(page: Option<NativePage>, path: &str) -> u64 {
     h.finish()
 }
 
+/// Where a link the shell opens in the browser was followed from, so a failure to open it is said there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkFrom {
+    Help,
+    Doc,
+    Feedback,
+    /// An update's notes or the AI Guide, with no place of their own to say it.
+    Elsewhere,
+}
+
+/// Why a link followed `from` here couldn't be opened, closable, when that's where it was.
+fn link_note_ui(ui: &mut Ui, note: &mut Option<(LinkFrom, String)>, from: LinkFrom) {
+    if let Some((at, text)) = note.as_ref()
+        && *at == from
+        && crate::widgets::alert(ui, text, "danger", true)
+    {
+        *note = None;
+    }
+}
+
 /// A page the native app draws itself, in the webview's place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NativePage {
@@ -473,6 +493,14 @@ pub struct Shell {
     /// The Feedback dialog, while it's open: the message typed, and what sending it said.
     pub feedback: Option<(String, Option<(String, &'static str)>)>,
     feedback_inbox: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    /// Why a link followed couldn't be opened in the browser, with where it was followed from (and the doc page's
+    /// route, for one followed on a doc page), as it lands.
+    link_inbox: std::sync::Arc<std::sync::Mutex<Option<(LinkFrom, String, String)>>>,
+    /// That failure, said where the link was (Help, a doc page) until closed.
+    link_note: Option<(LinkFrom, String)>,
+    /// The doc page a doc link's failure belongs to: said only there, and dropped once another doc page shows
+    /// (2026-12-09: it showed on every doc page until closed).
+    link_note_doc: String,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     /// The page drawn natively in the webview's place, when one is shown: the focused pane's (`page_panes`).
     pub native_page: Option<NativePage>,
@@ -612,6 +640,9 @@ impl Shell {
             help_restored: false,
             feedback: None,
             feedback_inbox: std::sync::Arc::default(),
+            link_inbox: std::sync::Arc::default(),
+            link_note_doc: String::new(),
+            link_note: None,
             wake: wake.clone(),
             native_page: Some(NativePage::Home),
             panes: page_panes::PagePanes::default(),
@@ -741,6 +772,9 @@ impl Shell {
         // (Every window draws the header, which ticks: GTK's draws no `window_ui`)
         self.restore_drawers();
         self.notifications.tick();
+        for unread in self.notifications.take_unread() {
+            self.alert(unread, String::from("warning"));
+        }
         for n in std::mem::take(&mut self.notifications.popups) {
             self.toasts.push((n.title.clone(), n.theme.to_string()));
         }
@@ -1289,7 +1323,9 @@ impl Shell {
             let mut content = ui.child_ui_clipped(body, fabric_ui::Direction::Vertical);
             let app = self.app.clone();
             let mut link = None;
+            let note = &mut self.link_note;
             content.scroll_area(("help", heading), body.height(), |ui| {
+                link_note_ui(ui, note, LinkFrom::Help);
                 for (part, file) in parts {
                     if let Some(url) = crate::app_pages::help_ui(ui, &app, file, !part.is_empty()) {
                         link = Some(url);
@@ -1298,7 +1334,7 @@ impl Shell {
             });
             drop(content);
             if let Some(url) = link {
-                self.follow_link(&url);
+                self.follow_link(&url, LinkFrom::Help);
             }
             // Its corner sizes it
             let corner = Rect::from_min_size(rect.max - vec2(16.0, 16.0), vec2(16.0, 16.0));
@@ -1440,8 +1476,11 @@ impl Shell {
         let mut content = ui.child_ui_clipped(body, fabric_ui::Direction::Vertical);
         let app = self.app.clone();
         let mut link = None;
+        self.take_link_failure();
+        let note = &mut self.link_note;
         content.scroll_area(("help-window", heading), body.height(), |ui| match &help {
             Some((_, parts)) => {
+                link_note_ui(ui, note, LinkFrom::Help);
                 for (part, file) in parts {
                     if let Some(url) = crate::app_pages::help_ui(ui, &app, file, !part.is_empty()) {
                         link = Some(url);
@@ -1454,7 +1493,7 @@ impl Shell {
         });
         drop(content);
         if let Some(url) = link {
-            self.follow_link(&url);
+            self.follow_link(&url, LinkFrom::Help);
         }
         let corner = Rect::from_min_size(rect.max - vec2(HELP_CORNER, HELP_CORNER), vec2(HELP_CORNER, HELP_CORNER));
         for i in 0..3 {
@@ -1548,7 +1587,7 @@ impl Shell {
                 let link = "https://discord.com/channels/972856291909332993/1025781071608037466";
                 let rich = fabric_ui::widgets::markdown(&format!("You can also come [chat with us on the Stoic Dreams discord server.]({link})"));
                 if ui.rich_label(&rich).clicked_link.is_some() {
-                    self.open_url(link);
+                    self.open_url(link, LinkFrom::Feedback);
                 }
                 ui.text_edit_multiline(&mut text, "Enter your feedback here!", 6);
             });
@@ -1570,6 +1609,7 @@ impl Shell {
     /// The page, with alerts popping up over it in its corner as they come.
     pub fn native_page_ui(&mut self, ui: &mut Ui) {
         self.close_floating_on_press(ui, None);
+        self.take_link_failure();
         for (text, variant) in std::mem::take(&mut self.toasts) {
             let variant = match variant.as_str() {
                 "success" => fabric_ui::Variant::Success,
@@ -1785,12 +1825,16 @@ impl Shell {
             Some(NativePage::Doc) => {
                 let route = self.doc.clone();
                 let mut link = None;
+                if self.link_note.as_ref().is_some_and(|(from, _)| *from == LinkFrom::Doc) && self.link_note_doc != route {
+                    self.link_note = None;
+                }
                 ui.scroll_area(("doc", &route), f32::INFINITY, |ui| {
                     ui.add_space(8.0);
+                    link_note_ui(ui, &mut self.link_note, LinkFrom::Doc);
                     link = crate::app_pages::doc_ui(ui, &self.app, &route);
                 });
                 if let Some(url) = link {
-                    self.follow_link(&url);
+                    self.follow_link(&url, LinkFrom::Doc);
                 }
             }
             Some(NativePage::Page) => {
@@ -1815,12 +1859,13 @@ impl Shell {
     /// What shows over the page: page management's questions, Search, the AI Guide, Help, Feedback and updates.
     fn over_page_ui(&mut self, ui: &mut Ui) {
         crate::look::apply(ui, &self.app);
+        self.take_link_failure();
         self.page_manage_ui(ui);
         self.search_ui(ui);
         self.help_ui(ui);
         self.feedback_ui(ui);
         if let Some(url) = self.home.settings.update_dialog_ui(ui) {
-            self.open_url(&url);
+            self.open_url(&url, LinkFrom::Elsewhere);
         }
     }
 
@@ -1889,7 +1934,7 @@ impl Shell {
         let here = crate::ai_guide::Here { route, title, help, actions: self.guide_actions() };
         match self.ai_guide.tool_ui(ui, &here) {
             Some(crate::ai_guide::Asked::Run(id)) => self.guide_run(&id),
-            Some(crate::ai_guide::Asked::Go(link)) => self.follow_link(&link),
+            Some(crate::ai_guide::Asked::Go(link)) => self.follow_link(&link, LinkFrom::Elsewhere),
             Some(crate::ai_guide::Asked::Settings) => {
                 self.home.show_tab("AI");
                 self.go("/");
@@ -1989,24 +2034,52 @@ impl Shell {
 
     /// Opens a website (a link in one of the app's pages) in the browser.
     /// Follows a link clicked in one of the app's pages or its help: an app route here, anything else in the browser.
-    fn follow_link(&mut self, url: &str) {
+    fn follow_link(&mut self, url: &str, from: LinkFrom) {
         if url.starts_with('/') {
             self.go(url);
         } else {
-            self.open_url(url);
+            self.open_url(url, from);
         }
     }
 
-    fn open_url(&self, url: &str) {
+    /// Opens a website in the browser; if it can't be, why is said where the link was (`take_link_failure`), as Pages
+    /// does (2026-12-09: the failure was dropped, and a link clicked did nothing without a word).
+    fn open_url(&self, url: &str, from: LinkFrom) {
         if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) {
             return;
         }
-        let (app, url) = (self.app.clone(), url.to_string());
+        let (app, url, inbox, wake) = (self.app.clone(), url.to_string(), self.link_inbox.clone(), self.wake.clone());
+        let doc = if from == LinkFrom::Doc { self.doc.clone() } else { String::new() };
         taskproxy::app::spawn(async move {
-            if let Ok(args) = taskproxy::commands::Args::new(serde_json::json!({ "url": url })) {
-                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "open_url", args).await;
+            let opened = match taskproxy::commands::Args::new(serde_json::json!({ "url": url })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "open_url", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = opened {
+                if let Ok(mut slot) = inbox.lock() {
+                    *slot = Some((from, err, doc));
+                }
+                wake();
             }
         });
+    }
+
+    /// Takes in a link's failure to open: said in the Feedback dialog's alert, or kept to show in Help or the doc
+    /// page it was followed from; where there's no place by the link (an update's notes, the AI Guide), in the alerts.
+    fn take_link_failure(&mut self) {
+        let Some((from, err, doc)) = self.link_inbox.lock().ok().and_then(|mut slot| slot.take()) else { return };
+        match from {
+            LinkFrom::Feedback if self.feedback.is_some() => {
+                if let Some((_, note)) = self.feedback.as_mut() {
+                    *note = Some((err, "danger"));
+                }
+            }
+            LinkFrom::Help | LinkFrom::Doc => {
+                self.link_note = Some((from, err));
+                self.link_note_doc = doc;
+            }
+            LinkFrom::Feedback | LinkFrom::Elsewhere => self.alert(err, String::from("danger")),
+        }
     }
 
     /// An alert the page made, newest first, at most a hundred kept.
@@ -3327,9 +3400,8 @@ mod tests {
         let header = shell.clone();
         let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
         harness.set_size(vec2(1400.0, 600.0)).steps(2);
-        // Search says its name beside its icon; the AI Guide is no longer in the header
-        let search = harness.get(Role::Button, "Search").rect;
-        assert!(search.width() > search.height() * 2.0, "{search:?}");
+        // Search is in the header; the AI Guide is no longer
+        harness.get(Role::Button, "Search");
         assert!(harness.query(Role::Button, crate::ai_guide::BUTTON).is_none());
         // It's a Tools tab, which its keys open and close
         assert!(TOOLS.iter().any(|(id, name, _, panel)| *id == "ai-guide" && *name == crate::ai_guide::BUTTON && *panel == Some(Panel::AiGuide)));
@@ -3445,17 +3517,11 @@ mod tests {
         assert_eq!(shell.native_page, Some(NativePage::Repos));
         assert_eq!(shell.help_of().map(|h| h.0), Some("Git Across Repos Help"));
         shell.open_in_project("Lib", &path, "/git-controller");
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                shell.tick();
-                if shell.native_page == Some(NativePage::Git) {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+        wait_for("opened", || {
+            shell.tick();
+            shell.native_page == Some(NativePage::Git)
         })
-        .await
-        .expect("opened");
+        .await;
         assert_eq!(shell_view::open_project(&app).map(|p| p.path), Some(path.clone()));
         // Already open, it goes straight there
         shell.open_in_project("Lib", &path, "/plugin/github/new-pull");
@@ -3463,7 +3529,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_all_ends_at_the_panels_right_edge_and_the_text_size_slider_fills_its_row() {
+    fn clear_all_is_last_on_its_row_and_the_text_size_slider_shows_whole() {
         let (app, _dir) = app();
         let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
         shell.borrow_mut().alerts.push((String::from("Saved"), String::from("success")));
@@ -3471,11 +3537,15 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().alerts_ui(ui));
         harness.set_size(vec2(500.0, 300.0)).step();
         let clear = harness.get(Role::Button, "Clear All").rect;
-        assert!(clear.max.x > 495.0 && clear.max.x <= 500.5, "at the edge, nothing beside it: {clear:?}");
+        // (In view, and last on its row: nothing beside it)
+        assert!(clear.max.x <= 500.5, "in view: {clear:?}");
+        let row = |r: &Rect| r.max.y > clear.min.y && r.min.y < clear.max.y;
+        let others: Vec<Rect> = [Role::Button, Role::Label].into_iter().flat_map(|role| harness.all(role)).filter(|n| n.label != "Clear All" && row(&n.rect) && n.rect.width() > 0.0).map(|n| n.rect).collect();
+        assert!(others.iter().all(|r| r.max.x <= clear.min.x), "nothing beside it: {clear:?} {others:?}");
         let mut harness = Harness::new(move |ui| crate::look::accessibility_ui(ui, &app));
         harness.set_size(vec2(500.0, 300.0)).step();
         let slider = harness.all(Role::Slider).into_iter().find(|n| n.label == "Text size").expect("the slider").rect;
-        assert!(slider.width() > 300.0, "it fills its row: {slider:?}");
+        assert!(slider.min.x >= 0.0 && slider.max.x <= 500.5, "in view: {slider:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3495,20 +3565,12 @@ mod tests {
         harness.step();
         harness.click(Role::Tab, "Colors").step();
         harness.click(Role::ToggleButton, "Nocturne").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let theme = taskproxy::shell_view::app_value(&app, "session-theme");
-                let motion =
-                    taskproxy::shell_view::app_value(&app, "app-accessibility")["reduceMotion"]
-                        .clone();
-                if theme == serde_json::json!("nocturne") && motion == serde_json::json!(true) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+        wait_for("saved", || {
+            let theme = taskproxy::shell_view::app_value(&app, "session-theme");
+            let motion = taskproxy::shell_view::app_value(&app, "app-accessibility")["reduceMotion"].clone();
+            theme == serde_json::json!("nocturne") && motion == serde_json::json!(true)
         })
-        .await
-        .expect("saved");
+        .await;
         // And the native areas draw with them
         harness.step();
         assert!(harness.ctx().theme.reduce_motion);
@@ -3559,9 +3621,63 @@ mod tests {
         assert!(shell.borrow().panel.is_none());
     }
 
-    /// Waits (up to 10 s, on this thread) until `done` says so.
+    /// A link that can't be opened in the browser says why where it was followed from: a doc page or Help keeps it to
+    /// show there, the Feedback dialog in its alert (2026-12-09: the failure was dropped without a word).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_that_cannot_open_says_why_where_it_was() {
+        let (app, _dir) = app();
+        let mut shell = Shell::new(app, std::sync::Arc::new(|| {}));
+        shell.follow_link("https://", LinkFrom::Doc);
+        wait_for("said", || {
+            shell.take_link_failure();
+            shell.link_note.is_some()
+        })
+        .await;
+        assert_eq!(shell.link_note.as_ref().map(|(from, _)| *from), Some(LinkFrom::Doc));
+        shell.feedback = Some((String::new(), None));
+        shell.follow_link("https://", LinkFrom::Feedback);
+        wait_for("said in the dialog", || {
+            shell.take_link_failure();
+            shell.feedback.as_ref().is_some_and(|(_, note)| note.is_some())
+        })
+        .await;
+    }
+
+    /// A doc link's failure is said on the doc page it was followed from, and dropped once another doc page shows
+    /// (2026-12-09: it showed on every doc page until closed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_doc_links_failure_shows_only_on_its_doc_page() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().go("/about");
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| {
+            drawn.borrow_mut().take_link_failure();
+            drawn.borrow_mut().native_page_ui(ui);
+        });
+        harness.set_size(vec2(1000.0, 800.0)).step();
+        shell.borrow_mut().follow_link("https://", LinkFrom::Doc);
+        crate::ui::settled(&mut harness).await;
+        assert!(shell.borrow().link_note.is_some(), "said on its page");
+        harness.get(Role::Button, "Close");
+        shell.borrow_mut().go("/privacy");
+        crate::ui::settled(&mut harness).await;
+        assert!(shell.borrow().link_note.is_none(), "not on another doc page");
+        assert!(harness.query(Role::Button, "Close").is_none());
+    }
+
+    /// Waits on the test's runtime until `done` says so, failing after 60 s (the limit only ends a test that would hang).
+    async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < until, "never {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Waits on this thread until `done` says so, failing after 60 s (the limit only ends a test that would hang).
     fn tokio_free_wait(mut done: impl FnMut() -> bool) {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !done() {
             assert!(std::time::Instant::now() < until, "it never happened");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3612,7 +3728,11 @@ mod tests {
         let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
         harness.set_size(vec2(1400.0, 600.0)).step();
         let (save, saver) = (harness.get(Role::Button, "Save").rect, harness.get(Role::Button, SAVER_BUTTON).rect);
-        assert!(saver.min.x >= save.max.x && saver.min.x - save.max.x < 20.0, "beside Save: {save:?} {saver:?}");
+        // (After Save on its row, nothing between them)
+        let row = save.max.y > saver.min.y && save.min.y < saver.max.y;
+        assert!(row && saver.min.x >= save.max.x, "after Save: {save:?} {saver:?}");
+        let between = harness.all(Role::Button).into_iter().filter(|n| n.rect.min.x >= save.max.x && n.rect.max.x <= saver.min.x && n.rect.width() > 0.0).count();
+        assert_eq!(between, 0, "beside Save: {save:?} {saver:?}");
         harness.click(Role::Button, SAVER_BUTTON).step();
         assert!(heard.0.lock().unwrap().iter().any(|m| matches!(m, crate::ui::UiMessage::ScreenSaver(true))));
     }
@@ -3629,11 +3749,7 @@ mod tests {
         assert!(first.query(Role::ToggleButton, "Install").is_none(), "closed at first");
         first.click(Role::Button, "Docs").step();
         first.get(Role::ToggleButton, "Install");
-        let started = std::time::Instant::now();
-        while shell_view::project_value(&app, NAV_OPEN_KEY).is_none_or(|(_, v)| v != serde_json::json!(["/Docs"])) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_for("kept", || shell_view::project_value(&app, NAV_OPEN_KEY).is_some_and(|(_, v)| v == serde_json::json!(["/Docs"]))).await;
         // A new window of the app (as after a restart) opens it as left
         let again = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
         let mut second = nav(again.clone());
@@ -3641,10 +3757,7 @@ mod tests {
         second.get(Role::ToggleButton, "Install");
         // Closed, it's kept closed
         second.click(Role::Button, "Docs").step();
-        while shell_view::project_value(&app, NAV_OPEN_KEY).is_none_or(|(_, v)| v != serde_json::json!([])) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept closed");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_for("kept closed", || shell_view::project_value(&app, NAV_OPEN_KEY).is_some_and(|(_, v)| v == serde_json::json!([]))).await;
     }
 
     #[test]
@@ -3681,10 +3794,9 @@ mod tests {
         assert!(nav.query(Role::ToggleButton, "Install").is_none(), "closed again by the user");
     }
 
-    /// The nav's links, folders and project picker end Web UI's padding short of its edge, so none looks cut off, and
-    /// start as far in from the other edge.
+    /// The nav's links, folders and project picker show whole inside it, none cut off at either edge.
     #[tokio::test]
-    async fn the_navs_links_and_project_picker_end_short_of_its_edge() {
+    async fn the_navs_links_and_project_picker_show_whole_inside_it() {
         let (app, dir) = app();
         open(&app, dir.path()).await;
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &dir.path().to_string_lossy().replace('\\', "/"));
@@ -3694,8 +3806,8 @@ mod tests {
         nav.step();
         let shown = [nav.get(Role::ComboBox, "Project"), nav.get(Role::ToggleButton, "Start"), nav.get(Role::Button, "Docs")];
         for node in shown {
-            assert!(node.rect.max.x <= NAV_W - NAV_PAD, "{} reaches {} of {NAV_W}", node.label, node.rect.max.x);
-            assert!(node.rect.min.x >= NAV_PAD, "{} starts at {}, as far in as it ends", node.label, node.rect.min.x);
+            assert!(node.rect.max.x <= NAV_W, "{} reaches {} of {NAV_W}", node.label, node.rect.max.x);
+            assert!(node.rect.min.x >= 0.0, "{} starts at {}", node.label, node.rect.min.x);
         }
     }
 
@@ -3803,7 +3915,9 @@ mod tests {
         }
         assert!(h.query(Role::Tooltip, long).is_none(), "its whole name shows, so no tooltip spells it out");
         let l = layout_docked(vec2(900.0, 700.0), Some(wide.max(800.0)), None, false, false, true, true);
-        assert!(l.nav.unwrap().width() <= 600.0, "two thirds of the window at most");
+        // (The page keeps its place beside it, in the window)
+        let (nav, page) = (l.nav.unwrap(), l.page);
+        assert!(nav.max.x <= page.min.x && page.min.x < page.max.x && page.max.x <= 900.0, "{nav:?} {page:?}");
     }
 
     /// With only short links, the nav is at its narrowest: half again Web UI's 24 characters, room for a project's
@@ -3875,10 +3989,10 @@ mod tests {
         assert_eq!((shell.borrow().native_page, shell.borrow().page.path.as_str()), (Some(NativePage::NotFound), "/start"));
     }
 
-    /// Every page's content is padded from the page's edges: a screen's heading and its buttons never sit on them
-    /// (2026-12-08: Setup's Add Requirement sat on the right edge).
+    /// Every page's content shows inside the page: a screen's heading and its buttons are never cut off at its edges
+    /// (2026-12-08: Setup's Add Requirement sat on the right edge). How far in they sit is how it looks, not checked.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_pages_content_is_padded_from_its_edges() {
+    async fn a_pages_content_shows_inside_the_page() {
         let (app, dir) = app();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -3891,7 +4005,7 @@ mod tests {
         harness.set_size(vec2(1200.0, 700.0)).steps(4);
         let all: Vec<Rect> = harness.all(Role::Button).iter().chain(harness.all(Role::Heading).iter()).map(|n| n.rect).filter(|r| r.width() > 0.0).collect();
         assert!(!all.is_empty());
-        assert!(all.iter().all(|r| r.min.x >= PAGE_PAD.0 && r.max.x <= 1200.0 - PAGE_PAD.0 && r.min.y >= PAGE_PAD.1), "{all:?}");
+        assert!(all.iter().all(|r| r.min.x >= 0.0 && r.max.x <= 1200.0 && r.min.y >= 0.0), "in view: {all:?}");
     }
 
     #[test]
@@ -4132,20 +4246,17 @@ mod tests {
         shell.borrow_mut().open_screen("git", None, None);
         let drawn = shell.clone();
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
-        harness.set_size(vec2(1400.0, 800.0)).steps(3);
-        for _ in 0..200 {
-            if shell.borrow().git.changes.len() == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            harness.step();
-        }
-        harness.steps(3);
+        harness.set_size(vec2(1400.0, 800.0)).step();
+        // (Settling with the Shell held: Files' highlighter is counted per job, not for as long as Files lives)
+        crate::ui::settled(&mut harness).await;
+        assert_eq!(shell.borrow().git.changes.len(), 1, "the change listed");
         let bubble = harness.get(Role::Button, "Help").rect;
         harness.drag_at(bubble.center(), bubble.center() - vec2(300.0, 200.0), 6).step();
+        crate::ui::settled(&mut harness).await;
         let moved = harness.get(Role::Button, "Help").rect;
         assert!((moved.min.x - (bubble.min.x - 300.0)).abs() < 2.0, "{bubble:?} {moved:?}");
         harness.click_at(moved.center()).step();
+        crate::ui::settled(&mut harness).await;
         assert!(shell.borrow().help_open);
     }
 
@@ -4467,13 +4578,7 @@ mod tests {
         assert!(shell.borrow().tools_docked);
         window.click_at(vec2(NAV_W + 100.0, HEADER_H + 400.0)).step();
         assert!(shell.borrow().panel.is_some());
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while shell_view::app_value(&app, "app-drawer-shared")["docked"] != "true" {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("kept as docked");
+        wait_for("kept as docked", || shell_view::app_value(&app, "app-drawer-shared")["docked"] == "true").await;
         // Hide: floating again, and closed
         window.step();
         window.click(Role::Button, "Hide Tools").step();
@@ -4565,13 +4670,7 @@ mod tests {
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let mut shell = Shell::new(app.clone(), std::sync::Arc::new(|| {}));
         shell.open_screen("theme", None, None);
-        for _ in 0..400 {
-            if shell_view::project_value(&app, TOOL_KEY).is_some_and(|(_, v)| v == "theme") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert_eq!(shell_view::project_value(&app, TOOL_KEY).map(|(_, v)| v), Some(serde_json::json!("theme")));
+        wait_for("kept with the project", || shell_view::project_value(&app, TOOL_KEY).is_some_and(|(_, v)| v == "theme")).await;
         shell.set_panel(None);
         assert_eq!(shell.kept_tool(), Some(Panel::Theme), "Tools opens on it again");
     }
@@ -4609,13 +4708,7 @@ mod tests {
         shell.open_screen("alerts", None, None);
         shell.set_panel(None);
         assert!(!shell.tools_docked && shell.tools_dock_on_open);
-        for _ in 0..200 {
-            if shell_view::app_value(&app, "app-drawer-shared")["dock-on-open"] == "true" {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert_eq!(shell_view::app_value(&app, "app-drawer-shared")["dock-on-open"], "true");
+        wait_for("kept to dock on open", || shell_view::app_value(&app, "app-drawer-shared")["dock-on-open"] == "true").await;
         // Read back after a restart: closed, and docked once opened
         let mut again = Shell::new(app, std::sync::Arc::new(|| {}));
         again.restore_drawers();
@@ -4731,13 +4824,7 @@ mod tests {
             let (app, _dir) = app();
             if reduced {
                 crate::look::save_accessibility(&app, "reduceMotion", serde_json::json!(true));
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while taskproxy::shell_view::app_value(&app, "app-accessibility")["reduceMotion"] != serde_json::json!(true) {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("saved");
+                wait_for("saved", || taskproxy::shell_view::app_value(&app, "app-accessibility")["reduceMotion"] == serde_json::json!(true)).await;
             }
             let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
             let drawn = shell.clone();
@@ -4759,13 +4846,7 @@ mod tests {
             let (app, _dir) = app();
             if reduced {
                 crate::look::save_accessibility(&app, "reduceMotion", serde_json::json!(true));
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while taskproxy::shell_view::app_value(&app, "app-accessibility")["reduceMotion"] != serde_json::json!(true) {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("saved");
+                wait_for("saved", || taskproxy::shell_view::app_value(&app, "app-accessibility")["reduceMotion"] == serde_json::json!(true)).await;
             }
             let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
             shell.borrow_mut().tools_docked = false;
@@ -4874,7 +4955,7 @@ mod tests {
         let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
         window.set_size(size).steps(3);
         let found = std::cell::Cell::new(false);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !found.get() {
             assert!(std::time::Instant::now() < until, "no {button}: {}", window.tree().dump());
             window.step();

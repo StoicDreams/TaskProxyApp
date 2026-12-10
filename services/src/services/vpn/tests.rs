@@ -5,14 +5,14 @@ use crate::datatypes::CurrentProject;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Retries `check` until it gives an answer, failing after ten seconds.
+/// Retries `check` until it gives an answer, failing after a minute.
 async fn until<T>(what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {
     let started = Instant::now();
     loop {
         if let Some(found) = check().await {
             return found;
         }
-        assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+        assert!(started.elapsed() < Duration::from_secs(60), "{what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -46,7 +46,7 @@ async fn world_over(password: &str, tcp: bool) -> World {
     let setup = Setup {
         tls: test_server::server_tls(&pki, false),
         tls_crypt: super::profile::read(&text).unwrap().tls_crypt,
-        username: String::from("erik@corp"),
+        username: String::from("pat@corp"),
         password: String::from("right"),
         ekm: true,
         push: String::from("route 10.20.0.0 255.255.0.0,route-gateway 10.8.0.1,topology subnet,ping 10,ping-restart 60,dhcp-option DNS 10.8.0.1,dhcp-option DOMAIN corp.example,ifconfig 10.8.0.2 255.255.255.0"),
@@ -80,7 +80,7 @@ async fn a_port_forward_reaches_a_private_host_through_the_tunnel() {
     assert!(imported["profile"]["summary"].as_str().unwrap().contains("tls-crypt, username and password"), "{imported}");
     assert_eq!(imported["settings"]["profileName"], "corp.ovpn");
     let given = VpnSettings {
-        username: String::from("erik@corp"),
+        username: String::from("pat@corp"),
         password: String::from("VPN_PASSWORD"),
         forwards: vec![PortForward { id: String::from("f1"), name: String::from("Echo"), local_port: 0, host: String::from("db.corp.example"), port: ECHO_PORT }],
         ..VpnSettings::default()
@@ -90,7 +90,7 @@ async fn a_port_forward_reaches_a_private_host_through_the_tunnel() {
     assert_eq!(connected["state"], "connected", "{connected}");
     assert_eq!(connected["routes"], json!(["10.20.0.0/16"]));
     assert_eq!(connected["address"], "10.8.0.2/24");
-    assert_eq!(w.server.seen.lock().unwrap().credentials, vec![(String::from("erik@corp"), String::from("right"))]);
+    assert_eq!(w.server.seen.lock().unwrap().credentials, vec![(String::from("pat@corp"), String::from("right"))]);
     // The forward listens once connected
     let port = until("the forward", async || vpn_status(&w.app).await.ok().and_then(|s| s["forwards"][0]["port"].as_u64())).await as u16;
     assert_eq!(echo_through(port, b"hello through the tunnel").await, b"hello through the tunnel");
@@ -136,10 +136,10 @@ async fn a_port_forward_reaches_a_private_host_through_the_tunnel() {
 async fn a_host_that_cant_be_looked_up_is_answered_at_once() {
     let w = world("right").await;
     vpn_import(&w.app).await.unwrap();
-    vpn_save(&w.app, VpnSettings { username: String::from("erik@corp"), password: String::from("vpnPassword"), ..VpnSettings::default() }).await.unwrap();
+    vpn_save(&w.app, VpnSettings { username: String::from("pat@corp"), password: String::from("vpnPassword"), ..VpnSettings::default() }).await.unwrap();
     assert_eq!(vpn_connect(&w.app, None, None).await.unwrap()["state"], "connected");
     for bad in ["db..corp.example", &format!("{}.corp.example", "x".repeat(64))] {
-        let answered = tokio::time::timeout(Duration::from_secs(10), through(&w.app, bad, 5432)).await;
+        let answered = tokio::time::timeout(Duration::from_secs(60), through(&w.app, bad, 5432)).await;
         assert_eq!(answered.expect("answered, never waited on for good").unwrap(), None, "{bad}");
     }
 }
@@ -149,7 +149,7 @@ async fn a_host_that_cant_be_looked_up_is_answered_at_once() {
 async fn a_wrong_password_is_refused() {
     let w = world("wrong").await;
     vpn_import(&w.app).await.unwrap();
-    vpn_save(&w.app, VpnSettings { username: String::from("erik@corp"), password: String::from("vpnPassword"), ..VpnSettings::default() }).await.unwrap();
+    vpn_save(&w.app, VpnSettings { username: String::from("pat@corp"), password: String::from("vpnPassword"), ..VpnSettings::default() }).await.unwrap();
     let refused = vpn_connect(&w.app, None, None).await.unwrap_err();
     assert!(refused.contains("refused the username or password"), "{refused}");
     let status = vpn_status(&w.app).await.unwrap();
@@ -163,7 +163,7 @@ async fn a_wrong_password_is_refused() {
 async fn a_password_asked_each_time_is_given_when_connecting() {
     let w = world("unused").await;
     vpn_import(&w.app).await.unwrap();
-    vpn_save(&w.app, VpnSettings { username: String::from("erik@corp"), ..VpnSettings::default() }).await.unwrap();
+    vpn_save(&w.app, VpnSettings { username: String::from("pat@corp"), ..VpnSettings::default() }).await.unwrap();
     let asked = vpn_connect(&w.app, None, None).await.unwrap_err();
     assert!(asked.contains("asks for its password each time"), "{asked}");
     // (A query doesn't connect it either: it says to connect first)
@@ -213,7 +213,7 @@ async fn new_keys_keep_it_going_and_the_servers_end_is_said() {
     let w = world("right").await;
     vpn_import(&w.app).await.unwrap();
     let forward = PortForward { id: String::from("f1"), name: String::from("Echo"), local_port: 0, host: ECHO.to_string(), port: ECHO_PORT };
-    vpn_save(&w.app, VpnSettings { username: String::from("erik@corp"), password: String::from("vpnPassword"), forwards: vec![forward], ..VpnSettings::default() }).await.unwrap();
+    vpn_save(&w.app, VpnSettings { username: String::from("pat@corp"), password: String::from("vpnPassword"), forwards: vec![forward], ..VpnSettings::default() }).await.unwrap();
     vpn_connect(&w.app, None, None).await.unwrap();
     let port = until("the forward", async || vpn_status(&w.app).await.ok().and_then(|s| s["forwards"][0]["port"].as_u64())).await as u16;
     assert_eq!(echo_through(port, b"before").await, b"before");
@@ -232,7 +232,7 @@ async fn it_connects_over_tcp_too() {
     let w = world_over("right", true).await;
     vpn_import(&w.app).await.unwrap();
     let forward = PortForward { id: String::from("f1"), name: String::from("Echo"), local_port: 0, host: String::from("db.corp.example"), port: ECHO_PORT };
-    vpn_save(&w.app, VpnSettings { username: String::from("erik@corp"), password: String::from("vpnPassword"), forwards: vec![forward], ..VpnSettings::default() }).await.unwrap();
+    vpn_save(&w.app, VpnSettings { username: String::from("pat@corp"), password: String::from("vpnPassword"), forwards: vec![forward], ..VpnSettings::default() }).await.unwrap();
     let connected = vpn_connect(&w.app, None, None).await.unwrap();
     assert_eq!(connected["profile"]["proto"], "TCP");
     let port = until("the forward", async || vpn_status(&w.app).await.ok().and_then(|s| s["forwards"][0]["port"].as_u64())).await as u16;

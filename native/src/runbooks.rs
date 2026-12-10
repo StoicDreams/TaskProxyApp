@@ -411,7 +411,7 @@ mod tests {
         h.set_size(vec2(900.0, 600.0)).step();
         let started = Instant::now();
         while h.query(Role::Link, "Gateway down").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -439,7 +439,7 @@ mod tests {
         h.set_size(vec2(900.0, 600.0)).step();
         let started = Instant::now();
         while h.query(Role::Label, "No runbooks yet").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -462,7 +462,7 @@ mod tests {
         h.set_size(vec2(900.0, 600.0)).step();
         let started = Instant::now();
         while page.borrow().follow.is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{:?}", page.borrow().note);
+            assert!(started.elapsed() < Duration::from_secs(60), "{:?}", page.borrow().note);
             h.step();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -492,7 +492,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }

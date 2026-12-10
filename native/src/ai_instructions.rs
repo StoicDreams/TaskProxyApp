@@ -61,6 +61,8 @@ pub struct Editor {
     /// The project the boxes were read for, once read.
     boxes_for: Option<Option<String>>,
     note: Option<String>,
+    /// Why a save didn't land, for the note on the next frame.
+    failed: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[cfg(test)]
@@ -84,7 +86,7 @@ impl Editor {
     }
 
     fn with(app: AppCtx, wake: Wake, blocks: Vec<usize>, block: usize) -> Editor {
-        Editor { app, wake, blocks, block, boxes: HashMap::new(), saved: HashMap::new(), pending: HashSet::new(), typed: None, waking_for: None, boxes_for: None, note: None }
+        Editor { app, wake, blocks, block, boxes: HashMap::new(), saved: HashMap::new(), pending: HashSet::new(), typed: None, waking_for: None, boxes_for: None, note: None, failed: Arc::default() }
     }
 
     /// The blocks' names, in their tabs' order.
@@ -93,12 +95,23 @@ impl Editor {
         self.blocks.iter().map(|at| BLOCKS[*at].0).collect()
     }
 
+    /// Sends a save, saying in the note when it didn't land: refused, or for a project closed before it went in
+    /// (2026-12-09: its answer was dropped, and what was typed was lost without a word).
     fn send(&self, name: &str, args: Value) {
-        let (app, wake, name) = (self.app.clone(), self.wake.clone(), name.to_string());
+        let (app, wake, failed, name) = (self.app.clone(), self.wake.clone(), self.failed.clone(), name.to_string());
         let ordered = name.starts_with("patch_");
         crate::ui::spawn_command(app.turns(), ordered, async move {
-            if let Ok(args) = Args::new(args) {
-                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await;
+            let kept = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
+                Err(err) => Err(err),
+            };
+            let why = match kept {
+                Err(err) => Some(err),
+                Ok(rev) if name == "patch_project_data" && rev.as_u64() == Some(0) => Some(String::from("the project closed before it went in")),
+                Ok(_) => None,
+            };
+            if let (Some(why), Ok(mut failed)) = (why, failed.lock()) {
+                *failed = Some(format!("What you typed wasn't saved: {why}"));
             }
             wake();
         });
@@ -217,6 +230,9 @@ impl Editor {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.flush(false);
         self.sync();
+        if let Some(failed) = self.failed.lock().ok().and_then(|mut f| f.take()) {
+            self.note = Some(failed);
+        }
         if let Some(note) = self.note.clone()
             && crate::widgets::alert(ui, &note, "warning", true)
         {
@@ -383,16 +399,34 @@ mod tests {
         (app, dir)
     }
 
-    /// Steps the harness until `done`, as saving goes through the app's runtime.
+    /// Steps the harness until `done`, as saving goes through the app's runtime, failing after 60 s (only to end a
+    /// test that would hang).
     async fn until(harness: &mut Harness<'_>, mut done: impl FnMut() -> bool) {
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
             harness.step();
             if done() {
                 return;
             }
+            assert!(std::time::Instant::now() < deadline, "never happened");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("never happened");
+    }
+
+    /// A save that doesn't land, as for a project closed before it went in, says so in the note (2026-12-09: its
+    /// answer was dropped, and what was typed was lost without a word).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_that_doesnt_land_says_so() {
+        let (app, _dir) = app().await;
+        let editor = Rc::new(RefCell::new(Editor::all(app.clone(), Arc::new(|| {}))));
+        let drawn = editor.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(fabric_ui::vec2(1000.0, 900.0)).step();
+        crate::ui::settled(&mut harness).await;
+        editor.borrow().send("patch_project_data", json!({ "id": "a closed project", "patch": { "set": { "_ai": {} } }, "screen": "native-ai" }));
+        crate::ui::settled(&mut harness).await;
+        let note = editor.borrow().note.clone().unwrap_or_default();
+        assert!(note.contains("wasn't saved") && note.contains("project closed"), "{note}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

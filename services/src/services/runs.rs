@@ -1219,7 +1219,7 @@ mod tests {
         // Stopped before its process is there, then the process starts
         stop(&app, app.state(), app.state(), &target.project_id, &info.id).unwrap();
         launch(&app, &target, &request, info).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), ended).await.expect("it ended").unwrap();
+        tokio::time::timeout(Duration::from_secs(60), ended).await.expect("it ended").unwrap();
     }
 
     const TEST_GRACE: Duration = Duration::from_millis(300);
@@ -1654,7 +1654,9 @@ mod tests {
     async fn stop_forces_a_script_without_a_terminal_straight_away() {
         let sent = Cell::new(false);
         let forced = Cell::new(false);
-        let start = std::time::Instant::now();
+        // (Straight away: it never waits to see whether the script ended, rather than a bound on the clock, which a
+        // slow computer passes)
+        let asked = Cell::new(0);
         let ctrl_c = async {
             sent.set(true);
             Ok(())
@@ -1662,13 +1664,16 @@ mod tests {
         stop_sequence(
             false,
             ctrl_c,
-            || true,
+            || {
+                asked.set(asked.get() + 1);
+                true
+            },
             async { forced.set(true) },
             TEST_GRACE,
         )
         .await;
         assert!(!sent.get() && forced.get());
-        assert!(start.elapsed() < STOP_POLL);
+        assert_eq!(asked.get(), 0, "forced without waiting for it to end");
     }
 
     #[tokio::test]

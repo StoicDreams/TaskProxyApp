@@ -373,7 +373,7 @@ mod tests {
         let hello = ClientHello {
             source: KeySource { pre_master: [1; 48], random1: [2; 32], random2: [3; 32] },
             options: options_string(false),
-            credentials: Some((String::from("erik"), String::from("pass"))),
+            credentials: Some((String::from("pat"), String::from("pass"))),
             peer_info: peer_info("2.3.0"),
         };
         let bytes = hello.encode();
@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(&bytes[5..53], &[1; 48]);
         let options_at = 117;
         assert_eq!(u16::from_be_bytes([bytes[options_at], bytes[options_at + 1]]) as usize, options_string(false).len() + 1);
-        assert!(bytes.windows(6).any(|w| w == b"erik\0\0"));
+        assert!(bytes.windows(5).any(|w| w == b"pat\0\0"));
         assert_eq!(ClientHello::decode(&bytes).unwrap(), hello);
         let no_auth = ClientHello { credentials: None, ..hello };
         assert_eq!(ClientHello::decode(&no_auth.encode()).unwrap().credentials, None);

@@ -190,11 +190,34 @@ async fn send(app: &AppCtx, kind: &str, url: &str, text: &str) -> Result<(), Str
     if (200..300).contains(&reply.status) { Ok(()) } else { Err(format!("The webhook answered {}.", reply.status)) }
 }
 
+/// The event a failed send is said in, as an alert of the app's: `{ "text" }`.
+pub const SEND_FAILED: &str = "team-notify-failed";
+
+/// The service's name, as the person chose it in Settings.
+fn service_name(kind: &str) -> &str {
+    match kind {
+        "slack" => "Slack",
+        "teams" => "Microsoft Teams",
+        "discord" => "Discord",
+        other => other,
+    }
+}
+
+/// Sends `text` for something that happened (`what`: "a commit", ...), and when it can't be sent says so in an alert,
+/// naming the channel and why, every time (2026-12-09: the error was dropped, so a revoked webhook failed silently
+/// for good).
+async fn send_or_say(app: &AppCtx, settings: &NotifySettings, webhook: &str, what: &str, text: &str) {
+    if let Err(err) = send(app, &settings.kind, webhook, text).await {
+        let text = format!("Team Notifications couldn't tell {} (the webhook in {}) of {what}: {err}", service_name(&settings.kind), settings.webhook);
+        crate::events::send(app, SEND_FAILED, json!({ "text": crate::services::secrets::redact_text(&text, &crate::services::secrets::known_values_now(app)) }));
+    }
+}
+
 /// A commit of the open project was pushed: said when it's set to send commits.
 pub async fn commit_pushed(app: &AppCtx, branch: &str, message: &str, tickets: &[String], url: Option<&str>) {
     let Some((settings, webhook, _, project)) = settings_and_url(app) else { return };
     if settings.on && settings.commits {
-        let _ = send(app, &settings.kind, &webhook, &worded(app, &settings, "commit", &commit_fields(&project, branch, message, tickets, url))).await;
+        send_or_say(app, &settings, &webhook, "a commit pushed", &worded(app, &settings, "commit", &commit_fields(&project, branch, message, tickets, url))).await;
     }
 }
 
@@ -206,7 +229,7 @@ pub async fn run_ended(app: &AppCtx, project_id: &str, terminal: &str, exit: Opt
         return;
     }
     let output = app.state::<super::runs::Runs>().lock().ok().and_then(|r| r.output(project_id, terminal, None, None)).map(|o| o.data).unwrap_or_default();
-    let _ = send(app, &settings.kind, &webhook, &worded(app, &settings, "run", &run_fields(&project, terminal, exit, &tail(&output)))).await;
+    send_or_say(app, &settings, &webhook, &format!("{terminal} ending"), &worded(app, &settings, "run", &run_fields(&project, terminal, exit, &tail(&output)))).await;
 }
 
 /// An agent's job in the project at `root` ended: said when agents are set to send, and `root` is the open project.
@@ -217,7 +240,7 @@ pub async fn agent_ended(app: &AppCtx, root: &str, agent: &str, state: &str, res
     }
     let Some((settings, webhook, _, project)) = settings_and_url(app) else { return };
     if settings.on && settings.agents {
-        let _ = send(app, &settings.kind, &webhook, &worded(app, &settings, "agent", &agent_fields(&project, agent, state, result))).await;
+        send_or_say(app, &settings, &webhook, &format!("the agent {agent} ending"), &worded(app, &settings, "agent", &agent_fields(&project, agent, state, result))).await;
     }
 }
 
@@ -242,7 +265,7 @@ pub async fn pipeline_finished(app: &AppCtx, repo: &str, state: &str, service: &
     let Some((settings, webhook, _, project)) = settings_and_url(app) else { return };
     if settings.on && settings.pipelines {
         let fields = [("project", project), ("repo", if repo.is_empty() { String::new() } else { format!(" ({repo})") }), ("service", service.to_string()), ("result", String::from(if state == "failure" { "failed" } else { "passed" })), ("url", url.to_string())];
-        let _ = send(app, &settings.kind, &webhook, &worded(app, &settings, "pipeline", &fields)).await;
+        send_or_say(app, &settings, &webhook, "a pipeline finishing", &worded(app, &settings, "pipeline", &fields)).await;
     }
 }
 
@@ -251,7 +274,7 @@ pub async fn runbook_finished(app: &AppCtx, title: &str, done: usize, steps: usi
     let Some((settings, webhook, _, project)) = settings_and_url(app) else { return };
     if settings.on && settings.runbooks {
         let fields = [("project", project), ("runbook", title.to_string()), ("done", done.to_string()), ("steps", steps.to_string())];
-        let _ = send(app, &settings.kind, &webhook, &worded(app, &settings, "runbook", &fields)).await;
+        send_or_say(app, &settings, &webhook, &format!("the runbook {title} finishing"), &worded(app, &settings, "runbook", &fields)).await;
     }
 }
 
@@ -352,6 +375,36 @@ mod tests {
         let values = vec![(String::from("teamChannel"), json!("#shop"))];
         assert_eq!(render("commit", Some(":rocket: {branch} — {message} ({TEAM_CHANNEL})"), &fields, &values), ":rocket: main — Fix the login (#shop)");
         assert_eq!(render("commit", Some("  "), &fields, &values), "Shop: a commit was pushed to main: Fix the login", "empty: Task Proxy's");
+    }
+
+    /// A send that fails (a revoked webhook) is said in an alert naming the channel and why, every time, for each
+    /// kind of message (2026-12-09: the errors were dropped).
+    #[tokio::test]
+    async fn a_failed_send_is_said_in_an_alert_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host) = crate::app::tests::test_app(dir.path());
+        let hook = "https://hooks.slack.example.com/services/T1/B2/revoked";
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = String::from("p1");
+            project.path = dir.path().to_string_lossy().to_string();
+            project.data.insert(String::from("slack_hook"), json!(hook));
+            project.variables = vec![String::from("slack_hook|secret|")];
+            project.data.insert(String::from(SETTINGS_KEY), json!({ "on": true, "kind": "slack", "webhook": "slack_hook", "commits": true, "failures": true, "agents": true, "pipelines": true, "runbooks": true }));
+        }
+        let played = crate::os::play(&app);
+        played.reply(hook, crate::os::HttpReply { status: 410, ..Default::default() });
+        let said = || host.events.lock().unwrap().iter().filter(|e| e.0 == SEND_FAILED).map(|e| e.1["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        commit_pushed(&app, "main", "Fix", &[], None).await;
+        commit_pushed(&app, "main", "Fix again", &[], None).await;
+        run_ended(&app, "p1", "Deploy", Some(2)).await;
+        agent_ended(&app, &dir.path().to_string_lossy(), "Triage", "failed", "").await;
+        pipeline_finished(&app, "", "failure", "GitHub Actions", "https://ci/1").await;
+        runbook_finished(&app, "Release", 1, 3).await;
+        let said = said();
+        assert_eq!(said.len(), 6, "{said:?}");
+        assert!(said.iter().all(|t| t.contains("Slack") && t.contains("slack_hook") && t.contains("410") && !t.contains("revoked")), "{said:?}");
+        assert!(said[2].contains("Deploy") && said[3].contains("Triage") && said[5].contains("Release"), "{said:?}");
     }
 
     /// A runbook step's message goes to the project's channel as written, its secrets masked; with no channel set up,

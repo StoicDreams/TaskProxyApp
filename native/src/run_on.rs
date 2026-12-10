@@ -82,8 +82,20 @@ pub async fn run_favorite(app: &AppCtx, target: &Match, favorite: &Value) -> Res
     Ok(started(target, &run))
 }
 
-/// The computers found with the open project too, and the project they were found for.
-type Found = (Option<String>, Vec<Match>);
+/// The computers found with the open project too: the number of the ask that found them, the project they were found
+/// for, and the list.
+type Found = (u64, Option<String>, Vec<Match>);
+
+/// Takes in the computers found by ask number `ask`, unless a newer ask's are already in: asks land in any order
+/// (2026-12-09: two asks on computers connecting and disconnecting landed either way round, and the older list brought
+/// back a computer that had disconnected).
+fn land(matches: &Mutex<Option<Found>>, ask: u64, open: Option<String>, list: Vec<Match>) {
+    if let Ok(mut m) = matches.lock()
+        && m.as_ref().is_none_or(|(taken, ..)| *taken < ask)
+    {
+        *m = Some((ask, open, list));
+    }
+}
 
 /// The choice of where to run, kept up to date as computers connect and projects open.
 pub struct RunOn {
@@ -95,6 +107,8 @@ pub struct RunOn {
     stale: Arc<std::sync::atomic::AtomicBool>,
     /// The project the matches are for.
     asked_for: Option<String>,
+    /// The number of the last ask for matches.
+    asks: u64,
     /// The computer chosen: 0 for this one, else one of the matches.
     pub chosen: usize,
     /// The computer chosen, by its id: the list can change under `chosen` (one disconnects), and a run must never go to
@@ -122,7 +136,7 @@ impl RunOn {
                 }
             })
         };
-        RunOn { app, wake, matches: Arc::default(), stale, asked_for: None, chosen: 0, picked: None, listener }
+        RunOn { app, wake, matches: Arc::default(), stale, asked_for: None, asks: 0, chosen: 0, picked: None, listener }
     }
 
     /// Asks for the matches again when computers connected or the open project changed.
@@ -133,15 +147,14 @@ impl RunOn {
             return;
         }
         self.asked_for = open.clone();
-        let (app, matches, wake) = (self.app.clone(), self.matches.clone(), self.wake.clone());
+        self.asks += 1;
+        let (app, matches, wake, ask) = (self.app.clone(), self.matches.clone(), self.wake.clone(), self.asks);
         taskproxy::app::spawn(async move {
             let found = taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_matches", Args::default()).await;
             let list: Vec<Match> = found.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(Match::from_value).collect();
             // (Not over the answer for a project opened since)
-            if taskproxy::shell_view::open_project_path(&app) == open
-                && let Ok(mut m) = matches.lock()
-            {
-                *m = Some((open, list));
+            if taskproxy::shell_view::open_project_path(&app) == open {
+                land(&matches, ask, open, list);
             }
             wake();
         });
@@ -149,7 +162,7 @@ impl RunOn {
 
     /// The computers with the open project too: none while those found were for another.
     pub fn matches(&self) -> Vec<Match> {
-        self.matches.lock().ok().and_then(|m| m.as_ref().filter(|(asked, _)| *asked == self.asked_for).map(|(_, list)| list.clone())).unwrap_or_default()
+        self.matches.lock().ok().and_then(|m| m.as_ref().filter(|(_, asked, _)| *asked == self.asked_for).map(|(_, _, list)| list.clone())).unwrap_or_default()
     }
 
     /// Where to run: None for this computer.
@@ -186,9 +199,8 @@ impl RunOn {
     pub fn set_matches(&mut self, list: Vec<Match>) {
         self.asked_for = taskproxy::shell_view::open_project_path(&self.app);
         self.stale.store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut m) = self.matches.lock() {
-            *m = Some((self.asked_for.clone(), list));
-        }
+        self.asks += 1;
+        land(&self.matches, self.asks, self.asked_for.clone(), list);
     }
 }
 
@@ -250,6 +262,20 @@ mod tests {
         assert_eq!(run_on.borrow().target(), None, "this computer, not the Laptop");
         h.step();
         assert_eq!((run_on.borrow().chosen, run_on.borrow().target()), (0, None));
+    }
+
+    /// Two asks' answers landing in either order: the older list never replaces the newer one (which no longer has a
+    /// computer that disconnected).
+    #[test]
+    fn an_older_list_of_computers_landing_last_is_dropped() {
+        let (app, _dir) = app();
+        let run_on = RunOn::new(app, Arc::new(|| {}));
+        let laptop = Match { peer: "d2".into(), name: "Laptop".into(), ..studio(true) };
+        land(&run_on.matches, 2, run_on.asked_for.clone(), vec![laptop.clone()]);
+        land(&run_on.matches, 1, run_on.asked_for.clone(), vec![studio(true), laptop.clone()]);
+        assert_eq!(run_on.matches(), vec![laptop.clone()], "Studio stays gone");
+        land(&run_on.matches, 3, run_on.asked_for.clone(), vec![studio(true), laptop]);
+        assert_eq!(run_on.matches().len(), 2, "a newer list is taken");
     }
 
     #[test]

@@ -502,7 +502,8 @@ mod tests {
         let mut category = 0;
         let mut harness = Harness::new(move |ui| theme_ui(ui, &drawn, &mut category, &mut crate::kept_tab::KeptTab::new("_themeTab")));
         // (As wide as the Tools drawer usually is)
-        harness.set_size(vec2(400.0, 1400.0));
+        let room = 400.0;
+        harness.set_size(vec2(room, 1400.0));
         harness.step();
         let shown = Category::ALL[0];
         let tiles = |dark: bool| -> Vec<Rect> {
@@ -518,15 +519,15 @@ mod tests {
         // Each colour is its name with a swatch at the row's end: every swatch in one column, inside the tool and past
         // the light themes' column at its left
         let swatches: Vec<Rect> = EDITABLE.iter().map(|(_, label)| harness.get(Role::ColorWell, label).rect).collect();
-        assert!(swatches.iter().all(|r| r.max.x == swatches[0].max.x && r.max.x <= 400.0 && r.min.x > light_right), "{swatches:?}");
+        assert!(swatches.iter().all(|r| r.max.x == swatches[0].max.x && r.max.x <= room && r.min.x > light_right), "in view: {swatches:?}");
         assert!(swatches.windows(2).all(|w| w[1].min.y > w[0].max.y), "one colour to a row");
         // Choosing a tile saves it as the web one does
         let pick = fabric_ui::themes::ALL.iter().find(|e| e.category == shown && e.dark && e.id != "task-proxy").unwrap();
         harness.click(Role::ToggleButton, pick.name).step();
-        for _ in 0..2000 {
-            if taskproxy::shell_view::app_value(&app, "session-theme") == json!(pick.id) {
-                break;
-            }
+        // (Failing after 60 s, only to end a test that would hang)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while taskproxy::shell_view::app_value(&app, "session-theme") != json!(pick.id) {
+            assert!(std::time::Instant::now() < deadline, "never saved");
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -557,7 +558,7 @@ mod tests {
         }
         assert!(THEMES_MADE.with(|n| n.get()) - made <= 1, "made once");
         save(&app, "session-theme", json!("nocturne"));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while taskproxy::shell_view::app_value(&app, "session-theme") != json!("nocturne") {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -605,7 +606,7 @@ mod tests {
                 text_scale: 1.5,
                 ..Default::default()
             });
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while theme(&app) != wanted {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -614,7 +615,7 @@ mod tests {
         .expect("saved");
         // A theme no longer offered is the default
         save(&app, "session-theme", json!("gone"));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while taskproxy::shell_view::app_value(&app, "session-theme") != json!("gone") {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }

@@ -129,75 +129,240 @@ pub fn read_block(text: &str) -> Result<Block, String> {
     Ok(block)
 }
 
-/// SQL's parts outside quotes and comments, for judging it and finding its `{NAME}`s: each char with whether it's code.
-fn code_chars(sql: &str) -> Vec<(char, bool)> {
+/// How one database reads quotes and comments, which differs enough between them to hide a statement from a generic
+/// reading (2026-12-09: `SELECT $$'$$; COMMIT; DELETE FROM t; -- '` in PostgreSQL, `SELECT 'x\'' ; COMMIT; ...` in
+/// MySQL and `SELECT 1 AS [']; COMMIT TRANSACTION; ...` in SQL Server were judged reads, and the COMMIT ended the
+/// read's transaction before the DELETE ran).
+#[derive(Clone, Copy, Default)]
+struct Lexing {
+    /// A backslash in a string escapes the next character (MySQL's default, PostgreSQL's old strings, SurrealDB's).
+    backslash: bool,
+    /// `--` starts a comment only when a space follows (MySQL).
+    mysql_comments: bool,
+    /// `#` starts a comment to the line's end (MySQL, SurrealDB).
+    hash_comments: bool,
+    /// `//` starts a comment to the line's end (SurrealDB).
+    slash_comments: bool,
+    /// `/*! ... */` and MariaDB's `/*M! ... */` are run, not comments (MySQL), so they can't be judged.
+    bang_runs: bool,
+    /// `E'...'` strings take backslash escapes, and `$tag$ ... $tag$` quotes text (PostgreSQL).
+    postgres_quotes: bool,
+    /// `[...]` names something (SQL Server, SQLite).
+    brackets: bool,
+    /// `⟨...⟩` names something (SurrealDB).
+    chevrons: bool,
+    /// `/* /* */ */` nests (PostgreSQL, SQL Server).
+    nested_comments: bool,
+}
+
+/// The ways `kind` may read a query: two where a setting changes how it reads strings (MySQL's
+/// NO_BACKSLASH_ESCAPES, PostgreSQL's standard_conforming_strings), so a query is judged by both.
+/// (2026-12-09: SurrealDB's `#` and `//` comments and `⟨...⟩` names weren't read, so `SELECT * FROM t # '` then a
+/// DELETE on the next line was judged a read, and SurrealDB has no read-only transaction to stop it.)
+fn readings(kind: &str) -> Vec<Lexing> {
+    match kind {
+        "mysql" => {
+            let mysql = Lexing { backslash: true, mysql_comments: true, hash_comments: true, bang_runs: true, ..Lexing::default() };
+            vec![mysql, Lexing { backslash: false, ..mysql }]
+        }
+        "postgres" => {
+            let postgres = Lexing { postgres_quotes: true, nested_comments: true, ..Lexing::default() };
+            vec![postgres, Lexing { backslash: true, ..postgres }]
+        }
+        "sqlserver" => vec![Lexing { brackets: true, nested_comments: true, ..Lexing::default() }],
+        "sqlite" => vec![Lexing { brackets: true, ..Lexing::default() }],
+        "surrealdb" => {
+            let surrealdb = Lexing { hash_comments: true, slash_comments: true, chevrons: true, ..Lexing::default() };
+            vec![surrealdb, Lexing { backslash: true, ..surrealdb }]
+        }
+        _ => vec![Lexing::default()],
+    }
+}
+
+/// Whether `c` can be part of a name, so a quote right after it isn't a new string's start.
+fn in_name(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// The tag of a PostgreSQL dollar quote starting at `i` (`$$` or `$tag$`): its length, `$`s included.
+fn dollar_tag(chars: &[char], i: usize) -> Option<usize> {
+    let mut end = i + 1;
+    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    let first = chars.get(i + 1).copied();
+    let named = end == i + 1 || first.is_some_and(|c| !c.is_ascii_digit());
+    (named && chars.get(end) == Some(&'$')).then_some(end + 1 - i)
+}
+
+/// SQL's parts outside quotes and comments, for judging it and finding its `{NAME}`s: each char with whether it's code,
+/// and whether everything was clear (a quote or comment left open, or MySQL's `/*!`, isn't).
+fn code_chars(sql: &str, lexing: Lexing) -> (Vec<(char, bool)>, bool) {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = Vec::with_capacity(chars.len());
+    let mut clear = true;
     let mut i = 0;
+    // Text up to the end of a quote that ends with `close` (written twice, it's one in the text), with `escapes` when a
+    // backslash escapes the next character. Answers where it ends, or None when it never does.
+    let quoted = |out: &mut Vec<(char, bool)>, from: usize, close: char, escapes: bool| -> Option<usize> {
+        let mut i = from;
+        while i < chars.len() {
+            out.push((chars[i], false));
+            if escapes && chars[i] == '\\' {
+                if let Some(&next) = chars.get(i + 1) {
+                    out.push((next, false));
+                }
+                i += 2;
+                continue;
+            }
+            if chars[i] == close {
+                if chars.get(i + 1) == Some(&close) {
+                    out.push((close, false));
+                    i += 2;
+                    continue;
+                }
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        None
+    };
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
-        match c {
+        let before = i.checked_sub(1).map(|at| chars[at]);
+        let ended = match c {
             '\'' | '"' | '`' => {
                 out.push((c, false));
-                i += 1;
-                while i < chars.len() {
-                    out.push((chars[i], false));
-                    if chars[i] == c {
-                        // (A quote written twice is one in the text)
-                        if chars.get(i + 1) == Some(&c) {
-                            out.push((c, false));
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
+                quoted(&mut out, i + 1, c, lexing.backslash && c != '`')
+            }
+            'E' | 'e' if lexing.postgres_quotes && next == Some('\'') && !in_name(before) => {
+                out.push((c, false));
+                out.push(('\'', false));
+                quoted(&mut out, i + 2, '\'', true)
+            }
+            '$' if lexing.postgres_quotes && !in_name(before) && dollar_tag(&chars, i).is_some() => {
+                let tag: Vec<char> = chars[i..i + dollar_tag(&chars, i).unwrap_or(0)].to_vec();
+                out.extend(tag.iter().map(|&c| (c, false)));
+                let mut at = i + tag.len();
+                loop {
+                    if at >= chars.len() {
+                        break None;
                     }
-                    i += 1;
+                    if chars[at..].starts_with(&tag) {
+                        out.extend(tag.iter().map(|&c| (c, false)));
+                        break Some(at + tag.len());
+                    }
+                    out.push((chars[at], false));
+                    at += 1;
                 }
             }
-            '-' if next == Some('-') => {
+            '[' if lexing.brackets => {
+                out.push((c, false));
+                quoted(&mut out, i + 1, ']', false)
+            }
+            '⟨' if lexing.chevrons => {
+                out.push((c, false));
+                quoted(&mut out, i + 1, '⟩', lexing.backslash)
+            }
+            '-' if next == Some('-')
+                && (!lexing.mysql_comments || chars.get(i + 2).is_none_or(|c| c.is_whitespace() || c.is_control())) =>
+            {
                 while i < chars.len() && chars[i] != '\n' {
                     out.push((chars[i], false));
                     i += 1;
                 }
+                Some(i)
             }
-            '/' if next == Some('*') => {
-                out.push(('/', false));
-                out.push(('*', false));
-                i += 2;
-                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+            '#' if lexing.hash_comments => {
+                while i < chars.len() && chars[i] != '\n' {
                     out.push((chars[i], false));
                     i += 1;
                 }
-                if i < chars.len() {
-                    out.push(('*', false));
-                    out.push(('/', false));
-                    i += 2;
+                Some(i)
+            }
+            '/' if lexing.slash_comments && next == Some('/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    out.push((chars[i], false));
+                    i += 1;
                 }
+                Some(i)
+            }
+            '/' if next == Some('*') => {
+                // (2026-12-09: MariaDB runs `/*M! ... */` too, so a COMMIT in one hid from a read.)
+                let runs = chars.get(i + 2) == Some(&'!') || (chars.get(i + 2) == Some(&'M') && chars.get(i + 3) == Some(&'!'));
+                if lexing.bang_runs && runs {
+                    clear = false;
+                }
+                out.push(('/', false));
+                out.push(('*', false));
+                let mut depth = 1;
+                let mut at = i + 2;
+                while at < chars.len() && depth > 0 {
+                    if chars[at] == '*' && chars.get(at + 1) == Some(&'/') {
+                        depth -= 1;
+                        out.push(('*', false));
+                        out.push(('/', false));
+                        at += 2;
+                    } else if lexing.nested_comments && chars[at] == '/' && chars.get(at + 1) == Some(&'*') {
+                        depth += 1;
+                        out.push(('/', false));
+                        out.push(('*', false));
+                        at += 2;
+                    } else {
+                        out.push((chars[at], false));
+                        at += 1;
+                    }
+                }
+                (depth == 0).then_some(at)
             }
             _ => {
                 out.push((c, true));
-                i += 1;
+                Some(i + 1)
+            }
+        };
+        match ended {
+            Some(at) => i = at,
+            None => {
+                clear = false;
+                break;
             }
         }
     }
-    out
+    (out, clear)
 }
 
-/// Words that change data, or the database, or the session.
-const CHANGING: [&str; 30] = [
+/// Words that change data, or the database, or the session, or end the transaction a read runs in (COMMIT and the
+/// like: what follows them isn't in it). START and END change only as a statement's start, which isn't a read's
+/// (END also closes every CASE).
+const CHANGING: [&str; 47] = [
     "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "DROP", "CREATE", "ALTER", "TRUNCATE", "RENAME", "GRANT", "REVOKE", "DENY", "EXEC",
     "EXECUTE", "CALL", "DO", "INTO", "SET", "LOCK", "COPY", "VACUUM", "REINDEX", "ATTACH", "DETACH", "RELATE", "DEFINE", "REMOVE", "KILL",
+    "COMMIT", "ROLLBACK", "BEGIN", "ABORT", "SAVEPOINT", "RELEASE", "USE", "PREPARE", "DEALLOCATE", "HANDLER", "LOAD", "SHUTDOWN", "BACKUP",
+    "RESTORE", "DBCC", "BULK", "RECONFIGURE",
 ];
 /// How a statement that only reads starts.
 const READING: [&str; 10] = ["SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE", "PRAGMA", "INFO"];
 
-/// Whether `sql` may change something: a statement that doesn't start as a read, or any word that changes (an
-/// `INSERT` in a `WITH`, a `SELECT ... INTO`), outside quotes and comments. Judged warily: what it can't tell is a
-/// change, which asks first.
+/// Whether `sql` may change something on any kind of database (for a query whose connection isn't known yet):
+/// `changes_data_in` for each.
 pub fn changes_data(sql: &str) -> bool {
-    let code: String = code_chars(sql).into_iter().map(|(c, code)| if code { c } else { ' ' }).collect();
+    KINDS.iter().any(|(kind, _)| changes_data_in(sql, kind))
+}
+
+/// Whether `sql` may change something on a `kind` database: a statement that doesn't start as a read, or any word
+/// that changes (an `INSERT` in a `WITH`, a `SELECT ... INTO`, a `COMMIT`), outside quotes and comments as it reads
+/// them. Judged warily: what it can't tell, such as a quote left open, is a change, which asks first.
+pub fn changes_data_in(sql: &str, kind: &str) -> bool {
+    readings(kind).into_iter().any(|lexing| changes_as(sql, lexing))
+}
+
+fn changes_as(sql: &str, lexing: Lexing) -> bool {
+    let (chars, clear) = code_chars(sql, lexing);
+    if !clear {
+        return true;
+    }
+    let code: String = chars.into_iter().map(|(c, code)| if code { c } else { ' ' }).collect();
     let mut statements = 0;
     for statement in code.split(';') {
         let words: Vec<String> = statement.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_uppercase).collect();
@@ -229,7 +394,7 @@ fn placeholder(kind: &str, n: usize) -> String {
 /// `sql` with its `{NAME}`s outside quotes and comments replaced by `kind`'s parameters, and the names each stands
 /// for, in order (MySQL's: one for each use; the others: one for each name, used again where it's named again).
 pub fn with_parameters(sql: &str, kind: &str) -> (String, Vec<String>) {
-    let chars = code_chars(sql);
+    let chars = code_chars(sql, readings(kind)[0]).0;
     let mut out = String::with_capacity(sql.len());
     let mut names: Vec<String> = Vec::new();
     let mut i = 0;
@@ -334,6 +499,12 @@ fn connection_for<'a>(databases: &'a Databases, named: &str) -> Result<&'a Conne
         .iter()
         .find(|c| c.id.eq_ignore_ascii_case(named) || c.name.eq_ignore_ascii_case(named))
         .ok_or_else(|| format!("The project has no connection named {named}."))
+}
+
+/// The kind of database a block's `@connection` names (empty: the only one), as `db_query` judges it by; None when
+/// it names none, for a page to judge as any kind would.
+pub fn kind_for(databases: &Databases, named: &str) -> Option<String> {
+    connection_for(databases, named).ok().map(|c| c.kind.clone())
 }
 
 /// The open project's active environment's name.
@@ -464,7 +635,7 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
     let databases = databases_list(app)?;
     let connection = connection_for(&databases, &block.connection)?.clone();
     let env = active_environment(&project);
-    let changing = changes_data(&block.sql);
+    let changing = changes_data_in(&block.sql, &connection.kind);
     if changing && !changes {
         return Err(format!("{CHANGES}{} in {env}.", connection.name));
     }
@@ -501,14 +672,7 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
             "error": ran.as_ref().err().map(|err| crate::services::secrets::redact_text(err, &known)),
             "query": crate::services::secrets::redact_text(&block.sql.chars().take(400).collect::<String>(), &known),
         });
-        let _ = crate::services::shared_data::change_project_value(app, LOG_KEY, "databases", |kept| {
-            let mut all = kept.and_then(Value::as_object).cloned().unwrap_or_default();
-            let mut list = all.get(&page).and_then(Value::as_array).cloned().unwrap_or_default();
-            list.insert(0, entry);
-            list.truncate(MOST_LOGGED);
-            all.insert(page.clone(), Value::Array(list));
-            Some(Value::Object(all))
-        });
+        keep_in_log(app, &path, &page, entry);
     }
     let sets = ran.map_err(|err| if redact { crate::services::secrets::redact_text(&err, &known) } else { err })?;
     let mut answer = json!({ "sets": sets, "ms": ms, "changes": changing, "connection": connection.name, "environment": env });
@@ -516,6 +680,19 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
         crate::services::secrets::redact_strings(&mut answer, &known);
     }
     Ok(answer)
+}
+
+/// Keeps what ran from `page` with the project at `path`, the one the query ran in, only while it's still open: another
+/// may have been opened while the query ran (2026-12-09: the entry went into that one's log).
+fn keep_in_log(app: &AppCtx, path: &str, page: &str, entry: Value) {
+    let _ = crate::services::shared_data::change_project_value(app, path, LOG_KEY, "databases", |kept| {
+        let mut all = kept.and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut list = all.get(page).and_then(Value::as_array).cloned().unwrap_or_default();
+        list.insert(0, entry);
+        list.truncate(MOST_LOGGED);
+        all.insert(page.to_string(), Value::Array(list));
+        Some(Value::Object(all))
+    });
 }
 
 /// The start of the refusal of a change not asked for, which the window reads to ask first.

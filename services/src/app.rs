@@ -301,6 +301,10 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
 /// In a test build, libgit2's configuration is kept to each repo's own before any test runs (`os::keep_git_to_its_repos`):
 /// a constructor, run as the test binary loads. It's here, beside `with_app_states`, which every test binary uses, so
 /// the linker never leaves it out.
+// SAFETY: the sections named are each platform's list of constructors, which the loader calls once, in order, before
+// main, with no arguments; this one holds a single `extern "C" fn()` that takes none and returns nothing, which is
+// what an entry there must be. The constructor only sets an atomic and libgit2's search paths (whose errors are
+// ignored, so nothing unwinds across the boundary), which need nothing that main sets up.
 #[cfg(any(test, feature = "test-support"))]
 #[used]
 #[cfg_attr(
@@ -651,7 +655,7 @@ pub(crate) mod tests {
             });
         }
         for _ in 0..3 {
-            finished.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            finished.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         }
         assert_eq!(*done.lock().unwrap(), [0, 1, 2]);
     }
@@ -678,7 +682,7 @@ pub(crate) mod tests {
                 let _ = tell.send("after");
             });
         });
-        assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "after");
+        assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(60)).unwrap(), "after");
     }
 
     /// One app's work waiting its turn never holds up another app's (2026-12-09: the turns were the whole

@@ -285,6 +285,50 @@ fn step(title: &str, command: &str) -> PackStep {
     PackStep { title: title.to_string(), command: command.to_string() }
 }
 
+/// macOS's install: the app is copied out of its disk image with ditto, which keeps the bundle as it was signed
+/// (Copy-Item lost its links and attributes, so macOS called the app damaged, 2026-12-09), into a folder beside the
+/// one installed, and checked, before the installed one is touched. The installed one is moved aside, not removed,
+/// and put back when the new one can't take its place, so a failed download, mount or copy never leaves Ollama
+/// missing or half copied. Every path is the run's own, and every program's exit is checked.
+const MACOS_APP: &str = r#"$ErrorActionPreference = 'Stop'
+$run = [guid]::NewGuid().ToString('N')
+$work = Join-Path ([IO.Path]::GetTempPath()) "taskproxy-ollama-$run"
+$mount = Join-Path $work 'mount'
+$dmg = Join-Path $work 'Ollama.dmg'
+$app = '/Applications/Ollama.app'
+$staged = "/Applications/.Ollama-new-$run.app"
+$old = "/Applications/.Ollama-old-$run.app"
+New-Item -ItemType Directory -Path $mount | Out-Null
+try {
+    Invoke-WebRequest https://ollama.com/download/Ollama.dmg -OutFile $dmg
+    hdiutil attach $dmg -nobrowse -readonly -mountpoint $mount
+    if ($LASTEXITCODE) { throw "Ollama's disk image couldn't be opened, so the Ollama installed was left as it was." }
+    try {
+        ditto (Join-Path $mount 'Ollama.app') $staged
+        if ($LASTEXITCODE) { throw "Ollama.app couldn't be copied from its disk image, so the Ollama installed was left as it was." }
+    } finally {
+        hdiutil detach $mount -quiet
+        if ($LASTEXITCODE) { Write-Warning "Ollama's disk image is still open at $mount." }
+    }
+    if (-not (Test-Path (Join-Path $staged 'Contents/Info.plist'))) { throw "The Ollama.app copied isn't whole, so the Ollama installed was left as it was." }
+    codesign --verify --strict $staged
+    if ($LASTEXITCODE) { throw "The Ollama.app downloaded isn't signed as it should be, so the Ollama installed was left as it was." }
+    Get-Process -Name Ollama -ErrorAction SilentlyContinue | Stop-Process -Force
+    if (Test-Path $app) { Move-Item -LiteralPath $app -Destination $old }
+    try {
+        Move-Item -LiteralPath $staged -Destination $app
+    } catch {
+        if (Test-Path $old) { Move-Item -LiteralPath $old -Destination $app }
+        throw
+    }
+    if (Test-Path $old) { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction Continue }
+} finally {
+    if (Test-Path $staged) { Remove-Item -LiteralPath $staged -Recurse -Force -ErrorAction Continue }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Continue
+}
+open -a Ollama
+if ($LASTEXITCODE) { throw 'Ollama was installed but couldn''t be opened. Open it from Applications.' }"#;
+
 /// Ollama's official installs: its install script on Linux, its app on macOS, and its installer through winget on
 /// Windows. Updating is installing again.
 pub(crate) fn install_steps(os: &str) -> (Vec<PackStep>, Vec<PackStep>) {
@@ -293,13 +337,10 @@ pub(crate) fn install_steps(os: &str) -> (Vec<PackStep>, Vec<PackStep>) {
             vec![step("Install Ollama with winget", "winget install --exact --id Ollama.Ollama")],
             vec![step("Update Ollama with winget", "winget upgrade --exact --id Ollama.Ollama")],
         ),
-        "macos" => {
-            // (Copied with ditto, which keeps the bundle as it was signed: Copy-Item lost its links and attributes,
-            // so macOS called the app damaged and wouldn't open it, 2026-12-09. The app copied over is quit and
-            // removed first, so nothing of an older one stays inside the new one)
-            let app = "$ErrorActionPreference = 'Stop'; $dmg = Join-Path ([IO.Path]::GetTempPath()) 'Ollama.dmg'; Invoke-WebRequest https://ollama.com/download/Ollama.dmg -OutFile $dmg; hdiutil attach $dmg -nobrowse -mountpoint /Volumes/Ollama; try { Get-Process -Name Ollama -ErrorAction SilentlyContinue | Stop-Process -Force; if (Test-Path /Applications/Ollama.app) { Remove-Item -Recurse -Force /Applications/Ollama.app }; ditto /Volumes/Ollama/Ollama.app /Applications/Ollama.app; if ($LASTEXITCODE) { throw 'Ollama.app could not be copied into Applications.' } } finally { hdiutil detach /Volumes/Ollama; Remove-Item $dmg }; open -a Ollama";
-            (vec![step("Download Ollama's app into Applications and open it", app)], vec![step("Download Ollama's newest app into Applications and open it", app)])
-        }
+        "macos" => (
+            vec![step("Download Ollama's app into Applications and open it", MACOS_APP)],
+            vec![step("Download Ollama's newest app into Applications and open it", MACOS_APP)],
+        ),
         _ => {
             let script = "sh -c \"curl -fsSL https://ollama.com/install.sh | sh\"";
             (vec![step("Install Ollama with its install script", script)], vec![step("Update Ollama with its install script", script)])
@@ -831,6 +872,21 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    /// What `found` finds once the work started has brought it, waited for (a minute at most, only to end a test
+    /// that would hang).
+    async fn within_a_minute<T>(what: &str, found: impl Fn() -> Option<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(it) = found() {
+                    return it;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: never happened"))
+    }
+
     /// An HTTP server that answers each request with the first of `answers` whose path its request line starts with,
     /// and hands back what it was sent: Ollama's API, without Ollama.
     pub(crate) async fn fake_ollama(answers: Vec<(&'static str, &'static str)>, requests: usize) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -965,16 +1021,7 @@ pub(crate) mod tests {
         let (app, host, _dir) = app_at(&base);
         ollama_pull(app.clone(), "llama3.2:3b".into()).unwrap();
         let ended = || host.events.lock().unwrap().iter().filter(|e| e.0 == "ollama-pull").map(|e| e.1.clone()).find(|p| p["done"] == true || p["error"].is_string());
-        let mut end = None;
-        for _ in 0..500 {
-            end = ended();
-            if end.is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let end = end.expect("the pull ended");
+        let end = within_a_minute("the pull ended", ended).await;
         assert_eq!(end["done"], true, "{end}");
         assert!(sent.await.unwrap()[0].contains(r#""model":"llama3.2:3b""#));
         assert!(ollama_pulls(app).unwrap().is_empty());
@@ -1068,15 +1115,35 @@ pub(crate) mod tests {
     /// macOS's app is copied whole, as it was signed (2026-12-09: Copy-Item lost the bundle's links and attributes,
     /// and macOS said Ollama.app was damaged).
     #[test]
-    fn macos_copies_ollamas_app_with_ditto_over_none_left_from_before() {
+    fn macos_copies_ollamas_app_with_ditto() {
         let (install, update) = install_steps("macos");
         for command in [&install[0].command, &update[0].command] {
-            assert!(command.contains("ditto /Volumes/Ollama/Ollama.app /Applications/Ollama.app"), "{command}");
+            assert!(command.contains("ditto (Join-Path $mount 'Ollama.app') $staged"), "{command}");
             assert!(!command.contains("Copy-Item"), "{command}");
-            let removed = command.find("Remove-Item -Recurse -Force /Applications/Ollama.app").expect("the old app removed");
-            assert!(removed < command.find("ditto").unwrap(), "before the copy");
-            assert!(command.contains("finally { hdiutil detach /Volumes/Ollama"), "detached even when the copy fails");
         }
+    }
+
+    /// The installed app is touched only once the new one is mounted, copied and checked, and is put back when the
+    /// new one can't take its place (2026-12-09: it was removed before the mount or copy was known to work, so a
+    /// failed one left no Ollama).
+    #[test]
+    fn macos_keeps_the_installed_app_until_the_new_one_is_copied_and_checked() {
+        let (install, _) = install_steps("macos");
+        let command = &install[0].command;
+        let at = |text: &str| command.find(text).unwrap_or_else(|| panic!("{text} in {command}"));
+        let mounted_checked = at("hdiutil attach $dmg -nobrowse -readonly -mountpoint $mount\n    if ($LASTEXITCODE) { throw");
+        let copied_checked = at("ditto (Join-Path $mount 'Ollama.app') $staged\n        if ($LASTEXITCODE) { throw");
+        let signed_checked = at("codesign --verify --strict $staged\n    if ($LASTEXITCODE) { throw");
+        let moved_aside = at("Move-Item -LiteralPath $app -Destination $old");
+        assert!(mounted_checked < copied_checked && copied_checked < signed_checked && signed_checked < moved_aside, "{command}");
+        assert!(command.contains("} catch {\n        if (Test-Path $old) { Move-Item -LiteralPath $old -Destination $app }\n        throw"), "put back on failure");
+        assert!(!command.contains("Remove-Item -Recurse -Force /Applications/Ollama.app"), "never removed before the new one is in place");
+        assert!(command.find("Remove-Item -LiteralPath $old").unwrap() > at("Move-Item -LiteralPath $staged -Destination $app"));
+        // The run's own paths, so two runs, or one left behind, can't meet.
+        assert!(command.contains("$run = [guid]::NewGuid()") && command.contains("taskproxy-ollama-$run"), "{command}");
+        assert!(!command.contains("/Volumes/Ollama"), "mounted in the run's own folder");
+        assert!(command.contains("hdiutil detach $mount -quiet\n        if ($LASTEXITCODE)"), "detach checked");
+        assert!(command.trim_end().ends_with("open -a Ollama\nif ($LASTEXITCODE) { throw 'Ollama was installed but couldn''t be opened. Open it from Applications.' }"), "open checked");
     }
 
     #[test]
@@ -1120,15 +1187,7 @@ pub(crate) mod tests {
         *app.state::<OllamaState>().shown.lock().unwrap() = Some(shown);
         assert!(ollama_status(app.clone()).await.unwrap().running);
         ollama_pull(app.clone(), "gemma3:12b".into()).unwrap();
-        let mut done = false;
-        for _ in 0..500 {
-            done = host.events.lock().unwrap().iter().any(|e| e.0 == "ollama-changed");
-            if done {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(done, "the played pull ended");
+        within_a_minute("the played pull ended", || host.events.lock().unwrap().iter().any(|e| e.0 == "ollama-changed").then_some(())).await;
         let progress: Vec<Value> = host.events.lock().unwrap().iter().filter(|e| e.0 == "ollama-pull").map(|e| e.1.clone()).collect();
         assert!(progress.len() > 2 && progress.last().unwrap()["done"] == true);
         let models = ollama_models(app.clone()).await.unwrap();

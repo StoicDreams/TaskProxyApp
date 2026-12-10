@@ -361,7 +361,7 @@ mod tests {
         h.click(Role::Tab, "Sync").step();
         assert_eq!(h.get(Role::Tab, "Sync").selected, Some(true));
         let key = format!("{path}#tabs1");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while taskproxy::shell_view::app_value(&app, TABS_KEY)[&key] != json!("Sync") {
             assert!(std::time::Instant::now() < deadline, "kept in the app's data");
             tokio::task::yield_now().await;

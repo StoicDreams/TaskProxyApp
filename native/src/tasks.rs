@@ -153,11 +153,13 @@ impl Draft {
 }
 
 pub(crate) enum Incoming {
-    Listed(String, Result<Value, String>),
-    /// Every project's items, for the toggles asked with (their key, as `Listed`'s).
-    All(String, Result<Value, String>),
-    Item(String, Result<Value, String>),
-    Stories(String, Result<Value, String>),
+    /// The list, for the ask it answers (by its number: only the last asked is taken).
+    Listed(u64, Result<Value, String>),
+    /// Every project's items, for the ask it answers (numbered as `Listed`'s).
+    All(u64, Result<Value, String>),
+    /// An item read, for the ask it answers, and its id.
+    Item(u64, String, Result<Value, String>),
+    Stories(u64, Result<Value, String>),
     /// A save of the item `id`, with the fields it sent (none for a name or type), and its answer.
     Saved(String, Option<BTreeMap<String, String>>, Result<Value, String>),
     /// A change made (new, tag, move, link, delete, publish, import): the item to choose after, and what to say.
@@ -189,6 +191,22 @@ pub struct TasksPage {
     pub toggles: Toggles,
     /// The list asked for (its scope and toggles), and its answer.
     asked: Option<String>,
+    /// Every ask for the list, an item or the stories is numbered, and an answer is taken only when it's newer than the
+    /// last of its kind taken (2026-12-09: answers land in any order, and an older read landing after a newer one
+    /// showed what had changed since, or rebuilt an item's edit from before its save), and no older than its floor:
+    /// the first ask for the scope, toggles or search asked last, or the item's save.
+    /// (Not only the last asked: under a stream of changes each answer had been asked again before it landed, and
+    /// none was ever taken, 2026-12-09)
+    asks: u64,
+    list_taken: u64,
+    list_floor: u64,
+    /// What the list was last asked for (its scope and toggles), kept when `asked` is cleared to read it again.
+    list_key: String,
+    item_taken: u64,
+    item_floor: u64,
+    stories_taken: u64,
+    stories_floor: u64,
+    stories_key: String,
     pub list: Option<Result<Value, String>>,
     pub all: Option<Result<Value, String>>,
     pub chosen: Option<String>,
@@ -242,6 +260,15 @@ impl TasksPage {
             field_tab_kept: KeptTab::new("_tasksFieldTab"),
             toggles: Toggles::default(),
             asked: None,
+            asks: 0,
+            list_taken: 0,
+            list_floor: 0,
+            list_key: String::new(),
+            item_taken: 0,
+            item_floor: 0,
+            stories_taken: 0,
+            stories_floor: 0,
+            stories_key: String::new(),
             list: None,
             all: None,
             chosen: None,
@@ -299,6 +326,9 @@ impl TasksPage {
         }
         self.project = project;
         self.asked = None;
+        // (Another project's: what was asked in the one before is no answer to this)
+        self.list_key.clear();
+        self.stories_key.clear();
         self.list = None;
         self.all = None;
         self.chosen = None;
@@ -332,18 +362,29 @@ impl TasksPage {
         self.toggles = self.toggles.clone().settled();
         let key = format!("{}|{}", self.scope, serde_json::to_string(&self.toggles).unwrap_or_default());
         if self.asked.as_deref() != Some(key.as_str()) {
-            self.asked = Some(key.clone());
+            let number = self.next_ask();
+            // (Read for other toggles or another scope: what was asked before is no answer to this)
+            if self.list_key != key {
+                self.list_floor = number;
+                self.list_key = key.clone();
+            }
+            self.asked = Some(key);
             if self.every_project() {
-                self.call("tasks_all_projects", json!({ "filter": self.toggles }), move |r| Incoming::All(key, r));
+                self.call("tasks_all_projects", json!({ "filter": self.toggles }), move |r| Incoming::All(number, r));
             } else {
-                self.call("tasks_list", json!({ "scope": self.scope_name(), "filter": self.toggles }), move |r| Incoming::Listed(key, r));
+                self.call("tasks_list", json!({ "scope": self.scope_name(), "filter": self.toggles }), move |r| Incoming::Listed(number, r));
             }
         }
         if self.tab == 1 && !self.every_project() {
             let key = format!("{}|{}", self.scope, self.story_search.trim());
             if self.stories_asked.as_deref() != Some(key.as_str()) {
-                self.stories_asked = Some(key.clone());
-                self.call("tasks_stories", json!({ "scope": self.scope_name(), "search": self.story_search.trim() }), move |r| Incoming::Stories(key, r));
+                let number = self.next_ask();
+                if self.stories_key != key {
+                    self.stories_floor = number;
+                    self.stories_key = key.clone();
+                }
+                self.stories_asked = Some(key);
+                self.call("tasks_stories", json!({ "scope": self.scope_name(), "search": self.story_search.trim() }), move |r| Incoming::Stories(number, r));
             }
         }
         if self.scope == 1 && self.sync.is_none() && !crate::remote_screens::is_remote() {
@@ -352,9 +393,25 @@ impl TasksPage {
         }
     }
 
-    fn ask_item(&self, id: &str) {
+    fn ask_item(&mut self, id: &str) {
         let id = id.to_string();
-        self.call("tasks_get", json!({ "scope": self.scope_name(), "id": id.clone() }), move |r| Incoming::Item(id, r));
+        let number = self.next_ask();
+        self.call("tasks_get", json!({ "scope": self.scope_name(), "id": id.clone() }), move |r| Incoming::Item(number, id, r));
+    }
+
+    /// Whether the list's answer to ask `number` is taken: newer than the last taken, and asked for what's asked now.
+    fn list_takes(&mut self, number: u64) -> bool {
+        let takes = number > self.list_taken && number >= self.list_floor && self.asked.is_some();
+        if takes {
+            self.list_taken = number;
+        }
+        takes
+    }
+
+    /// A new ask's number.
+    fn next_ask(&mut self) -> u64 {
+        self.asks += 1;
+        self.asks
     }
 
     /// Chooses an item (None: none), reading it.
@@ -376,20 +433,21 @@ impl TasksPage {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
             match item {
-                Incoming::Listed(key, result) => {
-                    if self.asked.as_deref() == Some(key.as_str()) {
+                // (Only the answer to what was asked last: an older one, for toggles since changed or read before a
+                // change, arriving after it would show items as they no longer are)
+                Incoming::Listed(number, result) => {
+                    if self.list_takes(number) {
                         self.list = Some(result);
                     }
                 }
-                // (Only the answer to what was asked last: an older one, for toggles since changed, arriving after it
-                // would show items the toggles don't)
-                Incoming::All(key, result) => {
-                    if self.asked.as_deref() == Some(key.as_str()) {
+                Incoming::All(number, result) => {
+                    if self.list_takes(number) {
                         self.all = Some(result);
                     }
                 }
-                Incoming::Item(id, result) => {
-                    if self.chosen.as_deref() == Some(id.as_str()) {
+                Incoming::Item(number, id, result) => {
+                    if number > self.item_taken && number >= self.item_floor && self.chosen.as_deref() == Some(id.as_str()) {
+                        self.item_taken = number;
                         // (An edit going on keeps its text, and its version: saving it shows any change made since)
                         let editing = self.draft.as_ref().is_some_and(|d| d.id == id && d.changed());
                         if let (Ok(item), false) = (&result, editing) {
@@ -404,8 +462,9 @@ impl TasksPage {
                         }
                     }
                 }
-                Incoming::Stories(key, result) => {
-                    if self.stories_asked.as_deref() == Some(key.as_str()) {
+                Incoming::Stories(number, result) => {
+                    if number > self.stories_taken && number >= self.stories_floor && self.stories_asked.is_some() {
+                        self.stories_taken = number;
                         self.stories = Some(result);
                     }
                 }
@@ -465,6 +524,8 @@ impl TasksPage {
         if let Some(was) = was.filter(|_| same_kind) {
             with_questions["questions"] = was["questions"].clone();
         }
+        // (A read of it asked before the save answers with the item as it was: it's left)
+        self.item_floor = self.next_ask();
         let mut draft = Draft::of(&with_questions);
         if let Some(typed) = self.draft.as_ref().filter(|d| same_kind && d.id == id && sent.map_or(d.changed(), |sent| d.fields != *sent)) {
             draft.fields = typed.fields.clone();

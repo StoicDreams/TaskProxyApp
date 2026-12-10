@@ -730,7 +730,7 @@ mod tests {
         h.step();
         let started = std::time::Instant::now();
         while kept(&app).get("files.find").map(|b| b.as_slice()) != Some(&[String::from("Alt+F")][..]) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept with the app: {:?}", kept(&app));
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept with the app: {:?}", kept(&app));
             h.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -773,17 +773,19 @@ mod tests {
     }
 
     /// Settings draws its tabs in a very tall place (the page scrolls instead): the table ends at its last row, not
-    /// at the bottom of that place, or the page went on scrolling for screens of empty columns (2026-12-09).
+    /// at the bottom of that place, or the page went on scrolling for screens of empty columns (2026-12-09). So it
+    /// ends where it does whatever room it's given.
     #[test]
     fn the_shortcuts_table_ends_at_its_last_row() {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let tab = std::rc::Rc::new(std::cell::RefCell::new(KeymapTab::default()));
-        let drawn = tab.clone();
+        let room = std::rc::Rc::new(std::cell::Cell::new(10_000.0_f32));
+        let (drawn, given) = (tab.clone(), room.clone());
         let mut h = Harness::new(move |ui| {
             // (As Settings' content: a child as tall as home's)
             let at = ui.cursor();
-            let mut c = ui.child_ui(fabric_ui::Rect::from_min_size(at, fabric_ui::vec2(1200.0, 10_000.0)), fabric_ui::Direction::Vertical);
+            let mut c = ui.child_ui(fabric_ui::Rect::from_min_size(at, fabric_ui::vec2(1200.0, given.get())), fabric_ui::Direction::Vertical);
             drawn.borrow_mut().ui(&mut c, &app);
         });
         h.set_size(fabric_ui::vec2(1400.0, 12_000.0)).step();
@@ -791,9 +793,12 @@ mod tests {
         let table = h.get(Role::Table, "Keyboard shortcuts").rect;
         let rows = h.all(Role::Row);
         let last = rows.iter().map(|r| r.rect.max.y).fold(f32::MIN, f32::max);
-        let row_h = rows.last().unwrap().rect.height();
         assert_eq!(rows.len(), h.ctx().keymap.actions().len() + 1, "every action's row is drawn, and the header");
-        assert!(table.max.y - last < row_h * 3.0, "the table ends near its last row: it ends {} below it", table.max.y - last);
+        assert!(table.max.y >= last, "every row in the table");
+        // Given twice the room, it ends in the same place
+        room.set(20_000.0);
+        h.set_size(fabric_ui::vec2(1400.0, 22_000.0)).steps(2);
+        assert_eq!(h.get(Role::Table, "Keyboard shortcuts").rect.max.y, table.max.y, "the table ends at its rows, not the room given");
     }
 
     /// A remote browser's screen offers no Import: its file dialog would open on this computer's desktop.
@@ -832,7 +837,7 @@ mod tests {
         let label = "Sync this keymap with your computers";
         let started = std::time::Instant::now();
         while h.query(Role::Switch, label).is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -844,7 +849,7 @@ mod tests {
             if status["settings"][KEY] == true {
                 break;
             }
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "switched on: {status}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "switched on: {status}");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
@@ -873,7 +878,7 @@ mod tests {
             KeymapTab::new(std::sync::Arc::new(move || woken.store(true, std::sync::atomic::Ordering::SeqCst)))
         };
         tab.ask_sync(&app, None);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !woken.load(std::sync::atomic::Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }

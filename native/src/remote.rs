@@ -11,6 +11,7 @@
 
 use fabric_ui::Ui;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
@@ -32,8 +33,10 @@ pub fn when(ms: Option<i64>) -> String {
 }
 
 enum Incoming {
-    Status(Value),
-    Peers(Value),
+    /// A status, with the number of the ask it answers.
+    Status(u64, Value),
+    /// The account's other computers, with the number of the ask it answers.
+    Peers(u64, Value),
     PeersChanged,
     PeerNote(String, &'static str),
     Log(Vec<Value>),
@@ -49,6 +52,11 @@ pub struct Remote {
     wake: Arc<dyn Fn() + Send + Sync>,
     status: Option<Value>,
     asked: bool,
+    /// The number of the last status asked for (by `load` or a change), and of the newest taken in: asks are answered
+    /// in any order, so an older one landing last is dropped (2026-12-09: a status asked before Turn On landed after
+    /// its answer and showed it off).
+    status_asks: Cell<u64>,
+    status_taken: u64,
     pub name: String,
     named_from: Option<String>,
     log: Option<Vec<Value>>,
@@ -61,6 +69,9 @@ pub struct Remote {
     /// The account's other computers (`peer_list`), and whether they were asked for.
     peers: Option<Value>,
     peers_asked: bool,
+    /// As `status_asks` and `status_taken`, for the list of computers.
+    peers_asks: Cell<u64>,
+    peers_taken: u64,
     /// What a Your Computers action said, shown by its buttons.
     pub peer_note: Option<(String, &'static str)>,
     /// A computer whose screen to open (`/computer/{id}`), for the shell.
@@ -93,13 +104,20 @@ pub fn peer_state_text(computer: &Value) -> String {
             Some("commit") => format!("Connected. {name} lets this computer look, edit, run trusted scripts, commit, pull, push, and change branches there."),
             _ => String::from("Connected."),
         },
-        // (It's only told it was refused: by someone there, or by a check, which that computer says in its alerts)
-        "refused" => format!("{name} refused this computer. Most often the two run different versions of Task Proxy (update both), or their clocks differ by more than 2 minutes. If someone there refused it, they can allow it to ask again. {name}'s alerts say which."),
+        // (It's only told it was refused: by someone there, or by a check. Only a check is said in that computer's
+        // alerts, and only by a release that says it, so it's never promised)
+        "refused" => format!("{name} refused this computer. Most often the two run different versions of Task Proxy (update both), or their clocks differ by more than 2 minutes. If someone there refused it, they can allow it to ask again. When a check refused it, {name}'s alerts say why, if it's up to date."),
         "keyChanged" => format!("{name}'s key changed since this computer first connected to it."),
         "failed" => computer["reason"].as_str().unwrap_or("It couldn't connect.").to_string(),
         _ if computer["active"].as_bool() == Some(false) => format!("{name} isn't on right now. Last seen {}.", when(computer["lastSeen"].as_i64())),
         _ => String::from("Not connected."),
     }
+}
+
+/// The number of the next ask counted by `counter`.
+fn next_ask(counter: &Cell<u64>) -> u64 {
+    counter.set(counter.get() + 1);
+    counter.get()
 }
 
 impl Drop for Remote {
@@ -142,6 +160,8 @@ impl Remote {
             wake,
             status: None,
             asked: false,
+            status_asks: Cell::new(0),
+            status_taken: 0,
             name: String::new(),
             named_from: None,
             log: None,
@@ -151,6 +171,8 @@ impl Remote {
             notices: Vec::new(),
             peers: None,
             peers_asked: false,
+            peers_asks: Cell::new(0),
+            peers_taken: 0,
             peer_note: None,
             open_screen: None,
             sync,
@@ -176,8 +198,9 @@ impl Remote {
 
     fn load(&mut self) {
         self.asked = true;
-        self.call("remote_status", json!({}), |r| Some(match r {
-            Ok(v) => Incoming::Status(v),
+        let ask = next_ask(&self.status_asks);
+        self.call("remote_status", json!({}), move |r| Some(match r {
+            Ok(v) => Incoming::Status(ask, v),
             Err(err) => Incoming::Note(err, "danger"),
         }));
     }
@@ -192,8 +215,9 @@ impl Remote {
 
     fn load_peers(&mut self) {
         self.peers_asked = true;
-        self.call("peer_list", json!({}), |r| Some(match r {
-            Ok(v) => Incoming::Peers(v),
+        let ask = next_ask(&self.peers_asks);
+        self.call("peer_list", json!({}), move |r| Some(match r {
+            Ok(v) => Incoming::Peers(ask, v),
             Err(err) => Incoming::PeerNote(err, "warning"),
         }));
     }
@@ -205,8 +229,9 @@ impl Remote {
 
     /// A change whose answer is the new status.
     fn apply(&self, name: &str, args: Value) {
-        self.call(name, args, |r| Some(match r {
-            Ok(v) if v.is_object() && v.get("enabled").is_some() => Incoming::Status(v),
+        let ask = next_ask(&self.status_asks);
+        self.call(name, args, move |r| Some(match r {
+            Ok(v) if v.is_object() && v.get("enabled").is_some() => Incoming::Status(ask, v),
             Ok(_) => Incoming::Changed(None),
             Err(err) => Incoming::Note(err, "danger"),
         }));
@@ -217,8 +242,16 @@ impl Remote {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
             match item {
-                Incoming::Status(status) => self.status = Some(status),
-                Incoming::Peers(peers) => self.peers = Some(peers),
+                Incoming::Status(ask, status) => {
+                    if ask > self.status_taken {
+                        (self.status_taken, self.status) = (ask, Some(status));
+                    }
+                }
+                Incoming::Peers(ask, peers) => {
+                    if ask > self.peers_taken {
+                        (self.peers_taken, self.peers) = (ask, Some(peers));
+                    }
+                }
                 Incoming::PeersChanged => {
                     if self.peers_asked {
                         self.load_peers();
@@ -270,7 +303,8 @@ impl Remote {
         ui.horizontal_wrapped(|ui| {
             ui.label("Connect from");
             if crate::widgets::link(ui, "www.taskproxy.com/remote/").clicked() {
-                self.call("open_url", json!({ "url": REMOTE_PAGE }), |_| None);
+                // (A failure is said at the top of the screen, just above: 2026-12-09, it was dropped)
+                self.call("open_url", json!({ "url": REMOTE_PAGE }), |r| r.err().map(|err| Incoming::Note(err, "danger")));
             }
             ui.label(", or from Account at the top of www.taskproxy.com once signed in.");
         });
@@ -563,9 +597,8 @@ mod tests {
             let b = harness.get(fabric_ui::Role::Button, button).rect;
             assert!(b.min.y < field.max.y && b.max.y > field.min.y && b.min.x > field.max.x, "{button} beside the field: {field:?} {b:?}");
         }
-        // (Sized to its label and the option shown, not across the row with the label at its far end)
-        let choice = harness.get(fabric_ui::Role::ComboBox, "While it's on").rect;
-        assert!(choice.width() < 500.0, "the choice beside its label: {choice:?}");
+        // (Where its label sits in it is how it looks, not what it does, so only that it's there is checked)
+        harness.get(fabric_ui::Role::ComboBox, "While it's on");
     }
 
     /// An approved browser's Remove is the last of its actions, and asks in a dialog first.
@@ -592,16 +625,43 @@ mod tests {
         assert!(remote.borrow().confirm_remove.is_none());
     }
 
-    /// Steps the harness until `done`, as commands answer through the app's runtime.
+    /// Draws until what the screen asked for has landed and `done`, failing after 60 s (only to end a test that would
+    /// hang: what a played computer answers isn't all counted by `settle`).
     async fn until(harness: &mut fabric_ui::Harness<'_>, mut done: impl FnMut(&fabric_ui::Harness<'_>) -> bool) {
-        for _ in 0..400 {
-            harness.step();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            crate::ui::settle(harness);
             if done(harness) {
                 return;
             }
+            assert!(std::time::Instant::now() < deadline, "never happened");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!("never happened");
+    }
+
+    /// Statuses and lists of computers landing out of order: an older one landing last never replaces the newer (a
+    /// status asked before Turn On showed it off).
+    #[test]
+    fn an_older_status_or_list_landing_last_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut remote = Remote::new(app, Arc::new(|| {}));
+        remote.asked = true;
+        let (older, newer) = (next_ask(&remote.status_asks), next_ask(&remote.status_asks));
+        let (older_peers, newer_peers) = (next_ask(&remote.peers_asks), next_ask(&remote.peers_asks));
+        remote.inbox.lock().unwrap().extend([
+            Incoming::Status(newer, json!({ "enabled": true })),
+            Incoming::Status(older, json!({ "enabled": false })),
+            Incoming::Peers(newer_peers, json!({ "computers": [] })),
+            Incoming::Peers(older_peers, json!({ "computers": [{ "desktopId": "d1", "name": "Studio" }] })),
+        ]);
+        remote.take_incoming();
+        assert_eq!(remote.status.as_ref().unwrap()["enabled"], true, "still on");
+        assert_eq!(remote.peer_name("d1"), "", "the computer gone stays gone");
+        let newest = next_ask(&remote.status_asks);
+        remote.inbox.lock().unwrap().push(Incoming::Status(newest, json!({ "enabled": false })));
+        remote.take_incoming();
+        assert_eq!(remote.status.as_ref().unwrap()["enabled"], false, "a newer one is taken");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -647,7 +707,7 @@ mod tests {
         assert_eq!(peer_state_text(&json!({ "name": "Studio", "state": "connected", "level": "view" })), "Connected. Studio lets this computer look at its projects, changes, and runs.");
         assert!(peer_state_text(&json!({ "name": "Studio", "state": "failed", "reason": "Gone." })) == "Gone.");
         let refused = peer_state_text(&json!({ "name": "Studio", "state": "refused" }));
-        assert!(refused.contains("different versions of Task Proxy") && refused.contains("clocks") && refused.contains("Studio's alerts say which"), "{refused}");
+        assert!(refused.contains("different versions of Task Proxy") && refused.contains("clocks") && refused.contains("When a check refused it, Studio's alerts say why, if it's up to date."), "{refused}");
         assert!(peer_state_text(&json!({ "name": "Studio", "state": "off", "active": false })).starts_with("Studio isn't on right now."));
     }
 

@@ -21,6 +21,8 @@ pub fn highlight(path: &str, code: &str) -> LineTokens {
 thread_local! {
     /// How many blocks `highlight` highlighted on this thread, for tests that check a screen leaves it to another.
     pub static HIGHLIGHTED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many blocks' highlighting was asked for from this thread.
+    pub static ASKED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Code blocks' tokens, highlighted off the window's thread: the first time a block is asked for its highlighting
@@ -29,8 +31,53 @@ thread_local! {
 pub struct Highlights {
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     done: std::sync::Arc<std::sync::Mutex<Vec<Highlighted>>>,
-    kept: std::collections::HashMap<(String, String), LineTokens>,
+    kept: Kept<(String, String), LineTokens>,
     asked: std::collections::HashSet<(String, String)>,
+}
+
+/// Values kept by key, let go only when they haven't been used since the last time more than the limit were kept, the
+/// limit growing to twice what's still in use: everything was let go at once before, so with more on screen than the
+/// limit every block was highlighted (and its lines made) again, waking the window again, for good (2026-12-09).
+pub struct Kept<K, V> {
+    values: std::collections::HashMap<K, (V, bool)>,
+    limit: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V> Default for Kept<K, V> {
+    fn default() -> Self {
+        Kept { values: std::collections::HashMap::new(), limit: MOST_KEPT }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V> Kept<K, V> {
+    /// The value for `key`, marked as used.
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        self.values.get_mut(key).map(|(value, used)| {
+            *used = true;
+            &*value
+        })
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.values.contains_key(key)
+    }
+
+    /// Keeps `value` (used), letting go of what wasn't used lately once more than the limit are kept: the keys let go.
+    pub fn insert(&mut self, key: K, value: V) -> Vec<K> {
+        self.values.insert(key, (value, true));
+        if self.values.len() <= self.limit {
+            return Vec::new();
+        }
+        let gone: Vec<K> = self.values.iter().filter(|(_, (_, used))| !used).map(|(k, _)| k.clone()).collect();
+        for key in &gone {
+            self.values.remove(key);
+        }
+        for (_, used) in self.values.values_mut() {
+            *used = false;
+        }
+        self.limit = MOST_KEPT.max(self.values.len() * 2);
+        gone
+    }
 }
 
 /// A block highlighted: its path and code, and its tokens.
@@ -39,7 +86,7 @@ type Highlighted = ((String, String), LineTokens);
 /// What a block not highlighted yet draws with: plain text.
 static PLAIN: LineTokens = Vec::new();
 
-/// How many blocks' tokens are kept before they're all let go (a page's blocks, an icon's examples).
+/// How many blocks' tokens are kept before those not used lately are let go (a page's blocks, an icon's examples).
 const MOST_KEPT: usize = 256;
 
 impl Highlights {
@@ -50,15 +97,12 @@ impl Highlights {
     /// `code`'s tokens as a file at `path` highlights, once they're ready (plain until then, its highlighting asked
     /// for off the window's thread).
     pub fn tokens(&mut self, path: &str, code: &str) -> &LineTokens {
-        let finished = self.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
-        self.kept.extend(finished);
-        if self.kept.len() > MOST_KEPT {
-            self.kept.clear();
-            self.asked.clear();
-        }
+        self.take_done();
         let key = (path.to_string(), code.to_string());
         if !self.kept.contains_key(&key) && self.asked.insert(key.clone()) {
-            let (done, wake) = (self.done.clone(), self.wake.clone());
+            #[cfg(test)]
+            ASKED_HERE.with(|n| n.set(n.get() + 1));
+            let (done, wake, key) = (self.done.clone(), self.wake.clone(), key.clone());
             taskproxy::app::spawn_blocking(move || {
                 let tokens = highlight(&key.0, &key.1);
                 if let Ok(mut done) = done.lock() {
@@ -67,14 +111,23 @@ impl Highlights {
                 wake();
             });
         }
-        self.kept.get(&(path.to_string(), code.to_string())).unwrap_or(&PLAIN)
+        self.kept.get(&key).unwrap_or(&PLAIN)
+    }
+
+    /// Keeps the blocks highlighted since, forgetting those let go as asked, so they're asked again when drawn.
+    fn take_done(&mut self) {
+        let finished = self.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        for (key, tokens) in finished {
+            for gone in self.kept.insert(key, tokens) {
+                self.asked.remove(&gone);
+            }
+        }
     }
 
     /// Whether every block asked for is highlighted.
     #[cfg(test)]
     pub fn ready(&mut self) -> bool {
-        let finished = self.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
-        self.kept.extend(finished);
+        self.take_done();
         self.asked.iter().all(|k| self.kept.contains_key(k))
     }
 }
@@ -143,10 +196,12 @@ pub fn lines(ui: &mut Ui, code: &str, tokens: &LineTokens, wrap: bool) {
     };
     let made = MADE.with(|made| {
         let mut made = made.borrow_mut();
-        if made.len() > MOST_KEPT {
-            made.clear();
+        if let Some(lines) = made.get(&key) {
+            return lines.clone();
         }
-        made.entry(key).or_insert_with(|| std::rc::Rc::new(rich_lines(code, tokens, wrap, &code_theme, font))).clone()
+        let lines = std::rc::Rc::new(rich_lines(code, tokens, wrap, &code_theme, font));
+        made.insert(key, lines.clone());
+        lines
     });
     // (As wide as its longest line in the monospaced font, not laid out again each frame to know)
     let advance = ui.layout_text_in("M", font, ui.theme().text_size, None).size.x;
@@ -175,7 +230,7 @@ thread_local! {
 
 thread_local! {
     /// Code blocks' lines as drawn, by what they're made from.
-    static MADE: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<fabric_ui::widgets::RichText>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static MADE: std::cell::RefCell<Kept<u64, std::rc::Rc<fabric_ui::widgets::RichText>>> = std::cell::RefCell::new(Kept::default());
 }
 
 /// `code`'s lines as one text, each coloured by its `tokens` in `font`.
@@ -257,5 +312,50 @@ mod tests {
         assert!(h.query(Role::Label, "Icon Code").is_some());
         h.click(Role::Button, "Copy Icon Code").step();
         assert_eq!(*h.state(), 1);
+    }
+
+    /// With more blocks drawn than are kept, those drawn stay kept and are highlighted, and their lines made, once:
+    /// all were let go at once, and every block was highlighted and made again, waking the window, for good
+    /// (2026-12-09).
+    #[test]
+    fn more_blocks_drawn_than_are_kept_are_highlighted_once() {
+        let blocks: Vec<String> = (0..MOST_KEPT + 50).map(|n| format!("Write-Host {n}")).collect();
+        let mut highlights = Highlights::new(std::sync::Arc::new(|| {}));
+        let asked = ASKED_HERE.with(|n| n.get());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            for code in &blocks {
+                highlights.tokens("block.ps1", code);
+            }
+            if highlights.ready() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "never highlighted");
+            std::thread::yield_now();
+        }
+        let shown = blocks.clone();
+        let mut h = Harness::new(move |ui| {
+            for code in &shown {
+                let tokens = highlights.tokens("block.ps1", code);
+                lines(ui, code, tokens, true);
+            }
+        });
+        h.step();
+        let made = LINES_MADE.with(|n| n.get());
+        h.steps(3);
+        assert_eq!(ASKED_HERE.with(|n| n.get()) - asked, blocks.len(), "each asked for once");
+        assert_eq!(LINES_MADE.with(|n| n.get()), made, "lines made once");
+        // What's drawn no longer is let go once others take its place
+        let mut kept = Kept::default();
+        for n in 0..MOST_KEPT + 1 {
+            kept.insert(n, ());
+        }
+        for n in 0..10 {
+            kept.get(&n);
+        }
+        for n in 1000..1000 + 2 * MOST_KEPT {
+            kept.insert(n, ());
+        }
+        assert!(!kept.contains_key(&(MOST_KEPT / 2)), "let go once not used");
     }
 }

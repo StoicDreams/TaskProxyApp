@@ -154,7 +154,7 @@ pub(crate) async fn page_media_paste(app: &AppCtx) -> Result<Vec<Value>, String>
     let state = app.state::<CurrentProject>();
     let root = current_project_path(&state, "Page media")?;
     let pasted = crate::services::clipboard::read_media(crate::os::of(app)).await?;
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let stamp = crate::clock::now().format("%Y%m%d-%H%M%S").to_string();
     task::spawn_blocking(move || paste_into(&root, pasted, &stamp)).await.map_err(|err| err.to_string())?
 }
 

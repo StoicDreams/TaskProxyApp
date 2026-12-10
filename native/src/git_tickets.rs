@@ -1,4 +1,4 @@
-//! The Git Controller's tickets for a commit (a child of `git.rs`): set-up plugins' tickets (spec 0.1.6's
+//! The Git Controller's tickets for a commit (a child of `git.rs`): set-up plugins' tickets (the plugin spec's
 //! `tickets`, such as Jira's open issues assigned to you), searched and chosen beside the commit message. Choosing one
 //! puts its reference at the start of the message (as `PROJ-12 …`), and the commit is sent with it, so the ticket gets
 //! a note about the commit once it's pushed. Where the reference goes is the team's format, kept with the project in

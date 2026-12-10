@@ -179,7 +179,7 @@ mod tests {
     use crate::plugins::runtime::tests::{TEST_MANIFEST, TEST_WASM};
 
     fn with_version(version: &str) -> String {
-        TEST_MANIFEST.replace("\"0.1.0\"", &format!("\"{}\"", version))
+        TEST_MANIFEST.replace("\"2.1.0\"", &format!("\"{}\"", version))
     }
 
     #[test]
@@ -188,22 +188,22 @@ mod tests {
         let registry = Registry::new(dir.path().to_path_buf());
         assert!(registry.list().is_empty());
         registry
-            .install(&with_version("0.1.0"), TEST_WASM, false)
+            .install(&with_version("2.1.0"), TEST_WASM, false)
             .unwrap();
         registry.set_enabled("test", false).unwrap();
         registry
-            .install(&with_version("0.2.0"), TEST_WASM, true)
+            .install(&with_version("2.2.0"), TEST_WASM, true)
             .unwrap();
         assert_eq!(
             registry.list(),
             vec![InstalledPlugin {
                 id: "test".into(),
-                version: "0.2.0".into(),
+                version: "2.2.0".into(),
                 enabled: false,
                 signed: true
             }]
         );
-        assert!(!dir.path().join("test/0.1.0").exists());
+        assert!(!dir.path().join("test/2.1.0").exists());
         assert_eq!(registry.wasm(&registry.list()[0]).unwrap(), TEST_WASM);
         assert!(registry.enabled("test").unwrap_err().contains("turned off"));
         registry.set_enabled("test", true).unwrap();
@@ -212,7 +212,7 @@ mod tests {
                 .manifest(&registry.enabled("test").unwrap())
                 .unwrap()
                 .version,
-            "0.2.0"
+            "2.2.0"
         );
     }
 

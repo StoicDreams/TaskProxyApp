@@ -98,7 +98,7 @@ fn keep_record(app: &AppCtx, record: &Record) -> Result<String, String> {
 /// The open project's runbooks: `[{id, title, lastRun, stale}]`, by title.
 pub fn runbooks_list(app: &AppCtx) -> Result<Value, String> {
     let root = super::logs::root(app)?;
-    Ok(Value::Array(list(&root, chrono::Local::now().naive_local().date())))
+    Ok(Value::Array(list(&root, crate::clock::now().naive_local().date())))
 }
 
 fn list(root: &Path, today: chrono::NaiveDate) -> Vec<Value> {

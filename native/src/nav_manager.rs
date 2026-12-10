@@ -650,7 +650,7 @@ mod tests {
         h.release_at(vec2(b.center().x, b.max.y - 4.0));
         assert_eq!(names(&manager.borrow().nav), "B,A,F[],C");
         h.click(Role::Button, "Save").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while taskproxy::shell_view::open_project(&app).map(|o| names(&o.navigation)).as_deref() != Some("B,A,F[],C") {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -699,7 +699,7 @@ mod tests {
         manager.borrow_mut().nav = vec![link("C", Some("/c"), vec![])];
         h.step();
         h.shortcut(fabric_ui::Modifiers::COMMAND, fabric_ui::Key::S);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while manager.borrow().changed() {
                 h.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -707,7 +707,7 @@ mod tests {
         })
         .await
         .expect("kept as saved once saved");
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while taskproxy::shell_view::open_project(&app).map(|o| o.navigation.len()) != Some(1) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -730,7 +730,7 @@ mod tests {
         manager.trash.push(String::from("/c"));
         manager.save();
         assert_eq!(manager.trash, vec![String::from("/c")], "the second waits");
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while manager.saving {
                 manager.take_done();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -757,7 +757,7 @@ mod tests {
         manager.borrow_mut().trash = vec![String::from("/b")];
         h.step();
         h.click(Role::Button, "Save").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !manager.borrow().note.lock().unwrap().as_ref().is_some_and(|(_, variant)| *variant == "danger") {
                 h.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;

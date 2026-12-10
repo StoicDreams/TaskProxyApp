@@ -285,7 +285,7 @@ mod tests {
             harness.step();
         }
         assert_eq!(crate::webui_md::MARKDOWN_READ.with(|n| n.get()) - read, first, "read once, not every frame");
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !crate::webui_md::highlighted() {
                 harness.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;

@@ -215,6 +215,26 @@ fn a_lowered_level_applies_to_the_next_command_and_a_removed_browser_is_cut_off(
     assert!(!remote.has_connections());
 }
 
+/// A remote screen's frames, input, opening and closing aren't logged when they work, so the commands that matter
+/// stay in the log; a failed one is.
+#[test]
+fn a_screens_own_commands_stay_out_of_the_log_unless_they_fail() {
+    let remote = Remote::default();
+    let (id, _outgoing) = remote.open(caller(Level::View));
+    remote.handle(id, hello(VERSION));
+    let pull = remote.handle(id, request(1, "git_pull")).unwrap();
+    remote.finish(id, &pull, Ok(Value::Null));
+    for (n, cmd) in ["remote_screen_open", "remote_screen_frame", "remote_screen_input", "remote_screen_frame", "remote_screen_close"].into_iter().enumerate() {
+        let command = remote.handle(id, request(n as u64 + 2, cmd)).unwrap();
+        remote.finish(id, &command, Ok(Value::Null));
+    }
+    let failed = remote.handle(id, request(9, "remote_screen_frame")).unwrap();
+    remote.finish(id, &failed, Err(String::from("No such screen.")));
+    let logged: Vec<String> = remote.log.lock().unwrap().latest().iter().map(|entry| entry.cmd.clone()).collect();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(logged.contains(&String::from("git_pull")) && logged.contains(&String::from("remote_screen_frame")), "{logged:?}");
+}
+
 #[test]
 fn the_log_records_failures_with_their_reason() {
     let remote = Remote::default();

@@ -57,11 +57,19 @@ struct Picture {
     points: [f32; 2],
 }
 
+/// How many frames in a row that can't be drawn end the asking for more: each failure asks for a whole frame again, so
+/// one that always fails (2026-12-09) asked for whole frames as fast as the network carried them, for as long as the
+/// screen was open.
+const BAD_FRAMES_TO_STOP: u32 = 3;
+
 /// What the drawing thread hands the page.
 #[derive(Default)]
 struct Shared {
     picture: Option<Picture>,
     note: Option<String>,
+    /// Why a link or copy the other computer asked for couldn't be done here, kept until closed (a frame drawn clears
+    /// `note`, and the same answer brings one).
+    asked: Option<String>,
     frames: u64,
 }
 
@@ -238,6 +246,15 @@ impl PeerScreen {
                 wake();
             }
         };
+        let asked = {
+            let (shared, wake) = (shared.clone(), wake.clone());
+            move |text: String| {
+                if let Ok(mut s) = shared.lock() {
+                    s.asked = Some(text);
+                }
+                wake();
+            }
+        };
         let spawned = std::thread::Builder::new().name(String::from("another computer's screen")).spawn(move || {
             let opened = taskproxy::app::block_on(ask(&app, &peer, "remote_screen_open", json!({ "width": size[0], "height": size[1], "pixelsPerPoint": ppp })));
             let id = match opened {
@@ -260,6 +277,7 @@ impl PeerScreen {
             let mut decoder = FrameDecoder::new();
             let mut painter = painter();
             let mut since = 0u64;
+            let mut bad_in_a_row = 0u32;
             while !stop.load(Ordering::SeqCst) {
                 let answer = match taskproxy::app::block_on(ask(&app, &peer, "remote_screen_frame", json!({ "id": id, "since": since }))) {
                     Ok(answer) => answer,
@@ -272,11 +290,16 @@ impl PeerScreen {
                 };
                 since = answer["seq"].as_u64().unwrap_or(since);
                 for ask_of in answer["asks"].as_array().into_iter().flatten() {
-                    if let Some(url) = ask_of["openUrl"].as_str().filter(|url| opens(url)) {
-                        let _ = taskproxy::app::block_on(taskproxy::commands::from_window(&app, crate::host::WINDOW, "open_url", Args::new(json!({ "url": url })).unwrap_or_default()));
+                    // (Said when it can't be done: 2026-12-09, a link that didn't open or text not copied said nothing)
+                    if let Some(url) = ask_of["openUrl"].as_str().filter(|url| opens(url))
+                        && let Err(err) = taskproxy::app::block_on(taskproxy::commands::from_window(&app, crate::host::WINDOW, "open_url", Args::new(json!({ "url": url })).unwrap_or_default()))
+                    {
+                        asked(format!("The link the other computer opened couldn't be opened here: {err}"));
                     }
-                    if let Some(text) = ask_of["copyText"].as_str() {
-                        let _ = taskproxy::app::block_on(taskproxy::commands::from_window(&app, crate::host::WINDOW, "copy_text", Args::new(json!({ "text": text })).unwrap_or_default()));
+                    if let Some(text) = ask_of["copyText"].as_str()
+                        && let Err(err) = taskproxy::app::block_on(taskproxy::commands::from_window(&app, crate::host::WINDOW, "copy_text", Args::new(json!({ "text": text })).unwrap_or_default()))
+                    {
+                        asked(format!("The text the other computer copied couldn't be copied here: {err}"));
                     }
                 }
                 let Some(bytes) = answer["frame"].as_str().and_then(|text| STANDARD.decode(text).ok()) else { continue };
@@ -289,6 +312,7 @@ impl PeerScreen {
                 };
                 match drawn {
                     Ok(picture) => {
+                        bad_in_a_row = 0;
                         if let Ok(mut s) = shared.lock() {
                             s.picture = Some(picture);
                             s.frames += 1;
@@ -297,6 +321,11 @@ impl PeerScreen {
                         wake();
                     }
                     Err(err) => {
+                        bad_in_a_row += 1;
+                        if bad_in_a_row >= BAD_FRAMES_TO_STOP {
+                            note(format!("{err} It stopped asking for frames: close the screen and open it again to try again."));
+                            break;
+                        }
                         note(err);
                         // (Everything again, from a frame read whole)
                         decoder = FrameDecoder::new();
@@ -336,6 +365,13 @@ impl PeerScreen {
         let note = self.shared.lock().ok().and_then(|s| s.note.clone());
         if let Some(note) = &note {
             crate::widgets::alert(ui, note, "warning", false);
+        }
+        let asked = self.shared.lock().ok().and_then(|s| s.asked.clone());
+        if let Some(asked) = &asked
+            && crate::widgets::alert(ui, asked, "warning", true)
+            && let Ok(mut s) = self.shared.lock()
+        {
+            s.asked = None;
         }
         let room = vec2(ui.available_width().max(200.0), ui.available_height().max(200.0));
         let ppp = ui.ctx().pixels_per_point();
@@ -495,6 +531,11 @@ mod tests {
     }
 
     async fn opened() -> Opened {
+        opened_asking(json!([])).await
+    }
+
+    /// `opened`, its first frame's answer bringing `asks` (what the other computer asks this one to do).
+    async fn opened_asking(asks: Value) -> Opened {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::shell_view::testing::use_throwaway_key();
@@ -508,7 +549,7 @@ mod tests {
             kept.lock().unwrap().push((cmd.to_string(), args.clone()));
             match cmd {
                 "remote_screen_open" => Ok(json!({ "id": 4, "frames": fabric_ui::remote::VERSION })),
-                "remote_screen_frame" if !std::mem::replace(&mut *opened.lock().unwrap(), true) => Ok(json!({ "seq": 1, "frame": frame, "asks": [] })),
+                "remote_screen_frame" if !std::mem::replace(&mut *opened.lock().unwrap(), true) => Ok(json!({ "seq": 1, "frame": frame, "asks": asks })),
                 "remote_screen_frame" => {
                     let _ = held.lock().unwrap().recv();
                     Err(String::from("Closed."))
@@ -528,13 +569,7 @@ mod tests {
         let drawn = screen.clone();
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(900.0, 700.0)).step();
-        for _ in 0..400 {
-            harness.step();
-            if screen.borrow().frames() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until(&mut harness, || screen.borrow().frames() > 0).await;
         Opened { _dir: dir, screen, harness, sent, hold }
     }
 
@@ -543,15 +578,71 @@ mod tests {
         sent.lock().unwrap().iter().filter(|(cmd, _)| cmd == "remote_screen_input").flat_map(|(_, args)| args["input"]["events"].as_array().cloned().unwrap_or_default()).collect()
     }
 
+    /// Draws until `done`, failing after 60 s: frames are asked for on a thread of the screen's own, which `settle`
+    /// doesn't count, so this waits on what it shows; the limit only ends a test that would hang.
     async fn until(harness: &mut Harness<'_>, mut done: impl FnMut() -> bool) {
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
             harness.step();
             if done() {
                 return;
             }
+            assert!(std::time::Instant::now() < deadline, "never happened");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("never happened");
+    }
+
+    /// Frames that can never be drawn end the asking after a few in a row, the note saying why, rather than asking for
+    /// whole frames again as fast as they come.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frames_that_never_draw_stop_the_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        taskproxy::shell_view::testing::use_throwaway_key();
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let kept = sent.clone();
+        taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", move |cmd, _| {
+            kept.lock().unwrap().push(cmd.to_string());
+            match cmd {
+                "remote_screen_open" => Ok(json!({ "id": 4, "frames": fabric_ui::remote::VERSION })),
+                "remote_screen_frame" => Ok(json!({ "seq": 1, "frame": STANDARD.encode(b"not a frame"), "asks": [] })),
+                _ => Ok(Value::Null),
+            }
+        })
+        .unwrap();
+        let args = Args::new(json!({ "desktopId": "d1" })).unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_connect", args).await.unwrap();
+        let screen = Rc::new(RefCell::new(PeerScreen::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut s = screen.borrow_mut();
+            s.painter = || Box::new(Counted);
+            s.open("d1", "Studio");
+        }
+        let drawn = screen.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 700.0)).step();
+        until(&mut harness, || sent.lock().unwrap().iter().any(|cmd| cmd == "remote_screen_close")).await;
+        let asked = sent.lock().unwrap().iter().filter(|cmd| *cmd == "remote_screen_frame").count();
+        assert_eq!(asked, BAD_FRAMES_TO_STOP as usize, "it stopped asking");
+        let note = screen.borrow().shared.lock().unwrap().note.clone().unwrap_or_default();
+        assert!(note.contains("stopped asking for frames"), "{note}");
+        screen.borrow_mut().close();
+    }
+
+    /// A link the other computer asks to open that can't be opened here says why, and stays said after the frame that
+    /// brought it is drawn, until closed (2026-12-09: the answer was dropped without a word).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_the_other_computer_opened_that_cant_open_here_says_why() {
+        let Opened { _dir, screen, mut harness, sent: _, hold } = opened_asking(json!([{ "openUrl": "http://" }])).await;
+        until(&mut harness, || screen.borrow().shared.lock().unwrap().asked.is_some()).await;
+        assert_eq!(screen.borrow().frames(), 1, "the frame was drawn");
+        harness.step();
+        let said = screen.borrow().shared.lock().unwrap().asked.clone().unwrap();
+        assert!(said.contains("couldn't be opened here") && said.contains("isn't a web address"), "{said}");
+        harness.click(fabric_ui::Role::Button, "Close").step();
+        assert!(screen.borrow().shared.lock().unwrap().asked.is_none(), "closed");
+        screen.borrow_mut().close();
+        drop(hold);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -565,13 +656,7 @@ mod tests {
         harness.step();
         let at = harness.get(fabric_ui::Role::Image, "Studio's screen").rect.center();
         harness.click_at(at);
-        for _ in 0..400 {
-            harness.step();
-            if sent.lock().unwrap().iter().any(|(cmd, args)| cmd == "remote_screen_input" && args["input"]["events"].as_array().is_some_and(|e| e.iter().any(|e| e["t"] == "button"))) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until(&mut harness, || sent.lock().unwrap().iter().any(|(cmd, args)| cmd == "remote_screen_input" && args["input"]["events"].as_array().is_some_and(|e| e.iter().any(|e| e["t"] == "button")))).await;
         let input = sent.lock().unwrap().iter().find(|(cmd, args)| cmd == "remote_screen_input" && args["input"]["events"].as_array().is_some_and(|e| e.iter().any(|e| e["t"] == "button"))).cloned();
         let input = input.expect("the click was sent");
         assert_eq!(input.1["id"], 4);

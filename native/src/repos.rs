@@ -8,7 +8,7 @@
 //! what hasn't started. Commits are reviewed first, each project's changes listed with their diffs and each project
 //! and file included or left out, and go through the commit queue with each project's Run Before Commit script, as
 //! the Git Controller's do. Pull requests open in every chosen project at once through a git hosting plugin that
-//! contributes `pullRequests` (spec 0.1.5, `repos_pull_requests`), each row linking to the one opened, or on that
+//! contributes `pullRequests` (the plugin spec's, `repos_pull_requests`), each row linking to the one opened, or on that
 //! plugin's New pull request page in the row's project.
 
 use crate::git_model::{self, Change, Inclusion};
@@ -1461,7 +1461,7 @@ mod tests {
     }
 
     async fn until(repos: &Rc<RefCell<Repos>>, harness: &mut Harness<'_>, done: impl Fn(&Repos) -> bool) {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 harness.step();
                 if done(&repos.borrow()) {
@@ -1699,7 +1699,7 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(1200.0, 1200.0)).step();
         harness.click(Role::Tab, "Scripts").step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while {
                 harness.step();
                 harness.query(Role::Button, "PowerShell/Build.ps1").is_none()

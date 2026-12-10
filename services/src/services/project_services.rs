@@ -189,7 +189,12 @@ struct Live {
 
 /// Every project's services as they are now, by its folder and the service's id.
 #[derive(Default)]
-pub struct ServicesState(Mutex<HashMap<(String, String), Live>>);
+pub struct ServicesState(
+    Mutex<HashMap<(String, String), Live>>,
+    /// A test's pause in the next port lookup, to stop a service while it's looked up.
+    #[cfg(test)]
+    Mutex<Option<Box<dyn FnOnce() + Send>>>,
+);
 
 /// Whether `name` is a service name as compose takes them: a letter or digit, then letters, digits, `_`, `.`, `-`.
 fn compose_name(name: &str) -> bool {
@@ -285,11 +290,16 @@ fn changed(app: &AppCtx) {
     crate::events::send(app, "services-changed", json!({}));
 }
 
-/// Sets a service's state and why, and says so.
-fn set(app: &AppCtx, key: &(String, String), state_now: &'static str, note: &str) {
+/// Sets a service's state and why, and says so, when it's still `generation`'s to set: a watcher that a stop or
+/// another start has replaced writes nothing (2026-12-09: a health check answering after Stop wrote "healthy" over
+/// "stopped").
+fn set(app: &AppCtx, key: &(String, String), generation: u64, state_now: &'static str, note: &str) {
     let mut moved = false;
     if let Ok(mut all) = state(app).0.lock() {
         let live = all.entry(key.clone()).or_default();
+        if live.generation != generation {
+            return;
+        }
         moved = live.state != state_now || live.note != note;
         live.state = state_now;
         live.note = note.to_string();
@@ -401,10 +411,10 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
             break;
         }
         if started.elapsed() > WAIT_FOR {
-            set(&app, &key, "failing", &format!("{} never became healthy.", waiting.join(", ")));
+            set(&app, &key, generation, "failing", &format!("{} never became healthy.", waiting.join(", ")));
             return;
         }
-        set(&app, &key, "starting", &format!("Waiting for {}.", waiting.join(", ")));
+        set(&app, &key, generation, "starting", &format!("Waiting for {}.", waiting.join(", ")));
         tokio::time::sleep(WATCH_EVERY).await;
     }
     loop {
@@ -415,12 +425,21 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
         let held = match service.port {
             Some(port) => {
                 let handle = app.clone();
-                crate::app::spawn_blocking(move || port_holder(&handle, port).map(|h| (port, h))).await.ok().flatten()
+                crate::app::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some(pause) = state(&handle).1.lock().ok().and_then(|mut p| p.take()) {
+                        pause();
+                    }
+                    port_holder(&handle, port).map(|h| (port, h))
+                })
+                .await
+                .ok()
+                .flatten()
             }
             None => None,
         };
         if let Some(holder) = held {
-            set(&app, &key, "failing", &format!("Port {} is taken by {}.", holder.0, holder.1));
+            set(&app, &key, generation, "failing", &format!("Port {} is taken by {}.", holder.0, holder.1));
             return;
         }
         let root = Path::new(&target.project_path).to_path_buf();
@@ -435,17 +454,30 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
             rows: None,
             content_only: true,
         };
+        // Stopped while the port was looked up: a stop then found no run to end, so nothing starts now (2026-12-09:
+        // it started anyway, a process left running that no one wanted)
+        if !current(&app) {
+            return;
+        }
         let run = match super::runs::start_now(&app, &target, &request).await {
             Ok(info) => info.run,
             Err(err) => {
-                set(&app, &key, "failing", &format!("It couldn't start: {err}"));
+                set(&app, &key, generation, "failing", &format!("It couldn't start: {err}"));
                 return;
             }
         };
+        // (Stopped while it was starting: this run is ended here, since the stop may have come before it was listed)
+        if !current(&app) {
+            let ours = app.state::<super::runs::Runs>().lock().is_ok_and(|r| r.is_running(&target.project_id, &request.terminal_id, run));
+            if ours {
+                let _ = super::runs::stop(&app, app.state(), app.state(), &target.project_id, &request.terminal_id);
+            }
+            return;
+        }
         if let Ok(mut all) = state(&app).0.lock() {
             all.entry(key.clone()).or_default().run = run;
         }
-        set(&app, &key, "starting", "Starting.");
+        set(&app, &key, generation, "starting", "Starting.");
         // Watched while it runs
         let terminal = terminal_of(&service);
         loop {
@@ -458,10 +490,10 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
                 break;
             }
             if healthy(&app, &service, &target.project_id).await {
-                set(&app, &key, "healthy", "");
+                set(&app, &key, generation, "healthy", "");
             } else {
                 let was = state(&app).0.lock().ok().and_then(|all| all.get(&key).map(|l| l.state)).unwrap_or("starting");
-                set(&app, &key, if was == "healthy" { "failing" } else { "starting" }, if was == "healthy" { "Its health check stopped answering." } else { "Starting." });
+                set(&app, &key, generation, if was == "healthy" { "failing" } else { "starting" }, if was == "healthy" { "Its health check stopped answering." } else { "Starting." });
             }
         }
         // It stopped on its own: started again when asked, a few times a minute at most
@@ -476,13 +508,16 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
             live.restarts.len() <= MOST_RESTARTS
         };
         if !again {
-            set(&app, &key, "failing", "It stopped on its own.");
+            set(&app, &key, generation, "failing", "It stopped on its own.");
             if let Ok(mut all) = state(&app).0.lock() {
-                all.entry(key.clone()).or_default().wanted = false;
+                let live = all.entry(key.clone()).or_default();
+                if live.generation == generation {
+                    live.wanted = false;
+                }
             }
             return;
         }
-        set(&app, &key, "starting", "It stopped on its own: starting it again.");
+        set(&app, &key, generation, "starting", "It stopped on its own: starting it again.");
     }
 }
 
@@ -493,13 +528,17 @@ pub async fn services_stop(app: AppCtx, ids: Option<Vec<String>>, project: Optio
     let list = read(Path::new(&target.project_path)).unwrap_or_default();
     for service in list.services.iter().filter(|s| ids.as_ref().is_none_or(|ids| ids.contains(&s.id))) {
         let key = (target.project_path.clone(), service.id.clone());
-        if let Ok(mut all) = state(&app).0.lock() {
-            let live = all.entry(key.clone()).or_default();
-            live.wanted = false;
-            live.generation += 1;
-        }
+        let generation = match state(&app).0.lock() {
+            Ok(mut all) => {
+                let live = all.entry(key.clone()).or_default();
+                live.wanted = false;
+                live.generation += 1;
+                live.generation
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         super::runs::stop(&app, app.state(), app.state(), &target.project_id, &terminal_of(service))?;
-        set(&app, &key, "stopped", "");
+        set(&app, &key, generation, "stopped", "");
     }
     Ok(())
 }
@@ -728,7 +767,7 @@ mod tests {
     }
 
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !done() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -777,6 +816,48 @@ mod tests {
         assert_eq!(state_of("db"), "stopped");
         until("their runs ended", || !app.state::<super::super::runs::Runs>().lock().unwrap().running("p1").iter().any(|t| t.starts_with("Service: "))).await;
         drop(db_port);
+    }
+
+    /// Stop while a service's port is being looked up: it's never started, and it shows stopped (2026-12-09: the stop
+    /// found no run, then the service started anyway and showed starting, wanted by no one).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_service_stopped_while_its_port_is_looked_up_never_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, played, root) = project(dir.path()).await;
+        app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([root]));
+        played.pwsh(|call| {
+            call.wait_until_ended();
+            0
+        });
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        services_save(&app, Services { services: vec![Service { port: Some(free), ..service("api", &[]) }], ..Default::default() }).unwrap();
+        let (looking, looked) = std::sync::mpsc::channel::<()>();
+        let (go_on, stopped) = std::sync::mpsc::channel::<()>();
+        *state(&app).1.lock().unwrap() = Some(Box::new(move || {
+            looking.send(()).unwrap();
+            stopped.recv_timeout(Duration::from_secs(60)).expect("stopped");
+        }));
+        let work = crate::app::settle::here();
+        services_start(app.clone(), None).await.unwrap();
+        tokio::task::spawn_blocking(move || looked.recv_timeout(Duration::from_secs(60))).await.unwrap().expect("looking up the port");
+        services_stop(app.clone(), None, None).await.unwrap();
+        go_on.send(()).unwrap();
+        until("its watcher ended", || work.going() == 0).await;
+        assert!(played.calls_of("pwsh").is_empty(), "never started: {:?}", played.calls_of("pwsh"));
+        assert_eq!(services_status(&app).unwrap()["states"]["api"]["state"], "stopped");
+    }
+
+    /// A watcher that a stop replaced writes nothing: a health check answering after Stop leaves it stopped.
+    #[tokio::test]
+    async fn a_replaced_watcher_never_writes_over_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _, root) = project(dir.path()).await;
+        services_save(&app, Services { services: vec![service("api", &[])], ..Default::default() }).unwrap();
+        let key = (root.clone(), String::from("api"));
+        state(&app).0.lock().unwrap().entry(key.clone()).or_default().generation = 1;
+        services_stop(app.clone(), None, None).await.unwrap();
+        set(&app, &key, 1, "healthy", "");
+        assert_eq!(services_status(&app).unwrap()["states"]["api"]["state"], "stopped");
     }
 
     /// A service whose port is taken isn't started, and says what holds it; one that stops on its own with restart

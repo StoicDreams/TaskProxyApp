@@ -157,13 +157,20 @@ fn reload_files_from_disk(mut data: ProjectData) -> ProjectData {
     data
 }
 
+/// The id a project is known by (its saved values are `{id}.enc`), from its path written with either slash: one
+/// path must give one id wherever it's worked out (2026-12-09: some places hashed a Windows path as written, so a
+/// project's terminals and saved values were looked for under another id than the open project's).
+pub(crate) fn project_id(path: &str) -> String {
+    get_hash_code(&path.replace('\\', "/"))
+}
+
 pub(crate) async fn get_project_data(
     app_handle: AppCtx,
     state: &CurrentProject,
     mut project: Project,
 ) -> Result<ProjectData, String> {
     project.path = project.path.replace('\\', "/");
-    let project_hash = get_hash_code(&project.path);
+    let project_hash = project_id(&project.path);
     let current_project = {
         let project_state = state
             .lock()
@@ -769,35 +776,8 @@ fn collect_filtered_files(
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == text;
-    }
-    let mut pos = 0;
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        if i == 0 {
-            if !text.starts_with(part) {
-                return false;
-            }
-            pos = part.len();
-        } else if i == parts.len() - 1 {
-            if !text[pos..].ends_with(part) {
-                return false;
-            }
-            pos = text.len();
-        } else if let Some(found) = text[pos..].find(part) {
-            pos += found + part.len();
-        } else {
-            return false;
-        }
-    }
-    true
+    // (`*` only, by case: `?` is a plain character in a dropdown's file patterns)
+    crate::common::glob_match(pattern, text, false, false)
 }
 
 fn format_option_display(rel_path: &Path, rel_str: &str, format: &str) -> String {
@@ -831,6 +811,14 @@ fn format_option_display(rel_path: &Path, rel_str: &str, format: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path written with backslashes is the same project, under the same id, as with slashes.
+    #[test]
+    fn a_projects_id_is_the_same_for_either_slash() {
+        assert_eq!(project_id("C:\\work\\shop"), project_id("C:/work/shop"));
+        assert_eq!(project_id("C:/work/shop"), get_hash_code("C:/work/shop"));
+        assert_ne!(project_id("C:/work/shop"), project_id("C:/work/blog"));
+    }
 
     fn parsed(json: &str) -> DiskFile {
         DiskFile::Parsed(json.to_string())

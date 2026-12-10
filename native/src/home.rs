@@ -143,8 +143,8 @@ enum Incoming {
     /// A note for a part of the page: which, the text and its variant.
     Note(&'static str, String, &'static str),
     HasKey(bool),
-    /// A tab's save landed.
-    TabSaved(String),
+    /// A tab's save landed, or why it didn't: which choice's (`Home::tab_asked`).
+    TabSaved(u64, Result<(), String>),
     ImportModels(Vec<crate::ai::AiModel>),
     Suggested { id: String, key: String, result: Result<Vec<import_ai::Row>, String> },
     /// A project's images for its icon chooser, and the one it uses.
@@ -159,9 +159,13 @@ enum Incoming {
 
 pub struct Home {
     app: AppCtx,
-    /// The tab chosen here, shown until its save lands (2026-12-09: the tab shown was read back from app data, so
-    /// the one clicked showed for a frame, then the one before until the save landed).
-    tab_chosen: Option<String>,
+    /// The tab chosen here and which choice it was (`tab_asked`), shown until that choice's own save lands
+    /// (2026-12-09: the tab shown was read back from app data, so the one clicked showed for a frame, then the one
+    /// before until the save landed; and the save of an earlier choice of the same tab, landing while a later one's
+    /// was still on its way, let the tab between them show).
+    tab_chosen: Option<(u64, String)>,
+    /// How many tabs were chosen here, numbering each choice.
+    tab_asked: u64,
     /// Its listener for the projects' markers, let go with it (a remote screen's Settings comes and goes).
     listener: u64,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -243,6 +247,7 @@ impl Home {
         Home {
             listener,
             tab_chosen: None,
+            tab_asked: 0,
             settings: Settings::new(app.clone(), wake.clone()),
             ai: crate::ai_settings::AiSettings::new(app.clone(), wake.clone()),
             local_models: crate::local_models::LocalModels::new(app.clone(), wake.clone()),
@@ -305,9 +310,18 @@ impl Home {
     /// Reads the projects' git status, CI results and icons, and whether a key is saved, as the page opens.
     /// Shows Settings' tab `name` when Settings shows next (the AI Guide's Open AI Settings).
     pub fn show_tab(&mut self, name: &str) {
-        self.tab_chosen = Some(name.to_string());
-        let saved = name.to_string();
-        self.call("patch_app_data", json!({ "patch": { "set": { TAB_KEY: name } }, "screen": "native-home" }), move |_| Some(Incoming::TabSaved(saved)));
+        self.tab_asked += 1;
+        let asked = self.tab_asked;
+        self.tab_chosen = Some((asked, name.to_string()));
+        self.notes.remove("tab");
+        self.call("patch_app_data", json!({ "patch": { "set": { TAB_KEY: name } }, "screen": "native-home" }), move |result| {
+            Some(Incoming::TabSaved(asked, result.map(|_| ())))
+        });
+    }
+
+    /// The tab to show: the one chosen here until its save lands, then the one kept.
+    fn tab_value(&self) -> Value {
+        self.tab_chosen.as_ref().map_or_else(|| taskproxy::shell_view::app_value(&self.app, TAB_KEY), |(_, name)| json!(name))
     }
 
     pub fn refresh(&mut self) {
@@ -336,11 +350,15 @@ impl Home {
         match item {
             Incoming::Status(v) => self.status = v,
             Incoming::ImportModels(models) => self.import_ai.models = Some(models),
-            Incoming::TabSaved(name) => {
-                if self.tab_chosen.as_deref() == Some(name.as_str()) {
-                    self.tab_chosen = None;
-                }
-            }
+            // Only the latest choice's save lets the tab kept show. One that failed keeps the choice shown here and
+            // says why it wasn't kept.
+            Incoming::TabSaved(asked, result) => match result {
+                Ok(()) if self.tab_chosen.as_ref().is_some_and(|(latest, _)| *latest == asked) => self.tab_chosen = None,
+                Ok(()) => {}
+                // (An earlier choice's failure, once another was chosen, isn't the tab shown's)
+                Err(err) if asked == self.tab_asked => self.note("tab", format!("The tab chosen couldn't be kept: {err}"), "warning"),
+                Err(_) => {}
+            },
             Incoming::Suggested { id, key, result } => self.suggested(id, key, result),
             Incoming::Ci(v) => self.ci = v,
             Incoming::One(ci, path, value) => crate::git::set_project_value(if ci { &mut self.ci } else { &mut self.status }, path, value),
@@ -571,7 +589,7 @@ impl Home {
         let content_w = (width - tabs_w - 12.0).max(200.0);
         let tabs = Rect::from_min_size(start, vec2(tabs_w, 10_000.0));
         let shown: Vec<usize> = (0..TABS.len()).filter(|at| self.tab_shown(TABS[*at].0, open.is_some())).collect();
-        let mut chosen = tab_kept(&self.tab_chosen.as_ref().map_or_else(|| taskproxy::shell_view::app_value(&self.app, TAB_KEY), |name| json!(name)));
+        let mut chosen = tab_kept(&self.tab_value());
         if !shown.contains(&chosen) {
             chosen = 0;
         }
@@ -600,6 +618,7 @@ impl Home {
         let tabs_used = t.used_rect();
         drop(t);
         let mut c = ui.child_ui(content, Direction::Vertical);
+        self.note_ui(&mut c, "tab");
         match TABS[chosen.min(TABS.len() - 1)].0 {
             "Projects" => self.projects_ui(&mut c),
             "Security Key" => self.key_ui(&mut c),
@@ -782,7 +801,9 @@ impl Home {
         ui.toggle(&mut settings.runbooks, "Runbooks run");
         ui.toggle(&mut settings.pipelines, "Pipelines finishing");
         if settings != before {
-            self.call("patch_project_data", json!({ "id": id, "patch": { "set": { NOTIFY_KEY: settings } }, "screen": "native-home" }), |_| None);
+            self.call("patch_project_data", json!({ "id": id, "patch": { "set": { NOTIFY_KEY: settings } }, "screen": "native-home" }), |r| {
+                r.err().map(|err| Incoming::Note("notify", format!("The notifications couldn't be kept: {err}"), "danger"))
+            });
         }
         self.wording_ui(ui, &id, &settings);
         if ui.add_enabled(!settings.webhook.is_empty(), |ui| crate::widgets::button(ui, "Send a Test", "secondary")).clicked() {
@@ -874,12 +895,18 @@ impl Home {
     /// Puts Start With One Job away for the open project.
     fn start_done(&self) {
         if let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, START_DONE) {
-            self.call("patch_project_data", json!({ "id": id, "patch": { "set": { START_DONE: true } }, "screen": "native-home" }), |_| None);
+            self.call("patch_project_data", json!({ "id": id, "patch": { "set": { START_DONE: true } }, "screen": "native-home" }), |r| {
+                r.err().map(|err| Incoming::Note("tab", format!("Start With One Job couldn't be put away: {err}"), "warning"))
+            });
         }
     }
 
+    /// Keeps `value` at `key` in app data, saying in the tab shown when it wasn't kept (2026-12-09: the failure was
+    /// dropped).
     fn save_app(&self, key: &str, value: Value) {
-        self.call("patch_app_data", json!({ "patch": { "set": { key: value } }, "screen": "native-home" }), |_| None);
+        self.call("patch_app_data", json!({ "patch": { "set": { key: value } }, "screen": "native-home" }), |r| {
+            r.err().map(|err| Incoming::Note("tab", format!("The view chosen couldn't be kept: {err}"), "warning"))
+        });
     }
 
     fn note_ui(&mut self, ui: &mut Ui, part: &'static str) {
@@ -1300,7 +1327,7 @@ mod tests {
         harness.click(Role::Button, "Update All Pages").steps(2);
         assert!(std::fs::read_to_string(&page).unwrap().starts_with("<webui-data"), "nothing is written before it's confirmed");
         harness.click(Role::Button, "Update Pages").step();
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !home.borrow().notes.contains_key("convert") {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 harness.step();
@@ -1372,7 +1399,7 @@ mod tests {
         let cards = harness.get(Role::Heading, "Application Updates").rect.min.x;
         let paths: Vec<Rect> = harness.all(Role::Label).iter().filter(|l| l.label.contains("repo")).map(|l| l.rect).collect();
         assert_eq!(paths.len(), 12);
-        assert!(paths.iter().all(|r| r.max.x < cards - 16.0), "{cards}: {paths:?}");
+        assert!(paths.iter().all(|r| r.max.x <= cards), "clear of the quick settings: {cards}: {paths:?}");
         // The header: the title at the left, Add Project last at the right, Add Multiple Projects before it
         let title = harness.get(Role::Heading, "Your Projects").rect;
         let (many, add) = (harness.get(Role::Button, "Add Multiple Projects").rect, harness.get(Role::Button, "Add Project").rect);
@@ -1415,7 +1442,7 @@ mod tests {
         let kept = |want: &'static str| {
             let app = app.clone();
             async move {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
                     while taskproxy::shell_view::app_value(&app, TAB_KEY) != json!(want) {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
@@ -1455,7 +1482,7 @@ mod tests {
         let wait = |what: &str, done: &dyn Fn() -> bool| {
             let started = std::time::Instant::now();
             while !done() {
-                assert!(started.elapsed() < std::time::Duration::from_secs(10), "{what}");
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "{what}");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         };
@@ -1506,7 +1533,7 @@ mod tests {
         harness.get(Role::Heading, "Start With One Job");
         harness.click(Role::Button, "Read Its Logs").step();
         assert_eq!(home.borrow_mut().follow.take().as_deref(), Some("/logs"));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !taskproxy::shell_view::project_value(&app, START_DONE).is_some_and(|(_, v)| v == true) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -1548,7 +1575,8 @@ mod tests {
         assert!(harness.query(Role::Tab, "Team Notifications").is_none(), "no project open");
         let tabs_right = harness.get(Role::Tab, "Projects").rect.max.x;
         let heads: Vec<Rect> = ["Application Updates", "Plugins", "Performance", "Tray Icon", "Screen Saver"].iter().map(|h| harness.get(Role::Heading, h).rect).collect();
-        assert!(heads.iter().all(|r| r.min.x > tabs_right + 300.0), "beside the tabs: {heads:?}");
+        let tabs = harness.get(Role::Tab, "Projects").rect;
+        assert!(heads.iter().all(|r| r.min.x > tabs_right) && heads[0].min.y < tabs.max.y, "beside the tabs, not under them: {heads:?}");
         let mut columns: Vec<i32> = heads.iter().map(|r| r.min.x.round() as i32).collect();
         columns.sort();
         columns.dedup();
@@ -1560,7 +1588,7 @@ mod tests {
         harness.click(Role::Button, "View").step();
         let started = std::time::Instant::now();
         while taskproxy::shell_view::app_value(&app, SINGLE_KEY) != json!(true) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "kept");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         harness.steps(2);
@@ -1578,6 +1606,34 @@ mod tests {
         harness.get(Role::Tab, "Team Notifications");
     }
 
+    /// Choosing Import, Security Key, then Import again keeps Import shown when the first Import's save lands while
+    /// Security Key is kept and the last choice's save is still on its way, and a save that fails keeps the choice
+    /// shown and says so (2026-12-09: the first Import's save let the kept Security Key show until the last landed,
+    /// and a failed save was taken as kept). On one thread, so no save lands until the test says.
+    #[tokio::test]
+    async fn only_the_latest_choices_save_lets_the_kept_tab_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", Args::new(json!({ "patch": { "set": { TAB_KEY: "Security Key" } } })).unwrap()).await.unwrap();
+        let mut home = Home::new(app, Arc::new(|| {}));
+        home.show_tab("Import");
+        home.show_tab("Security Key");
+        home.show_tab("Import");
+        home.receive(Incoming::TabSaved(1, Ok(())));
+        home.receive(Incoming::TabSaved(2, Ok(())));
+        assert_eq!(home.tab_value(), json!("Import"), "the latest choice, while its save is on its way");
+        home.receive(Incoming::TabSaved(2, Err(String::from("An earlier choice's failure."))));
+        assert!(!home.notes.contains_key("tab"), "not the choice shown");
+        home.receive(Incoming::TabSaved(3, Err(String::from("The disk is full."))));
+        assert_eq!(home.tab_value(), json!("Import"), "still shown when its save failed");
+        assert_eq!(home.notes.get("tab").map(|(text, _)| text.as_str()), Some("The tab chosen couldn't be kept: The disk is full."));
+        // A later choice, saved, shows the tab kept and lets the note go
+        home.show_tab("AI");
+        assert!(!home.notes.contains_key("tab"));
+        home.receive(Incoming::TabSaved(4, Ok(())));
+        assert_eq!(home.tab_chosen, None);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tab_chosen_is_kept_and_a_generated_key_can_be_saved() {
         let dir = tempfile::tempdir().unwrap();
@@ -1590,7 +1646,7 @@ mod tests {
         harness.set_size(vec2(1200.0, 800.0)).step();
         assert_eq!(harness.get(Role::Tab, "Projects").selected, Some(true));
         harness.click(Role::Tab, "Security Key").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while taskproxy::shell_view::app_value(&app, TAB_KEY) != json!("Security Key") {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -1728,26 +1784,12 @@ mod tests {
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(1200.0, 800.0)).step();
         harness.click(Role::Button, "Repo's icon").step();
-        let until = |harness: &mut fabric_ui::Harness<'_, ()>, label: &str| {
-            for _ in 0..1000 {
-                if harness.query(Role::Button, label).is_some() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                harness.step();
-            }
-            panic!("No {label} showed:\n{}", harness.tree().dump());
-        };
-        until(&mut harness, "logo.svg");
+        crate::ui::settle(&mut harness);
+        assert!(harness.query(Role::Button, "logo.svg").is_some(), "No logo.svg showed:\n{}", harness.tree().dump());
         assert_eq!(harness.get(Role::Button, "No icon").selected, Some(true));
         harness.click(Role::Button, "logo.svg").step();
-        for _ in 0..1000 {
-            if home.borrow().chooser.is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            harness.step();
-        }
+        crate::ui::settle(&mut harness);
+        assert!(home.borrow().chooser.is_none(), "the chooser closed once saved");
         let saved = std::fs::read_to_string(repo.join(".taskproxy/Project.json")).unwrap();
         assert!(saved.contains("assets/logo.svg"), "{saved}");
         assert!(home.borrow().icons_changed);

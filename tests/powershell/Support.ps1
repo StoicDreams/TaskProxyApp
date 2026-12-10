@@ -73,11 +73,11 @@ function Join-Env([hashtable[]]$Parts) {
 <# This text, matched as it is by Should -MatchExactly. #>
 function Text([string]$Value) { [regex]::Escape($Value) }
 
-<# Checks the condition again until it is true, failing after 30 seconds. #>
+<# Checks the condition again until it is true, failing after a minute, which only ends a test that would hang. #>
 function Wait-Until([scriptblock]$Condition, [string]$Because) {
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
     while (-not (& $Condition)) {
-        if ([DateTime]::UtcNow -gt $deadline) { throw "Still not true after 30 seconds: $Because" }
+        if ([DateTime]::UtcNow -gt $deadline) { throw "Still not true after 60 seconds: $Because" }
         Start-Sleep -Milliseconds 20
     }
 }

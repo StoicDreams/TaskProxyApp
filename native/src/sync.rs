@@ -7,12 +7,14 @@
 use crate::remote::when;
 use fabric_ui::Ui;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
 enum Incoming {
-    Status(Value),
+    /// A status, with the number of the ask it answers and the project it was read for.
+    Status(u64, String, Value),
     Note(String, &'static str),
     Changed,
 }
@@ -28,6 +30,11 @@ pub struct SyncView {
     asked: bool,
     /// The project the status was read for.
     read_for: String,
+    /// The number of the last call made (each may answer with a status), and of the newest status taken in: answers
+    /// land in any order, so an older one landing last, or one read for a project left since, is dropped (2026-12-09:
+    /// after a switch, the old project's status could land last and show).
+    asks: Cell<u64>,
+    taken: u64,
     /// What the last action said, shown by its buttons.
     pub note: Option<(String, &'static str)>,
     /// The computer whose removal is being asked about.
@@ -84,10 +91,12 @@ impl SyncView {
                 }
             })
         };
-        SyncView { listener, app, inbox, wake, status: None, asked: false, read_for: String::new(), note: None, confirm_remove: None, link_at: 0 }
+        SyncView { listener, app, inbox, wake, status: None, asked: false, read_for: String::new(), asks: Cell::new(0), taken: 0, note: None, confirm_remove: None, link_at: 0 }
     }
 
     fn call(&self, name: &str, args: Value) {
+        self.asks.set(self.asks.get() + 1);
+        let (ask, read_for) = (self.asks.get(), self.read_for.clone());
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
         let ordered = name.starts_with("patch_");
         crate::ui::spawn_command(app.turns(), ordered, async move {
@@ -104,7 +113,7 @@ impl SyncView {
                     },
                     "success",
                 ),
-                (_, Ok(status)) if status.get("ready").is_some() => Incoming::Status(status),
+                (_, Ok(status)) if status.get("ready").is_some() => Incoming::Status(ask, read_for, status),
                 (_, Ok(_)) => Incoming::Changed,
                 (_, Err(err)) => Incoming::Note(err, "danger"),
             };
@@ -131,7 +140,11 @@ impl SyncView {
         let mut reload = !self.asked;
         for item in items {
             match item {
-                Incoming::Status(status) => self.status = Some(status),
+                Incoming::Status(ask, read_for, status) => {
+                    if ask > self.taken && read_for == self.read_for {
+                        (self.taken, self.status) = (ask, Some(status));
+                    }
+                }
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
                 Incoming::Changed => reload = true,
@@ -366,15 +379,39 @@ mod tests {
         assert_eq!((scope_name(true), scope_name(false)), ("project", "global"));
     }
 
+    /// Draws until what the screen asked for has landed and `done`, failing after 60 s (only to end a test that would
+    /// hang: an answer played from another computer isn't counted by `settle`).
     async fn until(harness: &mut fabric_ui::Harness<'_>, mut done: impl FnMut(&fabric_ui::Harness<'_>) -> bool) {
-        for _ in 0..1000 {
-            harness.step();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            crate::ui::settle(harness);
             if done(harness) {
                 return;
             }
+            assert!(std::time::Instant::now() < deadline, "never happened");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("never happened");
+    }
+
+    /// Statuses landing out of order: an older one, or one read for a project left since, never replaces the newest
+    /// taken in.
+    #[test]
+    fn an_older_status_or_one_for_a_project_left_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut view = SyncView::new(app, Arc::new(|| {}));
+        view.refresh();
+        let status = |n: u64| json!({ "ready": true, "n": n });
+        let read_for = view.read_for.clone();
+        view.inbox.lock().unwrap().extend([Incoming::Status(3, read_for.clone(), status(3)), Incoming::Status(2, read_for.clone(), status(2))]);
+        view.refresh();
+        assert_eq!(view.status.as_ref().unwrap()["n"], 3, "the newer kept");
+        view.inbox.lock().unwrap().push(Incoming::Status(4, String::from("left"), status(4)));
+        view.refresh();
+        assert_eq!(view.status.as_ref().unwrap()["n"], 3, "the project left's dropped");
+        view.inbox.lock().unwrap().push(Incoming::Status(5, read_for, status(5)));
+        view.refresh();
+        assert_eq!(view.status.as_ref().unwrap()["n"], 5, "a newer one taken");
     }
 
     /// A computer approved for sync is listed with when it last synced, and a conflict's values each have a button

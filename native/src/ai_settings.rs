@@ -303,6 +303,8 @@ enum Incoming {
     Computers(Vec<(String, String)>),
     /// A computer's providers (id and name), or why they couldn't be read.
     PeerProviders(String, Result<Vec<(String, String)>, String>),
+    /// A choice that couldn't be kept, and why.
+    NotKept(String),
 }
 
 pub struct AiSettings {
@@ -325,6 +327,9 @@ pub struct AiSettings {
     edits: usize,
     pub saving: bool,
     pub note: Option<(String, &'static str)>,
+    /// Why a choice made in a tab couldn't be kept, said under the tabs until closed (2026-12-09: the failure was
+    /// dropped, and the choice shown wasn't the one kept).
+    not_kept: Option<String>,
     /// A step just started: its terminal, for Terminals to show.
     pub started: Option<String>,
     /// Manage Ollama and Its Models was chosen, for Settings to show its Local Models tab.
@@ -378,6 +383,7 @@ impl AiSettings {
             edits: 0,
             saving: false,
             note: None,
+            not_kept: None,
             started: None,
             open_local_models: false,
             computers: None,
@@ -531,6 +537,7 @@ impl AiSettings {
                     }
                 }
                 Incoming::Started(name) => self.started = Some(name),
+                Incoming::NotKept(err) => self.not_kept = Some(err),
                 Incoming::StepFailed(uid, step, err) => {
                     if let Some(card) = self.cards.iter_mut().find(|c| c.uid == uid) {
                         card.step_problems.insert(step, err);
@@ -602,6 +609,11 @@ impl AiSettings {
         crate::layout::screen_header(ui, "AI", Some(PRIVACY), &[]);
         let app = self.app.clone();
         self.kept_tab.tabs(ui, &app, &mut self.tab, &["Providers", "Use AI For", "Default Models", "Instructions"]);
+        if let Some(err) = self.not_kept.clone()
+            && crate::widgets::alert(ui, &format!("The choice couldn't be kept: {err}"), "danger", true)
+        {
+            self.not_kept = None;
+        }
         match self.tab {
             0 => self.providers_ui(ui),
             1 => self.integrations_ui(ui),
@@ -719,7 +731,7 @@ impl AiSettings {
                 if let (Some(url), Some(label)) = (step.url, step.site_label())
                     && crate::widgets::button(ui, &label, "info").clicked()
                 {
-                    open = Some(url);
+                    open = Some((card.uid, n, url));
                 }
             }
             // Ollama on this computer: installed, started and its models pulled in Settings' Local Models tab
@@ -948,8 +960,9 @@ impl AiSettings {
         if let Some((step, name, command)) = run {
             self.run_step(at, step, name, &command);
         }
-        if let Some(url) = open {
-            self.call("open_url", json!({ "url": url }), |_| None);
+        // (Said by its step, as a step's command that couldn't start is)
+        if let Some((uid, step, url)) = open {
+            self.call("open_url", json!({ "url": url }), move |r| r.err().map(|err| Incoming::StepFailed(uid, step, format!("The page couldn't be opened: {err}"))));
         }
         if ask_computers {
             self.ask_computers();
@@ -1022,28 +1035,41 @@ impl AiSettings {
     }
 
     fn patch_app(&self, key: &str, value: Value) {
-        self.call("patch_app_data", json!({ "patch": { "set": { key: value } }, "screen": "native-ai" }), |_| None);
+        self.call("patch_app_data", json!({ "patch": { "set": { key: value } }, "screen": "native-ai" }), |r| r.err().map(Incoming::NotKept));
     }
 
-    /// Sets the project's own `_ai` part (instructions or models) for the project it was meant for.
+    /// Sets the project's own `_ai` part (instructions or models) for the project it was meant for. Read and changed
+    /// in its turn, once the changes sent before it have landed (2026-12-09: read as the frame saw it, an instruction
+    /// saved before a model's change had landed put the model back).
     fn patch_project_ai(&self, project: &str, kind: &str, key: &str, value: Value) {
-        let Some((id, mut ai)) = taskproxy::shell_view::project_value(&self.app, "_ai").or_else(|| taskproxy::shell_view::project_variables(&self.app).map(|(id, _)| (id, Value::Null))) else { return };
-        if id != project {
-            return;
-        }
-        if !ai.is_object() {
-            ai = json!({});
-        }
-        if !ai[kind].is_object() {
-            ai[kind] = json!({});
-        }
-        let empty = value.is_null() || value.as_str().is_some_and(|t| t.trim().is_empty());
-        if empty {
-            ai[kind].as_object_mut().map(|o| o.remove(key));
-        } else {
-            ai[kind][key] = value;
-        }
-        self.call("patch_project_data", json!({ "id": id, "patch": { "set": { "_ai": ai } }, "screen": "native-ai" }), |_| None);
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let (project, kind, key) = (project.to_string(), kind.to_string(), key.to_string());
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let Some((id, mut ai)) = taskproxy::shell_view::project_value(&app, "_ai").or_else(|| taskproxy::shell_view::project_variables(&app).map(|(id, _)| (id, Value::Null))) else { return };
+            if id != project {
+                return;
+            }
+            if !ai.is_object() {
+                ai = json!({});
+            }
+            if !ai[&kind].is_object() {
+                ai[&kind] = json!({});
+            }
+            let empty = value.is_null() || value.as_str().is_some_and(|t| t.trim().is_empty());
+            if empty {
+                ai[&kind].as_object_mut().map(|o| o.remove(&key));
+            } else {
+                ai[&kind][&key] = value;
+            }
+            let kept = match Args::new(json!({ "id": id, "patch": { "set": { "_ai": ai } }, "screen": "native-ai" })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let (Err(err), Ok(mut inbox)) = (kept, inbox.lock()) {
+                inbox.push(Incoming::NotKept(err));
+                wake();
+            }
+        });
     }
 
     fn open_project_id(&self) -> Option<String> {

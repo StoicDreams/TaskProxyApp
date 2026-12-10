@@ -293,7 +293,7 @@ async fn project_values(
     {
         return open.data.clone();
     }
-    let hash = get_hash_code(&normalized);
+    let hash = crate::services::projects::project_id(&normalized);
     match get_data_from_local_storage(app, &format!("{}.enc", hash)).await {
         Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_default(),
         _ => HashMap::new(),

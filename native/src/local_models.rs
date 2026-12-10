@@ -412,7 +412,7 @@ impl LocalModels {
         let labels: Vec<&str> = KEEP_ALIVE.iter().map(|(_, l)| *l).collect();
         if crate::widgets::select(ui, "Keep a model loaded for", &mut at, &labels).changed() {
             let value = KEEP_ALIVE[at].0;
-            self.call("patch_app_data", json!({ "patch": { "set": { KEEP_ALIVE_KEY: value } }, "screen": "native-local-models" }), |_| None);
+            self.call("patch_app_data", json!({ "patch": { "set": { KEEP_ALIVE_KEY: value } }, "screen": "native-local-models" }), |r| r.err().map(|err| Incoming::Note("keep", format!("The choice couldn't be kept: {err}"), "danger")));
             self.call("ollama_keep_alive", json!({ "value": value }), move |r| {
                 Some(match r {
                     Ok(_) => Incoming::Note("keep", String::from("Saved, and applied to the models loaded now."), "success"),
@@ -737,7 +737,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         // (Whatever a screen asks is answered made up: no test reaches this computer's Ollama)
-        taskproxy::shell_view::testing::show_ollama(&app, json!({ "installed": true, "running": true, "version": "0.13.1" })).unwrap();
+        taskproxy::shell_view::testing::show_ollama(&app, json!({ "installed": true, "running": true, "version": "2.13.1" })).unwrap();
         (app, dir)
     }
 
@@ -792,19 +792,19 @@ mod tests {
         harness.get_label("1. Install Ollama with its install script");
         harness.get(Role::Button, "Run");
         assert!(harness.query(Role::Button, "Start Ollama").is_none());
-        screen.borrow_mut().status = Some(Ok(json!({ "installed": "/usr/local/bin/ollama", "version": "0.13.1", "running": false, "install": [], "update": [{ "title": "Update", "command": "x" }], "start": [], "keepAlive": "5m" })));
+        screen.borrow_mut().status = Some(Ok(json!({ "installed": "/usr/local/bin/ollama", "version": "2.13.1", "running": false, "install": [], "update": [{ "title": "Update", "command": "x" }], "start": [], "keepAlive": "5m" })));
         harness.step();
-        harness.get_label("Ollama 0.13.1 is installed, but not running.");
+        harness.get_label("Ollama 2.13.1 is installed, but not running.");
         let start = harness.get(Role::Button, "Start Ollama");
         let check = harness.get(Role::Button, "Check Again");
         assert!(start.rect.min.x > check.rect.max.x, "Start at the right");
         harness.get_label("None: Ollama isn't running.");
         // Started, it says so, and that Ollama runs
         screen.borrow_mut().starting = true;
-        screen.borrow_mut().receive(Incoming::StartEnded(Ok(json!({ "installed": "/usr/local/bin/ollama", "version": "0.13.1", "running": true, "update": [], "keepAlive": "5m" }))));
+        screen.borrow_mut().receive(Incoming::StartEnded(Ok(json!({ "installed": "/usr/local/bin/ollama", "version": "2.13.1", "running": true, "update": [], "keepAlive": "5m" }))));
         harness.step();
         harness.get_label("Ollama is running.");
-        harness.get_label("Ollama 0.13.1 is running on this computer.");
+        harness.get_label("Ollama 2.13.1 is running on this computer.");
         assert!(!screen.borrow().starting && harness.query(Role::Button, "Start Ollama").is_none());
     }
 
@@ -813,12 +813,12 @@ mod tests {
     fn loaded_models_show_their_memory_with_unload() {
         let (app, _dir) = app();
         let screen = screen(&app);
-        screen.borrow_mut().status = Some(Ok(json!({ "installed": "/usr/bin/ollama", "version": "0.13.1", "running": true, "update": [], "keepAlive": "5m" })));
+        screen.borrow_mut().status = Some(Ok(json!({ "installed": "/usr/bin/ollama", "version": "2.13.1", "running": true, "update": [], "keepAlive": "5m" })));
         screen.borrow_mut().loaded = Some(Ok(json!([{ "name": "qwen2.5-coder:7b", "size": 6_000_000_000u64, "sizeVram": 4_000_000_000u64, "expiresAt": "2999-01-01T00:00:00Z" }])));
         let drawn = screen.clone();
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ollama_ui(ui));
         harness.step();
-        harness.get_label("Ollama 0.13.1 is running on this computer.");
+        harness.get_label("Ollama 2.13.1 is running on this computer.");
         harness.get_label("Uses 6.0 GB: 4.0 GB of it graphics memory, the rest on the CPU");
         harness.get(Role::Button, "Unload");
         harness.get(Role::ComboBox, "Keep a model loaded for");

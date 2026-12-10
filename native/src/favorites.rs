@@ -366,11 +366,6 @@ impl Favorites {
         let Some(favorite) = self.all().into_iter().find(|f| f["id"] == id) else {
             return;
         };
-        let mut trusted = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects")
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        trusted.push(favorite["project"].clone());
         let (app, inbox, wake, id) = (
             self.app.clone(),
             self.inbox.clone(),
@@ -379,16 +374,18 @@ impl Favorites {
         );
         let _ = page;
         taskproxy::app::spawn_ordered(app.turns(), async move {
-            if let Ok(args) = Args::new(
-                json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-favorites" }),
-            ) {
-                let _ = taskproxy::commands::from_window(
-                    &app,
-                    crate::host::WINDOW,
-                    "patch_app_data",
-                    args,
-                )
-                .await;
+            // (Added to the list by the services, not sent whole as seen here: a trust from another screen not landed
+            // yet was dropped, 2026-12-09. One that failed says why, rather than running into the refusal)
+            let trusted = match Args::new(json!({ "path": favorite["project"], "screen": "native-favorites" })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "trust_project", args).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = trusted {
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(Incoming::Script { id, result: Err(format!("The project couldn't be trusted: {err}")), run: true });
+                }
+                wake();
+                return;
             }
             // (Read again, now trusted, to run)
             let result = match Args::new(
@@ -1092,9 +1089,9 @@ mod tests {
             ),
             vec!["name", "count"]
         );
-        let saved = vec![json!({ "name": "Name", "fromData": false, "value": "Erik" })];
+        let saved = vec![json!({ "name": "Name", "fromData": false, "value": "Pat" })];
         let params = params_for(&saved, &[("Name".into(), false), ("Loud".into(), true)]);
-        assert_eq!(params[0]["value"], "Erik");
+        assert_eq!(params[0]["value"], "Pat");
         assert_eq!(
             params[1],
             json!({ "name": "Loud", "fromData": false, "value": false, "key": "", "switch": true })
@@ -1151,9 +1148,9 @@ mod tests {
         wait(&mut f, &|f| f.shown().len() == 1 && f.scripts.len() == 1);
         let id = f.shown()[0]["id"].as_str().unwrap().to_string();
         f.update(&id, |fav| {
-            fav["params"] = json!([{ "name": "Name", "fromData": false, "value": "Erik" }])
+            fav["params"] = json!([{ "name": "Name", "fromData": false, "value": "Pat" }])
         });
-        wait(&mut f, &|f| f.shown()[0]["params"][0]["value"] == "Erik");
+        wait(&mut f, &|f| f.shown()[0]["params"][0]["value"] == "Pat");
         // Not trusted yet: asked first
         f.run(&id);
         wait(&mut f, &|f| f.trust.is_some());
@@ -1161,12 +1158,13 @@ mod tests {
         f.trust = None;
         wait(&mut f, &|f| f.started.is_some());
         let started = tokio::time::Instant::now();
-        while runs.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(20) {
+        while runs.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the script never ran");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let ran = runs.lock().unwrap().first().cloned().expect("the script ran");
         assert!(ran.script.contains("Set-Content -Path ran.txt"), "{ran:?}");
-        assert_eq!((ran.param("Name"), ran.cwd.as_path()), (Some("Erik"), root.as_path()));
+        assert_eq!((ran.param("Name"), ran.cwd.as_path()), (Some("Pat"), root.as_path()));
     }
 
     /// Add Script lists the page's scripts and the project's files in a dialog, one added with a click; removing the
@@ -1191,7 +1189,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1228,12 +1226,12 @@ mod tests {
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
         let id = taskproxy::shell_view::open_project(&app).unwrap().id;
-        taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", Args::new(json!({ "id": id, "patch": { "set": { "GREETED": "Erik" } }, "screen": "test" })).unwrap()).await.unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", Args::new(json!({ "id": id, "patch": { "set": { "GREETED": "Pat" } }, "screen": "test" })).unwrap()).await.unwrap();
         let f = std::rc::Rc::new(std::cell::RefCell::new(Favorites::new(app.clone(), Arc::new(|| {}))));
         f.borrow_mut().ask_candidates("/files");
         let started = Instant::now();
         while f.borrow().candidates.is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(60));
             f.borrow_mut().receive(&[]);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1251,7 +1249,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }

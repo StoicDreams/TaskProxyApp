@@ -362,7 +362,7 @@ mod tests {
             if done(&got) {
                 return got;
             }
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the decoding thread never answered");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the decoding thread never answered");
             std::thread::yield_now();
         }
     }

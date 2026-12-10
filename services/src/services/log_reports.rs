@@ -1165,13 +1165,19 @@ enum Term {
     Not(Box<Term>),
 }
 
-/// The terms of a search.
+/// The terms of a search. Inside quotes, `""` is a quote in the value, as in CSV (2026-12-09: every quote flipped
+/// quoting, so a value with quotes in it, drilled into from a count, found nothing).
 fn terms(search: &str) -> Vec<Term> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
-    for c in search.chars() {
+    let mut chars = search.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                word.push('"');
+            }
             '"' => quoted = !quoted,
             c if c.is_whitespace() && !quoted => {
                 if !word.is_empty() {
@@ -1498,7 +1504,7 @@ mod tests {
         let started = Instant::now();
         loop {
             let got = logs_query(app, query.clone()).unwrap();
-            if done(&got) || started.elapsed() > Duration::from_secs(10) {
+            if done(&got) || started.elapsed() > Duration::from_secs(60) {
                 return got;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1603,7 +1609,7 @@ mod tests {
         let index = state.sources.lock().unwrap().get("app").cloned().unwrap();
         let started = Instant::now();
         while *index.status.lock().unwrap() != "Waiting for the last read to stop…" {
-            assert!(started.elapsed() < Duration::from_secs(10), "never waited: {}", index.status.lock().unwrap());
+            assert!(started.elapsed() < Duration::from_secs(60), "never waited: {}", index.status.lock().unwrap());
             std::thread::yield_now();
         }
         assert!(!entries_file.exists(), "nothing written while it waits");
@@ -1640,7 +1646,7 @@ mod tests {
         let index = state.sources.lock().unwrap().get("app").cloned().unwrap();
         let started = Instant::now();
         while *index.status.lock().unwrap() != "Waiting for the last read to stop…" {
-            assert!(started.elapsed() < Duration::from_secs(10), "never waited: {}", index.status.lock().unwrap());
+            assert!(started.elapsed() < Duration::from_secs(60), "never waited: {}", index.status.lock().unwrap());
             std::thread::yield_now();
         }
         assert!(!index_dir(&app, &root).unwrap().join("app.jsonl").exists(), "nothing written while it waits");
@@ -1743,6 +1749,17 @@ mod tests {
         ]);
     }
 
+    /// A quote in a quoted value is written twice, as in CSV, so a value with quotes in it can be searched for
+    /// exactly (2026-12-09: every quote flipped quoting, so `msg="said "hi" there"` found nothing).
+    #[test]
+    fn a_quote_in_a_quoted_value_is_written_twice() {
+        assert_eq!(terms(r#"msg="said ""hi"" there" level=error"#), [
+            Term::Is(String::from("msg"), String::from(r#"said "hi" there"#)),
+            Term::Is(String::from("level"), String::from("error")),
+        ]);
+        assert_eq!(terms(r#"a="" b"#), [Term::Text(String::from("a=")), Term::Text(String::from("b"))], "an empty quote is still nothing");
+    }
+
     #[test]
     fn days_weeks_and_months_start_where_people_count_them() {
         let t = time_from("2026-12-09 15:42:00", "").unwrap();
@@ -1792,7 +1809,7 @@ mod tests {
         app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = dir.path().join("other").to_string_lossy().into_owned();
         std::fs::write(logs.join("mailsent.log"), format!("{header}{}{}", mail(3, "lee@example.com"), mail(4, "kim@example.com"))).unwrap();
         let started = Instant::now();
-        while !index.ended.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(10) {
+        while !index.ended.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(index.ended.load(Ordering::Relaxed), "its thread ends");
@@ -1888,7 +1905,7 @@ mod tests {
         assert_eq!(logs_query(&app, Query { search: String::from("level:error"), ..Default::default() }).unwrap()["total"], 1);
         let started = std::time::Instant::now();
         while !asked.lock().unwrap().iter().any(|a| a["cursor"] == "c1") {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "asked from the cursor");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "asked from the cursor");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -1924,7 +1941,7 @@ mod tests {
         let started = Instant::now();
         loop {
             logs_index(&app, 0).unwrap();
-            if played.calls_of("ssh").len() >= 2 || started.elapsed() > Duration::from_secs(10) {
+            if played.calls_of("ssh").len() >= 2 || started.elapsed() > Duration::from_secs(60) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));

@@ -65,4 +65,26 @@ Describe 'IncrementVersion.ps1' {
         $setup.Code | Should -Be 0 -Because $setup.Output
         (Read-File $dir '.github/workflows/deploy.yml').Trim() | Should -BeExactly (Get-Deploy '2.3.5' 'false', 'false', 'false').Trim()
     }
+
+    It "updates a project whose folder's name has [ ] in it, and leaves a deploy.yml outside the workflows' folder" {
+        # (2026-12-09: the paths were read as wildcards, and every folder of the project, build output too, was searched)
+        $dir = Join-Path (New-TempFolder 'increment-version-') 'app [old]'
+        foreach ($folder in 'PowerShell', 'native', 'Docs', '.github/workflows', 'target/debug') { [void][System.IO.Directory]::CreateDirectory((Join-Path $dir $folder)) }
+        foreach ($name in 'IncrementVersion.ps1', 'BuildSetup.ps1', 'SharedMethods.ps1') { [System.IO.File]::Copy((Join-Path $Scripts $name), (Join-Path $dir 'PowerShell' $name)) }
+        $write = { param([string]$Path, [string]$Text) [System.IO.File]::WriteAllText((Join-Path $dir $Path), $Text) }
+        & $write 'native/Cargo.toml' (Get-Manifest 'taskproxy-native' '2.3.4')
+        & $write 'Docs/README.md' '[Version: 2.3.4]'
+        & $write '.github/workflows/deploy.yml' (Get-Deploy '2.3.4' 'false')
+        & $write 'target/debug/deploy.yml' (Get-Deploy '2.3.4' 'false')
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'IncrementVersion.ps1')
+        $result.Code | Should -Be 0 -Because $result.Output
+        (Read-File $dir 'native/Cargo.toml').Trim() | Should -BeExactly (Get-Manifest 'taskproxy-native' '2.3.5').Trim()
+        (Read-File $dir 'Docs/README.md').Trim() | Should -BeExactly '[Version: 2.3.5]'
+        (Read-File $dir '.github/workflows/deploy.yml').Trim() | Should -BeExactly (Get-Deploy '2.3.5' 'true').Trim()
+        Read-File $dir 'target/debug/deploy.yml' | Should -BeExactly (Get-Deploy '2.3.4' 'false')
+        $setup = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'BuildSetup.ps1')
+        $setup.Code | Should -Be 0 -Because $setup.Output
+        (Read-File $dir '.github/workflows/deploy.yml').Trim() | Should -BeExactly (Get-Deploy '2.3.5' 'false').Trim()
+        Read-File $dir 'target/debug/deploy.yml' | Should -BeExactly (Get-Deploy '2.3.4' 'false')
+    }
 }

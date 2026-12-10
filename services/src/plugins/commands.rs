@@ -454,7 +454,7 @@ pub(crate) struct Scope {
 impl Scope {
     /// The project's id, which its plugin settings are kept by.
     fn id(&self) -> String {
-        get_hash_code(&self.root.to_string_lossy().replace('\\', "/"))
+        crate::services::projects::project_id(&self.root.to_string_lossy())
     }
 }
 
@@ -732,7 +732,7 @@ pub(crate) async fn plugin_save_settings(
     write_settings_shown(&app_handle, &id, &settings).await
 }
 
-/// The keys of every installed plugin's server settings (spec 0.1.7's `server` variables): each says where the
+/// The keys of every installed plugin's server settings (the spec's `server` variables): each says where the
 /// plugin sends its sign-in, so a browser may read them but never change them, as a project or global value either.
 pub(crate) fn server_variable_keys(app: &AppCtx) -> Vec<String> {
     let Ok(registry) = registry(app) else {
@@ -881,7 +881,7 @@ pub(crate) async fn plugin_branch_info(app_handle: AppCtx) -> Result<Vec<Value>,
     Ok(cards)
 }
 
-/// Each set-up plugin's notes about a file shown in the Git Controller (`gitFileNotes`, spec 0.1.4): `repo` as the Git
+/// Each set-up plugin's notes about a file shown in the Git Controller (the spec's `gitFileNotes`): `repo` as the Git
 /// Controller names it (`""` for the project's own) and `path` the file's path in it. Answers the input the plugins
 /// were sent, which actions from the notes are sent with as `pageParams`, and `[{ id, name, card }]`, or
 /// `{ id, name, error }` for a plugin that failed. A plugin with nothing to say is left out.
@@ -934,7 +934,7 @@ pub(crate) async fn plugin_file_notes(app_handle: AppCtx, repo: String, path: St
     Ok(json!({ "input": input, "notes": notes }))
 }
 
-/// Opens a pull request through a plugin that contributes `pullRequests` (spec 0.1.5), from the repo `repo` of the
+/// Opens a pull request through a plugin that contributes `pullRequests` (the spec's pull requests), from the repo `repo` of the
 /// saved project at `root` (its saved values `values`, or None for the open project's), which need not be the one
 /// open. `request` is the export's input without `repo`: `{branch, base, title, body, draft}`. Answers the plugin's
 /// `{number, title, url, existing}`. A recording's plugins answer `{ "openPull": input, "project": root }`, with an
@@ -980,7 +980,7 @@ pub(crate) async fn open_pull_in(
     run_in(app, plugin, "open_pull", input, Some(scope)).await
 }
 
-/// Each set-up plugin's tickets to link a commit to (`tickets`, spec 0.1.6): the user's open ones matching
+/// Each set-up plugin's tickets to link a commit to (the spec's `tickets`): the user's open ones matching
 /// `search`, as `[{plugin, name, key, title, url, reference}]` (`reference` how a commit message names it, such as
 /// `PROJ-12` or `AB#12`); a plugin that failed adds `{plugin, name, error}`. A recording's plugins answer
 /// `{ "tickets": input }` with the list.
@@ -1039,7 +1039,7 @@ pub(crate) async fn ticket_plugin_names(app_handle: &AppCtx) -> Vec<String> {
     names
 }
 
-/// The logs set-up plugins read from their services (spec 0.1.7's `logSources`): `[{plugin, pluginName, id, name}]`,
+/// The logs set-up plugins read from their services (the spec's `logSources`): `[{plugin, pluginName, id, name}]`,
 /// or a plugin's `{plugin, pluginName, error}`.
 pub(crate) async fn plugin_log_sources(app_handle: AppCtx) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
@@ -1072,7 +1072,7 @@ pub(crate) async fn plugin_log_sources(app_handle: AppCtx) -> Result<Vec<Value>,
     Ok(out)
 }
 
-/// A plugin's log's new lines since `cursor` (spec 0.1.7's `log_lines`), and the cursor to ask from next; at most
+/// A plugin's log's new lines since `cursor` (the spec's `log_lines`), and the cursor to ask from next; at most
 /// `MOST_LOG_LINES` lines an answer, each at most `MOST_LOG_LINE` characters.
 pub(crate) async fn log_lines_in(app: &AppCtx, plugin: &str, source: &str, cursor: &str) -> Result<(Vec<String>, String), String> {
     let input = json!({ "source": source, "cursor": cursor });
@@ -1087,7 +1087,7 @@ const MOST_LOG_LINE: usize = 16_000;
 /// The most tickets one plugin lists.
 const MOST_TICKETS: usize = 50;
 
-/// Calls a ticket plugin's `export` (spec 0.1.6's `tickets` contribution) in the open project. A recording's plugins
+/// Calls a ticket plugin's `export` (the spec's `tickets` contribution) in the open project. A recording's plugins
 /// answer `{ shown_as: input }`, an `error` field for a refusal; `refused` is what a plugin without `tickets` says.
 async fn ticket_call(app: &AppCtx, plugin: &str, export: &'static str, shown_as: &str, input: Value, refused: &str) -> Result<Value, String> {
     plugin_call(app, plugin, "tickets", export, shown_as, input, refused).await
@@ -1115,14 +1115,14 @@ async fn plugin_call(app: &AppCtx, plugin: &str, contribution: &str, export: &'s
     run(app, plugin, export, input).await
 }
 
-/// Adds a note about a pushed commit to ticket `key` through `plugin` (`ticket_commit`, spec 0.1.6), in the open
+/// Adds a note about a pushed commit to ticket `key` through `plugin` (the spec's `ticket_commit`), in the open
 /// project: `{key, repo, branch, commit, message, url, moveTo}` (`moveTo` one of `ticket_moves`' ids, or null). A
 /// recording's plugins answer `{ "ticketCommit": input }`.
 pub(crate) async fn ticket_commit_in(app: &AppCtx, plugin: &str, input: Value) -> Result<Value, String> {
     ticket_call(app, plugin, "ticket_commit", "ticketCommit", input, "doesn't link commits to tickets.").await
 }
 
-/// Adds a comment to a ticket through its plugin (spec 0.1.7's `ticket_comment`): an agent's, as the user let it.
+/// Adds a comment to a ticket through its plugin (the spec's `ticket_comment`): an agent's, as the user let it.
 pub(crate) async fn ticket_comment_in(app: &AppCtx, plugin: &str, key: &str, text: &str) -> Result<Value, String> {
     if text.trim().is_empty() {
         return Err(String::from("The comment is empty."));
@@ -1130,7 +1130,7 @@ pub(crate) async fn ticket_comment_in(app: &AppCtx, plugin: &str, key: &str, tex
     ticket_call(app, plugin, "ticket_comment", "ticketComment", json!({ "key": key, "text": text.trim() }), "doesn't comment on tickets.").await
 }
 
-/// Where ticket `key` can be moved now, through `plugin` (`ticket_moves`, spec 0.1.6): `[{id, name}]`, such as a
+/// Where ticket `key` can be moved now, through `plugin` (the spec's `ticket_moves`): `[{id, name}]`, such as a
 /// Jira issue's transitions. A recording's plugins answer `{ "ticketMoves": input }`.
 pub(crate) async fn ticket_moves_in(app: &AppCtx, plugin: &str, key: &str) -> Result<Value, String> {
     let answer = ticket_call(app, plugin, "ticket_moves", "ticketMoves", json!({ "key": key }), "doesn't move tickets.").await?;
@@ -1150,7 +1150,7 @@ pub(crate) async fn ticket_moves_in(app: &AppCtx, plugin: &str, key: &str) -> Re
 /// App data saying whether logged time lowers a ticket's remaining estimate (true when not set).
 pub const LOWER_REMAINING_KEY: &str = "app-ticket-lower-remaining";
 
-/// Logs time spent on ticket `key` through `plugin` (`ticket_time`, spec 0.1.6), in the open project: `{key,
+/// Logs time spent on ticket `key` through `plugin` (the spec's `ticket_time`), in the open project: `{key,
 /// seconds, started, comment}`. A recording's plugins answer `{ "ticketTime": input }`.
 pub(crate) async fn ticket_time_in(app: &AppCtx, plugin: &str, input: Value) -> Result<Value, String> {
     if input["seconds"].as_u64().unwrap_or(0) < 60 {
@@ -1168,6 +1168,21 @@ pub(crate) fn with_line(message: &str, line: &str) -> Option<String> {
     Some(if kept.is_empty() { line.to_string() } else { format!("{kept}\n{line}") })
 }
 
+/// Why a commit message wasn't changed: another project was opened while its repo was looked for.
+const PROJECT_CHANGED: &str = "Another project was opened meanwhile, so the commit message wasn't changed.";
+
+/// The open project's folder and its selected repo (as `_gitCommitMessages` keys it), read off this thread.
+async fn open_project_repo(app: &AppCtx) -> Result<(String, String), String> {
+    let handle = app.clone();
+    let (root, _, repo) = task::spawn_blocking(move || project_and_repo(&handle))
+        .await
+        .map_err(|err| err.to_string())?;
+    match (root, repo) {
+        (Some(root), Some(repo)) => Ok((root.to_string_lossy().into_owned(), repo)),
+        _ => Err(String::from("The open project has no git repo.")),
+    }
+}
+
 /// Sets the open project's commit message draft (the Git Controller's, for its chosen repo) to `text`, for the user
 /// to read and commit.
 pub(crate) async fn set_commit_message(app: &AppCtx, text: &str, screen: &str) -> Result<String, String> {
@@ -1175,16 +1190,15 @@ pub(crate) async fn set_commit_message(app: &AppCtx, text: &str, screen: &str) -
     if text.is_empty() {
         return Err(String::from("Give the message's text."));
     }
-    let handle = app.clone();
-    let repo = task::spawn_blocking(move || project_and_repo(&handle).2)
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| String::from("The open project has no git repo."))?;
-    crate::services::shared_data::change_project_value(app, "_gitCommitMessages", screen, |messages| {
+    let (root, repo) = open_project_repo(app).await?;
+    let open = crate::services::shared_data::change_project_value(app, &root, "_gitCommitMessages", screen, |messages| {
         let mut messages = messages.and_then(Value::as_object).cloned().unwrap_or_default();
         messages.insert(repo.clone(), Value::String(text.to_string()));
         Some(Value::Object(messages))
     })?;
+    if !open {
+        return Err(String::from(PROJECT_CHANGED));
+    }
     Ok(String::from("The commit message is drafted in the Git Controller."))
 }
 
@@ -1195,13 +1209,9 @@ pub(crate) async fn add_commit_line(app: &AppCtx, text: &str) -> Result<String, 
     if line.is_empty() || line.contains(['\n', '\r']) {
         return Err(String::from("A line for the commit message must be one line of text."));
     }
-    let handle = app.clone();
-    let repo = task::spawn_blocking(move || project_and_repo(&handle).2)
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| String::from("The open project has no git repo."))?;
+    let (root, repo) = open_project_repo(app).await?;
     let mut added = false;
-    crate::services::shared_data::change_project_value(app, "_gitCommitMessages", "plugin", |messages| {
+    let open = crate::services::shared_data::change_project_value(app, &root, "_gitCommitMessages", "plugin", |messages| {
         let mut messages = messages.and_then(Value::as_object).cloned().unwrap_or_default();
         let current = messages.get(&repo).and_then(Value::as_str).unwrap_or_default();
         let next = with_line(current, line)?;
@@ -1209,6 +1219,9 @@ pub(crate) async fn add_commit_line(app: &AppCtx, text: &str) -> Result<String, 
         messages.insert(repo.clone(), Value::String(next));
         Some(Value::Object(messages))
     })?;
+    if !open {
+        return Err(String::from(PROJECT_CHANGED));
+    }
     Ok(if added {
         String::from("Added to the commit message.")
     } else {

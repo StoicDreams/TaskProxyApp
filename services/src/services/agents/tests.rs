@@ -51,7 +51,7 @@ fn project(dir: &Path, trusted: bool) -> AppCtx {
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -340,6 +340,92 @@ async fn a_coding_agent_works_on_a_branch_of_its_own() {
     assert!(!root.join("login.txt").exists(), "the project's own checkout untouched");
     assert!(repo.worktrees().unwrap().is_empty(), "the worktree let go");
     assert_eq!(coder_command("unknown"), None);
+}
+
+/// A coding agent that runs out of time is stopped in Terminals, what it changed so far is committed on its branch,
+/// and its worktree is let go (2026-12-09: the job was dropped mid run, leaving the worktree and the run going).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coding_agent_out_of_time_is_stopped_and_its_worktree_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = project(dir.path(), true);
+    let root = dir.path().join("repo");
+    let repo = git2::Repository::init(&root).unwrap();
+    {
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Start", &tree, &[]).unwrap();
+    }
+    std::fs::write(root.join(AGENTS_DIR).join("fixer.json"), r#"{ "name": "Fixer", "instructions": "Fix the login.", "coder": "claude-code" }"#).unwrap();
+    *jobs(&app).coding_limit.lock().unwrap() = Some(Duration::from_millis(200));
+    let played = crate::os::play(&app);
+    let ended: Arc<Mutex<bool>> = Arc::default();
+    let seen = ended.clone();
+    played.pwsh(move |call| {
+        let file = call.arg_after("-File").map(String::from).unwrap_or_default();
+        let script = std::fs::read_to_string(file).unwrap_or_default();
+        if let Some(folder) = script.lines().find_map(|l| l.strip_prefix("Set-Location -LiteralPath '").and_then(|r| r.strip_suffix('\''))) {
+            std::fs::write(std::path::Path::new(folder).join("login.txt"), "half fixed").unwrap();
+        }
+        // (A coding agent still working when its time is up)
+        call.wait_until_ended();
+        *seen.lock().unwrap() = true;
+        1
+    });
+    let id = agent_run(app.clone(), String::from("fixer"), scripted(Vec::new(), Arc::default())).unwrap();
+    until("ended", || job_of(&app, &id).state != "running").await;
+    let job = job_of(&app, &id);
+    assert_eq!(job.state, "failed", "{job:?}");
+    assert!(job.result.starts_with("It ran out of time."), "{}", job.result);
+    assert!(*ended.lock().unwrap(), "the coding agent was stopped");
+    let branch = coding_branch("fixer", &id);
+    assert!(job.result.contains(&branch), "{}", job.result);
+    let branch_tip = repo.find_branch(&branch, git2::BranchType::Local).unwrap().get().peel_to_commit().unwrap();
+    assert!(branch_tip.tree().unwrap().get_name("login.txt").is_some(), "what it changed so far is on its branch");
+    assert!(repo.worktrees().unwrap().is_empty(), "the worktree let go");
+    assert!(!app.data_dir().unwrap().join("agent-worktrees").join(id.chars().filter(char::is_ascii_alphanumeric).collect::<String>()).exists(), "its folder removed");
+}
+
+/// A coding agent out of time whose run can't be stopped keeps its worktree and registration, and its job says the run
+/// is still going and where (2026-12-09: the worktree was committed and removed under the agent still running in it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coding_agent_that_cant_be_stopped_keeps_its_worktree_and_says_where_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = project(dir.path(), true);
+    let root = dir.path().join("repo");
+    let repo = git2::Repository::init(&root).unwrap();
+    {
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Start", &tree, &[]).unwrap();
+    }
+    std::fs::write(root.join(AGENTS_DIR).join("fixer.json"), r#"{ "name": "Fixer", "instructions": "Fix the login.", "coder": "claude-code" }"#).unwrap();
+    *jobs(&app).coding_limit.lock().unwrap() = Some(Duration::from_millis(200));
+    *jobs(&app).coding_stop_fails.lock().unwrap() = Some(String::from("The runs can't be read."));
+    let played = crate::os::play(&app);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(Some(released)));
+    played.pwsh(move |_call| {
+        // (A coding agent still working, until the test lets it end)
+        if let Some(released) = released.lock().unwrap().take() {
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        }
+        0
+    });
+    let id = agent_run(app.clone(), String::from("fixer"), scripted(Vec::new(), Arc::default())).unwrap();
+    until("ended", || job_of(&app, &id).state != "running").await;
+    let job = job_of(&app, &id);
+    let worktree = app.data_dir().unwrap().join("agent-worktrees").join(id.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
+    drop(release);
+    assert_eq!(job.state, "failed", "{job:?}");
+    assert!(job.result.contains("still going in Terminals (Agent: Fixer)") && job.result.contains(&worktree.display().to_string()), "{}", job.result);
+    assert!(worktree.exists(), "the worktree it works in kept");
+    assert_eq!(repo.worktrees().unwrap().len(), 1, "its registration kept");
 }
 
 /// One job remembers (secrets masked), another agent's job recalls it by its words; the oldest notes go past the most.

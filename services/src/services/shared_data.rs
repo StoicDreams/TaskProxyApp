@@ -12,6 +12,10 @@ use std::sync::atomic::AtomicU64;
 
 /// Project fields a patch may not change, since they say which project it is.
 const FIXED_PROJECT_FIELDS: [&str; 2] = ["id", "path"];
+/// App data fields a patch may not change: whether app data was read from disk is Task Proxy's to say (2026-12-09: a
+/// remote browser's patch could set `isSaved` false, so saving stopped, the next read replaced every change made
+/// since from disk, and each later patch was kept for replaying without end).
+const FIXED_APP_FIELDS: [&str; 1] = ["isSaved"];
 
 /// What a screen changed: values set and removed in `data`, and other fields, such as `variables` or
 /// `navigation`, given whole.
@@ -56,7 +60,7 @@ impl DataRevs {
         data: &mut TaskProxyData,
         patch: &DataPatch,
     ) -> Result<u64, String> {
-        apply_patch(data, patch, &[])?;
+        apply_patch(data, patch, &FIXED_APP_FIELDS)?;
         if !data.is_saved
             && let Ok(mut before) = self.before_load.lock()
         {
@@ -70,7 +74,7 @@ impl DataRevs {
     pub(crate) fn replay_before_load(&self, data: &mut TaskProxyData) {
         let patches = self.before_load.lock().map(|mut before| std::mem::take(&mut *before)).unwrap_or_default();
         for patch in patches {
-            let _ = apply_patch(data, &patch, &[]);
+            let _ = apply_patch(data, &patch, &FIXED_APP_FIELDS);
         }
     }
 
@@ -246,24 +250,31 @@ pub(crate) async fn apply_project_patch(
 }
 
 /// Changes one value of the open project's data from Task Proxy itself, such as a plugin's host action, as a patch every
-/// screen hears (`screen` names who changed it). `change` is given the value as it is, under the project's lock, so
-/// nothing changes it meanwhile, and answers its new value, or None to leave it. No project open is an error.
+/// screen hears (`screen` names who changed it), when the open project is still `project` (its path, either slash):
+/// the work asking may have run while another project was opened, and its change belongs to the project it started in
+/// (2026-12-09: a query's log, a VPN setting or a commit message landed in whichever project was open by then).
+/// `change` is given the value as it is, under the project's lock, so nothing changes it meanwhile, and answers its
+/// new value, or None to leave it. Answers whether `project` is the one open (false: nothing was changed).
 pub(crate) fn change_project_value(
     app: &AppCtx,
+    project_path: &str,
     key: &str,
     screen: &str,
     change: impl FnOnce(Option<&Value>) -> Option<Value>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (id, rev, patch) = {
         let state = app.state::<CurrentProject>();
         let mut project = state
             .lock()
             .map_err(|err| format!("State failure: {}", err))?;
-        if project.id.is_empty() {
-            return Err(String::from("No project is open."));
+        if project.id.is_empty()
+            || project_path.is_empty()
+            || project.path.replace('\\', "/") != project_path.replace('\\', "/")
+        {
+            return Ok(false);
         }
         let Some(value) = change(project.data.get(key)) else {
-            return Ok(());
+            return Ok(true);
         };
         let patch = DataPatch {
             set: HashMap::from([(key.to_string(), value)]),
@@ -284,7 +295,46 @@ pub(crate) fn change_project_value(
         },
         None,
     );
-    Ok(())
+    Ok(true)
+}
+
+/// Changes one value of app data as a patch every screen hears (`from_window` isn't sent it back), `change` given the
+/// value as it is under app data's lock, so nothing changes it meanwhile; it answers the new value, or None to leave
+/// it. Answers the revision, 0 when nothing changed.
+pub(crate) fn change_app_value(
+    app: &AppCtx,
+    key: &str,
+    screen: &str,
+    from_window: Option<&str>,
+    change: impl FnOnce(Option<&Value>) -> Option<Value>,
+) -> Result<u64, String> {
+    let (rev, patch) = {
+        let state = app.state::<SharedAppData>();
+        let mut app_data = state
+            .lock()
+            .map_err(|err| format!("State failure: {}", err))?;
+        let Some(value) = change(app_data.data.get(key)) else {
+            return Ok(0);
+        };
+        let patch = DataPatch {
+            set: HashMap::from([(key.to_string(), value)]),
+            ..Default::default()
+        };
+        let rev = app.state::<DataRevs>().patch_app(&mut app_data, &patch)?;
+        (rev, patch)
+    };
+    send_changed(
+        app,
+        DataChanged {
+            scope: "app",
+            id: String::new(),
+            rev,
+            screen: screen.to_string(),
+            patch,
+        },
+        from_window,
+    );
+    Ok(rev)
 }
 
 /// Set by the window once it has sent everything it changed, so closing saves it all (`close_ready`).
@@ -324,6 +374,44 @@ mod tests {
         let mut again = TaskProxyData::new();
         revs.replay_before_load(&mut again);
         assert!(again.data.is_empty(), "{:?}", again.data);
+    }
+
+    /// A patch can't say app data wasn't read: saving would stop, and every later patch would be kept to replay.
+    #[test]
+    fn a_patch_cannot_change_whether_app_data_was_read() {
+        let revs = DataRevs::default();
+        let mut data = TaskProxyData::new();
+        data.is_saved = true;
+        let unread = patch(json!({ "fields": { "isSaved": false, "saveIntervalMinutes": 5 } }));
+        revs.patch_app(&mut data, &unread).unwrap();
+        assert!(data.is_saved);
+        assert_eq!(data.save_interval_minutes, 5, "other fields still change");
+        // Nor through a patch kept from before the read
+        let mut early = TaskProxyData::new();
+        revs.patch_app(&mut early, &unread).unwrap();
+        let mut read = TaskProxyData::new();
+        read.is_saved = true;
+        revs.replay_before_load(&mut read);
+        assert!(read.is_saved);
+    }
+
+    /// A value is changed only in the project asked for, named with either slash: work that ran while another project
+    /// was opened changes nothing in it.
+    #[test]
+    fn a_value_changes_only_in_the_project_it_was_meant_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        {
+            let mut open = app.state::<CurrentProject>().lock().unwrap();
+            open.id = String::from("shop");
+            open.path = String::from("C:/work/shop");
+        }
+        let changed = change_project_value(&app, "C:\\work\\shop", "note", "test", |_| Some(json!("kept")));
+        assert_eq!(changed, Ok(true));
+        let missed = change_project_value(&app, "C:/work/blog", "note", "test", |_| Some(json!("lost")));
+        assert_eq!(missed, Ok(false));
+        let open = app.state::<CurrentProject>().lock().unwrap().data.get("note").cloned();
+        assert_eq!(open, Some(json!("kept")));
     }
 
     fn project() -> ProjectData {

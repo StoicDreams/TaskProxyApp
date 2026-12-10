@@ -505,15 +505,19 @@ pub trait Os: Send + Sync + 'static {
         spec.stdout = Io::Piped;
         spec.stderr = Io::Piped;
         let mut started = self.start_blocking(&spec)?;
-        // Read as it runs, so a program that prints a lot can't fill its pipe and wait forever
+        // Read as it runs, so a program that prints a lot can't fill its pipe and wait forever. What was read is kept
+        // where it can be taken before the pipe ends.
         let read = |pipe: Option<Box<dyn Read + Send>>| {
+            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (done, ended) = std::sync::mpsc::channel::<()>();
+            let into = kept.clone();
             std::thread::spawn(move || {
-                let mut out = Vec::new();
                 if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut out);
+                    read_pipe(&mut pipe, &into);
                 }
-                out
-            })
+                drop(done);
+            });
+            (kept, ended)
         };
         let out = read(started.stdout.take());
         let err = read(started.stderr.take());
@@ -526,10 +530,24 @@ pub trait Os: Send + Sync + 'static {
             // pipes open long after.
             return Ok(Ran::default());
         }
+        // A program it left running can hold its pipes open long after it ended, so the pipes are waited for only
+        // until the same deadline, then what arrived is taken (2026-12-09: the login shell's environment read, run as
+        // every program starts, waited forever on a background job it started). One that ended just before it gets
+        // OUTPUT_GRACE from its end for what's still in its pipes (2026-12-09: its output, printed in time, was lost
+        // when the readers hadn't read it yet by the deadline).
+        let ended_at = Instant::now();
+        let until = deadline.map(|deadline| ended_at.checked_add(OUTPUT_GRACE).map_or(deadline, |grace| deadline.max(grace)));
+        let take = |(kept, ended): (Arc<std::sync::Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>)| {
+            let _ = match until {
+                Some(until) => ended.recv_timeout(until.saturating_duration_since(Instant::now())).is_ok(),
+                None => ended.recv().is_ok(),
+            };
+            kept.lock().map(|kept| kept.clone()).unwrap_or_default()
+        };
         Ok(Ran {
             exit,
-            stdout: out.join().unwrap_or_default(),
-            stderr: err.join().unwrap_or_default(),
+            stdout: take(out),
+            stderr: take(err),
         })
     }
 
@@ -555,6 +573,27 @@ pub trait Os: Send + Sync + 'static {
     /// PowerShell's program, when it's installed (`look_for_pwsh`).
     fn find_pwsh(&self) -> Option<String> {
         look_for_pwsh(|spec| self.run(spec, Some(PWSH_CHECK)).is_ok())
+    }
+}
+
+/// How long a run that ended in time may still take for what's in its pipes, past its limit.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// Reads `pipe` to its end into `into` as it arrives, reading again when a signal interrupts a read (as
+/// `read_to_end` did; 2026-12-09: the readers stopped at an interrupted read, losing the rest of the output).
+fn read_pipe(pipe: &mut dyn Read, into: &std::sync::Mutex<Vec<u8>>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if let Ok(mut kept) = into.lock() {
+                    kept.extend_from_slice(&chunk[..read]);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
     }
 }
 
@@ -735,6 +774,78 @@ mod tests {
         };
         assert_eq!(wait_within(&mut quick, || false), Some(Exit { code: Some(0) }));
         assert!(!quick.killed);
+    }
+
+    /// A program that ended, leaving something running that holds its output open, gives what it printed by its
+    /// limit, rather than waiting for its output to end (it never did).
+    #[test]
+    fn a_run_whose_output_is_held_open_after_it_ends_answers_by_its_limit() {
+        let played = Played::new();
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let hold_rx = Arc::new(std::sync::Mutex::new(Some(hold_rx)));
+        played.program("shell", move |mut call| {
+            call.print("PATH=/bin\n");
+            // A background job left running with the shell's output: it ends when the test does
+            let held = std::mem::replace(&mut call.stdout, crate::os::pipe::pipe().0);
+            let hold = hold_rx.lock().unwrap().take();
+            std::thread::spawn(move || {
+                let _held = held;
+                if let Some(hold) = hold {
+                    let _ = hold.recv();
+                }
+            });
+            0
+        });
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ran_tx.send(played.run(&Spec::new("shell"), Some(Duration::from_millis(200))).unwrap());
+        });
+        let ran = ran_rx.recv_timeout(Duration::from_secs(60)).expect("the run answered by its limit");
+        drop(hold_tx);
+        assert_eq!(ran.exit, Some(Exit { code: Some(0) }));
+        assert_eq!(ran.stdout, b"PATH=/bin\n");
+    }
+
+    /// A read interrupted by a signal is read again, not taken for the output's end.
+    #[test]
+    fn a_pipe_read_interrupted_by_a_signal_is_read_again() {
+        struct Interrupted(Vec<io::Result<&'static [u8]>>);
+        impl Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.pop() {
+                    Some(Ok(bytes)) => {
+                        buf[..bytes.len()].copy_from_slice(bytes);
+                        Ok(bytes.len())
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Ok(0),
+                }
+            }
+        }
+        let mut pipe = Interrupted(vec![Ok(b"rest\n"), Err(io::ErrorKind::Interrupted.into()), Ok(b"first\n")]);
+        let kept = std::sync::Mutex::new(Vec::new());
+        read_pipe(&mut pipe, &kept);
+        assert_eq!(kept.into_inner().unwrap(), b"first\nrest\n");
+    }
+
+    /// A program that ended in time gets a grace past its limit for what's still coming through its pipes.
+    #[test]
+    fn a_run_that_ends_in_time_gets_its_output_still_in_its_pipes_past_its_limit() {
+        let played = Played::new();
+        let limit = Duration::from_millis(200);
+        played.program("late", move |mut call| {
+            let started = Instant::now();
+            // What it printed still coming through after the limit (a stand-in's sleep, for time passing)
+            let mut out = std::mem::replace(&mut call.stdout, crate::os::pipe::pipe().0);
+            std::thread::spawn(move || {
+                std::thread::sleep((started + limit + Duration::from_millis(100)).saturating_duration_since(Instant::now()));
+                let _ = out.write_all(b"late\n");
+            });
+            0
+        });
+        let ran = played.run(&Spec::new("late"), Some(limit)).unwrap();
+        assert_eq!(ran.exit, Some(Exit { code: Some(0) }));
+        assert_eq!(ran.stdout, b"late\n");
     }
 
     #[test]

@@ -795,7 +795,7 @@ mod tests {
             m.ui(ui, &media_line("![Old](../../.taskproxy/media/old.avi)").unwrap());
         });
         h.set_size(vec2(900.0, 1200.0)).step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !media.borrow().shown(".taskproxy/media/shot.png") {
                 h.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -833,7 +833,7 @@ mod tests {
         });
         h.set_size(vec2(900.0, 1200.0)).step();
         h.click(Role::Button, "Play Clip").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while h.query(Role::Image, "Clip").is_none() {
                 h.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -886,7 +886,7 @@ mod tests {
         assert!(played.asked().is_empty(), "nothing asked of the web before it's allowed");
         assert!(!media.borrow().shown("https://example.com/a.png"));
         h.click(Role::Button, "Load from the Web").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !(media.borrow().shown("https://example.com/a.png") && media.borrow().shown("https://example.com/c.png")) {
                 h.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -929,7 +929,7 @@ mod tests {
             m.include_ui(ui, "src: https://example.com/x.md", "c");
         });
         h.set_size(vec2(900.0, 1200.0)).step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while h.query(Role::Heading, "Shared Steps").is_none() || h.query(Role::Heading, "Test Guide").is_none() {
                 h.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;

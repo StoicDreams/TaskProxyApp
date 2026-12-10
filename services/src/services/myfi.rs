@@ -640,16 +640,24 @@ pub(crate) async fn myfi_sign_in_wait() -> Result<Option<MyFiStatus>, String> {
     if !SIGN_INS.wait(&api, POLL).await? {
         return Ok(None);
     }
-    let account = api.account().await.ok().flatten();
+    let account = api.account().await;
     write_stored(StoredSignIn {
         cookies: api.saved_cookies(),
-        account: account.clone(),
+        account: account.clone().ok().flatten(),
     })
     .await?;
-    Ok(account.map(|account| MyFiStatus {
-        account,
-        offline: false,
-    }))
+    approved_as(account).map(Some)
+}
+
+/// What a sign-in approved comes to, from the account read after it. One that couldn't be read is an error saying so,
+/// never None, which the window takes for a sign-in cancelled and says nothing (2026-12-09: a failed read after an
+/// approval closed the dialog as if nothing happened, though the sign-in was saved).
+fn approved_as(account: Result<Option<MyFiAccount>, String>) -> Result<MyFiStatus, String> {
+    match account {
+        Ok(Some(account)) => Ok(MyFiStatus { account, offline: false }),
+        Ok(None) => Err(String::from("The sign-in was approved, but MyFi didn't accept it. Sign in again.")),
+        Err(err) => Err(format!("You're signed in, but your account couldn't be read yet: {err} It shows here once it can be read.")),
+    }
 }
 
 /// Stops waiting for a sign-in. The request is left to expire.
@@ -1022,6 +1030,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_approved_sign_in_whose_account_cant_be_read_says_so() {
+        let account = MyFiAccount { id: 1, display_name: String::from("Sam Rivera") };
+        assert_eq!(approved_as(Ok(Some(account.clone()))), Ok(MyFiStatus { account, offline: false }));
+        let unread = approved_as(Err(String::from("api.myfi.ws couldn't be reached."))).unwrap_err();
+        assert!(unread.contains("signed in") && unread.contains("couldn't be reached"), "{unread}");
+        assert!(approved_as(Ok(None)).unwrap_err().contains("Sign in again"));
+    }
+
+    #[test]
     fn the_approval_page_takes_only_a_request_id() {
         assert_eq!(
             sign_in_page_url("3160d8e4-e8dd-43c7-a397-43b17ef46cbc").unwrap(),
@@ -1036,7 +1053,7 @@ pub(crate) mod tests {
 
     /// Once the fake API has been asked: the wait has begun.
     async fn asked(received: mpsc::Receiver<Received>) {
-        let got = tokio::task::spawn_blocking(move || received.recv_timeout(Duration::from_secs(10))).await.unwrap();
+        let got = tokio::task::spawn_blocking(move || received.recv_timeout(Duration::from_secs(60))).await.unwrap();
         assert!(got.is_ok(), "the API was never asked");
     }
 

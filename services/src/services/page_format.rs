@@ -163,11 +163,15 @@ pub fn is_legacy(text: &str) -> bool {
     false
 }
 
+/// A `data-` attribute of a legacy `<webui-data>` tag: its name after `data-`, and its value. (A static, as pages are
+/// read on the window's thread: 2026-12-09, a regex was made per tag and per attribute.)
+static LEGACY_ATTRIBUTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bdata-([a-z0-9-]+)\s*=\s*"([^"]*)""#).unwrap());
+
 /// A legacy `<webui-data>` tag's `data-` attributes other than the title and subtitle, in order, as front matter
 /// fields (`data-theme` as `theme`).
 fn legacy_fields(attributes: &str) -> Vec<(String, String)> {
-    let pattern = Regex::new(r#"(?i)\bdata-([a-z0-9-]+)\s*=\s*"([^"]*)""#).unwrap();
-    pattern
+    LEGACY_ATTRIBUTE
         .captures_iter(attributes)
         .filter(|c| !["page-title", "page-subtitle"].contains(&c[1].to_lowercase().as_str()))
         .map(|c| {
@@ -179,13 +183,15 @@ fn legacy_fields(attributes: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// An attribute of a legacy `<webui-data>` tag, its character references read.
+/// An attribute of a legacy `<webui-data>` tag (`data-` and its name), its character references read: the first
+/// given, case aside.
 fn legacy_attribute(attributes: &str, name: &str) -> String {
-    let pattern = Regex::new(&format!(r#"(?i)\b{}\s*=\s*"([^"]*)""#, regex::escape(name))).unwrap();
-    pattern
-        .captures(attributes)
+    let name = name.strip_prefix("data-").unwrap_or(name);
+    LEGACY_ATTRIBUTE
+        .captures_iter(attributes)
+        .find(|c| c[1].eq_ignore_ascii_case(name))
         .map(|c| {
-            c[1].replace("&quot;", "\"")
+            c[2].replace("&quot;", "\"")
                 .replace("&#39;", "'")
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
@@ -570,6 +576,23 @@ mod tests {
         assert!(written.starts_with("---\ntitle: \"Setup & Run\"\nsubtitle: \"How \\\"we\\\" start\"\n---\n\n## Install\n\n<!-- segment -->\n\nRun this once:"));
         assert!(!is_legacy(&written));
         assert_eq!(parse(&written), page, "read back the same");
+    }
+
+    /// (2026-12-09) A legacy tag's attributes read from one pattern made once: any case, spaces round `=`, the
+    /// first of a name given twice, character references read, and the title and subtitle kept out of the fields.
+    #[test]
+    fn a_legacy_tags_attributes_are_read_as_before() {
+        let page = parse("<webui-data DATA-Page-Title = \"A &lt;b&gt;\" data-theme=\"dark\" data-page-subtitle=\"S\" Data-Theme=\"light\" data-note=\"it&#39;s\"></webui-data>\n\nBody");
+        assert_eq!(page.title, "A <b>");
+        assert_eq!(page.subtitle, "S");
+        assert_eq!(
+            page.fields,
+            vec![
+                ("theme".to_string(), "dark".to_string()),
+                ("Theme".to_string(), "dark".to_string()),
+                ("note".to_string(), "it's".to_string()),
+            ]
+        );
     }
 
     /// A legacy segment holding a letter whose lower case is longer (`İ`) ends at its closing tag, never cut mid-letter.

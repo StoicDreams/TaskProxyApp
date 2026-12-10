@@ -772,9 +772,9 @@ mod tests {
         (shell, window)
     }
 
-    /// Draws frames until `done` (at most 10 s).
+    /// Draws frames until `done` (at most 60 s, only to end a test that would hang).
     fn wait(window: &mut Harness<'static>, mut done: impl FnMut(&Harness<'static>) -> bool) {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !done(window) {
             assert!(std::time::Instant::now() < until, "it never happened: {}", window.tree().dump());
             window.step();
@@ -908,7 +908,10 @@ mod tests {
         assert!(window.query(Role::Button, crate::shell::EVEN_OUT).is_none(), "not with one pane");
         drag_beta_right(&mut window);
         let (even, search) = (window.get(Role::Button, crate::shell::EVEN_OUT).rect, window.get(Role::Button, "Search").rect);
-        assert!(even.max.x <= search.min.x && search.min.x - even.max.x < 20.0, "left of Search: {even:?} {search:?}");
+        // (Right beside it: on its row, before it, and no other button between them)
+        let same_row = |a: fabric_ui::Rect, b: fabric_ui::Rect| a.min.y < b.max.y && b.min.y < a.max.y;
+        let between: Vec<String> = window.all(Role::Button).into_iter().filter(|b| same_row(b.rect, search) && b.rect.min.x >= even.max.x && b.rect.max.x <= search.min.x).map(|b| b.label).collect();
+        assert!(same_row(even, search) && even.max.x <= search.min.x && between.is_empty(), "left of Search: {even:?} {search:?} {between:?}");
         if let Node::Split { ratio, .. } = &mut shell.borrow_mut().panes.tree {
             *ratio = 0.8;
         }

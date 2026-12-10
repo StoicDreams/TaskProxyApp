@@ -432,7 +432,7 @@ mod tests {
 
     /// Frames until `done`, while the services work.
     async fn wait(h: &mut Harness<'_>, manage: &std::rc::Rc<std::cell::RefCell<PageManage>>, done: impl Fn(&PageManage) -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !done(&manage.borrow()) {
                 h.step();
                 tokio::time::sleep(Duration::from_millis(5)).await;

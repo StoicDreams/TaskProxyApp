@@ -17,10 +17,11 @@ $vpatch = 0
 # the same version. Other Cargo.toml files in the repo, such as a spike's, have versions of their own and of what they
 # depend on, which are never changed here.
 $rgxTargetGetVersion = '(?m)^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"'
-$projectRoot = Resolve-Path (Join-Path -Path $PSScriptRoot -ChildPath "..")
-$manifests = @('native/Cargo.toml', 'services/Cargo.toml') | ForEach-Object { Join-Path $projectRoot $_ } | Where-Object { Test-Path $_ }
+# (Paths as they are: a folder named with [ ] is never read as a wildcard)
+$projectRoot = Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath "..")
+$manifests = @('native/Cargo.toml', 'services/Cargo.toml') | ForEach-Object { Join-Path $projectRoot $_ } | Where-Object { Test-Path -LiteralPath $_ }
 
-$result = Select-String -Path (Join-Path $projectRoot 'native/Cargo.toml') -Pattern $rgxTargetGetVersion
+$result = Select-String -LiteralPath (Join-Path $projectRoot 'native/Cargo.toml') -Pattern $rgxTargetGetVersion
 if ($result.Matches.Count -gt 0) {
     $vmajor = [int]$result.Matches[0].Groups[1].Value
     $vminor = [int]$result.Matches[0].Groups[2].Value
@@ -56,8 +57,10 @@ if ($null -ne $version) {
         UpdateProjectVersion $manifest $version '(?m)^version = "([0-9\.]+)"' "version = ""$version""" 1
     }
     FilteredFileUpdate "$projectRoot/Docs" README.md '\[Version: ([0-9\.]+)\]' "[Version: $version]"
-    FilteredFileUpdate "$projectRoot" deploy.yml ' VERSION: ([0-9\.]+)' " VERSION: $version"
-    FilteredFileUpdate "$projectRoot" deploy.yml ' if: (false|true)' " if: true"
+    # (The workflows' folder alone, not the whole project with its build output)
+    $workflows = Join-Path $projectRoot '.github' 'workflows'
+    FilteredFileUpdate $workflows deploy.yml ' VERSION: ([0-9\.]+)' " VERSION: $version"
+    FilteredFileUpdate $workflows deploy.yml ' if: (false|true)' " if: true"
 }
 else {
     Write-Host Current version was not found -ForegroundColor Red

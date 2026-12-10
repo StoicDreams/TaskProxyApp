@@ -379,7 +379,13 @@ pub fn run(
 
     window.connect_delete_event({
         let (app, ui, shell) = (app.clone(), ui.clone(), shell.clone());
+        let closing = std::rc::Rc::new(std::cell::Cell::new(false));
         move |window, _| {
+            // Once: a second close while it saves (the tray's Quit or a stop signal after the close button) waits for
+            // the first, as the winit window's does (2026-12-09: it ran the close and its saves again at once)
+            if !begin_close(&closing) {
+                return glib::Propagation::Stop;
+            }
             if let Ok(mut shell) = shell.try_borrow_mut() {
                 shell.flush_for_close();
             }
@@ -419,6 +425,11 @@ pub fn run(
     gtk::main();
     taskproxy::lifecycle::shutdown(&app);
     0
+}
+
+/// Whether a close asked for starts closing: only the first does, while `closing` is unset (it's set by it).
+fn begin_close(closing: &std::cell::Cell<bool>) -> bool {
+    !closing.replace(true)
 }
 
 /// The display's monitors now, in GDK's coordinates (those the window's place is saved in).
@@ -643,5 +654,14 @@ mod tests {
             assert!(!redraws_after(at, Some(at), true), "{at} after its own");
         }
         assert!(redraws_after(HEADER, None, true));
+    }
+
+    /// Only the first close asked for closes (saving); one asked again while it saves is let wait.
+    #[test]
+    fn only_the_first_close_asked_for_closes() {
+        let closing = std::cell::Cell::new(false);
+        assert!(begin_close(&closing), "the first closes");
+        assert!(!begin_close(&closing), "a second waits for it");
+        assert!(!begin_close(&closing));
     }
 }

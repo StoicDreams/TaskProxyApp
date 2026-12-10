@@ -264,6 +264,9 @@ impl SearchPanel {
             self.results = None;
             self.chosen = None;
             self.asked_for = None;
+            // An answer still coming for the project left lands nowhere (2026-12-09: it was shown in the new one, and
+            // choosing a result opened a path of the other project)
+            self.asked += 1;
         }
         for item in self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default() {
             match item {
@@ -531,7 +534,7 @@ mod tests {
         h.type_text("rollout");
         let started = std::time::Instant::now();
         while !h.tree().dump().contains("notes.txt (1)") {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", h.tree().dump());
             h.pass_time(0.1).step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -543,6 +546,34 @@ mod tests {
         assert!(panel.borrow().open, "it stays open");
         h.press(fabric_ui::Key::Escape).step();
         assert!(!panel.borrow().open);
+    }
+
+    /// An answer asked for in one project and landing after another was opened isn't shown in it (2026-12-09: it was,
+    /// and choosing a result opened a path of the project left).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_for_the_project_left_is_not_shown() {
+        use fabric_ui::Harness;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let panel = std::rc::Rc::new(std::cell::RefCell::new(SearchPanel::new(app.clone(), Arc::new(|| {}))));
+        panel.borrow_mut().toggle(None, None);
+        let drawn = panel.clone();
+        let mut h = Harness::new(move |ui| {
+            let area = ui.max_rect();
+            drawn.borrow_mut().ui(ui, area, &Here::default());
+        });
+        h.set_size(vec2(1200.0, 900.0)).step();
+        // A search asked in the project open then (none here), its answer still coming
+        panel.borrow_mut().asked += 1;
+        let number = panel.borrow().asked;
+        // Another project opened, then the answer lands
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        panel.borrow().inbox.lock().unwrap().push(Incoming::Found(number, Ok(json!({ "groups": [{ "scope": "files", "path": "old.rs", "matches": [{ "line": 1, "text": "x" }] }] }))));
+        h.step();
+        assert!(panel.borrow().results.is_none(), "{:?}", panel.borrow().results);
     }
 
     /// Results are listed in order by where they are, groups first to last.

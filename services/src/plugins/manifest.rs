@@ -12,8 +12,8 @@ pub(crate) struct PluginManifest {
     /// `["0.1.0"]`. See `spec.rs`.
     #[serde(default)]
     pub spec: Vec<String>,
-    /// Only for Task Proxy 0.1.121 and earlier, which read no `spec` and run only `apiVersion: 1`, which is spec
-    /// 0.1.0. A manifest with no `spec` is read as that.
+    /// Only for the Task Proxy releases from before `spec`, which read none and run only `apiVersion: 1`, the first
+    /// spec. A manifest with no `spec` is read as that.
     #[serde(default)]
     pub api_version: u32,
     #[serde(default)]
@@ -41,11 +41,11 @@ pub(crate) struct Permissions {
     /// Variables the plugin may read.
     #[serde(default)]
     pub variables: Vec<PluginVariable>,
-    /// What the plugin may do with git: `currentBranch`, `createBranch`, and since spec 0.1.4 `remotes` and
-    /// `commitMessage`.
+    /// What the plugin may do with git: `currentBranch`, `createBranch`, and, since the spec added them,
+    /// `remotes` and `commitMessage`.
     #[serde(default)]
     pub git: Vec<String>,
-    /// What the plugin may do with the user's AI provider: `write` (`aiWrite`), since spec 0.1.4.
+    /// What the plugin may do with the user's AI provider: `write` (`aiWrite`), since the spec added AI writing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ai: Vec<String>,
 }
@@ -61,7 +61,7 @@ pub(crate) struct PluginVariable {
     pub secret: bool,
     #[serde(default)]
     pub help: String,
-    /// Its value is a server of the user's own the plugin may reach as well as its `hosts` (spec 0.1.7): a company's
+    /// Its value is a server of the user's own the plugin may reach as well as its `hosts` (the spec's server variables): a company's
     /// self-hosted GitLab, say, which no manifest can name ahead. Only https, on the port the value names.
     #[serde(default)]
     pub server: bool,
@@ -89,7 +89,7 @@ pub(crate) struct PluginPage {
     /// Left out of the nav, for pages that are only opened from another page, such as one issue.
     #[serde(default)]
     pub hidden: bool,
-    /// Offered where the user selects text, opened with the selection as its `text` param. Since spec 0.1.4.
+    /// Offered where the user selects text, opened with the selection as its `text` param. Since the spec added selection actions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_text: bool,
 }
@@ -272,7 +272,7 @@ mod tests {
 
     fn manifest(changes: Value) -> Result<PluginManifest, String> {
         let mut base = json!({
-            "id": "jira", "name": "Jira", "version": "0.1.0", "apiVersion": 1,
+            "id": "jira", "name": "Jira", "version": "2.1.0", "apiVersion": 1,
             "permissions": { "hosts": ["*.atlassian.net"], "variables": [{ "key": "jira_api_token", "secret": true }] },
             "pages": [{ "id": "issues", "name": "My Issues" }]
         });

@@ -239,7 +239,7 @@ pub(crate) fn script_project(
     known
         .iter()
         .find(|project| normalize(&project.path) == normalize(wanted))
-        .map(|project| (get_hash_code(&project.path), project.path.clone()))
+        .map(|project| (crate::services::projects::project_id(&project.path), project.path.clone()))
         .ok_or_else(|| format!("{} is not one of your projects.", wanted))
 }
 
@@ -1104,10 +1104,11 @@ mod tests {
             script_project(open, &known, Some("/a")),
             Ok(("open-id".into(), "/a".into()))
         );
-        // Another project runs in its own folder, under the id its terminals are kept by.
+        // Another project runs in its own folder, under the id its terminals are kept by: the id it has when open,
+        // which is the same for a path written with backslashes.
         assert_eq!(
             script_project(open, &known, Some("C:/work/b")),
-            Ok((get_hash_code("C:\\work\\b"), "C:\\work\\b".into()))
+            Ok((get_hash_code("C:/work/b"), "C:\\work\\b".into()))
         );
         assert!(
             script_project(open, &known, Some("/elsewhere"))

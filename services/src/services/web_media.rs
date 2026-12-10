@@ -56,9 +56,9 @@ pub async fn fetch(app: &AppCtx, address: &str, most: usize) -> Result<Vec<u8>, 
     }
     let dir = app.data_dir()?.join("web-media");
     let at = cached_at(&dir, address);
-    if let Ok(bytes) = std::fs::read(&at)
-        && bytes.len() <= most
-    {
+    // (Off the runtime's threads, as the write below is: a kept video can be 200 MB, 2026-12-09)
+    let kept_at = at.clone();
+    if let Ok(Some(bytes)) = crate::app::spawn_blocking(move || std::fs::read(&kept_at).ok().filter(|bytes| bytes.len() <= most)).await {
         return Ok(bytes);
     }
     let bytes = crate::os::of(app).download(address, most).await.map_err(|err| {
@@ -111,6 +111,44 @@ mod tests {
         for not in ["http://example.com/a.png", "https:///a.png", "file:///a.png", "../media/a.png", "data:image/png;base64,AA", "https://exa mple.com/a.png"] {
             assert!(!is_web_address(not), "{not}");
         }
+    }
+
+    /// (2026-12-09) A kept copy is read off the runtime's threads: on a runtime of one thread, other work goes on
+    /// while it's read. The copy is a pipe, which a read waits on until it's written.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_copy_is_read_off_the_runtimes_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let _played = crate::os::play(&app);
+        {
+            let mut project = app.state::<crate::datatypes::CurrentProject>().lock().unwrap();
+            project.id = String::from("p1");
+            project.path = dir.path().join("repo").to_string_lossy().into_owned();
+            project.data.insert(String::from(CHOICE), serde_json::json!(true));
+        }
+        let cache = app.data_dir().unwrap().join("web-media");
+        std::fs::create_dir_all(&cache).unwrap();
+        let at = cached_at(&cache, "https://example.com/a.png");
+        let path = std::ffi::CString::new(at.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: `path` is a valid C string for the call's length, and mkfifo keeps no pointer to it.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "the pipe is made");
+        let (other_ran, heard) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let ran = heard.recv_timeout(std::time::Duration::from_secs(60)).is_ok();
+            // (Written either way, so a read on the runtime's thread ends and the test fails rather than hangs)
+            std::fs::write(&at, b"picture").unwrap();
+            ran
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let got = runtime.block_on(async {
+            let other = async {
+                let _ = other_ran.send(());
+            };
+            tokio::join!(fetch(&app, "https://example.com/a.png", 100), other).0
+        });
+        assert!(writer.join().unwrap(), "other work went on while the kept copy was read");
+        assert_eq!(got.unwrap(), b"picture");
     }
 
     #[tokio::test(flavor = "multi_thread")]

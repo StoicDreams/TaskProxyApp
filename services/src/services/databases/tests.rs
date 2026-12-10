@@ -23,6 +23,74 @@ fn what_changes_data_is_told_from_what_reads_warily() {
     }
 }
 
+/// PostgreSQL's dollar quotes and E'' strings are read as it reads them, so a statement can't hide after a quote it
+/// doesn't see; ending the read's transaction is a change.
+#[test]
+fn postgres_quotes_cant_hide_a_change() {
+    for hidden in ["SELECT $$'$$; COMMIT; DELETE FROM t; -- '", "SELECT $q$'$q$; DELETE FROM t; -- '", "SELECT E'x\\''; DELETE FROM t; -- '", "SELECT 'x\\'; DELETE FROM t; -- '", "SELECT 1 /* /* */ ' */ ; DELETE FROM t; -- '", "SELECT 1; COMMIT", "SELECT 'open"] {
+        assert!(changes_data_in(hidden, "postgres"), "{hidden}");
+        assert!(changes_data(hidden), "{hidden}");
+    }
+    for reads in ["SELECT $$it's; DELETE$$ AS s", "SELECT $1::int, a$b FROM t", "SELECT E'it\\'s; DELETE' AS s", "SELECT CASE WHEN a THEN 1 END AS start FROM t"] {
+        assert!(!changes_data_in(reads, "postgres"), "{reads}");
+    }
+}
+
+/// MySQL's backslash escapes, # comments and run comments are read as it reads them.
+#[test]
+fn mysql_quotes_and_comments_cant_hide_a_change() {
+    for hidden in ["SELECT 'x\\'' ; COMMIT; DELETE FROM t; -- '", "SELECT \"x\\\"\"; DELETE FROM t; # \"", "SELECT 1 # '\n; DELETE FROM t", "SELECT 1--1; DELETE FROM t", "SELECT 1 /*! ; DELETE FROM t */", "SELECT 1 /*M! ; COMMIT; DELETE FROM t */"] {
+        assert!(changes_data_in(hidden, "mysql"), "{hidden}");
+        assert!(changes_data(hidden), "{hidden}");
+    }
+    for reads in ["SELECT 'it''s' AS s # a note; DELETE", "SELECT 1 -- a note; DELETE"] {
+        assert!(!changes_data_in(reads, "mysql"), "{reads}");
+    }
+}
+
+/// SQL Server's bracketed names are read as it reads them.
+#[test]
+fn sql_server_brackets_cant_hide_a_change() {
+    for hidden in ["SELECT 1 AS ['] ; COMMIT TRANSACTION; DELETE FROM t --']", "SELECT 1 AS [a]]'] COMMIT TRANSACTION --']", "SELECT 1 /* /* */ ' */ COMMIT TRANSACTION -- '"] {
+        assert!(changes_data_in(hidden, "sqlserver"), "{hidden}");
+        assert!(changes_data(hidden), "{hidden}");
+    }
+    assert!(!changes_data_in("SELECT [it's] FROM [t]", "sqlserver"));
+}
+
+/// SQLite and SurrealDB: a quote left open, or ending the transaction, is a change; SurrealDB's backslash escapes
+/// are read both ways.
+#[test]
+fn sqlite_and_surrealdb_quotes_cant_hide_a_change() {
+    for hidden in ["SELECT 'open", "SELECT 1; COMMIT", "SELECT 1 /* open"] {
+        assert!(changes_data_in(hidden, "sqlite"), "{hidden}");
+    }
+    assert!(changes_data_in("SELECT * FROM t WHERE a = 'x\\''; DELETE t; -- '", "surrealdb"));
+    assert!(!changes_data_in("SELECT * FROM t WHERE a = 'it''s'", "sqlite"));
+}
+
+/// SurrealDB's `#` and `//` comments and `⟨...⟩` names, and SQLite's `[...]` names, are read as they read them, so a
+/// quote inside one can't hide what follows it.
+#[test]
+fn surrealdb_comments_and_names_and_sqlite_brackets_cant_hide_a_change() {
+    for hidden in ["SELECT * FROM t # '\n; DELETE t; -- '", "SELECT * FROM t // '\n; DELETE t; -- '", "SELECT * FROM ⟨'⟩; DELETE t; --'"] {
+        assert!(changes_data_in(hidden, "surrealdb"), "{hidden}");
+        assert!(changes_data(hidden), "{hidden}");
+    }
+    assert!(!changes_data_in("SELECT * FROM ⟨it's⟩ # a note; DELETE\n// another; DELETE", "surrealdb"));
+    assert!(changes_data_in("SELECT 1 AS ['] ; COMMIT; DELETE FROM t --']", "sqlite"));
+    assert!(!changes_data_in("SELECT [it's] FROM [t]", "sqlite"));
+}
+
+/// A page judges a block by the kind of the connection it names, as `db_query` finds it; none named, the only one.
+#[test]
+fn a_blocks_connection_kind_is_found_as_a_query_finds_it() {
+    let databases: Databases = serde_json::from_value(serde_json::json!({ "connections": [{ "id": "files", "name": "Files", "kind": "sqlserver", "environments": {} }] })).unwrap();
+    assert_eq!(kind_for(&databases, "FILES").as_deref(), Some("sqlserver"));
+    assert_eq!(kind_for(&databases, "").as_deref(), Some("sqlserver"), "the only one");
+    assert_eq!(kind_for(&databases, "other"), None);
+}
+
 #[test]
 fn names_become_each_databases_parameters_outside_quotes_only() {
     let sql = "SELECT * FROM t WHERE a = {ID} AND b = '{ID}' AND c = {NAME} AND d = {ID} -- {X}";
@@ -122,6 +190,23 @@ async fn a_query_runs_with_its_values_as_parameters_and_is_kept_with_its_page() 
     assert_eq!(none["sets"][0]["rows"], json!([]));
     let missing = db_query(&app, String::from("SELECT * FROM orders WHERE id = {ORDER_ID}"), None, None, false, false, false).await.unwrap_err();
     assert!(missing.contains("{ORDER_ID} has no value"), "{missing}");
+}
+
+/// What ran is kept with the project it ran in: once another project is open, that one's log isn't given it.
+#[test]
+fn what_ran_is_kept_only_with_the_project_it_ran_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = sqlite_project(dir.path());
+    keep_in_log(&app, &root, "page1", json!({ "query": "SELECT 1" }));
+    assert_eq!(db_query_log(&app, String::from("page1")).unwrap().as_array().map(Vec::len), Some(1));
+    {
+        let mut project = app.state::<CurrentProject>().lock().unwrap();
+        project.id = String::from("p2");
+        project.path = dir.path().join("other").to_string_lossy().to_string();
+        project.data.clear();
+    }
+    keep_in_log(&app, &root, "page1", json!({ "query": "SELECT 2" }));
+    assert_eq!(db_query_log(&app, String::from("page1")).unwrap(), json!([]));
 }
 
 /// A secret in a failed query's error is masked in what ran from the page, and for a browser in the error too.

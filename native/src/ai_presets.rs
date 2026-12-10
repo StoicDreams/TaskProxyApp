@@ -77,7 +77,7 @@ impl Step {
             Cmd::Os(unix, win) => Some(String::from(if windows { win } else { unix })),
             Cmd::Pull => {
                 let model = typed.map(str::trim).filter(|t| !t.is_empty()).or(self.input.map(|i| i.1)).unwrap_or_default();
-                Some(format!("ollama pull {}", quote_powershell(model)))
+                Some(format!("ollama pull {}", taskproxy::common::powershell_quoted(model)))
             }
         }
     }
@@ -96,18 +96,6 @@ impl Step {
     }
 }
 
-/// A PowerShell string of the text, as `quotePowerShell` in app.js makes one.
-pub fn quote_powershell(text: &str) -> String {
-    let mut out = String::from("'");
-    for c in text.chars() {
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            out.push(c);
-        }
-        out.push(c);
-    }
-    out.push('\'');
-    out
-}
 
 pub struct Preset {
     pub key: &'static str,
@@ -492,7 +480,7 @@ mod tests {
         let ollama = preset("ollama").unwrap();
         assert_eq!(ollama.steps[1].command(false, Some("llama3")).unwrap(), "ollama pull 'llama3'");
         assert_eq!(ollama.steps[1].command(false, Some(" ")).unwrap(), "ollama pull 'qwen2.5-coder'");
-        assert_eq!(quote_powershell("it's"), "'it''s'");
+        assert_eq!(ollama.steps[1].command(false, Some("it's")).unwrap(), "ollama pull 'it''s'");
         let claude = preset("claude").unwrap();
         assert!(claude.steps[0].command(true, None).unwrap().starts_with("irm "));
         assert!(claude.steps[1].command(false, None).unwrap().ends_with("\nclaude"));

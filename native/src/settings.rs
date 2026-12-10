@@ -736,7 +736,7 @@ mod tests {
             return;
         }
         harness.click(Role::CheckBox, "Show Task Proxy in the system tray").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !heard.lock().unwrap().iter().any(|p| p.to_string().contains("\"app-tray\":true")) {
                 harness.step();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -768,15 +768,14 @@ mod tests {
         harness.click(Role::ComboBox, "Screen saver").step();
         harness.click(Role::ListBoxOption, "Drifting Stars").step();
         harness.click(Role::CheckBox, "Start when this computer is idle").step();
+        // (Failing after 60 s, only to end a test that would hang)
         let until = |harness: &mut Harness<'_>, done: &dyn Fn() -> bool| {
-            for _ in 0..2000 {
-                if done() {
-                    return;
-                }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "the choices were never saved");
                 harness.step();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            panic!("the choices were saved");
         };
         until(&mut harness, &|| {
             let kept = Config::read(&taskproxy::shell_view::app_value(&app, crate::screen_saver::KEY));
@@ -843,15 +842,14 @@ mod tests {
             settings.performance_ui(ui);
             settings.updates_ui(ui);
         });
+        // (Failing after 60 s, only to end a test that would hang)
         let until = |harness: &mut Harness<'_>, done: &dyn Fn() -> bool| {
-            for _ in 0..2000 {
-                if done() {
-                    return;
-                }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "the services never answered");
                 harness.step();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            panic!("the services answered");
         };
         until(&mut harness, &|| settings.borrow().info.is_some());
         harness.step();

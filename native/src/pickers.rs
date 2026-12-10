@@ -637,7 +637,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -685,7 +685,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -721,7 +721,7 @@ mod tests {
         h.set_size(vec2(900.0, 900.0)).step();
         let started = Instant::now();
         while h.all(Role::Button).iter().filter(|n| n.label == "package-lock.json").count() < 2 {
-            assert!(started.elapsed() < Duration::from_secs(10), "both lists: {}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "both lists: {}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }

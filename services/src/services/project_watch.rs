@@ -165,32 +165,28 @@ mod tests {
             }
         });
         tokio::spawn(watch(app.clone()));
-        // The first look finds what is there, and a file written after it is a change.
-        let mut heard_it = false;
-        for _ in 0..20 {
-            fs::write(
-                root.join(".taskproxy/pages/p.md"),
-                format!("{:?}", SystemTime::now()),
-            )
-            .unwrap();
-            if let Ok(Some(payload)) =
-                tokio::time::timeout(Duration::from_secs(3), hear.recv()).await
-            {
-                assert_eq!(
-                    payload["files"],
-                    serde_json::json!([".taskproxy/pages/p.md"])
-                );
-                assert_eq!(
-                    payload["root"],
-                    serde_json::json!(root.to_string_lossy().replace('\\', "/"))
-                );
-                heard_it = true;
-                break;
+        // The first look finds what is there, and a file written after it is a change: written again until one is
+        // heard (one written before the first look isn't), within one limit that only ends a test that would hang.
+        let page = root.join(".taskproxy/pages/p.md");
+        let payload = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                fs::write(&page, format!("{:?}", SystemTime::now())).unwrap();
+                tokio::select! {
+                    heard = hear.recv() => break heard,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
             }
-        }
-        assert!(
-            heard_it,
-            "a change to the open project's pages was never sent"
+        })
+        .await
+        .expect("a change to the open project's pages was never sent")
+        .unwrap();
+        assert_eq!(
+            payload["files"],
+            serde_json::json!([".taskproxy/pages/p.md"])
+        );
+        assert_eq!(
+            payload["root"],
+            serde_json::json!(root.to_string_lossy().replace('\\', "/"))
         );
         assert!(crate::events::BROWSER_EVENTS.contains(&CHANGED));
         assert!(

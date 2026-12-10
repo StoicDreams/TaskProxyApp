@@ -1,6 +1,7 @@
 pub mod app;
 pub mod appdata;
 pub mod background;
+pub mod clock;
 pub mod commands;
 pub mod common;
 pub mod datatypes;

@@ -19,7 +19,14 @@ pub enum Incoming {
     Ran(String, Result<Value, String>),
     /// A connection's tables, by its name as the block named it.
     Tables(String, Result<Value, String>),
+    /// A block's rows exported: its key, and where they were saved or why not.
+    Exported(String, (String, &'static str)),
+    /// The project's connections, for what they were asked for (the project and page).
+    Connections(Listed, Result<Value, String>),
 }
+
+/// What the connections were asked for: the open project's folder and the page's id.
+type Listed = (Option<String>, String);
 
 /// A block's results as shown: the answer, the tab, the sort and the page of rows.
 #[derive(Default)]
@@ -32,6 +39,8 @@ pub struct Shown {
     pub page: usize,
     /// The rows' order, kept for the result and sort it was worked out for until either changes.
     order: Option<(Ordered, std::rc::Rc<Vec<usize>>)>,
+    /// What Export CSV said: where the rows were saved, or why they weren't (shown by its button).
+    pub exported: Option<(String, &'static str)>,
 }
 
 /// What a result's order was worked out for: its tab, and the column sorted by and whether down.
@@ -41,6 +50,8 @@ type Ordered = (usize, Option<(String, bool)>);
 thread_local! {
     /// How many times a result's rows were put in order on this thread, for tests that check it's kept.
     pub static ORDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a block's query was judged for whether it changes data on this thread.
+    pub static JUDGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A run waiting to be asked about: the block's key and text, and the protected environment's name (typed to run).
@@ -62,6 +73,13 @@ pub struct Queries {
     pub tables_open: std::collections::HashSet<String>,
     /// A question for AI, by block, as typed.
     pub question: HashMap<String, String>,
+    /// The project's connections, for the project and page they were asked for (None inside while asked), so a
+    /// block is judged as its own kind of database reads it, as the service judges it.
+    connections: Option<(Listed, Option<taskproxy::services::databases::Databases>)>,
+    /// Whether each block's query changes data, kept by block for its query and its connection's kind until either
+    /// changes (2026-12-09: it was judged for every kind of database every frame, and a SQL Server block's
+    /// `WHERE path = 'C:\'` was called a change, as MySQL reads it, and asked to be confirmed).
+    changes: HashMap<String, (String, Option<String>, bool)>,
 }
 
 /// Rows as CSV: the columns, then each row, values quoted where they need to be.
@@ -101,6 +119,14 @@ pub fn sorted(rows: &[Value], column: usize, down: bool) -> Vec<usize> {
     order
 }
 
+/// What Export CSV's answer says: the file saved (None when the save was let go, as a dialog cancelled), or why not.
+fn exported_note(result: Result<Value, String>) -> Option<(String, &'static str)> {
+    match result {
+        Ok(saved) => saved.as_str().map(|file| (format!("Saved the rows as {file}."), "success")),
+        Err(err) => Some((format!("The rows couldn't be exported: {err}"), "danger")),
+    }
+}
+
 /// A value as shown in a cell.
 fn cell_text(v: &Value) -> String {
     match v {
@@ -136,8 +162,48 @@ impl Queries {
                 Incoming::Tables(connection, result) => {
                     self.tables.insert(connection, Some(result));
                 }
+                Incoming::Exported(key, note) => self.shown.entry(key).or_default().exported = Some(note),
+                Incoming::Connections(listed, result) => {
+                    if self.connections.as_ref().is_some_and(|(asked, _)| *asked == listed) {
+                        let databases = result.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                        self.connections = Some((listed, Some(databases)));
+                    }
+                }
             }
         }
+    }
+
+    /// The kind of database a block's connection is, once the project's connections are read (asked for once for each
+    /// project and page shown); None until then, or when it names none.
+    fn kind_for(&mut self, app: &taskproxy::app::AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, listed: Listed, connection: &str) -> Option<String> {
+        if self.connections.as_ref().is_none_or(|(asked, _)| *asked != listed) {
+            self.connections = Some((listed.clone(), None));
+            if listed.0.is_some() {
+                let answer = listed.clone();
+                self.call(app, wake, "databases_list", json!({}), move |r| Incoming::Connections(answer, r));
+            }
+        }
+        let databases = self.connections.as_ref().and_then(|(_, d)| d.as_ref())?;
+        taskproxy::services::databases::kind_for(databases, connection)
+    }
+
+    /// Whether block `key`'s `sql` changes data on a `kind` database (any kind, when it isn't known), worked out
+    /// again only when the query or the kind changes.
+    fn changes(&mut self, key: &str, sql: &str, kind: Option<String>) -> bool {
+        if let Some((judged, of, changes)) = self.changes.get(key)
+            && judged == sql
+            && *of == kind
+        {
+            return *changes;
+        }
+        #[cfg(test)]
+        JUDGED.with(|n| n.set(n.get() + 1));
+        let changes = match &kind {
+            Some(kind) => taskproxy::services::databases::changes_data_in(sql, kind),
+            None => taskproxy::services::databases::changes_data(sql),
+        };
+        self.changes.insert(key.to_string(), (sql.to_string(), kind, changes));
+        changes
     }
 }
 
@@ -156,9 +222,10 @@ impl Pages {
         Value::Object(out)
     }
 
-    /// Runs a query block: a change asks first (`changes`), and in a protected environment its name typed.
-    fn run_query(&mut self, key: &str, code: &str, changes: bool) {
-        if !changes && taskproxy::services::databases::read_block(code).is_ok_and(|b| taskproxy::services::databases::changes_data(&b.sql)) {
+    /// Runs a query block: a change (`judged` one by the block's connection) asks first (`changes`), and in a protected
+    /// environment its name typed.
+    fn run_query(&mut self, key: &str, code: &str, changes: bool, judged: bool) {
+        if !changes && judged {
             self.queries.asking = Some(Asking { key: key.to_string(), code: code.to_string(), protected: self.protected_now(), typed: String::new() });
             return;
         }
@@ -189,11 +256,14 @@ impl Pages {
             ui.copy_text(code);
         }
         let sql = block.as_ref().map(|b| b.sql.clone()).unwrap_or_else(|_| code.to_string());
+        let listed = (taskproxy::shell_view::open_project_path(&self.app), self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default());
+        let kind = self.queries.kind_for(&self.app, &self.wake, listed, &connection);
+        let changing = self.queries.changes(&key, &sql, kind);
         ui.horizontal_wrapped(|ui| {
             let env = taskproxy::shell_view::project_value(&self.app, "_activeEnvironment").and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_else(|| String::from("dev"));
             let on = if connection.is_empty() { String::from("The project's connection") } else { connection.clone() };
             ui.weak(&format!("{on}, in {env}"));
-            if taskproxy::services::databases::changes_data(&sql) {
+            if changing {
                 crate::widgets::badge(ui, "Changes data", "warning");
             }
         });
@@ -202,7 +272,7 @@ impl Pages {
         }
         crate::code_block::lines(ui, &sql, self.highlights.tokens(&crate::code_block::block_path("sql"), &sql), false);
         if run {
-            self.run_query(&key, code, false);
+            self.run_query(&key, code, false, block.is_ok() && changing);
         }
         if tables && !self.queries.tables_open.remove(&key) {
             self.queries.tables_open.insert(key.clone());
@@ -306,7 +376,7 @@ impl Pages {
         match answer {
             Some(true) => {
                 self.queries.asking = None;
-                self.run_query(&asking.key, &asking.code, true);
+                self.run_query(&asking.key, &asking.code, true, true);
             }
             Some(false) => self.queries.asking = None,
             None if !open => self.queries.asking = None,
@@ -359,14 +429,27 @@ impl Pages {
             copy = ui.small_button("Copy as CSV").clicked();
             export = ui.small_button("Export CSV").clicked();
         });
+        if let Some((text, variant)) = shown.exported.clone()
+            && crate::widgets::alert(ui, &text, variant, true)
+        {
+            shown.exported = None;
+        }
         if copy {
             ui.copy_text(csv(columns, rows));
         }
         if export {
+            // Where the rows were saved, or why they weren't, is said by the button (2026-12-09: the answer was dropped,
+            // so a failed export said nothing)
+            shown.exported = None;
             let (text, app, title) = (csv(columns, rows), self.app.clone(), self.loaded.as_ref().map(|l| l.now.title.clone()).unwrap_or_default());
+            let (inbox, wake, key) = (self.queries.inbox.clone(), self.wake.clone(), key.to_string());
             crate::ui::spawn_command(app.turns(), false, async move {
                 let headers = HashMap::from([(String::from("x-export-title"), super::bar::encode_component(&title)), (String::from("x-export-kind"), String::from("csv"))]);
-                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "export_save", Args::raw(text.into_bytes(), headers)).await;
+                let said = exported_note(taskproxy::commands::from_window(&app, crate::host::WINDOW, "export_save", Args::raw(text.into_bytes(), headers)).await);
+                if let (Some(said), Ok(mut inbox)) = (said, inbox.lock()) {
+                    inbox.push(Incoming::Exported(key, said));
+                }
+                wake();
             });
         }
         // The rows, sorted as chosen (once for each sort, not every frame), a page at a time
@@ -429,6 +512,34 @@ mod tests {
         assert_eq!(csv(&columns, &rows), "id,note\n1,plain\n2,\"a, \"\"b\"\"\nc\"\n,\n");
     }
 
+    /// Export CSV says where the rows were saved, or why they weren't, by its button; a save let go says nothing
+    /// (2026-12-09: the answer was dropped, so a failed export said nothing at all).
+    #[test]
+    fn export_csv_says_where_the_rows_were_saved_or_why_not() {
+        assert_eq!(exported_note(Ok(json!("orders.csv"))), Some((String::from("Saved the rows as orders.csv."), "success")));
+        assert_eq!(exported_note(Ok(Value::Null)), None, "no file chosen");
+        assert_eq!(exported_note(Err(String::from("The disk is full."))), Some((String::from("The rows couldn't be exported: The disk is full."), "danger")));
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let pages = std::rc::Rc::new(std::cell::RefCell::new(Pages::new(app, Arc::new(|| {}))));
+        let answer = json!({ "connection": "app", "environment": "dev", "ms": 1, "sets": [{ "columns": ["id"], "rows": [[1]] }] });
+        pages.borrow_mut().queries.inbox.lock().unwrap().push(Incoming::Ran(String::from("q"), Ok(answer)));
+        pages.borrow_mut().queries.receive();
+        let drawn = pages.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            let mut pages = drawn.borrow_mut();
+            pages.queries.receive();
+            pages.results_ui(ui, "q");
+        });
+        h.set_size(fabric_ui::vec2(800.0, 600.0)).step();
+        h.click(fabric_ui::Role::Button, "Export CSV");
+        crate::ui::settle(&mut h);
+        assert!(pages.borrow().queries.shown["q"].exported.is_none(), "the save let go (no file chosen here) says nothing");
+        pages.borrow().queries.inbox.lock().unwrap().push(Incoming::Exported(String::from("q"), (String::from("The rows couldn't be exported: The disk is full."), "danger")));
+        h.step();
+        h.get_label("The rows couldn't be exported: The disk is full.");
+    }
+
     /// A result's rows are put in order once for each sort chosen, not every frame they're drawn (a result can hold
     /// 50,000 rows).
     #[test]
@@ -450,6 +561,33 @@ mod tests {
         pages.borrow_mut().queries.shown.get_mut("q").unwrap().sort = Some(fabric_ui::widgets::TableSort { column: String::from("name"), direction: fabric_ui::SortDirection::Descending });
         h.steps(2);
         assert_eq!(ORDERED.with(|n| n.get()) - before, 2);
+    }
+
+    /// A block is judged as its own connection's kind of database reads it, once for each query and kind rather than
+    /// every frame (2026-12-09: judged for every kind every frame, a SQL Server block's `'C:\'` was a change, as MySQL
+    /// reads it, and asked to be confirmed).
+    #[test]
+    fn a_block_is_judged_by_its_connections_kind_once_not_every_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let pages = std::rc::Rc::new(std::cell::RefCell::new(Pages::new(app, Arc::new(|| {}))));
+        let databases = json!({ "connections": [{ "id": "files", "name": "Files", "kind": "sqlserver", "environments": {} }, { "id": "shop", "name": "Shop", "kind": "mysql", "environments": {} }] });
+        pages.borrow_mut().queries.connections = Some(((None, String::new()), Some(serde_json::from_value(databases).unwrap())));
+        let code = std::rc::Rc::new(std::cell::RefCell::new(String::from("@connection Files\nSELECT * FROM t WHERE path = 'C:\\'")));
+        let (drawn, text) = (pages.clone(), code.clone());
+        let before = JUDGED.with(|n| n.get());
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().query_ui(ui, &text.borrow(), "Paths", 0));
+        h.set_size(fabric_ui::vec2(800.0, 600.0)).steps(5);
+        assert!(h.query(fabric_ui::Role::Label, "Changes data").is_none(), "SQL Server reads it as a read");
+        assert_eq!(JUDGED.with(|n| n.get()) - before, 1, "kept between frames");
+        h.click(fabric_ui::Role::Button, "Run query: Paths");
+        crate::ui::settle(&mut h);
+        assert!(pages.borrow().queries.asking.is_none(), "a read runs without asking");
+        // The same query on MySQL is judged again, as MySQL reads it
+        *code.borrow_mut() = String::from("@connection Shop\nSELECT * FROM t WHERE path = 'C:\\'");
+        h.steps(2);
+        assert!(h.query(fabric_ui::Role::Label, "Changes data").is_some(), "MySQL's backslash leaves the quote open");
+        assert_eq!(JUDGED.with(|n| n.get()) - before, 2);
     }
 
     #[test]

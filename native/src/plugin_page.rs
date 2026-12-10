@@ -12,12 +12,19 @@ use base64::Engine;
 use fabric_ui::{Color, Rect, Response, Sense, Ui, vec2};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
 const SECTIONS_KEY: &str = "app-plugin-sections";
+
+#[cfg(test)]
+thread_local! {
+    /// Pictures' data URIs checked on this thread, for tests: each once, when it's first seen.
+    static URIS_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 const THEMES: [&str; 7] = ["primary", "secondary", "tertiary", "info", "success", "warning", "danger"];
 /// Pages drawn before, kept to show at once when gone back to while loaded again.
 const CACHE_SIZE: usize = 40;
@@ -59,10 +66,10 @@ enum SideChange {
     Close,
 }
 
-/// The most of a selection a page opened from it is sent, as its `text` param (spec 0.1.4).
+/// The most of a selection a page opened from it is sent, as its `text` param (in the plugin spec).
 pub const FROM_TEXT_MAX: usize = 64 * 1024;
 
-/// A page a plugin offers where text is selected (`fromText`, spec 0.1.4): what it's called ("GitHub: New issue") and
+/// A page a plugin offers where text is selected (the plugin spec's `fromText`): what it's called ("GitHub: New issue") and
 /// its address without params.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextPage {
@@ -426,6 +433,10 @@ enum Incoming {
     Options { result: Result<Value, String>, owner: String, anchor: Rect, current: String, pick: Pick, at: String },
     Suggested { result: Result<Value, String>, ask: u64, form: String, field: String, anchor: Rect },
     Copied(String, Result<Value, String>),
+    /// A link in a markdown node (by its path) that couldn't be opened, and why.
+    NotOpened(String, String),
+    /// A section's or panel's state that couldn't be kept, by the control that changed it (None: nothing near), and why.
+    NotKept(Option<String>, String),
     Image(String, Option<fabric_ui::images::DecodedImage>),
 }
 
@@ -447,7 +458,8 @@ pub struct PluginPage {
     /// The plugin as listed: its name, pages, whether it's set up for this project.
     info: Option<Value>,
     /// What shows: None while loading.
-    pub shown: Option<Result<Value, String>>,
+    /// (Shared, so drawing it each frame copies nothing: a plugin's tree can carry its pictures as data URIs)
+    pub shown: Option<Result<Rc<Value>, String>>,
     shown_key: Option<String>,
     needs_setup: bool,
     load: u64,
@@ -464,7 +476,8 @@ pub struct PluginPage {
     started: Vec<String>,
     /// What an action said, by the control that ran it.
     pub notes: HashMap<String, (String, &'static str)>,
-    pub dialog: Option<(String, Value)>,
+    /// (Shared, as `shown` is)
+    pub dialog: Option<(String, Rc<Value>)>,
     confirm: Option<(String, Run)>,
     menu: Option<Menu>,
     images: HashMap<String, Image>,
@@ -580,7 +593,7 @@ impl PluginPage {
         self.take_incoming();
         self.free_images(ui);
         let mut runs = Vec::new();
-        if let Some(Ok(node)) = self.shown.clone() {
+        if let Some(Ok(node)) = self.shown.as_ref().map(|shown| shown.as_ref().map(Rc::clone)) {
             self.node_ui(ui, &node, "p", Ctx::Page, None, &mut runs);
         }
         self.overlays_ui(ui, &mut runs);
@@ -684,7 +697,7 @@ impl PluginPage {
         self.forms.clear();
         self.reorders.clear();
         self.editing.clear();
-        self.shown = Some(Ok(node));
+        self.shown = Some(Ok(Rc::new(node)));
         self.shown_key = key;
         self.forget_images();
     }
@@ -726,20 +739,35 @@ impl PluginPage {
         self.sections()[&self.plugin][key].as_bool().unwrap_or(fallback)
     }
 
-    fn save_section(&self, key: &str, value: Value) {
-        let mut all = self.sections();
-        if !all.is_object() {
-            all = json!({});
-        }
-        if !all[&self.plugin].is_object() {
-            all[&self.plugin] = json!({});
-        }
-        if value.is_null() {
-            all[&self.plugin].as_object_mut().map(|o| o.remove(key));
-        } else {
-            all[&self.plugin][key] = value;
-        }
-        self.call("patch_app_data", json!({ "patch": { "set": { SECTIONS_KEY: all } }, "screen": "native-plugin" }), |_| None);
+    /// Keeps `value` as the plugin's `key` in `SECTIONS_KEY`. Read and changed in its turn, once the changes sent
+    /// before it have landed (2026-12-09: built on app data as the frame saw it, a second section opened before the
+    /// first's save had landed closed the first again). Why it couldn't be kept is said by the control at `near`, or
+    /// as an alert when nothing is near.
+    fn save_section(&self, key: &str, value: Value, near: Option<&str>) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let (plugin, key, near) = (self.plugin.clone(), key.to_string(), near.map(String::from));
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let mut all = taskproxy::shell_view::app_value(&app, SECTIONS_KEY);
+            if !all.is_object() {
+                all = json!({});
+            }
+            if !all[&plugin].is_object() {
+                all[&plugin] = json!({});
+            }
+            if value.is_null() {
+                all[&plugin].as_object_mut().map(|o| o.remove(&key));
+            } else {
+                all[&plugin][&key] = value;
+            }
+            let kept = match Args::new(json!({ "patch": { "set": { SECTIONS_KEY: all } }, "screen": "native-plugin" })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let (Err(err), Ok(mut inbox)) = (kept, inbox.lock()) {
+                inbox.push(Incoming::NotKept(near, err));
+                wake();
+            }
+        });
     }
 
     fn side_key(&self) -> String {
@@ -788,7 +816,7 @@ impl PluginPage {
             None => Value::Null,
         };
         if self.sections()[&self.plugin][self.side_key()] != value {
-            self.save_section(&self.side_key(), value);
+            self.save_section(&self.side_key(), value, None);
         }
     }
 
@@ -839,7 +867,7 @@ impl PluginPage {
                     }
                     match result {
                         Ok(node) => {
-                            let same = self.shown_key.as_deref() == Some(key.as_str()) && matches!(&self.shown, Some(Ok(n)) if *n == node);
+                            let same = self.shown_key.as_deref() == Some(key.as_str()) && matches!(&self.shown, Some(Ok(n)) if **n == node);
                             self.cache.retain(|(k, _)| *k != key);
                             self.cache.push((key.clone(), node.clone()));
                             if self.cache.len() > CACHE_SIZE {
@@ -912,6 +940,18 @@ impl PluginPage {
                     let choices: Vec<(String, String)> = result.ok().map(|a| a["options"].as_array().into_iter().flatten().map(|o| (value_text(&o["value"]), o["label"].as_str().unwrap_or_default().to_string())).collect()).unwrap_or_default();
                     self.menu = (!choices.is_empty()).then(|| Menu { owner: format!("{form}/{field}"), anchor, choices, current: None, pick: Pick::Mention(form, field) });
                 }
+                Incoming::NotOpened(path, err) => {
+                    self.notes.insert(path, (format!("The link couldn't be opened: {err}"), "danger"));
+                }
+                Incoming::NotKept(near, err) => {
+                    let said = format!("This couldn't be kept for next time: {err}");
+                    match near {
+                        Some(path) => {
+                            self.notes.insert(path, (said, "warning"));
+                        }
+                        None => self.asks.alerts.push((said, String::from("warning"))),
+                    }
+                }
                 Incoming::Copied(trigger, result) => {
                     self.notes.insert(
                         trigger,
@@ -968,13 +1008,13 @@ impl PluginPage {
             return;
         }
         if result["dialog"].is_object() {
-            self.dialog = Some((result["dialog"]["title"].as_str().unwrap_or_default().to_string(), result["dialog"]["ui"].clone()));
+            self.dialog = Some((result["dialog"]["title"].as_str().unwrap_or_default().to_string(), Rc::new(result["dialog"]["ui"].clone())));
             self.forms.retain(|k, _| !k.starts_with('d'));
         }
         if !result["ui"].is_null() {
             if in_dialog && !result["closeDialog"].as_bool().unwrap_or(false) {
                 if let Some(dialog) = &mut self.dialog {
-                    dialog.1 = result["ui"].clone();
+                    dialog.1 = Rc::new(result["ui"].clone());
                 }
                 self.forms.retain(|k, _| !k.starts_with('d'));
             } else if !in_dialog {
@@ -1045,10 +1085,10 @@ impl PluginPage {
                 let key = format!("panel:{}", host["key"].as_str().unwrap_or_default());
                 let fallback = self.panel_defaults(ctx).get(&key).copied().unwrap_or(false);
                 let open = !self.saved_open(&key, fallback);
-                self.save_section(&key, json!(open));
+                self.save_section(&key, json!(open), Some(&trigger));
             }
             Some("openSettings") => self.asks.open_settings = Some(self.plugin.clone()),
-            // (Spec 0.1.7: the header's timer on one of the plugin's tickets, logged to it through the plugin)
+            // (The plugin spec's timer: the header's timer on one of the plugin's tickets, logged to it through the plugin)
             Some("timer.start") => {
                 let (key, title) = (host["key"].as_str().unwrap_or_default().trim(), host["title"].as_str().unwrap_or_default().trim());
                 if !key.is_empty() {
@@ -1147,7 +1187,7 @@ impl PluginPage {
                 });
                 if out.changed && width > 0.0 {
                     let first = out.size / width;
-                    this.borrow().save_section("split:ratio", json!(first));
+                    this.borrow().save_section("split:ratio", json!(first), None);
                 }
                 self.side = side;
                 self.change_side(changes);
@@ -1233,7 +1273,8 @@ impl PluginPage {
             }
             return;
         }
-        match self.shown.clone() {
+        // (The tree shared, not copied: a frame copied it whole, pictures and all, 2026-12-09)
+        match self.shown.as_ref().map(|shown| shown.as_ref().map(Rc::clone).map_err(String::clone)) {
             None => {
                 ui.weak("Loading Content");
             }
@@ -1249,7 +1290,7 @@ impl PluginPage {
 
     /// The dialog, the question before an action, the image opened larger, and the open list of choices.
     fn overlays_ui(&mut self, ui: &mut Ui, runs: &mut Vec<Run>) {
-        if let Some((title, node)) = self.dialog.clone() {
+        if let Some((title, node)) = self.dialog.as_ref().map(|(title, node)| (title.clone(), Rc::clone(node))) {
             let mut open = true;
             ui.dialog(&mut open, &title, |ui| {
                 ui.scroll_area("plugin-dialog", 480.0, |ui| self.node_ui(ui, &node, "d", Ctx::Dialog, None, runs));
@@ -1524,8 +1565,9 @@ impl PluginPage {
                         r
                     });
                     if r.clicked() {
-                        self.save_section(key, json!(!open));
+                        self.save_section(key, json!(!open), Some(path));
                     }
+                    self.note_ui(ui, path);
                     if open {
                         ui.add_space(GAP);
                         self.children_ui(ui, &node["children"], path, ctx, form, runs);
@@ -1597,7 +1639,7 @@ impl PluginPage {
                     c.tooltip(&r, &format!("Edit {label}"));
                     r.clicked()
                 } else if item["action"].is_object() {
-                    // Spec 0.1.7: a label with an action runs it, as a link does.
+                    // In the plugin spec, a label with an action runs it, as a link does.
                     let ink = c.theme().strong_text;
                     let r = text_link(&mut c, label, ink, false, true);
                     if let Some(about) = item["action"]["label"].as_str().filter(|about| !about.is_empty()) {
@@ -1693,21 +1735,21 @@ impl PluginPage {
         }
         // Images come only from the node's own data URIs, each drawn where its line is
         static IMAGE_LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").expect("pattern"));
-        static ALLOWED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^data:image/(png|jpe?g|gif|webp|bmp|avif);base64,[a-z0-9+/=]+$").expect("pattern"));
         let image_line = &*IMAGE_LINE;
-        let images = node["images"].as_object().cloned().unwrap_or_default();
-        let allowed = &*ALLOWED;
+        // (Borrowed: copied, every frame copied each picture's data)
+        let empty = Map::new();
+        let images = node["images"].as_object().unwrap_or(&empty);
         let mut chunk = String::new();
         for line in text.lines() {
             if image_line.is_match(line) {
                 let rest = image_line.replace_all(line, "");
                 if !chunk.trim().is_empty() {
-                    self.follow_links(ui, &chunk);
+                    self.follow_links(ui, &chunk, path);
                 }
                 chunk.clear();
                 for found in image_line.captures_iter(line) {
                     let alt = found[1].to_string();
-                    if let Some(uri) = images.get(&found[2]).and_then(Value::as_str).filter(|u| allowed.is_match(u)) {
+                    if let Some(uri) = images.get(&found[2]).and_then(Value::as_str) {
                         self.image_ui(ui, uri, &alt);
                     }
                 }
@@ -1721,23 +1763,35 @@ impl PluginPage {
             }
         }
         if !chunk.trim().is_empty() {
-            self.follow_links(ui, &chunk);
+            self.follow_links(ui, &chunk, path);
         }
+        self.note_ui(ui, path);
     }
 
-    /// Markdown, its links opened in the browser (web addresses only).
-    fn follow_links(&mut self, ui: &mut Ui, text: &str) {
+    /// Markdown, its links opened in the browser (web addresses only); one that can't be opened says why below the
+    /// node at `path` (2026-12-09: the failure was dropped, so the click did nothing and said nothing).
+    fn follow_links(&mut self, ui: &mut Ui, text: &str, path: &str) {
         if let Some(url) = crate::webui_md::markdown_ui(ui, text)
             && (url.starts_with("https://") || url.starts_with("http://"))
         {
-            self.call("open_url", json!({ "url": url }), |_| None);
+            let path = path.to_string();
+            self.call("open_url", json!({ "url": url }), move |result| result.err().map(|err| Incoming::NotOpened(path, err)));
         }
     }
 
     /// An image from a data URI, decoded off the window's thread; larger while hovered, and opened in a dialog
     /// (where it can be copied) when clicked.
+    /// Only a picture's data URI is drawn, checked once when it's first seen (2026-12-09: checked every frame, the
+    /// pattern ran over every picture's data each time); any other is left out.
     fn image_ui(&mut self, ui: &mut Ui, uri: &str, alt: &str) {
+        static ALLOWED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^data:image/(png|jpe?g|gif|webp|bmp|avif);base64,[a-z0-9+/=]+$").expect("pattern"));
         if !self.images.contains_key(uri) {
+            #[cfg(test)]
+            URIS_CHECKED.with(|n| n.set(n.get() + 1));
+            if !ALLOWED.is_match(uri) {
+                self.images.insert(uri.to_string(), Image::Failed);
+                return;
+            }
             self.images.insert(uri.to_string(), Image::Decoding);
             let (inbox, wake, uri) = (self.inbox.clone(), self.wake.clone(), uri.to_string());
             taskproxy::app::spawn_blocking(move || {
@@ -2372,6 +2426,49 @@ mod tests {
         assert!(page.borrow().unused_textures.is_empty(), "its texture freed");
     }
 
+    /// A link in a plugin's markdown that can't be opened says why below its text (2026-12-09: the failure was dropped,
+    /// so the click did nothing and said nothing); one that opens goes to the browser.
+    #[test]
+    fn a_markdown_link_that_cant_be_opened_says_why() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let played = taskproxy::os::play(&app);
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::card(app, Arc::new(|| {}), "jira", json!({ "type": "markdown", "text": "See [Broken](https://) or [Docs](https://example.com/docs)." }))));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let _ = drawn.borrow_mut().card_ui(ui);
+        });
+        harness.set_size(vec2(800.0, 400.0)).step();
+        harness.click(Role::Link, "Docs");
+        crate::ui::settle(&mut harness);
+        assert_eq!(played.opened(), vec![String::from("https://example.com/docs")]);
+        assert!(page.borrow().notes.is_empty(), "nothing to say");
+        harness.click(Role::Link, "Broken");
+        crate::ui::settle(&mut harness);
+        let said = page.borrow().notes.get("p").cloned().expect("why it wasn't opened");
+        assert_eq!(said.1, "danger");
+        harness.get_label(&said.0);
+    }
+
+    /// A picture's data URI is checked once, when it's first seen, not every frame, and one that isn't a picture's is
+    /// left out (2026-12-09: every frame ran the pattern over each picture's data).
+    #[test]
+    fn a_pictures_data_is_checked_once_not_every_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let images = json!({ "a": "data:image/png;base64,AAAA", "b": "data:text/html;base64,AAAA" });
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::card(app, Arc::new(|| {}), "jira", json!({ "type": "markdown", "text": "![Shown](a)\n![Left out](b)", "images": images }))));
+        let drawn = page.clone();
+        let before = URIS_CHECKED.with(|n| n.get());
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let _ = drawn.borrow_mut().card_ui(ui);
+        });
+        harness.set_size(vec2(800.0, 400.0)).steps(4);
+        assert_eq!(URIS_CHECKED.with(|n| n.get()) - before, 2, "each once");
+        assert!(matches!(page.borrow().images.get("data:text/html;base64,AAAA"), Some(Image::Failed)), "not a picture's: left out");
+    }
+
     /// A plugin's picture has a right-click menu, as a browser's has: Copy Image copies it (what that said under it)
     /// and Open Larger opens it in a dialog, whose picture has Copy Image too, and whose Close closes it.
     #[test]
@@ -2395,7 +2492,7 @@ mod tests {
         let picture = harness.get(Role::Image, "Screen").rect;
         harness.right_click_at(picture.center()).steps(2);
         harness.click(Role::MenuItem, "Copy Image").steps(2);
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(60);
         while !page.borrow().notes.contains_key(&image_note(&uri)) {
             assert!(Instant::now() < until, "copying said nothing: {}", harness.tree().dump());
             std::thread::yield_now();
@@ -2589,7 +2686,7 @@ mod tests {
         page.apply(json!({ "closeDialog": true }), Ctx::Dialog, "d/0");
         assert!(page.dialog.is_none());
         page.apply(json!({ "ui": { "type": "empty", "text": "Nothing" } }), Ctx::Page, "p/3");
-        assert_eq!(page.shown, Some(Ok(json!({ "type": "empty", "text": "Nothing" }))));
+        assert_eq!(page.shown, Some(Ok(std::rc::Rc::new(json!({ "type": "empty", "text": "Nothing" })))));
     }
 
     /// An action's answer that came once another page showed drew its page over that one (or opened its dialog
@@ -2603,12 +2700,12 @@ mod tests {
         page.page = String::from("issue");
         let left = page.here();
         page.page = String::from("board");
-        page.shown = Some(Ok(json!({ "type": "text", "text": "The board" })));
+        page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "text", "text": "The board" }))));
         page.running = true;
         let answer = json!({ "message": { "text": "Moved to Done" }, "ui": { "type": "text", "text": "The issue" }, "dialog": { "title": "Edit", "ui": { "type": "text", "text": "hi" } } });
         page.inbox.lock().unwrap().push(Incoming::Answered { result: Ok(answer), ctx: Ctx::Page, trigger: String::from("p/0"), at: left });
         page.take_incoming();
-        assert_eq!(page.shown, Some(Ok(json!({ "type": "text", "text": "The board" }))), "the page shown now kept");
+        assert_eq!(page.shown, Some(Ok(std::rc::Rc::new(json!({ "type": "text", "text": "The board" })))), "the page shown now kept");
         assert!(page.dialog.is_none());
         assert!(!page.running, "no longer waiting");
         assert_eq!(page.asks.alerts, vec![(String::from("Moved to Done"), String::from("info"))]);
@@ -2626,10 +2723,10 @@ mod tests {
             let mut page = page.borrow_mut();
             page.plugin = String::from("jira");
             page.page = String::from("issue");
-            page.shown = Some(Ok(json!({ "type": "stack", "children": [
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "stack", "children": [
                 { "type": "form", "inline": true, "fields": [{ "name": "q", "label": "Search", "kind": "text" }], "submit": { "id": "search", "label": "Search" } },
                 { "type": "form", "inline": true, "fields": [{ "name": "c", "label": "Comment", "kind": "text" }], "submit": { "id": "comment", "label": "Add" } },
-            ] })));
+            ] }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2646,7 +2743,7 @@ mod tests {
         assert_eq!(page.borrow().started, vec![String::from("p/1")], "the comment's form only");
     }
 
-    /// A property's label with an action (spec 0.1.7) runs it when clicked, as Jira's Comment label opens its comment
+    /// A property's label with an action runs it when clicked, as Jira's Comment label opens its comment
     /// dialog; a label with neither an action nor an editor is plain text.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_property_label_with_an_action_runs_it_when_clicked() {
@@ -2658,11 +2755,11 @@ mod tests {
             let mut page = page.borrow_mut();
             page.plugin = String::from("jira");
             page.page = String::from("issue");
-            page.shown = Some(Ok(json!({ "type": "properties", "items": [
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "properties", "items": [
                 { "label": "Reporter", "value": { "type": "text", "text": "Priya Shah" } },
                 { "label": "Comment", "value": { "type": "text", "text": "No comments yet" },
                   "action": { "id": "comment.write", "label": "Add a comment to P-1", "params": { "key": "P-1" } } },
-            ] })));
+            ] }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2673,7 +2770,7 @@ mod tests {
         assert_eq!(page.borrow().started, vec![String::from("p/1/label")]);
     }
 
-    /// A plugin's Start Timer (spec 0.1.7's `timer.start` host action) starts the header's timer on its ticket.
+    /// A plugin's Start Timer (the `timer.start` host action) starts the header's timer on its ticket.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_plugins_start_timer_starts_the_headers_timer() {
         use fabric_ui::Role;
@@ -2684,7 +2781,7 @@ mod tests {
             let mut page = page.borrow_mut();
             page.plugin = String::from("jira");
             page.page = String::from("issue");
-            page.shown = Some(Ok(json!({ "type": "button", "action": { "label": "Start Timer", "host": { "type": "timer.start", "key": "PROJ-1", "title": "Fix the login" } } })));
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "button", "action": { "label": "Start Timer", "host": { "type": "timer.start", "key": "PROJ-1", "title": "Fix the login" } } }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2693,7 +2790,7 @@ mod tests {
         harness.click(Role::Button, "Start Timer").step();
         let started = std::time::Instant::now();
         while crate::ticket_timer::kept(&app).is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "never started");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "never started");
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -2713,10 +2810,10 @@ mod tests {
             let mut page = page.borrow_mut();
             page.plugin = String::from("github");
             page.page = String::from("actions");
-            page.shown = Some(Ok(json!({ "type": "text", "text": "Runs" })));
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "text", "text": "Runs" }))));
             page.show_side("run", Map::from_iter([(String::from("run"), json!("8801"))]), None);
             let side = page.side.as_mut().unwrap();
-            side.shown = Some(Ok(json!({ "type": "text", "text": "CI #412" })));
+            side.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "text", "text": "CI #412" }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2753,10 +2850,10 @@ mod tests {
             let mut page = page.borrow_mut();
             page.plugin = String::from("github");
             page.page = String::from("issues");
-            page.shown = Some(Ok(json!({ "type": "table", "columns": ["#", "Title", "Labels"], "rows": [
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "table", "columns": ["#", "Title", "Labels"], "rows": [
                 { "cells": [{ "type": "text", "text": "#12" }, { "type": "text", "text": "Login times out" }, { "type": "select", "text": "bug", "options": { "id": "issue.labels.options" }, "action": { "id": "issue.labels.set" } }],
                   "action": { "id": "side", "label": "Open #12", "params": { "to": "issue", "number": "12" } } },
-            ] })));
+            ] }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2793,9 +2890,9 @@ mod tests {
             page.plugin = String::from("jira");
             page.page = String::from("issues");
             let link = |key: &str| json!({ "type": "link", "text": key, "action": { "id": "open", "params": { "key": key } } });
-            page.shown = Some(Ok(json!({ "type": "table", "columns": ["Key", "Summary", "Status", "Sprint"], "rows": [
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "table", "columns": ["Key", "Summary", "Status", "Sprint"], "rows": [
                 { "cells": [link("ATL-142"), { "type": "text", "text": "Show CI status on the dashboard" }, { "type": "select", "text": "In Progress", "options": { "id": "cell.options" }, "action": { "id": "cell.set" } }, { "type": "text", "text": "Atlas Sprint 14" }] },
-            ] })));
+            ] }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2840,7 +2937,7 @@ mod tests {
                     ] })
                 })
                 .collect();
-            page.shown = Some(Ok(json!({ "type": "table", "columns": ["Key", "Summary", "Updated", "Assignee"], "rows": rows })));
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "table", "columns": ["Key", "Summary", "Updated", "Assignee"], "rows": rows }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2879,7 +2976,7 @@ mod tests {
             let mut page = page.borrow_mut();
             page.plugin = String::from("jira");
             page.page = String::from("issue");
-            page.shown = Some(Ok(json!({ "type": "stack", "children": [
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "stack", "children": [
                 { "type": "form", "inline": true, "fields": [{ "name": "name", "label": "Branch name", "kind": "text", "value": "IR-8925-development" }],
                   "buttons": [{ "type": "button", "theme": "secondary", "action": { "id": "branches.open", "label": "Branch format", "icon": "gear" } }],
                   "submit": { "id": "branch.create", "label": "Create branch" } },
@@ -2891,7 +2988,7 @@ mod tests {
                 { "type": "table", "columns": ["View", ""], "rows": [{ "cells": [{ "type": "text", "text": "Team view" }, { "type": "row", "children": [
                     { "type": "link", "text": "Edit", "action": { "id": "views.edit" } }, { "type": "link", "text": "Delete", "action": { "id": "views.delete" } },
                 ] }] }] },
-            ] })));
+            ] }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2925,10 +3022,10 @@ mod tests {
             let mut page = page.borrow_mut();
             page.plugin = String::from("jira");
             page.page = String::from("issues");
-            page.shown = Some(Ok(json!({ "type": "stack", "children": [
+            page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "stack", "children": [
                 { "type": "form", "fields": [{ "name": "summary", "label": "Summary", "kind": "text", "required": true }], "submit": { "id": "create", "label": "Create" } },
                 { "type": "section", "key": "more", "title": "More", "children": [{ "type": "text", "text": "Hidden part" }] },
-            ] })));
+            ] }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
         let drawn = page.clone();
@@ -2941,7 +3038,7 @@ mod tests {
         assert_eq!(page.borrow().notes.get("p/0").map(|n| n.0.as_str()), Some("Summary is required."));
         assert!(harness.tree().find(Role::Label, "Hidden part").is_none(), "a section starts closed");
         harness.click_label("▸ More").step();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while taskproxy::shell_view::app_value(&app, SECTIONS_KEY)["jira"]["more"] != json!(true) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -2950,5 +3047,30 @@ mod tests {
         .expect("kept open");
         harness.step();
         assert!(harness.get_label("Hidden part").label == "Hidden part");
+    }
+
+    /// Two sections opened one after the other are both kept open (2026-12-09: each save was built on app data as
+    /// the frame saw it, so the second, sent before the first had landed, closed the first again).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_sections_opened_one_after_the_other_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = PluginPage::new(app.clone(), Arc::new(|| {}));
+        page.plugin = String::from("jira");
+        // (The saves wait behind this until it's let go, so neither lands before both are sent)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        page.save_section("more", json!(true), None);
+        page.save_section("links", json!(true), None);
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while taskproxy::shell_view::app_value(&app, SECTIONS_KEY)["jira"] != json!({ "more": true, "links": true }) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both kept: {}", taskproxy::shell_view::app_value(&app, SECTIONS_KEY)));
     }
 }

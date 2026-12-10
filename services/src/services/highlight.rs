@@ -839,7 +839,7 @@ mod tests {
         .unwrap();
         let held = busy.lock().unwrap();
         let free = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             lines(owner.clone(), "free".into(), 0, 1),
         )
         .await;

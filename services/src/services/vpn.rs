@@ -110,7 +110,7 @@ pub struct VpnState {
 }
 
 fn profile_file(project: &str) -> String {
-    format!("vpn-{}.enc", crate::common::get_hash_code(project))
+    format!("vpn-{}.enc", crate::services::projects::project_id(project))
 }
 
 fn open_project(app: &AppCtx) -> Result<String, String> {
@@ -130,14 +130,14 @@ pub fn settings(app: &AppCtx) -> VpnSettings {
 
 /// Changes the open project's settings (only while `project` is the one open).
 fn change_settings(app: &AppCtx, project: &str, change: impl FnOnce(&mut VpnSettings)) -> Result<(), String> {
-    if open_project(app).ok().as_deref() != Some(project) {
-        return Ok(());
-    }
-    crate::services::shared_data::change_project_value(app, SETTINGS_KEY, "vpn", |kept| {
+    // (Checked under the project's lock, by change_project_value: checked first and changed after, another project
+    // could be opened between, and get this one's settings)
+    crate::services::shared_data::change_project_value(app, project, SETTINGS_KEY, "vpn", |kept| {
         let mut settings: VpnSettings = kept.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         change(&mut settings);
         serde_json::to_value(settings).ok()
     })
+    .map(|_| ())
 }
 
 async fn read_profile_text(app: &AppCtx, project: &str) -> Result<Option<String>, String> {

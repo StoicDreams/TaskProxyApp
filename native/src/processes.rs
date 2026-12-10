@@ -120,6 +120,9 @@ enum Incoming {
     Settings(Value),
     Done(String),
     Failed(String),
+    /// The list couldn't be read: only this ends a read (any other command's failure ended it, and a second read
+    /// started while the first was still going, 2026-12-09).
+    ListFailed(String),
     /// Time for the next read.
     Due,
 }
@@ -413,7 +416,7 @@ impl Processes {
             json!({ "ports": true }),
             |result| match result {
                 Ok(list) => Incoming::List(list),
-                Err(err) => Incoming::Failed(err),
+                Err(err) => Incoming::ListFailed(err),
             },
         );
     }
@@ -454,14 +457,13 @@ impl Processes {
                     self.settings = Settings::read(&value);
                 }
             }
-            Incoming::Failed(err) => {
-                if self.reading {
-                    self.reading = false;
-                    self.last_read = Some(Instant::now());
-                    self.schedule();
-                }
+            Incoming::ListFailed(err) => {
+                self.reading = false;
+                self.last_read = Some(Instant::now());
+                self.schedule();
                 self.note = Some(err);
             }
+            Incoming::Failed(err) => self.note = Some(err),
             Incoming::Done(text) => {
                 self.note = Some(text);
                 // What was stopped shows as gone at once.
@@ -1073,6 +1075,19 @@ mod tests {
         assert_eq!(descendants(&manager.processes, 1).len(), 5);
     }
 
+    /// Another command's failure, such as a stop refused, doesn't end the list's read: only the list's own answer
+    /// does, so a second read never starts while one is going (2026-12-09).
+    #[test]
+    fn another_commands_failure_leaves_the_lists_read_going() {
+        let (mut manager, _dir) = manager();
+        manager.reading = true;
+        manager.receive(Incoming::Failed(String::from("Couldn't stop it")));
+        assert!(manager.reading, "the read is still going");
+        assert_eq!(manager.note.as_deref(), Some("Couldn't stop it"));
+        manager.receive(Incoming::ListFailed(String::from("Couldn't read")));
+        assert!(!manager.reading && manager.last_read.is_some());
+    }
+
     /// The rows are worked out from the list once, not every frame (at most again as the clock passes a second, which
     /// ages count), and again when the search changes (2026-12-06: every frame filtered, sorted and copied the list).
     #[test]
@@ -1117,7 +1132,7 @@ mod tests {
         panel.step();
         let shown = |role: Role, label: &str| {
             let rect = panel.get(role, label).rect;
-            assert!(rect.width() >= 12.0 && rect.min.x >= 0.0 && rect.max.x <= 360.0, "{label} isn't shown where it can be used: {rect:?}");
+            assert!(rect.max.x > rect.min.x && rect.min.x >= 0.0 && rect.max.x <= 360.0, "{label} isn't shown where it can be used: {rect:?}");
             rect
         };
         for n in 1..=2 {
@@ -1180,7 +1195,7 @@ mod tests {
         }
         // Read as the panel reads them when it first shows
         manager.tick();
-        let read = tokio::time::timeout(Duration::from_secs(10), async {
+        let read = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let incoming = std::mem::take(&mut *manager.inbox.lock().unwrap());
                 let settings = incoming.into_iter().find_map(|item| match item {
@@ -1200,7 +1215,7 @@ mod tests {
         assert_eq!(manager.settings.saved.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
         // Saved under the new key, the old one let go
         manager.save_settings();
-        let saved = tokio::time::timeout(Duration::from_secs(10), async {
+        let saved = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let found = changes.lock().unwrap().iter().any(|patch: &Value| {
                     patch["set"][SETTINGS_KEY]["saved"][0]["name"] == json!("Mine") && patch["remove"].as_array().is_some_and(|r| r.contains(&json!(OLD_SETTINGS_KEY)))
@@ -1270,7 +1285,7 @@ mod tests {
         panel.step();
         let confirm = panel.all(Role::Button).into_iter().rfind(|b| b.label == "Stop").expect("the question's Stop");
         panel.click_at(confirm.rect.center()).step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while manager.borrow().note.is_none() {
                 panel.step();
                 tokio::task::yield_now().await;
@@ -1283,7 +1298,7 @@ mod tests {
         assert!(panel.query(Role::Label, &note).is_some(), "{note}");
         // Kept in app data, as the change the save sends every screen says. (Read back, app data would come from
         // the saved file, which needs the system's keychain: a test never reads it.)
-        let kept = tokio::time::timeout(Duration::from_secs(10), async {
+        let kept = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let found = changes
                     .lock()

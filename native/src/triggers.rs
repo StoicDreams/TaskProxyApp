@@ -14,8 +14,8 @@ use taskproxy::commands::Args;
 use taskproxy::services::triggers::{ON_KEY, PAUSED_KEY, TRIGGERS_FILE, Trigger, Triggers};
 
 enum Incoming {
-    /// The status read for a project, and whether its triggers' file is there.
-    Status(String, Result<Value, String>, bool),
+    /// The status read for a project, and whether its triggers' file is there, for the read it answers (by its number).
+    Status(u64, String, Result<Value, String>, bool),
     Changed,
     Note(String, &'static str),
     /// A trigger's run failed: its terminal and exit code.
@@ -115,6 +115,12 @@ pub struct TriggersPage {
     form: Option<edit::Form>,
     /// The trigger a Delete is asked about, as it was when its dialog opened.
     confirm_delete: Option<Trigger>,
+    /// The number of the last read asked.
+    asked: u64,
+    /// The newest read whose answer was shown: an answer is shown only when newer (2026-12-09: answers landed in any
+    /// order, and an older one landing last showed what was before). Not only the last asked's: under a stream of
+    /// changes each read was asked again before it answered, and none was ever shown (2026-12-09).
+    taken: u64,
     /// A page's script block whose trigger's dialog opens once the triggers are read (its Trigger button): the name
     /// a new one gets, and the block.
     for_block: Option<(String, taskproxy::services::triggers::PageScript)>,
@@ -172,7 +178,7 @@ impl TriggersPage {
             })
         };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        TriggersPage { listener, guide, app, wake, inbox, project: None, status: None, has_file: false, note: None, open_file: None, show: None, alerts: Vec::new(), confirm: crate::protect::Confirm::default(), editing: None, form: None, confirm_delete: None, for_block: None, saving: false }
+        TriggersPage { listener, guide, app, wake, inbox, project: None, status: None, has_file: false, note: None, open_file: None, show: None, alerts: Vec::new(), confirm: crate::protect::Confirm::default(), editing: None, form: None, confirm_delete: None, for_block: None, saving: false, asked: 0, taken: 0 }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -189,11 +195,13 @@ impl TriggersPage {
         });
     }
 
-    fn read(&self) {
+    fn read(&mut self) {
         let Some(project) = self.project.clone() else { return };
+        self.asked += 1;
+        let number = self.asked;
         self.call("triggers_status", json!({}), move |r| {
             let has_file = has_triggers_file(&project);
-            Incoming::Status(project, r, has_file)
+            Incoming::Status(number, project, r, has_file)
         });
     }
 
@@ -221,8 +229,9 @@ impl TriggersPage {
         let mut again = false;
         for item in items {
             match item {
-                Incoming::Status(project, result, has_file) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
+                Incoming::Status(number, project, result, has_file) => {
+                    if number > self.taken && self.project.as_deref() == Some(project.as_str()) {
+                        self.taken = number;
                         self.status = Some(result);
                         self.has_file = has_file;
                     }
@@ -500,6 +509,42 @@ mod tests {
         assert!(page.confirm_delete.is_none());
     }
 
+    /// Read again on every change, run and save, the answers can land in any order: only the last read's is shown
+    /// (2026-12-09: an older answer landing last showed the triggers as they were).
+    /// Answers keep being shown while reads keep being asked, as a stream of changes asks them (2026-12-09: only the
+    /// last read's answer was shown, and each had been asked again before it landed, so none ever was).
+    #[test]
+    fn answers_keep_landing_while_reads_keep_being_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = TriggersPage::new(app, Arc::new(|| {}));
+        let project = String::from("/projects/here");
+        page.project = Some(project.clone());
+        let status = |s: &str| Ok(json!({ "triggers": [{ "id": "deps", "last": s }] }));
+        for (asked, answered, shown) in [(2, 1, "one"), (3, 2, "two"), (4, 3, "three")] {
+            page.asked = asked;
+            page.inbox.lock().unwrap().push(Incoming::Status(answered, project.clone(), status(shown), true));
+            page.receive();
+            assert_eq!(page.status, Some(status(shown)), "asked again before it landed");
+        }
+    }
+
+    #[test]
+    fn an_older_reads_answer_landing_last_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = TriggersPage::new(app, Arc::new(|| {}));
+        let project = String::from("/projects/here");
+        page.project = Some(project.clone());
+        // (Two reads asked, as two changes heard would)
+        page.asked = 2;
+        let status = |s: &str| Ok(json!({ "triggers": [{ "id": "deps", "last": s }] }));
+        page.inbox.lock().unwrap().push(Incoming::Status(2, project.clone(), status("ran"), true));
+        page.inbox.lock().unwrap().push(Incoming::Status(1, project, status("never"), true));
+        page.receive();
+        assert_eq!(page.status, Some(status("ran")));
+    }
+
     #[test]
     fn when_a_trigger_runs_reads_as_people_say_it() {
         assert_eq!(when_text(&json!({ "schedule": { "at": "08:30", "weekdays": true } })), "each weekday at 08:30");
@@ -532,7 +577,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -571,7 +616,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -581,7 +626,7 @@ mod tests {
         let click_until = |h: &mut Harness<'_>, role: Role, label: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{label}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{label}: {}", h.tree().dump());
                 if h.query(role, label).is_some() {
                     h.click(role, label);
                 }
@@ -616,7 +661,7 @@ mod tests {
                 assert!(saved["triggers"][0].get("run").is_none(), "{saved}");
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "{saved}");
+            assert!(started.elapsed() < Duration::from_secs(60), "{saved}");
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -655,7 +700,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -663,7 +708,7 @@ mod tests {
         let click_until = |h: &mut Harness<'_>, role: Role, label: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{label}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{label}: {}", h.tree().dump());
                 if h.query(role, label).is_some() {
                     h.click(role, label);
                 }

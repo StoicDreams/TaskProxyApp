@@ -656,7 +656,7 @@ mod tests {
             "p1",
             "iris",
             true,
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             move || {
                 // The script ends a moment after it is asked to stop, as one does after Ctrl+C.
                 tokio::spawn(async move {

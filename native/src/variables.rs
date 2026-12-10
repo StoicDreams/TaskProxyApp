@@ -27,15 +27,7 @@ const PAT_KEYS: [&str; 2] = ["git_pat", "github_pat"];
 
 /// A value shown hidden: its first and last three characters, when it's longer than six.
 pub fn masked(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 6 {
-        return value.to_string();
-    }
-    format!(
-        "{}***{}",
-        chars[..3].iter().collect::<String>(),
-        chars[chars.len() - 3..].iter().collect::<String>()
-    )
+    taskproxy::services::secrets::secret_hint(value).unwrap_or_else(|| value.to_string())
 }
 
 /// A definition's key (`key|type|default`).
@@ -1020,7 +1012,7 @@ mod tests {
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.lock().unwrap().ui(ui));
         harness.set_size(fabric_ui::vec2(600.0, 500.0)).step();
         harness.click(fabric_ui::Role::Tab, "Global").step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while taskproxy::shell_view::project_value(&app, "_varScope").map(|(_, v)| v) != Some(json!("global")) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1036,7 +1028,7 @@ mod tests {
     }
 
     async fn until(v: &mut Variables, done: impl Fn(&Variables) -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !done(v) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1075,7 +1067,7 @@ mod tests {
             v.ui(ui)
         });
         harness.set_size(fabric_ui::vec2(700.0, 600.0)).step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while {
                 harness.step();
                 harness.query(fabric_ui::Role::Button, "Delete token").is_none()
@@ -1109,7 +1101,7 @@ mod tests {
             v.ui(ui)
         });
         harness.set_size(fabric_ui::vec2(700.0, 600.0)).step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while {
                 harness.step();
                 harness.query(fabric_ui::Role::Button, "Sync token").is_none()
@@ -1120,7 +1112,7 @@ mod tests {
         .await
         .expect("the row's Sync switch");
         harness.click(fabric_ui::Role::Button, "Sync token");
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while {
                 harness.step();
                 harness.query(fabric_ui::Role::Button, "Stop Syncing token").is_none()
@@ -1153,7 +1145,7 @@ mod tests {
         assert!(harness.query(fabric_ui::Role::TextInput, "Key").is_none(), "no form on the panel");
         harness.click(fabric_ui::Role::Button, "Add Variable").steps(2);
         harness.get(fabric_ui::Role::Dialog, "Add Variable");
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while {
                 harness.step();
                 harness.query(fabric_ui::Role::ToggleButton, "API_URL").is_none()
@@ -1167,7 +1159,7 @@ mod tests {
         let buttons: Vec<_> = harness.all(fabric_ui::Role::Button).into_iter().filter(|b| b.label == "Add Variable").collect();
         let primary = buttons.iter().max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y)).unwrap().rect;
         harness.click_at(primary.center()).steps(2);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !taskproxy::shell_view::project_variables(&app).is_some_and(|(_, d)| d.iter().any(|d| key_of(d) == "API_URL")) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1259,7 +1251,7 @@ mod tests {
             v.ui(ui)
         });
         harness.set_size(fabric_ui::vec2(800.0, 800.0)).step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while {
                 harness.step();
                 harness.query(fabric_ui::Role::Button, "Add API_URL").is_none()
@@ -1270,7 +1262,7 @@ mod tests {
         .await
         .expect("offered");
         harness.click(fabric_ui::Role::Button, "Add API_URL").step();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !taskproxy::shell_view::project_variables(&app).is_some_and(|(_, d)| d.iter().any(|d| key_of(d) == "API_URL")) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

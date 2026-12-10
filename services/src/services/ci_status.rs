@@ -580,6 +580,19 @@ pub(crate) async fn get_git_repo_ci_status(
         }
         PathBuf::from(&current.path)
     };
+    repos_ci_status(app_handle, root, None).await
+}
+
+/// The CI result for each repo in the project at `root`, by repo, with the open project's token (`other` None) or,
+/// for a saved project not open, its saved values' (`other`), else the global one. Repos with no result are left out.
+pub(crate) async fn repos_ci_status(
+    app_handle: AppCtx,
+    root: PathBuf,
+    other: Option<Arc<HashMap<String, Value>>>,
+) -> Result<HashMap<String, CiStatus>, String> {
+    if let Some(shown) = app_handle.try_state::<CiShown>().and_then(|s| s.0.lock().ok().and_then(|s| s.clone())) {
+        return Ok(shown.into_iter().filter_map(|(key, status)| key.strip_prefix("repo:").map(|repo| (repo.to_string(), status))).collect());
+    }
     let repos = {
         let root = root.clone();
         task::spawn_blocking(move || find_git_repos(&root))
@@ -589,7 +602,7 @@ pub(crate) async fn get_git_repo_ci_status(
     let mut checks = tokio::task::JoinSet::new();
     let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     for repo in repos {
-        let token = credentials_for(app_handle.clone(), None);
+        let token = credentials_for(app_handle.clone(), other.clone());
         let (root, limit) = (root.clone(), limit.clone());
         let os = crate::os::of(&app_handle);
         checks.spawn(async move {

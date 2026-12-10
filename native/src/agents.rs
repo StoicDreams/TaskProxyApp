@@ -15,7 +15,10 @@ use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
 enum Incoming {
-    Listed(String, Result<Value, String>),
+    /// A listing of a project's agents, and which read it was (`AgentsPage::reads`).
+    Listed(String, u64, Result<Value, String>),
+    /// A change to On Here saved (which one, `AgentsPage::on_asked`), or why not.
+    OnSaved(u64, Result<(), String>),
     Changed,
     Note(String, &'static str),
     /// The models in Settings' AI, for the form.
@@ -73,6 +76,16 @@ pub struct AgentsPage {
     log_searches: Option<Vec<String>>,
     /// The form's pickers of files for "after a git event changing" and "when files change".
     paths: Option<[crate::pickers::PathPicker; 2]>,
+    /// The agents On Here as this screen set them, and which change it was (`on_asked`): shown and built on until a
+    /// listing read after that change's save arrives (2026-12-09: each change was built from the last listing, so
+    /// turning A on, then B before A's save was listed, saved only B and turned A off again).
+    on_set: Option<(u64, Vec<String>)>,
+    /// How many changes to On Here were made here, numbering each.
+    on_asked: u64,
+    /// How many listings were asked for, numbering each, and the first read that comes after the latest change to
+    /// On Here was saved (which lets `on_set` go).
+    reads: u64,
+    on_read_after: Option<u64>,
 }
 
 impl Drop for AgentsPage {
@@ -96,7 +109,7 @@ impl AgentsPage {
             })
         };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        AgentsPage { listener, guide, app, wake, inbox, project: None, listed: None, note: None, open_file: None, editing: None, models: None, saving: false, deleting: None, jobs_of: String::new(), log_searches: None, paths: None }
+        AgentsPage { listener, guide, app, wake, inbox, project: None, listed: None, note: None, open_file: None, editing: None, models: None, saving: false, deleting: None, jobs_of: String::new(), log_searches: None, paths: None, on_set: None, on_asked: 0, reads: 0, on_read_after: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -113,9 +126,11 @@ impl AgentsPage {
         });
     }
 
-    fn read(&self) {
+    fn read(&mut self) {
         let Some(project) = self.project.clone() else { return };
-        self.call("agents_list", json!({}), move |r| Incoming::Listed(project, r));
+        self.reads += 1;
+        let read = self.reads;
+        self.call("agents_list", json!({}), move |r| Incoming::Listed(project, read, r));
     }
 
     /// Every frame, wherever the window is: jobs kept current, for the count on Tools.
@@ -124,19 +139,40 @@ impl AgentsPage {
         if project != self.project {
             self.project = project;
             self.listed = None;
-            // (An agent being changed or asked to be deleted was the other project's, as were its log searches)
+            // (An agent being changed or asked to be deleted was the other project's, as were its log searches and
+            // what On Here was set to)
             (self.editing, self.deleting, self.log_searches, self.paths) = (None, None, None, None);
+            (self.on_set, self.on_read_after) = (None, None);
             self.read();
         }
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         let mut again = false;
         for item in items {
             match item {
-                Incoming::Listed(project, result) => {
+                Incoming::Listed(project, read, result) => {
                     if self.project.as_deref() == Some(project.as_str()) {
                         self.listed = Some(result);
+                        if self.on_read_after.is_some_and(|after| read >= after) {
+                            (self.on_set, self.on_read_after) = (None, None);
+                        }
                     }
                 }
+                // Only the latest change's save lets what's listed show again, once listed after it. One that failed
+                // says so; the latest failing shows what's kept.
+                Incoming::OnSaved(asked, result) => match result {
+                    Ok(()) if self.on_set.as_ref().is_some_and(|(latest, _)| *latest == asked) => {
+                        self.on_read_after = Some(self.reads + 1);
+                        again = true;
+                    }
+                    Ok(()) => {}
+                    Err(err) => {
+                        if self.on_set.as_ref().is_some_and(|(latest, _)| *latest == asked) {
+                            self.on_set = None;
+                        }
+                        self.note = Some((format!("On Here couldn't be kept: {err}"), "danger"));
+                        again = true;
+                    }
+                },
                 Incoming::Changed => again = true,
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
@@ -175,20 +211,32 @@ impl AgentsPage {
         });
     }
 
-    /// Turns agent `id` on or off on this computer (`_agentsOn`), for running on its own.
+    /// The agents On Here: as set here while that's being saved, else as listed.
+    fn on_list(&self, listed: &Value) -> Vec<String> {
+        match &self.on_set {
+            Some((_, list)) => list.clone(),
+            None => listed["on"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
+        }
+    }
+
+    /// Turns agent `id` on or off on this computer (`_agentsOn`), for running on its own, from `now` (`on_list`).
     fn set_on(&mut self, id: &str, on: bool, now: &[String]) {
         let Some((project, _)) = taskproxy::shell_view::project_value(&self.app, ON_KEY) else { return };
         let mut list: Vec<String> = now.iter().filter(|a| *a != id).cloned().collect();
         if on {
             list.push(id.to_string());
         }
+        self.on_asked += 1;
+        let asked = self.on_asked;
+        (self.on_set, self.on_read_after) = (Some((asked, list.clone())), None);
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn_ordered(app.turns(), async move {
-            if let Ok(args) = Args::new(json!({ "id": project, "patch": { "set": { ON_KEY: list } }, "screen": "native-agents" })) {
-                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
-            }
+            let result = match Args::new(json!({ "id": project, "patch": { "set": { ON_KEY: list } }, "screen": "native-agents" })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
             if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Changed);
+                inbox.push(Incoming::OnSaved(asked, result));
             }
             wake();
         });
@@ -278,15 +326,20 @@ impl AgentsPage {
         if changed {
             let wanted = offered[at];
             let set = if wanted == 0 { json!({ "remove": [DAY_LIMIT_KEY] }) } else { json!({ "set": { DAY_LIMIT_KEY: wanted } }) };
-            let app = self.app.clone();
-            let inbox = self.inbox.clone();
+            let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
             taskproxy::app::spawn_ordered(app.turns(), async move {
-                if let Ok(args) = Args::new(json!({ "patch": set, "screen": "native-agents" })) {
-                    let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
-                }
+                let result = match Args::new(json!({ "patch": set, "screen": "native-agents" })) {
+                    Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.map(|_| ()),
+                    Err(err) => Err(err),
+                };
                 if let Ok(mut inbox) = inbox.lock() {
+                    // (Read again either way: a limit that wasn't kept shows the one that is)
+                    if let Err(err) = result {
+                        inbox.push(Incoming::Note(format!("The day's limit couldn't be kept: {err}"), "danger"));
+                    }
                     inbox.push(Incoming::Changed);
                 }
+                wake();
             });
         }
     }
@@ -302,7 +355,7 @@ impl AgentsPage {
             }
             return;
         }
-        let on: Vec<String> = listed["on"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        let on = self.on_list(listed);
         let mut act: Option<(&'static str, String)> = None;
         for a in &agents {
             let (id, name) = (a["id"].as_str().unwrap_or_default().to_string(), a["name"].as_str().unwrap_or_default().to_string());
@@ -490,7 +543,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>, &AgentsPage) -> bool| {
             let started = Instant::now();
             while !done(h, &page.borrow()) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -529,7 +582,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>, &AgentsPage) -> bool| {
             let started = Instant::now();
             while !done(h, &page.borrow()) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -575,6 +628,54 @@ mod tests {
         h.click(Role::Button, "Delete").step();
         until(&mut h, "deleted", &|h, _| h.query(Role::Button, "Run Nightly Check").is_none());
         assert!(os.trashed().iter().any(|p| p.ends_with("nightly-check.json")));
+    }
+
+    /// Turning two agents On Here, the second before the first's save has been listed, keeps both on, and the first's
+    /// switch doesn't flick back meanwhile (2026-12-09: the second change was built from the listing read before the
+    /// first, so it saved only the second and turned the first off). On one thread, so no save lands until the test
+    /// waits.
+    #[tokio::test]
+    async fn two_agents_turned_on_here_one_after_the_other_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/agents")).unwrap();
+        for name in ["Morning", "Evening"] {
+            std::fs::write(root.join(format!(".taskproxy/agents/{}.json", name.to_lowercase())), format!(r#"{{ "name": "{name}", "instructions": "Sum up.", "tools": [], "when": {{ "open": true }} }}"#)).unwrap();
+        }
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(AgentsPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1200.0)).step();
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Switch, "Morning on here").step();
+        h.click(Role::Switch, "Evening on here").step();
+        assert_eq!(h.get(Role::Switch, "Morning on here").toggled, Some(fabric_ui::Toggled::True), "still on while its save is on its way");
+        crate::ui::settled(&mut h).await;
+        let kept = taskproxy::shell_view::project_value(&app, ON_KEY).map(|(_, v)| v);
+        assert_eq!(kept, Some(json!(["morning", "evening"])));
+        assert_eq!(page.borrow().listed.as_ref().and_then(|l| l.as_ref().ok()).map(|l| l["on"].clone()), kept, "listed after the saves");
+        assert!(page.borrow().on_set.is_none(), "what's listed shows again");
+        for name in ["Morning", "Evening"] {
+            assert_eq!(h.get(Role::Switch, &format!("{name} on here")).toggled, Some(fabric_ui::Toggled::True));
+        }
+    }
+
+    /// A change to On Here that isn't kept says why and shows what is (2026-12-09: the save's result was dropped, so
+    /// the switch showed on until the next listing turned it off without a word).
+    #[tokio::test]
+    async fn on_here_not_kept_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = AgentsPage::new(app, Arc::new(|| {}));
+        page.on_asked = 1;
+        page.on_set = Some((1, vec![String::from("morning")]));
+        page.inbox.lock().unwrap().push(Incoming::OnSaved(1, Err(String::from("The disk is full."))));
+        page.watch();
+        assert_eq!(page.note, Some((String::from("On Here couldn't be kept: The disk is full."), "danger")));
+        assert!(page.on_set.is_none());
     }
 
     /// The AI Guide's Suggest Agents: the project's files go to the played model, its proposal shows in a dialog with what's

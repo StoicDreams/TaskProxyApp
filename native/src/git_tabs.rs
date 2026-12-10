@@ -117,15 +117,7 @@ pub fn in_repo(repo: &str, path: &str) -> Option<String> {
 
 /// A token shown hidden: its first and last three characters.
 pub fn masked(token: &str) -> String {
-    let chars: Vec<char> = token.chars().collect();
-    if chars.len() <= 6 {
-        return "*".repeat(chars.len());
-    }
-    format!(
-        "{}***{}",
-        chars[..3].iter().collect::<String>(),
-        chars[chars.len() - 3..].iter().collect::<String>()
-    )
+    taskproxy::services::secrets::secret_hint(token).unwrap_or_else(|| "*".repeat(token.chars().count()))
 }
 
 /// A server's name as tokens are kept by (`patHost`): lower case, with no scheme, path or trailing dot.

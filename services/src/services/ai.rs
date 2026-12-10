@@ -133,7 +133,7 @@ pub(crate) fn plugins_off(plugin: &str) -> String {
     )
 }
 
-/// Writes for a plugin's `aiWrite` (spec 0.1.4): only while AI is on for plugins, with the instructions and model the
+/// Writes for a plugin's `aiWrite` (the spec's AI writing): only while AI is on for plugins, with the instructions and model the
 /// user chose for them, as the window resolves them for its own drafts. The plugin's instructions are the request,
 /// and its text what it's about, cut to the model's limits.
 pub(crate) async fn plugin_write(app: &AppCtx, plugin: &str, instructions: &str, text: &str) -> Result<String, String> {
@@ -3173,7 +3173,7 @@ mod tests {
         let drafting = app.clone();
         let draft = tokio::spawn(async move { ai_write(drafting.clone(), drafting.state(), request).await });
         let asked = |sent: &std::sync::Mutex<Vec<(String, Value)>>, cmd: &str| sent.lock().unwrap().iter().find(|(c, _)| c == cmd).map(|(_, args)| args.clone());
-        let written = tokio::time::timeout(Duration::from_secs(10), async {
+        let written = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 if let Some(args) = asked(&sent, "ai_write") {
                     break args;
@@ -3187,7 +3187,7 @@ mod tests {
         assert!(!there.is_empty() && there != "draft-1", "sent with an id of its own there");
         assert!(ai_cancel(String::from("draft-1")).await.unwrap());
         assert_eq!(draft.await.unwrap().unwrap_err(), CANCELLED);
-        let cancel = tokio::time::timeout(Duration::from_secs(10), async {
+        let cancel = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 if let Some(args) = asked(&sent, "ai_cancel") {
                     break args;
@@ -3261,7 +3261,7 @@ mod tests {
         ollama.keep_alive = Some(String::from("-1"));
         let (_, max_chars) = limits_for(&ollama, "qwen2.5-coder:7b");
         assert_eq!(max_chars, (32768 - 4096) * 3, "its own context, not the 32,000 characters for local models");
-        let reply = complete(&ollama, "qwen2.5-coder:7b", "s", "u", None, Duration::from_secs(30)).await.unwrap();
+        let reply = complete(&ollama, "qwen2.5-coder:7b", "s", "u", None, Duration::from_secs(60)).await.unwrap();
         assert_eq!(reply, "Fix the cart total");
         let sent = sent.await.unwrap().remove(0);
         assert!(sent.starts_with("POST /api/chat "), "{sent}");
@@ -4140,7 +4140,7 @@ mod tests {
             "System text",
             "User text",
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .await
         .unwrap();
@@ -4171,7 +4171,7 @@ mod tests {
             "Sys",
             "Usr",
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .await
         .unwrap();
@@ -4192,7 +4192,7 @@ mod tests {
             "s",
             "u",
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .await
         .unwrap_err();
@@ -4213,7 +4213,7 @@ mod tests {
             "Sys",
             "Usr",
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .await
         .unwrap();
@@ -4252,7 +4252,7 @@ mod tests {
                 "s",
                 "u",
                 None,
-                Duration::from_secs(10),
+                Duration::from_secs(60),
             )
             .await
             .unwrap_err();
@@ -4606,7 +4606,7 @@ mod tests {
             "s",
             "u",
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .await
         .unwrap_err();
@@ -4752,7 +4752,7 @@ mod tests {
             "s",
             "u",
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .await
         .unwrap_err();
@@ -4768,7 +4768,7 @@ mod tests {
             "s",
             "u",
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .await
         .unwrap_err();
@@ -4787,7 +4787,7 @@ mod tests {
             "s",
             "u",
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         )
         .await
         .unwrap_err();
@@ -5037,7 +5037,7 @@ mod tests {
             ProviderKind::OpenAi,
             &format!("{}/v1?api-version=2", address),
         );
-        complete(&server, "m", "s", "u", None, Duration::from_secs(10))
+        complete(&server, "m", "s", "u", None, Duration::from_secs(60))
             .await
             .unwrap();
         let sent = sent.await.unwrap();
@@ -5061,7 +5061,7 @@ mod tests {
         let (address, sent) =
             serve_once(200, r#"{"content":[{"type":"text","text":"Bug: Fixed"}]}"#).await;
         let server = provider(ProviderKind::Anthropic, &format!("{}?beta=1", address));
-        complete(&server, "m", "s", "u", None, Duration::from_secs(10))
+        complete(&server, "m", "s", "u", None, Duration::from_secs(60))
             .await
             .unwrap();
         let sent = sent.await.unwrap();

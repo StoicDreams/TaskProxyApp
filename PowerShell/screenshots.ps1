@@ -15,7 +15,8 @@ this out.
 Write the videos under this folder instead.
 
 .PARAMETER Only
-Record only the loop or video with this name (such as dependencies, or jira/issue), leaving the rest as they are.
+Record only the loop or video with this name (such as dependencies, or jira/issue), leaving the rest as they are. A
+name given empty, or one no loop or video has, records nothing and fails.
 #>
 [CmdletBinding()]
 param(
@@ -23,6 +24,9 @@ param(
     [string]$Only
 )
 $ErrorActionPreference = 'Stop'
+if ($PSBoundParameters.ContainsKey('Only') -and [string]::IsNullOrWhiteSpace($Only)) {
+    throw '-Only needs the name of a loop or video. Leave it out to record them all.'
+}
 
 $root = Split-Path $PSScriptRoot -Parent
 
@@ -46,7 +50,7 @@ try {
     $recorder = Join-Path $root 'target/debug/taskproxy-native'
     if ($IsWindows) { $recorder += '.exe' }
     $recordArgs = @('--record', (Join-Path $out 'video/loops'), '--videos', (Join-Path $out 'video'))
-    if ($Only) { $recordArgs += @('--only', $Only) }
+    if ($PSBoundParameters.ContainsKey('Only')) { $recordArgs += @('--only', $Only.Trim()) }
     & $recorder @recordArgs
     if ($LASTEXITCODE) { throw "Recording the loops and videos failed with exit code $LASTEXITCODE." }
     Write-Host "Videos updated in $out. Commit them in the website's repo." -ForegroundColor Green

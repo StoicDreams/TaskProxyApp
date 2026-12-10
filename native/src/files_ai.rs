@@ -38,7 +38,7 @@ pub struct AiState {
     /// The project is being asked to be trusted, for a provider that runs in its folder.
     pub trust: bool,
     /// Write once the project is trusted.
-    after_trust: bool,
+    pub(super) after_trust: bool,
     /// Instructions for AI, for the file's integration.
     pub instructions: crate::ai_instructions::Instructions,
     /// A problem's Fix with AI: written once its file is open and shown, `(path, what's asked)`.

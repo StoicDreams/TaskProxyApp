@@ -436,13 +436,22 @@ fn web_view_problem() -> Checked {
         return known.clone().map_or(Checked::Fine, Checked::Problem);
     }
     CHECK_STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name(String::from("web view check")).spawn(|| {
-            // (A check that fails to finish says nothing is wrong: the web view is made as before)
-            let found = std::panic::catch_unwind(crate::webkit_check::webkit_problem).unwrap_or(None);
-            let _ = WEB_VIEW_PROBLEM.set(found);
-        });
+        start_check(&WEB_VIEW_PROBLEM, |check| std::thread::Builder::new().name(String::from("web view check")).spawn(check).map(drop));
     });
     Checked::Pending
+}
+
+/// Starts the check on a thread `spawn` makes, its answer kept in `known`. A check that fails to finish, or to
+/// start, says nothing is wrong: the web view is made as before (2026-12-09: a thread that couldn't start left
+/// "Starting the web view…" shown for good).
+fn start_check(known: &'static std::sync::OnceLock<Option<String>>, spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>) {
+    let check = Box::new(move || {
+        let found = std::panic::catch_unwind(crate::webkit_check::webkit_problem).unwrap_or(None);
+        let _ = known.set(found);
+    });
+    if spawn(check).is_err() {
+        let _ = known.set(None);
+    }
 }
 
 /// `text` where a web view would go, in `rect`.
@@ -455,6 +464,15 @@ fn note(ui: &mut Ui, rect: Rect, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When no thread can start for the check, it counts as found nothing wrong, rather than leaving the web view
+    /// starting for good.
+    #[test]
+    fn a_check_that_cannot_start_lets_the_web_view_be_made() {
+        static KNOWN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        start_check(&KNOWN, |_| Err(std::io::Error::other("no threads left")));
+        assert_eq!(KNOWN.get(), Some(&None));
+    }
 
     #[test]
     fn an_html_preview_loads_nothing_from_elsewhere() {

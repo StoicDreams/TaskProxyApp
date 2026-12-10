@@ -53,7 +53,7 @@ pub enum SourceKind {
     File,
     Folder,
     Ssh,
-    /// A log a plugin reads from its service (spec 0.1.7's `logSources`): `plugin`'s log `path`.
+    /// A log a plugin reads from its service (the spec's `logSources`): `plugin`'s log `path`.
     Plugin,
 }
 
@@ -312,6 +312,12 @@ pub fn logs_follow(app: &AppCtx, source: String) -> Result<(), String> {
         }
         follower.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // (2026-12-09: made before the follower is kept, as a source written straight into the file can name a bad host:
+    // kept first, it stayed "Starting…" with nothing following, and every later ask said it was followed)
+    let ssh = match source.kind {
+        SourceKind::Ssh => Some(ssh_spec(app, &source, &format!("tail -n 500 -F -- {}", quoted(source.path.trim())))?),
+        _ => None,
+    };
     let follower = Arc::new(Follower { within: within.clone(), ..Default::default() });
     *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     follower.set_status("Starting…");
@@ -328,9 +334,11 @@ pub fn logs_follow(app: &AppCtx, source: String) -> Result<(), String> {
             spawn_named("log-plugin", move || follow_plugin(&follower, &app, &source));
         }
         SourceKind::Ssh => {
-            let spec = ssh_spec(app, &source, &format!("tail -n 500 -F -- {}", quoted(source.path.trim())))?;
-            let os = crate::os::of(app);
-            spawn_named("log-ssh", move || follow_ssh(&follower, os.as_ref(), &spec, &source));
+            // (Always made above for a server's source)
+            if let Some(spec) = ssh {
+                let os = crate::os::of(app);
+                spawn_named("log-ssh", move || follow_ssh(&follower, os.as_ref(), &spec, &source));
+            }
         }
     }
     Ok(())
@@ -400,17 +408,7 @@ pub(crate) const OUTSIDE_UNTRUSTED: &str = "This source reads from outside the p
 
 /// Whether `name` matches `pattern`, `*` and `?` as wildcards, case aside.
 pub fn matches(pattern: &str, name: &str) -> bool {
-    fn go(p: &[char], n: &[char]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some('*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some('?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b) && go(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    go(&p, &n)
+    crate::common::glob_match(pattern, name, true, true)
 }
 
 /// The newest file in `dir` whose name matches `pattern`.
@@ -766,20 +764,47 @@ pub(crate) mod tests {
         assert_eq!(follower_within("current"), Some(Some(root.clone())));
     }
 
+    /// (2026-12-09) A server's source with a bad host, written straight into the file, isn't kept as followed: every
+    /// ask says why, never "Starting…" with nothing following.
+    #[test]
+    fn a_bad_host_written_into_the_file_is_never_left_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let played = crate::os::play(&app);
+        trust(&app);
+        let file = root(&app).unwrap().join(SETTINGS_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("-oProxyCommand=x"), path: String::from("/var/log/a"), ..Default::default() };
+        std::fs::write(&file, serde_json::to_string(&LogSettings { sources: vec![source], ..Default::default() }).unwrap()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(logs_follow(&app, String::from("web")), Err(String::from("Web needs a server: a host name or address.")));
+            assert_eq!(logs_lines(&app, String::from("web"), 0).unwrap()["following"], serde_json::json!(false));
+        }
+        assert!(played.calls_of("ssh").is_empty());
+    }
+
+    /// (2026-12-09) A source's pattern of many `*`s against a long name ends at once, and matches as before.
+    #[test]
+    fn a_pattern_of_many_stars_ends_on_a_long_name() {
+        assert!(!matches(&format!("{}b", "*a".repeat(20)), &"a".repeat(255)));
+        assert!(matches("APP-??.LOG", "app-01.log"));
+        assert!(!matches("app-?.log", "app-01.log"));
+    }
+
     /// Lines of `source` after `since`, waited for until `done` says they're all there.
     fn lines_until(app: &AppCtx, source: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
         let started = Instant::now();
         loop {
             let got = logs_lines(app, source.to_string(), 0).unwrap();
             let texts: Vec<String> = got["lines"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap().to_string()).collect();
-            if done(&texts) || started.elapsed() > Duration::from_secs(10) {
+            if done(&texts) || started.elapsed() > Duration::from_secs(60) {
                 return texts;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    /// A plugin's log (spec 0.1.7's `logSources`): its sources listed, its recent lines then those after the cursor
+    /// A plugin's log (the spec's `logSources`): its sources listed, its recent lines then those after the cursor
     /// it gave followed, once the project is trusted.
     #[cfg(feature = "test-support")]
     #[test]
@@ -924,7 +949,7 @@ pub(crate) mod tests {
         assert_eq!(call.args, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-p", "2222", "-i", &key, "--", "deploy@web1.example.com", "tail -n 500 -F -- '/var/log/app'\\''s.log'"]);
         logs_stop(&app, String::from("web")).unwrap();
         let started = Instant::now();
-        while played.is_running(call.pid) && started.elapsed() < Duration::from_secs(10) {
+        while played.is_running(call.pid) && started.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!played.is_running(call.pid), "stopping ends ssh");

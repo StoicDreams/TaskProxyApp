@@ -18,7 +18,8 @@ use fabric_ui::widgets::{Dialog, SplitOptions, SplitPane};
 use fabric_ui::{Response, Role, Ui};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use taskproxy::app::AppCtx;
+use std::sync::{Arc, Mutex, Weak};
+use taskproxy::app::{AppCtx, OrderedTurns};
 
 /// The space above a section, and between a screen's header and what follows.
 pub const SECTION_GAP: f32 = 12.0;
@@ -293,17 +294,53 @@ impl<'a> DialogForm<'a> {
 }
 
 /// Opens a web or mail link clicked in drawn markdown (a description, a preview) in the browser; anything else is left.
-pub fn open_link(app: &AppCtx, url: &str) {
+/// `failed` is given why it couldn't be opened, for the screen to say by the link (2026-12-09: the failure was
+/// dropped, and the link did nothing without a word).
+pub fn open_link(app: &AppCtx, url: &str, failed: impl FnOnce(String) + Send + 'static) {
     if !["https://", "http://", "mailto:"].iter().any(|s| url.starts_with(s)) {
         return;
     }
     let (app, args) = (app.clone(), json!({ "url": url }));
     drop(taskproxy::app::spawn(async move {
-        if let Ok(args) = taskproxy::commands::Args::new(args) {
-            let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "open_url", args).await;
+        let opened = match taskproxy::commands::Args::new(args) {
+            Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "open_url", args).await.map(|_| ()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = opened {
+            failed(err);
         }
     }));
 }
+
+/// Failures of saves started where nothing waits for their answer, kept per app (by its turns, `AppCtx::turns`, each
+/// app's own) until a screen of that app takes them to say.
+pub struct AppFailures(Mutex<Vec<(Weak<OrderedTurns>, String)>>);
+
+impl AppFailures {
+    pub const fn new() -> Self {
+        AppFailures(Mutex::new(Vec::new()))
+    }
+
+    /// Keeps why one of `app`'s saves failed, letting go of those of apps that have ended.
+    pub fn push(&self, app: &AppCtx, err: String) {
+        if let Ok(mut failed) = self.0.lock() {
+            failed.retain(|(turns, _)| turns.strong_count() > 0);
+            failed.push((Arc::downgrade(&app.turns()), err));
+        }
+    }
+
+    /// Why `app`'s saves failed since last asked.
+    pub fn take(&self, app: &AppCtx) -> Vec<String> {
+        let turns = app.turns();
+        let Ok(mut failed) = self.0.lock() else { return Vec::new() };
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *failed).into_iter().partition(|(t, _)| std::ptr::eq(t.as_ptr(), Arc::as_ptr(&turns)));
+        *failed = rest;
+        mine.into_iter().map(|(_, err)| err).collect()
+    }
+}
+
+/// Markdown views chosen that couldn't be kept (`set_markdown_view`), said by the View switch.
+static VIEW_FAILED: AppFailures = AppFailures::new();
 
 /// The app data key the markdown editors' view is kept in: "both", "markdown" or "preview".
 pub const MARKDOWN_VIEW_KEY: &str = "app-markdown-view";
@@ -350,6 +387,8 @@ struct KnownView {
     read: Value,
     view: MarkdownView,
     sent: Vec<&'static str>,
+    /// Why the view chosen couldn't be kept, said by the View switch until closed.
+    failed: Option<String>,
 }
 
 thread_local! {
@@ -363,7 +402,7 @@ pub fn markdown_view(app: &AppCtx) -> MarkdownView {
     let kept = taskproxy::shell_view::app_value(app, MARKDOWN_VIEW_KEY);
     VIEW.with(|v| {
         let mut v = v.borrow_mut();
-        let known = v.get_or_insert_with(|| KnownView { read: kept.clone(), view: MarkdownView::read(&kept), sent: Vec::new() });
+        let known = v.get_or_insert_with(|| KnownView { read: kept.clone(), view: MarkdownView::read(&kept), sent: Vec::new(), failed: None });
         if known.read != kept {
             match known.sent.iter().position(|s| kept.as_str() == Some(*s)) {
                 // One of ours landed: those sent before it have too
@@ -394,10 +433,37 @@ pub fn set_markdown_view(app: &AppCtx, view: MarkdownView) {
     let args = json!({ "patch": { "set": { MARKDOWN_VIEW_KEY: view.kept() } }, "screen": "native-markdown" });
     let app = app.clone();
     taskproxy::app::spawn_ordered(app.turns(), async move {
-        if let Ok(args) = taskproxy::commands::Args::new(args) {
-            let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
+        let kept = match taskproxy::commands::Args::new(args) {
+            Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.map(|_| ()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = kept {
+            VIEW_FAILED.push(&app, err);
         }
     });
+}
+
+/// Says, by the View switch, why the view chosen couldn't be kept (2026-12-09: the failure was dropped, and the view
+/// came back as it was after a restart), until closed.
+fn view_failed_ui(ui: &mut Ui, app: &AppCtx) {
+    let taken = VIEW_FAILED.take(app).pop();
+    let failed = VIEW.with(|v| {
+        let mut v = v.borrow_mut();
+        let known = v.as_mut()?;
+        if taken.is_some() {
+            known.failed = taken;
+        }
+        known.failed.clone()
+    });
+    if let Some(err) = failed
+        && crate::widgets::alert(ui, &format!("The view chosen couldn't be kept: {err}"), "warning", true)
+    {
+        VIEW.with(|v| {
+            if let Some(known) = v.borrow_mut().as_mut() {
+                known.failed = None;
+            }
+        });
+    }
 }
 
 /// Forgets the view chosen on this thread (a test starting as the app does).
@@ -469,6 +535,7 @@ pub fn markdown_editor_with(ui: &mut Ui, app: &AppCtx, id: impl std::hash::Hash,
             view = MarkdownView::of(at);
             set_markdown_view(app, view);
         }
+        view_failed_ui(ui, app);
         let t = ui.theme().clone();
         let line = ui.ctx().fonts.line_height(fabric_ui::FontId::DEFAULT, t.text_size);
         let height = (line * options.rows.max(1) as f32 + t.button_padding.y * 2.0).ceil();
@@ -520,7 +587,6 @@ mod tests {
     use super::*;
     use fabric_ui::{Harness, vec2};
     use std::rc::Rc;
-    use std::time::{Duration, Instant};
 
     fn app() -> (AppCtx, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -547,8 +613,8 @@ mod tests {
         assert!(new.max.x <= 200.0 + 0.5, "in sight");
     }
 
-    /// A dialog is only as tall as its fields need: a field or two leave the buttons right under them, not at the
-    /// window's bottom (2026-12-08: Edit Item's two fields filled the window).
+    /// A dialog is only as tall as its fields need: a field or two leave the buttons under them however tall the
+    /// window, not at the window's bottom (2026-12-08: Edit Item's two fields filled the window).
     #[test]
     fn a_dialog_with_few_fields_is_only_as_tall_as_they_need() {
         let mut h = Harness::new(|ui| {
@@ -558,10 +624,16 @@ mod tests {
                 crate::widgets::text_field(ui, "Name", &mut name, "Name", false);
             });
         });
-        h.set_size(vec2(900.0, 1400.0)).steps(2);
-        h.pass_time(1.0).steps(3);
-        let (field, save) = (h.get(Role::TextInput, "Name").rect, h.get(Role::Button, "Save Short").rect);
-        assert!(save.min.y - field.max.y < 120.0, "the buttons right under the fields: {field:?} {save:?}");
+        // (The buttons as far under the field in a window twice as tall as in one that just holds the dialog)
+        let below = |h: &mut Harness<'_>, height: f32| {
+            h.set_size(vec2(900.0, height)).steps(2);
+            h.pass_time(1.0).steps(3);
+            let (field, save) = (h.get(Role::TextInput, "Name").rect, h.get(Role::Button, "Save Short").rect);
+            assert!(save.min.y > field.max.y && save.max.y <= height, "under the field, in the window: {field:?} {save:?}");
+            save.min.y - field.max.y
+        };
+        let short = below(&mut h, 700.0);
+        assert_eq!(below(&mut h, 1400.0), short, "no taller in a taller window");
     }
 
     /// Its Cancel (here Close) closes it for a caller that looks only at whether it's still open, as its close button
@@ -716,6 +788,28 @@ mod tests {
         assert_eq!(markdown_view(&app), MarkdownView::Both, "a change from elsewhere is followed");
     }
 
+    /// A view chosen that couldn't be kept is said by the View switch until closed, and a failure of another app's
+    /// isn't said here.
+    #[test]
+    fn a_view_not_kept_is_said_by_the_switch() {
+        let (app, _dir) = app();
+        let (other, _other_dir) = self::app();
+        forget_markdown_view();
+        let mut text = String::from("Notes");
+        let a = app.clone();
+        let mut h = Harness::new(move |ui| {
+            markdown_editor(ui, &a, "notes", &mut text, MarkdownEditor::new("Notes", 4));
+        });
+        h.set_size(vec2(1000.0, 600.0)).step();
+        VIEW_FAILED.push(&other, String::from("Another app's."));
+        h.step();
+        assert!(h.query(Role::Label, "The view chosen couldn't be kept: Another app's.").is_none());
+        VIEW_FAILED.push(&app, String::from("The disk is full."));
+        h.step();
+        h.get_label("The view chosen couldn't be kept: The disk is full.");
+        assert_eq!(VIEW_FAILED.take(&other), vec![String::from("Another app's.")]);
+    }
+
     /// Narrower than both need, the markdown shows first, its strip showing the preview.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_narrow_markdown_editor_shows_the_markdown_first() {
@@ -759,11 +853,8 @@ mod tests {
         // Its strip shows the markdown alone, kept as the view
         h.click(Role::Button, "Markdown").steps(2);
         assert!(h.query(field(), "Notes").is_some() && h.query(Role::Heading, "Hello").is_none());
-        let started = Instant::now();
-        while taskproxy::shell_view::app_value(&app, MARKDOWN_VIEW_KEY) != json!("markdown") {
-            assert!(started.elapsed() < Duration::from_secs(10), "kept: {:?}", taskproxy::shell_view::app_value(&app, MARKDOWN_VIEW_KEY));
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        crate::ui::settle(&mut h);
+        assert_eq!(taskproxy::shell_view::app_value(&app, MARKDOWN_VIEW_KEY), json!("markdown"), "kept");
         // Another editor, as after a restart, shows the same
         forget_markdown_view();
         let mut other = String::from("# Other");

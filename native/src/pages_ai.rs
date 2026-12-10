@@ -6,7 +6,7 @@
 use super::{Incoming, Pages, kind_of, segment_of};
 use crate::ai::{AiModel, models_of};
 use fabric_ui::Ui;
-use serde_json::{Value, json};
+use serde_json::json;
 
 const MARKER: &str = "[THE PART TO WRITE]";
 
@@ -142,11 +142,9 @@ impl Pages {
         self.ai.trust = None;
         self.ai.trusting = self.loaded.as_ref().map(|l| l.id.clone());
         let Some(project) = taskproxy::shell_view::open_project(&self.app) else { return };
-        let mut trusted: Vec<Value> = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects").as_array().cloned().unwrap_or_default();
-        if !trusted.iter().any(|k| k.as_str() == Some(project.path.as_str())) {
-            trusted.push(Value::String(project.path));
-        }
-        self.call("patch_app_data", json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-pages" }), move |result| {
+        // (Added to the list by the services, not sent whole as seen here: a trust from another screen not landed yet
+        // was dropped, 2026-12-09)
+        self.call("trust_project", json!({ "path": project.path, "screen": "native-pages" }), move |result| {
             Some(match result {
                 Ok(_) => Incoming::Trusted(at),
                 Err(err) => Incoming::Note(err, "danger"),

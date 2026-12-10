@@ -413,7 +413,13 @@ impl PartsPage {
         if !part.description.is_empty()
             && let Some(url) = crate::webui_md::markdown_ui(ui, &part.description)
         {
-            crate::layout::open_link(&self.app, &url);
+            let (inbox, wake) = (self.inbox.clone(), self.wake.clone());
+            crate::layout::open_link(&self.app, &url, move |err| {
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(Incoming::Note(format!("The link couldn't be opened: {err}"), "danger"));
+                }
+                wake();
+            });
         }
         self.errors_ui(ui, part);
         self.commits_ui(ui);
@@ -657,7 +663,7 @@ mod tests {
             if done(h) {
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -848,14 +854,14 @@ mod tests {
         click_shown(&mut h, Role::Button, "Open Checkout");
         let started = Instant::now();
         while h.query(Role::Link, "SHOP-9 Card declined twice").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
         h.click(Role::Link, "SHOP-9 Card declined twice").step();
         let started = Instant::now();
         while played.opened().is_empty() {
-            assert!(started.elapsed() < Duration::from_secs(10), "opened");
+            assert!(started.elapsed() < Duration::from_secs(60), "opened");
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }

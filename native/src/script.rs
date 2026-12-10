@@ -169,14 +169,9 @@ pub fn command(
     } else {
         format!("./{path}")
     };
-    let needs_quotes = path
-        .chars()
-        .any(|c| c.is_whitespace() || "'\"$`&;(){}".contains(c));
-    let mut parts = vec![if needs_quotes {
-        format!("& {}", quote(&path))
-    } else {
-        path
-    }];
+    // (Always quoted and called: left bare when it held none of a short list, a path with `|`, `<`, `>`, `,` or `@`
+    // read as a pipe, a redirect or an array, 2026-12-09)
+    let mut parts = vec![format!("& {}", quote(&path))];
     for param in params {
         match values.get(&param.name) {
             Some(Value::Bool(true)) if param.switch => parts.push(format!("-{}", param.name)),
@@ -226,7 +221,7 @@ mod tests {
         assert_eq!(args(&params, values), vec!["-Name", "it's here", "-Force"]);
         assert_eq!(
             command("build.ps1", "/repo", false, &params, values),
-            "./build.ps1 -Name 'it''s here' -Force"
+            "& './build.ps1' -Name 'it''s here' -Force"
         );
         assert_eq!(
             command(
@@ -238,5 +233,14 @@ mod tests {
             ),
             "& 'C:/Code/repo/tools/my build.ps1'"
         );
+    }
+
+    /// A path holding what PowerShell reads as a pipe, a redirect, an array or a splat is still the script's path
+    /// (2026-12-09: only a few such characters were quoted, and a path with `|` was copied as a pipe).
+    #[test]
+    fn every_path_is_quoted_and_called() {
+        for path in ["a|b.ps1", "a<b.ps1", "a>b.ps1", "a,b.ps1", "@a.ps1", "a#b.ps1", "plain.ps1"] {
+            assert_eq!(command(path, "/repo", false, &[], &Map::new()), format!("& './{path}'"));
+        }
     }
 }

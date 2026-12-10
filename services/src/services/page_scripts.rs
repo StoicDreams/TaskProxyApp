@@ -202,13 +202,7 @@ impl Values<'_> {
 
 /// `abc***xyz` for a value longer than 6 characters, so the masked copy hints at it without showing it.
 fn mask(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 6 {
-        return value.to_string();
-    }
-    let start: String = chars[..3].iter().collect();
-    let end: String = chars[chars.len() - 3..].iter().collect();
-    format!("{}***{}", start, end)
+    super::secrets::secret_hint(value).unwrap_or_else(|| value.to_string())
 }
 
 /// Fills `$name = ...` assignments in a script with the value of `name`. With `masked`, values longer than 6
@@ -371,6 +365,26 @@ pub(crate) async fn require_confirmed_in(app: &AppCtx, projects: &[Option<&str>]
     Err(format!("{PROTECTED}{}. Running here asks first.", found.join(", ")))
 }
 
+/// Trusts the project at `path` to run its own scripts: added to `app-trusted-projects` under app data's lock, once
+/// (either slash counts as the same path). The desktop's alone, as a patch naming that key is (2026-12-09: each screen
+/// built the whole list from what it had seen and sent it, so a second trust sent before the first had landed
+/// dropped the first).
+pub(crate) fn trust_project(app: &AppCtx, path: &str, screen: &str, from_window: Option<&str>) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err(String::from("No project to trust."));
+    }
+    let normalize = |path: &str| path.replace('\\', "/");
+    crate::services::shared_data::change_app_value(app, TRUSTED_PROJECTS, screen, from_window, |trusted| {
+        let mut list = trusted.and_then(Value::as_array).cloned().unwrap_or_default();
+        if list.iter().filter_map(Value::as_str).any(|known| normalize(known) == normalize(path)) {
+            return None;
+        }
+        list.push(Value::String(path.to_string()));
+        Some(Value::Array(list))
+    })?;
+    Ok(())
+}
+
 /// Whether the project at `path` is trusted to run its own scripts.
 pub(crate) fn is_trusted(global: &HashMap<String, Value>, path: &str) -> bool {
     let normalize = |path: &str| path.replace('\\', "/");
@@ -449,31 +463,37 @@ fn current_values(
 /// Whether `script` is one of the PowerShell blocks on a page saved in the project, as the page handler finds them.
 /// A remote browser may only run those.
 pub(crate) fn page_has_block(root: &Path, script: &str) -> bool {
-    page_has_fenced(root, script, "powershell|pwsh|ps1|ps")
+    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| fenced("powershell|pwsh|ps1|ps"));
+    page_has_fenced(root, script, &BLOCK)
 }
 
 /// Whether `request` is one of the request blocks (`taskproxy-request`) on a page saved in the project. A remote
 /// browser may only send those.
 pub(crate) fn page_has_request_block(root: &Path, request: &str) -> bool {
-    page_has_fenced(root, request, "taskproxy-request")
+    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| fenced("taskproxy-request"));
+    page_has_fenced(root, request, &BLOCK)
 }
 
 /// Whether `query` is one of the query blocks (`taskproxy-query`) on a page saved in the project. A remote browser
 /// may only run those.
 pub(crate) fn page_has_query_block(root: &Path, query: &str) -> bool {
-    page_has_fenced(root, query, "taskproxy-query")
+    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| fenced("taskproxy-query"));
+    page_has_fenced(root, query, &BLOCK)
 }
 
-/// Whether `text` is the whole of a fenced block in one of `languages` (a regex's alternatives) on a page saved in
-/// the project.
-fn page_has_fenced(root: &Path, script: &str, languages: &str) -> bool {
+/// A fenced block in one of `languages` (a regex's alternatives), its text the first capture.
+fn fenced(languages: &str) -> Regex {
+    Regex::new(&format!(r"(?i)```(?:{languages})\b[^\n]*\n([\s\S]*?)```")).expect("a block")
+}
+
+/// Whether `text` is the whole of a fenced block found by `block` (`fenced`) on a page saved in the project.
+fn page_has_fenced(root: &Path, script: &str, block: &Regex) -> bool {
     // (A page's block as the native page holds it has no line end after its last line; the file's has one)
     let normal = |text: &str| text.replace("\r\n", "\n").trim_end_matches('\n').to_string();
     let wanted = normal(script);
     if wanted.trim().is_empty() {
         return false;
     }
-    let block = Regex::new(&format!(r"(?i)```(?:{languages})\b[^\n]*\n([\s\S]*?)```")).unwrap();
     let Ok(pages) = fs::read_dir(root.join(".taskproxy").join("pages")) else {
         return false;
     };
@@ -636,6 +656,30 @@ pub(crate) fn page_script_by(root: &Path, page: &str, which: &str) -> Result<(St
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Projects trusted at once are all kept, each once whichever slash it's named with (2026-12-09: each screen sent
+    /// the whole list as it had seen it, so a second trust before the first had landed dropped the first).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn projects_trusted_at_once_are_all_kept_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let trust = |path: &'static str| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                crate::commands::from_window(&app, "taskproxy", "trust_project", crate::commands::Args::new(json!({ "path": path, "screen": "test" })).unwrap()).await
+            })
+        };
+        let all: Vec<_> = ["/one", "/two", "/three", "\\one"].into_iter().map(trust).collect();
+        for each in all {
+            each.await.unwrap().unwrap();
+        }
+        let mut kept: Vec<String> = serde_json::from_value(app.state::<SharedAppData>().lock().unwrap().data[TRUSTED_PROJECTS].clone()).unwrap();
+        kept.iter_mut().for_each(|p| *p = p.replace('\\', "/"));
+        kept.sort();
+        assert_eq!(kept, ["/one", "/three", "/two"]);
+        let empty = crate::commands::from_window(&app, "taskproxy", "trust_project", crate::commands::Args::new(json!({ "path": " " })).unwrap()).await;
+        assert!(empty.is_err());
+    }
 
     #[test]
     fn a_protected_environment_is_found_only_when_active() {
@@ -1041,7 +1085,7 @@ mod tests {
             ("inf", None),
             ("NaN", None),
             ("0x", None),
-            ("1.2.3", None),
+            ("2.2.3", None),
         ] {
             assert_eq!(js_number(text).as_deref(), number, "{:?}", text);
         }
@@ -1156,13 +1200,13 @@ mod tests {
     #[test]
     fn variable_names_are_matched_whatever_their_case() {
         assert_eq!(
-            run_with("$Version = '1.0.0'", json!({ "Version": "2.1.0" })),
+            run_with("$Version = '2.0.0'", json!({ "Version": "2.1.0" })),
             "$Version = '2.1.0'"
         );
         // The value is looked up by the name as written, and fills every spelling of it, as PowerShell reads them alike.
         assert_eq!(
             run_with(
-                "$VERSION = '1.0.0'\n$version = '1'",
+                "$VERSION = '2.0.0'\n$version = '1'",
                 json!({ "version": "2" })
             ),
             "$VERSION = '2'\n$version = '2'"

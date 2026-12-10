@@ -10,7 +10,7 @@
 //!   passed to the listener it was started with.
 
 use super::keys::{self, SigningKey};
-use super::protocol::{Assembler, MAX_BROWSER_MESSAGE, VERSION, split};
+use super::protocol::{Assembler, MAX_COMPUTER_MESSAGE, VERSION, split};
 use super::signal::{self, Status};
 use super::webrtc::{self, CHANNEL, Packet};
 use crate::app::BoxFuture;
@@ -91,7 +91,8 @@ impl Offerer {
             sockets,
             incoming,
             readers,
-            assembler: Assembler::new(MAX_BROWSER_MESSAGE),
+            // (What's read here is the other computer's, never a browser's)
+            assembler: Assembler::new(MAX_COMPUTER_MESSAGE),
             data: None,
             pending: Some(pending),
             waiting: VecDeque::new(),
@@ -643,5 +644,18 @@ pub(crate) mod tests {
         assert_eq!(answer.try_recv().unwrap(), Err(String::from("No.")));
         assert_eq!(seen.lock().unwrap().clone(), vec![(String::from("run-changed"), json!({ "id": "t" }))]);
         assert!(replies.lock().unwrap().is_empty());
+    }
+
+    /// The other computer's reply larger than a browser may send, such as a large screen's frame, is read whole: it
+    /// ended the connection.
+    #[tokio::test]
+    async fn a_reply_larger_than_a_browsers_message_is_read() {
+        let (mut offerer, _) = Offerer::new(CHANNEL, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None).await.unwrap();
+        let reply = json!({ "id": 1, "ok": true, "value": "x".repeat(crate::remote::protocol::MAX_BROWSER_MESSAGE + 1024) });
+        let mut whole = None;
+        for frame in split(reply.to_string().as_bytes()) {
+            whole = offerer.assembler.push(&frame).unwrap();
+        }
+        assert_eq!(serde_json::from_slice::<Value>(&whole.expect("the whole reply")).unwrap(), reply);
     }
 }

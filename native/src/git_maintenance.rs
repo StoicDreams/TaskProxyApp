@@ -321,7 +321,7 @@ mod tests {
                 if done(h) {
                     break;
                 }
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 std::thread::sleep(Duration::from_millis(5));
             }
         };

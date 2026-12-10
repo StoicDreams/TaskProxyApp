@@ -174,6 +174,12 @@ pub(crate) struct CommitJob {
     pub committed: bool,
     pub created_at: u64,
     pub ended_at: Option<u64>,
+    /// Cancel was asked while it ran: it commits nothing from its next step on (`run_job` looks before each).
+    #[serde(skip_serializing)]
+    pub cancelled: bool,
+    /// Its commit has begun (`begin_commit`): cancelling can no longer stop it.
+    #[serde(skip_serializing)]
+    pub begun: bool,
 }
 
 /// The jobs every screen shows: those running, then those queued in order, and those that ended, the latest first.
@@ -193,7 +199,9 @@ pub(crate) enum Cancelled {
     Dequeued,
     /// Its script was asked to stop, which ends the job.
     StopScript { project_id: String },
-    /// It is committing, has ended, or is unknown.
+    /// It's started, and ends at its next step without committing.
+    Marked,
+    /// It has ended, or is unknown.
     No,
 }
 
@@ -294,10 +302,21 @@ impl CommitStore {
         self.finished.truncate(FINISHED_KEPT);
     }
 
+    /// Cancels a job: one waiting in the queue is taken out; one started is marked, so it commits nothing from its next
+    /// step on, and its script, when it runs one, is stopped (2026-12-09: a job started without the queue, as Git
+    /// Across Repos' are, or one committing or about to start its script, couldn't be cancelled, and committed).
     pub fn cancel(&mut self, id: &str, now: u64) -> Cancelled {
         let Some(job) = self.get(id) else {
             return Cancelled::No;
         };
+        if job.begun {
+            return Cancelled::No;
+        }
+        if !(job.state == JobState::Queued && self.queue.contains(&job.id))
+            && let Some(running) = self.jobs.iter_mut().find(|j| j.id == id)
+        {
+            running.cancelled = true;
+        }
         match job.state {
             JobState::Script => Cancelled::StopScript {
                 project_id: job.project_id,
@@ -311,8 +330,26 @@ impl CommitStore {
                 );
                 Cancelled::Dequeued
             }
-            _ => Cancelled::No,
+            JobState::Queued | JobState::Committing => Cancelled::Marked,
+            JobState::Finished => Cancelled::No,
         }
+    }
+
+    /// Begins job `id`'s commit unless cancel was asked first, in one step, so a cancel is either in time or told it
+    /// came too late (2026-12-09: one asked while the commit was being made was answered as if nothing would be).
+    pub fn begin_commit(&mut self, id: &str) -> bool {
+        match self.jobs.iter_mut().find(|job| job.id == id) {
+            Some(job) if !job.cancelled => {
+                job.begun = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether cancel was asked of job `id` while it ran.
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        self.jobs.iter().any(|job| job.id == id && job.cancelled)
     }
 
     /// A job that ended, while it's among the last few kept.
@@ -461,8 +498,22 @@ async fn changes(app: &AppCtx, job: &CommitJob) -> Result<Vec<String>, String> {
     .await
 }
 
+/// Whether cancel was asked of job `id` while it ran.
+fn cancelled(app: &AppCtx, id: &str) -> bool {
+    app.state::<CommitQueue>().lock().is_ok_and(|store| store.is_cancelled(id))
+}
+
+/// How a job cancelled while it ran ends.
+fn cancelled_outcome() -> JobOutcome {
+    outcome("Cancelled", "Cancelled, so nothing was committed.", "info")
+}
+
 /// Runs a job: its script, then the commit, then a sync when asked. Returns the outcome and whether it committed.
+/// Cancel asked at any step before the commit ends it there.
 async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
+    if cancelled(app, &job.id) {
+        return (cancelled_outcome(), false);
+    }
     if let Some(script) = &job.script {
         update(app, |store| {
             store.set_state(
@@ -490,6 +541,10 @@ async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
             rows: None,
             content_only: false,
         };
+        // (Cancel asked as it became the script's step stopped no script yet)
+        if cancelled(app, &job.id) {
+            return (cancelled_outcome(), false);
+        }
         match runs::run_and_wait(app, &target, &request).await {
             Err(err) => {
                 let text = format!(
@@ -501,6 +556,9 @@ async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
             Ok(run) => {
                 if let Some(text) = script_failure(&script.path, run.exit_code, run.stopped) {
                     return (outcome("Failed", &text, "danger"), false);
+                }
+                if cancelled(app, &job.id) {
+                    return (cancelled_outcome(), false);
                 }
             }
         }
@@ -521,6 +579,9 @@ async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
             outcome("Failed", "No files are left to commit.", "warning"),
             false,
         );
+    }
+    if !app.state::<CommitQueue>().lock().is_ok_and(|mut store| store.begin_commit(&job.id)) {
+        return (cancelled_outcome(), false);
     }
     let result = match git_controller::git_commit(
         job.repo.clone(),
@@ -614,13 +675,12 @@ fn without_committed(messages: Option<&Value>, repo: &str, committed: &str) -> O
 /// when the window cleared it only for the open project, and the project had changed while the commit ran).
 async fn clear_committed_message(app: &AppCtx, job: &CommitJob) {
     const KEY: &str = "_gitCommitMessages";
-    let normal = |p: &str| p.replace('\\', "/");
-    let open = app.state::<CurrentProject>().lock().map(|p| p.path.clone()).unwrap_or_default();
-    if normal(&open) == normal(&job.project_path) {
-        let now = app.state::<CurrentProject>().lock().ok().and_then(|p| p.data.get(KEY).cloned());
-        if let Some(cleared) = without_committed(now.as_ref(), &job.repo, &job.message) {
-            let _ = crate::services::shared_data::change_project_value(app, KEY, "commit-queue", |_| Some(cleared));
-        }
+    // Checked and changed under the project's lock: checked first and patched after, another project could be opened
+    // between, and lose its own message (2026-12-09).
+    let open = crate::services::shared_data::change_project_value(app, &job.project_path, KEY, "commit-queue", |now| {
+        without_committed(now, &job.repo, &job.message)
+    });
+    if !matches!(open, Ok(false)) {
         return;
     }
     // (A file that can't be read is left alone, never written over)
@@ -629,7 +689,7 @@ async fn clear_committed_message(app: &AppCtx, job: &CommitJob) {
     let mut values = (*values).clone();
     values.insert(String::from(KEY), cleared);
     let Ok(text) = serde_json::to_string(&values) else { return };
-    let file = format!("{}.enc", crate::common::get_hash_code(&job.project_path));
+    let file = format!("{}.enc", crate::services::projects::project_id(&job.project_path));
     let _ = crate::appdata::save_json_to_local_storage("Project secrets", app, text, &file).await;
 }
 
@@ -737,6 +797,8 @@ pub(crate) fn commit_enqueue(
         committed: false,
         created_at: now_ms(),
         ended_at: None,
+        cancelled: false,
+        begun: false,
     };
     commits.lock()?.add(job.clone(), queue)?;
     emit_jobs(&app_handle);
@@ -775,6 +837,10 @@ pub(crate) fn commit_cancel(
                 &project_id,
                 BEFORE_COMMIT_TERMINAL,
             )?;
+            Ok(true)
+        }
+        Cancelled::Marked => {
+            emit_jobs(&app_handle);
             Ok(true)
         }
         Cancelled::No => Ok(false),
@@ -892,6 +958,8 @@ mod tests {
             committed: false,
             created_at: 0,
             ended_at: None,
+            cancelled: false,
+            begun: false,
         }
     }
 
@@ -975,7 +1043,8 @@ mod tests {
             }
         );
         store.set_state("1", JobState::Committing, None);
-        assert_eq!(store.cancel("1", 5), Cancelled::No);
+        assert_eq!(store.cancel("1", 5), Cancelled::Marked);
+        assert!(store.is_cancelled("1"));
         assert_eq!(store.cancel("missing", 5), Cancelled::No);
         let ended = &store.snapshot().finished[0];
         assert_eq!((ended.id.as_str(), ended.ended_at), ("2", Some(5)));
@@ -987,10 +1056,25 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_started_without_the_queue_cannot_be_dequeued() {
+    fn a_job_that_started_without_the_queue_is_marked_cancelled_not_dequeued() {
         let mut store = CommitStore::default();
         store.add(job("1", "/repo", ""), false).unwrap();
+        assert!(!store.is_cancelled("1"));
+        assert_eq!(store.cancel("1", 0), Cancelled::Marked);
+        assert!(store.is_cancelled("1"), "it ends at its next step");
+        assert!(store.snapshot().finished.is_empty(), "its worker ends it");
+        assert!(!store.begin_commit("1"), "its commit never begins");
+    }
+
+    /// Once a job's commit has begun, cancel says it's too late rather than that nothing will be committed.
+    #[test]
+    fn a_commit_begun_cannot_be_cancelled() {
+        let mut store = CommitStore::default();
+        store.add(job("1", "/repo", ""), false).unwrap();
+        store.set_state("1", JobState::Committing, None);
+        assert!(store.begin_commit("1"));
         assert_eq!(store.cancel("1", 0), Cancelled::No);
+        assert!(!store.is_cancelled("1"));
     }
 
     #[test]

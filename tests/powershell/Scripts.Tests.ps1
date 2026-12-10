@@ -663,7 +663,7 @@ Describe 'StressTests.ps1 with Rust tests' {
                 & $git @('commit', '-q', '-m', 'this week')
             }
             $tests = New-Bin @{ 'app-tests' = @{
-                    Sh  = "#!/bin/sh`necho `"ran `$* in `$(pwd)`" >> `"`$STRESS_LOG`"`nif [ -n `"`$STRESS_RUST_FAIL`" ]; then echo `"test app::tests::flaky ... FAILED`"; exit 101; fi`necho `"test app::tests::steady ... ok`"`n"
+                    Sh  = "#!/bin/sh`necho `"ran `$* in `$(pwd)`" >> `"`$STRESS_LOG`"`nif [ -n `"`$STRESS_CPUS`" ]; then grep Cpus_allowed_list /proc/self/status >> `"`$STRESS_CPUS`"; fi`nif [ -n `"`$STRESS_RUST_FAIL`" ]; then echo `"test app::tests::flaky ... FAILED`"; exit 101; fi`necho `"test app::tests::steady ... ok`"`n"
                     Cmd = "@echo ran %* in %CD%>> `"%STRESS_LOG%`"`r`n@if not `"%STRESS_RUST_FAIL%`"==`"`" (echo test app::tests::flaky ... FAILED& exit /b 101)`r`n@echo test app::tests::steady ... ok`r`n"
                 }
             }
@@ -706,6 +706,63 @@ Describe 'StressTests.ps1 with Rust tests' {
         $result = Invoke-RustStress (New-RustProject) '-Name', 'app::tests::steady', '-Repeat', '2'
         $result.Code | Should -Be 0 -Because $result.Output
         @($result.Ran | Select-Object -Skip 1 | Where-Object { $_ -match '^ran app::tests::steady in ' }).Count | Should -Be 6
+    }
+
+    It 'copies are kept to the first processor the script may run on, which need not be the first of the computer' {
+        $project = New-RustProject -Files @{ 'app/src/lib.rs' = 'pub fn new() {}' }
+        if ($IsLinux) {
+            # (The kernel's list, as taskset reads it: .NET's mask holds only the first 64 processors, and is empty when
+            # every one allowed is past them)
+            $list = (@(Get-Content -LiteralPath '/proc/self/status' | Where-Object { $_ -like 'Cpus_allowed_list:*' })[0] -split ':\s*')[1]
+            $allowed = @($list -split ',' | ForEach-Object { $from, $to = $_ -split '-'; if ($to) { ([int]$from)..([int]$to) } else { [int]$from } })
+            $allowed.Count | Should -BeGreaterThan 0 -Because "the kernel names the processors allowed: $list"
+        }
+        else {
+            $mask = try { [long][System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity } catch { [long]0 }
+            $allowed = @(0..63 | Where-Object { $mask -band ([long]1 -shl $_) })
+        }
+        $cpus = Join-Path $project.Dir 'cpus.log'
+        $environment = Join-Env $project.Path, @{ STRESS_LOG = $project.Log; STRESS_BUILT = $project.Built; STRESS_CPUS = $cpus }
+        $script = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $project.Dir 'PowerShell' 'StressTests.ps1'), '-Repeat', '2')
+        if ($IsLinux) {
+            # Allowed only the last processor allowed here, as a container or CI runner may allow only some
+            $cpu = $allowed[-1]
+            $result = Invoke-Program 'taskset' (@('-c', [string]$cpu, 'pwsh') + $script) $project.Dir $environment
+            $result.Code | Should -Be 0 -Because $result.Output
+            $result.Output | Should -MatchExactly (Text "three copies at once on processor $cpu, 2 times.")
+            $kept = Read-Lines $cpus
+            $kept.Count | Should -Be 6
+            $kept | ForEach-Object { $_ | Should -MatchExactly ('^Cpus_allowed_list:\s+' + $cpu + '$') }
+        }
+        else {
+            $result = Invoke-Program 'pwsh' $script $project.Dir $environment
+            $result.Code | Should -Be 0 -Because $result.Output
+            if ($allowed.Count) { $result.Output | Should -MatchExactly (Text "three copies at once on processor $($allowed[0]), 2 times.") }
+            else { $result.Output | Should -MatchExactly (Text "couldn't be kept to one processor, so they ran on every processor") }
+        }
+        $result.Output | Should -Not -MatchExactly (Text 'ended with code')
+    }
+
+    It 'copies started where only Windows can keep a running process to one processor are said not kept elsewhere' {
+        # (Linux keeps only a running process's first thread to the processor given, so without taskset a copy isn't
+        # kept to one, and isn't said to be)
+        $project = New-RustProject -Files @{ 'app/src/lib.rs' = 'pub fn new() {}' }
+        $environment = Join-Env $project.Path, @{ STRESS_LOG = $project.Log; STRESS_BUILT = $project.Built }
+        if ($IsLinux) {
+            # Only the programs the stand-ins use are found: no taskset
+            $tools = Join-Path (New-TempFolder) 'tools'
+            New-Item -ItemType Directory -Path $tools | Out-Null
+            foreach ($tool in @('cat', 'grep')) {
+                New-Item -ItemType SymbolicLink -Path (Join-Path $tools $tool) -Target (Get-Command $tool -CommandType Application | Select-Object -First 1).Source | Out-Null
+            }
+            $cargo = ($project.Path.PATH -split [regex]::Escape([string][System.IO.Path]::PathSeparator))[0]
+            $environment.PATH = "$cargo$([System.IO.Path]::PathSeparator)$tools"
+        }
+        $result = Invoke-Program 'pwsh' @('-NoProfile', '-NonInteractive', '-File', (Join-Path $project.Dir 'PowerShell' 'StressTests.ps1'), '-All', '-Repeat', '2') $project.Dir $environment
+        $result.Code | Should -Be 0 -Because $result.Output
+        (Read-Lines $project.Log).Count | Should -Be 7 -Because 'the build, then three copies each of two rounds ran'
+        if ($IsWindows) { $result.Output | Should -Not -MatchExactly (Text "couldn't be kept to one processor") }
+        else { $result.Output | Should -MatchExactly (Text "6 of 6 copies couldn't be kept to one processor, so they ran on every processor") }
     }
 
     It 'a Rust test failing under load is named with how often, and the script fails' {

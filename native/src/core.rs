@@ -20,7 +20,7 @@ pub enum Done {
     Closed,
     /// Something to say in the app's alerts: its text and variant.
     Alert(String, &'static str),
-    /// A project didn't open (said in an alert too).
+    /// A project didn't open, or didn't close (said in an alert too).
     Failed,
 }
 
@@ -119,7 +119,15 @@ impl Core {
     /// the web app had them: read again by the services, which every screen draws from.
     fn follow_files(&mut self) {
         let (reader, wake) = (self.app.clone(), self.wake.clone());
+        let said_to = self.inbox.clone();
         self.listener = Some(taskproxy::events::listen(&self.app, move |event, payload| {
+            // (A team notification that couldn't be sent, said in the app's alerts: 2026-12-09, it failed silently)
+            if event == taskproxy::services::team_notify::SEND_FAILED {
+                if let Some(text) = payload["text"].as_str() {
+                    Core::push(&said_to, &wake, Done::Alert(text.to_string(), "warning"));
+                }
+                return;
+            }
             if event != "project-files-changed" || !reloads_project(payload) {
                 return;
             }
@@ -207,14 +215,23 @@ impl Core {
         taskproxy::app::spawn(async move { Core::open_now(&app, &inbox, &wake, &changing, name, path).await });
     }
 
-    /// Closes the open project, saving it first, and shows home.
+    /// Closes the open project, saving it first, and shows home. A project that couldn't be saved stays open, saying
+    /// why, so its changes aren't dropped with it (2026-12-09: the saves' answers were dropped, and it closed anyway).
     pub fn close_project(&mut self) {
         let (app, inbox, wake, changing) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone());
         self.kept_page = None;
         self.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         taskproxy::app::spawn_ordered(app.turns(), async move {
             let _turn = changing.lock().await;
-            let _ = taskproxy::lifecycle::save_now(&app).await;
+            let (saved_app, saved_project) = taskproxy::lifecycle::save_now(&app).await;
+            if let Err(err) = saved_app {
+                Core::push(&inbox, &wake, Done::Alert(err, "danger"));
+            }
+            if let Err(err) = saved_project {
+                Core::push(&inbox, &wake, Done::Alert(format!("The project wasn't closed, since its data couldn't be saved: {err}"), "danger"));
+                Core::push(&inbox, &wake, Done::Failed);
+                return;
+            }
             let _ = Core::run(&app, "clear_current_project", json!({})).await;
             let _ = Core::run(&app, "patch_app_data", json!({ "patch": { "remove": ["app-current-project"] }, "screen": "native-core" })).await;
             Core::push(&inbox, &wake, Done::Closed);
@@ -289,7 +306,7 @@ mod tests {
         let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
         let mut core = Core::new(app.clone(), Arc::new(|| {}));
         core.open_project("Repo", &path);
-        let opened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 if let Some(done) = core.take().into_iter().find(|d| matches!(d, Done::Opened { .. })) {
                     return done;
@@ -302,7 +319,7 @@ mod tests {
         assert_eq!(opened, Done::Opened { path: path.clone(), page: String::from("/") });
         assert_eq!(taskproxy::shell_view::app_value(&app, "app-current-project")["value"], json!(path));
         core.page_shown("/files");
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 if taskproxy::shell_view::project_page(&app).as_deref() == Some("/files") {
                     return;
@@ -312,6 +329,99 @@ mod tests {
         })
         .await
         .expect("kept");
+    }
+
+    /// A project whose data couldn't be saved stays open as it closes, saying why; saved, it closes (2026-12-09: the
+    /// saves' answers were dropped, and it closed anyway).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_that_cant_be_saved_stays_open_saying_why() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let data = dir.path().join("data");
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(data.clone()), crate::host::TestHost::default());
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let mut core = Core::new(app.clone(), Arc::new(|| {}));
+        core.open_project("Repo", &path);
+        taken_until(&mut core, |d| matches!(d, Done::Opened { .. })).await;
+        // (The data folder a file, so nothing can be written in it)
+        let had = data.exists();
+        if had {
+            std::fs::rename(&data, dir.path().join("kept")).unwrap();
+        }
+        std::fs::write(&data, "").unwrap();
+        core.close_project();
+        let taken = taken_until(&mut core, |d| matches!(d, Done::Failed)).await;
+        assert!(taken.iter().any(|d| matches!(d, Done::Alert(text, "danger") if text.contains("wasn't closed"))), "{taken:?}");
+        assert!(!taken.iter().any(|d| matches!(d, Done::Closed)), "{taken:?}");
+        assert!(taskproxy::shell_view::open_project(&app).is_some(), "still open");
+        assert!(!core.busy());
+        // Saved, it closes
+        std::fs::remove_file(&data).unwrap();
+        if had {
+            std::fs::rename(dir.path().join("kept"), &data).unwrap();
+        }
+        core.close_project();
+        taken_until(&mut core, |d| matches!(d, Done::Closed)).await;
+        assert!(taskproxy::shell_view::open_project(&app).is_none());
+    }
+
+    /// What the core did, taken until `wanted` comes (the limit only ends a test that would hang).
+    async fn taken_until(core: &mut Core, wanted: fn(&Done) -> bool) -> Vec<Done> {
+        let mut taken = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                taken.extend(core.take());
+                if taken.iter().any(wanted) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("answered");
+        taken
+    }
+
+    /// A team notification that couldn't be sent (its webhook revoked) is said in the app's alerts, naming the
+    /// channel (2026-12-09: it failed silently).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_team_notification_not_sent_is_said_in_an_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let mut core = Core::new(app.clone(), Arc::new(|| {}));
+        core.follow_files();
+        core.open_project("Repo", &path);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !core.take().iter().any(|d| matches!(d, Done::Opened { .. })) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("opened");
+        let hook = "https://hooks.slack.example.com/services/T1/B2/revoked";
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        let settings = json!({ "on": true, "kind": "slack", "webhook": "slack_hook", "runbooks": true });
+        let mut set = serde_json::Map::new();
+        set.insert(String::from("slack_hook"), json!(hook));
+        set.insert(String::from(taskproxy::services::team_notify::SETTINGS_KEY), settings);
+        Core::run(&app, "patch_project_data", json!({ "id": id, "patch": { "set": set }, "screen": "test" })).await.unwrap();
+        taskproxy::os::play(&app).reply(hook, taskproxy::os::HttpReply { status: 410, ..Default::default() });
+        let record = json!({ "page": "release", "title": "Release", "started": "2026-12-08T09:30:00.000Z", "ended": "2026-12-08T09:40:00.000Z", "steps": [] });
+        Core::run(&app, "runbook_record", json!({ "record": record })).await.unwrap();
+        let said = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                if let Some(Done::Alert(text, variant)) = core.take().into_iter().find(|d| matches!(d, Done::Alert(..))) {
+                    return (text, variant);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("said");
+        assert!(said.0.contains("Slack") && said.0.contains("410"), "{said:?}");
+        assert_eq!(said.1, "warning");
     }
 
     /// Each remote screen makes its own core: dropping it removes the listener following project files, while the

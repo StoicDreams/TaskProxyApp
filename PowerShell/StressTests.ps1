@@ -98,21 +98,46 @@ function Invoke-UiStress([string[]]$Changed) {
     $true
 }
 
-<# One copy of a Rust test binary, started on the first processor only, its output read as it runs. #>
-function Start-OnOneProcessor([string]$Binary, [string]$Folder, [string[]]$Arguments, [string]$Taskset) {
-    $info = if ($Taskset) { [System.Diagnostics.ProcessStartInfo]::new($Taskset) } else { [System.Diagnostics.ProcessStartInfo]::new($Binary) }
-    if ($Taskset) { foreach ($part in @('-c', '0', $Binary)) { $info.ArgumentList.Add($part) } }
+<# The first processor this process may run on, which its copies are kept to: the system may allow only some, as a
+   container or CI runner does, and keeping a copy to one it doesn't allow fails before any test runs. None where the
+   system won't say (macOS). #>
+function Get-OneProcessor {
+    if ($IsLinux) {
+        # (The kernel's own list, which names processors past the 64 that .NET's mask holds)
+        $line = Get-Content -LiteralPath '/proc/self/status' -ErrorAction SilentlyContinue | Where-Object { $_ -like 'Cpus_allowed_list:*' } | Select-Object -First 1
+        if ($line -match ':\s*(\d+)') { return [int]$Matches[1] }
+    }
+    try { $mask = [long][System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity }
+    catch { return $null }
+    for ($cpu = 0; $cpu -lt 64; $cpu++) {
+        if ($mask -band ([long]1 -shl $cpu)) { return $cpu }
+    }
+    $null
+}
+
+<# One copy of a Rust test binary, kept to processor $Cpu where the system allows it, its output read as it runs.
+   Applied says whether it was kept to it. #>
+function Start-OnOneProcessor([string]$Binary, [string]$Folder, [string[]]$Arguments, [string]$Taskset, $Cpu) {
+    $kept = $Taskset -and $null -ne $Cpu
+    $info = if ($kept) { [System.Diagnostics.ProcessStartInfo]::new($Taskset) } else { [System.Diagnostics.ProcessStartInfo]::new($Binary) }
+    if ($kept) { foreach ($part in @('-c', [string]$Cpu, $Binary)) { $info.ArgumentList.Add($part) } }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     $info.WorkingDirectory = $Folder
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $process = [System.Diagnostics.Process]::Start($info)
-    if (-not $Taskset) {
-        # (Where the system lets a process be kept to one processor: Windows, and Linux without taskset)
-        try { $process.ProcessorAffinity = [IntPtr]1 } catch { }
+    if (-not $kept -and $null -ne $Cpu -and $IsWindows) {
+        # (Windows keeps every thread of a running process to the processor given. Linux keeps only its first thread,
+        # and those it has started already keep every processor, so without taskset a copy is said not kept there,
+        # rather than kept in part)
+        try {
+            $process.ProcessorAffinity = [IntPtr]([long]1 -shl $Cpu)
+            $kept = $true
+        }
+        catch { }
     }
-    [pscustomobject]@{ Process = $process; Output = $process.StandardOutput.ReadToEndAsync(); Errors = $process.StandardError.ReadToEndAsync() }
+    [pscustomobject]@{ Process = $process; Applied = $kept; Output = $process.StandardOutput.ReadToEndAsync(); Errors = $process.StandardError.ReadToEndAsync() }
 }
 
 <# The Rust tests under load: true when every one passed, or none needed to run. #>
@@ -142,13 +167,17 @@ function Invoke-RustStress([string[]]$Changed) {
             $runs += [pscustomobject]@{ Binary = $copy; Folder = (Split-Path $binary.manifest_path -Parent) }
         }
         $taskset = if ($IsLinux) { (Get-Command 'taskset' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source } else { $null }
+        $cpu = Get-OneProcessor
         $what = if ($Name.Count) { "the Rust tests named $($Name -join ', ')" } else { "every Rust test in $($runs.Count) test binaries" }
-        Write-Host "Stressing $what, three copies at once on one processor, $Repeat times." -ForegroundColor Cyan
+        $where = if ($null -ne $cpu) { "on processor $cpu" } else { 'on every processor (this system says of none which this process may use)' }
+        Write-Host "Stressing $what, three copies at once $where, $Repeat times." -ForegroundColor Cyan
         $failures = [ordered]@{}
+        $unkept = 0
         for ($round = 1; $round -le $Repeat; $round++) {
             foreach ($run in $runs) {
-                $copies = @(1..3 | ForEach-Object { Start-OnOneProcessor $run.Binary $run.Folder $Name $taskset })
+                $copies = @(1..3 | ForEach-Object { Start-OnOneProcessor $run.Binary $run.Folder $Name $taskset $cpu })
                 foreach ($copy in $copies) {
+                    if (-not $copy.Applied) { $unkept++ }
                     $copy.Process.WaitForExit()
                     $text = $copy.Output.Result + $copy.Errors.Result
                     $failed = @([regex]::Matches($text, '(?m)^test (\S+) \.\.\. FAILED\r?$') | ForEach-Object { $_.Groups[1].Value })
@@ -158,6 +187,9 @@ function Invoke-RustStress([string[]]$Changed) {
                 }
             }
             Write-Host "  Round $round of $Repeat done$(if ($failures.Count) { ", $($failures.Count) tests have failed" })."
+        }
+        if ($unkept) {
+            Write-Host "$unkept of $($Repeat * 3 * $runs.Count) copies couldn't be kept to one processor, so they ran on every processor: a pass is weaker evidence than on one." -ForegroundColor Yellow
         }
         if ($failures.Count) {
             Write-Host 'Some Rust tests failed under load. Each is a timing race to fix: wait for what an action started to land (settle) rather than for a number of frames or a time.' -ForegroundColor Red

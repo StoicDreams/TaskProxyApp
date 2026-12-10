@@ -642,7 +642,7 @@ pub(crate) struct PullAsk {
     pub draft: bool,
 }
 
-/// Opens a pull request from each project's repo's checked-out branch, through a git hosting plugin (spec 0.1.5's
+/// Opens a pull request from each project's repo's checked-out branch, through a git hosting plugin (the spec's
 /// `pullRequests`), each in its own project's sign-in. One already open for the branch is named, not opened again.
 pub(crate) async fn repos_pull_requests(
     app: AppCtx,
@@ -903,6 +903,40 @@ mod tests {
         assert!(repos_commit(app, String::from("c2"), String::from(" "), Vec::new()).await.is_err());
     }
 
+    /// A commit cancelled as soon as it's added, before it's begun, commits nothing (2026-12-09: Git Across Repos'
+    /// commits start without the queue, and cancelling one that wasn't running its script did nothing, so it
+    /// committed though the batch said it was cancelled). On one thread, so the commit waits until the test does.
+    #[tokio::test]
+    async fn a_commit_cancelled_as_it_is_added_commits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(&dir.path().join("data"));
+        let paths = projects(dir.path(), &["one"]);
+        save(&app, &paths);
+        std::fs::write(Path::new(&paths[0]).join("a.txt"), "changed\n").unwrap();
+        let job = commit_queue::commit_enqueue(
+            app.clone(),
+            app.state::<CommitQueue>(),
+            app.state::<CurrentProject>(),
+            app.state::<SharedProjects>(),
+            Some(paths[0].clone()),
+            String::new(),
+            String::from("Not wanted"),
+            vec![String::from("a.txt")],
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(cancel_commit(&app, &job.id), Ok(true));
+        let ended = commit_queue::wait_for(&app, &job.id).await.expect("it ended");
+        assert!(!ended.committed);
+        assert_eq!(ended.outcome.map(|o| o.state), Some(String::from("Cancelled")));
+        assert_eq!(head_message(&paths[0]), "start\n");
+    }
+
     #[tokio::test]
     async fn statuses_and_details_are_read_for_each_project() {
         let dir = tempfile::tempdir().unwrap();
@@ -1044,7 +1078,7 @@ mod tests {
         assert!(BATCHES.lock().unwrap().get("x1").is_none(), "an ended batch is forgotten");
     }
 
-    /// A commit made for a ticket and synced gets a note on the ticket through its plugin (spec 0.1.6's `tickets`),
+    /// A commit made for a ticket and synced gets a note on the ticket through its plugin (the spec's `tickets`),
     /// with the commit pushed; the plugins' tickets are listed with how a message names them.
     #[cfg(feature = "test-support")]
     #[tokio::test]

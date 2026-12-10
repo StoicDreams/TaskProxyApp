@@ -22,7 +22,7 @@ pub(crate) struct CatalogEntry {
     /// The plugin spec versions this version supports. Entries from before spec versions only have `apiVersion`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec: Vec<String>,
-    /// Kept for Task Proxy 0.1.121 and earlier, which require it.
+    /// Kept for the older Task Proxy releases that require it, from before plugin spec versions.
     #[serde(default)]
     pub api_version: u32,
     #[serde(default)]
@@ -192,16 +192,16 @@ mod tests {
         CatalogEntry {
             id: "test".into(),
             name: "Test Plugin".into(),
-            version: "0.1.0".into(),
+            version: "2.1.0".into(),
             spec: Vec::new(),
             api_version: 1,
             description: String::new(),
             category: "testing".into(),
             icon: String::new(),
             permissions: PluginManifest::parse(TEST_MANIFEST).unwrap().permissions,
-            manifest: format!("{}test/0.1.0/plugin.json", CATALOG_ROOT),
+            manifest: format!("{}test/2.1.0/plugin.json", CATALOG_ROOT),
             manifest_signature: MANIFEST_SIGNATURE.into(),
-            wasm: format!("{}test/0.1.0/plugin.wasm", CATALOG_ROOT),
+            wasm: format!("{}test/2.1.0/plugin.wasm", CATALOG_ROOT),
             wasm_signature: WASM_SIGNATURE.into(),
             versions: Vec::new(),
             incompatible: None,
@@ -285,10 +285,10 @@ mod tests {
     #[test]
     fn the_download_must_be_the_listed_version() {
         let mut newer = entry();
-        newer.version = "0.2.0".into();
+        newer.version = "2.2.0".into();
         let err =
             verify_package(&newer, TEST_MANIFEST.as_bytes(), TEST_WASM, TEST_KEY).unwrap_err();
-        assert!(err.contains("lists test 0.2.0"), "{}", err);
+        assert!(err.contains("lists test 2.2.0"), "{}", err);
     }
 
     #[tokio::test]
@@ -306,7 +306,7 @@ mod tests {
     async fn a_plugin_is_downloaded_from_the_catalog_and_checked_against_it() {
         let played = crate::os::Played::new();
         let listed = serde_json::to_string(&vec![json!({
-            "id": "test", "name": "Test Plugin", "version": "0.1.0", "apiVersion": 1, "category": "testing",
+            "id": "test", "name": "Test Plugin", "version": "2.1.0", "apiVersion": 1, "category": "testing",
             "permissions": {}, "manifest": entry().manifest, "manifestSignature": MANIFEST_SIGNATURE,
             "wasm": entry().wasm, "wasmSignature": WASM_SIGNATURE,
         })])

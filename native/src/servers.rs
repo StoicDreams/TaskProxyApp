@@ -85,6 +85,13 @@ impl Editing {
             .collect();
         server
     }
+
+    /// A name two of its commands would be saved with: a command is found by its name, so the second's button would
+    /// run the first (2026-12-09).
+    pub fn repeated_name(&self) -> Option<String> {
+        let actions = self.server().actions;
+        actions.iter().enumerate().find(|(i, a)| actions[..*i].iter().any(|b| b.name == a.name)).map(|(_, a)| a.name.clone())
+    }
 }
 
 /// Where `was` (a server an Edit dialog opened on) is in `servers` now.
@@ -485,9 +492,14 @@ impl ServersPage {
             return;
         }
         if answer.pressed == Some(0) && ready {
-            let next = e.saved_in(servers);
-            e.error = None;
-            self.save(next);
+            match e.repeated_name() {
+                Some(name) => e.error = Some(format!("Two commands are named {name}: give each a name of its own.")),
+                None => {
+                    let next = e.saved_in(servers);
+                    e.error = None;
+                    self.save(next);
+                }
+            }
         }
         if open && answer.stays_open() {
             self.editing = Some(e);
@@ -573,6 +585,38 @@ mod tests {
         assert_eq!(Editing { other_port: true, port: String::from("70000"), ..e }.port(), Err(()));
     }
 
+    /// Save Server refuses two commands of one name, saying so in the dialog, since a command is found by its name and
+    /// the second's button ran the first (2026-12-09); a command named by itself counts by that name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_commands_of_one_name_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(ServersPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1200.0)).step();
+        crate::ui::settle(&mut h);
+        let commands = vec![ServerAction { name: String::from("df -h"), command: String::from("df -h /") }, ServerAction { name: String::new(), command: String::from("df -h") }];
+        page.borrow_mut().editing = Some(Editing { server: Server { name: String::from("Web"), host: String::from("web1"), ..Default::default() }, port: String::new(), other_port: false, commands, at: None, was: None, error: None });
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Save Server");
+        crate::ui::settle(&mut h);
+        assert_eq!(page.borrow().editing.as_ref().and_then(|e| e.error.clone()), Some(String::from("Two commands are named df -h: give each a name of its own.")));
+        assert!(!root.join(SERVERS_FILE).exists(), "nothing saved");
+        // Named apart: saved
+        page.borrow_mut().editing.as_mut().unwrap().commands[1].name = String::from("Disk");
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Save Server");
+        crate::ui::settle(&mut h);
+        assert!(page.borrow().editing.is_none() && root.join(SERVERS_FILE).exists());
+    }
+
     /// A server is added in its dialog, its host chosen from those the project already names (a database
     /// connection's) and its commands as rows, saved with the project, a command clicked runs in a trusted project, and
     /// it's deleted from its Edit dialog after asking.
@@ -598,7 +642,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&ServersPage) -> bool| {
             let started = Instant::now();
             while !done(&page.borrow()) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -628,7 +672,7 @@ mod tests {
         crate::ui::settle(&mut h);
         let started = Instant::now();
         while !asked.lock().unwrap().iter().any(|a| a == "pick file Choose a key file") {
-            assert!(started.elapsed() < Duration::from_secs(10), "the desktop's dialog asked");
+            assert!(started.elapsed() < Duration::from_secs(60), "the desktop's dialog asked");
             std::thread::sleep(Duration::from_millis(5));
         }
         let ssh = format!("pick file in {}", dir.path().join("home/.ssh").display());
@@ -663,7 +707,7 @@ mod tests {
         let started = Instant::now();
         let ran = || pwsh.lock().unwrap().iter().map(|r| r.script.clone()).collect::<Vec<_>>();
         while !ran().iter().any(|s| s.contains("& ssh -o ConnectTimeout=15 -t -p 2222 -- 'deploy@web1.example.com' 'df -h /'")) {
-            assert!(started.elapsed() < Duration::from_secs(10), "{:?}", ran());
+            assert!(started.elapsed() < Duration::from_secs(60), "{:?}", ran());
             std::thread::sleep(Duration::from_millis(5));
         }
         // (Its run ended before the next, which would otherwise be refused as already running)

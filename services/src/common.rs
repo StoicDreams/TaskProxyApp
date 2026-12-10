@@ -322,8 +322,62 @@ pub(crate) fn walk_project_files(
     }
 }
 
+/// Whether `text` matches the glob `pattern`: `*` any run of characters, and `?` any one character when `question`
+/// (otherwise a plain `?`); `ignore_case` compares ASCII letters case aside. One pass with a backtrack to the last
+/// `*`, so it takes time in proportion to pattern times text (2026-12-09: the recursive match tried both ways at every
+/// `*`, and a project's `*a*a*a*a*a*a*a*a*b` against a long name hung the log threads and script starts).
+pub(crate) fn glob_match(pattern: &str, text: &str, question: bool, ignore_case: bool) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let same = |a: char, b: char| if ignore_case { a.eq_ignore_ascii_case(&b) } else { a == b };
+    let (mut pi, mut ti) = (0, 0);
+    // (The last `*` seen, and where in the text it was tried to end)
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if pi < p.len() && ((question && p[pi] == '?') || same(p[pi], t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// (2026-12-09) A pattern of many `*`s against a long name that nearly matches ends at once.
+    #[test]
+    fn globs_with_many_stars_end_on_long_names() {
+        let pattern = format!("{}b", "*a".repeat(20));
+        let name = "a".repeat(255);
+        assert!(!glob_match(&pattern, &name, true, true));
+        assert!(!glob_match(&pattern, &name, false, false));
+        assert!(glob_match(&pattern, &format!("{name}b"), true, true));
+    }
+
+    #[test]
+    fn globs_keep_their_wildcards_and_case() {
+        assert!(glob_match("*.LOG", "app.log", true, true));
+        assert!(!glob_match("*.LOG", "app.log", false, false));
+        assert!(glob_match("a?c", "abc", true, false));
+        assert!(!glob_match("a?c", "abc", false, false));
+        assert!(glob_match("a?c", "a?c", false, false));
+        assert!(glob_match("", "", true, true));
+        assert!(!glob_match("", "x", true, true));
+        assert!(glob_match("**", "", true, true));
+        assert!(!glob_match("a*a", "a", true, true));
+        assert!(glob_match("*é*", "café.txt", false, false));
+        assert!(glob_match("b*d*.ps1", "build.ps1", false, false));
+        assert!(!glob_match("*.ps1", "build.ps1.bak", false, false));
+    }
 
     #[test]
     fn powershell_strings_hold_every_quote_that_would_end_them() {

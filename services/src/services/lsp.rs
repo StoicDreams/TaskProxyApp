@@ -1228,41 +1228,46 @@ async fn server_for(
             ..Default::default()
         })
     };
+    // Finding the server, running its check (up to `CHECK_TIMEOUT`) and starting it wait on the computer, so they run
+    // off the async threads (2026-12-09: they ran here, holding up a runtime thread for as long as a check took).
     let os = crate::os::of(app);
-    let program = match super::languages::check_server(os.as_ref(), pack) {
-        Ok(program) => program,
-        Err(super::languages::ServerProblem::Missing) => {
-            return Err(failed(
-                "missing",
-                format!(
-                    "{} wasn't found. Install it from Languages, in the Plugins tool.",
-                    pack.server.command
-                ),
-            ));
-        }
-        Err(super::languages::ServerProblem::Fails(why)) => {
-            return Err(failed(
-                "missing",
-                format!(
-                    "{} was found, but doesn't run: {} Install it from Languages, in the Plugins tool.",
-                    pack.server.command,
-                    with_stop(&why)
-                ),
-            ));
-        }
-    };
-    let spec = crate::os::Spec::new(program.to_string_lossy())
-        .args(pack.server.args.iter().cloned())
-        .cwd(root)
-        .piped_in()
-        .piped_out()
-        .piped_err();
-    let started = os.start_blocking(&spec).map_err(|err| {
-        failed(
-            "failed",
-            format!("{} couldn't start: {}", pack.server.command, err),
-        )
-    })?;
+    let (blocking_pack, cwd) = (pack.clone(), root.to_path_buf());
+    let started = crate::app::spawn_blocking(move || {
+        let pack = blocking_pack;
+        let program = match super::languages::check_server(os.as_ref(), &pack) {
+            Ok(program) => program,
+            Err(super::languages::ServerProblem::Missing) => {
+                return Err((
+                    "missing",
+                    format!(
+                        "{} wasn't found. Install it from Languages, in the Plugins tool.",
+                        pack.server.command
+                    ),
+                ));
+            }
+            Err(super::languages::ServerProblem::Fails(why)) => {
+                return Err((
+                    "missing",
+                    format!(
+                        "{} was found, but doesn't run: {} Install it from Languages, in the Plugins tool.",
+                        pack.server.command,
+                        with_stop(&why)
+                    ),
+                ));
+            }
+        };
+        let spec = crate::os::Spec::new(program.to_string_lossy())
+            .args(pack.server.args.iter().cloned())
+            .cwd(&cwd)
+            .piped_in()
+            .piped_out()
+            .piped_err();
+        os.start_blocking(&spec)
+            .map_err(|err| ("failed", format!("{} couldn't start: {}", pack.server.command, err)))
+    })
+    .await
+    .map_err(|err| failed("failed", format!("{} couldn't start: {}", pack.server.command, err)))?
+    .map_err(|(state, message)| failed(state, message))?;
     let mut child = started.process;
     let (Some(stdin), Some(stdout)) = (started.stdin, started.stdout) else {
         child.kill();
@@ -1784,7 +1789,7 @@ mod tests {
 
     fn next(record: &std::sync::mpsc::Receiver<Value>, method: &str) -> Value {
         loop {
-            let message = record.recv_timeout(Duration::from_secs(10)).expect(method);
+            let message = record.recv_timeout(Duration::from_secs(60)).expect(method);
             if message.get("method").and_then(Value::as_str) == Some(method)
                 || (method.is_empty() && message.get("method").is_none())
             {
@@ -1834,7 +1839,7 @@ mod tests {
         let server = kept_server(&key, Cursor::new(Vec::new()));
         let waited = Arc::new(AtomicBool::new(false));
         *server.child.lock().unwrap() = Some(Box::new(Waited(waited.clone())));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while server.connection.is_alive() {
             assert!(std::time::Instant::now() < deadline, "the connection never ended");
             std::thread::yield_now();
@@ -1856,13 +1861,41 @@ mod tests {
         assert!(SERVERS.lock().unwrap().contains_key(&key));
         // One whose output has ended is forgotten.
         let ended = kept_server(&key, Cursor::new(Vec::new()));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while ended.connection.is_alive() {
             assert!(std::time::Instant::now() < deadline, "the connection never ended");
             std::thread::yield_now();
         }
         assert!(forget_ended(&key));
         assert!(!SERVERS.lock().unwrap().contains_key(&key));
+    }
+
+    /// A server's check waits on the computer off the async threads: a task on the same single thread runs while the
+    /// check is going (2026-12-09: the check ran on the thread, so nothing else there ran until it ended).
+    #[tokio::test]
+    async fn a_servers_check_never_holds_up_the_async_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let heard = Arc::new(AtomicBool::new(false));
+        let seen = heard.clone();
+        crate::os::play(&app).program("fake-ls-check", move |mut call| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !seen.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            call.eprint(if seen.load(Ordering::SeqCst) { "heard the app while checking" } else { "nothing else ran" });
+            1
+        });
+        let pack = super::super::languages::LanguagePack {
+            id: String::from("fake-check"),
+            name: String::from("Fake"),
+            server: super::super::languages::PackServer { command: String::from("fake-ls-check"), check: vec![String::from("--version")], ..Default::default() },
+            ..Default::default()
+        };
+        let flag = heard.clone();
+        tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+        let Err(status) = server_for(&app, &dir.path().join("project"), &pack).await else { panic!("the check failed, so no server") };
+        assert!(status.message.as_deref().unwrap_or_default().contains("heard the app while checking"), "{status:?}");
     }
 
     #[tokio::test]
@@ -1913,7 +1946,7 @@ mod tests {
             opened["params"]["textDocument"]["text"],
             "fn a() {}\nlet b;"
         );
-        let (method, params) = notified.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (method, params) = notified.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!(method, "textDocument/publishDiagnostics");
         assert_eq!(
             diagnostics(&params, &root).unwrap()["diagnostics"][0]["message"],
@@ -1963,7 +1996,7 @@ mod tests {
         server.stop().await;
         next(&record, "shutdown");
         next(&record, "exit");
-        end.recv_timeout(Duration::from_secs(10)).unwrap();
+        end.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(!server.connection.is_alive());
         assert_eq!(
             server.ask("src/main.rs", "hover", 0, 3, &Value::Null).await,

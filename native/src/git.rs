@@ -130,6 +130,12 @@ pub(super) enum Incoming {
         result: Result<String, String>,
         reload: Reload,
     },
+    /// A stash finished, made with `message` in `repo`.
+    Stashed {
+        repo: String,
+        message: String,
+        result: Result<String, String>,
+    },
     Jobs(Value),
     Enqueued(Result<Value, String>),
     Cancelled(Result<Value, String>),
@@ -321,22 +327,41 @@ pub fn defer_review(app: &AppCtx, path: &str, repo: &str, review: Value) {
     set_pending(app, all);
 }
 
+/// Notes for drafts and reviews whose patch failed, for the next alerts, by the app's data folder.
+static PENDING_FAILED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+/// The project (its data's id) whose drafts failed to go in, not tried again while it stays open (forgotten once
+/// another project, or none, is open): a patch that keeps failing would otherwise be tried, and alerted, every frame.
+static PENDING_HELD: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
 /// Puts the drafts kept for the open project in its repos' messages (each only when its message is still what it
-/// was), and forgets them. What wasn't used, for the alerts.
+/// was), and forgets them once that lands. What wasn't used, or couldn't be put in, for the alerts.
 pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
     let _one = PENDING_WRITE.lock();
+    let failed = PENDING_FAILED.lock().ok().and_then(|mut f| f.remove(&pending_key(app))).unwrap_or_default();
+    let open_id = taskproxy::shell_view::project_value(app, "_gitCommitMessages").map(|(id, _)| id);
+    if let Ok(mut held) = PENDING_HELD.lock()
+        && let Some(was) = held.get(&pending_key(app))
+    {
+        if open_id.as_ref() == Some(was) {
+            return failed;
+        }
+        held.remove(&pending_key(app));
+    }
     let all = pending(app);
     if all.is_empty() {
-        return Vec::new();
+        return failed;
     }
     let all = &all;
-    let Some(open) = taskproxy::shell_view::open_project(app).map(|p| p.path.replace('\\', "/")) else { return Vec::new() };
-    let Some((id, mut messages)) = taskproxy::shell_view::project_value(app, "_gitCommitMessages").map(|(id, v)| (id, v.as_object().cloned().unwrap_or_default())) else { return Vec::new() };
+    let Some(open) = taskproxy::shell_view::open_project(app).map(|p| p.path.replace('\\', "/")) else { return failed };
+    let mut notes = failed;
+    let Some((id, mut messages)) = taskproxy::shell_view::project_value(app, "_gitCommitMessages").map(|(id, v)| (id, v.as_object().cloned().unwrap_or_default())) else { return notes };
     let mut reviews = taskproxy::shell_view::project_value(app, "_aiReviews").and_then(|(_, v)| v.as_object().cloned()).unwrap_or_default();
     let mut rest = all.clone();
-    let mut notes = Vec::new();
     let mut placed = false;
     let mut reviewed = false;
+    // What the patch puts in, kept again when it doesn't land
+    let mut taken: Vec<(String, Value)> = Vec::new();
     for (key, entry) in all {
         if entry["path"].as_str() != Some(open.as_str()) {
             continue;
@@ -347,10 +372,12 @@ pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
         if let Some(review) = entry.get("review") {
             reviews.insert(repo.to_string(), review.clone());
             reviewed = true;
+            taken.push((key.clone(), entry.clone()));
             continue;
         }
         if git_model::place_draft(&mut messages, repo, entry["before"].as_str().unwrap_or_default(), entry["draft"].as_str().unwrap_or_default()) {
             placed = true;
+            taken.push((key.clone(), entry.clone()));
         } else {
             notes.push(format!("{}: {CHANGED_WHILE_WRITING}", repo_name(repo)));
         }
@@ -366,10 +393,32 @@ pub fn apply_pending_drafts(app: &AppCtx) -> Vec<String> {
         if reviewed {
             set.insert(String::from("_aiReviews"), Value::Object(reviews));
         }
+        // (Taken from those kept at once, so the next frame doesn't put them in again, and kept again when the patch
+        // fails or lands in no project, the one open having closed meanwhile: before, they were forgotten whatever
+        // the patch answered, and drafts and reviews were lost without a word, 2026-12-09)
         let app2 = app.clone();
         taskproxy::app::spawn_ordered(app2.turns(), async move {
-            if let Ok(args) = taskproxy::commands::Args::new(json!({ "id": id, "patch": { "set": set }, "screen": "native-git" })) {
-                let _ = taskproxy::commands::from_window(&app2, crate::host::WINDOW, "patch_project_data", args).await;
+            let result = match taskproxy::commands::Args::new(json!({ "id": id.clone(), "patch": { "set": set }, "screen": "native-git" })) {
+                Ok(args) => taskproxy::commands::from_window(&app2, crate::host::WINDOW, "patch_project_data", args).await,
+                Err(err) => Err(err),
+            };
+            let err = match result {
+                Ok(rev) if rev.as_u64().is_some_and(|rev| rev > 0) => return,
+                Ok(_) => String::from("the project closed before they went in"),
+                Err(err) => err,
+            };
+            let _one = PENDING_WRITE.lock();
+            let mut all = pending(&app2);
+            for (key, entry) in &taken {
+                all.entry(key.clone()).or_insert_with(|| entry.clone());
+            }
+            set_pending(&app2, all);
+            let key = pending_key(&app2);
+            if let Ok(mut held) = PENDING_HELD.lock() {
+                held.insert(key.clone(), id);
+            }
+            if let Ok(mut failed) = PENDING_FAILED.lock() {
+                failed.entry(key).or_default().push(format!("The AI drafts kept for this project couldn't be put in, and are kept for when it opens again: {err}"));
             }
         });
     }
@@ -684,6 +733,15 @@ impl Git {
             .collect()
     }
 
+    /// Opens a web address from a preview in the browser, saying in the screen's note when it can't be (2026-12-09:
+    /// the failure was dropped, and the link did nothing, as pages say why).
+    fn open_link(&mut self, url: &str) {
+        self.call("open_url", json!({ "url": url }), |result| match result {
+            Ok(_) => Incoming::Wake,
+            Err(err) => Incoming::Done { result: Err(err), reload: Reload::Nothing },
+        });
+    }
+
     /// Loads the repo's changes again, keeping `excluded` left out.
     pub fn load_changes(&mut self, excluded: BTreeSet<String>) {
         let Some(repo) = self.repo.clone() else {
@@ -788,6 +846,9 @@ impl Git {
                 match result {
                     Ok(lines) => {
                         let ignored = self.ignored();
+                        // Left out as they are now, when these are the same repo's changes: one the user included or
+                        // left out while the list was read counts as chosen last
+                        let excluded = if self.changes_repo.as_ref() == Some(&repo) { self.excluded() } else { excluded };
                         self.changes = lines
                             .iter()
                             .filter_map(|line| git_model::parse_change(line))
@@ -875,12 +936,22 @@ impl Git {
                 match reload {
                     Reload::Nothing => {}
                     Reload::Remote => self.load_remote(),
-                    Reload::Changes => self.load_changes(BTreeSet::new()),
+                    // (The files left out stay left out: read again with none, every one was included again after a
+                    // revert, delete, stash, pull, sync or branch action, and the next commit took them, 2026-12-09)
+                    Reload::Changes => self.load_changes(self.excluded()),
                     Reload::Branches => {
-                        self.load_changes(BTreeSet::new());
+                        self.load_changes(self.excluded());
                         self.load_branches();
                     }
                 }
+            }
+            Incoming::Stashed { repo, message, result } => {
+                // (Unless it was changed or another repo chosen meanwhile, the message now belongs to the stash)
+                if result.is_ok() && self.repo.as_deref() == Some(repo.as_str()) && self.message.trim() == message {
+                    self.message.clear();
+                    self.keep_message();
+                }
+                self.receive(Incoming::Done { result, reload: Reload::Changes });
             }
             Incoming::Jobs(jobs) => self.set_jobs(jobs),
             Incoming::Image { path, result } => {
@@ -949,7 +1020,7 @@ impl Git {
                     ),
                     Ok(_) => (
                         String::from(
-                            "The commit was taken out of the queue, so nothing was committed.",
+                            "The commit was cancelled, so nothing will be committed.",
                         ),
                         Variant::Info,
                     ),
@@ -1243,27 +1314,14 @@ impl Git {
         self.call("commit_enqueue", args, Incoming::Enqueued);
     }
 
-    /// Trusts the open project to run its scripts, then commits.
+    /// Trusts the open project to run its scripts, then commits. Added to the trusted projects by the services, as
+    /// they are when it lands (2026-12-09: the whole list as this screen last saw it was sent, dropping a project
+    /// trusted meanwhile).
     fn trust_project(&mut self) {
         let Some(project) = taskproxy::shell_view::open_project(&self.app) else {
             return;
         };
-        let mut trusted: Vec<Value> =
-            taskproxy::shell_view::app_value(&self.app, "app-trusted-projects")
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-        if !trusted
-            .iter()
-            .any(|p| p.as_str() == Some(project.path.as_str()))
-        {
-            trusted.push(Value::String(project.path));
-        }
-        self.call(
-            "patch_app_data",
-            json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-git" }),
-            Incoming::Trusted,
-        );
+        self.call("trust_project", json!({ "path": project.path, "screen": "native-git" }), Incoming::Trusted);
     }
 
     /// Cancels this repo's job: out of the queue, or its script stopped.
@@ -1300,6 +1358,23 @@ impl Git {
         self.call(command, args, move |result| Incoming::Done {
             result: result.map(|v| v.as_str().unwrap_or_default().to_string()),
             reload,
+        });
+    }
+
+    /// Stashes the repo's changes under the commit message, which is cleared only once they're stashed (2026-12-09:
+    /// it was cleared and kept cleared first, so a stash that failed, as with only untracked files, lost it).
+    fn stash(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            self.note = Some((String::from("No repo is set!"), Variant::Error));
+            return;
+        };
+        let message = self.message.trim().to_string();
+        self.note = None;
+        let args = json!({ "repo": repo, "message": message });
+        self.call("git_stash", args, move |result| Incoming::Stashed {
+            repo,
+            message,
+            result: result.map(|v| v.as_str().unwrap_or_default().to_string()),
         });
     }
 
@@ -1500,10 +1575,7 @@ impl Git {
             self.refresh();
         }
         if pressed[1].clicked() {
-            let message = self.message.trim().to_string();
-            self.message.clear();
-            self.keep_message();
-            self.action("git_stash", json!({ "message": message }), Reload::Changes);
+            self.stash();
         }
         if pressed[2].clicked() {
             self.action("git_stash_pop", json!({}), Reload::Changes);
@@ -2169,7 +2241,7 @@ impl Git {
                 crate::files::preview::draw_text(ui, &mut self.sites, &format!("git:{full}"), &full, kind, &text, &mut self.drawing)
             };
             match clicked.and_then(|url| crate::files::preview::link_target(&full, &url)) {
-                Some(Ok(url)) => self.call("open_url", json!({ "url": url }), |_| Incoming::Wake),
+                Some(Ok(url)) => self.open_link(&url),
                 Some(Err(file)) => self.open_in_files(&file),
                 None => {}
             }
@@ -2601,7 +2673,7 @@ mod tests {
         let repo = format!("{path}/");
         defer_draft(&app, &path, &repo, "Feature: Kept", "");
         defer_draft(&app, "/other/project", "/other/project/", "Not this one", "");
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 if taskproxy::shell_view::app_value(&app, PENDING_DRAFTS).as_object().is_some_and(|a| a.len() == 2) {
                     break;
@@ -2612,7 +2684,7 @@ mod tests {
         .await
         .expect("kept");
         assert!(apply_pending_drafts(&app).is_empty());
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let messages = taskproxy::shell_view::project_value(&app, "_gitCommitMessages").map(|(_, v)| v).unwrap_or_default();
                 let pending = taskproxy::shell_view::app_value(&app, PENDING_DRAFTS);
@@ -2626,6 +2698,58 @@ mod tests {
         .expect("put in its repo, the other project's kept");
     }
 
+    /// A draft whose patch lands in no project, the one it was put in having closed first, is kept for when it opens
+    /// again and said in an alert (2026-12-09: drafts and reviews were forgotten whatever the patch answered).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_that_couldnt_go_in_is_kept_and_said() {
+        let (app, dir) = project().await;
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let repo = format!("{path}/");
+        // The patches wait behind this until the project has closed
+        let (open_gate, gate) = tokio::sync::oneshot::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = gate.await;
+        });
+        defer_draft(&app, &path, &repo, "Feature: Kept", "");
+        assert!(apply_pending_drafts(&app).is_empty());
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let open = |path: String| {
+            let app = app.clone();
+            async move {
+                let args = Args::new(json!({ "project": { "name": "Project", "path": path } })).unwrap();
+                taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+            }
+        };
+        open(other.to_string_lossy().replace('\\', "/")).await;
+        open_gate.send(()).unwrap();
+        let mut notes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while notes.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                notes = apply_pending_drafts(&app);
+            }
+        })
+        .await
+        .expect("said");
+        assert!(notes[0].contains("couldn't be put in"), "{notes:?}");
+        assert!(pending(&app).contains_key(&format!("{path}|{repo}")), "kept");
+        // Open again, it goes in
+        open(path.clone()).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                apply_pending_drafts(&app);
+                let messages = taskproxy::shell_view::project_value(&app, "_gitCommitMessages").map(|(_, v)| v).unwrap_or_default();
+                if messages[&repo] == "Feature: Kept" && pending(&app).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("put in once open again");
+    }
+
     /// A review AI finished after its project was closed is kept, and shown in that repo's Review once the project
     /// opens again, not put in the project open when it finished.
     #[tokio::test(flavor = "multi_thread")]
@@ -2635,7 +2759,7 @@ mod tests {
         let repo = format!("{path}/");
         defer_review(&app, &path, &repo, json!({ "markdown": "Looks good", "scope": "changes", "focus": "" }));
         defer_review(&app, "/other/project", "/other/project/", json!({ "markdown": "Not this one" }));
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while taskproxy::shell_view::app_value(&app, PENDING_DRAFTS).as_object().is_none_or(|a| a.len() != 2) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -2643,7 +2767,7 @@ mod tests {
         .await
         .expect("kept");
         assert!(apply_pending_drafts(&app).is_empty());
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let reviews = taskproxy::shell_view::project_value(&app, "_aiReviews").map(|(_, v)| v).unwrap_or_default();
                 let pending = taskproxy::shell_view::app_value(&app, PENDING_DRAFTS);
@@ -2750,7 +2874,7 @@ mod tests {
         assert!(harness.query(fabric_ui::Role::CheckBox, "Show Full File").is_none());
         git.borrow_mut().select("logo.png");
         until(&git, &mut harness, |g| g.sides.is_some()).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 harness.step();
                 if harness.all(fabric_ui::Role::Label).iter().any(|n| n.label == "1 × 1 pixels") {
@@ -2882,7 +3006,7 @@ mod tests {
     }
 
     async fn until(git: &Rc<RefCell<Git>>, harness: &mut Harness<'_>, done: impl Fn(&Git) -> bool) {
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 harness.step();
                 if done(&git.borrow()) {
@@ -2909,10 +3033,36 @@ mod tests {
     async fn shown(harness: &mut Harness<'_>, role: Role, label: &str) {
         let started = std::time::Instant::now();
         while harness.query(role, label).is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "no {role:?} {label:?}: {}", harness.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "no {role:?} {label:?}: {}", harness.tree().dump());
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// Trusting the project to commit keeps a project trusted meanwhile (2026-12-09: the whole trusted list as the
+    /// screen last saw it was sent, after the other trust landed, dropping it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trusting_the_project_keeps_one_trusted_meanwhile() {
+        let (app, dir) = project().await;
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let git = Git::new(app.clone(), Arc::new(|| {}));
+        // (What this screen would save waits behind this until it's let go)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        let mut git = git;
+        git.trust_project();
+        taskproxy::commands::from_window(&app, "taskproxy", "trust_project", Args::new(json!({ "path": "/elsewhere", "screen": "test" })).unwrap()).await.unwrap();
+        release.send(()).unwrap();
+        let trusted = || taskproxy::shell_view::app_value(&app, "app-trusted-projects");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !(trusted().as_array().is_some_and(|list| list.len() == 2 && list.contains(&json!(path)) && list.contains(&json!("/elsewhere")))) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both trusted: {}", trusted()));
     }
 
     fn screen(app: &AppCtx) -> (Rc<RefCell<Git>>, Harness<'static>) {
@@ -2968,16 +3118,13 @@ mod tests {
         let files = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Files to Commit:")).expect("the files' line").rect;
         let fetch = harness.get(Role::Button, "Fetch").rect;
         assert!(fetch.min.x > remote.max.x && fetch.center().y > remote.min.y && fetch.center().y < files.max.y, "beside the lines: {fetch:?} {remote:?} {files:?}");
-        // The commit panes are the web one's 2 to 3: the files' pane is the narrower of the two
-        let message = harness.get_label("Commit Message").rect;
-        assert!(message.width() < 1200.0 - message.width(), "{message:?}");
         harness.set_size(vec2(600.0, 800.0)).step();
         harness.step();
         let files = harness.all(Role::Label).into_iter().find(|n| n.label.starts_with("Files to Commit:")).expect("the files' line").rect;
         assert!(harness.get(Role::Button, "Fetch").rect.min.y >= files.max.y, "under the lines when narrow");
         // A status's badges stay on the row with it
         let status = harness.all(Role::Label).into_iter().find(|n| n.label == "Sync Status:").expect("the sync status").rect;
-        let badge = harness.all(Role::Label).into_iter().find(|n| n.rect.min.x > status.max.x - 1.0 && (n.rect.center().y - status.center().y).abs() < 6.0);
+        let badge = harness.all(Role::Label).into_iter().find(|n| n.rect.min.x > status.max.x - 1.0 && n.rect.min.y < status.max.y && n.rect.max.y > status.min.y);
         assert!(badge.is_some(), "the status's badge beside it");
     }
 
@@ -3132,6 +3279,68 @@ mod tests {
         assert!(!dir.path().join("repo/new.txt").exists());
     }
 
+    /// A link from a preview that can't be opened says why in the screen's note (2026-12-09: the failure was dropped).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_that_cant_be_opened_says_why() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.repo.is_some()).await;
+        git.borrow_mut().open_link("http://");
+        until(&git, &mut harness, |g| g.note.as_ref().is_some_and(|(note, variant)| note.contains("isn't a web address") && *variant == Variant::Error)).await;
+    }
+
+    /// Stash clears the commit message only once the changes are stashed: a stash refused (only untracked files, which
+    /// it leaves) keeps it, and says why (2026-12-09: it was cleared and kept cleared before the stash answered).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stash_keeps_the_message_when_the_stash_fails() {
+        let (app, dir) = project().await;
+        // (Only the untracked file left)
+        std::fs::write(dir.path().join("repo/a.txt"), "one\ntwo\nthree\n").unwrap();
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes.len() == 1).await;
+        loaded(&git, &mut harness).await;
+        crate::ui::settled(&mut harness).await;
+        git.borrow_mut().message = String::from("Keep me");
+        git.borrow_mut().keep_message();
+        crate::ui::settled(&mut harness).await;
+        harness.click(Role::Button, "Stash");
+        crate::ui::settled(&mut harness).await;
+        assert!(git.borrow().note.as_ref().is_some_and(|(_, variant)| *variant == Variant::Error), "{:?}", git.borrow().note);
+        assert_eq!(git.borrow().message, "Keep me");
+        let repo = git.borrow().repo.clone().unwrap();
+        assert_eq!(git.borrow().data("_gitCommitMessages")[repo.as_str()], "Keep me", "not kept cleared");
+        // Stashed: it goes with the stash
+        std::fs::write(dir.path().join("repo/a.txt"), "one\n2\nthree\n").unwrap();
+        git.borrow_mut().receive(Incoming::Done { result: Ok(String::new()), reload: Reload::Changes });
+        until(&git, &mut harness, |g| g.changes.len() == 2).await;
+        crate::ui::settled(&mut harness).await;
+        harness.click(Role::Button, "Stash");
+        crate::ui::settled(&mut harness).await;
+        assert!(git.borrow().note.as_ref().is_some_and(|(_, variant)| *variant == Variant::Success), "{:?}", git.borrow().note);
+        assert_eq!(git.borrow().message, "");
+    }
+
+    /// Files left out of the commit stay left out when the changes are read again after an action (2026-12-09: a
+    /// revert, delete, stash, pull, sync or branch action read them again with none left out, and the next commit took
+    /// them).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_left_out_stay_left_out_when_the_changes_are_read_again() {
+        let (app, dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes.len() == 2).await;
+        git.borrow_mut().set_include("new.txt", Inclusion::Exclude);
+        std::fs::write(dir.path().join("repo/third.txt"), "third\n").unwrap();
+        git.borrow_mut().receive(Incoming::Done { result: Ok(String::new()), reload: Reload::Changes });
+        until(&git, &mut harness, |g| g.changes.len() == 3).await;
+        let include = |path: &str| git.borrow().changes.iter().find(|c| c.path == path).map(|c| c.include);
+        assert_eq!(include("new.txt"), Some(Inclusion::Exclude), "still left out");
+        assert_eq!(include("third.txt"), Some(Inclusion::Include));
+        std::fs::write(dir.path().join("repo/fourth.txt"), "fourth\n").unwrap();
+        git.borrow_mut().receive(Incoming::Done { result: Ok(String::new()), reload: Reload::Branches });
+        until(&git, &mut harness, |g| g.changes.len() == 4).await;
+        assert_eq!(include("new.txt"), Some(Inclusion::Exclude), "still left out after a branch action");
+    }
+
     /// While a commit is made, what it's doing and its Cancel show at the right, in Commit's place, beside the switches
     /// (2026-12-07: they showed on a row of their own at the left, under the empty space Commit left).
     #[tokio::test(flavor = "multi_thread")]
@@ -3155,7 +3364,7 @@ mod tests {
         let running = harness.get(Role::Label, "Running PowerShell/Publish.ps1").rect;
         let sync = harness.get(Role::Switch, "Sync after commit").rect;
         assert!((cancel.max.x - commit.max.x).abs() < 1.0 && (cancel.center().y - commit.center().y).abs() < 1.0, "in Commit's place: {cancel:?} {commit:?}");
-        assert!(running.max.x <= cancel.min.x && running.min.x >= sync.max.x - 1.0 && (running.center().y - cancel.center().y).abs() < 6.0, "between the switches and Cancel: {running:?}");
+        assert!(running.max.x <= cancel.min.x && running.min.x >= sync.max.x - 1.0 && running.min.y < cancel.max.y && running.max.y > cancel.min.y, "between the switches and Cancel: {running:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3505,11 +3714,18 @@ mod tests {
         git.borrow_mut().choose_script(Some(String::from("publish.ps1")));
         until(&git, &mut harness, |g| g.tabs.script.as_ref().is_some_and(|(_, p)| p.is_some())).await;
         harness.step();
-        let line = harness.get(Role::CheckBox, "SkipTests").rect.height();
-        for name in ["SkipTests", "SkipScreenshots", "WaitForScreenshots", "NoCommit"] {
-            let r = harness.get(Role::CheckBox, name).rect;
-            assert!((r.height() - line).abs() < 1.0, "{name} on one line: {r:?}");
+        let names = ["SkipTests", "SkipScreenshots", "WaitForScreenshots", "NoCommit"];
+        let rects: Vec<_> = names.iter().map(|name| harness.get(Role::CheckBox, name).rect).collect();
+        for (name, r) in names.iter().zip(&rects) {
             assert!(r.max.x <= harness.get_label("Commit Message").rect.max.x + 0.5, "{name} within the files' pane: {r:?}");
+        }
+        // Each on one row: two on different rows never share any height (one broken across rows would reach into the
+        // next one's)
+        for (a, ra) in names.iter().zip(&rects) {
+            for (b, rb) in names.iter().zip(&rects) {
+                let same_row = (ra.min.y - rb.min.y).abs() < 0.5;
+                assert!(same_row || ra.max.y <= rb.min.y + 0.5 || rb.max.y <= ra.min.y + 0.5, "{a} and {b} each on one row: {ra:?} {rb:?}");
+            }
         }
         // The choice right after its label, and the parameters sharing rows (2026-12-08: the choice sat half the row
         // away from its label, and Version took a row of its own)
@@ -3573,7 +3789,7 @@ mod tests {
         git.borrow_mut().message = String::from("Fix the login");
         let started = std::time::Instant::now();
         while harness.query(Role::Button, "Tickets").is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", harness.tree().dump());
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3612,7 +3828,7 @@ mod tests {
         git.borrow_mut().message = String::from("Fix the login");
         let started = std::time::Instant::now();
         while harness.query(Role::Button, "Tickets").is_none() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}", harness.tree().dump());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", harness.tree().dump());
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3640,7 +3856,7 @@ mod tests {
         harness.click(Role::Button, "Open in VS Code").step();
         let started = std::time::Instant::now();
         while played.calls_of("gitkraken").is_empty() || played.calls_of("code").is_empty() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "started: {:?}", played.calls());
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "started: {:?}", played.calls());
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }

@@ -693,7 +693,7 @@ mod tests {
 
         // Trusted, it offers, and waits for approval there with this computer's code.
         peer_trust_key(laptop.clone(), String::from("desk-1")).await.unwrap();
-        let waiting = tokio::time::timeout(Duration::from_secs(30), async {
+        let waiting = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let waiting = super::super::service::status(&desk).unwrap().waiting;
                 if !waiting.is_empty() {

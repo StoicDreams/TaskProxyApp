@@ -70,6 +70,11 @@ pub fn servers_save(app: &AppCtx, servers: Servers) -> Result<(), String> {
             let which = if bad.name.trim().is_empty() { String::new() } else { format!(" ({})", bad.name.trim()) };
             return Err(format!("Each of {}'s commands needs a name and what it runs{which}.", server.name));
         }
+        // (A command is run by its name: 2026-12-09, two of one name ran the first whichever was clicked)
+        let mut names = std::collections::HashSet::new();
+        if let Some(twice) = server.actions.iter().find(|a| !names.insert(a.name.trim())) {
+            return Err(format!("{} has two commands named {}: each needs a name of its own.", server.name, twice.name.trim()));
+        }
     }
     let root = super::logs::root(app)?;
     let text = serde_json::to_string_pretty(&servers).map_err(|err| err.to_string())? + "\n";
@@ -110,6 +115,10 @@ pub(crate) async fn server_run(app: AppCtx, server: String, action: String) -> R
     let servers = servers_list(&app)?;
     let found = servers.servers.into_iter().find(|s| s.id == server).ok_or_else(|| String::from("That server isn't saved in this project."))?;
     let act = found.actions.iter().find(|a| a.name == action).cloned().ok_or_else(|| format!("{} has no saved command {action}.", found.name))?;
+    // (The file can be written outside the app: which of two of one name is meant isn't known, so neither runs)
+    if found.actions.iter().filter(|a| a.name.trim() == action.trim()).count() > 1 {
+        return Err(format!("{} has two commands named {}: each needs a name of its own.", found.name, action.trim()));
+    }
     if !super::logs::valid_host(&found.host) {
         return Err(format!("{} needs a server: a host name or address.", found.name));
     }
@@ -190,6 +199,26 @@ mod tests {
         assert!(bad(Server { actions: vec![ServerAction { name: String::new(), command: String::from("ls") }], ..server() }).ends_with("what it runs."));
         let twice = servers_save(&app, Servers { servers: vec![server(), server()] }).unwrap_err();
         assert!(twice.contains("id of its own"));
+    }
+
+    /// (2026-12-09) Two commands of one server named the same are refused when saved, and neither runs when the file
+    /// was written with them outside the app.
+    #[tokio::test]
+    async fn two_commands_of_one_name_are_refused_and_never_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path()).await;
+        let actions = vec![
+            ServerAction { name: String::from("Clear"), command: String::from("rm -rf /tmp/cache") },
+            ServerAction { name: String::from("Clear "), command: String::from("rm -rf /var/data") },
+        ];
+        let both = Server { actions: actions.clone(), ..server() };
+        assert_eq!(servers_save(&app, Servers { servers: vec![both.clone()] }).unwrap_err(), "Web 1 has two commands named Clear: each needs a name of its own.");
+        assert!(!dir.path().join("repo").join(SERVERS_FILE).exists(), "nothing saved");
+        let written = Server { actions: vec![actions[0].clone(), actions[0].clone()], ..server() };
+        std::fs::create_dir_all(dir.path().join("repo/.taskproxy")).unwrap();
+        std::fs::write(dir.path().join("repo").join(SERVERS_FILE), serde_json::to_string(&Servers { servers: vec![written] }).unwrap()).unwrap();
+        let err = server_run(app.clone(), String::from("web1"), String::from("Clear")).await.unwrap_err();
+        assert_eq!(err, "Web 1 has two commands named Clear: each needs a name of its own.");
     }
 
     /// A saved command runs only in a trusted project, and only one saved there.

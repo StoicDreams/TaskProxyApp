@@ -43,7 +43,7 @@ pub fn new_page_id() -> String {
 /// This year, on this computer's clock (for the copyright).
 pub fn current_year() -> i32 {
     use chrono::Datelike;
-    chrono::Local::now().year()
+    crate::clock::now().year()
 }
 
 /// A new security key, as Settings generates one: five groups of four characters, each drawn at random by the
@@ -671,11 +671,11 @@ mod tests {
         {
             let mut project = app.state::<CurrentProject>().lock().unwrap();
             project.id = "1".into();
-            project.variables = vec!["name|text|Erik".into()];
+            project.variables = vec!["name|text|Pat".into()];
         }
         assert_eq!(
             project_variables(&app),
-            Some(("1".into(), vec!["name|text|Erik".into()]))
+            Some(("1".into(), vec!["name|text|Pat".into()]))
         );
         assert_eq!(app_variables(&app), vec!["token|secret|"]);
     }

@@ -24,20 +24,40 @@ pub(crate) async fn install_update(app: AppCtx) -> Result<String, String> {
     if installed == crate::app::Installed::Nothing {
         return Ok("App is up to date.".to_string());
     }
+    after_install(&app, installed).await
+}
+
+/// Saves what's open, then ends or restarts into the update installed. A save that fails stops it there, with the
+/// error, so nothing changed is lost to the restart (2026-12-09: the saves' errors were dropped and it restarted).
+async fn after_install(app: &AppCtx, installed: crate::app::Installed) -> Result<String, String> {
     // Restarting or ending skips the save that normally happens when the window closes.
-    if let Ok(data) = get_state_data::<TaskProxyData>(&app) {
-        _ = save_app_data_to_local_storage(&app, &data).await;
-    }
-    if let Ok(data) = get_state_data::<ProjectData>(&app)
-        && !data.id.is_empty()
+    let mut unsaved = Vec::new();
+    // (App data never read is the blank default, and is never written over what's saved: nothing of it to lose)
+    if let Ok(data) = get_state_data::<TaskProxyData>(app)
+        && data.is_saved
+        && let Err(err) = save_app_data_to_local_storage(app, &data).await
     {
-        _ = persist_project_data(data, &app).await;
+        unsaved.push(err);
+    }
+    if let Ok(data) = get_state_data::<ProjectData>(app)
+        && !data.id.is_empty()
+        && let Err(err) = persist_project_data(data, app).await
+    {
+        unsaved.push(err);
+    }
+    if !unsaved.is_empty() {
+        let why = unsaved.join(" ");
+        return Err(if installed == crate::app::Installed::Exit {
+            format!("The update is ready to install, but your changes couldn't be saved ({why}). Save them, then close Task Proxy to finish updating.")
+        } else {
+            format!("The update is installed, but your changes couldn't be saved ({why}). Save them, then restart Task Proxy to finish updating.")
+        });
     }
     if installed == crate::app::Installed::Exit {
         app.exit(0);
         return Ok("Update installing...".to_string());
     }
-    restart_app(&app).await.map_err(|err| {
+    restart_app(app).await.map_err(|err| {
         format!(
             "The update was installed, but Task Proxy could not restart itself ({}). Close Task Proxy and open it again to finish updating.",
             err
@@ -136,6 +156,28 @@ mod tests {
         let played = Played::new();
         let spec = restart_spec(&played, std::path::Path::new("/opt/taskproxy"));
         assert!(spec.env.iter().any(|(name, value)| name == REPLACES && value.as_deref() == Some("1")), "{:?}", spec.env);
+    }
+
+    /// A save that fails before restarting into an update is said, and the app isn't restarted, so the changes it
+    /// holds aren't lost (2026-12-09: the save's error was dropped and it restarted).
+    #[tokio::test]
+    async fn an_update_never_restarts_over_changes_that_couldnt_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        // (The data folder is a file, so nothing can be saved in it)
+        std::fs::write(dir.path().join("data"), "x").unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let played = crate::os::play(&app);
+        std::fs::create_dir_all(dir.path().join("shop")).unwrap();
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = String::from("an-update-never-restarts");
+            project.path = dir.path().join("shop").to_string_lossy().to_string();
+        }
+        for installed in [crate::app::Installed::Restart, crate::app::Installed::Exit] {
+            let err = after_install(&app, installed).await.unwrap_err();
+            assert!(err.contains("your changes couldn't be saved") && err.contains("Save them"), "{err}");
+        }
+        assert!(played.calls().is_empty(), "no new copy started: {:?}", played.calls());
     }
 
     #[tokio::test]

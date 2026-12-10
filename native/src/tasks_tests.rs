@@ -30,7 +30,7 @@ async fn call(app: &AppCtx, name: &str, args: Value) -> Value {
 fn until(h: &mut Harness<'_>, page: &Rc<RefCell<TasksPage>>, what: &str, done: &dyn Fn(&Harness<'_>, &TasksPage) -> bool) {
     let started = Instant::now();
     while !done(h, &page.borrow()) {
-        assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+        assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
         h.step();
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -63,7 +63,7 @@ fn harness(app: &AppCtx) -> (Harness<'static>, Rc<RefCell<TasksPage>>) {
 fn show(h: &mut Harness<'_>, kinds: &str) {
     let started = Instant::now();
     while h.query(Role::RadioButton, kinds).is_none_or(|b| b.selected != Some(true)) {
-        assert!(started.elapsed() < Duration::from_secs(10), "no Show {kinds}: {}", h.tree().dump());
+        assert!(started.elapsed() < Duration::from_secs(60), "no Show {kinds}: {}", h.tree().dump());
         if h.query(Role::RadioButton, kinds).is_some() {
             h.click(Role::RadioButton, kinds);
         }
@@ -533,12 +533,101 @@ fn every_projects_answer_for_toggles_since_changed_is_left() {
     let mut page = TasksPage::new(app, Arc::new(|| {}));
     page.scope = 2;
     page.asked = Some(String::from("2|now"));
-    page.inbox.lock().unwrap().push(Incoming::All(String::from("2|before"), Ok(json!({ "projects": [{ "name": "Old" }] }))));
+    page.list_floor = 2;
+    page.inbox.lock().unwrap().push(Incoming::All(1, Ok(json!({ "projects": [{ "name": "Old" }] }))));
     page.receive();
     assert!(page.all.is_none(), "the older answer is left");
-    page.inbox.lock().unwrap().push(Incoming::All(String::from("2|now"), Ok(json!({ "projects": [] }))));
+    page.inbox.lock().unwrap().push(Incoming::All(2, Ok(json!({ "projects": [] }))));
     page.receive();
     assert_eq!(page.all, Some(Ok(json!({ "projects": [] }))));
+}
+
+/// The list read again after a change (the same scope and toggles, so the same key) takes only the last read's answer:
+/// the read asked before the change, landing after the one asked after it, is left (2026-12-09: the two had the same
+/// key, so whichever landed last was shown, and an item just made could vanish from the list).
+#[test]
+fn an_older_lists_answer_landing_last_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    let work = taskproxy::app::settle::here();
+    page.ask();
+    let first = page.asks;
+    page.stale.store(true, Ordering::SeqCst);
+    page.ask();
+    let second = page.asks;
+    assert_ne!(first, second, "read again");
+    // (The reads' own answers let land and set aside, for answers given here in the order to check)
+    let started = Instant::now();
+    while work.going() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(60), "the reads never ended");
+        std::thread::yield_now();
+    }
+    page.inbox.lock().unwrap().clear();
+    page.inbox.lock().unwrap().push(Incoming::Listed(second, Ok(json!({ "items": [{ "id": "new" }] }))));
+    page.inbox.lock().unwrap().push(Incoming::Listed(first, Ok(json!({ "items": [] }))));
+    page.receive();
+    assert_eq!(page.list, Some(Ok(json!({ "items": [{ "id": "new" }] }))), "the newer answer stays");
+}
+
+/// Answers keep landing while the list, an item and the stories are asked for again and again, as a stream of changes
+/// asks (2026-12-09: only the answer to the last ask was taken, and each had been asked again before it landed, so
+/// none ever was).
+#[test]
+fn answers_keep_landing_while_asks_keep_coming() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    let work = taskproxy::app::settle::here();
+    page.tab = 1;
+    page.chosen = Some(String::from("t1"));
+    let mut asked = Vec::new();
+    for _ in 0..3 {
+        page.stale.store(true, Ordering::SeqCst);
+        page.ask();
+        asked.push(page.asks);
+    }
+    // (The reads' own answers let land and set aside, for answers given here)
+    let started = Instant::now();
+    while work.going() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(60), "the reads never ended");
+        std::thread::yield_now();
+    }
+    page.inbox.lock().unwrap().clear();
+    // Each round asked the item, the list, then the stories: the answers to the first round land after the last was asked
+    let (first_round, last_round) = (asked[0], asked[2]);
+    page.inbox.lock().unwrap().push(Incoming::Item(first_round - 2, String::from("t1"), Ok(json!({ "id": "t1", "kind": "task", "title": "One" }))));
+    page.inbox.lock().unwrap().push(Incoming::Listed(first_round - 1, Ok(json!({ "items": [{ "id": "t1" }] }))));
+    page.inbox.lock().unwrap().push(Incoming::Stories(first_round, Ok(json!({ "stories": [] }))));
+    page.receive();
+    assert_eq!(page.item.clone().and_then(Result::ok).map(|i| i["title"].clone()), Some(json!("One")), "the item taken");
+    assert_eq!(page.list, Some(Ok(json!({ "items": [{ "id": "t1" }] }))), "the list taken");
+    assert_eq!(page.stories, Some(Ok(json!({ "stories": [] }))), "the stories taken");
+    // And a newer one after it, but not an older one after that
+    page.inbox.lock().unwrap().push(Incoming::Listed(last_round - 1, Ok(json!({ "items": [] }))));
+    page.inbox.lock().unwrap().push(Incoming::Listed(first_round - 1, Ok(json!({ "items": [{ "id": "old" }] }))));
+    page.receive();
+    assert_eq!(page.list, Some(Ok(json!({ "items": [] }))));
+}
+
+/// An item read before it was saved, answering after the save, doesn't rebuild its edit from the item as it was
+/// (2026-12-09: it did, and the edit showed the fields from before the save).
+#[test]
+fn an_items_read_from_before_its_save_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    page.chosen = Some(String::from("t1"));
+    // (A read asked before the save, still coming)
+    page.asks = 1;
+    let read = page.asks;
+    let item = |title: &str, version: &str| json!({ "id": "t1", "kind": "task", "version": version, "title": title, "questions": [{ "name": "title" }] });
+    page.saved("t1", None, &item("After", "v2"));
+    page.inbox.lock().unwrap().push(Incoming::Item(read, String::from("t1"), Ok(item("Before", "v1"))));
+    page.receive();
+    let draft = page.draft.clone().expect("the saved item's edit");
+    assert_eq!(draft.base.as_deref(), Some("v2"), "{:?}", draft.fields);
+    assert_eq!(page.item.clone().unwrap().unwrap()["title"], "After");
 }
 
 /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.

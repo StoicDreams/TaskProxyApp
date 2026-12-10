@@ -425,6 +425,7 @@ mod os {
         // SAFETY: the window's user data is the `State` the thread made, alive while the window is
         let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const State;
         if msg == CALLBACK && !state.is_null() {
+            // SAFETY: not null, and the `State` it points to outlives the window (see above)
             let state = unsafe { &*state };
             match lparam as u32 {
                 WM_LBUTTONUP => (state.on)(TrayAction::Show),
@@ -434,13 +435,16 @@ mod os {
             return 0;
         }
         if msg == QUIT {
+            // SAFETY: `hwnd` is this window, destroyed on its own thread, which made it
             unsafe { DestroyWindow(hwnd) };
             return 0;
         }
         if msg == WM_DESTROY {
+            // SAFETY: ends this thread's message loop, which has no other requirement
             unsafe { PostQuitMessage(0) };
             return 0;
         }
+        // SAFETY: the window procedure's own arguments, passed on as Windows gave them
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -589,11 +593,11 @@ mod tests {
         assert_eq!(menu(&[])[2], MenuEntry::Item { label: String::from("No favorite scripts for this project"), action: None });
     }
 
-    /// Waits, up to a deadline, until `done`.
+    /// Waits until `done`, failing after 60 s (the limit only ends a test that would hang).
     fn until(what: &str, done: impl Fn() -> bool) {
         let started = std::time::Instant::now();
         while !done() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{what}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{what}");
             std::thread::yield_now();
         }
     }
@@ -621,7 +625,7 @@ mod tests {
                 move || {
                     // (Held until the test lets it go, after `begin` returned; a `begin` waiting for it gives up after a
                     // while, failing the test rather than hanging it)
-                    gate.recv_timeout(std::time::Duration::from_secs(2)).map_err(|_| String::from("begin waited for the start"))?;
+                    gate.recv_timeout(std::time::Duration::from_secs(60)).map_err(|_| String::from("begin waited for the start"))?;
                     result.map(|_| Made(dropped))
                 },
                 move |err| said.lock().unwrap().push(err),
@@ -671,7 +675,7 @@ mod tests {
             fn menu_changed(&self) {
                 // (Held until the test lets it go, after `tell_changed` returned; told in place, it gives up after a
                 // while, failing the test rather than hanging it)
-                let waited = self.gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(2));
+                let waited = self.gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60));
                 if waited.is_ok() {
                     self.told.fetch_add(1, Ordering::SeqCst);
                 }

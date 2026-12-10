@@ -504,18 +504,6 @@ pub fn starting_value(param: &ScriptParam, saved: &Map<String, Value>) -> Value 
     }
 }
 
-/// Text quoted for PowerShell (`quotePowerShell` in `app.js`): any single quote, curly ones too, doubled.
-pub fn quote(text: &str) -> String {
-    let mut out = String::from("'");
-    for c in text.chars() {
-        out.push(c);
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            out.push(c);
-        }
-    }
-    out.push('\'');
-    out
-}
 
 fn text_of(value: Option<&Value>) -> String {
     match value {
@@ -557,7 +545,7 @@ pub fn before_commit_script(
                     .split(',')
                     .map(str::trim)
                     .filter(|item| !item.is_empty())
-                    .map(quote)
+                    .map(taskproxy::common::powershell_quoted)
                     .collect();
                 if !items.is_empty() {
                     args.push(format!("-{name} @({})", items.join(", ")));
@@ -581,20 +569,20 @@ pub fn before_commit_script(
                     );
                 args.push(format!(
                     "-{name} {}",
-                    if plain { text.to_string() } else { quote(text) }
+                    if plain { text.to_string() } else { taskproxy::common::powershell_quoted(text) }
                 ));
             }
             _ => {
                 let text = text_of(value);
                 if !text.is_empty() {
-                    args.push(format!("-{name} {}", quote(&text)));
+                    args.push(format!("-{name} {}", taskproxy::common::powershell_quoted(&text)));
                 }
             }
         }
     }
     let call = format!(
         "& {}{}",
-        quote(&format!("./{path}")),
+        taskproxy::common::powershell_quoted(&format!("./{path}")),
         if args.is_empty() {
             String::new()
         } else {

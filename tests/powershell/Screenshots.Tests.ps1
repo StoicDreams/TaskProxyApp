@@ -69,6 +69,14 @@ Describe 'screenshots.ps1' {
             $result.Ran[1] | Should -BeExactly "$((Get-Recorded $media)[1]) --only jira/issue"
         }
 
+        It '-Only given empty fails before building or recording anything, rather than recording everything' {
+            $project = New-Project $native
+            $result = Invoke-Screenshots $project '-OutputPath', (Join-Path $project.Parent 'media'), '-Only', ' '
+            $result.Code | Should -Not -Be 0
+            $result.Output | Should -MatchExactly (Text '-Only needs the name of a loop or video.')
+            $result.Ran -join ' | ' | Should -Be ''
+        }
+
         It 'a recorder that fails to build or to record makes the script fail' {
             $project = New-Project $native
             $media = '-OutputPath', (Join-Path $project.Parent 'media')

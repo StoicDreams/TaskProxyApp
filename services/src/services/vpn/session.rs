@@ -559,7 +559,7 @@ mod tests {
             server_name: super::super::certs::server_name(&read.remotes[0].host),
             tls_crypt: read.tls_crypt.clone(),
             tcp: false,
-            credentials: Some((String::from("erik"), password.to_string())),
+            credentials: Some((String::from("pat"), password.to_string())),
             reneg_sec,
             version: String::from("2.3.0"),
         }
@@ -569,7 +569,7 @@ mod tests {
         Setup {
             tls: server_tls(pki, false),
             tls_crypt: profile::read(&aws_profile(&pki.ca_pem, &sample_key())).unwrap().tls_crypt,
-            username: String::from("erik"),
+            username: String::from("pat"),
             password: String::from("right"),
             ekm,
             push: String::from("route 10.20.0.0 255.255.0.0,route-gateway 10.8.0.1,topology subnet,ping 10,ping-restart 120,dhcp-option DNS 10.8.0.1,ifconfig 10.8.0.2 255.255.255.0"),
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(pushed.peer_id, Some(3));
         assert!(!pushed.ekm);
         let seen = server.seen.lock().unwrap();
-        assert_eq!(seen.credentials, vec![(String::from("erik"), String::from("right"))]);
+        assert_eq!(seen.credentials, vec![(String::from("pat"), String::from("right"))]);
         assert!(seen.peer_info[0].contains("IV_CIPHERS=AES-256-GCM") && seen.peer_info[0].contains(&format!("IV_PROTO={}", messages::IV_PROTO)));
         drop(seen);
         client.send_ip(b"to the server", now);

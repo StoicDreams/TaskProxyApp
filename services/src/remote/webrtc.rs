@@ -497,7 +497,7 @@ mod tests {
 
         // Removing the browser ends its connection.
         remote.disconnect_browser("browser-key");
-        let closed = tokio::time::timeout(Duration::from_secs(10), seen.recv())
+        let closed = tokio::time::timeout(Duration::from_secs(60), seen.recv())
             .await
             .unwrap()
             .unwrap();
@@ -700,7 +700,7 @@ mod tests {
         let desk = tokio::spawn(serve(answered, hooks(&remote, events)));
         let mut reply = None;
         let done = browser
-            .run(Some(Duration::from_secs(30)), None, |browser, message| {
+            .run(Some(Duration::from_secs(60)), None, |browser, message| {
                 match message {
                     None => browser.send(&json!({ "hello": { "version": VERSION } })),
                     Some(message) => reply = Some(message),

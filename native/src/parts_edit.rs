@@ -73,9 +73,9 @@ pub struct Editing {
     links: Ask,
 }
 
-/// A log search's term for `field` holding exactly `value` (quoted when it has spaces).
+/// A log search's term for `field` holding exactly `value`: Logs' own, so both drill in alike.
 pub fn log_term(field: &str, value: &str) -> String {
-    if value.chars().any(char::is_whitespace) { format!("{field}=\"{}\"", value.replace('"', "")) } else { format!("{field}={value}") }
+    crate::logs::reports::term(field, value)
 }
 
 /// `search` with `term` added, unless it has it already.
@@ -549,6 +549,8 @@ mod tests {
     fn a_log_value_chosen_is_added_to_the_search_once() {
         assert_eq!(log_term("form", "contact"), "form=contact");
         assert_eq!(log_term("user", "Pat Lee"), "user=\"Pat Lee\"");
+        // (Logs' own term, so a value with quotes drills in as it does from Logs' counts: its quotes written twice)
+        assert_eq!(log_term("msg", r#"said "hi" there"#), r#"msg="said ""hi"" there""#);
         assert_eq!(with_term("", "form=contact"), "form=contact");
         assert_eq!(with_term("app:shop ", "form=contact"), "app:shop form=contact");
         assert_eq!(with_term("form=contact", "form=contact"), "form=contact");

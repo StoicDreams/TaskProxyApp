@@ -90,8 +90,10 @@ fn require_clean(repo: &Repository) -> Result<(), String> {
     Ok(())
 }
 
-/// Notes what each local branch and tag points at in `.git/taskproxy-rewrite.log`, before a rewrite.
-fn note_before(repo: &Repository, what: &str) {
+/// Notes what each local branch and tag points at in `.git/taskproxy-rewrite.log`, before a rewrite, which is refused
+/// when the note can't be written (2026-12-09: a failed write was dropped, and history was rewritten with no record to
+/// put a branch back from). Added to the end, so an earlier note is never lost to a read that failed.
+fn note_before(repo: &Repository, what: &str) -> Result<(), String> {
     let mut lines = vec![format!("{} {what}", chrono::Utc::now().to_rfc3339())];
     if let Ok(refs) = repo.references() {
         for r in refs.flatten() {
@@ -103,8 +105,12 @@ fn note_before(repo: &Repository, what: &str) {
         }
     }
     let file = repo.path().join("taskproxy-rewrite.log");
-    let before = std::fs::read_to_string(&file).unwrap_or_default();
-    let _ = std::fs::write(&file, format!("{before}{}\n", lines.join("\n")));
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut log| std::io::Write::write_all(&mut log, format!("{}\n", lines.join("\n")).as_bytes()))
+        .map_err(|err| format!("History wasn't changed: what it was couldn't be noted in {} ({err}).", file.display()))
 }
 
 /// `tree` without `paths` (files or folders), as a new tree, or None when it had none of them.
@@ -129,7 +135,7 @@ pub fn remove_from_history(repo: &Repository, paths: &[String]) -> Result<usize,
         return Err(String::from("Choose the files to take out of the history."));
     }
     require_clean(repo)?;
-    note_before(repo, &format!("remove from history: {}", paths.join(", ")));
+    note_before(repo, &format!("remove from history: {}", paths.join(", ")))?;
     let mut walk = repo.revwalk().map_err(|e| e.to_string())?;
     walk.set_sorting(Sort::TOPOLOGICAL | Sort::REVERSE).map_err(|e| e.to_string())?;
     walk.push_glob("refs/heads/*").map_err(|e| e.to_string())?;
@@ -199,7 +205,7 @@ pub fn squash_history(repo: &Repository, message: &str) -> Result<String, String
         return Err(String::from("Check out a branch first: HEAD is detached."));
     }
     let commit = head.peel_to_commit().map_err(|e| e.to_string())?;
-    note_before(repo, &format!("start history again: {name}"));
+    note_before(repo, &format!("start history again: {name}"))?;
     let tree = commit.tree().map_err(|e| e.to_string())?;
     let message = if message.trim().is_empty() { "History started again" } else { message.trim() };
     let new = repo.commit(None, &commit.author(), &commit.committer(), message, &tree, &[]).map_err(|e| e.to_string())?;
@@ -412,6 +418,19 @@ mod tests {
         let tag = repo.find_reference("refs/tags/v2.0.0").unwrap().peel_to_tag().unwrap();
         assert_eq!(tag.target_id(), repo.head().unwrap().target().unwrap());
         assert!(std::fs::read_to_string(dir.path().join(".git/taskproxy-rewrite.log")).unwrap().contains("refs/heads/"), "what it was is noted");
+    }
+
+    /// History isn't rewritten when the note of what it was can't be written.
+    #[test]
+    fn a_rewrite_is_refused_when_what_it_was_cant_be_noted() {
+        let (dir, repo) = repo();
+        std::fs::create_dir(dir.path().join(".git/taskproxy-rewrite.log")).unwrap();
+        let head = repo.head().unwrap().target();
+        let err = remove_from_history(&repo, &[String::from("assets/video.bin")]).unwrap_err();
+        assert!(err.starts_with("History wasn't changed"), "{err}");
+        let err = squash_history(&repo, "Again").unwrap_err();
+        assert!(err.starts_with("History wasn't changed"), "{err}");
+        assert_eq!(repo.head().unwrap().target(), head, "nothing rewritten");
     }
 
     #[test]

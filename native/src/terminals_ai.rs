@@ -237,15 +237,12 @@ impl Terminals {
     /// Trusts the open project, then writes what was asked.
     fn trust_project_then_write(&mut self, asked: String) {
         let Some(project) = taskproxy::shell_view::open_project(&self.app) else { return };
-        let mut trusted = taskproxy::shell_view::app_value(&self.app, "app-trusted-projects").as_array().cloned().unwrap_or_default();
-        if !trusted.iter().any(|known| known.as_str() == Some(project.path.as_str())) {
-            trusted.push(serde_json::Value::String(project.path));
-        }
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        // (Written once the trust is saved, so the provider's check sees it)
+        // (Written once the trust is saved, so the provider's check sees it. Added to the list by the services, not
+        // sent whole as seen here: a trust from another screen not landed yet was dropped, 2026-12-09)
         taskproxy::app::spawn_ordered(app.turns(), async move {
-            let result = match taskproxy::commands::Args::new(json!({ "patch": { "set": { "app-trusted-projects": trusted } }, "screen": "native-terminals" })) {
-                Ok(args) => taskproxy::commands::from_window(&app, super::WINDOW, "patch_app_data", args).await,
+            let result = match taskproxy::commands::Args::new(json!({ "path": project.path, "screen": "native-terminals" })) {
+                Ok(args) => taskproxy::commands::from_window(&app, super::WINDOW, "trust_project", args).await,
                 Err(err) => Err(err),
             };
             if let Ok(mut inbox) = inbox.lock() {

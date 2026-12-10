@@ -446,7 +446,7 @@ mod tests {
         screens.send(id, Message::Close).unwrap();
         let started = Instant::now();
         while screens.screens.lock().unwrap().contains_key(&id) {
-            assert!(started.elapsed() < Duration::from_secs(10), "still listed");
+            assert!(started.elapsed() < Duration::from_secs(60), "still listed");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

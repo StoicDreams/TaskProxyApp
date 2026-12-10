@@ -11,7 +11,7 @@ use std::time::Instant;
 /// The longest a single call into a plugin may run, not counting time spent waiting on its HTTP requests or on the
 /// AI model (`Budget`).
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most redirects a plugin's `GET` with `redirect: "follow"` is sent on (spec 0.1.4).
+/// The most redirects a plugin's `GET` with `redirect: "follow"` is sent on (the spec's `follow` redirects).
 const MAX_REDIRECTS: usize = 5;
 /// 64 KiB pages, so 64 MiB.
 const MEMORY_PAGES: u32 = 1024;
@@ -29,11 +29,11 @@ pub(crate) struct HttpRequest {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
-    /// `base64` answers with the body's bytes as base64, for images and other files that are not text. Since spec
-    /// 0.1.3.
+    /// `base64` answers with the body's bytes as base64, for images and other files that are not text. Since the spec
+    /// added base64 bodies.
     #[serde(default)]
     pub encoding: Option<String>,
-    /// `follow` follows a `GET`'s redirects (`follow_redirects`). Since spec 0.1.4.
+    /// `follow` follows a `GET`'s redirects (`follow_redirects`). Since the spec added redirects.
     #[serde(default)]
     pub redirect: Option<String>,
 }
@@ -185,11 +185,11 @@ enum HostRequest {
     Http {
         request: HttpRequest,
     },
-    /// Since spec 0.1.1.
+    /// Since the spec added `hostInfo`.
     HostInfo,
-    /// Since spec 0.1.4.
+    /// Since the spec added `gitRemotes`.
     GitRemotes,
-    /// Since spec 0.1.4.
+    /// Since the spec added `aiWrite`.
     AiWrite {
         instructions: String,
         text: String,
@@ -422,7 +422,7 @@ impl CallContext {
     }
 }
 
-/// Sends a request, following a `GET`'s redirects when it asks to (spec 0.1.4): at most `MAX_REDIRECTS`, each to an
+/// Sends a request, following a `GET`'s redirects when it asks to (the spec's `follow` redirects): at most `MAX_REDIRECTS`, each to an
 /// https address with no user name or password, its headers sent only to the host the plugin named, and the last
 /// response answered. The hosts it's sent on to need not be the plugin's, since it chose none of them and sends
 /// them nothing of its own.
@@ -497,7 +497,7 @@ pub(crate) fn public_address(url: &reqwest::Url) -> bool {
     }
 }
 
-/// One of the open project's repos, as `gitRemotes` answers (spec 0.1.4).
+/// One of the open project's repos, as `gitRemotes` answers.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitRepoInfo {
@@ -1053,7 +1053,7 @@ pub(crate) mod tests {
         let answer: Value =
             serde_json::from_slice(&setup.context.handle(br#"{"op":"hostInfo"}"#)).unwrap();
         assert_eq!(answer["ok"]["app"], env!("CARGO_PKG_VERSION"));
-        // The test plugin names only apiVersion 1, which runs as the newest 0.1 patch.
+        // The test plugin names only apiVersion 1, which runs as the newest patch of the first spec line.
         assert_eq!(answer["ok"]["spec"], crate::plugins::spec::SPEC_VERSIONS[0]);
         assert_eq!(answer["ok"]["platform"], std::env::consts::OS);
         let unknown: Value =
@@ -1247,7 +1247,7 @@ pub(crate) mod tests {
         assert_eq!(send_following(&http, post).unwrap().status, 302);
     }
 
-    /// A server variable (spec 0.1.7) lets a plugin reach the server the user named there, on the port named, and
+    /// A server variable (the spec's server variables) lets a plugin reach the server the user named there, on the port named, and
     /// nothing else; a server is never a secret.
     #[test]
     fn a_server_the_user_names_is_reached_and_only_it() {

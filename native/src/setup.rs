@@ -451,7 +451,7 @@ mod tests {
         let started = Instant::now();
         // (Beside what the project's check on opening says)
         while !page.alerts.iter().any(|(said, _)| said.starts_with("build.ps1 needs .NET SDK (any version)")) {
-            assert!(started.elapsed() < Duration::from_secs(10), "no alert: {:?}", page.alerts);
+            assert!(started.elapsed() < Duration::from_secs(60), "no alert: {:?}", page.alerts);
             page.watch();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -483,7 +483,7 @@ mod tests {
         h.set_size(vec2(1000.0, 900.0)).step();
         let started = Instant::now();
         while h.query(Role::Button, "Update Node.js").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", h.tree().dump());
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -530,7 +530,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -556,7 +556,7 @@ mod tests {
                 assert_eq!(saved["requirements"], json!([{ "tool": "node", "min": "22" }, { "port": 8080 }, { "variable": "DATABASE_URL" }]));
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "{saved}");
+            assert!(started.elapsed() < Duration::from_secs(60), "{saved}");
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -602,7 +602,7 @@ mod tests {
         let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
             while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(10), "{what}: {}", h.tree().dump());
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -632,7 +632,7 @@ mod tests {
                 assert_eq!(saved["requirements"][0], json!({ "variable": "API_KEY", "scripts": ["scripts/Build.ps1"] }));
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "{saved}");
+            assert!(started.elapsed() < Duration::from_secs(60), "{saved}");
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }

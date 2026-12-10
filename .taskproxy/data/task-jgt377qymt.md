@@ -3,11 +3,11 @@ id: "jgt377qymt"
 type: "task"
 name: "Performance Monitoring Toolset beside the reports"
 tags:
-  - "status:planned"
   - "solution:logs-as-reports-beyond-this-computer"
+  - "status:cancelled"
 order: "0Y0VW"
 created: "2026-12-09T03:56:46Z"
-updated: "2026-12-09T03:56:46Z"
+updated: "2026-12-10T04:29:58Z"
 ---
 
 ## Summary

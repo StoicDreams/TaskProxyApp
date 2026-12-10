@@ -20,7 +20,21 @@ pub struct Form {
     servers: Ask,
     /// The files in the folder chosen, by its path.
     names: Ask,
+    /// The SSH port as typed (None: as the source has it), kept while it isn't a port so it isn't blanked under the
+    /// typing (2026-12-09: it was made again each frame from the port read, so `2222x` emptied the field and the
+    /// source quietly fell back to SSH's default port).
+    port: Option<String>,
 }
+
+/// The port typed, read: None for none typed (SSH's own), Err when it isn't a port.
+fn port_of(typed: &str) -> Result<Option<u16>, ()> {
+    match typed.trim() {
+        "" => Ok(None),
+        typed => typed.parse::<u16>().ok().filter(|p| *p > 0).map(Some).ok_or(()),
+    }
+}
+
+const PORT_HINT: &str = "Port must be 1-65535.";
 
 /// What the dialog was answered.
 pub(super) enum Reply {
@@ -46,7 +60,7 @@ fn name_from(path: &str) -> String {
 
 impl Form {
     pub fn new(logs: &Logs) -> Form {
-        Form { file: PathPicker::new(logs.app.clone(), logs.wake.clone()).with_ignored(), folder: PathPicker::new(logs.app.clone(), logs.wake.clone()).folders_only().with_ignored(), servers: Ask::default(), names: Ask::default() }
+        Form { file: PathPicker::new(logs.app.clone(), logs.wake.clone()).with_ignored(), folder: PathPicker::new(logs.app.clone(), logs.wake.clone()).folders_only().with_ignored(), servers: Ask::default(), names: Ask::default(), port: None }
     }
 
     pub(super) fn receive(&mut self, reply: Reply) {
@@ -87,12 +101,15 @@ impl Logs {
         let mut form = self.form.take().unwrap_or_else(|| Form::new(self));
         self.ask_source(&mut form, &source);
         let editing = at.is_some();
-        let ready = !source.name.trim().is_empty() && (!source.path.trim().is_empty() || source.kind == SourceKind::Plugin);
+        let port_ok = source.kind != SourceKind::Ssh || form.port.as_deref().is_none_or(|typed| port_of(typed).is_ok());
+        let placed = !source.name.trim().is_empty() && (!source.path.trim().is_empty() || source.kind == SourceKind::Plugin);
+        let ready = placed && port_ok;
+        let hint = if !placed { Some("Give it a name and choose where it is to save it.") } else if !port_ok { Some(PORT_HINT) } else { None };
         let mut open = true;
         let answer = DialogForm::new(if editing { "Edit Log Source" } else { "Add Log Source" }, &[crate::widgets::Action::icon("Save Source", "check", "success").enabled(ready)])
             .width(720.0)
             .danger(editing.then(|| crate::widgets::Action::icon("Delete Source", "trash", "danger")))
-            .hint((!ready).then_some("Give it a name and choose where it is to save it."))
+            .hint(hint)
             .show(ui, &mut open, |ui| {
                 crate::widgets::text_field(ui, "Name", &mut source.name, "App", false);
                 let mut kind = match source.kind {
@@ -112,7 +129,7 @@ impl Logs {
                         self.place_ui(ui, &mut form, &mut source, true);
                         Self::names_ui(ui, &form, &mut source);
                     }
-                    SourceKind::Ssh => Self::ssh_ui(ui, &form, &mut source),
+                    SourceKind::Ssh => Self::ssh_ui(ui, &mut form, &mut source),
                     SourceKind::Plugin => self.plugin_ui(ui, &mut source),
                 }
                 ui.add_space(crate::layout::SECTION_GAP);
@@ -179,7 +196,7 @@ impl Logs {
     }
 
     /// A server over SSH: one of the project's saved servers, or one typed.
-    fn ssh_ui(ui: &mut Ui, form: &Form, source: &mut LogSource) {
+    fn ssh_ui(ui: &mut Ui, form: &mut Form, source: &mut LogSource) {
         crate::widgets::strong(ui, "Server");
         match form.servers.of("") {
             None => {
@@ -202,6 +219,7 @@ impl Logs {
                         source.host = s["host"].as_str().unwrap_or_default().to_string();
                         source.user = s["user"].as_str().unwrap_or_default().to_string();
                         source.port = s["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+                        form.port = None;
                         source.key = s["key"].as_str().unwrap_or_default().to_string();
                     }
                 }
@@ -209,9 +227,12 @@ impl Logs {
         }
         crate::widgets::text_field(ui, "Host", &mut source.host, "logs.example.com", false);
         crate::widgets::text_field(ui, "User", &mut source.user, "Your SSH settings'", false);
-        let mut port = source.port.map(|p| p.to_string()).unwrap_or_default();
+        let mut port = form.port.clone().unwrap_or_else(|| source.port.map(|p| p.to_string()).unwrap_or_default());
         if crate::widgets::text_field(ui, "Port", &mut port, "22", false).changed() {
-            source.port = port.trim().parse().ok();
+            if let Ok(read) = port_of(&port) {
+                source.port = read;
+            }
+            form.port = Some(port.clone());
         }
         crate::widgets::text_field(ui, "Path on the server", &mut source.path, "/var/log/app.log", false);
         crate::widgets::text_field(ui, "Key file", &mut source.key, "Your SSH agent and settings", false);
@@ -308,6 +329,48 @@ mod tests {
         let saved = with_source(&now, true, named("api", "Api 2"));
         assert_eq!(saved.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Web", "Api 2"]);
         assert_eq!(with_source(&now, false, named("db", "Db")).sources.len(), 3);
+    }
+
+    /// A port typed that isn't one stays as typed, says why, and keeps the source from being saved, instead of the
+    /// field emptying and the source falling back to SSH's default port (2026-12-09).
+    #[test]
+    fn a_port_that_isnt_one_stays_typed_and_keeps_save_off() {
+        use fabric_ui::{Harness, Role};
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app, std::sync::Arc::new(|| {}))));
+        let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("logs.example.com"), path: String::from("/var/log/app.log"), ..Default::default() };
+        logs.borrow_mut().start_source(None, source);
+        let drawn = logs.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().editor_ui(ui, &LogSettings::default()));
+        h.set_size(fabric_ui::vec2(1000.0, 900.0)).step();
+        h.pass_time(1.0).step();
+        let port = |logs: &Logs| logs.editing.as_ref().and_then(|(_, s)| s.port);
+        h.focus(Role::TextInput, "Port");
+        h.type_text("2222");
+        h.step();
+        assert_eq!(port(&logs.borrow()), Some(2222));
+        assert!(!h.get(Role::Button, "Save Source").disabled);
+        for (typed, field) in [("x", "2222x"), ("", "2222x")] {
+            h.type_text(typed);
+            h.step();
+            assert_eq!(h.get(Role::TextInput, "Port").value.as_deref(), Some(field), "kept as typed");
+            assert!(h.get(Role::Button, "Save Source").disabled, "not saved with a port that isn't one");
+            h.get_label(PORT_HINT);
+        }
+        // Too large isn't one either; a port again is
+        h.press(fabric_ui::Key::Backspace);
+        h.type_text("0");
+        h.step();
+        assert_eq!(h.get(Role::TextInput, "Port").value.as_deref(), Some("22220"));
+        assert_eq!(port(&logs.borrow()), Some(22220));
+        h.type_text("0");
+        h.step();
+        assert!(h.get(Role::Button, "Save Source").disabled, "70000 and up isn't a port");
+        h.press(fabric_ui::Key::Backspace);
+        h.step();
+        assert!(!h.get(Role::Button, "Save Source").disabled);
+        assert_eq!(port(&logs.borrow()), Some(22220));
     }
 
     #[test]

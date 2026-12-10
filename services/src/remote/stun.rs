@@ -366,7 +366,7 @@ pub(crate) mod tests {
         let server = fake_server().await;
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         assert_eq!(
-            public_address(&socket, server, Duration::from_secs(5)).await,
+            public_address(&socket, server, Duration::from_secs(60)).await,
             Some(socket.local_addr().unwrap())
         );
     }

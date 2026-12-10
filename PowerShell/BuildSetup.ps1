@@ -4,6 +4,7 @@ $sharedFunctionsPath = Join-Path -Path $PSScriptRoot -ChildPath "SharedMethods.p
 
 . $sharedFunctionsPath
 
-$projectRoot = Resolve-Path (Join-Path -Path $PSScriptRoot -ChildPath "..")
+$projectRoot = Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath "..")
 
-FilteredFileUpdate $projectRoot deploy.yml ' if: (false|true)' " if: false"
+# (The workflows' folder alone, not the whole project with its build output)
+FilteredFileUpdate (Join-Path $projectRoot '.github' 'workflows') deploy.yml ' if: (false|true)' " if: false"

@@ -278,11 +278,7 @@ fn origin(url: &str) -> String {
 
 /// `{"abc***xyz"}` for a secret longer than 6 characters, as page scripts mask them; `***` for a shorter one.
 fn mask(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 6 {
-        return String::from("***");
-    }
-    format!("{}***{}", chars[..3].iter().collect::<String>(), chars[chars.len() - 3..].iter().collect::<String>())
+    super::secrets::secret_hint(value).unwrap_or_else(|| String::from("***"))
 }
 
 /// `text` with its tokens filled from `values`, secrets masked when `masked`. A token with no value is left as it is.

@@ -370,6 +370,25 @@ impl Pages {
         }
     }
 
+    /// Keeps `answer` as `key`'s with the project (by id) it was sent in. Read and changed in its turn, once the
+    /// changes sent before it have landed (2026-12-09: built on the answers as the frame saw them, a second answer
+    /// before the first's save had landed dropped the first). Why it couldn't be kept is said in the page's bar.
+    fn keep_answer(&self, project: String, key: String, answer: Value) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let Some((id, kept)) = taskproxy::shell_view::project_value(&app, ANSWERS_KEY).filter(|(id, _)| *id == project) else { return };
+            let all = with_answer(&kept, &key, &answer);
+            let saved = match taskproxy::commands::Args::new(json!({ "id": id, "patch": { "set": { ANSWERS_KEY: all } }, "screen": "native-pages" })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let (Err(err), Ok(mut inbox)) = (saved, inbox.lock()) {
+                inbox.push(Incoming::Note(format!("The request's answer couldn't be kept with the project: {err}"), "warning"));
+                wake();
+            }
+        });
+    }
+
     /// An answer arrived: kept for its block (and with the project, for after a restart), and the values it keeps
     /// set as the page's variables.
     pub(super) fn answered(&mut self, key: String, project: Option<String>, result: Result<Value, String>) {
@@ -387,11 +406,10 @@ impl Pages {
                     }
                 }
             }
-            if let Some((id, kept)) = taskproxy::shell_view::project_value(&self.app, ANSWERS_KEY) {
+            if let Some(project) = project.clone() {
                 let mut stamped = answer.clone();
                 stamped["at"] = json!(crate::clock::now().timestamp_millis());
-                let all = with_answer(&kept, &key, &stamped);
-                self.call("patch_project_data", json!({ "id": id, "patch": { "set": { ANSWERS_KEY: all } }, "screen": "native-pages" }), |_| None);
+                self.keep_answer(project, key.clone(), stamped);
             }
         }
         let answer = result.clone();
@@ -442,6 +460,36 @@ mod tests {
         assert!(h.query(fabric_ui::Role::Label, "0: \"admin\"").is_none());
         h.click(fabric_ui::Role::Button, "roles: [2]").steps(2);
         h.get_label("0: \"admin\"");
+    }
+
+    /// Two answers arriving one after the other are both kept with the project (2026-12-09: each was built on the
+    /// answers as the frame saw them, so the second, sent before the first's save landed, dropped the first).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_answers_one_after_the_other_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let args = taskproxy::commands::Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        let mut pages = Pages::new(app.clone(), std::sync::Arc::new(|| {}));
+        let project = pages.open_project_id();
+        // (The saves wait behind this until it's let go, so neither lands before both answers arrive)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        pages.answered(String::from("p#0"), project.clone(), Ok(json!({ "status": 200 })));
+        pages.answered(String::from("p#1"), project, Ok(json!({ "status": 404 })));
+        release.send(()).unwrap();
+        let kept = || taskproxy::shell_view::project_value(&app, ANSWERS_KEY).map(|(_, v)| v).unwrap_or_default();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while kept()["p#0"]["status"] != 200 || kept()["p#1"]["status"] != 404 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both kept: {}", kept()));
     }
 
     #[test]
