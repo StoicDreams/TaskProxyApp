@@ -184,7 +184,17 @@ pub async fn download_with(
 /// over it, so a failure leaves the old one.
 pub fn replace_appimage(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let next = path.with_extension("update");
-    fs::write(&next, bytes).map_err(|err| format!("The update couldn't be written: {err}"))?;
+    // (On the disk before it takes the old one's place: moved over it while still only in memory, a power cut then
+    // left an empty file where Task Proxy was)
+    fs::File::create(&next)
+        .and_then(|mut file| {
+            io::Write::write_all(&mut file, bytes)?;
+            file.sync_all()
+        })
+        .map_err(|err| {
+            let _ = fs::remove_file(&next);
+            format!("The update couldn't be written: {err}")
+        })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -222,7 +232,7 @@ pub fn install(bytes: &[u8], version: &str) -> Result<bool, String> {
             .map_err(|err| format!("The installer couldn't start: {err}"))?;
         Ok(false)
     } else {
-        // A macOS update is the .app bundle as a .tar.gz, unpacked over the running one.
+        // A macOS update is the .app bundle as a .tar.gz, unpacked beside the running one, then put in its place.
         let exe = std::env::current_exe().map_err(|err| err.to_string())?;
         let bundle = exe
             .ancestors()
@@ -237,19 +247,57 @@ pub fn install(bytes: &[u8], version: &str) -> Result<bool, String> {
         let archive = std::env::temp_dir().join(format!("task-proxy-{version}.app.tar.gz"));
         fs::write(&archive, bytes)
             .map_err(|err| format!("The update couldn't be written: {err}"))?;
-        let status = std::process::Command::new("tar")
-            .arg("-xzf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(parent)
-            .status()
-            .map_err(|err| format!("The update couldn't be unpacked: {err}"))?;
+        // (Unpacked over the running bundle, an update cut short left it half old and half new, and it didn't open)
+        let staging = parent.join(format!(".task-proxy-update-{version}"));
+        let _ = fs::remove_dir_all(&staging);
+        let unpacked = fs::create_dir_all(&staging)
+            .map_err(|err| format!("The update couldn't be unpacked: {err}"))
+            .and_then(|_| {
+                std::process::Command::new("tar")
+                    .arg("-xzf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&staging)
+                    .status()
+                    .map_err(|err| format!("The update couldn't be unpacked: {err}"))
+            })
+            .and_then(|status| {
+                if status.success() { unpacked_bundle(&staging) } else { Err(String::from("The update couldn't be unpacked.")) }
+            })
+            .and_then(|unpacked| swap_bundle(&bundle, &unpacked));
         let _ = fs::remove_file(&archive);
-        if !status.success() {
-            return Err(String::from("The update couldn't be unpacked."));
-        }
-        Ok(true)
+        let _ = fs::remove_dir_all(&staging);
+        unpacked.map(|_| true)
     }
+}
+
+/// The one app bundle an update unpacked into `folder`.
+fn unpacked_bundle(folder: &Path) -> Result<PathBuf, String> {
+    let bundles: Vec<PathBuf> = fs::read_dir(folder)
+        .map_err(|err| format!("The update couldn't be unpacked: {err}"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "app"))
+        .collect();
+    match bundles.as_slice() {
+        [bundle] => Ok(bundle.clone()),
+        _ => Err(String::from("The update isn't one app bundle, so it wasn't installed.")),
+    }
+}
+
+/// Puts the bundle `new` in the place of `bundle`, each moved whole: the old one is moved aside first, and put back
+/// when the new one can't take its place, so Task Proxy is never left half replaced or missing.
+fn swap_bundle(bundle: &Path, new: &Path) -> Result<(), String> {
+    let name = bundle.file_name().ok_or("The app bundle has no name.")?.to_string_lossy().to_string();
+    let aside = bundle.with_file_name(format!(".{name}.old"));
+    let _ = fs::remove_dir_all(&aside);
+    fs::rename(bundle, &aside).map_err(|err| format!("The update couldn't replace Task Proxy: {err}"))?;
+    if let Err(err) = fs::rename(new, bundle) {
+        let _ = fs::rename(&aside, bundle);
+        return Err(format!("The update couldn't replace Task Proxy, so it was left as it was: {err}"));
+    }
+    let _ = fs::remove_dir_all(&aside);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -394,6 +442,31 @@ mod tests {
             "{name}"
         );
         assert!(!name.contains("macos"));
+    }
+
+    /// A macOS update takes the bundle's place whole, the one bundle it unpacked; one that can't take its place leaves
+    /// the bundle as it was, never missing.
+    #[test]
+    fn an_app_bundle_is_replaced_whole_or_left_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Task Proxy.app");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        fs::write(bundle.join("Contents/version"), "old").unwrap();
+        let staging = dir.path().join(".task-proxy-update-2.4.0");
+        assert!(unpacked_bundle(&staging).is_err(), "nothing unpacked");
+        fs::create_dir_all(staging.join("Task Proxy.app/Contents")).unwrap();
+        fs::write(staging.join("Task Proxy.app/Contents/version"), "new").unwrap();
+        let unpacked = unpacked_bundle(&staging).unwrap();
+        // One that can't take its place (gone, as an unpacking cut short leaves it): the old one stays
+        assert!(swap_bundle(&bundle, &staging.join("Missing.app")).is_err());
+        assert_eq!(fs::read_to_string(bundle.join("Contents/version")).unwrap(), "old");
+        swap_bundle(&bundle, &unpacked).unwrap();
+        assert_eq!(fs::read_to_string(bundle.join("Contents/version")).unwrap(), "new");
+        let left: Vec<String> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(!left.iter().any(|name| name.ends_with(".old")), "{left:?}");
+        fs::create_dir_all(staging.join("Other.app")).unwrap();
+        fs::create_dir_all(staging.join("Task Proxy.app")).unwrap();
+        assert!(unpacked_bundle(&staging).unwrap_err().contains("one app bundle"));
     }
 
     #[cfg(unix)]

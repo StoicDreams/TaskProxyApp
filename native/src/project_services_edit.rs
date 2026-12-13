@@ -9,7 +9,7 @@ use crate::pickers::{PORTS, PathPicker, chips, script_ui};
 use fabric_ui::Ui;
 use crate::layout::DialogForm;
 use serde_json::json;
-use taskproxy::services::project_services::{Health, Service, Services};
+use taskproxy::services::project_services::{Health, SERVICES_FILE, Service, Services};
 
 /// How a service shows it's working, as offered.
 pub const HEALTH: [&str; 4] = ["Running (or its port opening)", "An address answers", "A line in its output", "Another port opens"];
@@ -30,6 +30,9 @@ pub struct Editing {
     /// Its health check: an index of `HEALTH`, and a port for the last as typed.
     pub health: usize,
     pub health_port: String,
+    /// Why the last save failed, shown above the dialog's buttons (the dialog stays open until its save lands, so a
+    /// save that fails keeps what was chosen).
+    pub error: Option<String>,
 }
 
 /// `services` without `was` (found by its id, or as it was, wherever it is now), and others no longer waiting for it;
@@ -59,7 +62,7 @@ impl Editing {
         } else {
             0
         };
-        Editing { at, was: at.map(|_| service.clone()), service: service.clone(), does, port, other_port, health, health_port: service.health.port.map(|p| p.to_string()).unwrap_or_default() }
+        Editing { at, was: at.map(|_| service.clone()), service: service.clone(), does, port, other_port, health, health_port: service.health.port.map(|p| p.to_string()).unwrap_or_default(), error: None }
     }
 
     /// Where the service it edits is in `services` now (None: a new one, or gone meanwhile).
@@ -120,12 +123,38 @@ impl ServicesPage {
     /// Saves the project's own services as `services` (the Compose file's left to it).
     fn save(&mut self, services: Vec<Service>) {
         // (Whether the Compose file's are left out is kept as the file has it, as read with the services)
-        let compose = self.file.and_then(|f| f.compose);
-        let own = Services { services: services.into_iter().filter(|s| !from_compose(s)).collect(), compose };
-        self.call("project_services_save", json!({ "services": own }), |r| match r {
-            Ok(_) => Incoming::Saved,
-            Err(err) => Incoming::Note(format!("The services couldn't be saved: {err}"), "danger"),
-        });
+        let own = self.own(services);
+        if let Some(next) = self.saves.save(own) {
+            self.send_save(next);
+        }
+    }
+
+    /// The project's own services as saved from `services`, the Compose file's left to it.
+    fn own(&self, services: Vec<Service>) -> Services {
+        Services { services: services.into_iter().filter(|s| !from_compose(s)).collect(), compose: self.file.and_then(|f| f.compose) }
+    }
+
+    /// Sends a save: the services, the hash of the file they were made from, and whether to write over a newer one.
+    pub(super) fn send_save(&mut self, (own, base, force): (Services, String, bool)) {
+        self.saving = true;
+        self.call("project_services_save", json!({ "services": own, "base": base, "force": force }), |r| Incoming::Saved(r.map(|v| v.as_str().unwrap_or_default().to_string())));
+    }
+
+    /// A save refused as the services file changed since it was read, by the page's note while no dialog is open:
+    /// Reload reads the file again, Save Anyway writes the change over it.
+    pub(super) fn conflict_ui(&mut self, ui: &mut Ui) {
+        if self.editing.is_some() {
+            return;
+        }
+        match self.saves.ui(ui, SERVICES_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => self.read(),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.saves.save_anyway() {
+                    self.send_save(next);
+                }
+            }
+            None => {}
+        }
     }
 
     /// The dialog, while a service is added or edited: its fields scrolling, Cancel (and Delete Service, asked first,
@@ -137,11 +166,20 @@ impl ServicesPage {
         let others: Vec<&Service> = services.iter().enumerate().filter(|(i, s)| Some(*i) != editing_at && s.id != e.service.id).map(|(_, s)| s).collect();
         let mut open = true;
         let made = e.service();
+        // (A save refused as the file changed since it was read: said here, with Reload and Save Anyway)
+        let conflict = self.saves.conflict.is_some();
+        let (saving, error) = (self.saving, if conflict { Some(crate::save_conflict::conflict_text(SERVICES_FILE)) } else { e.error.clone() });
         let title = if e.at.is_some() { "Edit Service" } else { "Add Service" };
-        let answer = DialogForm::new(title, &[crate::widgets::Action::icon("Save Service", "check", "success").enabled(made.is_ok())])
+        let actions = if conflict {
+            vec![crate::widgets::Action::icon("Reload", "refresh", "secondary"), crate::widgets::Action::icon("Save Anyway", "save", "danger").enabled(made.is_ok() && !saving)]
+        } else {
+            vec![crate::widgets::Action::icon("Save Service", "check", "success").enabled(made.is_ok() && !saving)]
+        };
+        let answer = DialogForm::new(title, &actions)
             .width(720.0)
             .danger(e.at.is_some().then(|| crate::widgets::Action::icon("Delete Service", "trash", "danger")))
             .hint(made.as_ref().err().map(String::as_str))
+            .alert(error.as_deref().map(|err| (err, if conflict { "warning" } else { "danger" })))
             .show(ui, &mut open, |ui| {
                 crate::widgets::text_field(ui, "Name", &mut e.service.name, "API", false);
                 crate::layout::section(ui, "What starts it", None, |_| {});
@@ -216,16 +254,44 @@ impl ServicesPage {
                 ui.add_space(crate::layout::ROW_GAP);
                 ui.checkbox(&mut e.service.restart, "Start it again when it stops on its own");
             });
+        if answer.alert_closed {
+            e.error = None;
+        }
         // Delete: the dialog closes, and it's asked first
         if answer.danger {
             self.confirm_delete = e.was.clone();
             return;
         }
-        let save = answer.pressed == Some(0);
-        if save && let Ok(next) = e.saved_in(services) {
-            self.save(next);
+        // Reload, asked first: the dialog closes and the file's services are read again, this change lost
+        if conflict && answer.pressed == Some(0) {
+            self.saves.ask_reload();
         }
-        if open && answer.stays_open() && !save {
+        if self.saves.reload_question(ui, SERVICES_FILE) {
+            (self.editing, self.script) = (None, None);
+            self.read();
+            return;
+        }
+        // (Once: a second press while saving would add a new one twice. The dialog closes once its save lands)
+        let anyway = conflict && answer.pressed == Some(1);
+        if (anyway || (!conflict && answer.pressed == Some(0))) && !saving && e.service().is_ok() {
+            // (A new one keeps the id it's given, so a save pressed again after one that failed makes the same one)
+            if e.service.id.is_empty() {
+                e.service.id = id_for(e.service.name.trim(), services);
+            }
+            if let Ok(next) = e.saved_in(services) {
+                e.error = None;
+                if anyway {
+                    // (The dialog's change as it is now, over the file as it is now)
+                    let own = self.own(next);
+                    if let Some(next) = self.saves.save_anyway_with(own) {
+                        self.send_save(next);
+                    }
+                } else {
+                    self.save(next);
+                }
+            }
+        }
+        if open && answer.stays_open() {
             self.editing = Some(e);
             self.script = Some(script);
         }

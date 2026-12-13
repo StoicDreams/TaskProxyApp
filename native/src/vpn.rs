@@ -41,7 +41,9 @@ pub struct VpnPage {
     pub draft: Option<VpnSettings>,
     pub editing: Option<Editing>,
     places: Option<Vec<(String, String, u16)>>,
-    /// The password and one-time code typed to connect, when asked each time; never kept.
+    /// The password and one-time code typed to connect, when asked each time: let go once Connect sends them, and
+    /// when another project opens (2026-12-10: both were kept until a connection succeeded, a failed one leaving the
+    /// password in memory, and the next project's Connect sending the one typed for the project before).
     password: String,
     code: String,
     pub busy: bool,
@@ -162,6 +164,8 @@ impl VpnPage {
         }
         self.project = project.clone();
         (self.status, self.draft, self.editing, self.places, self.note, self.removing) = (None, None, None, None, None, None);
+        self.password.clear();
+        self.code.clear();
         if project.is_some() {
             self.act("vpn_status", json!({}));
         }
@@ -208,10 +212,6 @@ impl VpnPage {
         }
         if self.draft.is_none() {
             self.draft = serde_json::from_value(status["settings"].clone()).ok();
-        }
-        if status["state"] == "connected" {
-            self.password.clear();
-            self.code.clear();
         }
         self.status = Some(Ok(status));
     }
@@ -301,7 +301,7 @@ impl VpnPage {
             }
             return;
         }
-        ui.scroll_area("vpn", f32::INFINITY, |ui| {
+        crate::layout::page_scroll_area(ui, "vpn", |ui| {
             self.profile_ui(ui, &status);
             self.connection_ui(ui, &status);
             self.settings_ui(ui, &status);
@@ -355,8 +355,11 @@ impl VpnPage {
 
     fn connection_ui(&mut self, ui: &mut Ui, status: &Value) {
         let state = status["state"].as_str().unwrap_or("off");
-        let asked = self.draft.as_ref().is_some_and(|d| d.password.is_empty());
-        let code_prompt = status["profile"]["asksCode"].as_str().map(String::from).or_else(|| status["challenge"].as_str().map(String::from));
+        // (The password asked each time, unless the server asks for a code alone: its challenge answers for the
+        // password given before it)
+        let challenge = status["challenge"].as_str().map(String::from);
+        let asked = self.draft.as_ref().is_some_and(|d| d.password.is_empty()) && challenge.is_none();
+        let code_prompt = status["profile"]["asksCode"].as_str().map(String::from).or(challenge);
         crate::layout::section(ui, "Connection", None, |_| {});
         match state {
             "connected" => {
@@ -387,8 +390,11 @@ impl VpnPage {
                 }
                 let ready = !self.busy && (!asked || !self.password.is_empty()) && (code_prompt.is_none() || !self.code.trim().is_empty());
                 if crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::icon("Connect", "power", "success").enabled(ready)]).1[0].clicked() && ready {
-                    let password = (!self.password.is_empty()).then(|| self.password.clone());
-                    let code = (!self.code.trim().is_empty()).then(|| self.code.trim().to_string());
+                    // (Sent once, then let go: a code is good for one try, and a password isn't kept after use)
+                    let password = (asked && !self.password.is_empty()).then(|| std::mem::take(&mut self.password));
+                    let code = (code_prompt.is_some() && !self.code.trim().is_empty()).then(|| self.code.trim().to_string());
+                    self.password.clear();
+                    self.code.clear();
                     self.act("vpn_connect", json!({ "password": password, "code": code }));
                 }
             }
@@ -668,7 +674,7 @@ mod tests {
         while page.note.is_none() {
             assert!(started.elapsed() < Duration::from_secs(60), "the refusal never came");
             page.receive();
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
         assert!(!page.busy, "not asked again");
         // An action refused reads the status after it
@@ -676,6 +682,53 @@ mod tests {
         page.inbox.lock().unwrap().push(Incoming::Status(page.project.clone(), Err(String::from("refused")), false));
         page.receive();
         assert!(page.busy, "the status read again after an action");
+    }
+
+    /// The password and code typed to connect were kept until a connection succeeded (a failed one left them), and
+    /// kept when another project opened, whose Connect then sent them. Each is let go once sent, and when the project
+    /// changes; a challenge's code is asked alone. On one thread, so no answer lands until the test waits.
+    #[tokio::test]
+    async fn the_password_and_code_typed_are_let_go_once_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(VpnPage::new(app.clone(), Arc::new(|| {}))));
+        let settings = VpnSettings { username: String::from("pat"), ..Default::default() };
+        let shown = |challenge: Value| json!({ "project": taskproxy::shell_view::open_project_path(&app), "state": "off", "profile": { "summary": "corp", "asksCode": null }, "challenge": challenge, "settings": settings });
+        {
+            let mut p = page.borrow_mut();
+            p.project = taskproxy::shell_view::open_project_path(&app);
+            (p.status, p.draft) = (Some(Ok(shown(Value::Null))), Some(settings.clone()));
+            p.password = String::from("typed-password");
+        }
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1100.0, 1400.0)).step();
+        h.get(Role::TextInput, "Password");
+        h.click(Role::Button, "Connect").step();
+        assert!(page.borrow().password.is_empty(), "let go once sent");
+        // A challenge: its code alone, the password not asked
+        {
+            let mut p = page.borrow_mut();
+            (p.status, p.busy) = (Some(Ok(shown(json!("Enter your code")))), false);
+            p.code = String::from("123456");
+        }
+        h.step();
+        assert!(h.query(Role::TextInput, "Password").is_none(), "a challenge asks for its code alone");
+        assert!(!h.get(Role::Button, "Connect").disabled, "ready with the code alone");
+        h.click(Role::Button, "Connect").step();
+        assert!(page.borrow().code.is_empty(), "a code is good for one try");
+        // Another project opened: what was typed for this one goes
+        {
+            let mut p = page.borrow_mut();
+            (p.password, p.code) = (String::from("typed-password"), String::from("654321"));
+            p.project = Some(String::from("/projects/before"));
+            p.load();
+        }
+        assert!(page.borrow().password.is_empty() && page.borrow().code.is_empty());
     }
 
     #[test]
@@ -709,9 +762,9 @@ mod tests {
             let started = Instant::now();
             while !done(h, &page.borrow()) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "read", &|h, _| h.query(Role::Button, "Import Profile").is_some());
         h.click(Role::Button, "Import Profile");

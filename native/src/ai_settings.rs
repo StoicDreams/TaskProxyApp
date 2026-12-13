@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
-pub const INTEGRATIONS: [(&str, &str, &str); 10] = [
+pub const INTEGRATIONS: [(&str, &str, &str); 11] = [
     ("git", "Git commit messages", "Writes the commit message from the files you include."),
     ("review", "Code reviews", "A Review tab in the Git Controller reviews the changes or the whole project."),
     ("pages", "Pages", "Writes or rewrites a part of a page as you edit it."),
@@ -22,6 +22,7 @@ pub const INTEGRATIONS: [(&str, &str, &str); 10] = [
     ("tasks", "Tasks", "Suggests which problem each solution answers when pages are imported on the Tasks page."),
     ("setup", "Setup", "The AI Guide on a project's Setup page reads its manifests, CI workflows, scripts and README, and proposes the requirements to add or change."),
     ("ai-guide", "AI Guide", "The AI Guide, a tab of Tools, answers questions about the screen shown and Task Proxy, and proposes a project's services, parts, triggers and agents from its files, saved only as you choose."),
+    ("release", "Release notes", "The Git Controller's Release tab rewrites a release's notes from its commits for the people who use the software."),
 ];
 const PRIVACY: &str = "AI drafts send what you are working on to the provider you choose: the files you include in a commit or review, the page or script you are editing, or the files you import. Ollama and LM Studio keep it on this computer. The tools you use with a subscription, such as Claude Code, Codex, and GitHub Copilot, and the API and cloud providers send it to their servers. Task Proxy's variables and their values, secrets included, are never sent, but with Look at the project on, Claude Code can read any file in the project, such as a .env file or a key kept there, and send it too, as Codex, GitHub Copilot, Cursor, and Qwen Code always can. Every draft lands where you can change it before anything is saved or committed.";
 const UNSAVED: &str = "You have changes that aren't saved. Choose Save Providers to keep them. Until then they are lost when Task Proxy closes.";
@@ -303,8 +304,6 @@ enum Incoming {
     Computers(Vec<(String, String)>),
     /// A computer's providers (id and name), or why they couldn't be read.
     PeerProviders(String, Result<Vec<(String, String)>, String>),
-    /// A choice that couldn't be kept, and why.
-    NotKept(String),
 }
 
 pub struct AiSettings {
@@ -342,6 +341,8 @@ pub struct AiSettings {
     peer_providers: HashMap<String, Result<Vec<(String, String)>, String>>,
     /// Remove Provider asking first: the card's place.
     confirm_remove: Option<usize>,
+    /// Use AI For's and Default Models' choices sent, shown until they land.
+    chosen: crate::settings::Chosen,
 }
 
 impl Drop for AiSettings {
@@ -389,6 +390,7 @@ impl AiSettings {
             computers: None,
             peer_providers: HashMap::new(),
             confirm_remove: None,
+            chosen: crate::settings::Chosen::default(),
         }
     }
 
@@ -516,8 +518,10 @@ impl AiSettings {
                                 if let Some(updated) = view["providers"].as_array().into_iter().flatten().find(|p| p["id"] == id) {
                                     card.provider = updated.clone();
                                     card.status = None;
+                                    // (What it's saved as now, read from the provider: read from the card, its changes
+                                    // not saved yet counted as saved, and Save Providers left them unsaved)
                                     if card.saved.is_some() {
-                                        card.saved = Some(card.read());
+                                        card.saved = Some(Card::new(updated.clone(), false).read());
                                     }
                                 }
                                 self.view = Some(view);
@@ -537,7 +541,6 @@ impl AiSettings {
                     }
                 }
                 Incoming::Started(name) => self.started = Some(name),
-                Incoming::NotKept(err) => self.not_kept = Some(err),
                 Incoming::StepFailed(uid, step, err) => {
                     if let Some(card) = self.cards.iter_mut().find(|c| c.uid == uid) {
                         card.step_problems.insert(step, err);
@@ -603,8 +606,27 @@ impl AiSettings {
         self.mark_dirty();
     }
 
+    /// Takes in what's come, as drawing does, without drawing.
+    #[cfg(test)]
+    fn ui_less_take(&mut self) {
+        self.take_incoming();
+        if let Some(err) = self.chosen.take_failed() {
+            self.not_kept = Some(err);
+        }
+    }
+
+    /// Whether the providers differ from those saved: one added, removed, or changed.
+    pub fn has_changes(&self) -> bool {
+        let saved: Vec<&str> = self.view.as_ref().and_then(|v| v["providers"].as_array()).into_iter().flatten().map(|p| p["id"].as_str().unwrap_or_default()).collect();
+        let shown: Vec<&str> = self.cards.iter().map(|c| c.provider["id"].as_str().unwrap_or_default()).collect();
+        saved != shown || self.cards.iter().any(Card::changed)
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         self.take_incoming();
+        if let Some(err) = self.chosen.take_failed() {
+            self.not_kept = Some(err);
+        }
         self.flush_instructions(false);
         crate::layout::screen_header(ui, "AI", Some(PRIVACY), &[]);
         let app = self.app.clone();
@@ -623,13 +645,18 @@ impl AiSettings {
     }
 
     fn providers_ui(&mut self, ui: &mut Ui) {
-        // Discard Changes (while there are some), Add Provider, then Save Providers at the right
+        // Discard Changes (while there are some), Add Provider, then Save Providers at the right, only with changes to
+        // save (2026-12-10: a change typed and taken back left it on, with the warning)
+        let changes = self.dirty && self.has_changes();
+        if self.dirty && !changes && self.note.as_ref().is_some_and(|(text, _)| text == UNSAVED) {
+            self.note = None;
+        }
         let mut actions = Vec::new();
         if self.dirty {
             actions.push(crate::widgets::Action::icon("Discard Changes", "xmark", "").enabled(!self.saving));
         }
         actions.push(crate::widgets::Action::icon("Add Provider", "plus", "").enabled(!self.saving));
-        actions.push(crate::widgets::Action::icon("Save Providers", "save", "primary").enabled(self.dirty && !self.saving));
+        actions.push(crate::widgets::Action::icon("Save Providers", "save", "primary").enabled(changes && !self.saving));
         let pressed = crate::layout::section_header(ui, "Providers", &actions);
         let clicked = |name: &str| actions.iter().position(|a| a.text == name).is_some_and(|i| pressed[i].clicked() && actions[i].enabled);
         let (discard, add, save) = (clicked("Discard Changes"), clicked("Add Provider"), clicked("Save Providers"));
@@ -1034,21 +1061,32 @@ impl AiSettings {
         }));
     }
 
-    fn patch_app(&self, key: &str, value: Value) {
-        self.call("patch_app_data", json!({ "patch": { "set": { key: value } }, "screen": "native-ai" }), |r| r.err().map(Incoming::NotKept));
+    /// Turns use `key` of Use AI For on or off: its field of `app-ai-integrations`, read and changed in its turn, so a
+    /// switch clicked before the one before it landed doesn't put that one back.
+    fn set_integration(&self, key: &str, on: bool) {
+        self.chosen.save_app_field(&self.app, &self.wake, "native-ai", "app-ai-integrations", key, json!(on));
+    }
+
+    /// Where `chosen` keeps the project's own `_ai` part's `kind` (models) sent for the project and not landed yet.
+    fn project_ai_key(project: &str, kind: &str) -> String {
+        format!("{project}\u{0}_ai.{kind}")
     }
 
     /// Sets the project's own `_ai` part (instructions or models) for the project it was meant for. Read and changed
     /// in its turn, once the changes sent before it have landed (2026-12-09: read as the frame saw it, an instruction
-    /// saved before a model's change had landed put the model back).
+    /// saved before a model's change had landed put the model back). Shown as chosen until it lands; when the project
+    /// was closed first, nothing is saved, and it says so (2026-12-10: it was dropped without a word).
     fn patch_project_ai(&self, project: &str, kind: &str, key: &str, value: Value) {
-        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let send = self.chosen.sent([(crate::settings::field_key(&Self::project_ai_key(project, kind), key), value.clone())]);
+        let (app, wake, chosen) = (self.app.clone(), self.wake.clone(), self.chosen.clone());
         let (project, kind, key) = (project.to_string(), kind.to_string(), key.to_string());
         taskproxy::app::spawn_ordered(app.turns(), async move {
-            let Some((id, mut ai)) = taskproxy::shell_view::project_value(&app, "_ai").or_else(|| taskproxy::shell_view::project_variables(&app).map(|(id, _)| (id, Value::Null))) else { return };
-            if id != project {
+            let open = taskproxy::shell_view::project_value(&app, "_ai").or_else(|| taskproxy::shell_view::project_variables(&app).map(|(id, _)| (id, Value::Null)));
+            let Some((id, mut ai)) = open.filter(|(id, _)| *id == project) else {
+                chosen.landed(send, Err(String::from("the project was closed before it went in")));
+                wake();
                 return;
-            }
+            };
             if !ai.is_object() {
                 ai = json!({});
             }
@@ -1065,10 +1103,8 @@ impl AiSettings {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
                 Err(err) => Err(err),
             };
-            if let (Err(err), Ok(mut inbox)) = (kept, inbox.lock()) {
-                inbox.push(Incoming::NotKept(err));
-                wake();
-            }
+            chosen.landed(send, kept);
+            wake();
         });
     }
 
@@ -1078,15 +1114,11 @@ impl AiSettings {
 
     fn integrations_ui(&mut self, ui: &mut Ui) {
         ui.wrapped_label("Turn on the places you want a Write with AI button. Nothing is sent until you choose it there.");
-        let mut on = taskproxy::shell_view::app_value(&self.app, "app-ai-integrations");
-        if !on.is_object() {
-            on = json!({});
-        }
+        let on = taskproxy::shell_view::app_value(&self.app, "app-ai-integrations");
         for (key, label, help) in INTEGRATIONS {
-            let mut checked = on[key].as_bool().unwrap_or(false);
+            let mut checked = self.chosen.get(&crate::settings::field_key("app-ai-integrations", key)).unwrap_or_else(|| on[key].clone()).as_bool().unwrap_or(false);
             if ui.checkbox(&mut checked, label).changed() {
-                on[key] = json!(checked);
-                self.patch_app("app-ai-integrations", on.clone());
+                self.set_integration(key, checked);
             }
             ui.small(help);
         }
@@ -1108,7 +1140,13 @@ impl AiSettings {
             ui.horizontal_wrapped(|ui| {
                 let scopes: Vec<(&str, &Value)> = std::iter::once(("global", &global)).chain(project.as_ref().map(|_| ("project", &own))).collect();
                 for (scope, set) in scopes {
-                    let current = &set[key];
+                    // (As chosen here until its save lands)
+                    let sent = match (scope, &project) {
+                        ("global", _) => self.chosen.get(&crate::settings::field_key("app-ai-models", key)),
+                        (_, Some(id)) => self.chosen.get(&crate::settings::field_key(&Self::project_ai_key(id, "models"), key)),
+                        _ => None,
+                    };
+                    let current = &sent.unwrap_or_else(|| set[key].clone());
                     let mut options = vec![String::from("Not set")];
                     let mut chosen = 0;
                     for (i, m) in models.iter().enumerate() {
@@ -1131,13 +1169,7 @@ impl AiSettings {
                     if chosen != before && !(missing && chosen == options.len() - 1) {
                         let value = if chosen == 0 { Value::Null } else { models.get(chosen - 1).map(|m| json!({ "provider": m.provider, "model": m.model })).unwrap_or(Value::Null) };
                         if scope == "global" {
-                            let mut next = if global.is_object() { global.clone() } else { json!({}) };
-                            if value.is_null() {
-                                next.as_object_mut().map(|o| o.remove(key));
-                            } else {
-                                next[key] = value;
-                            }
-                            self.patch_app("app-ai-models", next);
+                            self.chosen.save_app_field(&self.app, &self.wake, "native-ai", "app-ai-models", key, value);
                         } else if let Some(id) = &project {
                             self.patch_project_ai(id, "models", key, value);
                         }
@@ -1317,6 +1349,69 @@ mod tests {
         settings.inbox.lock().unwrap().push(Incoming::StepFailed(gone, 2, String::from("no")));
         settings.take_incoming();
         assert!(settings.cards.iter().all(|c| !c.step_problems.contains_key(&2)), "a removed card's answer lands on no other");
+    }
+
+    /// Waits for the work this test started to end, however long it takes.
+    async fn landed() {
+        let work = taskproxy::app::settle::here();
+        while work.going() > 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Two uses turned on before the first one's save landed are both kept, and shown on meanwhile (2026-12-10: the
+    /// second was saved from the data without the first, which turned it off again). A model chosen for a project
+    /// that's closed before its save goes in says so. The app's saves wait until the test lets them go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uses_turned_on_quickly_are_all_kept_and_a_model_for_a_closed_project_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        let mut settings = AiSettings::new(app.clone(), Arc::new(|| {}));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        settings.set_integration("git", true);
+        settings.set_integration("review", true);
+        assert_eq!(settings.chosen.get(&crate::settings::field_key("app-ai-integrations", "git")), Some(json!(true)), "shown on before it lands");
+        settings.patch_project_ai("a closed project", "models", "git", json!({ "provider": "p", "model": "m" }));
+        drop(release);
+        landed().await;
+        let on = taskproxy::shell_view::app_value(&app, "app-ai-integrations");
+        assert_eq!((on["git"].clone(), on["review"].clone()), (json!(true), json!(true)), "{on}");
+        settings.ui_less_take();
+        assert!(settings.not_kept.as_deref().is_some_and(|n| n.contains("closed")), "{:?}", settings.not_kept);
+    }
+
+    /// Save Providers is on only while the providers differ from those saved: a change typed and taken back isn't
+    /// one, and a change stays one when the card's models are read again (2026-12-10: reading them counted the
+    /// card's unsaved changes as saved).
+    #[test]
+    fn only_real_changes_are_changes_even_once_models_are_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let mut settings = AiSettings::new(app, Arc::new(|| {}));
+        settings.asked = true;
+        let provider = json!({ "id": "p1", "name": "Ollama", "kind": "openAi", "baseUrl": "http://localhost:11434/v1", "command": "", "keySet": false, "models": [{ "id": "llama3", "name": "" }], "hidden": [], "limits": {} });
+        let view = json!({ "providers": [provider.clone()] });
+        settings.view = Some(view.clone());
+        settings.cards = vec![Card::new(provider.clone(), false)];
+        assert!(!settings.has_changes());
+        settings.cards[0].name = String::from("Mine");
+        assert!(settings.has_changes());
+        settings.cards[0].name = String::from("Ollama");
+        assert!(!settings.has_changes(), "taken back");
+        settings.cards[0].name = String::from("Mine");
+        settings.cards[0].busy = true;
+        let mut listed = provider;
+        listed["models"] = json!([{ "id": "llama3", "name": "" }, { "id": "qwen", "name": "" }]);
+        settings.inbox.lock().unwrap().push(Incoming::Refreshed(String::from("p1"), Ok(json!({ "providers": [listed] }))));
+        settings.take_incoming();
+        assert!(settings.cards[0].changed() && settings.has_changes(), "still a change once its models are read again");
+        settings.cards.push(Card::new(json!({ "id": "", "kind": "openAi", "baseUrl": "" }), false));
+        settings.cards[0].name = String::from("Ollama");
+        assert!(settings.has_changes(), "one added");
     }
 
     /// Use AI For names where each use is found: the AI Guide is a tab of Tools, not the header's (2026-12-09: it

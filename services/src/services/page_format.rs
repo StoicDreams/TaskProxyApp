@@ -28,7 +28,7 @@
 //! format, so both apps edit the same files while both exist.
 
 use crate::prelude::*;
-use crate::services::projects::{current_project_path, read_project_file, save_project_file};
+use crate::services::projects::{current_project_path, read_project_file};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -168,17 +168,45 @@ pub fn is_legacy(text: &str) -> bool {
 static LEGACY_ATTRIBUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bdata-([a-z0-9-]+)\s*=\s*"([^"]*)""#).unwrap());
 
+// How many attributes this thread has read from legacy tags, for the test that a tag's are each read once.
+#[cfg(test)]
+thread_local! {
+    static ATTRIBUTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A legacy tag's `data-` attributes, in order: each one's name after `data-`, and its value as written.
+fn legacy_attributes(attributes: &str) -> impl Iterator<Item = (&str, &str)> {
+    LEGACY_ATTRIBUTE.captures_iter(attributes).filter_map(|found| {
+        #[cfg(test)]
+        ATTRIBUTES_READ.with(|read| read.set(read.get() + 1));
+        Some((found.get(1)?.as_str(), found.get(2)?.as_str()))
+    })
+}
+
+/// An attribute's value with its character references read.
+fn legacy_value(written: &str) -> String {
+    written
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 /// A legacy `<webui-data>` tag's `data-` attributes other than the title and subtitle, in order, as front matter
-/// fields (`data-theme` as `theme`).
+/// fields (`data-theme` as `theme`), each with the value of the first given by that name, case aside. Read in one
+/// pass: looking each one's first up through the whole tag again took time by the square of the attributes, and a
+/// page's file can hold a great many.
 fn legacy_fields(attributes: &str) -> Vec<(String, String)> {
-    LEGACY_ATTRIBUTE
-        .captures_iter(attributes)
-        .filter(|c| !["page-title", "page-subtitle"].contains(&c[1].to_lowercase().as_str()))
-        .map(|c| {
-            (
-                c[1].to_string(),
-                legacy_attribute(attributes, &format!("data-{}", &c[1])),
-            )
+    let mut first: HashMap<String, String> = HashMap::new();
+    legacy_attributes(attributes)
+        .filter_map(|(name, written)| {
+            let lower = name.to_ascii_lowercase();
+            if lower == "page-title" || lower == "page-subtitle" {
+                return None;
+            }
+            let value = first.entry(lower).or_insert_with(|| legacy_value(written)).clone();
+            Some((name.to_string(), value))
         })
         .collect()
 }
@@ -187,16 +215,9 @@ fn legacy_fields(attributes: &str) -> Vec<(String, String)> {
 /// given, case aside.
 fn legacy_attribute(attributes: &str, name: &str) -> String {
     let name = name.strip_prefix("data-").unwrap_or(name);
-    LEGACY_ATTRIBUTE
-        .captures_iter(attributes)
-        .find(|c| c[1].eq_ignore_ascii_case(name))
-        .map(|c| {
-            c[2].replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&amp;", "&")
-        })
+    legacy_attributes(attributes)
+        .find(|(found, _)| found.eq_ignore_ascii_case(name))
+        .map(|(_, written)| legacy_value(written))
         .unwrap_or_default()
 }
 
@@ -407,9 +428,12 @@ pub fn to_web(page: &Page) -> String {
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     };
+    // (Only a field whose name can be an attribute's, as the legacy form reads them back: a name is written as it is,
+    // and one from a page's file with `"` or `>` in it wrote attributes and tags of its own into the tag)
     let others: String = page
         .fields
         .iter()
+        .filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         .map(|(k, v)| format!(r#" data-{k}="{}""#, escape(v)))
         .collect();
     let mut parts = vec![format!(
@@ -430,25 +454,92 @@ pub fn to_web(page: &Page) -> String {
 }
 
 /// A page of the open project for the web app, in the form it keeps in memory (`to_web`): in either format on disk.
-/// Errors are `get_project_file`'s, so a page not made yet still reads as "File not found".
+/// Errors are `get_project_file`'s, so a page not made yet still reads as "File not found". With `with_hash`,
+/// `{text, hash}`: the hash of the file's bytes as read, which a save is sent with (`save_page_file`'s `base`).
 pub(crate) async fn read_page_file(
     state: &CurrentProject,
     file_path: String,
-) -> Result<String, String> {
+    with_hash: bool,
+) -> Result<Value, String> {
     let root = current_project_path(&state, "Get File")?;
     let text = tokio::task::spawn_blocking(move || read_project_file(&root, &file_path))
         .await
         .map_err(|err| err.to_string())??;
-    Ok(to_web(&parse(&text)))
+    let shown = to_web(&parse(&text));
+    Ok(if with_hash { serde_json::json!({ "text": shown, "hash": super::whole_files::hash_of(text.as_bytes()) }) } else { Value::String(shown) })
 }
 
-/// Writes a page the web app sends (in either format) in this format, as `save_project_file` writes a file.
+/// Said when a page save names a file that isn't a page.
+const NOT_A_PAGE: &str = "Only a page (a .md file in .taskproxy/pages) is saved as a page.";
+
+/// Whether `file_path` is a page of the project at `root`: a `.md` file under `.taskproxy/pages` (its folders
+/// included), as it really is once links are followed, so a page that's a link to another of the project's files
+/// isn't written through.
+fn page_path(root: &Path, file_path: &str) -> Result<(), String> {
+    let relative = crate::common::safe_relative_path(file_path).map_err(|_| String::from(NOT_A_PAGE))?;
+    let is_page = |path: &Path| {
+        let parts: Vec<_> = path.components().collect();
+        parts.len() > 2
+            && parts[0].as_os_str() == ".taskproxy"
+            && parts[1].as_os_str() == "pages"
+            && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    };
+    if !is_page(&relative) {
+        return Err(String::from(NOT_A_PAGE));
+    }
+    match crate::common::real_relative(root, &root.join(&relative)) {
+        Some(real) if is_page(&real) => Ok(()),
+        _ => Err(String::from(NOT_A_PAGE)),
+    }
+}
+
+/// Writes a page the web app sends (in either format) in this format, as `save_project_file` writes a file: only a
+/// page (`page_path`). Refused when the file changed since it was read (`base`, the hash `read_page_file` gave, or
+/// `whole_files::NO_FILE` for a page not made yet), unless `force` (`whole_files`). The file's new hash.
 pub(crate) async fn save_page_file(
     state: &CurrentProject,
     file_path: String,
     contents: String,
+    base: String,
+    force: bool,
 ) -> Result<String, String> {
-    save_project_file(state, file_path, write(&parse(&contents))).await
+    let root = current_project_path(&state, "Save Project File Failed")?;
+    let mut text = write(&parse(&contents));
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    tokio::task::spawn_blocking(move || {
+        page_path(&root, &file_path)?;
+        let base = super::whole_files::Base::new(base, force);
+        let relative = crate::common::safe_relative_path(&file_path)?;
+        super::whole_files::save_bytes(&root, &relative.to_string_lossy(), text.as_bytes(), &base)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// The project's page files in `.taskproxy/pages` (not its folders), each with its id, by id: only those inside the
+/// project once links are followed. A repository can bring the pages folder, or a page, as a link to anywhere, and
+/// what's read from pages reaches browsers and AI.
+pub(crate) fn page_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let pages = root.join(".taskproxy").join("pages");
+    if crate::common::ensure_inside_root(root, &pages).is_err() {
+        return Vec::new();
+    }
+    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(&pages)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "md") || crate::common::ensure_inside_root(root, &path).is_err() || !path.is_file() {
+                return None;
+            }
+            Some((path.file_stem()?.to_string_lossy().to_string(), path))
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 /// Writes every page in the format before under `root`'s `.taskproxy/pages` (its folders included) in this one, as
@@ -457,6 +548,10 @@ pub(crate) async fn save_page_file(
 pub(crate) fn convert_pages_in(root: &Path) -> (Vec<String>, Vec<String>) {
     let (mut written, mut failed) = (Vec::new(), Vec::new());
     let pages = root.join(".taskproxy").join("pages");
+    // (A pages folder that's a link out of the project isn't read: the folders inside it are never links, as below)
+    if crate::common::ensure_inside_root(root, &pages).is_err() {
+        return (Vec::new(), Vec::new());
+    }
     let mut folders = vec![pages.clone()];
     while let Some(folder) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else { continue };
@@ -518,6 +613,100 @@ pub(crate) async fn convert_all_pages(projects: &SharedProjects) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `save_page_file` (which a remote browser can send) writes only a page under `.taskproxy/pages`, links
+    /// followed: any other file of the project is refused and left as it was.
+    #[tokio::test]
+    async fn only_a_page_file_is_saved_as_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages/more")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
+        let save = |path: &str| {
+            let (app, path) = (app.clone(), path.to_string());
+            async move { crate::commands::from_window(&app, "taskproxy", "save_page_file", crate::commands::Args::new(serde_json::json!({ "filePath": path, "contents": "# Hi", "base": super::super::whole_files::NO_FILE })).unwrap()).await }
+        };
+        let others = ["src/main.rs", "README.md", ".taskproxy/Navigation.json", ".taskproxy/pages/../Variables.json", ".taskproxy/pages.md", ".taskproxy/pages/notes.txt", "../outside.md"];
+        for path in others {
+            if let Some(parent) = root.join(path).parent().filter(|p| p.starts_with(&root)) {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            if root.join(path).starts_with(&root) && !path.contains("..") {
+                std::fs::write(root.join(path), "kept").unwrap();
+            }
+            let refused = save(path).await.expect_err(path);
+            assert!(refused.contains("page"), "{path}: {refused}");
+            if root.join(path).starts_with(&root) && !path.contains("..") {
+                assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "kept", "{path}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            // (A page that's a link to another of the project's files writes nothing there)
+            std::fs::write(root.join("src/lib.md"), "kept").unwrap();
+            std::os::unix::fs::symlink(root.join("src/lib.md"), root.join(".taskproxy/pages/linked.md")).unwrap();
+            assert!(save(".taskproxy/pages/linked.md").await.is_err());
+            assert_eq!(std::fs::read_to_string(root.join("src/lib.md")).unwrap(), "kept");
+        }
+        let id = "0a1b2c3d-0000-4000-8000-00000000abcd";
+        save(&format!(".taskproxy/pages/{id}.md")).await.unwrap();
+        save(".taskproxy/pages/more/page.md").await.unwrap();
+        assert!(std::fs::read_to_string(root.join(format!(".taskproxy/pages/{id}.md"))).unwrap().contains("# Hi"));
+    }
+
+    /// A page saved with the hash it was read with is refused once its file changed since, and left as it was;
+    /// saved with the hash it has now, it's written and its new hash answered.
+    #[tokio::test]
+    async fn a_page_saved_against_an_older_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
+        let call = |name: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move { crate::commands::from_window(&app, "taskproxy", name, crate::commands::Args::new(args).unwrap()).await }
+        };
+        let file = ".taskproxy/pages/0a1b2c3d-0000-4000-8000-00000000abcd.md";
+        std::fs::write(root.join(file), "---\ntitle: \"Ours\"\n---\n\nText\n").unwrap();
+        let read = call("read_page_file", serde_json::json!({ "filePath": file, "withHash": true })).await.unwrap();
+        assert!(read["text"].as_str().unwrap().contains("Ours"));
+        let theirs = "---\ntitle: \"Theirs\"\n---\n\nText\n";
+        std::fs::write(root.join(file), theirs).unwrap();
+        let refused = call("save_page_file", serde_json::json!({ "filePath": file, "contents": "# Mine", "base": read["hash"] })).await.unwrap_err();
+        assert!(super::super::whole_files::is_conflict(&refused), "{refused}");
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), theirs);
+        let now = call("read_page_file", serde_json::json!({ "filePath": file, "withHash": true })).await.unwrap();
+        let saved = call("save_page_file", serde_json::json!({ "filePath": file, "contents": "# Mine", "base": now["hash"] })).await.unwrap();
+        assert_eq!(saved.as_str(), Some(super::super::whole_files::hash_of(&std::fs::read(root.join(file)).unwrap()).as_str()));
+    }
+
+    /// A page save sent without the hash it was read with is refused, never written over the page as it is now (one
+    /// sent without it wrote over a page a pull had changed); a new page is saved against `NO_FILE`, refused once one
+    /// is there.
+    #[tokio::test]
+    async fn a_page_save_without_its_base_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
+        let save = |args: serde_json::Value| {
+            let app = app.clone();
+            async move { crate::commands::from_window(&app, "taskproxy", "save_page_file", crate::commands::Args::new(args).unwrap()).await }
+        };
+        let file = ".taskproxy/pages/0a1b2c3d-0000-4000-8000-00000000abcd.md";
+        let theirs = "---\ntitle: \"Theirs\"\n---\n\nText\n";
+        std::fs::write(root.join(file), theirs).unwrap();
+        assert!(save(serde_json::json!({ "filePath": file, "contents": "# Mine" })).await.is_err());
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), theirs);
+        let new = ".taskproxy/pages/0a1b2c3d-0000-4000-8000-00000000abce.md";
+        save(serde_json::json!({ "filePath": new, "contents": "# New", "base": super::super::whole_files::NO_FILE })).await.unwrap();
+        let again = save(serde_json::json!({ "filePath": new, "contents": "# Other", "base": super::super::whole_files::NO_FILE })).await.unwrap_err();
+        assert!(super::super::whole_files::is_conflict(&again), "{again}");
+    }
 
     /// Every page in the format before, in every saved project and the pages' folders, is written in this one, as
     /// saving it would be; a page already in it, and other files, are left as they are.
@@ -595,6 +784,56 @@ mod tests {
         );
     }
 
+    /// Only pages inside the project are listed, and converted: a pages folder or a page that's a link out of it isn't
+    /// read (a repository can point either anywhere).
+    #[cfg(unix)]
+    #[test]
+    fn pages_through_links_out_of_the_project_are_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("away.md"), LEGACY).unwrap();
+        // The whole pages folder a link out
+        let linked = dir.path().join("linked");
+        std::fs::create_dir_all(linked.join(".taskproxy")).unwrap();
+        std::os::unix::fs::symlink(&outside, linked.join(".taskproxy/pages")).unwrap();
+        assert!(page_files(&linked).is_empty());
+        assert_eq!(convert_pages_in(&linked), (Vec::new(), Vec::new()));
+        assert_eq!(std::fs::read_to_string(outside.join("away.md")).unwrap(), LEGACY);
+        // One page a link out, beside one that isn't
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join(".taskproxy/pages/own.md"), "---\ntitle: \"Own\"\n---\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("away.md"), root.join(".taskproxy/pages/away.md")).unwrap();
+        assert_eq!(page_files(&root).into_iter().map(|(id, _)| id).collect::<Vec<_>>(), ["own"]);
+    }
+
+    /// A front matter field whose name can't be an attribute's is left out of the web form's tag, never written into
+    /// it as it is (a name with `"` or `>` in it added attributes and tags of its own); others go as they did.
+    #[test]
+    fn a_field_name_that_cant_be_an_attribute_never_writes_into_the_web_tag() {
+        let page = parse("---\ntitle: \"T\"\ntheme: \"dark\"\nx\" onmouseover=\"alert(1): \"v\"\nb><img src=x onerror=alert(2)>: \"w\"\n---\n\nBody\n");
+        assert_eq!(page.fields.len(), 3, "{:?}", page.fields);
+        let web = to_web(&page);
+        let tag = web.lines().next().unwrap();
+        assert_eq!(tag, r#"<webui-data data-page-title="T" data-page-subtitle="" data-theme="dark"></webui-data>"#);
+        assert!(!web.contains("onmouseover") && !web.contains("<img"), "{web}");
+    }
+
+    /// A legacy tag's attributes are each read once for its fields, however many it has (each one's value was looked
+    /// up through the whole tag again, so a tag of many took time by their square on the window's thread).
+    #[test]
+    fn a_legacy_tag_of_many_attributes_is_read_once_through() {
+        let many = 400;
+        let attributes: String = (0..many).map(|n| format!(" data-field-{n}=\"v{n}\"")).collect();
+        ATTRIBUTES_READ.with(|read| read.set(0));
+        let fields = legacy_fields(&attributes);
+        let read = ATTRIBUTES_READ.with(|read| read.get());
+        assert_eq!(fields.len(), many);
+        assert_eq!(fields[399], (String::from("field-399"), String::from("v399")));
+        assert_eq!(read, many, "each attribute read once");
+    }
+
     /// A legacy segment holding a letter whose lower case is longer (`İ`) ends at its closing tag, never cut mid-letter.
     #[test]
     fn a_legacy_segment_with_letters_longer_in_lower_case_ends_at_its_tag() {
@@ -640,16 +879,18 @@ mod tests {
         app.state::<CurrentProject>().lock().unwrap().path =
             dir.path().to_string_lossy().replace('\\', "/");
         let state = app.state::<CurrentProject>();
-        let web = read_page_file(state, ".taskproxy/pages/a.md".into())
+        let web = read_page_file(state, ".taskproxy/pages/a.md".into(), false)
             .await
             .unwrap();
+        let web = web.as_str().unwrap().to_string();
         assert!(web.starts_with("<webui-data"));
-        save_page_file(state, ".taskproxy/pages/a.md".into(), web)
+        let base = super::super::whole_files::hash_of(LEGACY.as_bytes());
+        save_page_file(state, ".taskproxy/pages/a.md".into(), web, base, false)
             .await
             .unwrap();
         let saved = std::fs::read_to_string(dir.path().join(".taskproxy/pages/a.md")).unwrap();
         assert!(saved.starts_with("---\ntitle: \"Setup & Run\""));
         assert_eq!(parse(&saved), parse(LEGACY));
-        assert!(read_page_file(state, "../outside.md".into()).await.is_err());
+        assert!(read_page_file(state, "../outside.md".into(), false).await.is_err());
     }
 }

@@ -8,7 +8,8 @@
 //! SDP. Each message on the data channel is a frame of the protocol in `protocol.rs`. WebRTC encrypts the
 //! connection, and the signed offer and answer (`signal.rs`) tie its certificates to the two keys.
 
-use super::protocol::{Assembler, BrowserMessage, DesktopMessage, MAX_BROWSER_MESSAGE, split};
+use super::Outgoing;
+use super::protocol::{Assembler, BrowserMessage, MAX_BROWSER_MESSAGE, split};
 use super::stun;
 use crate::prelude::*;
 use std::collections::VecDeque;
@@ -19,7 +20,7 @@ use str0m::channel::ChannelId;
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::mpsc;
 
 /// The data channel a browser opens.
 pub(crate) const CHANNEL: &str = "taskproxy";
@@ -36,7 +37,7 @@ const RETRY_WRITE: Duration = Duration::from_millis(5);
 /// What a connection does in the app, so the loop can run without a window in tests.
 pub(crate) trait Hooks: Send + 'static {
     /// The data channel opened. Returns the connection's id, and what to send the browser.
-    fn open(&mut self, route: &str) -> (u64, UnboundedReceiver<DesktopMessage>);
+    fn open(&mut self, route: &str) -> (u64, Outgoing);
     /// A message from the browser.
     fn message(&mut self, id: u64, message: BrowserMessage);
     /// The connection ended. `id` is None when the channel never opened.
@@ -255,7 +256,7 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
 
     let started = Instant::now();
     let mut heard = Instant::now();
-    let mut open: Option<(u64, UnboundedReceiver<DesktopMessage>, ChannelId)> = None;
+    let mut open: Option<(u64, Outgoing, ChannelId)> = None;
     let mut remote_addr: Option<(SocketAddr, SocketAddr)> = None;
     let mut assembler = Assembler::new(MAX_BROWSER_MESSAGE);
     let mut waiting: VecDeque<Vec<u8>> = VecDeque::new();
@@ -401,7 +402,7 @@ mod tests {
     }
 
     impl Hooks for TestHooks {
-        fn open(&mut self, route: &str) -> (u64, UnboundedReceiver<DesktopMessage>) {
+        fn open(&mut self, route: &str) -> (u64, Outgoing) {
             let _ = self.events.send(format!("open {}", route));
             self.remote.open(self.caller.clone())
         }

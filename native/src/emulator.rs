@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 /// Lines kept above the screen, to scroll back to.
 const SCROLLBACK: usize = 10_000;
+/// The most combining marks drawn on one cell (an emoji's joined parts and a letter's accents need a few).
+const MOST_MARKS: usize = 16;
 
 struct Size {
     cols: usize,
@@ -152,10 +154,12 @@ impl Emulator {
             if source.flags.contains(Flags::WRAPLINE) && col + 1 == self.cols {
                 grid.wrapped[row] = true;
             }
+            // (At most `MOST_MARKS` of them: a program printing a letter and endless combining marks grew one cell
+            // without bound, copied and laid out every frame)
             let extra = source
                 .zerowidth()
                 .filter(|marks| !marks.is_empty())
-                .map(|marks| marks.iter().collect::<String>().into_boxed_str());
+                .map(|marks| marks.iter().take(MOST_MARKS).collect::<String>().into_boxed_str());
             if let Some(cell) = grid.cell_mut(col, row) {
                 *cell = Cell {
                     ch: source.c,
@@ -391,6 +395,19 @@ mod tests {
         let mut emulator = Emulator::new(10, 3);
         assert_eq!(emulator.feed("ab\x1b[6n"), vec![String::from("\x1b[1;3R")]);
         assert!(emulator.feed("more").is_empty());
+    }
+
+    /// A letter followed by endless combining marks draws only a few of them: every one was copied into the cell
+    /// drawn, each frame, however many a program printed.
+    #[test]
+    fn a_cell_draws_only_a_few_of_its_combining_marks() {
+        let mut emulator = Emulator::new(10, 2);
+        emulator.feed(&format!("a{}", "\u{301}".repeat(5000)));
+        let mut grid = TerminalGrid::default();
+        emulator.to_grid(&mut grid);
+        let marks = grid.cell(0, 0).unwrap().extra.as_deref().unwrap_or_default().chars().count();
+        assert_eq!(marks, MOST_MARKS);
+        assert_eq!(grid.cell(0, 0).unwrap().ch, 'a');
     }
 
     #[test]

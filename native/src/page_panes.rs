@@ -498,6 +498,22 @@ impl Shell {
         }
         self.apply_pane_ops();
         self.keep_panes();
+        self.close_peer_unless_shown();
+    }
+
+    /// Ends another computer's screen once no pane shows it (gone from, its tab closed): it went on asking for frames,
+    /// and its screen kept the focus it last had here, so links and copies that computer asked for were still carried
+    /// out here.
+    fn close_peer_unless_shown(&mut self) {
+        if self.peer_screen.desktop_id.is_empty() {
+            return;
+        }
+        let shown = self.native_page == Some(NativePage::Peer)
+            || self.panes.tree.panes().iter().any(|p| self.panes.tree.pane(p).and_then(|(_, a)| a).is_some_and(|a| crate::peer_screen::PeerScreen::parse(a).is_some()));
+        if !shown {
+            self.peer_screen.close();
+            self.peer_screen.desktop_id.clear();
+        }
     }
 
     /// A tab's name: the nav's for its page, else the page's own title, the app's page's, or the screen's.
@@ -734,6 +750,25 @@ mod tests {
         assert!(!shell.borrow().panes.follows_nav());
     }
 
+    /// Another computer's screen ends once the page area leaves it (it went on asking for frames, with the focus it
+    /// last had here), and is shown again when gone back to.
+    #[test]
+    fn leaving_another_computers_screen_ends_it() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().go("/computer/d1");
+        let drawn = shell.clone();
+        let mut page = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        page.set_size(SIZE).step();
+        assert_eq!(shell.borrow().peer_screen.desktop_id, "d1", "open while shown");
+        shell.borrow_mut().go("/files");
+        page.step();
+        assert!(shell.borrow().peer_screen.desktop_id.is_empty(), "ended once left");
+        shell.borrow_mut().go("/computer/d1");
+        page.step();
+        assert_eq!(shell.borrow().peer_screen.desktop_id, "d1", "shown again");
+    }
+
     #[test]
     fn a_route_is_one_tab_by_its_page() {
         assert_eq!(route_key("/logs?source=app&line=4"), "/logs");
@@ -780,6 +815,7 @@ mod tests {
             window.step();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        crate::ui::settle(window);
     }
 
     /// Splits the page area with Beta at its right edge, dragged there from the nav.

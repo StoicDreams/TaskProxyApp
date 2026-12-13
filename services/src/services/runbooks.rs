@@ -102,18 +102,21 @@ pub fn runbooks_list(app: &AppCtx) -> Result<Value, String> {
 }
 
 fn list(root: &Path, today: chrono::NaiveDate) -> Vec<Value> {
-    let records: Vec<String> = std::fs::read_dir(root.join(RECORDS)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-    let mut out: Vec<Value> = std::fs::read_dir(root.join(".taskproxy/pages"))
+    // (Only the project's own: a repository can bring the records' or the pages' folder, or a page, as a link to
+    // anywhere)
+    let records_dir = root.join(RECORDS);
+    let records: Vec<String> = if crate::common::ensure_inside_root(root, &records_dir).is_ok() {
+        std::fs::read_dir(records_dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut out: Vec<Value> = super::page_format::page_files(root)
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
-        .filter_map(|e| {
-            let page = super::page_format::parse(&std::fs::read_to_string(e.path()).ok()?);
+        .filter_map(|(id, path)| {
+            let page = super::page_format::parse(&std::fs::read_to_string(path).ok()?);
             if !is_runbook(&page.fields) {
                 return None;
             }
-            let id = e.path().file_stem()?.to_string_lossy().to_string();
             let last = records.iter().filter(|r| r.starts_with(&format!("{id} "))).max().map(|r| r[id.len() + 1..].trim_end_matches(".md").to_string());
             let day = last.as_deref().and_then(|l| chrono::NaiveDate::parse_from_str(l.get(..10)?, "%Y-%m-%d").ok());
             let stale = day.is_none_or(|d| (today - d).num_days() > STALE_DAYS);
@@ -178,6 +181,30 @@ mod tests {
         assert!(text.contains("## 2. Restart\n\nNot done.\n- Ran Repo: Payments down: Restart: failed (exit code 1)."), "{text}");
         assert_eq!(record_name("abc-1", "2026-12-07 09:30"), "abc-1 2026-12-07 09-30.md");
         assert!(is_runbook(&[(String::from("Runbook"), String::from("true"))]) && !is_runbook(&[]));
+    }
+
+    /// Runbooks and their records are only the project's own: a pages or records folder that's a link out of it isn't
+    /// read.
+    #[cfg(unix)]
+    #[test]
+    fn runbooks_through_links_out_of_the_project_are_never_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("pages")).unwrap();
+        std::fs::create_dir_all(outside.join("records")).unwrap();
+        std::fs::write(outside.join("pages/p1.md"), "---\ntitle: \"Away\"\nrunbook: \"true\"\n---\n").unwrap();
+        std::fs::write(outside.join("records/own 2026-12-01 09-00.md"), "").unwrap();
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join(".taskproxy/pages/own.md"), "---\ntitle: \"Own\"\nrunbook: \"true\"\n---\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("records"), root.join(RECORDS)).unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let listed = list(&root, today);
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0]["id"].as_str(), listed[0]["lastRun"].as_str()), (Some("own"), None), "the linked records aren't read");
+        std::fs::remove_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::os::unix::fs::symlink(outside.join("pages"), root.join(".taskproxy/pages")).unwrap();
+        assert!(list(&root, today).is_empty(), "the linked pages aren't read");
     }
 
     #[test]

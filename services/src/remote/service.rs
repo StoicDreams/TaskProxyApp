@@ -8,13 +8,12 @@
 
 use super::browsers::{self, Decision, Level, no_such_browser};
 use super::dispatch::Caller;
-use super::protocol::{BrowserMessage, DesktopMessage};
+use super::protocol::BrowserMessage;
 use super::signal::{self, Offer, Status};
 use super::{Remote, audit, keys, now_ms, stun, webrtc};
 use crate::prelude::*;
 use crate::services::myfi::{self, MyFiApi};
 use reqwest::Method;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 /// How often to ask for connection requests. The API shows a computer as active for 30 seconds after each.
 const POLL: Duration = Duration::from_secs(5);
@@ -452,9 +451,15 @@ fn changed(app: &AppCtx, notice: Option<Notice>) {
     );
 }
 
+/// Saves Remote Connections' settings as they are now, once every save of them begun before has been written: each
+/// copying the settings and writing on its own, an older copy written last brought back a browser just removed, or
+/// the level one had before it was lowered, at the next start.
 async fn save(app: &AppCtx) -> Result<(), String> {
-    let store = lock(&app.state::<Remote>().store)?.clone();
-    browsers::save(app, &store).await
+    crate::appdata::in_save_order(app, browsers::FILE, async {
+        let store = lock(&app.state::<Remote>().store)?.clone();
+        browsers::save(app, &store).await
+    })
+    .await
 }
 
 /// Saves Remote Connections' settings, as after remembering another computer's key (`peers.rs`).
@@ -853,7 +858,7 @@ struct AppHooks {
 }
 
 impl webrtc::Hooks for AppHooks {
-    fn open(&mut self, route: &str) -> (u64, UnboundedReceiver<DesktopMessage>) {
+    fn open(&mut self, route: &str) -> (u64, super::Outgoing) {
         let remote = self.app.state::<Remote>();
         // The browser as it is now, since it may have been removed or its level changed since its offer, and
         // Remote Connections may have been turned off while it connected. The store stays locked until the
@@ -866,8 +871,7 @@ impl webrtc::Hooks for AppHooks {
         });
         let Some((id, outgoing)) = opened else {
             // What it is sent ends at once, which ends the connection.
-            let (_, ended) = tokio::sync::mpsc::unbounded_channel();
-            return (0, ended);
+            return (0, super::Outgoing::ended());
         };
         remote.set_route(id, route);
         remote.record(&self.caller.key, &self.caller.name, "connect", Ok(()));
@@ -1154,12 +1158,33 @@ mod tests {
         assert_eq!(*screens.closed.lock().unwrap(), [phone, tablet]);
     }
 
+    /// Saving Remote Connections' settings waits for a save of them begun before and still writing, then writes them
+    /// as they are by then: a browser removed meanwhile came back at the next start when the older copy landed last.
+    #[tokio::test]
+    async fn settings_saved_land_after_an_older_save_so_a_removed_browser_stays_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        app.state::<Remote>().store.lock().unwrap().approve("phone", "Firefox on Android", 1);
+        let old = app.state::<Remote>().store.lock().unwrap().clone();
+        let older = {
+            let app = app.clone();
+            async move { browsers::save(&app, &old).await.unwrap() }
+        };
+        app.state::<Remote>().store.lock().unwrap().remove("phone");
+        let saved = {
+            let app = app.clone();
+            async move { save(&app).await }
+        };
+        crate::appdata::tests::lands_after_an_older_save(&app, browsers::FILE, older, saved).await.unwrap();
+        assert!(browsers::load(&app).await.unwrap().approved.is_empty());
+    }
+
     /// A recording's MyFi: signed out, Remote Connections won't turn on; signed in, it turns on without registering
     /// anywhere, and a played browser waits for approval with its code, which approving moves to the approved.
     #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn a_played_myfi_turns_remote_connections_on_and_a_played_browser_asks_to_connect() {
-        let _turn = myfi::PLAY_TESTS.lock().await;
+        let _turn = myfi::play_turn().await;
         let dir = tempfile::tempdir().unwrap();
         let (app, _host) = crate::app::tests::test_app(dir.path());
         myfi::play(None);

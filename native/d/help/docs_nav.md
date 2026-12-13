@@ -24,7 +24,7 @@ subtitle: ""
 <!-- tab: Page Editor -->
 
 - **Segments**: Pages are made of segments. **Add** in the top bar adds one at the start of the page, and **Add** in the bottom bar one at the end.
-- **Editing**: Click the pencil beside a segment to edit it, and again to stop. Choose its type at the top: **Segment** for text, a heading from **H1** to **H6**, or **Line Break**. A segment holds markdown; see the page guide in the help bubble for what it can show.
+- **Editing**: Click the pencil beside a segment to edit it, and again to stop. Choose its type at the top: **Segment** for text, a heading from **H1** to **H6**, or **Line Break**. A segment holds markdown, edited beside its preview (**View**: **Both**, **Markdown** or **Preview**); see the page guide in the help bubble for what it can show.
 - **The editor's bar**: **Move Up**, **Move Down**, **Add Below**, **Duplicate**, **Split** (in two at the caret), **Merge Down** (joins the next segment into this one) and **Delete**. Right-click the pencil for the same, with **Add Above**, without opening the editor.
 - **Undoing**: While a segment is edited, the button under its pencil puts that segment back as it is saved. **Undo Delete** above the page brings back a deleted segment where it was. **Revert** in the top bar asks, then discards every unsaved change to the page.
 - **Page Layout**: Content that is not a heading or line break is kept in a segment. When a page opens, any loose content is wrapped in a segment that runs until the next heading, line break, or segment.

@@ -65,12 +65,14 @@ fn name_of(plugin: &Value) -> String {
 }
 
 enum Incoming {
-    Loaded { plugins: Vec<Value>, catalog: Option<Vec<Value>> },
-    /// A plugin's settings, for the project open when they were asked.
-    Settings(Option<String>, String, Value),
+    /// The plugins and the catalog, for read `ask`.
+    Loaded { ask: u64, plugins: Vec<Value>, catalog: Option<Vec<Value>> },
+    /// A plugin's settings, for the project open when they were asked, and the read that asked.
+    Settings(Option<String>, String, u64, Value),
     Inspected { folder: String, manifest: Value },
     Note(&'static str, String, &'static str),
-    Reload,
+    /// The settings typed saved, or why not.
+    Saved(Result<(), String>),
     /// A change made (an install, a switch): its note, then the plugins read again, only once it's done (read at the
     /// same time, the list came back before an install had finished, without the plugin just installed).
     Changed(&'static str, String, &'static str),
@@ -110,6 +112,15 @@ pub struct Plugins {
     pub changed: bool,
     /// The project the settings shown, and those typed, are for.
     for_project: Option<String>,
+    /// The last read of the plugins, and of the chosen plugin's settings: only its answer is taken, so an older one
+    /// landing later can't bring back what changed since (2026-12-10).
+    load_ask: u64,
+    settings_ask: u64,
+    /// What Save sent, while it's saved (`Sending`), then once saved (`Saved`): what's typed stays shown until the
+    /// settings read after the save have it, and only what was saved is taken out of what's typed then (2026-12-10:
+    /// cleared as Save was clicked, the fields showed the old values until the save landed, and a save that failed
+    /// lost what was typed).
+    sent: Option<(bool, Map<String, Value>)>,
 }
 
 impl Plugins {
@@ -135,6 +146,9 @@ impl Plugins {
             kept_tab: crate::kept_tab::KeptTab::new("_pluginsTab"),
             changed: false,
             for_project: None,
+            load_ask: 0,
+            settings_ask: 0,
+            sent: None,
         }
     }
 
@@ -158,6 +172,8 @@ impl Plugins {
     /// Reads the installed plugins and the catalog again.
     pub fn load(&mut self) {
         self.asked = true;
+        self.load_ask += 1;
+        let this_read = self.load_ask;
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn(async move {
             let ask = |name: &'static str| {
@@ -167,17 +183,23 @@ impl Plugins {
             let plugins = ask("plugin_list").await.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
             let catalog = ask("plugin_catalog").await.ok().and_then(|v| v.as_array().cloned());
             if let Ok(mut i) = inbox.lock() {
-                i.push(Incoming::Loaded { plugins, catalog });
+                i.push(Incoming::Loaded { ask: this_read, plugins, catalog });
             }
             wake();
         });
     }
 
+    /// Reads plugin `id`'s settings for the open project. What's typed is for the plugin shown, so it goes when
+    /// another plugin's are read.
     fn read_settings(&mut self, id: &str) {
-        let id = id.to_string();
-        self.typed.clear();
+        if self.settings.as_ref().is_none_or(|(shown, _)| shown != id) {
+            self.typed.clear();
+            self.sent = None;
+        }
+        self.settings_ask += 1;
+        let (id, ask) = (id.to_string(), self.settings_ask);
         let project = self.for_project.clone();
-        self.call("plugin_settings", json!({ "id": id }), move |r| r.ok().map(|v| Incoming::Settings(project, id, v)));
+        self.call("plugin_settings", json!({ "id": id }), move |r| r.ok().map(|v| Incoming::Settings(project, id, ask, v)));
     }
 
     /// Settings belong to a project: another opened, what was shown and typed for the one before goes (typed there,
@@ -189,6 +211,7 @@ impl Plugins {
         }
         self.for_project = project;
         self.typed.clear();
+        self.sent = None;
         self.settings = None;
         self.notes.remove("settings");
         self.notes.remove("save");
@@ -203,7 +226,8 @@ impl Plugins {
 
     fn receive(&mut self, item: Incoming) {
         match item {
-            Incoming::Loaded { plugins, catalog } => {
+            Incoming::Loaded { ask, .. } if ask != self.load_ask => {}
+            Incoming::Loaded { plugins, catalog, .. } => {
                 self.plugins = plugins;
                 self.catalog = catalog;
                 self.loaded = true;
@@ -214,9 +238,13 @@ impl Plugins {
                     self.read_settings(&id);
                 }
             }
-            Incoming::Settings(project, id, view) => {
-                if self.chosen_installed.as_deref() == Some(id.as_str()) && project == self.for_project {
+            Incoming::Settings(project, id, ask, view) => {
+                if ask == self.settings_ask && self.chosen_installed.as_deref() == Some(id.as_str()) && project == self.for_project {
                     self.settings = Some((id, view));
+                    // (What was saved is shown as read now; what was typed since stays)
+                    if let Some((true, sent)) = self.sent.take() {
+                        self.typed.retain(|key, value| sent.get(key) != Some(value));
+                    }
                 }
             }
             Incoming::Inspected { folder, manifest } => self.pending = Some(Pending::Folder(folder, manifest)),
@@ -230,7 +258,14 @@ impl Plugins {
                     self.read_settings(&id);
                 }
             }
-            Incoming::Reload => self.load(),
+            Incoming::Saved(result) => {
+                // (Once saved, what was sent goes from what's typed when the settings read again have it)
+                self.sent = self.sent.take().filter(|_| result.is_ok()).map(|(_, sent)| (true, sent));
+                self.receive(match result {
+                    Ok(()) => Incoming::Note("save", String::from("Settings saved."), "success"),
+                    Err(err) => Incoming::Note("save", format!("Settings weren't saved: {err}"), "danger"),
+                });
+            }
             Incoming::Changed(part, text, variant) => {
                 // (The nav's plugin pages read again too)
                 self.changed |= variant == "success";
@@ -246,7 +281,7 @@ impl Plugins {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         let mut saved = false;
         for item in items {
-            saved |= matches!(item, Incoming::Note("settings" | "save", _, "success"));
+            saved |= matches!(item, Incoming::Note("settings" | "save", _, "success") | Incoming::Saved(Ok(())));
             self.receive(item);
         }
         self.follow_project();
@@ -467,14 +502,14 @@ impl Plugins {
             let mut open = true;
             let answer = ui.confirm_dialog(&mut open, "Remove Plugin", &format!("Remove {name}, with its settings and saved data? You can install it again, but its settings are gone."), "Remove", "Cancel");
             if answer == Some(true) {
+                // (Said once it's removed: said as it started, it said so of a plugin that then couldn't be)
                 let msg = format!("{name} was removed.");
                 self.call("plugin_remove", json!({ "id": id }), move |r| {
                     Some(match r {
-                        Ok(_) => Incoming::Reload,
+                        Ok(_) => Incoming::Changed("manager", msg, "success"),
                         Err(err) => Incoming::Note("manager", err, "danger"),
                     })
                 });
-                self.note("manager", msg, "success");
             }
             if answer.is_some() || !open {
                 self.confirm_remove = None;
@@ -508,6 +543,7 @@ impl Plugins {
         let settings: Vec<Value> = view["settings"].as_array().cloned().unwrap_or_default();
         let sign_ins: Vec<Value> = view["signIns"].as_array().cloned().unwrap_or_default();
         let id_owned = id.to_string();
+        // (Read again once it's done, by the note it gives: read beside it, the settings could come back as they were)
         let changed_then = |ok: String| move |r: Result<Value, String>| Some(match r {
             Ok(_) => Incoming::Note("settings", ok, "success"),
             Err(err) => Incoming::Note("settings", err, "danger"),
@@ -518,7 +554,6 @@ impl Plugins {
             let (icon, text, theme) = if used { ("xmark", "Stop using it in this project", "secondary") } else { ("link", "Use in this project", "primary") };
             if crate::widgets::icon_button(ui, icon, text, theme).clicked() {
                 self.call("plugin_use_in_project", json!({ "id": id_owned, "used": !used }), changed_then(format!("Turned {} for {project}.", if used { "off" } else { "on" })));
-                self.read_settings(id);
             }
             return;
         }
@@ -532,7 +567,6 @@ impl Plugins {
             self.fields_ui(ui, id, &settings, "Save settings");
             if crate::widgets::icon_button(ui, "xmark", "Stop using them in this project", "secondary").clicked() {
                 self.call("plugin_use_sign_in", json!({ "id": id_owned, "signIn": Value::Null }), changed_then(format!("{project} no longer uses those settings.")));
-                self.read_settings(id);
             }
         } else {
             if !sign_ins.is_empty() {
@@ -560,7 +594,6 @@ impl Plugins {
                 };
                 if used && let Some(choice) = sign_ins.get(self.sign_in_choice).and_then(|s| s["id"].as_str()) {
                     self.call("plugin_use_sign_in", json!({ "id": id_owned, "signIn": choice }), changed_then(format!("{project} now uses those settings.")));
-                    self.read_settings(id);
                 }
                 ui.add_space(GAP * 0.5);
                 crate::widgets::strong(ui, "Or enter new settings for this project");
@@ -620,12 +653,9 @@ impl Plugins {
                 .filter(|(k, v)| !(is_secret(k) && v.as_str() == Some("")))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            self.call("plugin_save_settings", json!({ "id": id, "values": values }), |r| Some(match r {
-                Ok(_) => Incoming::Note("save", String::from("Settings saved."), "success"),
-                Err(err) => Incoming::Note("save", format!("Settings weren't saved: {err}"), "danger"),
-            }));
-            self.typed.clear();
-            self.read_settings(id);
+            // (Read again once saved, by the note it gives)
+            self.sent = Some((false, values.clone()));
+            self.call("plugin_save_settings", json!({ "id": id, "values": values }), |r| Some(Incoming::Saved(r.map(|_| ()))));
         }
         for ((key, label), r) in clears.into_iter().zip(&pressed) {
             if r.clicked() {
@@ -633,7 +663,6 @@ impl Plugins {
                     Ok(_) => Incoming::Note("save", format!("Cleared the saved {label}."), "success"),
                     Err(err) => Incoming::Note("save", format!("{label} wasn't cleared: {err}"), "danger"),
                 }));
-                self.read_settings(id);
             }
         }
         // (What saving did, after the row of the button that did it)
@@ -865,22 +894,28 @@ fn pick_ui(ui: &mut Ui, icon: &str, name: &str, version: &str, states: &[(&str, 
     ui.paint_galley(vec2(left, top), &name_g, t.strong_text);
     ui.paint_galley(vec2(left + 0.6, top), &name_g, t.strong_text);
     let after = name_g.size.x + 0.6;
+    // (Anything cut short, the name, its version or a badge, puts the whole in the row's tooltip: the version and
+    // badges were cut with none, 2026-12-10)
+    let mut cut = name_cut || (after >= room && !version.is_empty());
     if !name_cut && after < room && !version.is_empty() {
-        let (vg, _) = ui.layout_text_fitted(&version, em, room - after);
+        let (vg, version_cut) = ui.layout_text_fitted(&version, em, room - after);
+        cut |= version_cut;
         ui.paint_galley(vec2(left + after, top), &vg, t.weak_text);
     }
     for ((label, theme), (g, (bx, by, bw))) in states.iter().zip(galleys.iter().zip(&places)) {
         let at = Rect::from_min_size(vec2(left + bx, top + name_h + 4.0 + by), vec2(*bw, badge_h));
         let (bg, ink) = crate::widgets::filled(ui, theme).unwrap_or((t.badge.bg, crate::widgets::text_on(t.badge.bg)));
         ui.paint_rect(at, bg, t.radius);
-        let g = if g.size.x > bw - 10.0 + 0.5 { ui.layout_text_fitted(label, badge_size, (bw - 10.0).max(0.0)).0 } else { g.clone() };
+        let badge_cut = g.size.x > bw - 10.0 + 0.5;
+        cut |= badge_cut;
+        let g = if badge_cut { ui.layout_text_fitted(label, badge_size, (bw - 10.0).max(0.0)).0 } else { g.clone() };
         ui.paint_galley(vec2(at.min.x + 5.0, at.min.y + 1.0), &g, ink);
         ui.access_node(id.with(("state", *label)), at, Role::Label, label);
     }
     let states_said: Vec<&str> = states.iter().map(|(label, _)| *label).collect();
     let said = if states_said.is_empty() { format!("{name}{version}") } else { format!("{name}{version}, {}", states_said.join(", ")) };
     ui.access(&r, Role::ListBoxOption, name).selected = Some(chosen);
-    if name_cut {
+    if cut {
         ui.tooltip(&r, &said);
     }
     r
@@ -1007,8 +1042,56 @@ mod tests {
         assert!(plugins.borrow().typed.is_empty());
         assert!(plugins.borrow().settings.is_none(), "the settings shown were the other project's");
         // (An answer asked in the project before is left out)
-        plugins.borrow_mut().receive(Incoming::Settings(Some(String::from("/projects/before")), String::from("jira"), json!({ "hasProject": true })));
+        let ask = plugins.borrow().settings_ask;
+        plugins.borrow_mut().receive(Incoming::Settings(Some(String::from("/projects/before")), String::from("jira"), ask, json!({ "hasProject": true })));
         assert!(plugins.borrow().settings.is_none());
+    }
+
+    /// What's typed stays shown while it's saved, and stays when the save fails; once saved, the settings read again
+    /// show it: it was cleared as Save was clicked, so the fields went back to the old values until the save landed,
+    /// and a save that failed lost what was typed (2026-12-10).
+    #[test]
+    fn what_is_typed_stays_until_the_settings_read_after_its_save_have_it() {
+        let (_dir, plugins) = manager();
+        let drawn = plugins.clone();
+        let mut harness = Harness::new(move |ui| ui.scroll_area("plugins", f32::INFINITY, |ui| drawn.borrow_mut().ui(ui)));
+        harness.set_size(vec2(1000.0, 900.0)).step();
+        harness.click(Role::TextInput, "Email").step();
+        harness.type_text("sam@atlas.test").step();
+        harness.click(Role::Button, "Save for this project").step();
+        assert_eq!(harness.get(Role::TextInput, "Email").value.as_deref(), Some("sam@atlas.test"), "shown while it's saved");
+        // (No project is open here, so the save fails: what was typed is kept to try again)
+        crate::ui::settle(&mut harness);
+        assert_eq!(plugins.borrow().typed.get("jira_email"), Some(&json!("sam@atlas.test")));
+        assert_eq!(plugins.borrow().notes.get("save").map(|n| n.1), Some("danger"));
+        // Saved: what was saved goes from what's typed once the settings read after it land, what's typed since stays
+        plugins.borrow_mut().sent = Some((false, Map::from_iter([(String::from("jira_email"), json!("sam@atlas.test"))])));
+        plugins.borrow_mut().receive(Incoming::Saved(Ok(())));
+        plugins.borrow_mut().typed.insert(String::from("jira_api_token"), json!("typed since"));
+        let (project, ask) = (plugins.borrow().for_project.clone(), plugins.borrow().settings_ask);
+        let read = json!({ "hasProject": true, "settings": [{ "key": "jira_email", "label": "Email", "value": "sam@atlas.test" }] });
+        plugins.borrow_mut().receive(Incoming::Settings(project, String::from("jira"), ask, read));
+        let typed = plugins.borrow().typed.clone();
+        assert_eq!(typed, Map::from_iter([(String::from("jira_api_token"), json!("typed since"))]));
+    }
+
+    /// An answer to an older read lands after a newer one's and is left out: it brought back the plugins, or a
+    /// plugin's settings, as they were before a change.
+    #[test]
+    fn an_older_reads_answer_is_left_out() {
+        let (_dir, plugins) = manager();
+        let mut p = plugins.borrow_mut();
+        p.read_settings("jira");
+        let older = p.settings_ask;
+        p.read_settings("jira");
+        let (project, newer) = (p.for_project.clone(), p.settings_ask);
+        p.receive(Incoming::Settings(project.clone(), String::from("jira"), newer, json!({ "hasProject": true, "used": true })));
+        p.receive(Incoming::Settings(project, String::from("jira"), older, json!({ "hasProject": true, "used": false })));
+        assert_eq!(p.settings.as_ref().map(|s| s.1["used"].clone()), Some(json!(true)));
+        p.load_ask = 2;
+        p.receive(Incoming::Loaded { ask: 2, plugins: vec![json!({ "id": "jira", "version": "3.0.0" })], catalog: None });
+        p.receive(Incoming::Loaded { ask: 1, plugins: Vec::new(), catalog: None });
+        assert_eq!(p.plugins.len(), 1, "the newer list kept");
     }
 
     /// A plugin in the catalog that needs a newer plugin spec than this Task Proxy supports says Task Proxy needs
@@ -1080,6 +1163,24 @@ mod tests {
         };
         assert!(shown(false));
         assert!(!shown(true));
+    }
+
+    /// A plugin's row whose version or badge is cut short has the whole as its tooltip, as one whose name is cut
+    /// does: they were cut with none, so what they said couldn't be read.
+    #[test]
+    fn a_rows_version_or_badge_cut_short_is_its_tooltip() {
+        let mut harness = Harness::new(|ui| {
+            ui.vertical_sized(200.0, |ui| {
+                pick_ui(ui, "cloud_puzzle-piece", "Jira", "2.1.0-preview.20261210.long-build-name", &[], false);
+                pick_ui(ui, "cloud_puzzle-piece", "Notes", "", &[("Not set up in this project at all yet", "info")], false);
+                pick_ui(ui, "cloud_puzzle-piece", "Tdx", "1.0.0", &[], false);
+            });
+        });
+        harness.step();
+        let tip = |name: &str| harness.get(Role::ListBoxOption, name).description.clone();
+        assert_eq!(tip("Jira").as_deref(), Some("Jira v2.1.0-preview.20261210.long-build-name"));
+        assert_eq!(tip("Notes").as_deref(), Some("Notes, Not set up in this project at all yet"));
+        assert_eq!(tip("Tdx"), None, "nothing cut");
     }
 
     #[test]

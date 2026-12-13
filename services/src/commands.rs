@@ -17,10 +17,10 @@ use crate::remote::dispatch::{
 use crate::services::secrets::{self, redact_app_data, redact_project_data};
 use crate::services::shared_data::DataPatch;
 use crate::services::{
-    across_repos, beside, ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
-    git_controller, git_maintenance, highlight, languages, log_reports, logs, lsp, parts, servers, setup_checks, setup_suggest, ai_guide, project_services, triggers, dependencies, runbooks, doc_staleness, team_notify, agents, myfi, ollama, page_export, page_format, page_import, page_requests, databases,
-    page_scripts, performance, project_icons, projects, runs, script_controller, shared_data,
-    task_manager, tasks, terminal_controller, updates,
+    across_repos, across_search, beside, ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
+    git_controller, git_maintenance, highlight, languages, theme_packages, log_reports, logs, lsp, parts, servers, setup_checks, setup_detect, setup_script, setup_suggest, ai_guide, project_services, triggers, dependencies, runbooks, doc_staleness, team_notify, agents, myfi, ollama, page_export, page_format, page_import, page_requests, databases,
+    page_scripts, performance, project_icons, projects, runs, script_controller, shared_data, test_runner,
+    task_manager, tasks, terminal_controller, updates, whole_files,
 };
 use serde_json::Map;
 
@@ -76,6 +76,11 @@ impl Sender {
     }
 }
 
+/// The app's highlighting documents (`highlight::HighlightDocs`).
+fn docs(app: &AppCtx) -> highlight::HighlightDocs {
+    app.state::<highlight::HighlightDocs>().clone()
+}
+
 /// A command's arguments, as the window sends them: an object with camelCase names, or raw bytes with headers,
 /// as for an image or a file to save.
 #[derive(Default)]
@@ -116,6 +121,17 @@ impl Args {
     fn bytes(&self) -> Option<Vec<u8>> {
         self.raw.clone()
     }
+}
+
+/// A page script's `language` argument: `proxsh` for a ` ```proxsh ` block, else (or left out) PowerShell.
+fn language_of(a: &Args) -> Result<page_scripts::ScriptLanguage, String> {
+    Ok(page_scripts::ScriptLanguage::from_arg(a.get::<Option<String>>("language")?.as_deref()))
+}
+
+/// A whole project file's save's `base` (the hash its read answered with) and `force` (written over a newer file, once
+/// the person chose Save Anyway): `whole_files`.
+fn base_of(a: &Args) -> Result<whole_files::Base, String> {
+    Ok(whole_files::Base::new(a.get::<String>("base")?, a.get::<Option<bool>>("force")?.unwrap_or(false)))
 }
 
 fn reply<T: Serialize>(result: Result<T, String>) -> Result<Value, String> {
@@ -168,6 +184,8 @@ commands! {
     });
     View get_projects => projects::get_projects(app.state());
     View get_project_icons => project_icons::get_project_icons(app.state()).await;
+    // The open project's variables passed to its programs as environment variables (names only)
+    View get_env_variables => crate::services::project_env::get_env_variables(app.state());
     View get_project_images => project_icons::get_project_images(app.state(), app.state(), a.get("project")?).await;
     View load_projects => projects::load_projects(app.state(), app.clone()).await;
     // A browser can't open another project yet: the desktop's window would not know the project changed.
@@ -177,7 +195,7 @@ commands! {
             crate::remote::variable_sync::opened(app);
         }),
     };
-    View reload_project_files => match projects::reload_project_files(app.state()).await {
+    View reload_project_files => match projects::reload_project_files(app).await {
         Ok(project) if from.is_browser() => Ok(redact_project_data(&project, &global_definitions(app)?)),
         other => other,
     };
@@ -189,8 +207,8 @@ commands! {
     });
     View plan_page_folder => page_import::plan_page_folder(app.state(), a.get("folder")?).await;
     View search_project_files => projects::search_project_files(app.state(), a.get("filter")?, a.get("display")?).await;
-    View logs_settings => logs::log_settings(app);
-    Work logs_save_settings => logs::save_log_settings_from(app, a.get("settings")?, from.is_browser());
+    View logs_settings => logs::log_settings_read(app);
+    Work logs_save_settings => logs::save_log_settings_from(app, a.get("settings")?, &base_of(a)?, from.is_browser());
     Work logs_follow => logs::logs_follow(app, a.get("source")?);
     // The logs set-up plugins read from their services, to choose one as a source (the spec's `logSources`)
     View logs_plugin_sources => crate::plugins::commands::plugin_log_sources(app.clone()).await;
@@ -208,9 +226,9 @@ commands! {
         got
     });
     View logs_formats => log_reports::logs_formats(app);
-    Work logs_save_formats => log_reports::logs_save_formats(app, a.get("formats")?);
+    Work logs_save_formats => log_reports::logs_save_formats(app, a.get("formats")?, &base_of(a)?);
     View logs_reports => log_reports::logs_reports(app);
-    Work logs_save_reports => log_reports::logs_save_reports(app, a.get("reports")?);
+    Work logs_save_reports => log_reports::logs_save_reports(app, a.get("reports")?, &base_of(a)?);
     Work logs_index => log_reports::logs_index(app, a.get("offset")?);
     View logs_query => { let (app2, query) = (app.clone(), a.get("query")?); log_reports::off_thread(move || log_reports::logs_query(&app2, query)).await }.map(|mut got| {
         // (A browser gets every known secret value in the entries as ***, as with a log's lines)
@@ -247,10 +265,11 @@ commands! {
     // asks before changing something, and stopping it
     View agents_list => agents::agents_list(app);
     // An agent made or changed (a file of the project), or moved to the trash
-    Work agents_save => agents::agents_save(app, a.get("agent")?, a.get("id")?);
+    Work agents_save => agents::agents_save(app, a.get("agent")?, a.get("id")?, &base_of(a)?);
     Work agents_delete => agents::agents_delete(app, a.get("id")?);
     Work agent_run => agents::agent_run(app.clone(), a.get("id")?, agents::providers());
-    Work agent_approve => agents::agent_approve(app, a.get("job")?, a.get("approved")?);
+    // With the question as it was shown (`waiting`): refused once the job asks something else
+    Work agent_approve => agents::agent_approve(app, a.get("job")?, a.get("approved")?, a.get("waiting")?);
     Work agent_stop => agents::agent_stop(app, a.get("job")?).await;
     // A test message to the team's webhook, with the open project's settings on this computer
     Desktop team_notify_test => team_notify::team_notify_test(app.clone()).await;
@@ -270,11 +289,52 @@ commands! {
     View dependency_notes => dependencies::dependency_notes(app.clone(), a.get("manager")?, a.get("name")?, a.get::<Option<String>>("from")?.unwrap_or_default(), a.get("to")?).await;
     // A project's triggers (a file of the project), which are on here, and running one now
     View triggers_status => triggers::triggers_status(app);
-    Work triggers_save => triggers::triggers_save(app, a.get("triggers")?);
+    Work triggers_save => triggers::triggers_save(app, a.get("triggers")?, &base_of(a)?);
+    // The team's ticket format (a file of the project), read with its hash and saved against it
+    View tickets_format => whole_files::ticket_format(app);
+    Work tickets_format_save => whole_files::ticket_format_save(app, a.get("format")?, &base_of(a)?);
     Work trigger_run => triggers::trigger_run(app.clone(), a.get("id")?, a.get::<Option<bool>>("confirmed")?.unwrap_or(false)).await;
+    // The Tests tool: the open project's tests and their runs (failure messages masked for a browser), finding them
+    // again with each framework's list command, running some in the Tests terminal, and one test's history
+    View tests_list => test_runner::tests_list(app).map(|mut listed| {
+        if from.is_browser() {
+            let secrets = secrets::known_values_now(app);
+            for test in listed["tests"].as_array_mut().into_iter().flatten() {
+                if let Some(name) = test["name"].as_str() {
+                    test["name"] = Value::String(secrets::redact_text(name, &secrets));
+                }
+            }
+            for error in listed["errors"].as_array_mut().into_iter().flatten() {
+                if let Some(text) = error["error"].as_str() {
+                    error["error"] = Value::String(secrets::redact_text(text, &secrets));
+                }
+            }
+        }
+        listed
+    });
+    View tests_history => test_runner::tests_history(app, &a.get::<String>("id")?).map(|mut history| {
+        if from.is_browser() {
+            let secrets = secrets::known_values_now(app);
+            for run in history["runs"].as_array_mut().into_iter().flatten() {
+                if let Some(text) = run["message"].as_str() {
+                    run["message"] = Value::String(secrets::redact_text(text, &secrets));
+                }
+            }
+        }
+        history
+    });
+    Work tests_refresh => test_runner::tests_refresh(app);
+    Work tests_run => test_runner::tests_run(app.clone(), a.get("pick")?).await;
+    // Every part of the open project's run stopped
+    Work tests_stop => test_runner::tests_stop(app);
+    // Code coverage: each framework's from its latest run with it (files and line numbers), one file's lines, and
+    // whether each framework's coverage tool is installed (looking runs PowerShell in the project)
+    View tests_coverage => test_runner::tests_coverage(app);
+    View tests_coverage_file => test_runner::tests_coverage_file(app, &a.get::<String>("path")?);
+    Work tests_coverage_tools => test_runner::tests_coverage_tools(app).await;
     // A project's services (a file of the project): their states, and starting and stopping them as its scripts run
     View project_services => project_services::services_status(app);
-    Work project_services_save => project_services::services_save(app, a.get("services")?);
+    Work project_services_save => project_services::services_save(app, a.get("services")?, &base_of(a)?);
     Work project_services_start => {
         // (In a protected environment only once asked)
         page_scripts::require_confirmed_in(app, &[None], a.get::<Option<bool>>("confirmed")?.unwrap_or(false)).await?;
@@ -282,12 +342,16 @@ commands! {
     };
     Work project_services_stop => project_services::services_stop(app.clone(), a.get("ids")?, a.get("project")?).await;
     // What a project needs on a computer (a file of the project), and checking it here
-    View setup_list => setup_checks::setup_list(app);
-    Work setup_save => setup_checks::setup_save(app, a.get("setup")?);
+    View setup_list => setup_checks::setup_read(app);
+    Work setup_save => setup_checks::setup_save(app, a.get("setup")?, &base_of(a)?);
     // (Work: it runs each tool to ask its version, and a trusted project's own check commands)
     Work setup_check => setup_checks::setup_check(app.clone()).await;
     // Setup's requirements built with AI: the project's files (secrets masked) sent to AI, its answer proposed, nothing saved
     Work setup_suggest => setup_suggest::setup_suggest(app.clone()).await;
+    // Setup's requirements found from the project's own files without AI (read only, nothing sent), nothing saved
+    Work setup_detect => setup_detect::setup_detect(app.clone()).await;
+    // The whole setup written as one script in the project (asked first before one there is replaced)
+    Work setup_write_script => setup_script::setup_write_script(app.clone(), a.get("format")?, a.get::<Option<bool>>("replace")?.unwrap_or(false)).await;
     // The AI Guide (the header's, beside Search): a question with where it's asked, and the guided actions' proposals
     // from the project's files (secrets masked), nothing saved
     Work ai_guide_ask => ai_guide::ai_guide_ask(app.clone(), a.get("ask")?).await;
@@ -297,8 +361,8 @@ commands! {
     Work agents_guide => agents::agents_guide(app.clone()).await;
     Work logs_guide => logs::logs_guide(app.clone()).await;
     // A project's saved servers (a file of the project), and running one of their saved commands in Terminals.
-    View servers_list => servers::servers_list(app);
-    Work servers_save => servers::servers_save(app, a.get("servers")?);
+    View servers_list => servers::servers_read(app);
+    Work servers_save => servers::servers_save(app, a.get("servers")?, &base_of(a)?);
     Work server_run => {
         // (In a protected environment only once asked)
         page_scripts::require_confirmed_in(app, &[None], a.get::<Option<bool>>("confirmed")?.unwrap_or(false)).await?;
@@ -322,8 +386,8 @@ commands! {
     View tasks_all_projects => tasks::tasks_all_projects(app, a.get::<Option<tasks::FilterArg>>("filter")?.unwrap_or_default()).await;
     Work tasks_import_preview => tasks::tasks_import_preview(app, a.get::<Option<tasks::ImportPages>>("pages")?.unwrap_or_default()).await;
     Work tasks_import => tasks::tasks_import(app, a.get("items")?, from.is_browser()).await;
-    View parts_list => parts::parts_list(app);
-    Work parts_save => parts::parts_save(app, a.get("parts")?);
+    View parts_list => parts::parts_read(app);
+    Work parts_save => parts::parts_save(app, a.get("parts")?, &base_of(a)?);
     View parts_commits => { let (app2, id, limit) = (app.clone(), a.get("id")?, a.get("limit")?); log_reports::off_thread(move || parts::parts_commits(&app2, id, limit)).await };
     View project_paths => { let (app2, query) = (app.clone(), a.get("query")?); log_reports::off_thread(move || crate::services::project_paths::project_paths(&app2, query)).await };
     View parts_suggest => { let (app2, folder) = (app.clone(), a.get("folder")?); log_reports::off_thread(move || parts::parts_suggest(&app2, folder)).await };
@@ -335,13 +399,13 @@ commands! {
         app.state(), a.get("query")?, a.get("caseSensitive")?, a.get("regex")?, a.get("wholeWord")?,
     ).await;
     // Highlighting only reads back the text the sender itself sent, and each sender's documents are its own.
-    View highlight_open => highlight::open(from.owner(), a.get("docId")?, a.get("path")?, a.get("text")?).await;
+    View highlight_open => highlight::open(docs(app), from.owner(), a.get("docId")?, a.get("path")?, a.get("text")?).await;
     View highlight_edit => highlight::edit(
-        from.owner(), a.get("docId")?, a.get("fromLine")?, a.get("toLine")?, a.get("lines")?,
+        docs(app), from.owner(), a.get("docId")?, a.get("fromLine")?, a.get("toLine")?, a.get("lines")?,
     ).await;
-    View highlight_lines => highlight::lines(from.owner(), a.get("docId")?, a.get("from")?, a.get("to")?).await;
-    View highlight_close => highlight::close(from.owner(), a.get("docId")?).await;
-    View highlight_symbols => highlight::symbols(from.owner(), a.get("docId")?).await;
+    View highlight_lines => highlight::lines(docs(app), from.owner(), a.get("docId")?, a.get("from")?, a.get("to")?).await;
+    View highlight_close => highlight::close(docs(app), from.owner(), a.get("docId")?).await;
+    View highlight_symbols => highlight::symbols(docs(app), from.owner(), a.get("docId")?).await;
     View get_scripts => script_controller::get_scripts(app.state()).await;
     // What scripts printed, and what they ran with, never show a secret value to a browser.
     View get_runs => runs::get_runs(app.state()).map(|list| {
@@ -373,8 +437,8 @@ commands! {
     };
     // Database queries in pages: the project's connections, a query block run (from a browser, only one saved on a
     // page; a change only when asked, and in a protected environment confirmed), a connection's tables, what ran
-    View databases_list => databases::databases_list(app);
-    Work databases_save => databases::databases_save(app, a.get("databases")?);
+    View databases_list => databases::databases_read(app);
+    Work databases_save => databases::databases_save(app, a.get("databases")?, &base_of(a)?);
     Work db_query => {
         let query: String = a.get("query")?;
         if from.is_browser() {
@@ -397,8 +461,8 @@ commands! {
     Desktop vpn_disconnect => crate::services::vpn::vpn_disconnect(app).await;
     // Trusting a project to run its own scripts is the desktop's alone, as a patch naming the trusted list is
     Desktop trust_project => page_scripts::trust_project(app, &a.get::<String>("path")?, &screen(from, a)?, from.window());
-    View page_script_preview => page_scripts::page_script_preview(app.state(), app.state(), a.get("script")?, a.get("pageValues")?).map(|text| if from.is_browser() { secrets::redact_text(&text, &secrets::known_values_now(app)) } else { text });
-    View read_page_file => page_format::read_page_file(app.state(), a.get("filePath")?).await;
+    View page_script_preview => page_scripts::page_script_preview(app.state(), app.state(), a.get("script")?, a.get("pageValues")?, language_of(a)?).map(|text| if from.is_browser() { secrets::redact_text(&text, &secrets::known_values_now(app)) } else { text });
+    View read_page_file => page_format::read_page_file(app.state(), a.get("filePath")?, a.get::<Option<bool>>("withHash")?.unwrap_or(false)).await;
     View get_git_changes => git_controller::get_git_changes(a.get("path")?, a.get("project")?, app.state(), app.state()).await;
     View get_project_git_status => git_controller::get_project_git_status(a.get("currentRepo")?, app.clone(), app.state(), app.state()).await;
     View get_git_repo_status => git_controller::get_git_repo_status(app.state()).await;
@@ -411,16 +475,29 @@ commands! {
     View repos_status => across_repos::repos_status(app.clone(), a.get("projects")?).await;
     View repos_branches => across_repos::repos_branches(app.clone(), a.get("projects")?).await;
     View repos_details => across_repos::repos_details(app.clone(), a.get("projects")?).await;
+    // Search across the chosen projects' files, and a replacement's preview (secret values masked before searching)
+    View repos_search => across_search::repos_search(app.clone(), a.get("projects")?, a.get("find")?).await;
+    View repos_replace_preview => across_search::repos_replace_preview(app.clone(), a.get("projects")?, a.get("find")?, a.get("with")?).await;
     View get_git_repos => git_controller::get_git_repos(app.state()).await;
     View get_git_branches => git_controller::get_git_branches(a.get("repo")?, app.state()).await;
     View get_git_remote_status => git_controller::get_git_remote_status(a.get("repo")?, app.state()).await;
     View git_fetch => git_controller::git_fetch(a.get("repo")?, app.state(), app.clone()).await;
-    View list_processes => task_manager::list_processes(crate::os::of(app), app.state(), app.state(), a.get("ports")?).await;
+    // (A browser sees each command line with every secret known masked, as a run's output: a script's own program
+    // started with a token on its line, such as curl with a header, would show it)
+    View list_processes => task_manager::list_processes(crate::os::of(app), app.state(), app.state(), a.get("ports")?).await.and_then(|list| {
+        let mut listed = serde_json::to_value(list).map_err(|err| err.to_string())?;
+        if from.is_browser() {
+            secrets::redact_strings(&mut listed, &secrets::known_values_now(app));
+        }
+        Ok(listed)
+    });
     View close_processes => task_manager::close_processes(app.state());
     View plugin_list => crate::plugins::commands::plugin_list(app.clone()).await;
     View plugin_catalog => crate::plugins::commands::plugin_catalog(app.clone()).await;
     View language_installed => languages::language_installed(app.clone()).await;
     View language_catalog => languages::language_catalog(app.clone()).await;
+    View theme_installed => theme_packages::theme_installed(app.clone()).await;
+    View theme_catalog => theme_packages::theme_catalog(app.clone()).await;
     // Ollama on this computer: whether it runs, its models, and what fits, with no variable values.
     View ollama_status => ollama::ollama_status(app.clone()).await;
     View ollama_models => ollama::ollama_models(app.clone()).await;
@@ -448,6 +525,8 @@ commands! {
     View search_emojis => emojis::search_emojis(app.clone(), a.get("query")?, app.state()).await;
     View favorite_candidates => favorites::favorite_candidates(app.state(), a.get("page")?).await;
     View favorite_script => favorites::favorite_script(app.state(), a.get("project")?, a.get("source")?).await;
+    // (Filled, so a browser's has every secret known masked, as a page script's preview has)
+    View favorite_preview => favorites::favorite_preview(app, a.get("favorite")?).await.map(|text| if from.is_browser() { secrets::redact_text(&text, &secrets::known_values_now(app)) } else { text });
     View script_performance_info => Ok::<_, String>(performance::script_performance_info(app));
 
     // Work: edit, set variables, run trusted scripts, type into and stop what runs.
@@ -472,14 +551,21 @@ commands! {
             app, &patch, shared_data::apply_project_patch(app.clone(), app.state(), app.state(), a.get("id")?, patch.clone(), screen, from.window()),
         ).await
     };
+    Work set_env_variable => crate::services::project_env::set_env_variable(app, &a.get::<String>("name")?, a.get("on")?);
     Work set_project_icon => project_icons::set_project_icon(app.state(), app.state(), a.get("project")?, a.get("icon")?).await;
-    Work save_project_file => projects::save_project_file(app.state(), a.get("filePath")?, a.get("contents")?).await;
-    Work save_page_file => page_format::save_page_file(app.state(), a.get("filePath")?, a.get("contents")?).await;
+    // Never over a file changed since it was read (`base`: its hash, or `whole_files::NO_FILE` for a new file) unless
+    // `force`
+    Work save_project_file => projects::save_project_file(app.state(), a.get("filePath")?, a.get("contents")?, a.get("base")?, a.get::<Option<bool>>("force")?.unwrap_or(false)).await;
+    // Only a page (a .md file in .taskproxy/pages), never over a page changed since it was read (`base`, the hash
+    // `read_page_file` gave, or `whole_files::NO_FILE` for a new page) unless `force`
+    Work save_page_file => page_format::save_page_file(app.state(), a.get("filePath")?, a.get("contents")?, a.get("base")?, a.get::<Option<bool>>("force")?.unwrap_or(false)).await;
+    // With `project` (the id or root of the project it was asked in), refused once another is open
     Work explorer_save => explorer::explorer_save(
-        app.state(), a.get("path")?, a.get("contents")?, a.get("baseHash")?, a.get("force")?,
+        app.state(), a.get("path")?, a.get("contents")?, a.get("baseHash")?, a.get("force")?, a.get("project")?,
     ).await;
-    Work explorer_create => explorer::explorer_create(app.state(), a.get("path")?, a.get("dir")?).await;
-    Work explorer_rename => explorer::explorer_rename(app.state(), a.get("from")?, a.get("to")?).await;
+    Work explorer_create => explorer::explorer_create(app.state(), a.get("path")?, a.get("dir")?, a.get("project")?).await;
+    Work explorer_rename => explorer::explorer_rename(app.state(), a.get("from")?, a.get("to")?, a.get("project")?).await;
+    Work explorer_to_proxy => explorer::explorer_to_proxy(app.state(), a.get("path")?, a.get::<Option<bool>>("overwrite")?.unwrap_or(false), a.get("project")?).await;
     // AI drafts read the project and send it to the provider set up on the computer. A command provider runs a program
     // in the project's folder, which can do anything a script there can, so these stay at Work level.
     Work ai_write => ai::ai_write(app.clone(), app.state(), a.get("request")?).await;
@@ -527,13 +613,14 @@ commands! {
     };
     Work run_page_script => {
         let script: String = a.get("script")?;
+        let language = language_of(a)?;
         if from.is_browser() {
-            require_page_block(app, &script).await?;
+            require_page_block(app, &script, language).await?;
         }
         // (In a protected environment only once asked)
         page_scripts::require_confirmed(app.state(), a.get::<Option<bool>>("confirmed")?.unwrap_or(false))?;
         page_scripts::run_page_script(
-            app.clone(), app.state(), app.state(), app.state(), a.get("terminalId")?, script, a.get("pageValues")?,
+            app.clone(), app.state(), app.state(), app.state(), a.get("terminalId")?, script, a.get("pageValues")?, language,
         ).await
     };
     // A script in each chosen project, in a terminal of its own there: only in trusted projects, and from a browser
@@ -549,6 +636,8 @@ commands! {
         page_scripts::require_confirmed_in(app, &each, a.get::<Option<bool>>("confirmed")?.unwrap_or(false)).await?;
         across_repos::repos_script(app.clone(), a.get("batch")?, projects, script).await
     };
+    // A replacement in the files chosen from its preview, each project's, a file changed since refused
+    Work repos_replace => across_search::repos_replace(app.clone(), a.get("batch")?, a.get("find")?, a.get("with")?, a.get("files")?).await;
     Work repos_cancel => across_repos::repos_cancel(app.clone(), a.get("batch")?);
     Work run_favorite => {
         let favorite: favorites::FavoriteRun = a.get("favorite")?;
@@ -572,10 +661,10 @@ commands! {
     ).await;
     // Language servers read the project and can run its code, so they start only in trusted projects, as scripts do.
     Work lsp_open => lsp::lsp_open(app.clone(), app.state(), a.get("path")?, a.get("text")?).await;
-    Work lsp_change => lsp::lsp_change(app.state(), a.get("path")?, a.get("fromLine")?, a.get("toLine")?, a.get("lines")?).await;
-    Work lsp_close => lsp::lsp_close(app.state(), a.get("path")?).await;
-    Work lsp_saved => lsp::lsp_saved(app.state(), a.get("path")?).await;
-    Work lsp_request => lsp::lsp_request(app.state(), a.get("path")?, a.get("kind")?, a.get("line")?, a.get("ch")?, a.get("extra")?).await;
+    Work lsp_change => lsp::lsp_change(app, app.state(), a.get("path")?, a.get("fromLine")?, a.get("toLine")?, a.get("lines")?).await;
+    Work lsp_close => lsp::lsp_close(app, app.state(), a.get("path")?).await;
+    Work lsp_saved => lsp::lsp_saved(app, app.state(), a.get("path")?).await;
+    Work lsp_request => lsp::lsp_request(app, app.state(), a.get("path")?, a.get("kind")?, a.get("line")?, a.get("ch")?, a.get("extra")?).await;
     Work plugin_action => crate::plugins::commands::plugin_action(app.clone(), a.get("id")?, a.get("request")?).await;
     Work plugin_host_action => {
         let action: Value = a.get("action")?;
@@ -643,13 +732,29 @@ commands! {
         // Run Before Commit in protected environments: only once asked, naming each
         let scripted: Vec<Option<&str>> = items.iter().filter(|i| i.script.as_ref().is_some_and(|s| !s.content.trim().is_empty())).map(|i| Some(i.project.as_str())).collect();
         page_scripts::require_confirmed_in(app, &scripted, a.get::<Option<bool>>("confirmed")?.unwrap_or(false)).await?;
-        across_repos::repos_commit(app.clone(), a.get("batch")?, a.get("message")?, items).await
+        across_repos::repos_commit(app.clone(), a.get("batch")?, a.get("message")?, items, a.get::<Option<bool>>("sync")?.unwrap_or(false)).await
     };
+    // The Git Controller's Release tab: notes drafted from the commits since the last tag, rewritten by AI, saved to
+    // CHANGELOG.md with a tag made (and pushed) as asked, or published through a plugin contributing `releases`
+    View release_draft => crate::services::release_notes::release_draft(app.clone(), a.get("repo")?).await;
+    Work release_write => crate::services::release_notes::release_write(app.clone(), a.get("repo")?, a.get("notes")?, a.get::<Option<String>>("requestId")?.unwrap_or_default()).await;
+    Commit release_save => crate::services::release_notes::release_save(app.clone(), a.get("repo")?, a.get("ask")?).await;
+    Commit release_publish => crate::services::release_notes::release_publish(app.clone(), a.get("repo")?, a.get("plugin")?, a.get("ask")?).await;
     Commit commit_cancel => commit_queue::commit_cancel(app.clone(), app.state(), app.state(), app.state(), a.get("id")?);
     View git_big_files => git_maintenance::git_big_files(app.clone(), a.get("repo")?).await;
     Desktop git_remove_from_history => git_maintenance::git_remove_from_history(app.clone(), a.get("repo")?, a.get("paths")?).await;
     Desktop git_squash_history => git_maintenance::git_squash_history(app.clone(), a.get("repo")?, a.get::<Option<String>>("message")?.unwrap_or_default()).await;
     Desktop git_compact => git_maintenance::git_compact(app.clone(), a.get("repo")?).await;
+    // The Secrets tab: what a commit would take checked for secrets, each dealt with (a variable used for it, its file
+    // ignored, or marked as not secret), and the branch's history checked, a value replaced in every commit on request.
+    // Values never leave this computer: findings carry them masked, and fixes find them again here.
+    View secrets_check => crate::services::secret_scan::secrets_check(app.clone(), a.get("repo")?, a.get("files")?).await;
+    View secrets_history => crate::services::secret_scan::secrets_history(app.clone(), a.get("repo")?).await;
+    Work secrets_draft => crate::services::secret_scan::secrets_draft(app.clone(), a.get("repo")?, a.get("file")?, a.get("line")?, a.get("hash")?, a.get("way")?, a.get("name")?).await;
+    Work secrets_fix => crate::services::secret_scan::secrets_fix(app.clone(), a.get("repo")?, a.get("file")?, a.get("line")?, a.get("hash")?, a.get("way")?, a.get("name")?, a.get::<Option<bool>>("keep")?.unwrap_or(false)).await;
+    Work secrets_not_secret => crate::services::secret_scan::secrets_not_secret(app.clone(), a.get("repo")?, a.get("file")?, a.get("hash")?, a.get::<Option<String>>("what")?.unwrap_or_default()).await;
+    Desktop secrets_ignore => crate::services::secret_scan::secrets_ignore(app.clone(), a.get("repo")?, a.get("file")?).await;
+    Desktop secrets_remove_from_history => crate::services::secret_scan::secrets_remove_from_history(app.clone(), a.get("repo")?, a.get("hashes")?).await;
     // The open project, a file of it or one of its repositories opened in VS Code or GitKraken, on this computer
     Desktop open_in_tool => beside::open_in_tool(app, a.get("tool")?, a.get("file")?, a.get("line")?, a.get("repo")?).await;
     Desktop git_force_push => git_maintenance::git_force_push(app.clone(), a.get("repo")?).await;
@@ -667,7 +772,7 @@ commands! {
     Commit git_stash_pop => git_controller::git_stash_pop(a.get("repo")?, app.state()).await;
     Commit git_restore_file => git_controller::git_restore_file(a.get("repo")?, a.get("file")?, app.state()).await;
     Commit git_delete_file => git_controller::git_delete_file(a.get("repo")?, a.get("file")?, app.state()).await;
-    Commit explorer_delete => explorer::explorer_delete(app, a.get("path")?).await;
+    Commit explorer_delete => explorer::explorer_delete(app, a.get("path")?, a.get("project")?).await;
     Commit git_restore_all => git_controller::git_restore_all(a.get("repo")?, a.get("kept")?, app.state()).await;
 
     // The app's own screens, run here for the browser and shown there (remote/screens.rs).
@@ -705,9 +810,10 @@ commands! {
     Desktop copy_html => clipboard::copy_html(app, a.get("html")?, a.get("text")?).await;
     Desktop copy_image_url => clipboard::copy_image_url(app, a.get("url")?).await;
     Desktop read_clipboard_text => clipboard::read_text(app).await;
-    // Pictures and files put into a page: pasted from the desktop's clipboard, or dropped from its file manager.
+    // Pictures and files put into a page: pasted from the desktop's clipboard, or dropped from its file manager (with
+    // `context`, into another markdown field: a task's, a part's).
     Desktop page_media_paste => crate::services::page_media::page_media_paste(app).await;
-    Desktop page_media_import => crate::services::page_media::page_media_import(app.state(), a.get("files")?).await;
+    Desktop page_media_import => crate::services::page_media::page_media_import(app.state(), a.get("files")?, a.get("context")?).await;
     // Saves to a file chosen in the desktop's own save dialog. A remote browser saves exports itself.
     Desktop export_save => page_export::export_save(app.clone(), a.bytes(), &a.headers).await;
     Desktop export_copy_file => page_export::export_copy_file(app.clone(), a.bytes(), &a.headers).await;
@@ -761,6 +867,9 @@ commands! {
     // Language packs name programs to run, so only the desktop installs or removes them.
     Desktop language_install => languages::language_install(app.clone(), a.get("id")?).await;
     Desktop language_remove => languages::language_remove(app.clone(), a.get("id")?).await;
+    // Theme packages are the app's, for every project: installed or removed from the desktop only.
+    Desktop theme_install => theme_packages::theme_install(app.clone(), a.get("id")?).await;
+    Desktop theme_remove => theme_packages::theme_remove(app.clone(), a.get("id")?).await;
     // Ollama's programs and models are this computer's: started, pulled, deleted and unloaded from the desktop only.
     Desktop ollama_start => ollama::ollama_start(app.clone()).await;
     Desktop ollama_pull => ollama::ollama_pull(app.clone(), a.get("model")?);

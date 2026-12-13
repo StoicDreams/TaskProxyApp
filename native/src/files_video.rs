@@ -183,6 +183,8 @@ pub fn read_clip(bytes: &[u8]) -> Result<Clip, String> {
 
 impl Media {
     fn read_video(&self, path: &str) {
+        #[cfg(test)]
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
         taskproxy::app::spawn_blocking(move || {
             let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_VIDEO_BYTES).and_then(|bytes| read_clip(&bytes));
@@ -298,7 +300,7 @@ impl Media {
                             };
                         }
                         if let Some(player) = &self.player {
-                            player.play(samples.clone());
+                            super::sound::play_from_position(player, samples.clone(), format.channels);
                         }
                     }
                     (None, State::Playing) => {

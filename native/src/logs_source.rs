@@ -241,10 +241,11 @@ impl Logs {
 
     /// A log a plugin of the project reads from its service.
     fn plugin_ui(&mut self, ui: &mut Ui, source: &mut LogSource) {
-        // (The logs set-up plugins read from their services, asked for once)
+        // (The logs set-up plugins read from their services, asked for once for each project opened)
         if self.plugin_sources.is_none() {
             self.plugin_sources = Some(Ok(Vec::new()));
-            self.call("logs_plugin_sources", json!({}), Incoming::PluginSources);
+            let project = self.project.clone();
+            self.call("logs_plugin_sources", json!({}), move |r| Incoming::PluginSources(project, r));
         }
         let listed: Vec<Value> = match &self.plugin_sources {
             Some(Ok(list)) => list.clone(),

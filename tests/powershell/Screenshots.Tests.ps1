@@ -61,6 +61,25 @@ Describe 'screenshots.ps1' {
             $result.Ran -join ' | ' | Should -BeExactly ((Get-Recorded (Join-Path $project.Parent 'media')) -join ' | ')
         }
 
+        It 'records from a project whose folder name has [ ] in it, into a folder named so too' {
+            # (The folders were read as wildcards, which no folder matched)
+            $project = New-Project $native 'App [old]'
+            $media = Join-Path $project.Parent 'media [new]'
+            $result = Invoke-Screenshots $project '-OutputPath', $media
+            $result.Code | Should -Be 0 -Because $result.Output
+            $result.Ran -join ' | ' | Should -BeExactly ((Get-Recorded $media) -join ' | ')
+        }
+
+        It 'finds the website beside a project under a folder whose name has [ ] in it' {
+            $parent = Join-Path (New-TempFolder 'screenshots-tests-') 'Git [hub]'
+            $dir = Join-Path $parent 'Desktop' 'TaskProxyApp'
+            $files = Join-Env $native, @{ '../../Websites/TaskProxy/webapp/root_files/.keep' = '' }
+            foreach ($path in $files.Keys) { Write-File $dir $path $files[$path] }
+            $result = Invoke-Screenshots ([pscustomobject]@{ Parent = $parent; Dir = $dir })
+            $result.Code | Should -Be 0 -Because $result.Output
+            $result.Ran -join ' | ' | Should -BeExactly ((Get-Recorded (Join-Path $parent 'Websites' 'TaskProxy' 'webapp' 'root_files')) -join ' | ')
+        }
+
         It '-Only records just that loop or video' {
             $project = New-Project $native
             $media = Join-Path $project.Parent 'media'
@@ -155,6 +174,16 @@ Export-ModuleMember -Function Test-TaskProxy, Start-TaskProxyTerminal
         $result = Invoke-Publish -Folder "Task Proxy's App"
         $result.Code | Should -Be 0 -Because $result.Output
         Wait-Until { ((Read-Lines $result.Log) -join ', ') -eq 'Minify, IncrementVersion, screenshots' } "the screenshots were recorded from the folder with spaces: $(Get-Content -Raw -LiteralPath "$($result.MediaLog).errors" -ErrorAction SilentlyContinue)"
+    }
+
+    It 'a project in a folder whose name has [ ] in it runs every step, and records them in the background or when waited for' {
+        # (The project's folder was read as a wildcard: Publish stopped before its first step)
+        $result = Invoke-Publish -Folder 'App [old]'
+        $result.Code | Should -Be 0 -Because $result.Output
+        Wait-Until { ((Read-Lines $result.Log) -join ', ') -eq 'Minify, IncrementVersion, screenshots' } "the screenshots were recorded from the folder with [ ]: $(Get-Content -Raw -LiteralPath "$($result.MediaLog).errors" -ErrorAction SilentlyContinue)"
+        $waited = Invoke-Publish '-WaitForScreenshots' -Folder 'App [old]'
+        $waited.Code | Should -Be 0 -Because $waited.Output
+        $waited.Ran -join ', ' | Should -Be 'Minify, IncrementVersion, screenshots'
     }
 
     It 'run by Task Proxy, they record in its Website media terminal, replacing one still running' {

@@ -16,12 +16,14 @@ const STATUS_EVERY: Duration = Duration::from_secs(30);
 const FETCH_EVERY: Duration = Duration::from_secs(300);
 
 enum Incoming {
-    Status(Value),
-    Ci(Value),
+    /// Every project's status and CI result, for the ask they answer (by its number).
+    Status(u64, Value),
+    Ci(u64, Value),
     /// One project's status (false) or CI result (true), sent as each is read.
     One(bool, String, Value),
-    /// Each project's icon, decoded off the window's thread (None: it can't be drawn).
-    Icons(Vec<(String, Option<fabric_ui::images::DecodedImage>)>),
+    /// Each project's icon, decoded off the window's thread and the runtime's (None: it can't be drawn), for the read
+    /// it answers (by its number).
+    Icons(u64, Vec<(String, Option<fabric_ui::images::DecodedImage>)>),
     Fetched,
 }
 
@@ -44,11 +46,29 @@ pub struct ProjectPicker {
     icons_for: Vec<String>,
     asked: Option<Instant>,
     fetched: Option<Instant>,
+    /// The number of the last status ask and icon read: an answer to an older one, landing after it, is let go.
+    status_asked: u64,
+    icons_asked: u64,
 }
 
 /// Paths as Rust compares them: either slash.
 fn key(path: &str) -> String {
     path.replace('\\', "/")
+}
+
+/// Each project's icon in `get_project_icons`' answer, decoded (None: it can't be drawn).
+fn decode_icons(list: &Value) -> Vec<(String, Option<fabric_ui::images::DecodedImage>)> {
+    use base64::Engine;
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let path = key(item["path"].as_str()?);
+            let (_, encoded) = item["icon"].as_str()?.split_once(";base64,")?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+            Some((path, crate::widgets::decode_picture(&bytes)))
+        })
+        .collect()
 }
 
 impl Drop for ProjectPicker {
@@ -85,6 +105,8 @@ impl ProjectPicker {
             icons_for: Vec::new(),
             asked: None,
             fetched: None,
+            status_asked: 0,
+            icons_asked: 0,
         }
     }
 
@@ -119,13 +141,15 @@ impl ProjectPicker {
         let items: Vec<Incoming> = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
             match item {
-                Incoming::Status(v) => self.status = v,
-                Incoming::Ci(v) => self.ci = v,
+                Incoming::Status(n, v) if n == self.status_asked => self.status = v,
+                Incoming::Ci(n, v) if n == self.status_asked => self.ci = v,
+                Incoming::Status(..) | Incoming::Ci(..) => {}
                 Incoming::One(ci, path, value) => crate::git::set_project_value(if ci { &mut self.ci } else { &mut self.status }, path, value),
-                Incoming::Icons(list) => {
+                Incoming::Icons(n, list) if n == self.icons_asked => {
                     self.stale.extend(self.icons.drain().filter_map(|(_, t)| t));
                     self.icon_images = list.into_iter().collect();
                 }
+                Incoming::Icons(..) => {}
                 // (New ahead and behind counts once the remotes are fetched)
                 Incoming::Fetched => self.asked = None,
             }
@@ -146,8 +170,10 @@ impl ProjectPicker {
         if self.asked.is_none_or(|at| at.elapsed() >= STATUS_EVERY) {
             self.asked = Some(Instant::now());
             let repo = self.current_repo();
-            self.call("get_project_git_status", json!({ "currentRepo": repo }), |r| r.ok().map(Incoming::Status));
-            self.call("get_project_ci_status", json!({ "currentRepo": repo }), |r| r.ok().map(Incoming::Ci));
+            self.status_asked += 1;
+            let n = self.status_asked;
+            self.call("get_project_git_status", json!({ "currentRepo": repo }), move |r| r.ok().map(|v| Incoming::Status(n, v)));
+            self.call("get_project_ci_status", json!({ "currentRepo": repo }), move |r| r.ok().map(|v| Incoming::Ci(n, v)));
             let wake = self.wake.clone();
             taskproxy::app::spawn(async move {
                 tokio::time::sleep(STATUS_EVERY).await;
@@ -158,20 +184,25 @@ impl ProjectPicker {
 
     /// Reads every project's icon again (a project's icon was changed).
     pub fn read_icons(&mut self) {
-        self.call("get_project_icons", json!({}), |r| {
-            let list = r.ok()?.as_array().cloned().unwrap_or_default();
-            let icons = list
-                .iter()
-                .filter_map(|item| {
-                    let path = key(item["path"].as_str()?);
-                    let (_, encoded) = item["icon"].as_str()?.split_once(";base64,")?;
-                    use base64::Engine;
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-                    // (Decoded here, never on the window's thread: forty projects' logos took it seconds)
-                    Some((path, crate::widgets::decode_picture(&bytes)))
-                })
-                .collect();
-            Some(Incoming::Icons(icons))
+        self.icons_asked += 1;
+        let n = self.icons_asked;
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let asked = match Args::new(json!({})) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_icons", args).await,
+                Err(err) => Err(err),
+            };
+            let Ok(list) = asked else {
+                wake();
+                return;
+            };
+            // (Decoded on a thread for blocking work, never the window's (forty projects' logos took it seconds) nor
+            // the runtime's, which a picture taking seconds would hold from every other answer)
+            let icons = taskproxy::app::spawn_blocking(move || decode_icons(&list)).await.unwrap_or_default();
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Icons(n, icons));
+            }
+            wake();
         });
     }
 
@@ -212,7 +243,8 @@ impl ProjectPicker {
             let Some(project) = projects.get(i) else { return 0.0 };
             match part {
                 fabric_ui::TilePart::Picture => self.icon(ui, &project.path, rect),
-                fabric_ui::TilePart::Badge => crate::widgets::git_markers(ui, &status[&project.path], &ci[&project.path], rect),
+                // (Its tile's badges fill their row, twice the field's, drawn over the picture where they meet)
+                fabric_ui::TilePart::Badge => crate::widgets::git_markers_sized(ui, &status[&project.path], &ci[&project.path], rect, rect.height()),
             }
         });
         // (Named Project for a screen reader, its status said with the project)
@@ -296,6 +328,61 @@ mod tests {
         }
         assert!(picker.borrow().icons.values().any(Option::is_some), "the icon shows");
         assert_eq!(crate::widgets::DECODED_HERE.with(|n| n.get()), before, "nothing decoded on the window's thread");
+    }
+
+    /// A project's icon is decoded on a thread for blocking work, not on the runtime's (a picture taking seconds held
+    /// that thread from every other answer). The runtime here is the test's one thread, so anything decoded on the
+    /// runtime is decoded here.
+    #[tokio::test]
+    async fn icons_are_decoded_off_the_runtimes_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".taskproxy")).unwrap();
+        std::fs::write(repo.join("logo.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#0f766e"/></svg>"##).unwrap();
+        std::fs::write(repo.join(".taskproxy/Project.json"), r#"{"icon":"logo.svg"}"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = repo.to_string_lossy().replace('\\', "/");
+        taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
+        let picker = Rc::new(RefCell::new(ProjectPicker::new(app, Arc::new(|| {}))));
+        {
+            let mut p = picker.borrow_mut();
+            (p.asked, p.fetched) = (Some(Instant::now()), Some(Instant::now()));
+        }
+        let projects = vec![ProjectEntry { name: "Repo".into(), path: path.clone() }];
+        let drawn = picker.clone();
+        let mut harness = Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, &projects, Some(&path));
+        });
+        let before = crate::widgets::DECODED_HERE.with(|n| n.get());
+        // (Waited for, the runtime running between frames: failing after 60 s only to end a test that would hang)
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            harness.step();
+            if picker.borrow().icons.values().any(Option::is_some) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the icon never showed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(crate::widgets::DECODED_HERE.with(|n| n.get()), before, "nothing decoded on the runtime's thread");
+    }
+
+    /// Icons read for an older list of projects, landing after a newer read's, are let go (they named the projects as
+    /// they were); so is a status asked before the newest.
+    #[test]
+    fn an_older_reads_answer_landing_late_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut picker = ProjectPicker::new(app, Arc::new(|| {}));
+        (picker.icons_asked, picker.status_asked) = (2, 2);
+        let picture = || Some(fabric_ui::images::DecodedImage { width: 1, height: 1, rgba: vec![0, 0, 0, 255] });
+        picker.inbox.lock().unwrap().push(Incoming::Icons(2, vec![(String::from("/new"), picture())]));
+        picker.inbox.lock().unwrap().push(Incoming::Status(2, json!({ "/new": { "changes": 1 } })));
+        picker.inbox.lock().unwrap().push(Incoming::Icons(1, vec![(String::from("/old"), picture())]));
+        picker.inbox.lock().unwrap().push(Incoming::Status(1, json!({ "/old": { "changes": 9 } })));
+        picker.tick(&[]);
+        assert!(picker.icon_images.contains_key("/new") && !picker.icon_images.contains_key("/old"), "the newest read's icons");
+        assert_eq!(picker.status, json!({ "/new": { "changes": 1 } }), "the newest ask's status");
     }
 
     #[test]

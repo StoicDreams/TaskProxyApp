@@ -4,12 +4,12 @@
 
 BeforeDiscovery {
     $root = $PSScriptRoot
-    while (-not (Test-Path (Join-Path $root 'PowerShell' 'Publish.ps1'))) {
+    while (-not (Test-Path -LiteralPath (Join-Path $root 'PowerShell' 'Publish.ps1'))) {
         $parent = Split-Path $root -Parent
         if (-not $parent -or $parent -eq $root) { throw 'No PowerShell/Publish.ps1 above this file.' }
         $root = $parent
     }
-    $publishText = Get-Content (Join-Path $root 'PowerShell' 'Publish.ps1') -Raw
+    $publishText = Get-Content -LiteralPath (Join-Path $root 'PowerShell' 'Publish.ps1') -Raw
     $hasSiteMap = $publishText.Contains('SkipSiteMap')
     # The steps the project's Publish.ps1 has, so each site's own are tested and Task Proxy's are not asked of a site.
     $hasNative = $publishText.Contains('native/Cargo.toml')
@@ -17,6 +17,7 @@ BeforeDiscovery {
     $hasWorker = $publishText.Contains('wasm-pack')
     $hasPrerender = $publishText.Contains('webapp_post_build')
     $hasSearch = $publishText.Contains('BuildSearch.ps1')
+    $checksPublished = $publishText.Contains('function Test-PublishedCrates')
     $skipCases = @(@('Minify') + @(if ($hasSiteMap) { 'BuildSiteMap' }) + 'IncrementVersion' | ForEach-Object {
             @{ Step = $_; Skip = @{ IncrementVersion = '-SkipIncrementVersion'; Minify = '-SkipMinify'; BuildSiteMap = '-SkipSiteMap' }[$_] }
         })
@@ -24,15 +25,19 @@ BeforeDiscovery {
 
 BeforeAll {
     $root = $PSScriptRoot
-    while (-not (Test-Path (Join-Path $root 'PowerShell' 'Publish.ps1'))) { $root = Split-Path $root -Parent }
+    while (-not (Test-Path -LiteralPath (Join-Path $root 'PowerShell' 'Publish.ps1'))) { $root = Split-Path $root -Parent }
     $scripts = Join-Path $root 'PowerShell'
-    $publishHasSiteMap = (Get-Content (Join-Path $scripts 'Publish.ps1') -Raw).Contains('SkipSiteMap')
+    $publishHasSiteMap = (Get-Content -LiteralPath (Join-Path $scripts 'Publish.ps1') -Raw).Contains('SkipSiteMap')
     $temps = [System.Collections.Generic.List[string]]::new()
 
     # Programs these tests start get the same environment wherever the tests run: the run's own settings, such as CI's
     # and Publish's, are left out, so a script never behaves differently on CI, in a full run, or beside other tests.
-    $RunSettings = @('CI', 'GITHUB_ACTIONS', 'PW_NO_CACHE', 'PW_WORKERS', 'PW_NICE', 'PW_TEST_CACHE_ROOT', 'LIVE_CDN_CACHE', 'WEBUI_CDN_ROOT', 'TASKPROXY_CDN')
+    $RunSettings = @('CI', 'GITHUB_ACTIONS', 'PW_NO_CACHE', 'PW_WORKERS', 'PW_NICE', 'PW_TEST_CACHE_ROOT', 'LIVE_CDN_CACHE', 'WEBUI_CDN_ROOT', 'TASKPROXY_CDN', 'ESBUILD_BINARY_PATH')
 
+    <# Output with PowerShell's error lines that wrap (`     | …` after the first) joined to the line before, so a message is
+    matched whole however wide the terminal running the tests is (2026-12-11: one split across two lines in a narrow
+    one). #>
+    function Join-Wrapped([string]$Text) { $Text -replace '\r?\n[ \t]*(?:\x1b\[[0-9;]*m)*\|[ \t]*(?:\x1b\[[0-9;]*m)*(?=\S)', ' ' }
     <# Runs a program to its end, with the environment above plus these values, and gives its exit code and output. #>
     function Invoke-Program([string]$File, [string[]]$Arguments = @(), [string]$WorkingDirectory, [hashtable]$Environment = @{}) {
         $info = [System.Diagnostics.ProcessStartInfo]::new($File)
@@ -54,16 +59,18 @@ BeforeAll {
             throw "$File $($Arguments -join ' ') was still running after 3 minutes."
         }
         $process.WaitForExit()
-        [pscustomobject]@{ Code = $process.ExitCode; Output = $output.Result + $errors.Result }
+        [pscustomobject]@{ Code = $process.ExitCode; Output = (Join-Wrapped ($output.Result + $errors.Result)) }
     }
     function Invoke-Script([string]$WorkingDirectory, [string]$Script, [string[]]$Arguments = @(), [hashtable]$Environment = @{}) {
         Invoke-Program 'pwsh' (@('-NoProfile', '-NonInteractive', '-File', $Script) + $Arguments) $WorkingDirectory $Environment
     }
-    function New-TempFolder {
+    <# A temporary folder with a PowerShell folder in it; with -Name, a folder of that name inside one. #>
+    function New-TempFolder([string]$Name) {
         $dir = [System.IO.Directory]::CreateTempSubdirectory('scripts-tests-').FullName
         # The real path, as the scripts see their folder (macOS's temporary folder is behind a link).
         if (-not $IsWindows) { $dir = (& realpath $dir) }
         $temps.Add($dir)
+        if ($Name) { $dir = (New-Item -ItemType Directory -Path (Join-Path $dir $Name)).FullName }
         New-Item -ItemType Directory -Path (Join-Path $dir 'PowerShell') | Out-Null
         $dir
     }
@@ -74,7 +81,7 @@ BeforeAll {
     }
     function Read-File([string]$Dir, [string]$Path) { [System.IO.File]::ReadAllText((Join-Path $Dir $Path)) }
     function Read-Lines([string]$Path) {
-        if (-not (Test-Path $Path)) { return , @() }
+        if (-not (Test-Path -LiteralPath $Path)) { return , @() }
         , @(([System.IO.File]::ReadAllText($Path)).Trim() -split '\r?\n')
     }
     <# A folder of stand-in programs (a shell script and a .cmd for each), and the PATH that finds them first. #>
@@ -105,10 +112,16 @@ Describe 'Publish.ps1' {
         function Get-Stub([string]$Name) {
             @'
 param([switch]$major, [switch]$minor)
-"{name} major=$major minor=$minor in=$((Get-Location).Path)" | Add-Content -Path $env:PUBLISH_LOG
+"{name} major=$major minor=$minor in=$((Get-Location).Path)" | Add-Content -LiteralPath $env:PUBLISH_LOG
 if ($env:PUBLISH_SAY -eq '{name}') { & (Get-Process -Id $PID).Path -NoProfile -Command "'{name} printed this'" }
 if ($env:PUBLISH_FAIL -eq '{name}') { exit 3 }
 if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
+# (Waits for another step to start, so it passes only beside it)
+if ($env:PUBLISH_MEET -eq '{name}') {
+    $until = (Get-Date).AddSeconds(60)
+    while (-not ((Get-Content -LiteralPath $env:PUBLISH_LOG -Raw) -match "(?m)^$env:PUBLISH_MEET_WITH") -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 50 }
+    if (-not ((Get-Content -LiteralPath $env:PUBLISH_LOG -Raw) -match "(?m)^$env:PUBLISH_MEET_WITH")) { exit 4 }
+}
 '@.Replace('{name}', $Name)
         }
         # What builds the files the tests check, then the version, which changes only once everything has passed.
@@ -119,7 +132,7 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
         # tests run.
         function Invoke-Publish([string[]]$Arguments = @(), [hashtable]$Environment = @{}, [hashtable]$Files = @{}) {
             $dir = New-TempFolder
-            Copy-Item (Join-Path $scripts 'Publish.ps1') (Join-Path $dir 'PowerShell' 'Publish.ps1')
+            Copy-Item -LiteralPath (Join-Path $scripts 'Publish.ps1') -Destination (Join-Path $dir 'PowerShell' 'Publish.ps1')
             foreach ($step in 'IncrementVersion', 'Minify', 'BuildSiteMap', 'TestScripts') { Write-File $dir "PowerShell/$step.ps1" (Get-Stub $step) }
             foreach ($path in $Files.Keys) { Write-File $dir $path $Files[$path] }
             $log = Join-Path $dir 'publish.log'
@@ -130,6 +143,18 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
         }
         # A package.json whose test scripts only write to the log, or fail.
         function Get-LogLine([string]$Name) { "node -e `"require('fs').appendFileSync(process.env.PUBLISH_LOG, '$Name' + require('os').EOL)`"" }
+        # One that logs its name, then waits for another's to be logged (failing after a minute without it), so it
+        # passes only when the two run at once.
+        function Get-MeetLine([string]$Name, [string]$Other) {
+            "node -e `"const fs = require('fs'); fs.appendFileSync(process.env.PUBLISH_LOG, '$Name' + require('os').EOL); const until = Date.now() + 60000; (function wait() { if (new RegExp('^$Other', 'm').test(fs.readFileSync(process.env.PUBLISH_LOG, 'utf8'))) return; if (Date.now() > until) process.exit(5); setTimeout(wait, 50); })();`""
+        }
+        # The order the steps ran in, those run at once (`$Together`) in name order where they come
+        function Get-Order([string[]]$Ran, [string[]]$Together) {
+            $first = [Array]::FindIndex([string[]]$Ran, [Predicate[string]] { param($r) $Together -contains $r })
+            if ($first -lt 0) { return $Ran -join ', ' }
+            $group = @($Ran[$first..($first + $Together.Count - 1)] | Sort-Object)
+            (@($Ran | Select-Object -First $first) + $group + @($Ran | Select-Object -Skip ($first + $Together.Count))) -join ', '
+        }
         function Get-PackageJson([hashtable]$Commands) { @{ 'package.json' = (@{ name = 'publish-tests'; private = $true; scripts = $Commands } | ConvertTo-Json) } }
         $scriptTests = @{ 'tests/powershell/Example.Tests.ps1' = '' }
         # A site that captures screenshots has PowerShell/screenshots.ps1, and Publish runs it to update them.
@@ -143,6 +168,60 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
         foreach ($line in $result.Lines) { $line | Should -MatchExactly (Text "in=$($result.Dir)") }
         Get-VersionLine $result | Should -MatchExactly (Text 'major=False minor=False')
         $result.Output | Should -MatchExactly (Text 'Ready to commit.')
+    }
+
+    # (2026-12-13: the committed Cargo.lock held the local checkouts of .cargo/config.toml, which cargo reads from the
+    # folder it runs in, so CI's --locked refused it)
+    It 'writes Cargo.lock from outside the project, with the dependencies first and the version last' {
+        $bin = New-Bin @{ cargo = @{
+                Sh  = "#!/bin/sh`necho `"cargo `$* in=`$PWD`" >> `"`$PUBLISH_LOG`"`n"
+                Cmd = "@echo cargo %* in=%CD%>> `"%PUBLISH_LOG%`"`r`n"
+            }
+        }
+        $files = @{ 'Cargo.toml' = "[package]`nname = `"app`"`n" }
+        $result = Invoke-Publish '-SkipTests' $bin $files
+        $result.Code | Should -Be 0 -Because $result.Output
+        $manifest = Join-Path $result.Dir 'Cargo.toml'
+        $updates = @($result.Lines | Where-Object { $_.StartsWith('cargo') })
+        $updates.Count | Should -Be 3
+        $updates[0] | Should -Be "cargo update in=$($result.Dir)"
+        $updates[1] | Should -MatchExactly ('^' + (Text "cargo update --manifest-path $manifest in="))
+        $updates[2] | Should -MatchExactly ('^' + (Text "cargo update --workspace --manifest-path $manifest in="))
+        $updates[1..2] | ForEach-Object { $_ | Should -Not -MatchExactly (Text "in=$($result.Dir)") }
+        $result.Ran[-1] | Should -Be 'cargo' -Because 'the version is in Cargo.lock too'
+        # The other steps still run in the project
+        Get-VersionLine $result | Should -MatchExactly (Text "in=$($result.Dir)")
+        # The lock is written for crates.io whatever is skipped
+        $skipped = Invoke-Publish '-SkipTests', '-SkipCargoUpdate', '-SkipIncrementVersion' $bin $files
+        $skipped.Lines | Where-Object { $_.StartsWith('cargo') } | Should -MatchExactly '^cargo update --workspace --manifest-path '
+    }
+
+    # (2026-12-13: the app used what the local FabricUI had and the published one didn't: every test here passed, and only
+    # the release's build failed)
+    It 'a project built with local crates is checked with the published ones, from outside it, and a failure stops Publish' -Skip:(-not $checksPublished) {
+        $cargo = {
+            param([int]$Fail)
+            New-Bin @{ cargo = @{
+                    Sh  = "#!/bin/sh`necho `"cargo `$* in=`$PWD`" >> `"`$PUBLISH_LOG`"`n[ `"`$1`" = check ] && exit $Fail`nexit 0`n"
+                    Cmd = "@echo cargo %* in=%CD%>> `"%PUBLISH_LOG%`"`r`n@if `"%1`"==`"check`" exit /b $Fail`r`n@exit /b 0`r`n"
+                }
+            }
+        }
+        $files = @{ 'Cargo.toml' = "[workspace]`n"; 'native/Cargo.toml' = "[package]`n"; '.cargo/config.toml' = "[patch.crates-io]`n" }
+        $passed = Invoke-Publish -Environment (& $cargo 0) -Files $files
+        $passed.Code | Should -Be 0 -Because $passed.Output
+        $check = @($passed.Lines | Where-Object { $_.StartsWith('cargo check') })
+        $check.Count | Should -Be 1
+        $check[0] | Should -MatchExactly (Text 'cargo check --locked -p taskproxy-native --features web-view --manifest-path')
+        $check[0] | Should -Not -MatchExactly (Text "in=$($passed.Dir)") -Because '.cargo/config.toml is read from the folder cargo runs in'
+        $failed = Invoke-Publish -Environment (& $cargo 101) -Files $files
+        $failed.Code | Should -Not -Be 0
+        $failed.Output | Should -Match 'published\s+crates\s+failed'
+        @($failed.Lines | Where-Object { $_.StartsWith('cargo test') }) | Should -BeNullOrEmpty
+        # Without local crates, the tests build with the published ones already
+        $files.Remove('.cargo/config.toml')
+        $without = Invoke-Publish -Environment (& $cargo 0) -Files $files
+        @($without.Lines | Where-Object { $_.StartsWith('cargo check') }) | Should -BeNullOrEmpty
     }
 
     It '-Version minor and -Version major are passed to IncrementVersion' {
@@ -200,11 +279,30 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
         $ignored | Should -Contain '/.logs/'
     }
 
-    It "runs the scripts' tests first of the tests, once the files they test are ready, and before the version changes" {
-        $result = Invoke-Publish -Files (Join-Env $scriptTests, (Get-PackageJson @{ test = (Get-LogLine 'npm-test') }))
+    It "runs the scripts' tests and the UI tests at once, once the files they test are ready, and before the version changes" {
+        $result = Invoke-Publish -Environment @{ PUBLISH_MEET = 'TestScripts'; PUBLISH_MEET_WITH = 'npm-test' } -Files (Join-Env $scriptTests, (Get-PackageJson @{ test = (Get-MeetLine 'npm-test' 'TestScripts') }))
         $result.Code | Should -Be 0 -Because $result.Output
-        $result.Ran -join ', ' | Should -Be (($before + 'TestScripts', 'npm-test', 'IncrementVersion') -join ', ')
+        Get-Order $result.Ran @('TestScripts', 'npm-test') | Should -Be (($before + 'npm-test', 'TestScripts', 'IncrementVersion') -join ', ')
         $result.Lines | Where-Object { $_.StartsWith('TestScripts') } | Should -MatchExactly (Text "in=$($result.Dir)")
+    }
+
+    It 'runs the unit tests and the browser tests at once when the tests are the one then the other' {
+        $unit = Get-MeetLine 'unit' 'browser'
+        $browser = Get-MeetLine 'browser' 'unit'
+        $result = Invoke-Publish -Files (Get-PackageJson @{ test = "$unit && $browser"; 'test:unit' = $unit; 'test:browser' = $browser })
+        $result.Code | Should -Be 0 -Because $result.Output
+        Get-Order $result.Ran @('unit', 'browser') | Should -Be (($before + 'browser', 'unit', 'IncrementVersion') -join ', ')
+        $result.Output | Should -MatchExactly (Text '== Run the unit tests')
+        $result.Output | Should -MatchExactly (Text '== Run the browser tests')
+    }
+
+    It 'every check that failed is named, the others still run, and the version is left alone' {
+        $result = Invoke-Publish -Environment @{ PUBLISH_FAIL = 'TestScripts' } -Files (Join-Env $scriptTests, (Get-PackageJson @{ test = "$(Get-LogLine 'npm-test') && node -e `"process.exit(2)`"" }))
+        $result.Code | Should -Not -Be 0
+        $result.Ran | Should -Contain 'npm-test'
+        $result.Ran | Should -Not -Contain 'IncrementVersion'
+        $result.Output | Should -MatchExactly (Text "Run the scripts' tests failed with exit code 3.")
+        $result.Output | Should -MatchExactly (Text 'Run the UI tests failed with exit code 2.')
     }
 
     It "failing scripts' tests make Publish fail, before the version" {
@@ -263,7 +361,9 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
             $failed = Invoke-Publish -Environment (& $cargo $true) -Files $files
             $failed.Code | Should -Not -Be 0
             $failed.Output | Should -MatchExactly (Text "Run the native app's tests failed")
-            $failed.Ran -join ', ' | Should -Be (($before + 'cargo') -join ', ')
+            # (The Rust tests run at once, so each of them ran, and failed)
+            @($failed.Ran | Select-Object -Skip $before.Count | Select-Object -Unique) | Should -Be @('cargo')
+            ($failed.Ran | Select-Object -First $before.Count) -join ', ' | Should -Be ($before -join ', ')
         }
     }
 
@@ -414,86 +514,116 @@ if ($env:PUBLISH_THROW -eq '{name}') { throw '{name} broke' }
 
 Describe 'Minify.ps1' {
     BeforeAll {
-        $source = @'
-// A comment that minifying removes.
-function addTogether(firstNumber, secondNumber) {
-    const total = firstNumber + secondNumber;
-    return total;
+        # A stand-in esbuild, so these tests need no network or Node: it says its version, notes each call's arguments in
+        # calls.txt beside it, and writes each file's .min copy, failing on a file that says it cannot be parsed.
+        $standIn = @'
+if ($args[0] -eq '--version') { 'stand-in'; exit 0 }
+Add-Content -LiteralPath (Join-Path $PSScriptRoot 'calls.txt') -Value ($args -join ' ')
+foreach ($file in $args | Where-Object { -not $_.StartsWith('--') }) {
+    $full = [System.IO.Path]::GetFullPath($file, (Get-Location).ProviderPath)
+    $text = [System.IO.File]::ReadAllText($full)
+    if ($text.Contains('cannot be parsed')) { [Console]::Error.WriteLine("$file cannot be parsed"); exit 1 }
+    [System.IO.File]::WriteAllText(($full -replace '\.(js|css)$', '.min.$1'), "minified $text")
 }
-globalThis.result = addTogether(2, 3);
+exit 0
 '@
+        $flags = '--minify --outdir=. --outbase=. --out-extension:.js=.min.js --out-extension:.css=.min.css --log-level=warning'
         function Invoke-Minify([hashtable]$Files, [string[]]$Arguments = @()) {
             $dir = New-TempFolder
-            Copy-Item (Join-Path $scripts 'Minify.ps1') (Join-Path $dir 'PowerShell' 'Minify.ps1')
+            Copy-Item -LiteralPath (Join-Path $scripts 'Minify.ps1') -Destination (Join-Path $dir 'PowerShell' 'Minify.ps1')
             foreach ($path in $Files.Keys) { Write-File $dir $path $Files[$path] }
-            $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'Minify.ps1') $Arguments
-            $result | Add-Member -NotePropertyName Dir -NotePropertyValue $dir -PassThru
+            $bin = New-TempFolder
+            Write-File $bin 'esbuild.ps1' $standIn
+            $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'Minify.ps1') $Arguments @{ ESBUILD_BINARY_PATH = (Join-Path $bin 'esbuild.ps1') }
+            $result | Add-Member -NotePropertyName Dir -NotePropertyValue $dir
+            $result | Add-Member -NotePropertyName Calls -NotePropertyValue (Read-Lines (Join-Path $bin 'calls.txt')) -PassThru
         }
-        function Test-Has($Result, [string]$Path) { Test-Path (Join-Path $Result.Dir $Path) }
-        <# What a minified script leaves in globalThis.result when Node runs it. #>
-        function Get-Ran($Result, [string]$Path) {
-            $run = Invoke-Program 'node' @('-e', "const s = {}; require('vm').runInNewContext(require('fs').readFileSync(process.argv[1], 'utf8'), s); process.stdout.write(String(s.result));", (Join-Path $Result.Dir $Path)) $Result.Dir
-            $run.Code | Should -Be 0 -Because $run.Output
-            $run.Output
-        }
+        function Test-Has($Result, [string]$Path) { Test-Path -LiteralPath (Join-Path $Result.Dir $Path) }
     }
 
     It 'a site has its components, root files, and CSS minified, and nothing else' {
         $result = Invoke-Minify @{
-            'webapp/wc/sum.js'                  = $source
-            'webapp/root_files/start.js'        = $source
-            'webapp/css/app.css'                = ".box {`n    color: #ff0000;`n    margin: 0px;`n}`n"
-            'webapp/wc/vendor/library.js'       = $source
-            'webapp/wc/node_modules/package.js' = $source
+            'webapp/wc/sum.js'                  = 'sum'
+            'webapp/root_files/start.js'        = 'start'
+            'webapp/css/app.css'                = 'app'
+            'webapp/wc/vendor/library.js'       = 'library'
+            'webapp/wc/node_modules/package.js' = 'package'
             'webapp/wc/done.min.js'             = 'kept'
-            'webapp/d/notes.js'                 = $source
+            'webapp/d/notes.js'                 = 'notes'
         }
         $result.Code | Should -Be 0 -Because $result.Output
-        $result.Output | Should -MatchExactly (Text 'Minified 3 files with esbuild')
-        $minified = Read-File $result.Dir 'webapp/wc/sum.min.js'
-        $minified.Length | Should -BeLessThan $source.Length
-        $minified | Should -Not -MatchExactly 'A comment'
-        Get-Ran $result 'webapp/wc/sum.min.js' | Should -Be '5'
-        Get-Ran $result 'webapp/root_files/start.min.js' | Should -Be '5'
-        (Read-File $result.Dir 'webapp/css/app.min.css').Trim() | Should -Be '.box{color:red;margin:0}'
-        foreach ($path in 'webapp/wc/vendor/library.min.js', 'webapp/wc/node_modules/package.min.js', 'webapp/wc/done.min.min.js', 'webapp/d/notes.min.js') {
-            Test-Has $result $path | Should -BeFalse -Because $path
-        }
+        $result.Output | Should -MatchExactly (Text 'Minified 3 files with esbuild stand-in.')
+        $result.Calls | Should -Be @("webapp/css/app.css webapp/root_files/start.js webapp/wc/sum.js $flags")
+        Read-File $result.Dir 'webapp/wc/sum.min.js' | Should -Be 'minified sum'
+        Read-File $result.Dir 'webapp/css/app.min.css' | Should -Be 'minified app'
         Read-File $result.Dir 'webapp/wc/done.min.js' | Should -Be 'kept'
     }
 
     It 'without a webapp folder, wc, root_files, and css are minified, leaving out the component template' {
-        $result = Invoke-Minify @{ 'wc/sum.js' = $source; 'wc/template.js' = $source; 'css/app.css' = '.a { color: red; }' }
+        $result = Invoke-Minify @{ 'wc/sum.js' = 'sum'; 'wc/template.js' = 'template'; 'css/app.css' = 'app'; 'lib/other.js' = 'other' }
         $result.Code | Should -Be 0 -Because $result.Output
-        Test-Has $result 'wc/sum.min.js' | Should -BeTrue
-        Test-Has $result 'css/app.min.css' | Should -BeTrue
-        Test-Has $result 'wc/template.min.js' | Should -BeFalse
+        $result.Calls | Should -Be @("css/app.css wc/sum.js $flags")
     }
 
     It 'the CDN has its cdn folder minified' {
-        $result = Invoke-Minify @{ 'cdn/webui/sum.js' = $source }
+        $result = Invoke-Minify @{ 'cdn/webui/sum.js' = 'sum'; 'wc/other.js' = 'other' }
         $result.Code | Should -Be 0 -Because $result.Output
-        Get-Ran $result 'cdn/webui/sum.min.js' | Should -Be '5'
+        $result.Calls | Should -Be @("cdn/webui/sum.js $flags")
     }
 
     It '-Path and -Exclude choose the files' {
-        $result = Invoke-Minify @{ 'lib/sum.js' = $source; 'lib/skip.js' = $source; 'wc/other.js' = $source } '-Path', 'lib', '-Exclude', 'lib/skip.js'
+        $result = Invoke-Minify @{ 'lib/sum.js' = 'sum'; 'lib/skip.js' = 'skip'; 'wc/other.js' = 'other' } '-Path', 'lib', '-Exclude', 'lib/skip.js'
         $result.Code | Should -Be 0 -Because $result.Output
-        Test-Has $result 'lib/sum.min.js' | Should -BeTrue
-        Test-Has $result 'lib/skip.min.js' | Should -BeFalse
-        Test-Has $result 'wc/other.min.js' | Should -BeFalse
+        $result.Calls | Should -Be @("lib/sum.js $flags")
     }
 
-    It 'a file that cannot be parsed makes Minify fail' {
-        $result = Invoke-Minify @{ 'wc/broken.js' = 'function (' }
+    It 'more than 50 files are given to esbuild 50 at a time' {
+        $files = @{}
+        foreach ($i in 1..51) { $files['wc/f{0:d2}.js' -f $i] = "$i" }
+        $result = Invoke-Minify $files
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Output | Should -MatchExactly (Text 'Minified 51 files with esbuild stand-in.')
+        $result.Calls | Should -Be @(
+            ((1..50 | ForEach-Object { 'wc/f{0:d2}.js' -f $_ }) -join ' ') + " $flags"
+            "wc/f51.js $flags"
+        )
+    }
+
+    It 'a file esbuild cannot parse makes Minify fail' {
+        $result = Invoke-Minify @{ 'wc/broken.js' = 'cannot be parsed' }
         $result.Code | Should -Not -Be 0
-        $result.Output | Should -MatchExactly (Text 'esbuild could not minify')
+        $result.Output | Should -MatchExactly (Text 'wc/broken.js cannot be parsed')
+        $result.Output | Should -MatchExactly (Text 'esbuild could not minify the files (exit code 1).')
     }
 
-    It 'with nothing to minify it says so, without downloading anything' {
+    It 'with nothing to minify it says so, without starting esbuild' {
         $result = Invoke-Minify @{ 'wc/readme.txt' = 'x' }
         $result.Code | Should -Be 0 -Because $result.Output
         $result.Output | Should -MatchExactly (Text 'No CSS or JavaScript files to minify')
+        $result.Calls.Count | Should -Be 0
+    }
+
+    It 'an ESBUILD_BINARY_PATH that is not a file makes Minify fail, saying so' {
+        $dir = New-TempFolder
+        Copy-Item -LiteralPath (Join-Path $scripts 'Minify.ps1') -Destination (Join-Path $dir 'PowerShell' 'Minify.ps1')
+        Write-File $dir 'wc/sum.js' 'sum'
+        $missing = Join-Path $dir 'no-esbuild'
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'Minify.ps1') @() @{ ESBUILD_BINARY_PATH = $missing }
+        $result.Code | Should -Not -Be 0
+        # (The error view wraps long lines, so the message is checked in its parts.)
+        $result.Output | Should -MatchExactly (Text 'ESBUILD_BINARY_PATH is set to')
+        $result.Output | Should -MatchExactly (Text 'not a file.')
+        Test-Path -LiteralPath (Join-Path $dir 'wc/sum.min.js') | Should -BeFalse
+    }
+
+    It 'a site in a folder named with [ ] in it is found as a site, its folders never read as wildcards' {
+        # (2026-12-10: Test-Path read the folder's [ ] as a wildcard, found no webapp folder, and looked in the wrong ones)
+        $dir = New-TempFolder -Name 'a [b] c'
+        Copy-Item -LiteralPath (Join-Path $scripts 'Minify.ps1') -Destination (Join-Path $dir 'PowerShell' 'Minify.ps1')
+        Write-File $dir 'webapp/wc/readme.txt' 'x'
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'Minify.ps1')
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Output | Should -MatchExactly (Text 'No CSS or JavaScript files to minify in webapp/wc, webapp/root_files, webapp/css.')
     }
 }
 
@@ -502,7 +632,7 @@ Describe 'IncrementVersion.ps1' {
         # The version is in the service worker, or for an app with none, its native/Cargo.toml (Task Proxy). The files
         # that hold it are found with git, so this works the same in every repo without listing each one's files here.
         $worker = 'webapp/root_files/service-worker.js', 'cdn/service-worker.js', 'root_files/service-worker.js' |
-            Where-Object { Test-Path (Join-Path $root $_) } | Select-Object -First 1
+            Where-Object { Test-Path -LiteralPath (Join-Path $root $_) } | Select-Object -First 1
         $current = if ($worker) {
             [regex]::Match((Read-File $root $worker), "currentVersion = '([^']+)'").Groups[1].Value
         }
@@ -514,7 +644,7 @@ Describe 'IncrementVersion.ps1' {
         function New-VersionFolder {
             $dir = New-TempFolder
             # Some versions of it load helper scripts from beside it.
-            Get-ChildItem $scripts -Filter '*.ps1' | ForEach-Object { Copy-Item $_.FullName (Join-Path $dir 'PowerShell' $_.Name) }
+            Get-ChildItem -LiteralPath $scripts -Filter '*.ps1' | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dir 'PowerShell' $_.Name) }
             $dir
         }
     }
@@ -531,12 +661,70 @@ Describe 'IncrementVersion.ps1' {
     }
 }
 
+Describe 'TestScripts.ps1' {
+    It 'runs the tests from a folder named with [ ] in it, which is never read as a wildcard' {
+        # (2026-12-10: Push-Location read the folder's [ ] as a wildcard, found no such folder, and no test ran)
+        $dir = New-TempFolder -Name 'a [b] c'
+        Copy-Item -LiteralPath (Join-Path $scripts 'TestScripts.ps1') -Destination (Join-Path $dir 'PowerShell' 'TestScripts.ps1')
+        Write-File $dir 'tests/powershell/One.Tests.ps1' "Describe 'one' { It 'passes' { 1 | Should -Be 1 } }`n"
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'TestScripts.ps1')
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Output | Should -MatchExactly (Text 'Tests Passed: 1,')
+    }
+
+    It 'shares the tests out into parts that run at once, each in a PowerShell of its own' {
+        $dir = New-TempFolder
+        Copy-Item -LiteralPath (Join-Path $scripts 'TestScripts.ps1') -Destination (Join-Path $dir 'PowerShell' 'TestScripts.ps1')
+        # (Each test waits for the other to start, so they pass only when they run at the same time)
+        $meet = Join-Path $dir 'meet'
+        New-Item -ItemType Directory -Path $meet | Out-Null
+        foreach ($name in 'One', 'Two') {
+            $other = if ($name -eq 'One') { 'Two' } else { 'One' }
+            Write-File $dir "tests/powershell/$name.Tests.ps1" @"
+Describe '$name' {
+    It 'runs beside the other' {
+        Set-Content -LiteralPath '$meet/$name' -Value `$PID
+        `$until = (Get-Date).AddSeconds(60)
+        while (-not (Test-Path -LiteralPath '$meet/$other') -and (Get-Date) -lt `$until) { Start-Sleep -Milliseconds 50 }
+        Test-Path -LiteralPath '$meet/$other' | Should -BeTrue
+    }
+}
+"@
+        }
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'TestScripts.ps1') @('-Parts', '2')
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Output | Should -MatchExactly (Text 'Tests Passed: 2, Failed: 0, Skipped: 0, in 2 parts')
+        (Get-Content -LiteralPath "$meet/One") | Should -Not -Be (Get-Content -LiteralPath "$meet/Two")
+    }
+
+    It 'a failing test fails the run, and the other parts still run and are shown' {
+        $dir = New-TempFolder
+        Copy-Item -LiteralPath (Join-Path $scripts 'TestScripts.ps1') -Destination (Join-Path $dir 'PowerShell' 'TestScripts.ps1')
+        Write-File $dir 'tests/powershell/Good.Tests.ps1' "Describe 'good' { It 'passes' { 1 | Should -Be 1 } }`n"
+        Write-File $dir 'tests/powershell/Bad.Tests.ps1' "Describe 'bad' { It 'fails' { 1 | Should -Be 2 } }`n"
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'TestScripts.ps1') @('-Parts', '2')
+        $result.Code | Should -Not -Be 0 -Because $result.Output
+        $result.Output | Should -MatchExactly (Text 'Tests Passed: 1, Failed: 1, Skipped: 0, in 2 parts')
+        $result.Output | Should -MatchExactly (Text '[+] passes')
+    }
+
+    It "a file whose tests can't be found fails the run with its error" {
+        $dir = New-TempFolder
+        Copy-Item -LiteralPath (Join-Path $scripts 'TestScripts.ps1') -Destination (Join-Path $dir 'PowerShell' 'TestScripts.ps1')
+        Write-File $dir 'tests/powershell/Good.Tests.ps1' "Describe 'good' { It 'passes' { 1 | Should -Be 1 } }`n"
+        Write-File $dir 'tests/powershell/Broken.Tests.ps1' "Describe 'broken' { throw 'cannot set up' }`n"
+        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'TestScripts.ps1')
+        $result.Code | Should -Not -Be 0 -Because $result.Output
+        $result.Output | Should -MatchExactly (Text 'cannot set up')
+    }
+}
+
 Describe 'StressTests.ps1' {
     BeforeAll {
         # A project in a git repo, with a stand-in npx first on the PATH that logs what it was asked to run, or fails.
-        function New-Project([hashtable]$Files = @{}, [hashtable]$OldFiles = @{}, [hashtable]$Commands = @{ test = 'playwright test --project=live-cdn' }) {
-            $dir = New-TempFolder
-            Copy-Item (Join-Path $scripts 'StressTests.ps1') (Join-Path $dir 'PowerShell' 'StressTests.ps1')
+        function New-Project([hashtable]$Files = @{}, [hashtable]$OldFiles = @{}, [hashtable]$Commands = @{ test = 'playwright test --project=live-cdn' }, [string]$Name) {
+            $dir = New-TempFolder -Name $Name
+            Copy-Item -LiteralPath (Join-Path $scripts 'StressTests.ps1') -Destination (Join-Path $dir 'PowerShell' 'StressTests.ps1')
             Write-File $dir 'package.json' (@{ name = 'stress-tests'; private = $true; scripts = $Commands } | ConvertTo-Json)
             $git = {
                 param([string[]]$Arguments, [hashtable]$Environment = @{})
@@ -591,6 +779,13 @@ Describe 'StressTests.ps1' {
         $result.Output | Should -MatchExactly (Text 'Every test passed 10 times under load.')
     }
 
+    It 'runs from a folder named with [ ] in it, which is never read as a wildcard' {
+        # (2026-12-10: Push-Location read the folder's [ ] as a wildcard, found no such folder, and the script stopped)
+        $result = Invoke-Stress (New-Project -Files @{ 'webapp/page.md' = 'new' } -Name 'a [b] c')
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Ran.Count | Should -Be 1
+    }
+
     It 'work not committed yet counts as a change' {
         $project = New-Project
         Write-File $project.Dir 'webapp/new.md' 'not committed'
@@ -641,7 +836,7 @@ Describe 'StressTests.ps1 with Rust tests' {
         # stand-in that logs what it was asked and where, and says a test failed when asked to.
         function New-RustProject([hashtable]$Files = @{}) {
             $dir = New-TempFolder
-            Copy-Item (Join-Path $scripts 'StressTests.ps1') (Join-Path $dir 'PowerShell' 'StressTests.ps1')
+            Copy-Item -LiteralPath (Join-Path $scripts 'StressTests.ps1') -Destination (Join-Path $dir 'PowerShell' 'StressTests.ps1')
             Write-File $dir 'Cargo.toml' "[workspace]`nmembers = [`"app`"]`n"
             $git = {
                 param([string[]]$Arguments, [hashtable]$Environment = @{})
@@ -770,5 +965,16 @@ Describe 'StressTests.ps1 with Rust tests' {
         $result.Code | Should -Not -Be 0
         $result.Output | Should -MatchExactly (Text 'Some Rust tests failed under load.')
         $result.Output | Should -MatchExactly (Text 'app::tests::flaky failed 6 of 6 runs')
+    }
+}
+
+Describe "The tests' own helpers" {
+    It "joins PowerShell's wrapped error lines, so a message is matched whole whatever the terminal's width" {
+        $esc = [char]27
+        $wrapped = "Exception: /tmp/x/Minify.ps1:45`n$esc[36;1mLine |$esc[0m`n     | $esc[31;1mESBUILD_BINARY_PATH is set to`n     | /tmp/scripts-tests-zw7hrW/no-esbuild, which is not a`n     | file.$esc[0m`nnext line`n"
+        $joined = Join-Wrapped $wrapped
+        $joined | Should -MatchExactly (Text 'ESBUILD_BINARY_PATH is set to /tmp/scripts-tests-zw7hrW/no-esbuild, which is not a file.')
+        $joined | Should -MatchExactly "(?m)^next line$"
+        Join-Wrapped "a | b`nc" | Should -BeExactly "a | b`nc"
     }
 }

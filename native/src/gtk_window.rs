@@ -1,8 +1,8 @@
-//! The window on Linux: a GTK window holding the native header and nav (Fabric UI in GTK drawing areas,
+//! The window on Linux: a GTK window holding the native nav, page and bar (Fabric UI in GTK drawing areas,
 //! `fabric_gtk`), with the isolated web views a native page shows over it, on X11 and Wayland alike. A webview can't be a child of a winit window on
 //! Wayland, and gets no keys in one on X11 (the Hybrid Window Spike).
 
-use crate::shell::{FAVORITES_H, HEADER_H, NAV_W, PANEL_W, Shell};
+use crate::shell::{FAVORITES_H, NAV_W, PANEL_W, Shell};
 use crate::ui::{UiMessage, UiSender};
 use fabric_gtk::gtk::{self, glib, prelude::*};
 use std::cell::RefCell;
@@ -35,16 +35,15 @@ thread_local! {
     static DRAIN: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
-/// The areas' places in the window's list of them (`[header, nav, favorites, Tools, page]`).
-const HEADER: usize = 0;
-const NAV: usize = 1;
-const FAVORITES: usize = 2;
-const TOOLS: usize = 3;
-const PAGE: usize = 4;
+/// The areas' places in the window's list of them (`[nav, favorites, Tools, page]`).
+const NAV: usize = 0;
+const FAVORITES: usize = 1;
+const TOOLS: usize = 2;
+const PAGE: usize = 3;
 
 /// Whether area `at` draws again after a frame of area `from` (None: asked from elsewhere): only after a frame with
 /// input (`changed`), never its own. What one area's input changes shows in the others at once: a nav link's new page
-/// and its title in the header (2026-12-08: the header kept the last page's title for seconds, until something else
+/// and its title in the bar (2026-12-08: the header kept the last page's title for seconds, until something else
 /// drew it). Tools and the nav draw again only while shown, which the caller checks.
 fn redraws_after(at: usize, from: Option<usize>, changed: bool) -> bool {
     changed && from != Some(at)
@@ -102,8 +101,8 @@ pub fn run(
     if state.maximized {
         window.maximize();
     }
-    // As the web app: the nav down one side, the Tools drawer down the other, and between them the header, the page
-    // and the favorites bar.
+    // The nav down one side, the Tools drawer down the other, and between them the page over the bar (the favorites,
+    // the page's title and the app's buttons).
     let columns = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
     // Over them all, a drawer that floats over the page rather than docking beside it, as Web UI's undocked drawers
@@ -114,20 +113,13 @@ pub fn run(
         let shell = shell.clone();
         fabric_gtk::FabricArea::new(move |ui| draw(&mut shell.borrow_mut(), ui))
     };
-    let (header, nav, favorites, terminals) = match (
-        area(Shell::header_ui),
-        area(Shell::nav_ui),
-        area(Shell::favorites_ui),
-        area(Shell::panel_ui),
-    ) {
-        (Ok(h), Ok(n), Ok(f), Ok(t)) => (h, n, f, t),
-        (Err(err), ..) | (_, Err(err), ..) | (_, _, Err(err), _) | (.., Err(err)) => {
+    let (nav, favorites, terminals) = match (area(Shell::nav_ui), area(Shell::favorites_ui), area(Shell::panel_ui)) {
+        (Ok(n), Ok(f), Ok(t)) => (n, f, t),
+        (Err(err), ..) | (_, Err(err), _) | (.., Err(err)) => {
             eprintln!("Task Proxy's window can't be drawn: {err}");
             return 1;
         }
     };
-    header.widget().set_size_request(-1, HEADER_H as i32);
-    header.widget().set_vexpand(false);
     favorites.widget().set_size_request(-1, FAVORITES_H as i32);
     favorites.widget().set_vexpand(false);
     nav.widget().set_size_request(NAV_W as i32, -1);
@@ -136,7 +128,6 @@ pub fn run(
     nav.widget().set_visible(true);
     columns.pack_start(nav.widget(), false, false, 0);
     columns.pack_start(&rows, true, true, 0);
-    rows.pack_start(header.widget(), false, false, 0);
 
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.set_hexpand(true);
@@ -149,13 +140,13 @@ pub fn run(
     terminals.widget().set_no_show_all(true);
     columns.pack_start(terminals.widget(), false, false, 0);
     // Shows, hides and moves the nav and the Tools drawer as the shell has them. After a frame that had input in area
-    // `from` (its place in `[header, nav, favorites, Tools, page]`), or a message (None), the drawers shown draw again
+    // `from` (its place in `[nav, favorites, Tools, page]`), or a message (None), the drawers shown draw again
     // (but `from` itself): it may have changed what they show. Not after other frames (an animation's), or two areas
     // would draw each other without end.
     
     let shown_nav = Rc::new(std::cell::Cell::new(true));
     let sync_terminals = Rc::new({
-        let (shell, terminals, nav, header, columns, rows, floating, shown_nav) = (shell.clone(), terminals.clone(), nav.clone(), header.clone(), columns.clone(), rows.clone(), floating.clone(), shown_nav.clone());
+        let (shell, terminals, nav, favorites, columns, rows, floating, shown_nav) = (shell.clone(), terminals.clone(), nav.clone(), favorites.clone(), columns.clone(), rows.clone(), floating.clone(), shown_nav.clone());
         move |from: Option<usize>, changed: bool| {
             let Ok((open, nav_open, nav_right, tools_left, tools_w, nav_docked, tools_docked, nav_want, tools_leaving, nav_leaving)) = shell.try_borrow().map(|shell| {
                 (shell.panel.is_some(), shell.nav_open, shell.nav_right, shell.tools_left, shell.tools_w, shell.nav_docked, shell.tools_docked, shell.nav_w, shell.drawer_leaving(1), shell.drawer_leaving(0))
@@ -207,9 +198,16 @@ pub fn run(
             if nav.widget().is_visible() != (nav_open || nav_leaving) {
                 nav.widget().set_visible(nav_open || nav_leaving);
             }
+            // The title bar along the top or the bottom, as Settings has it
+            let top = shell.try_borrow().map(|s| crate::shell::title_bar_top(&s.app)).unwrap_or(false);
+            let pack = if top { gtk::PackType::Start } else { gtk::PackType::End };
+            if rows.query_child_packing(favorites.widget()).3 != pack {
+                rows.set_child_packing(favorites.widget(), false, false, 0, pack);
+                rows.reorder_child(favorites.widget(), 0);
+            }
             if nav_open != shown_nav.replace(nav_open) {
-                // (Its menu button shows while the nav doesn't)
-                header.redraw();
+                // (The bar's logo shows while the nav doesn't)
+                favorites.redraw();
             }
             // Left to right, as `shell::layout` places them
             let mut order: Vec<&gtk::Widget> = Vec::new();
@@ -278,14 +276,11 @@ pub fn run(
     // Help detached into a borderless window of its own (`Shell::help_window_ui`), while the shell has it so
     let help_window: Rc<RefCell<Option<HelpWindow>>> = Rc::default();
     let sync_views = Rc::new({
-        let (native_page, header, favorites, sync_terminals, shell, help_window) = (native_page.clone(), header.clone(), favorites.clone(), sync_terminals.clone(), shell.clone(), help_window.clone());
+        let (native_page, favorites, sync_terminals, shell, help_window) = (native_page.clone(), favorites.clone(), sync_terminals.clone(), shell.clone(), help_window.clone());
         move |from: Option<usize>, changed: bool| {
             sync_terminals(from, changed);
             if redraws_after(PAGE, from, changed) {
                 native_page.redraw();
-            }
-            if redraws_after(HEADER, from, changed) {
-                header.redraw();
             }
             if redraws_after(FAVORITES, from, changed) {
                 favorites.redraw();
@@ -296,9 +291,8 @@ pub fn run(
     // What the services, the page and the shell ask the window for.
     let drain = {
         let sync_views = sync_views.clone();
-        let (window, header, nav, favorites, saver, app) = (
+        let (window, nav, favorites, saver, app) = (
             window.clone(),
-            header.clone(),
             nav.clone(),
             favorites.clone(),
             saver.clone(),
@@ -322,7 +316,6 @@ pub fn run(
             }
             // (Each drawn when its surface is next ready for a frame, however often asked)
             if redraw {
-                header.redraw();
                 nav.redraw();
                 favorites.redraw();
                 sync_views(None, true);
@@ -331,11 +324,11 @@ pub fn run(
     };
     // Each area's popups (lists, menus, pickers, tooltips, dialogs, toasts) over the whole window, as the web app
     // showed them, not cut off at the area's own edges (the nav's project picker is a wide grid over the page).
-    for area in [&header, &nav, &favorites, &terminals, &native_page] {
+    for area in [&nav, &favorites, &terminals, &native_page] {
         area.show_popups_over(Some(&floating));
     }
-    // Once a frame is done, the Terminals panel shows or hides as the header's button left it.
-    for (at, area) in [&header, &nav, &favorites, &terminals, &native_page].into_iter().enumerate() {
+    // Once a frame is done, the Terminals panel shows or hides as the bar's button left it.
+    for (at, area) in [&nav, &favorites, &terminals, &native_page].into_iter().enumerate() {
         let (sync_views, sync_sites, this, page, shell) = (sync_views.clone(), sync_sites.clone(), area.downgrade(), native_page.downgrade(), shell.clone());
         area.on_output(move |_| {
             let changed = this.upgrade().is_some_and(|a| a.last_frame_had_input());
@@ -357,7 +350,7 @@ pub fn run(
     }
     DRAIN.with(|slot| *slot.borrow_mut() = Some(Box::new(drain)));
     // This computer is in use while its window has input, for the screen saver where the system can't say
-    for area in [&header, &nav, &favorites, &terminals, &native_page] {
+    for area in [&nav, &favorites, &terminals, &native_page] {
         area.widget().connect_event(|_, event| {
             use gtk::gdk::EventType as E;
             if matches!(event.event_type(), E::KeyPress | E::ButtonPress | E::Scroll | E::MotionNotify | E::TouchBegin) {
@@ -515,35 +508,14 @@ fn sync_help(shell: &Rc<RefCell<Shell>>, slot: &Rc<RefCell<Option<HelpWindow>>>,
             let watching = Rc::new(std::cell::Cell::new(false));
             let main = page.widget().toplevel().and_then(|w| w.downcast::<gtk::Window>().ok());
             window.connect_configure_event({
-                let shell = shell.clone();
+                let (shell, watching, main) = (shell.clone(), watching.clone(), main.clone());
                 move |window, _| {
                     let (w, h) = window.size();
                     if let Ok(mut shell) = shell.try_borrow_mut() {
                         shell.help_window_size = fabric_ui::vec2(w as f32, h as f32);
                     }
                     if !watching.get() && !on_wayland() && let Some(main) = main.clone() {
-                        watching.set(true);
-                        let (shell, watching, window) = (shell.clone(), watching.clone(), window.clone());
-                        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-                            let Some((_, _, held)) = pointer_now() else {
-                                watching.set(false);
-                                return glib::ControlFlow::Break;
-                            };
-                            if held {
-                                return glib::ControlFlow::Continue;
-                            }
-                            watching.set(false);
-                            let ((hx, hy), (hw, hh)) = (window.position(), window.size());
-                            let ((mx, my), (mw, mh)) = (main.position(), main.size());
-                            let rect = |x: i32, y: i32, w: i32, h: i32| fabric_ui::Rect::from_min_size(fabric_ui::vec2(x as f32, y as f32), fabric_ui::vec2(w as f32, h as f32));
-                            if Shell::help_dropped_on(rect(hx, hy, hw, hh), rect(mx, my, mw, mh))
-                                && let Ok(mut shell) = shell.try_borrow_mut()
-                            {
-                                shell.attach_help_at(fabric_ui::vec2((hx - mx) as f32, (hy - my) as f32));
-                                main.queue_draw();
-                            }
-                            glib::ControlFlow::Break
-                        });
+                        follow_help(&shell, window, main, &watching, None);
                     }
                     false
                 }
@@ -567,15 +539,16 @@ fn sync_help(shell: &Rc<RefCell<Shell>>, slot: &Rc<RefCell<Option<HelpWindow>>>,
                     }
                 }
             });
-            // Dragged out of the app's window: opened under the pointer, held where the panel was, and the drag
-            // carried on by the system
+            // Dragged out of the app's window: opened under the pointer, held where the panel was, and carried along
+            // until it's let go. Carried here, not by the system: the window manager takes a window on only once it's
+            // mapped, after the ask to carry it would come, and the window stayed where it opened (X11, 2026-12-10)
             let drag = shell.try_borrow_mut().ok().and_then(|mut s| s.help_drag_out.take()).zip(pointer_now());
             if let Some((g, (x, y, _))) = drag {
                 window.move_(x - g.x.round() as i32, y - g.y.round() as i32);
             }
             window.show_all();
-            if let Some((_, (x, y, true))) = drag {
-                window.begin_move_drag(1, x, y, gtk::current_event_time());
+            if let (Some((g, (_, _, true))), Some(main)) = (drag, main) {
+                follow_help(shell, &window, main, &watching, Some(g));
             }
             *open = Some(HelpWindow { window, area });
         }
@@ -594,14 +567,56 @@ fn sync_help(shell: &Rc<RefCell<Shell>>, slot: &Rc<RefCell<Option<HelpWindow>>>,
     }
 }
 
+/// Follows help's window until the pointer's first button is let go (`carry`: moved along with the pointer, held there
+/// from its corner; None: moved by the system, from a press on its header), then puts help back in the page if it was
+/// let go over the app's window `main`. Only one follows at a time (`watching`).
+fn follow_help(shell: &Rc<RefCell<Shell>>, window: &gtk::Window, main: gtk::Window, watching: &Rc<std::cell::Cell<bool>>, carry: Option<fabric_ui::Vec2>) {
+    watching.set(true);
+    let (shell, watching, window) = (shell.clone(), watching.clone(), window.clone());
+    // (Carried, as often as frames are drawn, so it keeps up with the pointer)
+    let every = std::time::Duration::from_millis(if carry.is_some() { 16 } else { 100 });
+    glib::timeout_add_local(every, move || {
+        let pointer = pointer_now();
+        let at = match carry.map(|g| crate::shell::help_carry(pointer, g)) {
+            Some(crate::shell::HelpCarry::MoveTo(x, y)) => {
+                window.move_(x, y);
+                return glib::ControlFlow::Continue;
+            }
+            Some(crate::shell::HelpCarry::LetGo(x, y)) => {
+                window.move_(x, y);
+                Some((x, y))
+            }
+            Some(crate::shell::HelpCarry::Lost) => None,
+            None => match pointer {
+                Some((_, _, true)) => return glib::ControlFlow::Continue,
+                Some(_) => Some(window.position()),
+                None => None,
+            },
+        };
+        watching.set(false);
+        // (From the app window's inside, where the page's points start, not the system's frame round it)
+        let inside = main.window().map(|w| w.origin()).map(|(_, x, y)| (x, y));
+        if let (Some((hx, hy)), Some((mx, my))) = (at, inside) {
+            let ((hw, hh), (mw, mh)) = (window.size(), main.size());
+            let rect = |x: i32, y: i32, w: i32, h: i32| fabric_ui::Rect::from_min_size(fabric_ui::vec2(x as f32, y as f32), fabric_ui::vec2(w as f32, h as f32));
+            if let Some(place) = Shell::help_drop_place(rect(hx, hy, hw, hh), rect(mx, my, mw, mh))
+                && let Ok(mut shell) = shell.try_borrow_mut()
+            {
+                shell.attach_help_at(place);
+                main.queue_draw();
+            }
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 /// Makes, places, shows and hides the isolated web views as the native page asked this frame (in `layer`, over the
 /// page), and runs what was asked of them.
 #[cfg(feature = "web-view")]
 fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebContext>>, layer: &gtk::Fixed, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, frame: &crate::shell::SiteFrame) {
     let mut hosted = hosted.borrow_mut();
-    for key in hosted.stale(&frame.requests, 600) {
-        let _ = key;
-    }
+    // (Those not asked for a while are closed)
+    let _ = hosted.stale(&frame.requests, 600);
     let data_dir = app.data_dir().unwrap_or_default();
     for request in &frame.requests {
         // A view showing something else is made again
@@ -644,16 +659,16 @@ fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebCo
 mod tests {
     use super::*;
 
-    /// A frame with input in one area draws every other again, the header included (a nav link's page title), and
+    /// A frame with input in one area draws every other again, the bar included (a nav link's page title), and
     /// never itself; a frame without input (an animation's) draws none, so areas never draw each other for ever.
     #[test]
     fn a_frame_with_input_draws_the_other_areas_again() {
-        for at in [HEADER, FAVORITES, PAGE] {
+        for at in [FAVORITES, PAGE] {
             assert!(redraws_after(at, Some(NAV), true), "{at} after the nav's input");
             assert!(!redraws_after(at, Some(NAV), false), "{at} after the nav's animation");
             assert!(!redraws_after(at, Some(at), true), "{at} after its own");
         }
-        assert!(redraws_after(HEADER, None, true));
+        assert!(redraws_after(FAVORITES, None, true));
     }
 
     /// Only the first close asked for closes (saving); one asked again while it saves is let wait.

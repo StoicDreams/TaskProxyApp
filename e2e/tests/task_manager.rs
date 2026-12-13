@@ -53,7 +53,8 @@ async fn stopping_with_children_ends_the_whole_tree_and_never_this_process() {
 #[tokio::test]
 async fn force_close_ends_a_process_that_ignores_being_asked() {
     this_computer();
-    let mut child = Command::new("sh").args(["-c", "trap '' TERM; echo ready; while true; do sleep 1; done"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    // (Its loop ends by itself after two minutes, so a test failing before it's closed leaves nothing running for good)
+    let mut child = Command::new("sh").args(["-c", "trap '' TERM; echo ready; i=0; while [ $i -lt 120 ]; do sleep 1; i=$((i + 1)); done"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
     let chunks = read_on_a_thread(Box::new(child.stdout.take().unwrap()));
     text_until(&chunks, |text| text.contains("ready"));
     let pid = child.id();

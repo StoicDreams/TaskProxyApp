@@ -4,7 +4,7 @@ Param (
     [Switch]$minor
 )
 
-$sharedFunctionsPath = Join-Path -Path $PSScriptRoot -ChildPath “SharedMethods.ps1"
+$sharedFunctionsPath = Join-Path -Path $PSScriptRoot -ChildPath "SharedMethods.ps1"
 
 . $sharedFunctionsPath
 

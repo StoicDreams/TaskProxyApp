@@ -230,6 +230,74 @@ mod tests {
         harness.step();
     }
 
+    /// The top-level arguments of a call whose text starts just after its `(`, up to its `)`.
+    fn call_args(text: &str) -> Vec<String> {
+        let (mut args, mut at, mut depth, mut quoted, mut escaped) = (Vec::new(), String::new(), 0i32, false, false);
+        for c in text.chars() {
+            if quoted {
+                at.push(c);
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => quoted = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                '"' => quoted = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => break,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    args.push(std::mem::take(&mut at));
+                    continue;
+                }
+                _ => {}
+            }
+            at.push(c);
+        }
+        args.push(at);
+        args
+    }
+
+    /// Every icon the app's screens name in their code is one Web UI has: a name it hasn't (`arrow-left`, which it
+    /// calls `arrow|rotate:180`) drew its not-found diamond, as the web view's Back and Forward did, 2026-12-11.
+    #[test]
+    fn every_icon_named_in_the_screens_is_one_web_ui_has() {
+        // (Each call naming an icon, and which of its arguments is the icon)
+        const CALLS: &[(&str, usize)] = &[("icons::button(", 1), ("icons::button_tip(", 1), ("icons::paint(", 1), ("Action::icon(", 1), ("widgets::icon_button(", 1), ("widgets::icon_only_button(", 1), ("widgets::nav_link(", 1), ("widgets::nav_group(", 1)];
+        let mut files = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        let (mut missing, mut checked) = (Vec::new(), 0);
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // (Tests draw stand-ins they put themselves)
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap_or_default();
+            for (call, arg) in CALLS {
+                for (at, _) in code.match_indices(call) {
+                    // (An icon worked out by a call, its literals that call's arguments, is that call's to check)
+                    let Some(given) = call_args(&code[at + call.len()..]).into_iter().nth(*arg).filter(|a| !a.contains('(')) else { continue };
+                    for spec in given.split('"').skip(1).step_by(2) {
+                        let name = IconSpec::parse(spec).name;
+                        checked += 1;
+                        if !taskproxy::services::web_icons::is_bundled(&name) {
+                            missing.push(format!("{}: {spec}", path.file_name().unwrap().to_string_lossy()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} icons were found in the screens' code");
+        assert!(missing.is_empty(), "icons Web UI hasn't: {missing:#?}");
+    }
+
     /// A screen's wake is held only while its screen is: a remote browser's screens come and go, and each one's
     /// stayed in the store for good.
     #[test]

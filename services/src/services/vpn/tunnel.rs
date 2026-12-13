@@ -564,7 +564,12 @@ pub async fn forward(tunnel: Tunnel, local: u16, host: String, port: u16) -> Res
                     continue;
                 }
             };
-            let Ok((socket, _)) = accepted else { continue };
+            let Ok((socket, _)) = accepted else {
+                // (No more connections can be taken for now, such as with no file left to open: asked again after
+                // a pause, not at once for as long as it lasts)
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
             let (tunnel, host) = (tunnel.clone(), host.clone());
             tokio::spawn(async move {
                 let _ = socket.set_nodelay(true);

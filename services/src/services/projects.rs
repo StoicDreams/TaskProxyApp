@@ -1,14 +1,19 @@
 use crate::prelude::*;
-use std::sync::LazyLock;
 
 const NAVIGATION_FILE: &str = "Navigation.json";
 const VARIABLES_FILE: &str = "Variables.json";
 const EMPTY_LIST: &str = "[]";
 
-/// What the shared project files contained when last loaded or written, per project.
-/// These files are committed with the project, so they can change on disk at any time.
-static FILE_BASELINES: LazyLock<Mutex<HashMap<String, FileBaselines>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// What the shared project files contained when last loaded or written, per project: one of the app's states, so two
+/// apps (or two tests' apps) never take each other's for their own. These files are committed with the project, so
+/// they can change on disk at any time.
+#[derive(Clone, Default)]
+pub(crate) struct ProjectFileBaselines(Arc<Mutex<HashMap<String, FileBaselines>>>);
+
+/// The app's baselines of its projects' shared files.
+fn baselines_of(app: &AppCtx) -> ProjectFileBaselines {
+    app.state::<ProjectFileBaselines>().clone()
+}
 
 #[derive(Clone)]
 struct FileBaselines {
@@ -84,6 +89,7 @@ fn save_list_file<T: DeserializeOwned + Serialize>(
 }
 
 fn save_project_files(
+    baselines: &ProjectFileBaselines,
     id: &str,
     root: &Path,
     navigation: String,
@@ -92,7 +98,8 @@ fn save_project_files(
     let data_root = root.join(".taskproxy");
     let nav_file = data_root.join(NAVIGATION_FILE);
     let var_file = data_root.join(VARIABLES_FILE);
-    let mut baselines = FILE_BASELINES
+    let mut baselines = baselines
+        .0
         .lock()
         .map_err(|err| format!("File baseline failure: {}", err))?;
     let baseline = baselines.entry(id.to_string()).or_insert_with(|| {
@@ -114,11 +121,11 @@ fn save_project_files(
 }
 
 /// Read the shared project files and record them as the new baseline.
-fn load_project_files(id: &str, root: &Path) -> (Vec<ProjectNavItem>, Vec<String>) {
+fn load_project_files(baselines: &ProjectFileBaselines, id: &str, root: &Path) -> (Vec<ProjectNavItem>, Vec<String>) {
     let data_root = root.join(".taskproxy");
     let (_, navigation) = read_list_file::<ProjectNavItem>(&data_root.join(NAVIGATION_FILE));
     let (_, variables) = read_list_file::<String>(&data_root.join(VARIABLES_FILE));
-    if let Ok(mut baselines) = FILE_BASELINES.lock() {
+    if let Ok(mut baselines) = baselines.0.lock() {
         baselines.insert(
             id.to_string(),
             FileBaselines {
@@ -130,11 +137,11 @@ fn load_project_files(id: &str, root: &Path) -> (Vec<ProjectNavItem>, Vec<String
     (navigation, variables)
 }
 
-fn reload_files_from_disk(mut data: ProjectData) -> ProjectData {
+fn reload_files_from_disk(baselines: &ProjectFileBaselines, mut data: ProjectData) -> ProjectData {
     let data_root = PathBuf::from(&data.path).join(".taskproxy");
     let memory_nav = to_json(&data.navigation).unwrap_or_default();
     let memory_vars = to_json(&data.variables).unwrap_or_default();
-    let Ok(mut baselines) = FILE_BASELINES.lock() else {
+    let Ok(mut baselines) = baselines.0.lock() else {
         return data;
     };
     let Some(baseline) = baselines.get_mut(&data.id) else {
@@ -186,8 +193,9 @@ pub(crate) async fn get_project_data(
     let (navigation, variables, docs) = {
         let id = project_hash.clone();
         let path = project.path.clone();
+        let baselines = baselines_of(&app_handle);
         task::spawn_blocking(move || {
-            let (navigation, variables) = load_project_files(&id, Path::new(&path));
+            let (navigation, variables) = load_project_files(&baselines, &id, Path::new(&path));
             (navigation, variables, get_project_docs(&path))
         })
         .await
@@ -203,6 +211,10 @@ pub(crate) async fn get_project_data(
     {
         data.current_page = current_page;
     }
+    // Its saved values read, and the project left saved, in turn with every other save of either: a change a screen
+    // sent for a project not open is written to its saved values in its turn (`shared_data::apply_project_patch`), so
+    // it lands before this read or once the project left is saved, never between to be written over.
+    let turns = crate::appdata::project_save_turns(&app_handle, &[&project_hash, &current_project.id]).await;
     // A file that couldn't be read leaves the open project as it was: carrying on with blank values would let the
     // next save write over them. One that can't be parsed is moved aside, so blank values lose nothing.
     let values_file = format!("{}.enc", project_hash);
@@ -233,9 +245,17 @@ pub(crate) async fn get_project_data(
     if !leaving.id.is_empty() {
         // The project closed, so its language servers stop.
         if leaving.path != data.path {
-            crate::services::lsp::stop_others(&data.path);
+            crate::services::lsp::stop_others(&app_handle, &data.path);
         }
-        _ = persist_project_data(leaving, &app_handle).await;
+        // (After every save of it begun before: an older copy landing after this one would put older values back.
+        // Its turn is held already, unless another project was opened meanwhile)
+        if leaving.id == current_project.id {
+            _ = persist_project_data(leaving, &app_handle).await;
+        } else {
+            drop(turns);
+            let id = leaving.id.clone();
+            _ = crate::appdata::in_project_save_order(&app_handle, &id, persist_project_data(leaving, &app_handle)).await;
+        }
     }
     Ok(data)
 }
@@ -284,13 +304,18 @@ const GET_FILE_CONTEXT: &str = "Get Project File";
 pub(crate) const TEXT_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const SAVE_FILE_CONTEXT: &str = "Save Project File Failed";
 
-/// An existing file inside the project, from a path relative to its root.
+/// An existing file inside the project, from a path relative to its root, never one of git's own: `.git/config` can
+/// hold a remote's address with its password or token in it, and these files reach the file server and browsers.
 pub(crate) fn project_file_path(root: &Path, file_path: &str) -> Result<PathBuf, String> {
-    let file = root.join(safe_relative_path(file_path)?);
+    let relative = safe_relative_path(file_path)?;
+    let file = root.join(&relative);
     if !file.is_file() {
         return Err(String::from("File not found"));
     }
     ensure_inside_root(root, &file)?;
+    if targets_git_dir(&relative) || crate::common::reaches_git_dir(root, &file) {
+        return Err(String::from("Files inside .git aren't read here."));
+    }
     Ok(file)
 }
 
@@ -312,7 +337,9 @@ pub(crate) fn read_project_file(root: &Path, file_path: &str) -> Result<String, 
     fs::read_to_string(file).map_err(|err| format!("Failed to load file: {}", err))
 }
 
-fn write_project_file(root: &Path, file_path: &str, contents: &str) -> Result<(), String> {
+/// Writes a project file as `save_project_file` does, unless it changed since it was read (`base`, `whole_files`).
+/// The file's new hash.
+fn write_project_file(root: &Path, file_path: &str, contents: &str, base: &super::whole_files::Base) -> Result<String, String> {
     let error = |err: String| format!("{}: {}", SAVE_FILE_CONTEXT, err);
     let relative = safe_relative_path(file_path).map_err(error)?;
     if targets_git_dir(&relative) {
@@ -321,7 +348,7 @@ fn write_project_file(root: &Path, file_path: &str, contents: &str) -> Result<()
     if relative.extension().is_none() {
         return Err(error(String::from("File path is missing a file extension")));
     }
-    let file = root.join(relative);
+    let file = root.join(&relative);
     ensure_inside_root(root, &file).map_err(error)?;
     if crate::common::reaches_git_dir(root, &file) {
         return Err(error(String::from("Cannot write inside a .git folder.")));
@@ -330,20 +357,28 @@ fn write_project_file(root: &Path, file_path: &str, contents: &str) -> Result<()
     if !contents.ends_with('\n') {
         contents.push('\n');
     }
-    // A crash during a plain write would leave the file cut short.
-    write_atomic(&file, contents.as_bytes()).map_err(|err| error(err.to_string()))
+    // (Written whole, so a crash can't leave it cut short; a refusal as it changed since it was read is said as it is,
+    // for the screen to tell it from other failures)
+    super::whole_files::save_bytes(root, &relative.to_string_lossy(), contents.as_bytes(), base)
+        .map_err(|err| if super::whole_files::is_conflict(&err) { err } else { error(err) })
 }
 
+/// Saves a file of the open project the person edited, unless it changed since it was read (`base`: the hash of the
+/// text read, or `whole_files::NO_FILE` for a new file), as by a pull or another screen, unless `force`. A save sent
+/// without it wrote over the file as it was then. `{note, hash}`: what to say, and the file's new hash.
 pub(crate) async fn save_project_file(
     state: &CurrentProject,
     file_path: String,
     contents: String,
-) -> Result<String, String> {
+    base: String,
+    force: bool,
+) -> Result<serde_json::Value, String> {
     let root = current_project_path(&state, SAVE_FILE_CONTEXT)?;
+    let base = super::whole_files::Base::new(base, force);
     let result =
-        task::spawn_blocking(move || write_project_file(&root, &file_path, &contents)).await;
-    result.map_err(|err| format!("{}", err))??;
-    Ok(String::from("File saved"))
+        task::spawn_blocking(move || write_project_file(&root, &file_path, &contents, &base)).await;
+    let hash = result.map_err(|err| format!("{}", err))??;
+    Ok(serde_json::json!({ "note": "File saved", "hash": hash }))
 }
 
 /// Create or load a project from the given path.
@@ -492,15 +527,21 @@ pub(crate) async fn save_project_data(
     data: ProjectData,
     app_handle: AppCtx,
 ) -> Result<String, String> {
-    if let Some(state) = app_handle.try_state::<CurrentProject>()
-        && let Ok(mut project_state) = state.lock()
-    {
-        // A save for a project that is no longer current must not replace the current one.
-        if project_state.id == data.id {
-            *project_state = data.clone();
+    // (Kept and written in turn with every other save of the project's data: one begun before, landing after this one,
+    // would put older values back on disk)
+    let id = data.id.clone();
+    crate::appdata::in_project_save_order(&app_handle, &id, async {
+        if let Some(state) = app_handle.try_state::<CurrentProject>()
+            && let Ok(mut project_state) = state.lock()
+        {
+            // A save for a project that is no longer current must not replace the current one.
+            if project_state.id == data.id {
+                *project_state = data.clone();
+            }
         }
-    }
-    persist_project_data(data, &app_handle).await
+        persist_project_data(data, &app_handle).await
+    })
+    .await
 }
 
 /// Write project data to disk without changing the in-memory project.
@@ -521,8 +562,9 @@ pub(crate) async fn persist_project_data(
     let root = PathBuf::from(&data.path);
     let navigation = to_json(&data.navigation)?;
     let variables = to_json(&data.variables)?;
+    let baselines = baselines_of(app_handle);
     let file_result =
-        task::spawn_blocking(move || save_project_files(&id, &root, navigation, variables))
+        task::spawn_blocking(move || save_project_files(&baselines, &id, &root, navigation, variables))
             .await
             .map_err(|err| format!("{}", err))?;
     if let Err(err) = file_result {
@@ -561,6 +603,10 @@ pub(crate) async fn clear_current_project(
     app_handle: AppCtx,
     state: &CurrentProject,
 ) -> Result<String, String> {
+    // (In its turn from before it's let go until it's saved, as `get_project_data` saves a project left: a change sent
+    // for it meanwhile is written to its saved values after, not before to be written over)
+    let open = state.lock().map(|project| project.id.clone()).unwrap_or_default();
+    let turns = crate::appdata::project_save_turns(&app_handle, &[&open]).await;
     let current = {
         let mut project_state = state
             .lock()
@@ -568,15 +614,23 @@ pub(crate) async fn clear_current_project(
         std::mem::replace(&mut *project_state, ProjectData::new())
     };
     if !current.id.is_empty() {
-        crate::services::lsp::stop_others("");
-        _ = persist_project_data(current, &app_handle).await;
+        crate::services::lsp::stop_others(&app_handle, "");
+        if current.id == open {
+            _ = persist_project_data(current, &app_handle).await;
+        } else {
+            drop(turns);
+            let id = current.id.clone();
+            _ = crate::appdata::in_project_save_order(&app_handle, &id, persist_project_data(current, &app_handle)).await;
+        }
     }
     Ok(String::from("Project closed"))
 }
 
 /// Pick up changes to shared project files, such as those made by a git pull.
 /// Files with unsaved edits in memory are left alone.
-pub(crate) async fn reload_project_files(state: &CurrentProject) -> Result<ProjectData, String> {
+pub(crate) async fn reload_project_files(app: &AppCtx) -> Result<ProjectData, String> {
+    let state = app.state::<CurrentProject>();
+    let baselines = baselines_of(app);
     let data = {
         let project_state = state
             .lock()
@@ -587,7 +641,7 @@ pub(crate) async fn reload_project_files(state: &CurrentProject) -> Result<Proje
         return Ok(data);
     }
     let before = (to_json(&data.navigation)?, to_json(&data.variables)?);
-    let mut reloaded = task::spawn_blocking(move || reload_files_from_disk(data))
+    let mut reloaded = task::spawn_blocking(move || reload_files_from_disk(&baselines, data))
         .await
         .map_err(|err| format!("{}", err))?;
     let mut project_state = state
@@ -812,6 +866,89 @@ fn format_option_display(rel_path: &Path, rel_str: &str, format: &str) -> String
 mod tests {
     use super::*;
 
+    /// A project's data with `value` as its `region`, by id and folder.
+    fn project_with(id: &str, path: &str, value: &str) -> ProjectData {
+        let mut data = ProjectData::new();
+        data.id = id.into();
+        data.path = path.into();
+        data.data.insert(String::from("region"), serde_json::json!(value));
+        data
+    }
+
+    /// The `region` saved for project `id`.
+    async fn saved_region(app: &AppCtx, id: &str) -> Value {
+        let bytes = get_data_from_local_storage(app, &format!("{id}.enc")).await.unwrap();
+        serde_json::from_slice::<HashMap<String, Value>>(&bytes).unwrap()["region"].clone()
+    }
+
+    /// A save of project `id` begun before, writing `old` once let go.
+    fn older_save(app: &AppCtx, id: &str, path: &str) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let (app, old) = (app.clone(), project_with(id, path, "old"));
+        async move {
+            persist_project_data(old, &app).await.unwrap();
+        }
+    }
+
+    /// Each save of a project's data (the window's save, closing the project, and leaving it for another) waits for a
+    /// save of it begun before and still writing, so the newer values are what's left on disk: written at once, the
+    /// older save landed after and put the older values back.
+    #[tokio::test]
+    async fn every_save_of_a_projects_data_lands_after_an_older_one() {
+        use crate::appdata::tests::lands_after_an_older_save;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = |id: &str| -> &'static str { Box::leak(format!("{id}.enc").into_boxed_str()) };
+        // The window's save
+        let save = {
+            let app = app.clone();
+            let new = project_with("save-order-1", &root, "new");
+            async move { save_project_data(new, app).await.unwrap() }
+        };
+        lands_after_an_older_save(&app, file("save-order-1"), older_save(&app, "save-order-1", &root), save).await;
+        assert_eq!(saved_region(&app, "save-order-1").await, "new");
+        // Closing the project
+        *app.state::<CurrentProject>().lock().unwrap() = project_with("save-order-2", &root, "new");
+        let close = {
+            let app = app.clone();
+            async move { clear_current_project(app.clone(), app.state()).await.unwrap() }
+        };
+        lands_after_an_older_save(&app, file("save-order-2"), older_save(&app, "save-order-2", &root), close).await;
+        assert_eq!(saved_region(&app, "save-order-2").await, "new");
+        // Leaving it for another project
+        *app.state::<CurrentProject>().lock().unwrap() = project_with("save-order-3", &root, "new");
+        let other = dir.path().join("other").to_string_lossy().replace('\\', "/");
+        std::fs::create_dir_all(&other).unwrap();
+        let open_other = {
+            let app = app.clone();
+            async move { get_project_data(app.clone(), app.state(), Project::new("Other", &other)).await.unwrap() }
+        };
+        lands_after_an_older_save(&app, file("save-order-3"), older_save(&app, "save-order-3", &root), open_other).await;
+        assert_eq!(saved_region(&app, "save-order-3").await, "new");
+    }
+
+    /// Two apps keep their own baselines of a project's shared files: one app's save of a project never becomes what
+    /// another app with the same project takes as unchanged on disk (they were kept for the whole process, by the
+    /// project's id, so the second app wrote over a file changed since it read it).
+    #[test]
+    fn two_apps_keep_their_own_baselines_of_a_projects_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (ProjectFileBaselines::default(), ProjectFileBaselines::default());
+        let data_root = dir.path().join(".taskproxy");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::write(data_root.join(VARIABLES_FILE), r#"["start|text|"]"#).unwrap();
+        // Both apps open the project, then the first saves a change
+        load_project_files(&one, "shared-id", dir.path());
+        load_project_files(&two, "shared-id", dir.path());
+        let first = to_json(&vec!["first|text|".to_string()]).unwrap();
+        save_project_files(&one, "shared-id", dir.path(), EMPTY_LIST.to_string(), first.clone()).unwrap();
+        // The second, still at the start, is refused rather than writing over the first's change
+        let second = to_json(&vec!["second|text|".to_string()]).unwrap();
+        assert!(save_project_files(&two, "shared-id", dir.path(), EMPTY_LIST.to_string(), second).is_err());
+        assert_eq!(fs::read_to_string(data_root.join(VARIABLES_FILE)).unwrap(), first);
+    }
+
     /// A path written with backslashes is the same project, under the same id, as with slashes.
     #[test]
     fn a_projects_id_is_the_same_for_either_slash() {
@@ -875,6 +1012,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let variables = to_json(&vec!["a|text|".to_string()]).unwrap();
         save_project_files(
+            &ProjectFileBaselines::default(),
             "new-project",
             dir.path(),
             EMPTY_LIST.to_string(),
@@ -893,6 +1031,7 @@ mod tests {
     fn untouched_project_gets_no_taskproxy_folder() {
         let dir = tempfile::tempdir().unwrap();
         save_project_files(
+            &ProjectFileBaselines::default(),
             "untouched",
             dir.path(),
             EMPTY_LIST.to_string(),
@@ -904,14 +1043,16 @@ mod tests {
 
     #[test]
     fn conflicted_file_is_left_untouched_and_reports_an_error() {
+        let baselines = ProjectFileBaselines::default();
         let dir = tempfile::tempdir().unwrap();
         let data_root = dir.path().join(".taskproxy");
         fs::create_dir_all(&data_root).unwrap();
         let conflicted = "<<<<<<< HEAD\n[]\n=======\n[]\n>>>>>>> other\n";
         fs::write(data_root.join(VARIABLES_FILE), conflicted).unwrap();
-        let (_, variables) = load_project_files("conflicted", dir.path());
+        let (_, variables) = load_project_files(&baselines, "conflicted", dir.path());
         assert!(variables.is_empty());
         save_project_files(
+            &baselines,
             "conflicted",
             dir.path(),
             EMPTY_LIST.to_string(),
@@ -920,7 +1061,7 @@ mod tests {
         .unwrap();
         let edited = to_json(&vec!["a|text|".to_string()]).unwrap();
         assert!(
-            save_project_files("conflicted", dir.path(), EMPTY_LIST.to_string(), edited).is_err()
+            save_project_files(&baselines, "conflicted", dir.path(), EMPTY_LIST.to_string(), edited).is_err()
         );
         assert_eq!(
             fs::read_to_string(data_root.join(VARIABLES_FILE)).unwrap(),
@@ -930,22 +1071,23 @@ mod tests {
 
     #[test]
     fn reload_picks_up_pulled_changes_but_keeps_unsaved_edits() {
+        let baselines = ProjectFileBaselines::default();
         let dir = tempfile::tempdir().unwrap();
         let data_root = dir.path().join(".taskproxy");
         fs::create_dir_all(&data_root).unwrap();
         fs::write(data_root.join(VARIABLES_FILE), r#"["a|text|"]"#).unwrap();
-        let (_, variables) = load_project_files("reload", dir.path());
+        let (_, variables) = load_project_files(&baselines, "reload", dir.path());
         let mut data = ProjectData::new();
         data.id = "reload".to_string();
         data.path = dir.path().to_string_lossy().into_owned();
         data.variables = variables;
         fs::write(data_root.join(VARIABLES_FILE), r#"["pulled|text|"]"#).unwrap();
-        let reloaded = reload_files_from_disk(data.clone());
+        let reloaded = reload_files_from_disk(&baselines, data.clone());
         assert_eq!(reloaded.variables, ["pulled|text|"]);
         let mut edited = reloaded;
         edited.variables = vec!["edit|text|".to_string()];
         fs::write(data_root.join(VARIABLES_FILE), r#"["again|text|"]"#).unwrap();
-        assert_eq!(reload_files_from_disk(edited).variables, ["edit|text|"]);
+        assert_eq!(reload_files_from_disk(&baselines, edited).variables, ["edit|text|"]);
     }
 
     #[test]
@@ -1006,7 +1148,7 @@ mod tests {
         fs::write(dir.path().join("secret.md"), "x").unwrap();
         for path in ["../secret.md", "/etc/passwd", "a/../../secret.md", ""] {
             assert!(read_project_file(&root, path).is_err(), "{}", path);
-            assert!(write_project_file(&root, path, "x").is_err(), "{}", path);
+            assert!(write_project_file(&root, path, "x", &super::super::whole_files::Base::unchecked()).is_err(), "{}", path);
         }
     }
 
@@ -1020,8 +1162,30 @@ mod tests {
         fs::write(dir.path().join("outside/secret.md"), "x").unwrap();
         std::os::unix::fs::symlink(dir.path().join("outside"), root.join("link")).unwrap();
         assert!(read_project_file(&root, "link/secret.md").is_err());
-        assert!(write_project_file(&root, "link/new.md", "x").is_err());
+        assert!(write_project_file(&root, "link/new.md", "x", &super::super::whole_files::Base::unchecked()).is_err());
         assert!(!dir.path().join("outside/new.md").exists());
+    }
+
+    /// Git's own files are never read for the window, browsers or the file server, by their path or through a link to
+    /// `.git` (its config can hold a remote's password or token).
+    #[test]
+    fn gits_own_files_are_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git/config"), "[remote \"origin\"]\n").unwrap();
+        fs::write(dir.path().join("README.md"), "x").unwrap();
+        for path in [".git/config", ".GIT/config", "./.git/config"] {
+            let err = read_project_file(dir.path(), path).unwrap_err();
+            assert!(err.contains(".git") || err.contains("File not found"), "{path}: {err}");
+            assert!(project_file_path(dir.path(), path).is_err(), "{path}");
+        }
+        assert!(project_file_path(dir.path(), ".git/config").unwrap_err().contains(".git"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".git", dir.path().join("g")).unwrap();
+            assert!(project_file_path(dir.path(), "g/config").unwrap_err().contains(".git"));
+        }
+        assert_eq!(read_project_file(dir.path(), "README.md").unwrap(), "x");
     }
 
     #[cfg(unix)]
@@ -1030,31 +1194,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".git")).unwrap();
         std::os::unix::fs::symlink(".git", dir.path().join("g")).unwrap();
-        assert!(write_project_file(dir.path(), "g/config.worktree", "[core]").is_err());
+        assert!(write_project_file(dir.path(), "g/config.worktree", "[core]", &super::super::whole_files::Base::unchecked()).is_err());
         assert!(!dir.path().join(".git/config.worktree").exists());
-        write_project_file(dir.path(), "kept.md", "fine").unwrap();
+        write_project_file(dir.path(), "kept.md", "fine", &super::super::whole_files::Base::unchecked()).unwrap();
     }
 
     #[test]
     fn saving_creates_folders_and_ends_with_a_newline() {
         let dir = tempfile::tempdir().unwrap();
-        write_project_file(dir.path(), ".taskproxy/pages/new.md", "# New").unwrap();
+        write_project_file(dir.path(), ".taskproxy/pages/new.md", "# New", &super::super::whole_files::Base::unchecked()).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join(".taskproxy/pages/new.md")).unwrap(),
             "# New\n"
         );
-        write_project_file(dir.path(), "kept.md", "line\n").unwrap();
+        write_project_file(dir.path(), "kept.md", "line\n", &super::super::whole_files::Base::unchecked()).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("kept.md")).unwrap(),
             "line\n"
         );
     }
 
+    /// A file the person edited is saved only over the file as it was read: changed since (a pull, another screen) the
+    /// save is refused and the newer file kept; a new file never goes over one made meanwhile; a save without the
+    /// hash it was read with is refused (one without it wrote over the file as it was then).
+    #[tokio::test]
+    async fn a_project_file_is_saved_only_over_the_file_as_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join(".taskproxy/scripts")).unwrap();
+        app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().into_owned();
+        let save = |args: serde_json::Value| {
+            let app = app.clone();
+            async move { crate::commands::from_window(&app, "taskproxy", "save_project_file", crate::commands::Args::new(args).unwrap()).await }
+        };
+        let file = root.join(".taskproxy/scripts/build.ps1");
+        let path = ".taskproxy/scripts/build.ps1";
+        fs::write(&file, "Write-Host theirs\n").unwrap();
+        let read = super::super::whole_files::hash_of(b"Write-Host ours\n");
+        assert!(save(serde_json::json!({ "filePath": path, "contents": "Write-Host mine" })).await.is_err());
+        let refused = save(serde_json::json!({ "filePath": path, "contents": "Write-Host mine", "base": read })).await.unwrap_err();
+        assert!(super::super::whole_files::is_conflict(&refused), "{refused}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Write-Host theirs\n");
+        let now = super::super::whole_files::hash_of(b"Write-Host theirs\n");
+        let saved = save(serde_json::json!({ "filePath": path, "contents": "Write-Host mine", "base": now })).await.unwrap();
+        assert_eq!(saved["hash"].as_str(), Some(super::super::whole_files::hash_of(&fs::read(&file).unwrap()).as_str()));
+        let refused = save(serde_json::json!({ "filePath": path, "contents": "Write-Host new", "base": super::super::whole_files::NO_FILE })).await.unwrap_err();
+        assert!(super::super::whole_files::is_conflict(&refused), "{refused}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Write-Host mine\n");
+    }
+
     #[test]
     fn saving_replaces_the_whole_file_and_leaves_no_temp_files() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.md"), "a much longer original file\n").unwrap();
-        write_project_file(dir.path(), "a.md", "short").unwrap();
+        write_project_file(dir.path(), "a.md", "short", &super::super::whole_files::Base::unchecked()).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("a.md")).unwrap(),
             "short\n"
@@ -1076,7 +1270,7 @@ mod tests {
             "no_extension",
         ] {
             assert!(
-                write_project_file(dir.path(), path, "x").is_err(),
+                write_project_file(dir.path(), path, "x", &super::super::whole_files::Base::unchecked()).is_err(),
                 "{}",
                 path
             );

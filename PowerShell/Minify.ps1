@@ -5,6 +5,7 @@ Minifies the project's CSS and JavaScript, writing each `name.js` to `name.min.j
 .DESCRIPTION
 Uses esbuild, which is downloaded from the npm registry into a folder for your user, so Node.js is not needed.
 Each run checks for a newer esbuild first, and keeps using the one it has when the registry cannot be reached.
+To use an esbuild of your own instead, set ESBUILD_BINARY_PATH to it, as esbuild's npm package allows.
 Works on Windows, macOS, and Linux with PowerShell 7.
 
 .PARAMETER Path
@@ -39,16 +40,21 @@ function Get-EsbuildPackage {
 
 <# Returns the path to the latest esbuild, downloading it when this computer does not have it yet. #>
 function Get-Esbuild {
+    if ($env:ESBUILD_BINARY_PATH) {
+        $own = [System.IO.Path]::GetFullPath($env:ESBUILD_BINARY_PATH, $startedIn)
+        if (-not (Test-Path -LiteralPath $own -PathType Leaf)) { throw "ESBUILD_BINARY_PATH is set to $own, which is not a file." }
+        return $own
+    }
     $package = Get-EsbuildPackage
     $toolsDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'StoicDreams/esbuild'
-    New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+    New-Item -ItemType Directory -Force -Path ([WildcardPattern]::Escape($toolsDir)) | Out-Null
     try {
         $latest = Invoke-RestMethod -Uri "https://registry.npmjs.org/$($package.Name)/latest" -TimeoutSec 20
     }
     catch {
         # Offline, so use the newest esbuild already downloaded.
-        $cached = Get-ChildItem -Path $toolsDir -Directory -ErrorAction SilentlyContinue |
-            Where-Object { Test-Path (Join-Path $_.FullName $package.File) } |
+        $cached = Get-ChildItem -LiteralPath $toolsDir -Directory -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName $package.File) } |
             Sort-Object { [version]($_.Name -replace '[^0-9.].*$', '') } -Descending |
             Select-Object -First 1
         if ($cached) {
@@ -59,11 +65,11 @@ function Get-Esbuild {
     }
     $versionDir = Join-Path $toolsDir $latest.version
     $exe = Join-Path $versionDir $package.File
-    if (Test-Path $exe) { return $exe }
+    if (Test-Path -LiteralPath $exe) { return $exe }
 
     Write-Host "Downloading esbuild $($latest.version)..."
     $temp = Join-Path ([System.IO.Path]::GetTempPath()) "esbuild-$([guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Path $temp | Out-Null
+    New-Item -ItemType Directory -Path ([WildcardPattern]::Escape($temp)) | Out-Null
     try {
         $tarball = Join-Path $temp 'package.tgz'
         Invoke-WebRequest -Uri $latest.dist.tarball -OutFile $tarball -TimeoutSec 120
@@ -77,31 +83,33 @@ function Get-Esbuild {
         }
         tar -xzf $tarball -C $temp
         if ($LASTEXITCODE) { throw "Could not extract the esbuild download (tar exited with $LASTEXITCODE)." }
-        New-Item -ItemType Directory -Force -Path $versionDir | Out-Null
-        Copy-Item -Path (Join-Path $temp $package.InPackage) -Destination $exe
+        New-Item -ItemType Directory -Force -Path ([WildcardPattern]::Escape($versionDir)) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $temp $package.InPackage) -Destination ([WildcardPattern]::Escape($exe))
         if (-not $IsWindows) { chmod +x $exe }
     }
     finally {
-        Remove-Item -Recurse -Force -Path $temp -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force -LiteralPath $temp -ErrorAction SilentlyContinue
     }
     # Older versions are no longer needed once the new one is in place.
-    Get-ChildItem -Path $toolsDir -Directory | Where-Object { $_.Name -ne $latest.version } |
+    Get-ChildItem -LiteralPath $toolsDir -Directory | Where-Object { $_.Name -ne $latest.version } |
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     return $exe
 }
 
 function Get-DefaultPaths {
-    if (Test-Path (Join-Path $root 'webapp')) { return @('webapp/wc', 'webapp/root_files', 'webapp/css') }
-    if (Test-Path (Join-Path $root 'cdn')) { return @('cdn') }
+    if (Test-Path -LiteralPath (Join-Path $root 'webapp')) { return @('webapp/wc', 'webapp/root_files', 'webapp/css') }
+    if (Test-Path -LiteralPath (Join-Path $root 'cdn')) { return @('cdn') }
     return @('wc', 'root_files', 'css')
 }
 
 if (-not $Path) { $Path = Get-DefaultPaths }
-Push-Location $root
+# (Back with Set-Location -LiteralPath: Pop-Location reads [ ] in a folder's name as a wildcard, 2026-12-10)
+$startedIn = (Get-Location).ProviderPath
+Set-Location -LiteralPath $root
 try {
     $files = foreach ($folder in $Path) {
-        if (-not (Test-Path $folder)) { continue }
-        Get-ChildItem -Path $folder -Recurse -File -Include '*.js', '*.css' | ForEach-Object {
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        Get-ChildItem -LiteralPath $folder -Recurse -File -Include '*.js', '*.css' | ForEach-Object {
             $relative = [System.IO.Path]::GetRelativePath($root, $_.FullName) -replace '\\', '/'
             if ($_.Name -match '\.min\.(js|css)$') { return }
             if ($relative.Split('/') | Where-Object { $skipFolders -contains $_ }) { return }
@@ -125,5 +133,5 @@ try {
     Write-Host "Minified $($files.Count) files with esbuild $version."
 }
 finally {
-    Pop-Location
+    Set-Location -LiteralPath $startedIn
 }

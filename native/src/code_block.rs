@@ -31,8 +31,17 @@ thread_local! {
 pub struct Highlights {
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     done: std::sync::Arc<std::sync::Mutex<Vec<Highlighted>>>,
-    kept: Kept<(String, String), LineTokens>,
-    asked: std::collections::HashSet<(String, String)>,
+    /// By `block_key`: a block's path and code hashed, so finding one a frame copies nothing.
+    kept: Kept<u64, LineTokens>,
+    asked: std::collections::HashSet<u64>,
+}
+
+/// A block's path and code, hashed, which its tokens are kept by.
+fn block_key(path: &str, code: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (path, code).hash(&mut h);
+    h.finish()
 }
 
 /// Values kept by key, let go only when they haven't been used since the last time more than the limit were kept, the
@@ -80,8 +89,8 @@ impl<K: std::hash::Hash + Eq + Clone, V> Kept<K, V> {
     }
 }
 
-/// A block highlighted: its path and code, and its tokens.
-type Highlighted = ((String, String), LineTokens);
+/// A block highlighted: its key (`block_key`), and its tokens.
+type Highlighted = (u64, LineTokens);
 
 /// What a block not highlighted yet draws with: plain text.
 static PLAIN: LineTokens = Vec::new();
@@ -98,13 +107,14 @@ impl Highlights {
     /// for off the window's thread).
     pub fn tokens(&mut self, path: &str, code: &str) -> &LineTokens {
         self.take_done();
-        let key = (path.to_string(), code.to_string());
-        if !self.kept.contains_key(&key) && self.asked.insert(key.clone()) {
+        // (Drawn every frame: the text is copied only to be highlighted, once)
+        let key = block_key(path, code);
+        if !self.kept.contains_key(&key) && self.asked.insert(key) {
             #[cfg(test)]
             ASKED_HERE.with(|n| n.set(n.get() + 1));
-            let (done, wake, key) = (self.done.clone(), self.wake.clone(), key.clone());
+            let (done, wake, path, code) = (self.done.clone(), self.wake.clone(), path.to_string(), code.to_string());
             taskproxy::app::spawn_blocking(move || {
-                let tokens = highlight(&key.0, &key.1);
+                let tokens = highlight(&path, &code);
                 if let Ok(mut done) = done.lock() {
                     done.push((key, tokens));
                 }
@@ -136,6 +146,20 @@ impl Highlights {
 /// then whatever `more` draws (a Run button), and `language` in capitals at its right, all in the info colour's text
 /// colour. True when Copy was clicked.
 pub fn bar(ui: &mut Ui, title: &str, language: &str, copy_label: &str, more: impl FnOnce(&mut Ui)) -> bool {
+    bar_with(ui, title, language, Some(copy_label), None, more).0
+}
+
+/// What the label at a bar's right does when it's clicked (a PowerShell block's PWSH converts it to Proxy Terminal):
+/// its name for a screen reader, its tooltip, and whether it can be clicked now.
+pub struct TagAction<'a> {
+    pub name: &'a str,
+    pub tip: &'a str,
+    pub enabled: bool,
+}
+
+/// `bar`, with Copy only when `copy_label` names it, and its label (`language`, in capitals) clicked as `action` says,
+/// with a pointing hand over it, when there's one: (Copy clicked, the label clicked).
+pub fn bar_with(ui: &mut Ui, title: &str, language: &str, copy_label: Option<&str>, action: Option<TagAction>, more: impl FnOnce(&mut Ui)) -> (bool, bool) {
     let theme = ui.theme().clone();
     let info = crate::widgets::color(ui, "info").unwrap_or(theme.accent);
     let ink = crate::widgets::offset(ui, "info").unwrap_or(Color::WHITE);
@@ -159,36 +183,78 @@ pub fn bar(ui: &mut Ui, title: &str, language: &str, copy_label: &str, more: imp
         }
     }
     // Copy: Web UI's circle_copy, filled in three shades, in the bar's text colour
-    let at = row.allocate(vec2(side, side));
+    let mut copied = false;
+    if let Some(copy_label) = copy_label {
+        let at = row.allocate(vec2(side, side));
+        let id = row.next_id();
+        let r = row.interact(at, id, Sense::CLICK);
+        if r.hovered {
+            row.paint_rect(at, ink.alpha(0.15), theme.radius);
+            row.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        crate::icons::paint(&mut row, "circle_copy|shade:tri|fill", at.expand(-(side * 0.12).round()), ink);
+        row.access(&r, Role::Button, copy_label);
+        row.tooltip(&r, "Copy Code");
+        copied = r.clicked();
+    }
+    more(&mut row);
+    drop(row);
+    let mut tag_ink = ink;
+    let mut tagged = false;
+    if let (Some(action), false) = (action, language.is_empty()) {
+        let at = Rect::from_min_max(vec2(bar.max.x - tag.size.x - 14.0, bar.min.y + 2.0), vec2(bar.max.x - 6.0, bar.max.y - 2.0));
+        let r = ui.add_enabled(action.enabled, |ui| {
+            let id = ui.next_id();
+            ui.interact(at, id, Sense::CLICK)
+        });
+        if r.hovered && action.enabled {
+            ui.paint_rect(at, ink.alpha(0.15), theme.radius);
+            ui.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if !action.enabled {
+            tag_ink = ink.alpha(0.55);
+        }
+        ui.access(&r, Role::Button, action.name);
+        ui.tooltip(&r, action.tip);
+        tagged = r.clicked();
+    }
+    if !language.is_empty() {
+        ui.paint_galley(vec2(bar.max.x - tag.size.x - 10.0, bar.center().y - tag.size.y / 2.0), &tag, tag_ink);
+    }
+    (copied, tagged)
+}
+
+/// A word on a bar (`bar_with`'s `more`), in capitals as the bar's label is and in its colour, clicked as a button
+/// named `name` with a pointing hand over it (a conversion's CANCEL).
+pub fn bar_button(row: &mut Ui, text: &str, name: &str, tip: &str) -> bool {
+    let theme = row.theme().clone();
+    let ink = crate::widgets::offset(row, "info").unwrap_or(Color::WHITE);
+    let g = row.layout_text(&text.to_uppercase(), theme.small_text_size, None);
+    let at = row.allocate(vec2(g.size.x + 8.0, theme.row_height));
     let id = row.next_id();
     let r = row.interact(at, id, Sense::CLICK);
     if r.hovered {
         row.paint_rect(at, ink.alpha(0.15), theme.radius);
         row.set_cursor_icon(CursorIcon::PointingHand);
     }
-    crate::icons::paint(&mut row, "circle_copy|shade:tri|fill", at.expand(-(side * 0.12).round()), ink);
-    row.access(&r, Role::Button, copy_label);
-    row.tooltip(&r, "Copy Code");
-    more(&mut row);
-    drop(row);
-    if !language.is_empty() {
-        ui.paint_galley(vec2(bar.max.x - tag.size.x - 10.0, bar.center().y - tag.size.y / 2.0), &tag, ink);
-    }
+    row.paint_galley(vec2(at.min.x + 4.0, at.center().y - g.size.y / 2.0), &g, ink);
+    row.access(&r, Role::Button, name);
+    row.tooltip(&r, tip);
     r.clicked()
 }
 
 /// `code` in the theme's code box under a `bar`, in the code font, coloured by `tokens` (from `highlight`): all its
 /// lines one text (selected, copied and read by a screen reader as one block, 2026-12-07: each line was a text of its
-/// own), each line wrapped where it's wider than the box when `wrap` (Web UI's `pre-wrap`), or else the box scrolled
-/// sideways when the longest is wider.
-pub fn lines(ui: &mut Ui, code: &str, tokens: &LineTokens, wrap: bool) {
+/// own), each line wrapped where it's wider than the box (Web UI's `pre-wrap`), never scrolled sideways (2026-12-10:
+/// pages' blocks scrolled sideways).
+pub fn lines(ui: &mut Ui, code: &str, tokens: &LineTokens) {
     let code_theme = ui.theme().code.clone();
     let font = ui.theme().code_font;
     // (Its text is made once for the code, its tokens and the theme's colours, not every frame)
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (code, tokens, wrap, font).hash(&mut h);
+        (code, tokens, font).hash(&mut h);
         for c in std::iter::once(&code_theme.text).chain(&code_theme.palette) {
             c.0.map(f32::to_bits).hash(&mut h);
         }
@@ -199,24 +265,14 @@ pub fn lines(ui: &mut Ui, code: &str, tokens: &LineTokens, wrap: bool) {
         if let Some(lines) = made.get(&key) {
             return lines.clone();
         }
-        let lines = std::rc::Rc::new(rich_lines(code, tokens, wrap, &code_theme, font));
+        let lines = std::rc::Rc::new(rich_lines(code, tokens, &code_theme, font));
         made.insert(key, lines.clone());
         lines
     });
-    // (As wide as its longest line in the monospaced font, not laid out again each frame to know)
-    let advance = ui.layout_text_in("M", font, ui.theme().text_size, None).size.x;
-    let longest = code.split('\n').map(|l| l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()).max().unwrap_or(0);
-    let content_w = (longest + 1) as f32 * advance;
     // (What a search found, marked: a copy, only while something is)
     let marked = crate::webui_md::found_now().and_then(|found| made.marked(&found));
     let shown = marked.as_ref().unwrap_or(made.as_ref());
-    let (found, _) = ui.frame(code_theme.bg, 10.0, |ui| {
-        if wrap {
-            ui.rich_label(shown).found
-        } else {
-            ui.side_scroll_area("code", content_w, |ui| ui.rich_label(shown).found)
-        }
-    });
+    let (found, _) = ui.frame(code_theme.bg, 10.0, |ui| ui.rich_label(shown).found);
     if let Some(rect) = found {
         crate::webui_md::saw_found(rect);
     }
@@ -234,14 +290,11 @@ thread_local! {
 }
 
 /// `code`'s lines as one text, each coloured by its `tokens` in `font`.
-fn rich_lines(code: &str, tokens: &LineTokens, wrap: bool, code_theme: &fabric_ui::widgets::CodeTheme, font: fabric_ui::FontId) -> fabric_ui::widgets::RichText {
+fn rich_lines(code: &str, tokens: &LineTokens, code_theme: &fabric_ui::widgets::CodeTheme, font: fabric_ui::FontId) -> fabric_ui::widgets::RichText {
     #[cfg(test)]
     LINES_MADE.with(|n| n.set(n.get() + 1));
     let all: Vec<&str> = if code.is_empty() { vec![""] } else { code.lines().collect() };
     let mut rich = fabric_ui::widgets::RichText::new();
-    if !wrap {
-        rich = rich.no_wrap();
-    }
     for (n, line) in all.into_iter().enumerate() {
         if n > 0 {
             rich = rich.newline().font(font);
@@ -250,7 +303,7 @@ fn rich_lines(code: &str, tokens: &LineTokens, wrap: bool, code_theme: &fabric_u
         let mut at = 0usize;
         for (len, class) in tokens.get(n).into_iter().flatten() {
             let end = (at + *len as usize).min(utf16.len());
-            let color = if *class == 0 { code_theme.text } else { code_theme.palette.get(*class as usize - 1).copied().unwrap_or(code_theme.text) };
+            let color = code_theme.class_color(*class);
             rich = rich.text(String::from_utf16_lossy(&utf16[at..end])).color(color).font(font);
             at = end;
         }
@@ -290,6 +343,26 @@ pub fn block_path(language: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Each run of a code block is drawn in its own class's colour, as the editor draws it: the palette's first colour
+    /// is plain text's, so reading one before gave comments the text colour and strings the comments', 2026-12-11.
+    #[test]
+    fn a_blocks_runs_are_drawn_in_their_own_classes_colours() {
+        use fabric_ui::widgets::{CodeTheme, code_class};
+        let theme = CodeTheme::dark();
+        let tokens = vec![vec![(5, code_class("comment")), (1, 0), (3, code_class("string"))]];
+        let lines = super::rich_lines("// hi \"x\"", &tokens, &theme, fabric_ui::FontId::default());
+        let colors: Vec<_> = lines.spans.iter().map(|s| s.color).collect();
+        assert_eq!(colors, vec![Some(theme.class_color(code_class("comment"))), Some(theme.text), Some(theme.class_color(code_class("string")))]);
+    }
+
+    #[test]
+    fn a_proxsh_block_is_highlighted_as_proxy_terminals_language() {
+        // (Before, a proxy block was named block.proxy, which no syntax has, and showed plain)
+        assert_eq!(super::block_path("proxsh"), "block.proxsh");
+        assert_eq!(super::block_path("PROXSH"), "block.proxsh");
+        assert_eq!(super::block_path("pwsh"), "block.ps1");
+    }
+
     use super::*;
     use fabric_ui::Harness;
 
@@ -300,7 +373,7 @@ mod tests {
                 if bar(ui, "Icon Code", "html", "Copy Icon Code", |_| {}) {
                     *copied += 1;
                 }
-                lines(ui, "<webui-icon icon=\"bell\"></webui-icon>", &highlight("code.html", "<webui-icon icon=\"bell\"></webui-icon>"), true);
+                lines(ui, "<webui-icon icon=\"bell\"></webui-icon>", &highlight("code.html", "<webui-icon icon=\"bell\"></webui-icon>"));
             },
             0,
         );
@@ -312,6 +385,42 @@ mod tests {
         assert!(h.query(Role::Label, "Icon Code").is_some());
         h.click(Role::Button, "Copy Icon Code").step();
         assert_eq!(*h.state(), 1);
+    }
+
+    /// A line longer than the block is wide wraps inside it, every block's, and nothing scrolls sideways (pages'
+    /// blocks scrolled sideways, hiding their lines' ends, 2026-12-10).
+    #[test]
+    fn a_line_wider_than_the_block_wraps_inside_it() {
+        let code = format!("if ($LASTEXITCODE -ne 0) {{ throw \"{} failed\" }}", "cargo test --workspace ".repeat(20));
+        let room = std::rc::Rc::new(std::cell::Cell::new(0.0f32));
+        let seen = room.clone();
+        let shown = code.clone();
+        let mut h = Harness::new(move |ui| {
+            seen.set(ui.max_rect().max.x);
+            lines(ui, &shown, &highlight("block.ps1", &shown));
+        });
+        h.step();
+        let node = h.get(Role::Paragraph, &code);
+        assert!(node.rect.max.x <= room.get() + 0.5, "inside the block: {:?}, room to {}", node.rect, room.get());
+    }
+
+    /// A bar's label clicked when it has an action, never while that's off; without Copy named there's no Copy.
+    #[test]
+    fn a_bars_label_is_clicked_when_it_has_an_action_and_never_while_off() {
+        let mut h = Harness::new_state(
+            |ui, clicked: &mut Vec<&str>| {
+                let (_, on) = bar_with(ui, "", "pwsh", Some("Copy code"), Some(TagAction { name: "Convert to Proxy Terminal", tip: "Convert to Proxy Terminal", enabled: true }), |_| {});
+                let (_, off) = bar_with(ui, "", "convert to proxy", None, Some(TagAction { name: "Convert to Proxy", tip: "Convert the block to Proxy Terminal", enabled: false }), |_| {});
+                clicked.extend(on.then_some("convert").into_iter().chain(off.then_some("save")));
+            },
+            Vec::new(),
+        );
+        h.step();
+        assert_eq!(h.all(Role::Button).iter().filter(|b| b.label == "Copy code").count(), 1, "one Copy: {}", h.tree().dump());
+        assert!(h.query(Role::Button, "Convert to Proxy").is_some_and(|b| b.disabled));
+        h.click(Role::Button, "Convert to Proxy Terminal").step();
+        h.click(Role::Button, "Convert to Proxy").step();
+        assert_eq!(*h.state(), ["convert"]);
     }
 
     /// With more blocks drawn than are kept, those drawn stay kept and are highlighted, and their lines made, once:
@@ -337,7 +446,7 @@ mod tests {
         let mut h = Harness::new(move |ui| {
             for code in &shown {
                 let tokens = highlights.tokens("block.ps1", code);
-                lines(ui, code, tokens, true);
+                lines(ui, code, tokens);
             }
         });
         h.step();

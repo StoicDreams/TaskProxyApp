@@ -22,7 +22,7 @@ subtitle: ""
 <!-- tab: Commit -->
 
 - **Reviewing**: Write the message, then **Review Changes** to list each project's changes. Untick a project or a file to leave it out, and click **Diff** beside a file to see what changed. Files a project's Git Controller always leaves out stay out. **Review Again** reads them again.
-- **Committing**: **Commit in N Projects** commits through the commit queue, the same as the Git Controller, so each project's Run Before Commit script runs first with the values chosen in its Git Controller, in trusted projects only. A script with a value still to fill in says so in its project, which isn't committed.
+- **Committing**: **Commit in N Projects** commits through the commit queue, the same as the Git Controller, so each project's Run Before Commit script runs first with the values chosen in its Git Controller, in trusted projects only. A script with a value still to fill in says so in its project, which isn't committed. Each commit is checked for secrets first, as the Git Controller's are: a project whose commit would take one isn't committed, and its row says where each is; deal with them on that project's Git Controller **Secrets** tab.
 
 <!-- tab: Pull Requests -->
 
@@ -36,6 +36,15 @@ subtitle: ""
 - **Project script**: Run one of each project's own scripts by its path in the project, such as `PowerShell/Build.ps1`, found among the open project's `.ps1` files or typed.
 - **Command**: Or type a command, such as `dotnet build`, to run in each project.
 - **Running**: **Run in Each** runs it in a terminal of each project's own, so each one's output is kept apart in the Terminals panel. Projects run scripts only once trusted; a project that isn't says so in its row.
+
+<!-- tab: Search & Replace -->
+
+- **Opening it**: Click the **Search & Replace** tab, or **Search Across Projects** in the title bar's Search, which brings what you typed and how you searched with it.
+- **Searching**: Type what to **Find**, then **Search** or Enter. It searches the files of every project chosen above (all projects, a group, or the ones picked) as Files searches one: files a `.gitignore` leaves out, `.git`, and files that aren't text or are over 5 MB are left out, and no secret value is ever found. **Match Case**, **Whole Word** and **Pattern** (a regular expression) choose how it matches, and **Files to search** and **Files to leave out** take patterns such as `src/**, *.rs`, separated by commas.
+- **Results**: Grouped by project, then by file, each line with its number. Click a line to open it in that project's Files, with the match marked; a project that isn't open opens first.
+- **Previewing a replacement**: Type what to **Replace with** (with **Pattern** on, `$1` or `${name}` puts in what a group matched), then **Preview Replace**. Each project lists the files it would change and how many times; click **Changes** beside a file to see its lines before and after. Untick a project or a file to leave it out. Nothing changes until you replace.
+- **Replacing**: **Replace in N Files** writes the changes into the files ticked, each project's result in its row. A file that changed after the preview is left alone and named in its row; preview again to include it. It replaces what the preview showed: change **Find**, how it matches, or **Replace with** afterwards, and it waits for **Preview Again**. Matches inside a secret value are never replaced.
+- **Commit and Push**: Once replaced, write one message, then **Commit** to commit the files replaced in each project, or **Commit and Push** to push each one after. Only the files replaced are committed, each through its project's commit queue with its Run Before Commit script, as **Commit** does. A file outside a project's chosen repo can't be committed there, and its row says so.
 
 <!-- tab: Running -->
 

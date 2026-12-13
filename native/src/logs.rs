@@ -11,6 +11,7 @@ pub(crate) mod reports;
 #[path = "logs_source.rs"]
 mod source_form;
 
+use crate::save_conflict;
 use fabric_ui::widgets::{ListOptions, Selection};
 use fabric_ui::{Rect, Role, Sense, Ui, vec2};
 use serde_json::{Value, json};
@@ -170,6 +171,26 @@ impl Shown {
     }
 }
 
+/// A batch of lines as `logs_lines` answers it, read into what's shown (fields, level, time) where the answer lands,
+/// off the window's thread: a first batch holds a log's whole backlog (up to `MOST` lines of 16 KB).
+pub struct Batch {
+    pub status: String,
+    pub missed: bool,
+    pub lines: Vec<Shown>,
+}
+
+impl Batch {
+    pub fn read(got: &Value) -> Batch {
+        let lines = got["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|line| Shown::read(line["seq"].as_u64().unwrap_or(0), line["text"].as_str().unwrap_or_default().to_string(), line["at"].as_i64().unwrap_or(0), line["note"] == true))
+            .collect();
+        Batch { status: got["status"].as_str().unwrap_or_default().to_string(), missed: got["missed"] == true, lines }
+    }
+}
+
 /// What lines show: text found (any case), at this level or above, from the last so many minutes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
@@ -203,26 +224,30 @@ const LEVELS: [(&str, Option<Level>); 5] = [("Every level", None), ("Errors", So
 pub(crate) const SINCE: [(&str, Option<u64>); 5] = [("Any time", None), ("Last 15 minutes", Some(15)), ("Last hour", Some(60)), ("Last day", Some(24 * 60)), ("Last week", Some(7 * 24 * 60))];
 
 enum Incoming {
-    Settings(String, Result<LogSettings, String>),
-    /// A source's lines, for the project they were asked in (source ids are the same in every project).
-    Lines { project: Option<String>, source: String, result: Result<Value, String> },
-    /// A save's answer, for the project it was made in.
-    Saved(Option<String>, Result<LogSettings, String>),
+    /// The settings read, with their file's hash, for the project asked in.
+    Settings(String, Result<(LogSettings, String), String>),
+    /// A source's lines, for the project they were asked in (source ids are the same in every project), and the
+    /// following they were asked in (`Logs::follows`).
+    Lines { project: Option<String>, source: String, asked: u64, result: Result<Batch, String> },
+    /// A save's answer (the file's new hash), for the project it was made in.
+    Saved(Option<String>, Result<String, String>),
     Failed(String),
     Note(String, &'static str),
     /// A watched pattern's alert the team couldn't be told of, and why: said with the app's alerts, as the alert is.
     NotTold(String),
-    /// The formats, and the example format saved, each for the project asked in.
+    /// The formats, and the example format saved (the file's new hash), each for the project asked in.
     Formats(Option<String>, Result<Value, String>),
-    FormatsSaved(Option<String>, Result<(), String>),
-    /// The saved reports, a save of them, and the index's state, each for the project asked in.
-    Reports(Option<String>, Result<Reports, String>),
-    ReportsSaved(Option<String>, Result<Reports, String>, String),
+    FormatsSaved(Option<String>, Result<String, String>),
+    /// The saved reports with their file's hash, a save of them (the new hash, and what to say), and the index's
+    /// state, each for the project asked in.
+    Reports(Option<String>, Result<(Reports, String), String>),
+    ReportsSaved(Option<String>, Result<String, String>, String),
     Index(Option<String>, Result<Value, String>),
-    Answer(Query, Result<Value, String>),
-    OpenFile(String),
-    /// The logs set-up plugins read from their services (`logs_plugin_sources`).
-    PluginSources(Result<Value, String>),
+    /// A search's answer, a file an entry named, and the logs set-up plugins read from their services
+    /// (`logs_plugin_sources`), each for the project asked in.
+    Answer(Option<String>, Query, Result<Value, String>),
+    OpenFile(Option<String>, String),
+    PluginSources(Option<String>, Result<Value, String>),
     /// An answer for the Add Log Source dialog.
     Source(source_form::Reply),
 }
@@ -255,6 +280,9 @@ pub struct Logs {
     pub plugin_sources: Option<Result<Vec<Value>, String>>,
     /// Asked for lines and not answered yet, and when last asked.
     asking: bool,
+    /// Which following of the source the lines asked for are: each Clear or source chosen starts another, so lines
+    /// asked for before it (from where the list was then) aren't taken into the list started since.
+    follows: u64,
     asked_at: Option<Instant>,
     pub filter: Filter,
     selection: Selection,
@@ -298,6 +326,11 @@ pub struct Logs {
     caught_up: bool,
     /// The AI Guide's Suggest Log Sources, reviewed here.
     pub guide: crate::ai_guide::Review,
+    /// The sources file's saves, against the copy read (`save_conflict`): a save refused as the file changed since
+    /// is kept, and shown, until Reload or Save Anyway.
+    saves: save_conflict::Saves<LogSettings>,
+    /// The formats file's: Add Example Format's save.
+    format_saves: save_conflict::Saves<Vec<LogFormat>>,
     /// The lines the filter shows, kept until the lines, the filter or (for a time filter) the second change.
     shown: Option<(u64, Filter, i64, std::rc::Rc<Vec<usize>>)>,
 }
@@ -354,6 +387,7 @@ impl Logs {
             status: String::new(),
             plugin_sources: None,
             asking: false,
+            follows: 0,
             asked_at: None,
             filter: Filter::default(),
             selection: Selection::new(),
@@ -380,6 +414,8 @@ impl Logs {
             reveal: None,
             caught_up: false,
             guide: crate::ai_guide::Review::new(app.clone(), wake.clone()),
+            saves: save_conflict::Saves::default(),
+            format_saves: save_conflict::Saves::default(),
             shown: None,
             app,
             wake,
@@ -451,8 +487,18 @@ impl Logs {
         });
     }
 
-    fn read_settings(result: Result<Value, String>) -> Result<LogSettings, String> {
-        result.and_then(|v| serde_json::from_value(v).map_err(|err| err.to_string()))
+    /// The settings as `logs_settings` answers them, with their file's hash.
+    fn read_settings(result: Result<Value, String>) -> Result<(LogSettings, String), String> {
+        let value = result?;
+        let hash = value["hash"].as_str().unwrap_or(save_conflict::NO_FILE).to_string();
+        serde_json::from_value(value).map(|settings| (settings, hash)).map_err(|err| err.to_string())
+    }
+
+    /// Reads the open project's settings again.
+    fn read_again(&self) {
+        if let Some(project) = self.project.clone() {
+            self.call("logs_settings", json!({}), move |r| Incoming::Settings(project, Logs::read_settings(r)));
+        }
     }
 
     /// Reads the open project's settings again when another project opens.
@@ -463,11 +509,15 @@ impl Logs {
         }
         self.project = project.clone();
         self.settings = None;
+        self.saves.reset();
+        self.format_saves.reset();
         self.chosen = None;
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
         self.confirm_delete = None;
         self.editing = None;
         self.form = None;
+        // (Plugins are set up per project: this one's logs are asked for again)
+        self.plugin_sources = None;
         self.clear_lines();
         self.formats = None;
         if let Some(project) = project {
@@ -484,6 +534,7 @@ impl Logs {
         self.status.clear();
         self.asking = false;
         self.asked_at = None;
+        self.follows += 1;
         self.version += 1;
     }
 
@@ -492,14 +543,18 @@ impl Logs {
         for item in items {
             match item {
                 Incoming::Settings(project, result) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
+                    // (While a save is on its way, or refused, the screen keeps showing its own change)
+                    if self.project.as_deref() == Some(project.as_str()) && !self.saves.saving() && self.saves.conflict.is_none() {
                         if self.chosen.is_none()
-                            && let Ok(settings) = &result
+                            && let Ok((settings, _)) = &result
                             && let Some(first) = settings.sources.first()
                         {
                             self.choose(&first.id.clone());
                         }
-                        self.settings = Some(result);
+                        if let Ok((_, hash)) = &result {
+                            self.saves.read(hash);
+                        }
+                        self.settings = Some(result.map(|(settings, _)| settings));
                     }
                 }
                 // (A save's or the formats' answer for a project left since lands nowhere)
@@ -509,61 +564,73 @@ impl Logs {
                 | Incoming::Reports(project, _)
                 | Incoming::ReportsSaved(project, _, _)
                 | Incoming::Index(project, _)
+                | Incoming::Answer(project, ..)
+                | Incoming::OpenFile(project, _)
+                | Incoming::PluginSources(project, _)
                     if project != self.project => {}
-                Incoming::Saved(_, result) => match result {
-                    Ok(settings) => {
-                        if self.chosen.as_ref().is_some_and(|c| !settings.sources.iter().any(|s| s.id == *c)) {
-                            self.chosen = None;
-                            self.clear_lines();
-                        }
-                        self.settings = Some(Ok(settings));
+                Incoming::Saved(_, result) => match self.saves.answered(result) {
+                    save_conflict::Answered::Saved(Some(next)) => self.send(next),
+                    save_conflict::Answered::Saved(None) => {
                         self.editing = None;
                         self.note = Some((String::from("Log sources saved."), "success"));
                     }
-                    Err(err) => self.note = Some((format!("The log sources couldn't be saved: {err}"), "danger")),
+                    save_conflict::Answered::Conflict => self.note = None,
+                    save_conflict::Answered::Failed(err) => {
+                        self.note = Some((format!("The log sources couldn't be saved: {err}"), "danger"));
+                        // (What the file holds shown again, in place of the change that wasn't saved)
+                        self.read_again();
+                    }
                 },
                 Incoming::Failed(err) => self.note = Some((err, "danger")),
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
                 Incoming::NotTold(said) => self.alerts.push((said, String::from("warning"))),
-                Incoming::Formats(_, result) => self.formats = Some(result),
-                Incoming::FormatsSaved(_, result) => match result {
-                    Ok(()) => {
+                Incoming::Formats(_, result) => {
+                    if let Ok(got) = &result {
+                        self.format_saves.read(got["hash"].as_str().unwrap_or(save_conflict::NO_FILE));
+                    }
+                    self.formats = Some(result);
+                }
+                Incoming::FormatsSaved(_, result) => match self.format_saves.answered(result) {
+                    save_conflict::Answered::Saved(Some(next)) => self.send_formats(next),
+                    save_conflict::Answered::Saved(None) => {
                         self.ask_formats();
                         crate::files::open_in_files(&self.app, FORMATS_FILE);
                         self.open_file = Some(FORMATS_FILE.to_string());
                     }
-                    Err(err) => self.note = Some((format!("The log formats couldn't be saved: {err}"), "danger")),
+                    save_conflict::Answered::Conflict => {}
+                    save_conflict::Answered::Failed(err) => self.note = Some((format!("The log formats couldn't be saved: {err}"), "danger")),
                 },
-                Incoming::Reports(_, result) => self.search.saved = Some(result),
-                Incoming::ReportsSaved(_, result, said) => match result {
-                    Ok(reports) => {
-                        self.search.saved = Some(Ok(reports));
-                        self.note = Some((said, "success"));
+                Incoming::Reports(_, result) => self.search.read(result),
+                Incoming::ReportsSaved(_, result, said) => {
+                    if let Some(next) = self.search.answered(result, said, &mut self.note) {
+                        self.send_reports(next);
                     }
-                    Err(err) => self.note = Some((err, "danger")),
-                },
+                    if std::mem::take(&mut self.search.read_again) {
+                        self.ask_reports();
+                    }
+                }
                 Incoming::Index(_, result) => self.take_index(result),
-                Incoming::Answer(query, result) => self.take_answer(query, result),
-                Incoming::PluginSources(result) => self.plugin_sources = Some(result.map(|v| v.as_array().cloned().unwrap_or_default())),
+                Incoming::Answer(_, query, result) => self.take_answer(query, result),
+                Incoming::PluginSources(_, result) => self.plugin_sources = Some(result.map(|v| v.as_array().cloned().unwrap_or_default())),
                 Incoming::Source(reply) => {
                     if let Some(form) = self.form.as_mut() {
                         form.receive(reply);
                     }
                 }
-                Incoming::OpenFile(path) => {
+                Incoming::OpenFile(_, path) => {
                     crate::files::open_in_files(&self.app, &path);
                     self.open_file = Some(path);
                 }
-                Incoming::Lines { project, source, result } => {
-                    if project != self.project || self.chosen.as_deref() != Some(source.as_str()) {
+                Incoming::Lines { project, source, asked, result } => {
+                    if project != self.project || self.chosen.as_deref() != Some(source.as_str()) || asked != self.follows {
                         continue;
                     }
                     self.asking = false;
                     let since = self.since;
                     match result {
                         Ok(got) => {
-                            self.take_lines(&got);
+                            self.take_batch(got);
                             self.caught_up |= since > 0 && self.since == since;
                         }
                         Err(err) => self.status = err,
@@ -580,10 +647,16 @@ impl Logs {
         }
     }
 
-    /// Lines answered: kept, watched, the oldest let go past `MOST`.
+    /// Lines answered, as `logs_lines` says them (read here: for tests).
+    #[cfg(test)]
     fn take_lines(&mut self, got: &Value) {
-        self.status = got["status"].as_str().unwrap_or_default().to_string();
-        if got["missed"] == true {
+        self.take_batch(Batch::read(got));
+    }
+
+    /// Lines answered: kept, watched, the oldest let go past `MOST`.
+    fn take_batch(&mut self, got: Batch) {
+        self.status = got.status;
+        if got.missed {
             self.lines.push(Shown::read(0, String::from("Lines were let go here: more arrived than are kept."), chrono::Utc::now().timestamp_millis(), true));
         }
         let watches: Vec<String> = self.settings.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.watches.clone()).unwrap_or_default();
@@ -591,18 +664,17 @@ impl Logs {
         let name = self.source().map(|s| s.name).unwrap_or_default();
         // (The first batch after following starts is the log's backlog: what's watched is only what's new since)
         let backlog = self.since == 0;
-        for line in got["lines"].as_array().into_iter().flatten() {
-            let seq = line["seq"].as_u64().unwrap_or(0);
-            if seq <= self.since {
+        for line in got.lines {
+            if line.seq <= self.since {
                 continue;
             }
-            self.since = seq;
-            let text = line["text"].as_str().unwrap_or_default().to_string();
-            let note = line["note"] == true;
-            if !note && !backlog {
+            self.since = line.seq;
+            let text = &line.text;
+            if !line.note && !backlog && !watches.is_empty() {
+                let lower = text.to_lowercase();
                 for watch in &watches {
                     if !watch.trim().is_empty()
-                        && text.to_lowercase().contains(&watch.trim().to_lowercase())
+                        && lower.contains(&watch.trim().to_lowercase())
                         && self.watch_last.get(watch).is_none_or(|at| at.elapsed() >= WATCH_QUIET)
                     {
                         self.watch_last.insert(watch.clone(), Instant::now());
@@ -621,7 +693,7 @@ impl Logs {
                     }
                 }
             }
-            self.lines.push(Shown::read(seq, text, line["at"].as_i64().unwrap_or(0), note));
+            self.lines.push(line);
         }
         if self.lines.len() > MOST {
             let extra = self.lines.len() - MOST;
@@ -664,16 +736,59 @@ impl Logs {
         if !self.asking && self.asked_at.is_none_or(|at| at.elapsed() >= EVERY) {
             self.asking = true;
             self.asked_at = Some(Instant::now());
-            let since = self.since;
+            let (since, asked) = (self.since, self.follows);
             let (source, project) = (id.clone(), self.project.clone());
-            self.call("logs_lines", json!({ "source": id, "since": since }), move |result| Incoming::Lines { project, source, result });
+            // (Read into lines as shown where the answer lands, off the window's thread)
+            self.call("logs_lines", json!({ "source": id, "since": since }), move |result| Incoming::Lines { project, source, asked, result: result.map(|got| Batch::read(&got)) });
         }
         ui.ctx().request_repaint_after(EVERY.as_secs_f64());
     }
 
-    fn save(&self, settings: LogSettings) {
-        let (sent, project) = (settings.clone(), self.project.clone());
-        self.call("logs_save_settings", json!({ "settings": settings }), move |r| Incoming::Saved(project, r.map(|_| sent)));
+    /// Saves `settings`, shown at once, against the file as read: one at a time, a refusal kept as the conflict.
+    fn save(&mut self, settings: LogSettings) {
+        if self.chosen.as_ref().is_some_and(|c| !settings.sources.iter().any(|s| s.id == *c)) {
+            self.chosen = None;
+            self.clear_lines();
+        }
+        self.settings = Some(Ok(settings.clone()));
+        if let Some(next) = self.saves.save(settings) {
+            self.send(next);
+        }
+    }
+
+    /// Sends a save: the settings, the hash of the file they were made from, and whether to write over a newer one.
+    fn send(&self, (settings, base, force): (LogSettings, String, bool)) {
+        let project = self.project.clone();
+        self.call("logs_save_settings", json!({ "settings": settings, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
+    }
+
+    /// The sources file's conflict, by the screen's saves: Reload reads the file again, Save Anyway writes the
+    /// change over it.
+    fn conflict_ui(&mut self, ui: &mut Ui) {
+        match self.saves.ui(ui, taskproxy::services::logs::SETTINGS_FILE) {
+            Some(save_conflict::Choice::Reload) => self.read_again(),
+            Some(save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.saves.save_anyway() {
+                    self.send(next);
+                }
+            }
+            None => {}
+        }
+        match self.format_saves.ui(ui, FORMATS_FILE) {
+            Some(save_conflict::Choice::Reload) => self.ask_formats(),
+            Some(save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.format_saves.save_anyway() {
+                    self.send_formats(next);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Sends a save of the project's own formats, as `send` does the settings.
+    fn send_formats(&self, (formats, base, force): (Vec<LogFormat>, String, bool)) {
+        let project = self.project.clone();
+        self.call("logs_save_formats", json!({ "formats": formats, "base": base, "force": force }), move |r| Incoming::FormatsSaved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
     }
 
     /// Asks for the open project's log formats.
@@ -718,11 +833,10 @@ impl Logs {
         {
             self.note = None;
         }
+        self.conflict_ui(ui);
         // The AI Guide's proposal, and the sources read again once what was chosen is saved
-        if self.guide.ui(ui)
-            && let Some(project) = self.project.clone()
-        {
-            self.call("logs_settings", json!({}), move |r| Incoming::Settings(project, Logs::read_settings(r)));
+        if self.guide.ui(ui) {
+            self.read_again();
         }
         self.editor_ui(ui, &settings);
         self.watch_form_ui(ui, &settings);
@@ -913,7 +1027,9 @@ impl Logs {
     /// The lines shown, newest at the bottom, chosen by click (Ctrl and Shift for more).
     fn lines_ui(&mut self, ui: &mut Ui, shown: &[usize]) {
         let lines = &self.lines;
-        let mut options = ListOptions::new("Log lines", shown.len()).multi_select().version(self.version);
+        // (The rest of the page, or the least a list needs in a short window, where the page scrolls to it)
+        let height = crate::layout::rest_of_page(ui, crate::layout::PAGE_FILL_LEAST);
+        let mut options = ListOptions::new("Log lines", shown.len()).multi_select().version(self.version).height(height);
         if let Some(at) = self.reveal.take().and_then(|at| shown.iter().position(|i| *i >= at)) {
             options = options.reveal(at);
         }
@@ -1014,8 +1130,9 @@ impl Logs {
             derived: vec![taskproxy::services::log_reports::Derived { from: String::from("message"), pattern: String::from(r"/forms/(?P<form>\w+)\.cfm") }],
             ..Default::default()
         };
-        let project = self.project.clone();
-        self.call("logs_save_formats", json!({ "formats": [example] }), move |r| Incoming::FormatsSaved(project, r.map(|_| ())));
+        if let Some(next) = self.format_saves.save(vec![example]) {
+            self.send_formats(next);
+        }
     }
 
     /// The patterns that raise an alert when a new line has them: each with its runbook and Edit at its right, and
@@ -1266,7 +1383,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            h.step();
+            crate::ui::settle(h);
         };
         until(&mut h, "settings read", &|_, l| l.settings.is_some());
         h.click(Role::Button, "Add Log Source").step();
@@ -1302,7 +1419,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            h.step();
+            crate::ui::settle(h);
         };
         until(&mut h, "settings read", &|l| l.settings.is_some());
         h.click(Role::Button, "Add Log Source").step();
@@ -1354,7 +1471,7 @@ mod tests {
         // A watched pattern raises an alert for a new line with it
         let mut settings = logs.borrow().settings.clone().unwrap().unwrap();
         settings.watches.push(String::from("timeout"));
-        logs.borrow().save(settings);
+        logs.borrow_mut().save(settings);
         until(&mut h, "watch saved", &|l| l.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| !s.watches.is_empty())));
         use std::io::Write;
         std::fs::OpenOptions::new().append(true).open(root.join("logs/app.log")).unwrap().write_all(b"WARN gateway timeout\n").unwrap();
@@ -1365,7 +1482,7 @@ mod tests {
         let mut settings = logs.borrow().settings.clone().unwrap().unwrap();
         settings.watches.push(String::from("deadlock"));
         settings.runbooks.insert(String::from("deadlock"), String::from("/db-deadlock"));
-        logs.borrow().save(settings);
+        logs.borrow_mut().save(settings);
         until(&mut h, "runbook saved", &|l| l.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| !s.runbooks.is_empty())));
         std::fs::OpenOptions::new().append(true).open(root.join("logs/app.log")).unwrap().write_all(b"ERROR deadlock found\n").unwrap();
         until(&mut h, "runbook offered", &|l| !l.alert_actions.is_empty());
@@ -1380,6 +1497,7 @@ mod tests {
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
+        crate::ui::settle(h);
     }
 
     /// A folder source: the folder chosen from the project's folders (ignored by git, as logs are), its files
@@ -1471,6 +1589,81 @@ mod tests {
         wait_for(&mut h, "deleted", |_| logs.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.is_empty())));
     }
 
+    /// A watch saved after the sources file changed on disk (a pull) is refused and shown as a conflict, the file
+    /// left as it is; Reload (asked first) shows the file's sources, and Save Anyway writes the change over it. A
+    /// report saved after the reports file changed, the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_over_log_sources_or_reports_changed_since_is_a_conflict_until_reloaded_or_saved_anyway() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::create_dir_all(root.join(".taskproxy/logs")).unwrap();
+        std::fs::write(root.join("logs/app.log"), "INFO started\n").unwrap();
+        let sources = root.join(".taskproxy/logs/sources.json");
+        let with = |watch: &str| json!({ "sources": [{ "id": "app", "name": "App", "path": "logs/app.log", "index": true }], "watches": [watch] }).to_string();
+        std::fs::write(&sources, with("first")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app.clone(), Arc::new(|| {}))));
+        let drawn = logs.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 1000.0)).step();
+        let watches = |logs: &std::rc::Rc<std::cell::RefCell<Logs>>| logs.borrow().settings.clone().and_then(Result::ok).map(|s| s.watches).unwrap_or_default();
+        let until = |h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&fabric_ui::Harness<'_>) -> bool| {
+            let started = Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                crate::ui::settle(h);
+            }
+            crate::ui::settle(h);
+        };
+        until(&mut h, "read", &|_| watches(&logs) == ["first"]);
+        // A pull changes the sources meanwhile: a watch added here is refused, the file left as it is
+        std::fs::write(&sources, with("theirs")).unwrap();
+        let mine = |logs: &std::rc::Rc<std::cell::RefCell<Logs>>| LogSettings { watches: vec![String::from("mine")], ..logs.borrow().settings.clone().unwrap().unwrap() };
+        let settings = mine(&logs);
+        logs.borrow_mut().save(settings);
+        until(&mut h, "the conflict", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        assert_eq!(std::fs::read_to_string(&sources).unwrap(), with("theirs"), "nothing written over it");
+        assert_eq!(watches(&logs), ["mine"], "the change kept until chosen");
+        // Reload asks first, then shows what the file holds
+        h.click(Role::Button, "Reload").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Discard My Change").step();
+        until(&mut h, "read again", &|h| h.query(Role::Button, "Save Anyway").is_none() && watches(&logs) == ["theirs"]);
+        // Changed again: Save Anyway writes the change over it
+        std::fs::write(&sources, with("again")).unwrap();
+        let settings = mine(&logs);
+        logs.borrow_mut().save(settings);
+        until(&mut h, "the conflict again", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        h.click(Role::Button, "Save Anyway").step();
+        until(&mut h, "saved anyway", &|h| h.query(Role::Label, "Log sources saved.").is_some());
+        let saved: LogSettings = serde_json::from_str(&std::fs::read_to_string(&sources).unwrap()).unwrap();
+        assert_eq!(saved.watches, ["mine"]);
+        // A report saved after the reports file changed: the same, by Save as Report
+        let reports = root.join(".taskproxy/logs/reports.json");
+        let theirs = json!({ "reports": [{ "name": "Theirs" }] }).to_string();
+        h.click(Role::Tab, "Search and Reports").step();
+        until(&mut h, "the reports read", &|_| logs.borrow().search.saved.is_some());
+        std::fs::write(&reports, &theirs).unwrap();
+        let named = |names: &[&str]| Reports { reports: names.iter().map(|n| taskproxy::services::log_reports::Report { name: n.to_string(), ..Default::default() }).collect() };
+        logs.borrow_mut().save_reports(named(&["Mine"]), String::from("Saved the report Mine."));
+        until(&mut h, "the reports' conflict", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        assert_eq!(std::fs::read_to_string(&reports).unwrap(), theirs);
+        h.click(Role::Button, "Reload").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Discard My Change").step();
+        until(&mut h, "the reports read again", &|_| logs.borrow().search.saved == Some(Ok(named(&["Theirs"]))));
+        std::fs::write(&reports, json!({ "reports": [] }).to_string()).unwrap();
+        logs.borrow_mut().save_reports(named(&["Mine"]), String::from("Saved the report Mine."));
+        until(&mut h, "the reports' conflict again", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        h.click(Role::Button, "Save Anyway").step();
+        until(&mut h, "the report saved anyway", &|h| h.query(Role::Label, "Saved the report Mine.").is_some());
+        let saved: Reports = serde_json::from_str(&std::fs::read_to_string(&reports).unwrap()).unwrap();
+        assert_eq!(saved, named(&["Mine"]));
+    }
+
     /// The page with no sources says what one is and offers the first; a watched pattern is added in a dialog with
     /// its runbook chosen from the project's pages, edited, and stopped only once asked.
     #[tokio::test(flavor = "multi_thread")]
@@ -1488,7 +1681,7 @@ mod tests {
         h.set_size(vec2(1200.0, 1000.0)).step();
         wait_for(&mut h, "the empty state", |h| h.query(Role::Label, "No log sources yet").is_some());
         let source = LogSource { id: String::from("app"), name: String::from("App"), path: String::from("logs/app.log"), ..Default::default() };
-        taskproxy::services::logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        taskproxy::services::logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &taskproxy::services::whole_files::Base::unchecked()).unwrap();
         logs.borrow_mut().project = None;
         // (Once its lines are read, so nothing moves the rows under the pointer)
         wait_for(&mut h, "the source followed", |h| h.query(Role::Label, "1 of 1 lines").is_some());
@@ -1551,8 +1744,8 @@ mod tests {
         logs.chosen = Some(String::from("log-1"));
         let batch = |from: u64, count: u64| -> Value { json!({ "lines": (from..from + count).map(|seq| json!({ "seq": seq, "text": format!("line {seq}"), "at": 0 })).collect::<Vec<_>>() }) };
         let deliver = |logs: &mut Logs, got: Value| {
-            let project = logs.project.clone();
-            logs.inbox.lock().unwrap().push(Incoming::Lines { project, source: String::from("log-1"), result: Ok(got) });
+            let (project, asked) = (logs.project.clone(), logs.follows);
+            logs.inbox.lock().unwrap().push(Incoming::Lines { project, source: String::from("log-1"), asked, result: Ok(Batch::read(&got)) });
             logs.receive();
         };
         deliver(&mut logs, batch(1, MOST as u64));
@@ -1670,7 +1863,7 @@ mod tests {
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let source = LogSource { id: String::from("app"), name: String::from("App"), path: String::from("logs/app.log"), ..Default::default() };
-        taskproxy::services::logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        taskproxy::services::logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &taskproxy::services::whole_files::Base::unchecked()).unwrap();
         let logs = std::rc::Rc::new(std::cell::RefCell::new(Logs::new(app, Arc::new(|| {}))));
         let drawn = logs.clone();
         let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
@@ -1682,7 +1875,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            h.step();
+            crate::ui::settle(h);
         };
         until(&mut h, "settings read", &|l| l.settings.is_some());
         logs.borrow_mut().filter.text = String::from("started");
@@ -1771,18 +1964,73 @@ mod tests {
         logs.settings = Some(Ok(LogSettings { watches: vec![String::from("here")], ..Default::default() }));
         let left = || Some(String::from("/left"));
         logs.inbox.lock().unwrap().extend([
-            Incoming::Saved(left(), Ok(LogSettings { watches: vec![String::from("there")], ..Default::default() })),
+            Incoming::Saved(left(), Ok(String::from("theirs"))),
             Incoming::Formats(left(), Ok(json!([]))),
-            Incoming::Reports(left(), Ok(Reports::default())),
-            Incoming::ReportsSaved(left(), Ok(Reports::default()), String::from("Report saved.")),
+            Incoming::Reports(left(), Ok((Reports::default(), String::from("theirs")))),
+            Incoming::ReportsSaved(left(), Ok(String::from("theirs")), String::from("Report saved.")),
             Incoming::Index(left(), Ok(json!([{ "name": "there" }]))),
         ]);
         logs.receive();
         assert!(logs.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches == ["here"])));
         assert!(logs.note.is_none() && logs.formats.is_none() && logs.search.saved.is_none());
         assert!(logs.search.status.is_empty(), "the index of the project open now kept");
-        logs.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/now")), Ok(LogSettings { watches: vec![String::from("saved")], ..Default::default() })));
+        logs.save(LogSettings { watches: vec![String::from("saved")], ..Default::default() });
+        logs.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/now")), Ok(String::from("mine"))));
         logs.receive();
         assert!(logs.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches == ["saved"])));
+        assert_eq!((logs.saves.base.as_str(), logs.note.as_ref().map(|n| n.0.as_str())), ("mine", Some("Log sources saved.")));
+    }
+
+    /// Lines asked for before Clear (or before the source was chosen again) answer from where the list was then: they
+    /// were taken into the list started since, which then skipped the lines before them.
+    #[test]
+    fn lines_asked_for_before_a_clear_are_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.chosen = Some(String::from("log-1"));
+        let batch = |from: u64| Batch::read(&json!({ "lines": (from..from + 3).map(|seq| json!({ "seq": seq, "text": format!("line {seq}"), "at": 0 })).collect::<Vec<_>>() }));
+        let before = logs.follows;
+        logs.clear_lines();
+        logs.inbox.lock().unwrap().push(Incoming::Lines { project: None, source: String::from("log-1"), asked: before, result: Ok(batch(5)) });
+        logs.receive();
+        assert!(logs.lines.is_empty() && logs.since == 0, "the older answer is left: {:?}", logs.lines.iter().map(|l| l.seq).collect::<Vec<_>>());
+        logs.inbox.lock().unwrap().push(Incoming::Lines { project: None, source: String::from("log-1"), asked: logs.follows, result: Ok(batch(1)) });
+        logs.receive();
+        assert_eq!(logs.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    /// A search's answer, a file an entry named, or the plugins' logs, asked in a project left since, land nowhere
+    /// (they showed the other project's entries, opened its file's path here, and offered its plugins' logs); the
+    /// plugins' logs are asked for again in the project opened.
+    #[test]
+    fn answers_for_a_project_left_are_left_and_its_plugins_logs_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.project = Some(String::from("/now"));
+        // (This project's search asks the same query, as a project's first search does)
+        logs.search.asked = Some(Query::default());
+        let left = || Some(String::from("/left"));
+        logs.inbox.lock().unwrap().extend([
+            Incoming::Answer(left(), Query::default(), Ok(json!({ "total": 1, "entries": [{ "text": "theirs" }] }))),
+            Incoming::OpenFile(left(), String::from("site/theirs.cfm")),
+            Incoming::PluginSources(left(), Ok(json!([{ "plugin": "cloud", "id": "theirs" }]))),
+        ]);
+        logs.receive();
+        assert!(logs.search.answer.is_none() && logs.open_file.is_none() && logs.plugin_sources.is_none());
+        // Opened in a project, then another: the first one's plugins' logs aren't offered in the next
+        logs.plugin_sources = Some(Ok(vec![json!({ "plugin": "cloud", "id": "theirs" })]));
+        logs.load();
+        assert!(logs.plugin_sources.is_none(), "asked again for the project open now");
+    }
+
+    /// A batch's lines are read (fields, level, time) as it's taken from the answer, before it reaches the window.
+    #[test]
+    fn a_batch_is_read_into_lines_as_shown() {
+        let batch = Batch::read(&json!({ "status": "Following", "missed": true, "lines": [{ "seq": 7, "text": r#"{"level":"error","msg":"boom"}"#, "at": 5 }, { "seq": 8, "text": "note", "at": 6, "note": true }] }));
+        assert_eq!((batch.status.as_str(), batch.missed, batch.lines.len()), ("Following", true, 2));
+        assert_eq!((batch.lines[0].seq, batch.lines[0].level, batch.lines[0].line()), (7, Some(Level::Error), String::from("msg: boom   level: error")));
+        assert!(batch.lines[1].note && batch.lines[1].level.is_none());
     }
 }

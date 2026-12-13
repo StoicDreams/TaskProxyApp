@@ -244,7 +244,7 @@ impl Store {
         )
     }
 
-    /// Items carrying this item's own tag: a problem's solutions, a feature's linked items.
+    /// Items carrying this item's own tag: a problem's solutions, a solution's tasks.
     pub fn linked_to(&self, id: &str) -> Vec<&Item> {
         let Some(item) = self.get(id) else { return Vec::new() };
         let own = item.own_tag();
@@ -254,7 +254,7 @@ impl Store {
             .collect()
     }
 
-    /// Items whose own tag this item carries: a solution's problem, an item's feature.
+    /// Items whose own tag this item carries: a solution's problem, a task's solution.
     pub fn links_of(&self, id: &str) -> Vec<&Item> {
         let Some(item) = self.get(id) else { return Vec::new() };
         let linked = item
@@ -425,8 +425,27 @@ impl Store {
         Ok(())
     }
 
-    /// Removes an item's file, returning the item.
+    /// A conflict when an item's file isn't the version last read or written any more (changed on disk by a pull or
+    /// an agent, and not read again yet): what removing it would lose.
+    fn unchanged_on_disk(&self, id: &str) -> Result<(), StoreError> {
+        let file = self.index.by_id.get(id).ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let entry = self.entries.get(file).ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let disk = self.backend.read(file)?;
+        let disk_version = disk.as_deref().map(Version::of);
+        if disk_version == Some(entry.version) || disk.is_none() {
+            return Ok(());
+        }
+        Err(StoreError::Conflict(Box::new(Conflict {
+            mine: entry.item.clone(),
+            theirs: disk.and_then(|text| Item::parse(&text, Some(file)).ok()),
+            theirs_version: disk_version,
+        })))
+    }
+
+    /// Removes an item's file, returning the item. A file changed on disk since it was read is a conflict, never
+    /// removed unseen.
     pub fn delete(&mut self, id: &str) -> Result<Item, StoreError> {
+        self.unchanged_on_disk(id)?;
         let file = self
             .index
             .by_id
@@ -581,8 +600,8 @@ impl Store {
     }
 
     /// What stands between a problem and its story, in the order to see to it: no solutions yet, each solution and
-    /// each of their tasks not Done or Cancelled, and each task linked to nothing else, which publishing would leave without a problem or
-    /// feature. Empty for a problem ready to publish (and for anything not a problem).
+    /// each of their tasks not Done or Cancelled, and each item that publishing would leave without what it belongs to
+    /// (a task of another solution, say). Empty for a problem ready to publish (and for anything not a problem).
     pub fn story_blockers(&self, problem_id: &str) -> Vec<StoryBlocker> {
         let Some(problem) = self.get(problem_id).filter(|p| p.kind == Kind::Problem) else { return Vec::new() };
         let solutions = self.solutions_of(problem_id);
@@ -689,10 +708,14 @@ impl Store {
     }
 
     /// Publishes a problem: writes its story, then removes the problem's, its solutions' and their tasks' files (git history keeps
-    /// them). Returns the story.
+    /// them). Returns the story. One of those files changed on disk since it was read is a conflict, and nothing is
+    /// written: the story would tell the old one, and removing it would lose the new.
     pub fn publish(&mut self, problem_id: &str, now: &str) -> Result<Item, StoreError> {
         let story = self.story_preview(problem_id, now)?;
         let solutions: Vec<String> = self.story_parts(problem_id).iter().map(|s| s.id.clone()).collect();
+        for id in solutions.iter().map(String::as_str).chain([problem_id]) {
+            self.unchanged_on_disk(id)?;
+        }
         self.write_item(story.clone(), None)?;
         for id in solutions.iter().map(String::as_str).chain([problem_id]) {
             self.delete(id)?;
@@ -1148,6 +1171,36 @@ mod tests {
         assert_eq!(store.delete(&id).unwrap().name, "Gone");
         assert!(memory.files().is_empty());
         assert!(matches!(store.delete(&id), Err(StoreError::NotFound(_))));
+    }
+
+    /// An item whose file changed on disk since it was read (a pull, an agent) is never removed unseen, by a delete
+    /// or by publishing: it's a conflict showing what's there, and nothing is written or removed.
+    #[test]
+    fn a_file_changed_on_disk_is_never_deleted_or_published_away() {
+        let memory = MemoryBackend::new();
+        let mut store = Store::with_backend(memory.clone()).unwrap();
+        let task = add(&mut store, Kind::Task, "Edited elsewhere", &[]);
+        let file = format!("task-{task}.md");
+        let mut theirs = store.get(&task).unwrap().clone();
+        theirs.set_field("Notes", "Written by an agent.");
+        memory.put(&file, &theirs.to_markdown());
+        let Err(StoreError::Conflict(conflict)) = store.delete(&task) else { panic!("expected a conflict") };
+        assert_eq!(conflict.theirs.as_ref(), Some(&theirs));
+        assert_eq!(memory.files()[&file], theirs.to_markdown(), "still there");
+        // Read again, it's removed as asked
+        store.reload_changed([Path::new(&file)]).unwrap();
+        store.delete(&task).unwrap();
+        assert!(!memory.files().contains_key(&file));
+
+        let problem = add(&mut store, Kind::Problem, "Crash", &[]);
+        let solution = add(&mut store, Kind::Solution, "Guard", &["problem:crash", "status:done"]);
+        let solution_file = format!("solution-{solution}.md");
+        let mut newer = store.get(&solution).unwrap().clone();
+        newer.set_field("Testing", "A test added on another branch.");
+        memory.put(&solution_file, &newer.to_markdown());
+        let before = memory.files();
+        assert!(matches!(store.publish(&problem, LATER), Err(StoreError::Conflict(_))));
+        assert_eq!(memory.files(), before, "no story written, nothing removed");
     }
 
     #[test]

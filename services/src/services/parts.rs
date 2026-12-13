@@ -56,19 +56,28 @@ pub struct Parts {
 }
 
 use super::project_paths::inside;
+use super::whole_files::{Base, Read};
 
 /// The open project's parts (none listed: none).
 pub fn parts_list(app: &AppCtx) -> Result<Parts, String> {
-    let root = super::logs::root(app)?;
-    match std::fs::read_to_string(root.join(PARTS_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{PARTS_FILE} can't be read: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Parts::default()),
-        Err(err) => Err(format!("{PARTS_FILE} can't be read: {err}")),
-    }
+    read_parts(&super::logs::root(app)?)
 }
 
-/// Saves the open project's parts, each named, with an id of its own and its paths inside the project.
-pub fn parts_save(app: &AppCtx, parts: Parts) -> Result<(), String> {
+/// The open project's parts with the hash of the file they were read from, which a save is sent with (`parts_save`).
+pub fn parts_read(app: &AppCtx) -> Result<Read<Parts>, String> {
+    let (value, hash) = super::whole_files::read_json(&super::logs::root(app)?, PARTS_FILE)?;
+    Ok(Read { value, hash })
+}
+
+/// The parts listed in the project at `root` (none listed: none). Only its own file: one that's a link out of the
+/// project (a repository can bring one to anywhere) is refused, never read.
+fn read_parts(root: &Path) -> Result<Parts, String> {
+    super::whole_files::read_json(root, PARTS_FILE).map(|(parts, _)| parts)
+}
+
+/// Saves the open project's parts, each named, with an id of its own and its paths inside the project, unless the file
+/// changed since `base` was read (`whole_files`). The new hash.
+pub fn parts_save(app: &AppCtx, parts: Parts, base: &Base) -> Result<String, String> {
     let mut ids = std::collections::HashSet::new();
     for part in &parts.parts {
         if part.id.trim().is_empty() || !ids.insert(part.id.clone()) {
@@ -84,9 +93,7 @@ pub fn parts_save(app: &AppCtx, parts: Parts) -> Result<(), String> {
             return Err(format!("{}'s script {bad} isn't a PowerShell script (.ps1).", part.name));
         }
     }
-    let root = super::logs::root(app)?;
-    let text = serde_json::to_string_pretty(&parts).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_in_project(&root, &root.join(PARTS_FILE), text.as_bytes()).map_err(|err| format!("{PARTS_FILE} can't be saved: {err}"))
+    super::whole_files::save_json(&super::logs::root(app)?, PARTS_FILE, &parts, base)
 }
 
 /// The recent commits (newest first, at most `limit`) that touched any of `code` (paths or patterns from `root`), in
@@ -218,12 +225,8 @@ pub fn suggest_for_folder(root: &Path, folder: &str) -> Result<Value, String> {
     let scripts: Vec<String> = super::project_paths::paths_in(root, &query)?.iter().filter_map(|p| p["path"].as_str()).map(String::from).collect();
     let last = folder.rsplit('/').next().unwrap_or_default().to_lowercase();
     let mut docs: Vec<(String, String)> = Vec::new();
-    for entry in std::fs::read_dir(root.join(".taskproxy/pages")).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|x| x != "md") {
-            continue;
-        }
-        let (Some(id), Ok(text)) = (path.file_stem().map(|s| s.to_string_lossy().to_string()), std::fs::read_to_string(&path)) else { continue };
+    for (id, path) in super::page_format::page_files(root) {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let lower = text.to_lowercase();
         let named = lower.contains(&folder.to_lowercase()) || (last.chars().count() >= 3 && holds_word(&lower, &last)) || (name.contains(' ') && holds_word(&lower, &name.to_lowercase()));
         if named {
@@ -263,14 +266,11 @@ fn says_routes(path: &str) -> bool {
 
 /// The project's pages: their route and title.
 fn pages_of(root: &Path) -> Vec<(String, String)> {
-    let mut pages: Vec<(String, String)> = std::fs::read_dir(root.join(".taskproxy/pages"))
+    // (Only pages inside the project: these go to AI)
+    let mut pages: Vec<(String, String)> = super::page_format::page_files(root)
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
-        .filter_map(|e| {
-            let id = e.path().file_stem()?.to_string_lossy().to_string();
-            let text = std::fs::read_to_string(e.path()).ok()?;
+        .filter_map(|(id, path)| {
+            let text = std::fs::read_to_string(path).ok()?;
             Some((format!("/{id}"), super::page_format::parse(&text).title))
         })
         .collect();
@@ -304,7 +304,7 @@ pub fn guide_context(root: &Path, files: &[String], secrets: &[String]) -> Strin
     }
     let scripts = super::ai_guide::scripts_in(files);
     text.push_str(&format!("\n### The project's PowerShell scripts\n\n{}\n", if scripts.is_empty() { String::from("None.") } else { scripts.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n") }));
-    let listed: Vec<String> = std::fs::read_to_string(root.join(PARTS_FILE)).ok().and_then(|t| serde_json::from_str::<Parts>(&t).ok()).unwrap_or_default().parts.iter().map(|p| format!("- {} ({}): {}", p.name, p.id, p.code.join(", "))).collect();
+    let listed: Vec<String> = read_parts(root).unwrap_or_default().parts.iter().map(|p| format!("- {} ({}): {}", p.name, p.id, p.code.join(", "))).collect();
     text.push_str(&format!("\n### The parts listed now in {PARTS_FILE}\n\n{}\n", if listed.is_empty() { String::from("None.") } else { listed.join("\n") }));
     cut(&text, super::ai_guide::MOST_CONTEXT)
 }
@@ -369,7 +369,7 @@ pub fn guide_answer(root: &Path, answer: &str, pages: &[String], scripts: &[Stri
 /// Saves nothing: the window saves what's chosen with `parts_save`.
 pub async fn parts_guide(app: AppCtx) -> Result<super::ai_guide::Proposal, String> {
     let root = super::ai_guide::ready(&app)?;
-    let current = parts_list(&app)?;
+    let Read { value: current, hash } = parts_read(&app)?;
     let secrets = super::secrets::known_values_now(&app);
     let gather_root = root.clone();
     let (context, scripts, pages) = crate::app::spawn_blocking(move || {
@@ -386,7 +386,8 @@ pub async fn parts_guide(app: AppCtx) -> Result<super::ai_guide::Proposal, Strin
         let code: Vec<&str> = p["code"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let group = p["group"].as_str().filter(|g| !g.is_empty()).map(|g| format!("{g}: ")).unwrap_or_default();
         format!("{group}{}", code.join(", "))
-    }))
+    })
+    .based(hash))
 }
 
 #[cfg(test)]
@@ -402,6 +403,29 @@ mod tests {
         app
     }
 
+    /// The parts file and pages are only the project's own: a parts file or pages folder that's a link out of it is
+    /// never read, for the Parts page, its suggestions or what AI is sent.
+    #[cfg(unix)]
+    #[test]
+    fn parts_and_pages_through_links_out_of_the_project_are_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("pages")).unwrap();
+        std::fs::write(outside.join("parts.json"), r#"{"parts":[{"id":"away","name":"Away","code":["x"]}]}"#).unwrap();
+        std::fs::write(outside.join("pages/p1.md"), "---\ntitle: \"Forms away\"\n---\n\nThe forms folder.\n").unwrap();
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::create_dir_all(root.join("site/forms")).unwrap();
+        std::os::unix::fs::symlink(outside.join("parts.json"), root.join(PARTS_FILE)).unwrap();
+        std::os::unix::fs::symlink(outside.join("pages"), root.join(".taskproxy/pages")).unwrap();
+        assert!(parts_list(&app).unwrap_err().contains("outside the project"));
+        assert!(pages_of(&root).is_empty());
+        assert_eq!(suggest_for_folder(&root, "site/forms").unwrap()["docs"], serde_json::json!([]));
+        let context = guide_context(&root, &[], &[]);
+        assert!(!context.contains("Away") && !context.contains("Forms away"), "{context}");
+    }
+
     /// Every save of a project's own `.taskproxy` file refuses one a repository brought as a link out of the project,
     /// writing nothing there.
     #[cfg(unix)]
@@ -413,15 +437,15 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.path().join("repo/.taskproxy")).unwrap();
         let saves = [
-            ("parts_save", serde_json::json!({ "parts": { "parts": [] } })),
-            ("triggers_save", serde_json::json!({ "triggers": { "triggers": [] } })),
-            ("project_services_save", serde_json::json!({ "services": { "services": [] } })),
-            ("servers_save", serde_json::json!({ "servers": { "servers": [] } })),
-            ("setup_save", serde_json::json!({ "setup": { "requirements": [] } })),
-            ("logs_save_settings", serde_json::json!({ "settings": { "sources": [] } })),
-            ("logs_save_formats", serde_json::json!({ "formats": [] })),
-            ("logs_save_reports", serde_json::json!({ "reports": { "reports": [] } })),
-            ("databases_save", serde_json::json!({ "databases": { "connections": [] } })),
+            ("parts_save", serde_json::json!({ "parts": { "parts": [] }, "base": "none" })),
+            ("triggers_save", serde_json::json!({ "triggers": { "triggers": [] }, "base": "none" })),
+            ("project_services_save", serde_json::json!({ "services": { "services": [] }, "base": "none" })),
+            ("servers_save", serde_json::json!({ "servers": { "servers": [] }, "base": "none" })),
+            ("setup_save", serde_json::json!({ "setup": { "requirements": [] }, "base": "none" })),
+            ("logs_save_settings", serde_json::json!({ "settings": { "sources": [] }, "base": "none" })),
+            ("logs_save_formats", serde_json::json!({ "formats": [], "base": "none" })),
+            ("logs_save_reports", serde_json::json!({ "reports": { "reports": [] }, "base": "none" })),
+            ("databases_save", serde_json::json!({ "databases": { "connections": [] }, "base": "none" })),
         ];
         for (name, args) in saves {
             let said = crate::commands::from_window(&app, "taskproxy", name, crate::commands::Args::new(args).unwrap()).await;
@@ -455,14 +479,14 @@ mod tests {
         let app = project(dir.path());
         assert_eq!(parts_list(&app).unwrap(), Parts::default());
         let part = Part { id: String::from("contact"), name: String::from("Contact form"), code: vec![String::from("site/forms/contact*")], scripts: vec![String::from("scripts/Deploy.ps1")], ..Default::default() };
-        parts_save(&app, Parts { parts: vec![part.clone()] }).unwrap();
+        parts_save(&app, Parts { parts: vec![part.clone()] }, &crate::services::whole_files::Base::unchecked()).unwrap();
         assert_eq!(parts_list(&app).unwrap().parts, std::slice::from_ref(&part));
         let outside = Part { code: vec![String::from("../other")], ..part.clone() };
-        assert!(parts_save(&app, Parts { parts: vec![outside] }).is_err(), "code stays inside the project");
+        assert!(parts_save(&app, Parts { parts: vec![outside] }, &crate::services::whole_files::Base::unchecked()).is_err(), "code stays inside the project");
         let whole = Part { scripts: vec![String::from("/etc/x.ps1")], ..part.clone() };
-        assert!(parts_save(&app, Parts { parts: vec![whole] }).is_err());
+        assert!(parts_save(&app, Parts { parts: vec![whole] }, &crate::services::whole_files::Base::unchecked()).is_err());
         let twice = Parts { parts: vec![part.clone(), part] };
-        assert!(parts_save(&app, twice).is_err(), "ids are unique");
+        assert!(parts_save(&app, twice, &crate::services::whole_files::Base::unchecked()).is_err(), "ids are unique");
     }
 
     #[test]
@@ -479,7 +503,7 @@ mod tests {
         let inner = Repository::init(root.join("api")).unwrap();
         commit(&inner, &[("contact/handler.cs", "1")], "Contact handler", 3_500);
         let part = Part { id: String::from("contact"), name: String::from("Contact"), code: vec![String::from("site/forms/contact*"), String::from("api/contact")], ..Default::default() };
-        parts_save(&app, Parts { parts: vec![part] }).unwrap();
+        parts_save(&app, Parts { parts: vec![part] }, &crate::services::whole_files::Base::unchecked()).unwrap();
         let commits = parts_commits(&app, String::from("contact"), None).unwrap();
         let summaries: Vec<&str> = commits.iter().map(|c| c["summary"].as_str().unwrap()).collect();
         assert_eq!(summaries, ["Fix the contact form", "Contact handler", "Add the forms"]);
@@ -548,7 +572,7 @@ mod tests {
         assert_eq!(part, Part { id: String::from("checkout"), name: String::from("Checkout"), group: String::from("Apps"), code: vec![String::from("site/checkout"), String::from("site/forms/contact*")], docs: vec![String::from("/p1")], scripts: vec![String::from("scripts/Reset.ps1")], logs: String::from("app:checkout"), ..Default::default() });
         // Saved as Parts saves it
         let app = project(dir.path());
-        parts_save(&app, Parts { parts: vec![part] }).unwrap();
+        parts_save(&app, Parts { parts: vec![part] }, &crate::services::whole_files::Base::unchecked()).unwrap();
         assert_eq!(guide_answer(root, "I can't tell.", &pages, &scripts), None);
     }
 

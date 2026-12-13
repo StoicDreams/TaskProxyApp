@@ -40,7 +40,7 @@ const MOST_WALKED: usize = 20_000;
 pub(crate) const SKIPPED: &[&str] = &[".git", "node_modules", "target", "bin", "obj", "dist", "build", "out", "vendor", ".venv", "venv", "__pycache__", ".idea", ".vs", "packages", ".next", "coverage"];
 
 /// The app's screens AI may link to: their route, name and what they're for.
-pub const SCREENS: [(&str, &str, &str); 17] = [
+pub const SCREENS: [(&str, &str, &str); 18] = [
     ("/", "Settings", "projects, AI providers and what AI is used for, the keymap, security key, performance"),
     ("/files", "Files", "the project's files, edited with language servers, previews and Write with AI"),
     ("/git-controller", "Git Controller", "changes, commits, branches, stashes, reviews and maintenance of the project's repositories"),
@@ -49,6 +49,7 @@ pub const SCREENS: [(&str, &str, &str); 17] = [
     ("/logs", "Logs", "the project's log sources, followed live, searched and reported on"),
     ("/parts", "Parts", "one view per app, form or service: its errors, commits, docs, tickets, scripts and code"),
     ("/tasks", "Tasks", "the project's features, problems, solutions, tasks and stories"),
+    ("/tests", "Tests", "the project's tests, listed and run by framework, file or test, and their code coverage"),
     ("/setup", "Setup", "what a computer needs to work on the project, checked and installed"),
     ("/services", "Services", "what the project runs while you work on it, started, watched and stopped together"),
     ("/triggers", "Triggers", "scripts that run on their own: on a schedule, files changing, git events, logs, pipelines"),
@@ -204,12 +205,24 @@ pub struct Proposed {
 }
 
 /// What a guided action proposes, against the screen's file as it was when asked (`whole`, its list under `key`).
+/// `base` is the hash of the file `whole` was read from, which saving the chosen ones is sent with, so a file changed
+/// since is never written over unasked (`whole_files`); for files saved each on its own (agents), `bases` holds each
+/// one's by id.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Proposal {
     pub whole: Value,
     pub key: String,
     pub items: Vec<Proposed>,
+    pub base: String,
+    pub bases: std::collections::BTreeMap<String, String>,
+}
+
+impl Proposal {
+    /// The proposal against the file read with hash `base`.
+    pub fn based(self, base: String) -> Self {
+        Self { base, ..self }
+    }
 }
 
 /// Whether a value AI gave says nothing (so it changes nothing).
@@ -287,7 +300,7 @@ pub fn compare(whole: Value, key: &str, suggested: Vec<Suggested>, same: impl Fn
         let name = item["name"].as_str().unwrap_or_default().to_string();
         items.push(Proposed { status, at, summary: summary(&item), item, name, reason: s.reason, changes });
     }
-    Proposal { whole, key: key.to_string(), items }
+    Proposal { whole, key: key.to_string(), items, ..Proposal::default() }
 }
 
 /// Whether two named things are the same: the same id, or the same name in any case.

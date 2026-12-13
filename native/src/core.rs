@@ -206,13 +206,15 @@ impl Core {
         }
     }
 
-    /// Opens a saved project (after any other change going on), then its last page.
+    /// Opens a saved project (after any other change going on), then its last page: in turn after the data patches
+    /// sent before it (`taskproxy::app::spawn_ordered`), so a screen's draft sent for the project open now lands there
+    /// before another opens (2026-12-10: opened at once, a draft sent just before could reach the services after).
     pub fn open_project(&mut self, name: &str, path: &str) {
         let (app, inbox, wake, changing) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.changing.clone());
         let (name, path) = (name.to_string(), path.replace('\\', "/"));
         self.kept_page = None;
         self.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        taskproxy::app::spawn(async move { Core::open_now(&app, &inbox, &wake, &changing, name, path).await });
+        taskproxy::app::spawn_ordered(app.turns(), async move { Core::open_now(&app, &inbox, &wake, &changing, name, path).await });
     }
 
     /// Closes the open project, saving it first, and shows home. A project that couldn't be saved stays open, saying

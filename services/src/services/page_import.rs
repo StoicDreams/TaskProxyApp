@@ -19,6 +19,9 @@ const PAGES_FOLDER: &str = ".taskproxy/pages";
 const TO_ROOT: &str = "../../";
 /// The most files one import takes, so choosing a huge folder by mistake can't flood the navigation.
 const MAX_FILES: usize = 1000;
+/// The most of the files' text one import reads in all: each file may be as large as a file shown as text, and a
+/// thousand that large would be held in memory at once.
+const MOST_BYTES: u64 = 64 * 1024 * 1024;
 /// The most navigation folders an override puts a page in, one inside another: the navigation is read and drawn
 /// folder by folder, so thousands sent would run out of stack.
 const MOST_NAV_FOLDERS: usize = 32;
@@ -115,8 +118,23 @@ fn tag_depth_change(line: &str, tag: &str) -> i32 {
     change
 }
 
-/// The last line of the fenced code block or multi-line component that starts at `index`.
-fn block_end(lines: &[&str], index: usize) -> usize {
+// How many lines this thread has looked through for a component's closing tag, for the test that a file of many
+// unclosed tags is read in time in proportion to its lines.
+#[cfg(test)]
+thread_local! {
+    static LINES_LOOKED_AHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many lines a file of `lines` lines may be looked through, in all, for the closing tags of plain tags (`<p>`,
+/// `<string>`) that turn out to have none. Each such tag is prose, found so only by reading on to the file's end, so
+/// a file of nothing but them took time by the square of its lines. Past this, a plain tag is prose without looking.
+fn look_ahead_allowed(lines: usize) -> usize {
+    lines.saturating_mul(4).saturating_add(10_000)
+}
+
+/// The last line of the fenced code block or multi-line component that starts at `index`. `left` is how many more
+/// lines may be looked through for plain tags' closing tags (`look_ahead_allowed`).
+fn block_end(lines: &[&str], index: usize, left: &mut usize) -> usize {
     let line = lines[index];
     if let Some(fence) = FENCE.captures(line) {
         let fence = fence[1].to_string();
@@ -132,7 +150,16 @@ fn block_end(lines: &[&str], index: usize) -> usize {
     let mut depth = tag_depth_change(line, &tag);
     let mut end = index;
     let mut in_fence = false;
+    let plain = !tag.contains('-');
     while depth > 0 && end < lines.len() - 1 {
+        if plain {
+            if *left == 0 {
+                return index;
+            }
+            *left -= 1;
+        }
+        #[cfg(test)]
+        LINES_LOOKED_AHEAD.with(|looked| looked.set(looked.get() + 1));
         end += 1;
         // Tags shown as code examples do not open or close anything.
         if FENCE.is_match(lines[end]) {
@@ -142,7 +169,7 @@ fn block_end(lines: &[&str], index: usize) -> usize {
         }
     }
     // An unclosed plain tag is prose such as "<string> values", not a component.
-    if depth > 0 && !tag.contains('-') {
+    if depth > 0 && plain {
         return index;
     }
     end
@@ -168,6 +195,7 @@ pub(crate) fn split_segments(markdown: &str) -> Vec<String> {
         body.clear();
     };
     let mut index = 0;
+    let mut look_ahead = look_ahead_allowed(lines.len());
     while index < lines.len() {
         let line = lines[index];
         if HEADING.is_match(line) {
@@ -182,7 +210,7 @@ pub(crate) fn split_segments(markdown: &str) -> Vec<String> {
             index += 1;
             continue;
         }
-        let end = block_end(&lines, index);
+        let end = block_end(&lines, index, &mut look_ahead);
         let block = &lines[index..=end];
         let is_segment = (component_tag(line).as_deref() == Some("webui-page-segment")
             && end > index)
@@ -616,6 +644,11 @@ type FolderContents = (String, BTreeMap<String, String>, Vec<String>);
 
 /// The markdown files an import of `folder` (relative to `root`, with "" the whole project) takes.
 fn folder_contents(root: &Path, folder: &str) -> Result<FolderContents, String> {
+    folder_contents_within(root, folder, MOST_BYTES)
+}
+
+/// `folder_contents`, reading at most `most` bytes of the files in all: the files past that are left out, and named.
+fn folder_contents_within(root: &Path, folder: &str, most: u64) -> Result<FolderContents, String> {
     let folder = checked_folder(folder)?;
     ensure_inside_root(root, &root.join(&folder))?;
     let prefix = if folder.is_empty() {
@@ -652,6 +685,7 @@ fn folder_contents(root: &Path, folder: &str) -> Result<FolderContents, String> 
     }
     let mut skipped = Vec::new();
     let mut contents = BTreeMap::new();
+    let mut left = most;
     for file in &files {
         let path = root.join(safe_relative_path(file)?);
         let read = ensure_inside_root(root, &path).and_then(|_| {
@@ -659,7 +693,12 @@ fn folder_contents(root: &Path, folder: &str) -> Result<FolderContents, String> 
             if size > crate::services::projects::TEXT_MAX_BYTES {
                 return Err(String::from("too large"));
             }
-            fs::read_to_string(&path).map_err(|_| String::from("not text"))
+            if size > left {
+                return Err(String::from("too much to import at once with the files before it"));
+            }
+            let text = fs::read_to_string(&path).map_err(|_| String::from("not text"))?;
+            left = left.saturating_sub(text.len() as u64);
+            Ok(text)
         });
         match read {
             Ok(content) => {
@@ -1052,6 +1091,33 @@ mod tests {
             url: Some("/old".into()),
             children: None,
         }
+    }
+
+    /// A file of plain tags that never close is split in time in proportion to its lines (each one read on to the
+    /// file's end for its closing tag, so the time went by the square of the lines), and still read as prose.
+    #[test]
+    fn a_file_of_unclosed_plain_tags_is_split_without_reading_on_from_each() {
+        let lines = 3_000;
+        let markdown = "<p>one\n".repeat(lines);
+        LINES_LOOKED_AHEAD.with(|looked| looked.set(0));
+        let segments = split_segments(&markdown);
+        let looked = LINES_LOOKED_AHEAD.with(|looked| looked.get());
+        assert!(looked <= look_ahead_allowed(lines + 1), "{looked} lines looked through for {lines} lines");
+        assert_eq!(segments.len(), 1, "one segment of prose");
+        assert_eq!(segments[0].matches("<p>one").count(), lines);
+        // A plain tag that does close is still one block, and one that doesn't is prose, as before
+        assert_eq!(split_segments("<div>\n# inside\n</div>\n# Title").len(), 2);
+        assert_eq!(split_segments("<string> values\n# Title").len(), 2);
+    }
+
+    /// An import reads only so much of its files in all: the files past that are left out and named.
+    #[test]
+    fn an_import_reads_only_so_much_text_in_all() {
+        let dir = project(&[("docs/a.md", "# A\n0123456789"), ("docs/b.md", "# B\n0123456789"), ("docs/c.md", "# C")]);
+        let (_, contents, skipped) = folder_contents_within(dir.path(), "docs", 20).unwrap();
+        assert_eq!(contents.keys().map(String::as_str).collect::<Vec<_>>(), ["docs/a.md", "docs/c.md"]);
+        assert_eq!(skipped, ["docs/b.md (too much to import at once with the files before it)"]);
+        assert_eq!(folder_contents(dir.path(), "docs").unwrap().1.len(), 3);
     }
 
     #[test]

@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
+use taskproxy::services::test_runner::repos::{self, REPOS_KEY};
+use crate::tests_page::REPOS;
 
 enum Incoming {
     Listed(String, Result<Value, String>),
@@ -22,6 +24,10 @@ enum Incoming {
     Ended(String, Option<i64>),
     /// What couldn't be done (a choice kept, a link opened), and why, said on the page.
     Failed(String),
+    /// An update refused as the project isn't trusted: what was sent, to send again once it is, and why.
+    Refused(Value, String),
+    /// The repositories worked in were kept: whether one was added, whose dependencies are then looked up.
+    ReposKept(bool),
 }
 
 /// An update asked for, waiting for its notes to be read and the update chosen: the dependency, the version, and
@@ -122,6 +128,8 @@ pub struct DependenciesPage {
     pub showing: usize,
     pub manager: usize,
     pub note: Option<(String, &'static str)>,
+    /// The question asked when the project isn't trusted to run its updates.
+    trust: crate::trust::TrustAsk<Value>,
     /// An update started, for the shell to show in Terminals.
     pub started: Option<String>,
     /// What the daily check found vulnerable, for the shell's alerts.
@@ -178,7 +186,7 @@ impl DependenciesPage {
                 }
             })
         };
-        DependenciesPage { listener, app, wake, inbox, project: None, listed: None, checking: false, showing: 0, manager: 0, note: None, started: None, alerts: Vec::new(), tried: None, confirm: crate::protect::Confirm::default(), pending: None, updating: Default::default(), targets: Default::default(), updating_to: Default::default(), results: Default::default(), chosen: None, opened: None }
+        DependenciesPage { listener, app, wake, inbox, project: None, listed: None, checking: false, showing: 0, manager: 0, note: None, trust: crate::trust::TrustAsk::default(), started: None, alerts: Vec::new(), tried: None, confirm: crate::protect::Confirm::default(), pending: None, updating: Default::default(), targets: Default::default(), updating_to: Default::default(), results: Default::default(), chosen: None, opened: None }
     }
 
     /// The update choices kept for the open project: on a branch of its own, and the tests run after.
@@ -324,7 +332,11 @@ impl DependenciesPage {
         let tested = args["test"] == true;
         let (file, to) = (args["file"].as_str().unwrap_or_default().to_string(), args["version"].as_str().unwrap_or_default().to_string());
         self.targets.entry(name.clone()).or_default().push((file, to));
-        self.call("dependency_update", args, move |r| Incoming::Started(name, tested, r.map(|v| v.as_str().unwrap_or_default().to_string())));
+        let sent = args.clone();
+        self.call("dependency_update", args, move |r| match r {
+            Err(err) if crate::trust::is_refusal(&err) => Incoming::Refused(sent, err),
+            r => Incoming::Started(name, tested, r.map(|v| v.as_str().unwrap_or_default().to_string())),
+        });
     }
 
     /// The daily check's settings for the open project (none: off).
@@ -341,6 +353,36 @@ impl DependenciesPage {
             }
             wake();
         });
+    }
+
+    /// Keeps which repositories the open project works in (the choice Tests shares), looking the dependencies up
+    /// again when one was added (a removed one's are only no longer shown).
+    fn set_repos(&self, chosen: Vec<String>, added: bool) {
+        let Some((id, _)) = taskproxy::shell_view::project_value(&self.app, REPOS_KEY) else { return };
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let args = json!({ "id": id, "patch": { "set": { REPOS_KEY: chosen } }, "screen": "native-dependencies" });
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let kept = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(match kept {
+                    Ok(()) => Incoming::ReposKept(added),
+                    Err(err) => Incoming::Failed(format!("The repositories chosen couldn't be kept: {err}")),
+                });
+            }
+            wake();
+        });
+    }
+
+    /// The repositories of the open project to choose from, each with whether it's worked in (none for a project that
+    /// is one repository), and the folders worked in (`""` the root's).
+    fn repos(&self) -> (Vec<(String, bool)>, Vec<String>) {
+        let Some(root) = taskproxy::shell_view::open_project_path(&self.app) else { return (Vec::new(), vec![String::new()]) };
+        let root = std::path::PathBuf::from(root);
+        let scope = repos::chosen(&self.app, &root);
+        (repos::of(&root).into_iter().map(|r| { let on = scope.contains(&r); (r, on) }).collect(), scope)
     }
 
     /// Keeps the daily check's settings.
@@ -376,6 +418,8 @@ impl DependenciesPage {
             self.results.clear();
             // (An update running in the other project says nothing here when it ends)
             self.updating.clear();
+            self.updating_to.clear();
+            self.targets.clear();
             self.chosen = None;
         }
         for item in self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default() {
@@ -407,8 +451,31 @@ impl DependenciesPage {
                     self.updating.insert(terminal.clone(), (name, tested));
                     self.started = Some(terminal);
                 }
-                Incoming::Started(_, _, Err(err)) => self.note = Some((err, "danger")),
+                Incoming::Started(name, _, Err(err)) => {
+                    // (An update that never started has no run to end: its target goes, or the next update of the
+                    // same dependency took it and showed its row at the version this one was going to)
+                    if let Some(targets) = self.targets.get_mut(&name).filter(|t| !t.is_empty()) {
+                        targets.remove(0);
+                    }
+                    self.note = Some((err, "danger"));
+                }
                 Incoming::Failed(said) => self.note = Some((said, "danger")),
+                Incoming::Refused(sent, err) => {
+                    // (Not started: its target goes, as any update's that didn't start; it's asked for again once
+                    // the project's trusted)
+                    let name = sent["name"].as_str().unwrap_or_default().to_string();
+                    if let Some(targets) = self.targets.get_mut(&name).filter(|t| !t.is_empty()) {
+                        targets.remove(0);
+                    }
+                    if !self.trust.ask_if_refused(&self.app, &err, sent) {
+                        self.note = Some((err, "danger"));
+                    }
+                }
+                Incoming::ReposKept(added) => {
+                    if added && !self.checking {
+                        self.check();
+                    }
+                }
                 Incoming::Notes(name, notes) => {
                     if let Some(pending) = self.pending.as_mut().filter(|p| p.dependency["name"] == name.as_str()) {
                         pending.notes = Some(notes);
@@ -450,6 +517,11 @@ impl DependenciesPage {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.watch();
+        let wake = self.wake.clone();
+        if let Some(sent) = self.trust.ui(ui, &self.app, &wake) {
+            let confirmed = sent["confirmed"] == true;
+            self.send_update(sent, confirmed);
+        }
         let what = match self.confirm.pending.as_ref().map_or(0, |(batch, _)| batch.len()) {
             1 => String::from("update this dependency"),
             n => format!("update these {n} dependencies"),
@@ -468,6 +540,9 @@ impl DependenciesPage {
             return;
         }
         let rows: Vec<Value> = self.listed.as_ref().and_then(|l| l.as_ref().ok()).and_then(|l| l["dependencies"].as_array().cloned()).unwrap_or_default();
+        // (Only the repositories worked in: one unticked since the check is no longer shown, nor updated)
+        let (choices, scope) = self.repos();
+        let rows: Vec<Value> = rows.into_iter().filter(|d| scope.iter().any(|r| r.is_empty() || d["file"].as_str().is_some_and(|f| f.starts_with(&format!("{r}/"))))).collect();
         let in_range: Vec<Value> = rows.iter().filter(|d| d["updateInRange"].is_string()).cloned().collect();
         // Update every one in range, then Check, the primary action, at the header's right
         let check = if self.listed.is_none() { "Check Dependencies" } else { "Check Again" };
@@ -488,6 +563,29 @@ impl DependenciesPage {
             && crate::widgets::alert(ui, &text, variant, true)
         {
             self.note = None;
+        }
+        // (A project holding several repositories: which of them are worked in, the choice Tests shares)
+        if !choices.is_empty() {
+            let mut ticks: Vec<bool> = choices.iter().map(|(_, on)| *on).collect();
+            let switched = crate::widgets::action_row(
+                ui,
+                |ui| {
+                    crate::widgets::row_label(ui, REPOS);
+                    let mut switched = None;
+                    for (at, (repo, _)) in choices.iter().enumerate() {
+                        if crate::widgets::row_checkbox(ui, &mut ticks[at], repo).changed() {
+                            switched = Some(at);
+                        }
+                    }
+                    switched
+                },
+                &[],
+            )
+            .0;
+            if let Some(at) = switched {
+                let chosen: Vec<String> = choices.iter().zip(&ticks).filter(|(_, on)| **on).map(|((r, _), _)| r.clone()).collect();
+                self.set_repos(chosen, ticks[at]);
+            }
         }
         // The daily check, then what shows: bordered boxes side by side (the checks, with the filters once listed)
         if !matches!(self.listed, Some(Ok(_))) {
@@ -855,6 +953,39 @@ mod tests {
         assert!(!shown(&serde, 1, "") && !shown(&serde, 2, "") && shown(&serde, 0, "cargo") && !shown(&serde, 0, "npm"));
     }
 
+    /// A project folder holding several repositories shows each by Repos (the choice Tests shares), all ticked to
+    /// begin with; unticking one keeps the choice with the project and hides its dependencies and their updates.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_repositories_whose_dependencies_are_shown_are_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = dir.path().join("team");
+        for repo in ["admin", "shop"] {
+            std::fs::create_dir_all(team.join(repo)).unwrap();
+            git2::Repository::init(team.join(repo)).unwrap();
+        }
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = team.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Team", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(DependenciesPage::new(app.clone(), Arc::new(|| {}))));
+        let row = |repo: &str| json!({ "name": format!("{repo}-lib"), "manager": "npm", "file": format!("{repo}/package.json"), "current": "1.0.0", "inRange": "1.0.1", "updateInRange": "npm install x", "range": "^1.0.0", "newest": "1.0.1", "step": "patch", "vulnerable": [] });
+        let drawn = page.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1400.0, 900.0)).steps(2);
+        page.borrow_mut().receive_for_test(Ok(json!({ "dependencies": [row("admin"), row("shop")] })));
+        harness.steps(3);
+        assert_eq!(harness.get(Role::CheckBox, "admin").toggled, Some(true.into()), "every one to begin with");
+        assert!(harness.query(Role::Label, "admin-lib").is_some() && harness.query(Role::Button, "Update 2 in Range").is_some(), "{}", harness.tree().dump());
+        harness.click(Role::CheckBox, "admin");
+        let started = std::time::Instant::now();
+        while harness.query(Role::Label, "admin-lib").is_some() || harness.query(Role::CheckBox, "admin").is_some_and(|b| b.toggled == Some(true.into())) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "admin's never hidden: {}", harness.tree().dump());
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(harness.query(Role::Label, "shop-lib").is_some() && harness.query(Role::Button, "Update 1 in Range").is_some(), "{}", harness.tree().dump());
+        assert_eq!(taskproxy::shell_view::project_value(&app, REPOS_KEY).map(|(_, v)| v), Some(json!(["shop"])));
+    }
+
     /// Checked once a day: a project with it on and never checked is looked up wherever the window is, the check kept
     /// with what was vulnerable, which is said once.
     #[tokio::test(flavor = "multi_thread")]
@@ -896,8 +1027,8 @@ mod tests {
         assert!(!failing.checking, "not tried again within the hour");
     }
 
-    /// Checking lists the project's dependencies from the registry, and a vulnerable one's update runs in a trusted
-    /// project.
+    /// Checking lists the project's dependencies from the registry, and a vulnerable one's update runs once the project
+    /// is trusted, which Update asks for (2026-12-12: an untrusted project's update only said to trust it).
     #[tokio::test(flavor = "multi_thread")]
     async fn dependencies_are_checked_and_one_updated() {
         let dir = tempfile::tempdir().unwrap();
@@ -909,7 +1040,6 @@ mod tests {
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path.clone() } })).unwrap()).await.unwrap();
-        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" })).unwrap()).await.unwrap();
         let played = taskproxy::os::play(&app);
         played.answer("https://registry.npmjs.org/lodash", 200, r#"{ "versions": { "4.17.20": {}, "4.17.21": {} } }"#);
         played.reply("https://api.osv.dev/v1/query", taskproxy::os::HttpReply { status: 200, headers: Vec::new(), body: br#"{ "vulns": [{ "id": "GHSA-1", "summary": "Prototype pollution" }] }"#.to_vec() });
@@ -933,6 +1063,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "listed", &|h| h.query(Role::Button, "Update lodash in Range").is_some());
         h.get_label("1 dependencies: 1 with an update, 1 vulnerable");
@@ -945,7 +1076,10 @@ mod tests {
         h.click(Role::CheckBox, "Run the Tests After").step();
         until(&mut h, "choices kept", &|_| page.borrow().choices() == (true, true));
         h.click(Role::Button, "Update").step();
+        until(&mut h, "asked to trust", &|h| h.query(Role::Button, "Trust Project").is_some());
+        h.click(Role::Button, "Trust Project").step();
         until(&mut h, "updating", &|_| page.borrow().started.is_some());
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
         let started = Instant::now();
         while !ran.lock().unwrap().iter().any(|script| script.contains("npm install lodash@4.17.21")) {
             assert!(started.elapsed() < Duration::from_secs(60));
@@ -1008,6 +1142,25 @@ mod tests {
         page.inbox.lock().unwrap().extend([Incoming::Started(String::from("xunit"), false, Ok(String::from("Update: xunit 3"))), Incoming::Ended(String::from("Update: xunit 3"), Some(1))]);
         page.watch();
         assert_eq!(page.listed.clone().unwrap().unwrap()["dependencies"][0]["current"], "4.0.2");
+    }
+
+    /// An update that couldn't start lets its version go: the next update of the same dependency, ending well, shows
+    /// its row at the version that one went to (2026-12-10: it took the failed one's, and showed a version never
+    /// installed).
+    #[test]
+    fn an_update_that_couldnt_start_leaves_the_next_ones_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = DependenciesPage::new(app, Arc::new(|| {}));
+        page.listed = Some(Ok(json!({ "dependencies": [{ "name": "lodash", "file": "package.json", "current": "4.17.20", "inRange": "4.17.21", "newest": "5.0.0" }] })));
+        page.targets.insert(String::from("lodash"), vec![(String::from("package.json"), String::from("5.0.0")), (String::from("package.json"), String::from("4.17.21"))]);
+        page.inbox.lock().unwrap().extend([
+            Incoming::Started(String::from("lodash"), false, Err(String::from("Not trusted."))),
+            Incoming::Started(String::from("lodash"), false, Ok(String::from("Update: lodash"))),
+            Incoming::Ended(String::from("Update: lodash"), Some(0)),
+        ]);
+        page.watch();
+        assert_eq!(page.listed.clone().unwrap().unwrap()["dependencies"][0]["current"], "4.17.21");
     }
 
     /// An update started without its tests (Update in Range) never says its tests passed, though the dialog's Run the

@@ -448,15 +448,23 @@ impl Files {
             return;
         }
         let path = tab.path.clone();
+        let Some(revision) = tab.editor.as_ref().map(CodeEditor::revision) else { return };
         let (tab_size, spaces) = tab.editor.as_ref().map_or((4, true), |e| {
             let unit = e.indent_unit();
             (if unit == "\t" { 4 } else { unit.len().max(1) }, unit != "\t")
         });
-        self.call("lsp_request", json!({ "path": path.clone(), "kind": "formatting", "line": 0, "ch": 0, "extra": { "tabSize": tab_size, "insertSpaces": spaces } }), move |result| Incoming::Formatted { path, result });
+        self.call("lsp_request", json!({ "path": path.clone(), "kind": "formatting", "line": 0, "ch": 0, "extra": { "tabSize": tab_size, "insertSpaces": spaces } }), move |result| Incoming::Formatted { path, revision, result });
     }
 
-    /// The formatting answered: its edits made.
-    pub(super) fn take_formatted(&mut self, path: String, result: Result<Value, String>) {
+    /// The formatting answered for the text at `revision`: its edits made, unless the text changed since (they'd land
+    /// in the wrong places: 2026-12-10, they did).
+    pub(super) fn take_formatted(&mut self, path: String, revision: u64, result: Result<Value, String>) {
+        let now = self.tabs.iter().find(|t| t.path == path).and_then(|t| t.editor.as_ref()).map(CodeEditor::revision);
+        if result.is_ok() && now != Some(revision) {
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            self.note = Some(format!("{name} changed while it was being formatted, so it was left as it is. Format it again."));
+            return;
+        }
         match result {
             Ok(edits) if edits.as_array().is_some_and(|e| e.is_empty()) => self.note = Some(String::from("Already formatted.")),
             Ok(edits) => {

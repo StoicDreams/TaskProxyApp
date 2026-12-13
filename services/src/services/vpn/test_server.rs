@@ -58,6 +58,10 @@ pub struct Server {
     pub ip: VecDeque<Vec<u8>>,
     pub seen: Arc<Mutex<Seen>>,
     next_key_id: u8,
+    /// Its key method 2 answer is sent in two control packets, its second part after the first is sent.
+    pub split_hello: bool,
+    /// The second part, waiting for the first to go.
+    hello_rest: Option<(usize, Vec<u8>)>,
 }
 
 impl Server {
@@ -66,7 +70,7 @@ impl Server {
             Some(key) => Wrap::Crypt(Box::new(TlsCrypt::new(key, true).unwrap())),
             None => Wrap::Plain,
         };
-        Server { setup, wrap, local_sid: rand::random(), remote_sid: None, keys: Vec::new(), primary: None, outgoing: VecDeque::new(), ip: VecDeque::new(), seen: Arc::default(), next_key_id: 1 }
+        Server { setup, wrap, local_sid: rand::random(), remote_sid: None, keys: Vec::new(), primary: None, outgoing: VecDeque::new(), ip: VecDeque::new(), seen: Arc::default(), next_key_id: 1, split_hello: false, hello_rest: None }
     }
 
     fn new_key(&self, id: u8, opcode: u8) -> Key {
@@ -137,6 +141,10 @@ impl Server {
         }
         self.progress(at);
         self.flush(now);
+        if let Some((at, rest)) = self.hello_rest.take() {
+            let _ = self.keys[at].tls.writer().write_all(&rest);
+            self.flush(now);
+        }
     }
 
     fn progress(&mut self, at: usize) {
@@ -158,7 +166,14 @@ impl Server {
             drop(seen);
             let key = &mut self.keys[at];
             let hello_back = ServerHello { random1: key.random.0.random1, random2: key.random.0.random2, options: String::from("V4,dev-type tun,link-mtu 1549,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth [null-digest],keysize 256,key-method 2,tls-server") };
-            let _ = key.tls.writer().write_all(&hello_back.encode());
+            let encoded = hello_back.encode();
+            if self.split_hello {
+                let _ = key.tls.writer().write_all(&encoded[..20]);
+                self.hello_rest = Some((at, encoded[20..].to_vec()));
+            } else {
+                let _ = key.tls.writer().write_all(&encoded);
+            }
+            let key = &mut self.keys[at];
             key.client = Some(hello);
             if key.id != 0 {
                 self.make_keys(at);

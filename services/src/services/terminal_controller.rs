@@ -1,5 +1,7 @@
 use crate::prelude::*;
 use crate::services::runs::{self, RunRequest, RunTarget};
+use crate::services::page_scripts::ScriptLanguage;
+use crate::services::script_shell;
 use crate::os::{Os, PtyStarted, Spec, StartEnv, TerminalSize};
 use std::io::{Read, Write};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
@@ -8,6 +10,11 @@ use tokio::sync::{mpsc, oneshot};
 /// Output is sent to the UI in batches, so chatty scripts do not flood it with events.
 const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const OUTPUT_BATCH_LIMIT: usize = 256;
+/// The most text one batch holds when more output is already waiting than `OUTPUT_BATCH_LIMIT` reads.
+const OUTPUT_BATCH_BYTES: usize = 1024 * 1024;
+/// How many reads of a script's output wait to be sent on. A script printing faster than its output is sent on waits
+/// to print, as it would in any terminal, rather than its output filling memory.
+const OUTPUT_QUEUE: usize = 1024;
 const OUTPUT_READ_SIZE: usize = 16 * 1024;
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Used until Terminals reports the size of its view.
@@ -81,6 +88,8 @@ pub(crate) struct ScriptStarted {
     message: String,
     /// Whether the script runs in a pseudo-terminal, so it can take input and redraw its output.
     pub interactive: bool,
+    /// What runs it: "PowerShell" or "Proxy Terminal" (`script_shell::Runner::name`).
+    pub shell: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -302,7 +311,7 @@ fn unfinished_char(bytes: &[u8]) -> usize {
 async fn pump_piped<R: AsyncRead + Unpin>(
     stream: R,
     is_error: bool,
-    output: mpsc::UnboundedSender<Vec<u8>>,
+    output: mpsc::Sender<Vec<u8>>,
 ) {
     let mut reader = BufReader::new(stream);
     let mut buffer = Vec::new();
@@ -328,6 +337,7 @@ async fn pump_piped<R: AsyncRead + Unpin>(
             && !only_line_end
             && output
                 .send(piped_line_text(&buffer, is_error).into_bytes())
+                .await
                 .is_err()
         {
             break;
@@ -366,7 +376,7 @@ impl Drop for EndUnlessWaited {
 /// Reads a pseudo-terminal on its own thread, since its reader blocks.
 fn pump_pty(
     mut reader: Box<dyn Read + Send>,
-    output: mpsc::UnboundedSender<Vec<u8>>,
+    output: mpsc::Sender<Vec<u8>>,
     control: Arc<PtyControl>,
 ) {
     std::thread::spawn(move || {
@@ -381,7 +391,8 @@ fn pump_pty(
                     if answer {
                         control.answer(CURSOR_AT_START);
                     }
-                    if !bytes.is_empty() && output.send(bytes).is_err() {
+                    // (Waits while the queue is full: this is a thread of its own)
+                    if !bytes.is_empty() && output.blocking_send(bytes).is_err() {
                         break;
                     }
                 }
@@ -389,7 +400,7 @@ fn pump_pty(
         }
         let rest = startup.finish();
         if !rest.is_empty() {
-            let _ = output.send(rest);
+            let _ = output.blocking_send(rest);
         }
     });
 }
@@ -485,14 +496,22 @@ fn decode_chunk(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
     }
 }
 
-/// Collects output into batches of text, calling `emit` for each.
-async fn batch_output<F: Fn(String)>(mut chunks: mpsc::UnboundedReceiver<Vec<u8>>, emit: F) {
+/// Collects output into batches of text, calling `emit` for each: what has arrived, every `OUTPUT_FLUSH_INTERVAL`.
+async fn batch_output<F: Fn(String)>(mut chunks: mpsc::Receiver<Vec<u8>>, emit: F) {
     let mut carry = Vec::new();
     let mut batch = Vec::new();
     while chunks.recv_many(&mut batch, OUTPUT_BATCH_LIMIT).await > 0 {
         let mut text = String::new();
         for chunk in batch.drain(..) {
             text.push_str(&decode_chunk(&mut carry, &chunk));
+        }
+        // (More waiting already goes in this batch, up to its size: a batch of so many reads at most, however small,
+        // sent a script's many short lines on far slower than it printed them, the rest waiting in memory)
+        while text.len() < OUTPUT_BATCH_BYTES {
+            match chunks.try_recv() {
+                Ok(chunk) => text.push_str(&decode_chunk(&mut carry, &chunk)),
+                Err(_) => break,
+            }
         }
         if !text.is_empty() {
             emit(text);
@@ -510,7 +529,7 @@ async fn emit_output(
     project_id: String,
     terminal_id: String,
     run: u64,
-    chunks: mpsc::UnboundedReceiver<Vec<u8>>,
+    chunks: mpsc::Receiver<Vec<u8>>,
 ) {
     batch_output(chunks, |data| {
         runs::output(&app, &project_id, &terminal_id, run, data);
@@ -619,12 +638,11 @@ pub(crate) async fn spawn_script(
     let (cols, rows) = (request.cols, request.rows);
     // Dynamic PowerShell Resolution
     let looking = os.clone();
-    let (installed, executable) = task::spawn_blocking(move || resolve_pwsh(looking.as_ref()))
+    let (installed, pwsh) = task::spawn_blocking(move || resolve_pwsh(looking.as_ref()))
         .await
         .map_err(|e| e.to_string())?;
-    if !installed {
-        return Err("PowerShell is not installed on this system.".into());
-    }
+    let pwsh = installed.then_some(pwsh);
+    let choice = script_shell::Choice::from_value(&crate::shell_view::app_value(app_handle, script_shell::SETTINGS_KEY));
     let project_id = target.project_id.clone();
     let project_path = target.project_path.clone();
     let key = script_key(&project_id, &terminal_id);
@@ -644,12 +662,14 @@ pub(crate) async fn spawn_script(
 
     // Temp scripts can hold secrets, so every way out of here must remove them.
     let mut temp_cleanup = None;
+    // (A Proxy Terminal block runs from a `.proxsh` file, which Proxy Terminal reads as its own language)
+    let extension = request.language.extension();
     let script_path = if is_existing_file {
         candidate_path
     } else {
         let temp_dir = temp_script_dir(app_handle)?;
         let temp_path = if terminal_id == "live" {
-            temp_dir.join(format!("taskproxy_live_{}.ps1", Uuid::now_v7().simple()))
+            temp_dir.join(format!("taskproxy_live_{}.{extension}", Uuid::now_v7().simple()))
         } else {
             let safe_name: String = terminal_id
                 .chars()
@@ -661,10 +681,10 @@ pub(crate) async fn spawn_script(
                     }
                 })
                 .collect();
-            let file_name = if safe_name.to_lowercase().ends_with(".ps1") {
+            let file_name = if safe_name.to_lowercase().ends_with(&format!(".{extension}")) {
                 safe_name
             } else {
-                format!("{}.ps1", safe_name)
+                format!("{safe_name}.{extension}")
             };
             temp_dir.join(format!(
                 "taskproxy_tmp_{}_{}",
@@ -677,15 +697,21 @@ pub(crate) async fn spawn_script(
         temp_cleanup = Some(TempFileCleanup(temp_path.clone()));
         temp_path
     };
+    // PowerShell, or Proxy Terminal for what it can translate (asked only when it would run it)
+    let script_text = if is_existing_file { fs::read_to_string(&script_path).unwrap_or_default() } else { script_content.clone() };
+    let script_dir = script_path.parent().map(Path::to_path_buf);
+    let project_dir = working_dir.clone();
+    let runner = match request.language {
+        // (Proxy Terminal's own language: always Proxy Terminal, never translated, never PowerShell)
+        ScriptLanguage::Proxy => script_shell::proxy_terminal(os.own_program())?,
+        ScriptLanguage::PowerShell => script_shell::choose(choice, pwsh, os.own_program(), || {
+            script_shell::translates(&script_text, if is_existing_file { script_dir.as_deref() } else { None }, &project_dir)
+        })?,
+    };
+    let executable = runner.program().to_string();
+    let shell = runner.name().to_string();
     if in_separate_window {
-        let pwsh_args = || {
-            let mut list: Vec<String> = ["-NoExit", "-ExecutionPolicy", "Bypass", "-File"]
-                .map(String::from)
-                .to_vec();
-            list.push(script_path.to_string_lossy().into_owned());
-            list.extend(args.iter().cloned());
-            list
-        };
+        let pwsh_args = || runner.args(&["-NoExit", "-ExecutionPolicy", "Bypass"], &script_path, &args);
         // The computer's own environment rather than an AppImage's, then the script's, with the user's PATH
         let own_env = || {
             os.host_env()
@@ -706,14 +732,13 @@ pub(crate) async fn spawn_script(
             // Every part of the shell command is single-quoted, where the shell expands nothing, and the command is
             // then written as an AppleScript string.
             let mut command = format!(
-                "cd {} && {} -NoExit -ExecutionPolicy Bypass -File {}",
+                "cd {} && {}",
                 shell_quote(&working_dir.to_string_lossy()),
                 shell_quote(&executable),
-                shell_quote(&script_path.to_string_lossy())
             );
-            for arg in &args {
+            for arg in pwsh_args() {
                 command.push(' ');
-                command.push_str(&shell_quote(arg));
+                command.push_str(&shell_quote(&arg));
             }
             let apple_script = format!(
                 "tell application \"Terminal\"\n\tactivate\n\tdo script {}\nend tell",
@@ -774,17 +799,11 @@ pub(crate) async fn spawn_script(
         return Ok(ScriptStarted {
             message: "Script launched in separate OS window.".into(),
             interactive: false,
+            shell,
         });
     }
-    let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
-    let mut pwsh_args: Vec<String> = vec![
-        "-ExecutionPolicy".into(),
-        "Bypass".into(),
-        "-NoProfile".into(),
-        "-File".into(),
-        script_path.to_string_lossy().into_owned(),
-    ];
-    pwsh_args.extend(args.iter().cloned());
+    let (chunk_tx, chunk_rx) = mpsc::channel(OUTPUT_QUEUE);
+    let pwsh_args = runner.args(&["-ExecutionPolicy", "Bypass", "-NoProfile"], &script_path, &args);
     // A pseudo-terminal lets scripts redraw progress, show colors, and take input. Scripts still run
     // with piped output if one cannot be opened.
     let pty = match os.start_pty(
@@ -852,8 +871,7 @@ pub(crate) async fn spawn_script(
         let spec = Spec::new(&executable)
             // Nothing can answer a prompt without a terminal, so fail instead of waiting forever. Before `-File`, since
             // everything after the file is the script's own parameters.
-            .arg("-NonInteractive")
-            .args(pwsh_args.iter().cloned())
+            .args(runner.args(&["-NonInteractive", "-ExecutionPolicy", "Bypass", "-NoProfile"], &script_path, &args))
             .envs(env.iter().map(|(name, value)| (name.clone(), Some(value.clone()))))
             .cwd(&working_dir)
             .piped_out()
@@ -909,6 +927,7 @@ pub(crate) async fn spawn_script(
     Ok(ScriptStarted {
         message: "Script started".into(),
         interactive,
+        shell,
     })
 }
 
@@ -1123,7 +1142,7 @@ mod tests {
 
     #[tokio::test]
     async fn piped_output_keeps_flowing_after_invalid_utf8() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(OUTPUT_QUEUE);
         let input: &[u8] = b"first\r\nbad \xFF byte\nlast";
         pump_piped(input, false, tx).await;
         let mut text = String::new();
@@ -1137,7 +1156,7 @@ mod tests {
     /// character split at the limit comes whole in the next part.
     #[tokio::test]
     async fn a_piped_line_with_no_end_is_shown_in_parts_of_a_bounded_size() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(OUTPUT_QUEUE);
         let mut input = vec![b'a'; PIPED_MOST_LINE - 1];
         input.extend_from_slice("✓".as_bytes());
         input.extend(std::iter::repeat_n(b'b', 3 * PIPED_MOST_LINE));
@@ -1156,7 +1175,7 @@ mod tests {
     #[tokio::test]
     async fn a_line_cut_at_the_limit_by_its_line_end_shows_no_empty_line() {
         for end in ["\n", "\r\n"] {
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(OUTPUT_QUEUE);
             let at = PIPED_MOST_LINE - end.len() + 1;
             let mut input = vec![b'a'; at];
             input.extend_from_slice(end.as_bytes());
@@ -1172,7 +1191,7 @@ mod tests {
 
     #[tokio::test]
     async fn piped_error_lines_are_colored_red() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(OUTPUT_QUEUE);
         pump_piped(&b"oops\n"[..], true, tx).await;
         let chunk = String::from_utf8(rx.recv().await.unwrap()).unwrap();
         assert_eq!(chunk, "\x1b[31moops\x1b[0m\r\n");
@@ -1200,14 +1219,70 @@ mod tests {
 
     #[tokio::test]
     async fn output_is_batched_and_an_unfinished_character_is_flushed_at_the_end() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(b"one ".to_vec()).unwrap();
-        tx.send(b"two".to_vec()).unwrap();
-        tx.send(vec![0xE2, 0x9C]).unwrap();
+        let (tx, rx) = mpsc::channel(OUTPUT_QUEUE);
+        tx.try_send(b"one ".to_vec()).unwrap();
+        tx.try_send(b"two".to_vec()).unwrap();
+        tx.try_send(vec![0xE2, 0x9C]).unwrap();
         drop(tx);
         let emitted = std::sync::Mutex::new(Vec::new());
         batch_output(rx, |text| emitted.lock().unwrap().push(text)).await;
         assert_eq!(emitted.into_inner().unwrap(), ["one two", "\u{FFFD}"]);
+    }
+
+    /// Many short reads already waiting go out as one batch, not one batch for each few hundred of them with a wait
+    /// between (a script's many short lines were sent on far slower than it printed them, the rest kept in memory).
+    #[tokio::test]
+    async fn many_short_reads_already_waiting_go_out_as_one_batch() {
+        let (tx, rx) = mpsc::channel(10 * OUTPUT_BATCH_LIMIT);
+        for n in 0..10 * OUTPUT_BATCH_LIMIT {
+            tx.try_send(format!("{n}\r\n").into_bytes()).unwrap();
+        }
+        drop(tx);
+        let emitted = std::sync::Mutex::new(Vec::new());
+        batch_output(rx, |text| emitted.lock().unwrap().push(text)).await;
+        let emitted = emitted.into_inner().unwrap();
+        assert_eq!(emitted.len(), 1, "one batch");
+        assert_eq!(emitted[0].lines().count(), 10 * OUTPUT_BATCH_LIMIT);
+        assert!(emitted[0].ends_with(&format!("{}\r\n", 10 * OUTPUT_BATCH_LIMIT - 1)));
+    }
+
+    /// A batch holds only so much: more waiting than that goes out in the next.
+    #[tokio::test]
+    async fn a_batch_holds_only_so_much_of_what_waits() {
+        let (tx, rx) = mpsc::channel(OUTPUT_QUEUE);
+        let chunk = vec![b'x'; OUTPUT_READ_SIZE];
+        let chunks = 2 * OUTPUT_BATCH_LIMIT + OUTPUT_BATCH_BYTES / OUTPUT_READ_SIZE;
+        for _ in 0..chunks {
+            tx.try_send(chunk.clone()).unwrap();
+        }
+        drop(tx);
+        let emitted = std::sync::Mutex::new(Vec::new());
+        batch_output(rx, |text| emitted.lock().unwrap().push(text.len())).await;
+        let emitted = emitted.into_inner().unwrap();
+        assert!(emitted.len() > 1, "{emitted:?}");
+        assert_eq!(emitted.iter().sum::<usize>(), chunks * OUTPUT_READ_SIZE, "nothing lost");
+        assert!(emitted.iter().all(|size| *size <= OUTPUT_BATCH_LIMIT * OUTPUT_READ_SIZE + OUTPUT_BATCH_BYTES), "{emitted:?}");
+    }
+
+    /// A script printing faster than its output is sent on waits to print, as in any terminal: its lines wait in a
+    /// queue of a set length, never in memory without end.
+    #[tokio::test]
+    async fn a_piped_script_waits_while_its_output_queue_is_full() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let input = b"one\ntwo\nthree\nfour\n";
+        let mut pump = Box::pin(pump_piped(&input[..], false, tx));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(pump.as_mut(), &mut context).is_pending(), "it waits with two lines queued");
+        assert_eq!(rx.len(), 2);
+        let reading = tokio::spawn(async move {
+            let mut text = String::new();
+            while let Some(chunk) = rx.recv().await {
+                text.push_str(&String::from_utf8(chunk).unwrap());
+            }
+            text
+        });
+        pump.await;
+        assert_eq!(reading.await.unwrap(), "one\r\ntwo\r\nthree\r\nfour\r\n");
     }
 
     #[test]
@@ -1273,6 +1348,7 @@ mod tests {
             cols: Some(100),
             rows: Some(20),
             content_only: true,
+            language: Default::default(),
         }
     }
 
@@ -1507,14 +1583,174 @@ mod tests {
         );
     }
 
+    /// A computer with no programs, as the played one has none, for Proxy Terminal run in a test.
+    struct NoPrograms;
+
+    impl proxsh::system::System for NoPrograms {
+        fn find(&self, _: &str, _: &str, _: &Path) -> Option<String> {
+            None
+        }
+
+        fn run(&self, _: &proxsh::system::Spawn, _: proxsh::system::Input, _: proxsh::system::Output, _: proxsh::system::Output) -> io::Result<i32> {
+            Err(io::Error::other("no programs"))
+        }
+
+        fn start(&self, _: &proxsh::system::Spawn, _: bool, _: proxsh::system::StartIo) -> io::Result<Box<dyn proxsh::system::Running>> {
+            Err(io::Error::other("no programs"))
+        }
+
+        fn affinity(&self, _: u32) -> io::Result<u64> {
+            Err(io::Error::other("no processes"))
+        }
+
+        fn set_affinity(&self, _: u32, _: u64) -> io::Result<()> {
+            Err(io::Error::other("no processes"))
+        }
+
+        // (A clock that never moves, in UTC: a test never reads this computer's)
+        fn now_ms(&self) -> i64 {
+            0
+        }
+
+        fn local_offset(&self, _: i64) -> i32 {
+            0
+        }
+
+        fn pid(&self) -> u32 {
+            1
+        }
+
+        fn processes(&self) -> io::Result<Vec<proxsh::system::ProcessInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn stop(&self, pid: u32) -> io::Result<()> {
+            Err(io::Error::other(format!("no process {pid}")))
+        }
+
+        fn listeners(&self) -> io::Result<Vec<proxsh::system::Listener>> {
+            Ok(Vec::new())
+        }
+
+        fn addresses(&self) -> io::Result<Vec<proxsh::system::NetAddress>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Plays Task Proxy's own program as the real one runs with `--proxy-terminal`: Proxy Terminal, here in the test.
+    fn play_proxy_terminal(played: &Played) {
+        played.program(crate::os::played::OWN_PROGRAM, |call| {
+            let args = call.args.clone();
+            let out = proxsh::system::SharedWriter::new(call.stdout);
+            let config = proxsh::Config {
+                system: Arc::new(NoPrograms),
+                env: call.env.clone(),
+                cwd: call.cwd.clone().unwrap_or_default(),
+                stdout: proxsh::Term::Writer(out.clone()),
+                stderr: proxsh::Term::Writer(out),
+                stdin: false,
+                color: false,
+            };
+            assert_eq!(args.first().map(String::as_str), Some(script_shell::PROXY_TERMINAL_ARG));
+            proxsh::cli::run(proxsh::cli::action(&args), config)
+        });
+    }
+
+    fn choose_shell(app: &AppCtx, choice: &str) {
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.insert(script_shell::SETTINGS_KEY.into(), serde_json::json!(choice));
+    }
+
+    /// Without PowerShell, a script runs with Proxy Terminal (Task Proxy's own program), translated, with its
+    /// parameters, and Terminals is told so.
     #[tokio::test]
-    async fn without_powershell_a_script_says_so() {
+    async fn without_powershell_a_script_runs_with_proxy_terminal() {
         let (app, _, target, _dir) = played_app(|_| 0);
-        // A computer without PowerShell
         let bare = crate::os::play(&app);
-        let refused = runs::start_now(&app, &target, &request("x")).await.unwrap_err();
-        assert_eq!(refused, "PowerShell is not installed on this system.");
-        assert!(bare.calls().is_empty());
+        play_proxy_terminal(&bare);
+        let script = "param([switch]$Fast)\n$items = @('a', 'b') | ForEach-Object { $_.ToUpper() }\nWrite-Host \"fast=$Fast $($items -join ',')\"\nexit 3";
+        let (info, output) = run_to_end(&app, &target, script).await;
+        assert_eq!(info.shell, "Proxy Terminal");
+        assert_eq!(info.exit_code, Some(3));
+        assert!(output.contains("fast=True A,B"), "{output:?}");
+        let call = bare.calls_of(crate::os::played::OWN_PROGRAM).pop().unwrap();
+        assert_eq!(call.args[..3], ["--proxy-terminal", "-ExecutionPolicy", "Bypass"]);
+        assert_eq!(call.args.last().map(String::as_str), Some("-Fast"));
+        assert!(bare.calls_of("pwsh").is_empty());
+    }
+
+    /// Without PowerShell, a script Proxy Terminal can't translate says what it can't, and nothing starts.
+    #[tokio::test]
+    async fn without_powershell_a_script_proxy_terminal_cant_translate_says_what_it_cant() {
+        let (app, _, target, _dir) = played_app(|_| 0);
+        let bare = crate::os::play(&app);
+        play_proxy_terminal(&bare);
+        let refused = runs::start_now(&app, &target, &request("Write-Host 'a'\nGet-AzVM")).await.unwrap_err();
+        assert_eq!(refused, "PowerShell isn't installed, and Proxy Terminal can't run this script: line 2: the cmdlet Get-AzVM isn't translated");
+        assert!(bare.calls_of(crate::os::played::OWN_PROGRAM).is_empty());
+    }
+
+    /// With Proxy Terminal chosen, it runs what it can translate, and PowerShell (installed) the rest; with PowerShell
+    /// chosen, PowerShell runs everything.
+    #[tokio::test]
+    async fn the_shell_chosen_in_settings_runs_the_script() {
+        let (app, played, target, _dir) = played_app(|mut call| {
+            call.print("from pwsh\r\n");
+            0
+        });
+        play_proxy_terminal(&played);
+        choose_shell(&app, "proxy");
+        let (info, output) = run_to_end(&app, &target, "Write-Host 'from proxy'").await;
+        assert_eq!((info.shell.as_str(), output.contains("from proxy")), ("Proxy Terminal", true), "{output:?}");
+        let (info, output) = run_to_end(&app, &target, "Get-AzVM | Out-Null").await;
+        assert_eq!((info.shell.as_str(), output.contains("from pwsh")), ("PowerShell", true), "{output:?}");
+        choose_shell(&app, "pwsh");
+        let (info, _) = run_to_end(&app, &target, "Write-Host 'x'").await;
+        assert_eq!(info.shell, "PowerShell");
+    }
+
+    /// A page's ` ```proxsh ` block always runs with Proxy Terminal, from a `.proxsh` file it reads as its own language
+    /// (never translated, never PowerShell, even with PowerShell installed and chosen in Settings), in the project's
+    /// folder, and Terminals is told so.
+    #[tokio::test]
+    async fn a_proxsh_block_runs_with_proxy_terminal_from_a_proxsh_file_whatever_settings_chose() {
+        let (app, played, target, _dir) = played_app(|mut call| {
+            call.print("from pwsh\r\n");
+            0
+        });
+        play_proxy_terminal(&played);
+        choose_shell(&app, "pwsh");
+        let request = RunRequest {
+            args: Vec::new(),
+            language: ScriptLanguage::Proxy,
+            ..request("let n = 2\nlet items = [1, 2, 3]\necho \"n=$n items=$($items | count)\"\nexit 4")
+        };
+        let started = runs::start_now(&app, &target, &request).await.unwrap();
+        let (info, output) = ended(&app, &target, &started).await;
+        assert_eq!((info.shell.as_str(), info.exit_code), ("Proxy Terminal", Some(4)));
+        assert!(output.contains("n=2 items=3"), "{output:?}");
+        assert!(!output.contains("from pwsh"), "{output:?}");
+        let call = played.calls_of(crate::os::played::OWN_PROGRAM).pop().unwrap();
+        assert_eq!(call.args.first().map(String::as_str), Some(script_shell::PROXY_TERMINAL_ARG));
+        assert!(call.arg_after("-File").is_some_and(|file| file.ends_with(".proxsh")), "{:?}", call.args);
+        assert_eq!(call.cwd.as_deref(), Some(Path::new(&target.project_path)));
+        assert!(played.calls_of("pwsh").iter().all(|call| call.arg_after("-File").is_none()), "PowerShell never ran it");
+    }
+
+    /// A script gets the project's variables marked as environment variables, with their values, over the user's
+    /// own; one with no value isn't set.
+    #[tokio::test]
+    async fn a_script_gets_the_projects_marked_variables() {
+        let (app, played, target, _dir) = played_app(|_| 0);
+        played.set_session_var("GH_PAT", "the computer's");
+        crate::services::project_env::tests::trusted_project(
+            &app,
+            Path::new(&target.project_path),
+            &["GH_USER|text|", "GH_PAT|secret|", "UNSET|text|"],
+            &[("GH_USER", serde_json::json!("erik")), ("GH_PAT", serde_json::json!("ghp_1"))],
+        );
+        run_to_end(&app, &target, "Write-Host 'x'").await;
+        let call = played.calls_of("pwsh").into_iter().rfind(|call| call.arg_after("-File").is_some()).unwrap();
+        assert_eq!((call.var("GH_USER"), call.var("GH_PAT"), call.var("UNSET")), (Some("erik"), Some("ghp_1"), None));
     }
 
     #[test]

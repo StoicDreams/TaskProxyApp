@@ -5,7 +5,6 @@
 //! plugins, performance, tray icon, screen saver) as cards in a grid, the app's links below them.
 
 use crate::settings::Settings;
-use fabric_ui::widgets::{SplitOptions, SplitPane};
 use fabric_ui::{Color, Direction, Rect, Role, Sense, TextureId, Ui, vec2};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -33,18 +32,9 @@ pub const TABS: [(&str, &str); 8] = [
 /// The widest a tab of settings in a column (not Projects' tiles) is drawn, so its rows stay readable.
 const SETTINGS_W: f32 = 820.0;
 
-/// Where it's kept whether the settings' tabs and the quick settings show one at a time.
-const SINGLE_KEY: &str = "app-settings-single";
-/// The least the settings' tabs and the quick settings are given side by side.
-const TABBED_MIN: f32 = 560.0;
-const QUICK_MIN: f32 = 340.0;
-/// Between each pane and the bar between them.
-const PANE_PAD: f32 = 8.0;
 /// A quick setting's card: the narrowest it's drawn, and the space between cards.
 const QUICK_CARD_W: f32 = 340.0;
 const QUICK_GAP: f32 = 12.0;
-/// The tab chosen, by name (an index, from before Remote Connections moved to the Account panel, is read by
-/// `LEGACY_TABS`).
 /// Where a project keeps, on this computer, its Team Notifications.
 const NOTIFY_KEY: &str = taskproxy::services::team_notify::SETTINGS_KEY;
 
@@ -78,6 +68,8 @@ fn at_middle<R>(ui: &mut Ui, row: f32, height: f32, f: impl FnOnce(&mut Ui) -> R
     })
 }
 
+/// The tab chosen, by name (an index, from before Remote Connections moved to the Account panel, is read by
+/// `LEGACY_TABS`).
 const TAB_KEY: &str = "session-settings-tab-index";
 /// The tabs an index kept before named, in the order they were then.
 const LEGACY_TABS: [&str; 9] = ["Projects", "Import", "Security Key", "Remote Connections", "Performance", "AI", "Local Models", "Keymap", "Danger"];
@@ -139,7 +131,8 @@ enum Incoming {
     /// One project's status (false) or CI result (true), sent as each is read.
     One(bool, String, Value),
     /// The projects' icons, decoded off the window's thread (an SVG logo takes a while to draw).
-    Icons(Vec<(String, fabric_ui::images::DecodedImage)>),
+    /// The projects' icons decoded, for the read they answer (by its number).
+    Icons(u64, Vec<(String, fabric_ui::images::DecodedImage)>),
     /// A note for a part of the page: which, the text and its variant.
     Note(&'static str, String, &'static str),
     HasKey(bool),
@@ -179,6 +172,8 @@ pub struct Home {
     /// Icons decoded and not yet given to the context.
     icon_images: HashMap<String, fabric_ui::images::DecodedImage>,
     icons: HashMap<String, Option<TextureId>>,
+    /// The number of the last read of the icons asked: an older one's answer, landing late, is let go.
+    icons_asked: u64,
     /// The icon chooser, while it's open.
     chooser: Option<icon::Chooser>,
     /// Pictures no longer shown, let go with the next frame.
@@ -221,12 +216,29 @@ pub struct Home {
     pub import_name: String,
     import_named_for: Option<String>,
     importing: Arc<Mutex<bool>>,
+    /// Team Notifications' settings sent, shown until they land.
+    chosen: crate::settings::Chosen,
 }
 
 impl Drop for Home {
     fn drop(&mut self) {
         taskproxy::events::unlisten(&self.app, self.listener);
     }
+}
+
+/// Each project's icon in `get_project_icons`' answer that can be drawn, decoded.
+fn decode_icons(list: &Value) -> Vec<(String, fabric_ui::images::DecodedImage)> {
+    use base64::Engine;
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let path = item["path"].as_str()?.replace('\\', "/");
+            let (_, encoded) = item["icon"].as_str()?.split_once(";base64,")?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+            Some((path, crate::widgets::decode_picture(&bytes)?))
+        })
+        .collect()
 }
 
 impl Home {
@@ -261,6 +273,7 @@ impl Home {
             ci: Value::Null,
             icon_images: HashMap::new(),
             icons: HashMap::new(),
+            icons_asked: 0,
             chooser: None,
             stale_textures: Vec::new(),
             icons_changed: false,
@@ -283,6 +296,7 @@ impl Home {
             import_name: String::new(),
             import_named_for: None,
             importing: Arc::default(),
+            chosen: crate::settings::Chosen::default(),
         }
     }
 
@@ -329,20 +343,26 @@ impl Home {
         self.call("get_project_git_status", json!({}), |r| r.ok().map(Incoming::Status));
         self.call("get_project_ci_status", json!({}), |r| r.ok().map(Incoming::Ci));
         self.call("has_securitykey", json!({}), |r| Some(Incoming::HasKey(r.ok().and_then(|v| v.as_bool()).unwrap_or(false))));
-        self.call("get_project_icons", json!({}), |r| {
-            let list = r.ok()?.as_array().cloned().unwrap_or_default();
-            let icons = list
-                .iter()
-                .filter_map(|item| {
-                    let path = item["path"].as_str()?.replace('\\', "/");
-                    let data = item["icon"].as_str()?;
-                    let (_, encoded) = data.split_once(";base64,")?;
-                    use base64::Engine;
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-                    Some((path, crate::widgets::decode_picture(&bytes)?))
-                })
-                .collect();
-            Some(Incoming::Icons(icons))
+        // (Numbered, so an older read's answer landing late is let go)
+        self.icons_asked += 1;
+        let n = self.icons_asked;
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let asked = match Args::new(json!({})) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_icons", args).await,
+                Err(err) => Err(err),
+            };
+            let Ok(list) = asked else {
+                wake();
+                return;
+            };
+            // (Decoded on a thread for blocking work, never the runtime's: a logo taking seconds held a worker from
+            // every other answer)
+            let icons = taskproxy::app::spawn_blocking(move || decode_icons(&list)).await.unwrap_or_default();
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Icons(n, icons));
+            }
+            wake();
         });
     }
 
@@ -362,7 +382,9 @@ impl Home {
             Incoming::Suggested { id, key, result } => self.suggested(id, key, result),
             Incoming::Ci(v) => self.ci = v,
             Incoming::One(ci, path, value) => crate::git::set_project_value(if ci { &mut self.ci } else { &mut self.status }, path, value),
-            Incoming::Icons(list) => {
+            // (An older read's, landing after the newest was asked, named the projects as they were then)
+            Incoming::Icons(n, _) if n != self.icons_asked => {}
+            Incoming::Icons(_, list) => {
                 self.stale_textures.extend(self.icons.drain().filter_map(|(_, t)| t));
                 self.icon_images = list.into_iter().collect();
             }
@@ -480,6 +502,15 @@ impl Home {
         }
     }
 
+    /// Tools' Settings tool: the quick settings, with what Home has heard taken in first, as its page does.
+    pub fn settings_tool_ui(&mut self, ui: &mut Ui) {
+        let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
+        for item in items {
+            self.receive(item);
+        }
+        ui.scroll_area("quick-settings", f32::INFINITY, |ui| self.quick_ui(ui));
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
@@ -496,7 +527,7 @@ impl Home {
             let page = crate::app_pages::read(file, None).unwrap_or_default();
             let mut link = None;
             let app = self.app.clone();
-            ui.scroll_area(("home", file), f32::INFINITY, |ui| {
+            crate::layout::page_scroll_area(ui, ("home", file), |ui| {
                 ui.add_space(8.0);
                 let screen = std::cell::RefCell::new(&mut *self);
                 link = crate::app_pages::draw(ui, &app, file, &page, &mut |ui, name| {
@@ -516,35 +547,16 @@ impl Home {
             return;
         }
         let open = taskproxy::shell_view::open_project(&self.app);
-        let theme = ui.theme().clone();
         ui.add_space(8.0);
-        // The current project, in the heading, and the split's View at the right
-        let single = taskproxy::shell_view::app_value(&self.app, SINGLE_KEY) == json!(true);
-        {
+        // The current project, in the heading
+        if let Some(open) = &open {
             let line = ui.layout_heading("Ag").size.y;
             let row = line.max(ICON_SIDE);
-            let view_w = crate::widgets::icon_buttons_width(ui, &["View"], 0.0);
             ui.horizontal(|ui| {
-                if let Some(open) = &open {
-                    // (Each centred on the row, as the web heading's are)
-                    at_middle(ui, row, line, |ui| ui.heading("Current project:"));
-                    at_middle(ui, row, ICON_SIDE, |ui| self.icon_ui(ui, &open.path.replace('\\', "/"), &open.name, ICON_SIDE));
-                    at_middle(ui, row, line, |ui| self.name_ui(ui, &open.path.replace('\\', "/"), &open.name, true));
-                }
-                ui.add_space((ui.available_width() - view_w).max(0.0));
-                let icon = if single { "square" } else { "table-columns" };
-                let r = at_middle(ui, row, theme.row_height, |ui| crate::widgets::icon_button(ui, icon, "View", ""));
-                ui.tooltip(
-                    &r,
-                    if single {
-                        "Showing the settings' tabs or the quick settings, one at a time. Click to show them side by side."
-                    } else {
-                        "Showing the settings' tabs and the quick settings side by side. Click to show one at a time."
-                    },
-                );
-                if r.clicked() {
-                    self.save_app(SINGLE_KEY, json!(!single));
-                }
+                // (Each centred on the row, as the web heading's are)
+                at_middle(ui, row, line, |ui| ui.heading("Current project:"));
+                at_middle(ui, row, ICON_SIDE, |ui| self.icon_ui(ui, &open.path.replace('\\', "/"), &open.name, ICON_SIDE));
+                at_middle(ui, row, line, |ui| self.name_ui(ui, &open.path.replace('\\', "/"), &open.name, true));
             });
         }
         ui.add_space(8.0);
@@ -553,28 +565,8 @@ impl Home {
             self.card(ui, "Start With One Job", "flag-checkered|fill", |home, ui| home.start_ui(ui));
             ui.add_space(8.0);
         }
-        // The settings' tabs (larger settings) beside the quick settings in a grid
-        let initial = (ui.available_width() * 0.62).max(TABBED_MIN);
-        let options = SplitOptions::horizontal("Settings and quick settings", initial).min(TABBED_MIN, QUICK_MIN).alone_first(SplitPane::First);
-        let screen = std::cell::RefCell::new(&mut *self);
-        ui.split_collapsing(
-            "settings-split",
-            options,
-            ("Settings", "Quick Settings"),
-            single,
-            |ui| {
-                let whole = ui.max_rect();
-                let inner = Rect::from_min_max(whole.min, vec2((whole.max.x - PANE_PAD).max(whole.min.x), whole.max.y));
-                let mut pane = ui.child_ui(inner, Direction::Vertical);
-                pane.scroll_area("home", f32::INFINITY, |ui| screen.borrow_mut().tabbed_ui(ui, open.as_ref()));
-            },
-            |ui| {
-                let whole = ui.max_rect();
-                let inner = Rect::from_min_max(vec2((whole.min.x + PANE_PAD).min(whole.max.x), whole.min.y), whole.max);
-                let mut pane = ui.child_ui(inner, Direction::Vertical);
-                pane.scroll_area("quick", f32::INFINITY, |ui| screen.borrow_mut().quick_ui(ui));
-            },
-        );
+        // The settings' tabs (the quick settings are Tools' Settings tool, 2026-12-10: a split beside them)
+        crate::layout::page_scroll_area(ui, "home", |ui| self.tabbed_ui(ui, open.as_ref()));
 
         // The icon chooser, over the page, while it's open
         self.icon_chooser_ui(ui);
@@ -648,7 +640,8 @@ impl Home {
 
     /// The quick settings, each a card with little to it, in a grid: as many columns as fit, each card going to the
     /// column with the least in it, so none is left with a gap below a short card. The app's links below.
-    fn quick_ui(&mut self, ui: &mut Ui) {
+    /// The quick settings, as Tools' Settings tool shows them: a card each in a grid, then the app's links.
+    pub(crate) fn quick_ui(&mut self, ui: &mut Ui) {
         let theme = ui.theme().clone();
         let width = ui.available_width();
         let start = ui.cursor();
@@ -656,8 +649,9 @@ impl Home {
         let card_w = (width - QUICK_GAP * (columns - 1) as f32) / columns as f32;
         let mut heights = vec![0.0_f32; columns];
         type Body = fn(&mut Home, &mut Ui);
-        let cards: [(&str, &str, Body); 5] = [
+        let cards: [(&str, &str, Body); 6] = [
             ("Application Updates", "download|fill", |home, ui| home.settings.updates_ui(ui)),
+            ("Title Bar", "window-maximize|fill", |home, ui| home.settings.title_bar_ui(ui)),
             ("Plugins", "puzzle-piece|fill", |home, ui| home.plugins_ui(ui)),
             ("Performance", "gauge|fill", |home, ui| home.settings.performance_ui(ui)),
             ("Tray Icon", "inbox|fill", |home, ui| home.settings.tray_ui(ui)),
@@ -768,7 +762,10 @@ impl Home {
     /// Team Notifications, for the open project on this computer: a Slack, Teams or Discord webhook (its address a
     /// secret variable's value) told of pushed commits and scripts failing or finishing, and a test message.
     fn notify_ui(&mut self, ui: &mut Ui) {
-        let Some((id, now)) = taskproxy::shell_view::project_value(&self.app, NOTIFY_KEY) else { return };
+        let Some((id, kept)) = taskproxy::shell_view::project_value(&self.app, NOTIFY_KEY) else { return };
+        // (As chosen here until its save lands: a switch clicked before the one before it landed was saved from the
+        // settings without it, and switched it back)
+        let now = self.chosen.or(&notify_key(&id), || kept);
         let mut settings: taskproxy::services::team_notify::NotifySettings = serde_json::from_value(now).unwrap_or_default();
         let before = settings.clone();
         crate::layout::screen_header(ui, "Team Notifications", Some("Tell the team's channel when this project's commits are pushed, its scripts fail, and more, from this computer. The channel's incoming webhook address is kept as a secret variable."), &[]);
@@ -801,9 +798,7 @@ impl Home {
         ui.toggle(&mut settings.runbooks, "Runbooks run");
         ui.toggle(&mut settings.pipelines, "Pipelines finishing");
         if settings != before {
-            self.call("patch_project_data", json!({ "id": id, "patch": { "set": { NOTIFY_KEY: settings } }, "screen": "native-home" }), |r| {
-                r.err().map(|err| Incoming::Note("notify", format!("The notifications couldn't be kept: {err}"), "danger"))
-            });
+            self.save_notify(&id, &settings, None);
         }
         self.wording_ui(ui, &id, &settings);
         if ui.add_enabled(!settings.webhook.is_empty(), |ui| crate::widgets::button(ui, "Send a Test", "secondary")).clicked() {
@@ -884,12 +879,48 @@ impl Home {
             if ui.add_enabled(changed, |ui| crate::widgets::button(ui, "Save Messages", "primary")).clicked() {
                 let mut saved = settings.clone();
                 saved.messages = wording.clone();
-                self.call("patch_project_data", json!({ "id": id, "patch": { "set": { NOTIFY_KEY: saved } }, "screen": "native-home" }), |_| {
-                    Some(Incoming::Note("notify", String::from("The messages' wording is saved."), "success"))
-                });
+                self.save_notify(id, &saved, Some("The messages' wording is saved."));
             }
         });
         self.notify_wording = Some((id.to_string(), wording));
+    }
+
+    /// Saves project `id`'s Team Notifications, shown as chosen until they land, saying `done` once they have (and,
+    /// always, why when they couldn't be: 2026-12-10, the wording said saved when it wasn't).
+    fn save_notify(&self, id: &str, settings: &taskproxy::services::team_notify::NotifySettings, done: Option<&'static str>) {
+        let value = json!(settings);
+        let send = self.chosen.sent([(notify_key(id), value.clone())]);
+        let chosen = self.chosen.clone();
+        self.call("patch_project_data", json!({ "id": id, "patch": { "set": { NOTIFY_KEY: value } }, "screen": "native-home" }), move |r| {
+            chosen.landed(send, r.as_ref().map(|_| ()).map_err(Clone::clone));
+            match r {
+                Ok(_) => done.map(|done| Incoming::Note("notify", done.to_string(), "success")),
+                Err(err) => Some(Incoming::Note("notify", format!("The notifications couldn't be kept: {err}"), "danger")),
+            }
+        });
+    }
+
+    /// Asks for `command` about the security key, then whether there's a key now, in that order, saying what the
+    /// first answered (2026-12-10: asked together, whether there's a key could be answered before the key was saved
+    /// or deleted, so home stayed on the first run's page after a save, or left it when a delete failed).
+    fn key_then_has(&self, command: &'static str, args: Value, done: &'static str) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let run = |name: &'static str, args: Value| {
+                let app = app.clone();
+                async move { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, Args::new(args)?).await }
+            };
+            let said = match run(command, args).await {
+                Ok(v) => Incoming::Note("key", v.as_str().unwrap_or(done).to_string(), "success"),
+                Err(err) => Incoming::Note("key", err, "danger"),
+            };
+            let has = Incoming::HasKey(run("has_securitykey", json!({})).await.ok().and_then(|v| v.as_bool()).unwrap_or(false));
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(said);
+                inbox.push(has);
+            }
+            wake();
+        });
     }
 
     /// Puts Start With One Job away for the open project.
@@ -899,14 +930,6 @@ impl Home {
                 r.err().map(|err| Incoming::Note("tab", format!("Start With One Job couldn't be put away: {err}"), "warning"))
             });
         }
-    }
-
-    /// Keeps `value` at `key` in app data, saying in the tab shown when it wasn't kept (2026-12-09: the failure was
-    /// dropped).
-    fn save_app(&self, key: &str, value: Value) {
-        self.call("patch_app_data", json!({ "patch": { "set": { key: value } }, "screen": "native-home" }), |r| {
-            r.err().map(|err| Incoming::Note("tab", format!("The view chosen couldn't be kept: {err}"), "warning"))
-        });
     }
 
     fn note_ui(&mut self, ui: &mut Ui, part: &'static str) {
@@ -1111,27 +1134,15 @@ impl Home {
             if r.clicked() {
                 self.note("key", "Setting key, please wait", "info");
                 let key = self.key.trim().to_string();
-                self.call("set_securitykey", json!({ "securityKey": key }), |r| {
-                    Some(match r {
-                        Ok(v) => Incoming::Note("key", v.as_str().unwrap_or("Saved.").to_string(), "success"),
-                        Err(err) => Incoming::Note("key", err, "danger"),
-                    })
-                });
                 // (Saved, home moves on to the first project, as the web one does)
-                self.call("has_securitykey", json!({}), |r| Some(Incoming::HasKey(r.ok().and_then(|v| v.as_bool()).unwrap_or(false))));
+                self.key_then_has("set_securitykey", json!({ "securityKey": key }), "Saved.");
             }
         }
         if self.confirm_delete_key {
             let mut open = true;
             let answer = ui.confirm_dialog(&mut open, "Delete Security Key", "Delete your security key from this computer's keychain? Your saved projects and variables stay encrypted, and can't be read again until you enter this exact key.", "Delete Key", "Cancel");
             if answer == Some(true) {
-                self.call("delete_securitykey", json!({}), |r| {
-                    Some(match r {
-                        Ok(v) => Incoming::Note("key", v.as_str().unwrap_or("Deleted.").to_string(), "success"),
-                        Err(err) => Incoming::Note("key", err, "danger"),
-                    })
-                });
-                self.has_key = Some(false);
+                self.key_then_has("delete_securitykey", json!({}), "Deleted.");
             }
             if answer.is_some() || !open {
                 self.confirm_delete_key = false;
@@ -1182,15 +1193,23 @@ impl Home {
             if let Ok(mut i) = flag.lock() {
                 *i = true;
             }
-            let navigation = taskproxy::shell_view::navigation_value(&self.app);
-            // (The pages and their links go to the project open now, never one opened while they're imported)
+            // (The pages and their links go to the project open now, never one opened while they're imported; in turn
+            // as it's asked, onto the navigation as it is then: read when Import was clicked and saved whole after the
+            // import, a change still on its way was undone)
             let project = crate::page_manage::open_project_id(&self.app).unwrap_or_default();
+            let turn_app = app.clone();
+            let importing = crate::page_manage::in_turn(app.turns(), async move {
+                let app = turn_app;
+                crate::page_manage::require_open(&app, &project)?;
+                let navigation = taskproxy::shell_view::navigation_value(&app);
+                let args = Args::new(json!({ "folder": folder, "parent": parent.clone(), "navigation": navigation, "overrides": overrides }))?;
+                let result = taskproxy::commands::from_window(&app, crate::host::WINDOW, "import_page_folder", args).await?;
+                crate::page_manage::save_navigation_now(&app, &project, crate::page_manage::Navigation::Value(result["navigation"].clone())).await?;
+                Ok((result, parent))
+            });
             taskproxy::app::spawn(async move {
                 let said = async {
-                    let args = Args::new(json!({ "folder": folder, "parent": parent, "navigation": navigation, "overrides": overrides }))?;
-                    crate::page_manage::require_open(&app, &project)?;
-                    let result = taskproxy::commands::from_window(&app, crate::host::WINDOW, "import_page_folder", args).await?;
-                    crate::page_manage::save_navigation_in(&app, &project, crate::page_manage::Navigation::Value(result["navigation"].clone())).await?;
+                    let (result, parent) = importing.await?;
                     let n = result["pages"].as_u64().unwrap_or(0);
                     let pages = format!("{n} {}", if n == 1 { "page" } else { "pages" });
                     let done = match &parent {
@@ -1279,6 +1298,11 @@ impl Home {
     }
 }
 
+/// How `Home::chosen` names project `id`'s Team Notifications.
+fn notify_key(id: &str) -> String {
+    format!("{id}\u{0}{NOTIFY_KEY}")
+}
+
 /// What Update All Pages says it did: the pages written in each project, and any it couldn't write.
 fn converted_note(result: Result<Value, String>) -> (String, &'static str) {
     let report = match result {
@@ -1309,6 +1333,46 @@ fn converted_note(result: Result<Value, String>) -> (String, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The projects' icons are decoded on a thread for blocking work, never the runtime's (a logo taking seconds held
+    /// a worker from every other answer) nor the window's. (On a runtime of this one thread, so a decode on the
+    /// runtime's thread is one on this thread, which `DECODED_HERE` counts)
+    #[tokio::test]
+    async fn home_decodes_icons_off_the_runtimes_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".taskproxy")).unwrap();
+        std::fs::write(repo.join("logo.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#0f766e"/></svg>"##).unwrap();
+        std::fs::write(repo.join(".taskproxy/Project.json"), r#"{"icon":"logo.svg"}"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = repo.to_string_lossy().replace('\\', "/");
+        taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
+        let mut home = Home::new(app, Arc::new(|| {}));
+        let before = crate::widgets::DECODED_HERE.with(|n| n.get());
+        home.refresh();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while home.icon_images.is_empty() {
+            for item in home.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default() {
+                home.receive(item);
+            }
+            assert!(std::time::Instant::now() < deadline, "the icon never arrived");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(crate::widgets::DECODED_HERE.with(|n| n.get()), before, "nothing decoded on the runtime's thread");
+    }
+
+    /// Icons read before a newer read, landing after it, are let go: they named the projects as they were.
+    #[test]
+    fn homes_older_icons_landing_late_are_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut home = Home::new(app, Arc::new(|| {}));
+        home.icons_asked = 2;
+        let picture = || fabric_ui::images::DecodedImage { width: 1, height: 1, rgba: vec![0, 0, 0, 255] };
+        home.receive(Incoming::Icons(2, vec![(String::from("/new"), picture())]));
+        home.receive(Incoming::Icons(1, vec![(String::from("/old"), picture())]));
+        assert!(home.icon_images.contains_key("/new") && !home.icon_images.contains_key("/old"), "the newest read's icons");
+    }
 
     /// Update All Pages asks first, then writes the legacy pages of every project and says how many, by project.
     #[tokio::test(flavor = "multi_thread")]
@@ -1376,9 +1440,9 @@ mod tests {
         ]);
     }
 
-    /// However many projects, their tiles stay in the settings' pane, clear of the quick settings beside it.
+    /// However many projects, their tiles stay in the settings' pane, within the window.
     #[test]
-    fn project_tiles_stay_clear_of_the_quick_settings() {
+    fn project_tiles_stay_in_the_settings_pane() {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         for n in 0..12 {
@@ -1396,10 +1460,10 @@ mod tests {
         });
         harness.set_size(vec2(2333.0, 900.0)).step();
         harness.step();
-        let cards = harness.get(Role::Heading, "Application Updates").rect.min.x;
         let paths: Vec<Rect> = harness.all(Role::Label).iter().filter(|l| l.label.contains("repo")).map(|l| l.rect).collect();
         assert_eq!(paths.len(), 12);
-        assert!(paths.iter().all(|r| r.max.x <= cards), "clear of the quick settings: {cards}: {paths:?}");
+        let tabs = harness.get(Role::Tab, "Projects").rect.max.x;
+        assert!(paths.iter().all(|r| r.min.x >= tabs && r.max.x <= 2333.0), "right of the tabs ({tabs}), in the window: {paths:?}");
         // The header: the title at the left, Add Project last at the right, Add Multiple Projects before it
         let title = harness.get(Role::Heading, "Your Projects").rect;
         let (many, add) = (harness.get(Role::Button, "Add Multiple Projects").rect, harness.get(Role::Button, "Add Project").rect);
@@ -1517,6 +1581,36 @@ mod tests {
         wait("saved", &|| taskproxy::shell_view::project_value(&app, NOTIFY_KEY).is_some_and(|(_, v)| v["messages"]["commit"] == ":rocket: {branch} {message}"));
     }
 
+    /// Two Team Notifications switches clicked before the first one's save lands are both kept, and shown on
+    /// meanwhile (2026-12-10: the second was saved from the settings without the first, switching it back off). The
+    /// app's saves wait until the test lets them go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn team_notification_switches_clicked_quickly_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));
+        home.borrow_mut().show_tab("Team Notifications");
+        let drawn = home.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1600.0, 2800.0)).step();
+        crate::ui::settled(&mut harness).await;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        harness.click(Role::Switch, "Commits pushed").step();
+        harness.click(Role::Switch, "Scripts failing").step();
+        assert_eq!(harness.get(Role::Switch, "Commits pushed").toggled, Some(true.into()), "shown on before it lands");
+        drop(release);
+        crate::ui::settled(&mut harness).await;
+        let kept = taskproxy::shell_view::project_value(&app, NOTIFY_KEY).unwrap().1;
+        assert_eq!((kept["commits"].clone(), kept["failures"].clone()), (json!(true), json!(true)), "{kept}");
+    }
+
     /// Start With One Job shows for a project until a job is chosen, which goes there and puts it away.
     #[tokio::test(flavor = "multi_thread")]
     async fn start_with_one_job_goes_to_the_job_chosen_and_is_put_away() {
@@ -1560,11 +1654,10 @@ mod tests {
         assert!(!TABS.iter().any(|(n, _)| *n == "Remote Connections"));
     }
 
-    /// Settings is a split: the tabs with more to them on the left, and the quick settings beside them as cards in a
-    /// grid (Updates, Plugins, Performance, Tray Icon, Screen Saver), two columns where there's room. View shows one
-    /// side at a time, the other behind a strip; Team Notifications is a tab only with a project open.
+    /// Settings shows its tabs alone: the quick settings are Tools' Settings tool (2026-12-10: a split beside the
+    /// tabs); Team Notifications is a tab only with a project open.
     #[tokio::test(flavor = "multi_thread")]
-    async fn settings_split_tabs_from_quick_settings_in_a_grid() {
+    async fn settings_shows_its_tabs_without_the_quick_settings() {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &dir.path().join("repo").to_string_lossy());
@@ -1572,38 +1665,47 @@ mod tests {
         let drawn = home.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(2000.0, 1400.0)).steps(2);
-        assert!(harness.query(Role::Tab, "Team Notifications").is_none(), "no project open");
-        let tabs_right = harness.get(Role::Tab, "Projects").rect.max.x;
-        let heads: Vec<Rect> = ["Application Updates", "Plugins", "Performance", "Tray Icon", "Screen Saver"].iter().map(|h| harness.get(Role::Heading, h).rect).collect();
-        let tabs = harness.get(Role::Tab, "Projects").rect;
-        assert!(heads.iter().all(|r| r.min.x > tabs_right) && heads[0].min.y < tabs.max.y, "beside the tabs, not under them: {heads:?}");
-        let mut columns: Vec<i32> = heads.iter().map(|r| r.min.x.round() as i32).collect();
-        columns.sort();
-        columns.dedup();
-        assert_eq!(columns.len(), 2, "a grid: {heads:?}");
-        assert!(harness.query(Role::Tab, "Updates").is_none() && harness.query(Role::Tab, "Performance").is_none(), "quick settings have no tabs");
-        harness.click(Role::Button, "Open Plugins").step();
-        assert_eq!(home.borrow_mut().open_tool.take(), Some("plugins"));
-        // One side at a time: the tabs, with a strip that shows the quick settings
-        harness.click(Role::Button, "View").step();
-        let started = std::time::Instant::now();
-        while taskproxy::shell_view::app_value(&app, SINGLE_KEY) != json!(true) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        harness.steps(2);
         harness.get(Role::Tab, "Projects");
-        assert!(harness.query(Role::Heading, "Application Updates").is_none());
-        harness.click(Role::Button, "Quick Settings").steps(2);
-        harness.get(Role::Heading, "Application Updates");
-        assert!(harness.query(Role::Tab, "Projects").is_none());
-        // With a project open, its Team Notifications have a tab
-        harness.click(Role::Button, "Settings").steps(2);
+        assert!(harness.query(Role::Tab, "Team Notifications").is_none(), "no project open");
+        assert!(harness.query(Role::Heading, "Application Updates").is_none() && harness.query(Role::Button, "View").is_none(), "no quick settings and no split");
         let path = dir.path().join("repo").to_string_lossy().replace('\\', "/");
         std::fs::create_dir_all(&path).unwrap();
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         harness.steps(2);
         harness.get(Role::Tab, "Team Notifications");
+    }
+
+    /// Tools' Settings tool is the quick settings as cards in a grid (Application Updates, Title Bar, Plugins,
+    /// Performance, Tray Icon, Screen Saver), two columns where there's room; Title Bar keeps the bar's side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_settings_tool_holds_the_quick_settings_in_a_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));
+        let drawn = home.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().settings_tool_ui(ui));
+        harness.set_size(vec2(760.0, 1400.0)).steps(2);
+        let heads: Vec<Rect> = ["Application Updates", "Title Bar", "Plugins", "Performance", "Tray Icon", "Screen Saver"].iter().map(|h| harness.get(Role::Heading, h).rect).collect();
+        let mut columns: Vec<i32> = heads.iter().map(|r| r.min.x.round() as i32).collect();
+        columns.sort();
+        columns.dedup();
+        assert_eq!(columns.len(), 2, "a grid: {heads:?}");
+        assert!(harness.query(Role::Tab, "Projects").is_none(), "no tabs");
+        harness.click(Role::Button, "Open Plugins").step();
+        assert_eq!(home.borrow_mut().open_tool.take(), Some("plugins"));
+        // The title bar along the top, kept, and back along the bottom
+        assert!(!crate::shell::title_bar_top(&app), "along the bottom until chosen");
+        harness.click(Role::RadioButton, "Top").step();
+        let started = std::time::Instant::now();
+        while !crate::shell::title_bar_top(&app) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        harness.click(Role::RadioButton, "Bottom").step();
+        while crate::shell::title_bar_top(&app) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// Choosing Import, Security Key, then Import again keeps Import shown when the first Import's save lands while

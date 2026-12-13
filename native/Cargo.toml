@@ -5,7 +5,7 @@
 # Fabric checkouts (see the Native App page); without one, their crates come from crates.io.
 [package]
 name = "taskproxy-native"
-version = "0.4.11"
+version = "0.4.12"
 description = "Stoic Dreams Task Proxy"
 license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"
@@ -150,5 +150,5 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Grap
 git2 = { version = "0.21.0", features = ["vendored-openssl"] }
 tempfile = "3"
 # (Tests make SQLite databases for the Databases page and query blocks)
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 taskproxy = { path = "../services", features = ["test-support"] }

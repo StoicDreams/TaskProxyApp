@@ -97,7 +97,7 @@ impl Pages {
 
     /// The segment holding the page's `index`th code block, as `code_ui` numbers them: from 1 (counted from 0 here, a
     /// step's script was put down to the step after it).
-    fn segment_of_block(&mut self, index: usize) -> Option<usize> {
+    pub(super) fn segment_of_block(&mut self, index: usize) -> Option<usize> {
         let segments = self.loaded.as_ref()?.now.segments.clone();
         let mut seen = 0;
         for (at, segment) in segments.iter().enumerate() {
@@ -179,7 +179,8 @@ impl Pages {
                     ui.tooltip(&r, terminal);
                 }
             });
-            crate::layout::markdown_editor(ui, &app, "notes", &mut step.notes, crate::layout::MarkdownEditor::new(&format!("Notes for step {}", at + 1), 3));
+            // (Files dropped in, a screenshot of what a step showed, go into the project with the run's records)
+            crate::layout::markdown_editor(ui, &app, "notes", &mut step.notes, crate::layout::MarkdownEditor::new(&format!("Notes for step {}", at + 1), 3).files("runbooks"));
         });
     }
 
@@ -189,7 +190,8 @@ impl Pages {
         let tell = read_tell(code);
         let page = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
         let key = format!("{page}#{index}");
-        let drafted = super::fill(&tell.message, &self.values_now);
+        // (Filled once for the values, as prose is, not every frame)
+        let drafted = self.filled(&tell.message).to_string();
         let mut text = self.tells.get(&key).cloned().unwrap_or_else(|| drafted.clone());
         let who = if tell.who.is_empty() { String::from("the team") } else { tell.who.clone() };
         let how = match tell.how.as_str() {

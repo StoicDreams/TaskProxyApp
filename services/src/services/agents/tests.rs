@@ -88,7 +88,7 @@ async fn a_job_reads_asks_before_changing_and_ends() {
     let sent = heard.lock().unwrap().clone();
     assert!(sent[1].contains("<data>") && sent[1].contains("The deploy key is ***."), "secrets masked: {}", sent[1]);
     assert!(sent[2].contains("run_script isn't one of your tools"), "{}", sent[2]);
-    agent_approve(&app, id.clone(), true).unwrap();
+    agent_approve(&app, id.clone(), true, job_of(&app, &id).waiting).unwrap();
     until("done", || job_of(&app, &id).state == "done").await;
     assert_eq!(std::fs::read_to_string(dir.path().join("repo/copy.txt")).unwrap(), "copied");
     assert_eq!(job_of(&app, &id).result, "Copied the notes.");
@@ -107,12 +107,35 @@ async fn a_refused_change_isnt_made_and_a_job_stops() {
     let asker = scripted(vec![r#"{"tool": "write_file", "args": {"path": "copy.txt", "text": "x"}}"#, r#"{"tool": "write_file", "args": {"path": "copy.txt", "text": "y"}}"#], heard.clone());
     let id = agent_run(app.clone(), String::from("tidy"), asker).unwrap();
     until("waiting", || job_of(&app, &id).state == "waiting").await;
-    agent_approve(&app, id.clone(), false).unwrap();
+    agent_approve(&app, id.clone(), false, job_of(&app, &id).waiting).unwrap();
     until("asked again", || job_of(&app, &id).state == "waiting" && heard.lock().unwrap().len() == 2).await;
     assert!(heard.lock().unwrap()[1].contains("The user refused write_file"));
     agent_stop(&app, id.clone()).await.unwrap();
     until("stopped", || job_of(&app, &id).state == "stopped").await;
     assert!(!dir.path().join("b/repo/copy.txt").exists());
+}
+
+/// An answer is taken only for the question it was shown for: one to a question the job has moved on from is refused,
+/// and the job's next question is left waiting (2026-12-10: approvals were keyed by the job alone, so an Approve
+/// clicked for one write approved the next).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_question_the_job_moved_on_from_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = project(dir.path(), true);
+    let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+    let asker = scripted(vec![r#"{"tool": "write_file", "args": {"path": "copy.txt", "text": "x"}}"#, r#"{"tool": "write_file", "args": {"path": "other.txt", "text": "y"}}"#], heard.clone());
+    let id = agent_run(app.clone(), String::from("tidy"), asker).unwrap();
+    until("waiting", || job_of(&app, &id).state == "waiting").await;
+    let first = job_of(&app, &id).waiting;
+    agent_approve(&app, id.clone(), false, first.clone()).unwrap();
+    until("asked again", || job_of(&app, &id).state == "waiting" && heard.lock().unwrap().len() == 2).await;
+    // (Approve clicked again for the first question, landing as the second is asked)
+    assert_eq!(agent_approve(&app, id.clone(), true, first), Err(String::from("That job is asking something else now.")));
+    assert_eq!(agent_approve(&app, id.clone(), true, None), Err(String::from("That job is asking something else now.")));
+    assert_eq!(job_of(&app, &id).state, "waiting", "the second question still waits");
+    assert!(!dir.path().join("repo/other.txt").exists());
+    agent_stop(&app, id.clone()).await.unwrap();
+    until("stopped", || job_of(&app, &id).state == "stopped").await;
 }
 
 /// A job stops at its agent's token limit, and every job at the day's, counting what's sent and answered.
@@ -253,7 +276,7 @@ async fn a_job_stops_when_another_project_opens() {
     let other = dir.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     app.state::<CurrentProject>().lock().unwrap().path = other.to_string_lossy().to_string();
-    agent_approve(&app, id.clone(), true).unwrap();
+    agent_approve(&app, id.clone(), true, job_of(&app, &id).waiting).unwrap();
     until("ended", || job_of(&app, &id).state != "running" && job_of(&app, &id).state != "waiting").await;
     assert_eq!(job_of(&app, &id).result, "Another project was opened, so the job stopped.");
     assert!(!other.join("copy.txt").exists() && !dir.path().join("repo/copy.txt").exists());
@@ -340,6 +363,32 @@ async fn a_coding_agent_works_on_a_branch_of_its_own() {
     assert!(!root.join("login.txt").exists(), "the project's own checkout untouched");
     assert!(repo.worktrees().unwrap().is_empty(), "the worktree let go");
     assert_eq!(coder_command("unknown"), None);
+}
+
+/// A coding job whose worktree can't be made leaves no branch of its own in the project's repository (one was left
+/// for each job that failed there).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coding_job_that_cant_make_its_worktree_leaves_no_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = project(dir.path(), true);
+    let root = dir.path().join("repo");
+    let repo = git2::Repository::init(&root).unwrap();
+    {
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Start", &tree, &[]).unwrap();
+    }
+    std::fs::write(root.join(AGENTS_DIR).join("fixer.json"), r#"{ "name": "Fixer", "instructions": "Fix the login.", "coder": "claude-code" }"#).unwrap();
+    // (Where worktrees go is a file, so none can be made there)
+    std::fs::write(app.data_dir().unwrap().join("agent-worktrees"), "x").unwrap();
+    let id = agent_run(app.clone(), String::from("fixer"), scripted(Vec::new(), Arc::default())).unwrap();
+    until("ended", || job_of(&app, &id).state != "running").await;
+    assert_eq!(job_of(&app, &id).state, "failed", "{:?}", job_of(&app, &id));
+    let left: Vec<String> = repo.branches(Some(git2::BranchType::Local)).unwrap().flatten().filter_map(|(branch, _)| branch.name().ok().flatten().map(String::from)).filter(|name| name.starts_with("agent/")).collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 /// A coding agent that runs out of time is stopped in Terminals, what it changed so far is committed on its branch,
@@ -459,17 +508,17 @@ fn agents_are_saved_changed_deleted_and_run_on_their_own_where_on() {
     let played = crate::os::play(&app);
     let root = dir.path().join("repo");
     let agent = |name: &str| Agent { name: name.to_string(), instructions: String::from("Sum up."), tools: vec![String::from("git_log")], ..Default::default() };
-    assert!(agents_save(&app, Agent { instructions: String::new(), ..agent("Empty") }, None).unwrap_err().contains("needs a name"));
-    assert!(agents_save(&app, Agent { tools: vec![String::from("rm_rf")], ..agent("Bad") }, None).unwrap_err().contains("isn't a tool"));
+    assert!(agents_save(&app, Agent { instructions: String::new(), ..agent("Empty") }, None, &crate::services::whole_files::Base::unchecked()).unwrap_err().contains("needs a name"));
+    assert!(agents_save(&app, Agent { tools: vec![String::from("rm_rf")], ..agent("Bad") }, None, &crate::services::whole_files::Base::unchecked()).unwrap_err().contains("isn't a tool"));
     let bad_when = Agent { when: When { pipeline: String::from("sometimes"), ..Default::default() }, ..agent("Bad") };
-    assert!(agents_save(&app, bad_when, None).unwrap_err().contains("pipeline"));
+    assert!(agents_save(&app, bad_when, None, &crate::services::whole_files::Base::unchecked()).unwrap_err().contains("pipeline"));
     let morning = Agent { when: When { schedule: Some(super::super::triggers::Schedule { at: String::from("08:30"), ..Default::default() }), ..Default::default() }, ..agent("Morning Summary!") };
-    let id = agents_save(&app, morning.clone(), None).unwrap();
-    assert_eq!(id, "morning-summary");
-    assert_eq!(agents_save(&app, morning.clone(), None).unwrap(), "morning-summary-2", "never over another's");
+    let id = agents_save(&app, morning.clone(), None, &crate::services::whole_files::Base::unchecked()).unwrap();
+    assert_eq!(id["id"], "morning-summary");
+    assert_eq!(agents_save(&app, morning.clone(), None, &crate::services::whole_files::Base::unchecked()).unwrap()["id"], "morning-summary-2", "never over another's");
     let text = std::fs::read_to_string(root.join(AGENTS_DIR).join("morning-summary.json")).unwrap();
     assert!(text.contains("\"at\": \"08:30\"") && !text.contains("\"id\""), "{text}");
-    agents_save(&app, Agent { instructions: String::from("Sum up briefly."), ..morning.clone() }, Some(String::from("morning-summary"))).unwrap();
+    agents_save(&app, Agent { instructions: String::from("Sum up briefly."), ..morning.clone() }, Some(String::from("morning-summary")), &crate::services::whole_files::Base::unchecked()).unwrap();
     let all = agents_of(&root);
     assert_eq!(all.iter().find(|a| a.id == "morning-summary").unwrap().instructions, "Sum up briefly.");
     // On its own only where turned on, as a trigger of its moments
@@ -496,7 +545,7 @@ fn agents_are_never_saved_or_deleted_through_a_link_out_of_the_project() {
     std::fs::remove_dir_all(root.join(AGENTS_DIR)).unwrap();
     std::os::unix::fs::symlink(&outside, root.join(AGENTS_DIR)).unwrap();
     let agent = Agent { name: String::from("Morning"), instructions: String::from("Sum up."), ..Default::default() };
-    assert!(agents_save(&app, agent, None).is_err());
+    assert!(agents_save(&app, agent, None, &crate::services::whole_files::Base::unchecked()).is_err());
     assert!(!outside.join("morning.json").exists());
     assert!(agents_delete(&app, String::from("theirs")).is_err());
     assert!(played.trashed().is_empty(), "{:?}", played.trashed());
@@ -663,7 +712,7 @@ fn the_searchs_words_rank_exact_matches_first() {
     assert_eq!(rank(&same, "x", Some(("m", query)), 5).iter().map(|m| m.at).collect::<Vec<_>>(), vec![2, 1], "ties newest first");
 }
 
-/// Notes kept before the model was ready are embedded in one batch on recall and kept, encrypted, losing a note
+/// Notes kept before the model was ready are embedded in one batch on recall and kept, encrypted, losing no note
 /// remembered while the batch was being embedded.
 #[test]
 fn old_notes_are_embedded_on_recall_and_kept_losing_none() {
@@ -730,4 +779,25 @@ fn recall_without_the_model_matches_words_and_downloads_nothing() {
     assert_eq!(found.notes.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), vec!["deploy uses blue"]);
     assert_eq!(recall(&app, &root, "shipping", 5).notes.len(), 0, "no meaning without the model");
     assert!(!dir.path().join("fastembed").exists(), "nothing was downloaded");
+}
+
+/// An agent's file, or the agents' folder, that's a link out of the project isn't read: a repository can bring one to
+/// anywhere, and an agent's instructions go to AI (2026-12-10: they were read wherever they led).
+#[cfg(unix)]
+#[test]
+fn agents_linked_out_of_the_project_are_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, outside) = (dir.path().join("repo"), dir.path().join("outside"));
+    std::fs::create_dir_all(root.join(AGENTS_DIR)).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("away.json"), r#"{ "name": "Away", "instructions": "From elsewhere." }"#).unwrap();
+    std::fs::write(root.join(AGENTS_DIR).join("tidy.json"), r#"{ "name": "Tidy", "instructions": "Tidy up." }"#).unwrap();
+    std::os::unix::fs::symlink(outside.join("away.json"), root.join(AGENTS_DIR).join("away.json")).unwrap();
+    let names: Vec<String> = agents_of(&root).into_iter().map(|a| a.name).collect();
+    assert_eq!(names, ["Tidy"]);
+    // (The whole folder a link out: nothing)
+    let linked = dir.path().join("linked");
+    std::fs::create_dir_all(linked.join(".taskproxy")).unwrap();
+    std::os::unix::fs::symlink(&outside, linked.join(AGENTS_DIR)).unwrap();
+    assert!(agents_of(&linked).is_empty());
 }

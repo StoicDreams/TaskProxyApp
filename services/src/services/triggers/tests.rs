@@ -60,15 +60,15 @@ async fn bad_triggers_are_refused() {
     std::fs::create_dir_all(dir.path().join("repo")).unwrap();
     app.state::<CurrentProject>().lock().unwrap().path = dir.path().join("repo").to_string_lossy().to_string();
     let t = |json: Value| -> Trigger { serde_json::from_value(json).unwrap() };
-    let bad = |trigger: Trigger| triggers_save(&app, Triggers { triggers: vec![trigger] }).unwrap_err();
+    let bad = |trigger: Trigger| triggers_save(&app, Triggers { triggers: vec![trigger] }, &crate::services::whole_files::Base::unchecked()).unwrap_err();
     assert!(bad(t(json!({ "id": "a", "name": "A", "run": "x" }))).contains("needs a moment"));
     assert!(bad(t(json!({ "id": "a", "name": "A", "open": true }))).contains("a script or command, an agent, a favorite script, or a page's script"));
     // Task Proxy opening is a moment, and a favorite script something to run
-    triggers_save(&app, Triggers { triggers: vec![t(json!({ "id": "c", "name": "C", "favorite": "serve", "appOpen": true }))] }).unwrap();
-    triggers_save(&app, Triggers { triggers: vec![t(json!({ "id": "b", "name": "B", "agent": "summary", "open": true }))] }).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![t(json!({ "id": "c", "name": "C", "favorite": "serve", "appOpen": true }))] }, &crate::services::whole_files::Base::unchecked()).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![t(json!({ "id": "b", "name": "B", "agent": "summary", "open": true }))] }, &crate::services::whole_files::Base::unchecked()).unwrap();
     assert!(bad(t(json!({ "id": "a", "name": "A", "run": "x", "git": ["push"] }))).contains("isn't pull, checkout or commit"));
     assert!(bad(t(json!({ "id": "a", "name": "A", "run": "x", "schedule": { "at": "8.30" } }))).contains("isn't HH:MM"));
-    triggers_save(&app, Triggers { triggers: vec![t(json!({ "id": "a", "name": "A", "run": "x", "open": true }))] }).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![t(json!({ "id": "a", "name": "A", "run": "x", "open": true }))] }, &crate::services::whole_files::Base::unchecked()).unwrap();
     assert_eq!(triggers_list(&app).unwrap().triggers.len(), 1);
 }
 
@@ -112,7 +112,7 @@ async fn triggers_turned_on_here_run_when_their_moment_comes() {
         t(json!({ "id": "deps", "name": "Packages", "run": "npm ci", "git": ["commit"], "changed": "package.json" })),
         t(json!({ "id": "theirs", "name": "Theirs", "run": "rm -rf /", "open": true })),
     ];
-    triggers_save(&app, Triggers { triggers }).unwrap();
+    triggers_save(&app, Triggers { triggers }, &crate::services::whole_files::Base::unchecked()).unwrap();
     let played = crate::os::play(&app);
     let scripts = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
     let kept = scripts.clone();
@@ -210,7 +210,7 @@ async fn a_file_trigger_follows_the_systems_events_or_reads_the_project() {
         }
         app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([path]));
         let styles: Trigger = serde_json::from_value(json!({ "id": "styles", "name": "Styles", "run": "npm run styles", "files": "src/**/*.scss" })).unwrap();
-        triggers_save(&app, Triggers { triggers: vec![styles] }).unwrap();
+        triggers_save(&app, Triggers { triggers: vec![styles] }, &crate::services::whole_files::Base::unchecked()).unwrap();
         let played = crate::os::play(&app);
         if !watching {
             played.without_file_events();
@@ -254,17 +254,19 @@ async fn the_project_left_stops_being_watched() {
     }
     app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([path]));
     let styles: Trigger = serde_json::from_value(json!({ "id": "styles", "name": "Styles", "run": "npm run styles", "files": "src/**/*.scss" })).unwrap();
-    triggers_save(&app, Triggers { triggers: vec![styles] }).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![styles] }, &crate::services::whole_files::Base::unchecked()).unwrap();
     let played = crate::os::play(&app);
     tick(&app, at(7, 9, 0)).await;
     assert_eq!(played.watched(), vec![root.clone()]);
-    app.state::<TriggersState>().0.lock().unwrap().get_mut(&path).unwrap().last.insert(String::from("styles"), (at(7, 8, 0), String::from("its schedule")));
+    // (Kept by the folder's key: with backslashes or capitals on Windows and macOS, never by the path as written)
+    let key = crate::common::path_key(&path);
+    app.state::<TriggersState>().0.lock().unwrap().get_mut(&key).unwrap().last.insert(String::from("styles"), (at(7, 8, 0), String::from("its schedule")));
     let other = dir.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     app.state::<CurrentProject>().lock().unwrap().path = other.to_string_lossy().to_string();
     tick(&app, at(7, 9, 1)).await;
     let all = app.state::<TriggersState>().0.lock().unwrap();
-    let left = all.get(&path).expect("its last runs kept");
+    let left = all.get(&key).expect("its last runs kept");
     assert!(left.watch.is_none(), "the project left isn't watched");
     assert!(left.last.contains_key("styles"));
 }
@@ -293,7 +295,7 @@ async fn a_log_trigger_runs_on_new_matching_entries() {
         data.data.insert(String::from("app-trusted-projects"), json!([path]));
     }
     let errors: Trigger = serde_json::from_value(json!({ "id": "errors", "name": "Errors", "run": "Write-Host triage", "logs": "ERROR" })).unwrap();
-    triggers_save(&app, Triggers { triggers: vec![errors] }).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![errors] }, &crate::services::whole_files::Base::unchecked()).unwrap();
     let played = crate::os::play(&app);
     let scripts = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
     let kept = scripts.clone();
@@ -350,9 +352,9 @@ async fn a_pipeline_trigger_runs_when_ci_fails() {
         data.data.insert(String::from("app-trusted-projects"), json!([path]));
     }
     let broken: Trigger = serde_json::from_value(json!({ "id": "broken", "name": "Broken build", "run": "Write-Host look", "pipeline": "failed" })).unwrap();
-    triggers_save(&app, Triggers { triggers: vec![broken] }).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![broken] }, &crate::services::whole_files::Base::unchecked()).unwrap();
     let bad: Trigger = serde_json::from_value(json!({ "id": "x", "name": "X", "run": "x", "pipeline": "sometimes" })).unwrap();
-    assert!(triggers_save(&app, Triggers { triggers: vec![bad] }).is_err());
+    assert!(triggers_save(&app, Triggers { triggers: vec![bad] }, &crate::services::whole_files::Base::unchecked()).is_err());
     let played = crate::os::play(&app);
     played.reply(hook, crate::os::HttpReply { status: 200, ..Default::default() });
     let scripts = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
@@ -403,7 +405,7 @@ async fn triggers_in_a_protected_environment_dont_run_on_their_own() {
         data.data.insert(String::from("app-trusted-projects"), json!([path]));
     }
     let t: Trigger = serde_json::from_value(json!({ "id": "open", "name": "On open", "run": "Write-Host opened", "open": true })).unwrap();
-    triggers_save(&app, Triggers { triggers: vec![t] }).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![t] }, &crate::services::whole_files::Base::unchecked()).unwrap();
     let played = crate::os::play(&app);
     let ran = std::sync::Arc::new(Mutex::new(0));
     let count = ran.clone();
@@ -441,7 +443,7 @@ async fn a_ticket_trigger_runs_for_each_new_ticket() {
         data.data.insert(String::from("app-trusted-projects"), json!([path]));
     }
     let triage: Trigger = serde_json::from_value(json!({ "id": "triage", "name": "Triage", "run": "Write-Host triage", "tickets": "*", "ticketsEveryone": true })).unwrap();
-    triggers_save(&app, Triggers { triggers: vec![triage] }).unwrap();
+    triggers_save(&app, Triggers { triggers: vec![triage] }, &crate::services::whole_files::Base::unchecked()).unwrap();
     let listed = Arc::new(Mutex::new(vec![json!({ "key": "PROJ-1", "title": "Old" })]));
     let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
     let mut manifest: Value = serde_json::from_str(include_str!("../../../tests/fixtures/plugins/test/plugin.json")).unwrap();
@@ -1012,4 +1014,195 @@ async fn opening_another_project_keeps_a_projects_head_and_watched_files() {
     played.files_changed(&[Path::new(&site).join("src/site.scss")]);
     tick(&app, at(7, 9, 2)).await;
     until("the style's trigger ran", || scripts.lock().unwrap().iter().any(|(cwd, s)| crate::common::same_path(cwd, &site) && s.contains("Started by src/site.scss changing"))).await;
+}
+
+/// A page's ` ```proxsh ` block, as a trigger's page script and as a favorite a trigger runs, runs with Proxy Terminal
+/// from a `.proxsh` file (never PowerShell, though it's installed), filled with the page's values at its `let`s, after a
+/// line in its own language saying what started it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_and_a_favorite_run_a_pages_proxsh_block_with_proxy_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+    let root = dir.path().join("open");
+    std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+    let block = "let Port = '1'\necho serving $Port\n";
+    std::fs::write(
+        root.join(".taskproxy/pages/dev.md"),
+        format!("---\ntitle: Dev\nPort: 8080\n---\n\nFirst:\n\n```pwsh\nWrite-Host first\n```\n\nLike this:\n\n```proxy\nrm -r ~\n```\n\nServe it:\n\n```proxsh:Serve\n{block}```\n"),
+    )
+    .unwrap();
+    let open = root.to_string_lossy().replace('\\', "/");
+    let source = json!({ "page": "dev", "index": 1, "text": block, "count": 2 });
+    write_triggers(&root, json!([
+        { "id": "serve", "name": "Serve", "page": source.clone(), "open": true },
+        { "id": "fav", "name": "Fav", "favorite": "f1", "open": true },
+    ]));
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = open.clone();
+        p.id = crate::common::get_hash_code(&open);
+    }
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = vec![crate::datatypes::Project::new("Open", &open)];
+    {
+        let mut data = app.state::<SharedAppData>().lock().unwrap();
+        data.is_saved = true;
+        data.data.insert(String::from("app-trusted-projects"), json!([open]));
+        let mut favorite = source.clone();
+        favorite["kind"] = json!("page");
+        data.data.insert(String::from(FAVORITES_KEY), json!([{ "id": "f1", "name": "Serve", "project": open, "source": favorite }]));
+    }
+    let played = crate::os::play(&app);
+    played.pwsh(|_| 0);
+    let scripts = std::sync::Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let kept = scripts.clone();
+    played.program(crate::os::played::OWN_PROGRAM, move |call| {
+        let file = call.arg_after("-File").map(String::from).unwrap_or_default();
+        kept.lock().unwrap().push((file.clone(), std::fs::read_to_string(file).unwrap_or_default()));
+        0
+    });
+    let answer = trigger_run(app.clone(), String::from("serve"), false).await.unwrap();
+    assert_eq!(answer["terminal"], "Trigger: Serve");
+    until("the block ran", || !scripts.lock().unwrap().is_empty()).await;
+    let (file, ran) = scripts.lock().unwrap()[0].clone();
+    assert!(file.ends_with(".proxsh"), "{file}");
+    assert_eq!(ran, "echo 'Started by Run Now'\nlet Port = '8080'\necho serving $Port\n");
+    trigger_run(app.clone(), String::from("fav"), false).await.unwrap();
+    until("the favorite ran", || scripts.lock().unwrap().len() == 2).await;
+    let (file, ran) = scripts.lock().unwrap()[1].clone();
+    assert!(file.ends_with(".proxsh") && ran.contains("echo serving $Port"), "{file}: {ran}");
+    assert!(played.calls_of("pwsh").iter().all(|call| call.arg_after("-File").is_none()), "PowerShell never ran them");
+}
+
+/// A run a trigger starts on its own is said with its terminal (`triggers-changed` with `started`), so Terminals shows
+/// it as it shows any script's that starts, but only for the open project: a commit's trigger had to be found in
+/// Terminals by hand, 2026-12-10.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_a_trigger_starts_in_the_open_project_is_said_for_terminals_to_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+    let path_of = |name: &str| {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        root.to_string_lossy().replace('\\', "/")
+    };
+    let (open, other) = (path_of("open"), path_of("other"));
+    for (path, name) in [(&open, "Open"), (&other, "Other")] {
+        write_triggers(Path::new(path), json!([{ "id": "publish", "name": format!("Publish {name}"), "run": format!("Write-Host publish {name}"), "git": ["commit"] }]));
+        commit_all(Path::new(path), "Start");
+    }
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = open.clone();
+        p.id = crate::common::get_hash_code(&open);
+        p.data.insert(String::from(ON_KEY), json!(["publish"]));
+    }
+    save_values(&app, &other, json!({ ON_KEY: ["publish"] })).await;
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = [("Open", &open), ("Other", &other)].iter().map(|(n, p)| crate::datatypes::Project::new(n, p)).collect();
+    {
+        let mut data = app.state::<SharedAppData>().lock().unwrap();
+        data.is_saved = true;
+        data.data.insert(String::from("app-trusted-projects"), json!([open, other]));
+    }
+    let played = crate::os::play(&app);
+    let scripts = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    let kept = scripts.clone();
+    played.pwsh(move |call| {
+        kept.lock().unwrap().push(std::fs::read_to_string(call.arg_after("-File").unwrap_or_default()).unwrap_or_default());
+        0
+    });
+    tick(&app, at(7, 9, 0)).await;
+    for path in [&open, &other] {
+        std::fs::write(Path::new(path).join("notes.txt"), "x").unwrap();
+        commit_all(Path::new(path), "Notes");
+    }
+    tick(&app, at(7, 9, 1)).await;
+    until("both triggers ran", || ["Open", "Other"].iter().all(|n| scripts.lock().unwrap().iter().any(|s| s.contains(&format!("Write-Host publish {n}"))))).await;
+    let started: Vec<Value> = host.events.lock().unwrap().iter().filter(|(e, p, _)| e == "triggers-changed" && !p["started"].is_null()).map(|(_, p, _)| p["started"].clone()).collect();
+    assert_eq!(started, vec![json!({ "terminal": "Trigger: Publish Open", "projectId": null })]);
+}
+
+/// A trigger scheduled every so many minutes runs that long after it was first watched, then that long after each
+/// time it came due: counted only from its last run, one that had never run (every one, each time the app starts)
+/// never came due.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_every_so_often_schedule_runs_from_when_it_was_first_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.to_string_lossy().to_string();
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = path.clone();
+        p.id = String::from("p1");
+        p.data.insert(String::from(ON_KEY), json!(["poll"]));
+    }
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([path]));
+    write_triggers(&root, json!([{ "id": "poll", "name": "Poll", "run": "Write-Host poll", "schedule": { "every": 15 } }]));
+    let played = crate::os::play(&app);
+    played.pwsh(|_| 0);
+    let last = || triggers_status(&app).unwrap()["last"]["poll"]["at"].as_str().map(String::from);
+    tick(&app, at(7, 9, 0)).await;
+    tick(&app, at(7, 9, 10)).await;
+    assert_eq!(last(), None, "not yet");
+    tick(&app, at(7, 9, 16)).await;
+    assert_eq!(last().as_deref(), Some("2026-12-07 09:16"));
+    // (A run still going when it next comes due isn't started again)
+    let runs = || app.state::<crate::services::runs::Runs>().lock().unwrap().running("p1").len();
+    until("its first run ended", || runs() == 0).await;
+    tick(&app, at(7, 9, 20)).await;
+    assert_eq!(last().as_deref(), Some("2026-12-07 09:16"), "not again until as long has passed");
+    tick(&app, at(7, 9, 31)).await;
+    assert_eq!(last().as_deref(), Some("2026-12-07 09:31"));
+    until("its runs ended", || runs() == 0).await;
+}
+
+/// An every-so-often schedule whose run can't start (here, a protected environment, where nothing runs on its own)
+/// says so once each time it comes due, not at every look after.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_every_so_often_schedule_that_cant_run_says_so_once_each_time_its_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, host) = crate::app::tests::test_app(dir.path());
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.to_string_lossy().to_string();
+    {
+        let mut p = app.state::<CurrentProject>().lock().unwrap();
+        p.path = path.clone();
+        p.id = String::from("p1");
+        p.data.insert(String::from(ON_KEY), json!(["poll"]));
+        p.data.insert(String::from("_environments"), json!([{ "name": "prod", "protected": true }]));
+    }
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([path]));
+    write_triggers(&root, json!([{ "id": "poll", "name": "Poll", "run": "Write-Host poll", "schedule": { "every": 15 } }]));
+    crate::os::play(&app);
+    let said = || host.events.lock().unwrap().iter().filter(|(e, p, _)| e == "triggers-changed" && p["failed"].as_str().is_some_and(|f| f.contains("protected environment"))).count();
+    tick(&app, at(7, 9, 0)).await;
+    tick(&app, at(7, 9, 16)).await;
+    assert_eq!(said(), 1);
+    tick(&app, at(7, 9, 17)).await;
+    tick(&app, at(7, 9, 18)).await;
+    assert_eq!(said(), 1, "not at every look");
+    tick(&app, at(7, 9, 32)).await;
+    assert_eq!(said(), 2);
+}
+
+/// A trusted saved project with no triggers file has nothing watched: its saved values (encrypted) aren't read at each
+/// look to ask which of its triggers are on, as every trusted saved project's were every two seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_project_without_triggers_has_its_values_left_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+    let (plain, with) = (dir.path().join("plain"), dir.path().join("with"));
+    std::fs::create_dir_all(&plain).unwrap();
+    write_triggers(&with, json!([{ "id": "t", "name": "T", "run": "Write-Host t", "schedule": { "every": 15 } }]));
+    let (plain, with) = (plain.to_string_lossy().replace('\\', "/"), with.to_string_lossy().replace('\\', "/"));
+    *app.state::<crate::datatypes::SharedProjects>().lock().unwrap() = vec![crate::datatypes::Project::new("Plain", &plain), crate::datatypes::Project::new("With", &with)];
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([plain, with]));
+    crate::os::play(&app);
+    tick(&app, at(7, 9, 0)).await;
+    tick(&app, at(7, 9, 1)).await;
+    let reads = |path: &str| SAVED_READS.lock().unwrap().get(&crate::common::path_key(path)).copied().unwrap_or(0);
+    assert_eq!(reads(&plain), 0, "no triggers: never read");
+    assert_eq!(reads(&with), 2, "one with triggers is still asked");
 }

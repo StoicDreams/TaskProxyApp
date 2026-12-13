@@ -13,7 +13,6 @@
 //! [`Connection`] does that over any reader and writer, so tests run it against a fake server in a thread.
 use crate::prelude::*;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::LazyLock;
 use std::sync::atomic::AtomicI64;
 use tokio::sync::oneshot;
 
@@ -24,6 +23,12 @@ const MOST_ITEMS: usize = 500;
 /// The largest message read from a server.
 const FRAME_MAX: usize = 64 * 1024 * 1024;
 const STOPPED: &str = "The language server stopped.";
+/// The longest header line read from a server: `Content-Length` and a number are a few dozen bytes.
+const HEADER_MAX: usize = 8 * 1024;
+/// The most of one line a server prints about itself that is kept.
+const SAID_LINE_MAX: usize = 4 * 1024;
+/// The most waiting to be written to a server that isn't reading what it's sent, before it's taken for stopped.
+const OUTBOX_MAX: usize = 64 * 1024 * 1024;
 
 /* ---- Framing ---- */
 
@@ -35,14 +40,55 @@ pub(crate) fn write_frame(out: &mut dyn Write, message: &Value) -> io::Result<()
     out.flush()
 }
 
+/// Reads one line through its line end, as bytes, keeping at most `most` of them: the line and whether it was
+/// longer, or None at the end of the stream. The rest of a longer line is read and left out when `skip_rest`; else
+/// the line is given back as soon as it's too long, the rest unread.
+fn read_line_capped(input: &mut dyn BufRead, most: usize, skip_rest: bool) -> io::Result<Option<(Vec<u8>, bool)>> {
+    let mut line = Vec::new();
+    let mut over = false;
+    let mut any = false;
+    loop {
+        let buffer = match input.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if buffer.is_empty() {
+            break;
+        }
+        any = true;
+        let (take, ended) = match buffer.iter().position(|byte| *byte == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (buffer.len(), false),
+        };
+        let kept = take.min(most - line.len());
+        over |= take > kept;
+        line.extend_from_slice(&buffer[..kept]);
+        if over && !skip_rest {
+            input.consume(kept);
+            break;
+        }
+        input.consume(take);
+        if ended {
+            break;
+        }
+    }
+    Ok(any.then_some((line, over)))
+}
+
 /// Reads one message, or None at the end of the stream.
 pub(crate) fn read_frame(input: &mut dyn BufRead) -> io::Result<Option<Value>> {
     let mut length = None;
     loop {
-        let mut line = String::new();
-        if input.read_line(&mut line)? == 0 {
+        // (A header line of any length was once read whole, so a program printing something else, with no line end,
+        // was held in memory for as long as it printed)
+        let Some((line, over)) = read_line_capped(input, HEADER_MAX, false)? else {
             return Ok(None);
+        };
+        if over {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "header too long"));
         }
+        let line = String::from_utf8_lossy(&line);
         let line = line.trim_end();
         if line.is_empty() {
             if length.is_some() {
@@ -77,7 +123,11 @@ type Pending = Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>;
 /// One server's JSON-RPC connection: requests wait for their answers, notifications go to `on_notification`, and
 /// the server's own requests are answered here.
 pub(crate) struct Connection {
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// The messages to write, in order, to the thread that writes them: a server that stops reading what it's sent
+    /// then holds up that thread alone, never whoever sends (an edit is sent with every key typed).
+    outbox: Mutex<std::sync::mpsc::Sender<Vec<u8>>>,
+    /// The bytes waiting to be written.
+    queued: Arc<std::sync::atomic::AtomicUsize>,
     pending: Arc<Pending>,
     next_id: AtomicI64,
     alive: Arc<AtomicBool>,
@@ -94,11 +144,36 @@ impl Connection {
         on_notification: impl Fn(&str, Value) + Send + Sync + 'static,
         on_end: impl FnOnce() + Send + 'static,
     ) -> Arc<Connection> {
+        let (outbox, frames) = std::sync::mpsc::channel::<Vec<u8>>();
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let written = queued.clone();
+        let pending: Arc<Pending> = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (write_pending, write_alive) = (pending.clone(), alive.clone());
+        std::thread::spawn(move || {
+            let mut writer = writer;
+            for frame in frames {
+                let wrote = writer.write_all(&frame).and_then(|_| writer.flush());
+                written.fetch_sub(frame.len(), Ordering::SeqCst);
+                if wrote.is_err() {
+                    // (Its input closed: stopped, so the questions waiting on it end now, and another is started when
+                    // a file next needs one, rather than every message failing while it was kept as running)
+                    write_alive.store(false, Ordering::SeqCst);
+                    if let Ok(mut list) = write_pending.lock() {
+                        for (_, waiting) in list.drain() {
+                            let _ = waiting.send(Err(STOPPED.to_string()));
+                        }
+                    }
+                    break;
+                }
+            }
+        });
         let connection = Arc::new(Connection {
-            writer: Mutex::new(Box::new(writer)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            outbox: Mutex::new(outbox),
+            queued,
+            pending,
             next_id: AtomicI64::new(1),
-            alive: Arc::new(AtomicBool::new(true)),
+            alive,
         });
         let weak = Arc::downgrade(&connection);
         let pending = connection.pending.clone();
@@ -160,8 +235,21 @@ impl Connection {
         if !self.is_alive() {
             return Err(STOPPED.to_string());
         }
-        let mut writer = self.writer.lock().map_err(|err| err.to_string())?;
-        write_frame(&mut **writer, message).map_err(|_| STOPPED.to_string())
+        let mut frame = Vec::new();
+        write_frame(&mut frame, message).map_err(|_| STOPPED.to_string())?;
+        let size = frame.len();
+        if self.queued.fetch_add(size, Ordering::SeqCst) + size > OUTBOX_MAX {
+            // It isn't reading what it's sent: taken for stopped, so another is started when a file next needs one
+            // (and this one's process ended then, `keep_server`).
+            self.queued.fetch_sub(size, Ordering::SeqCst);
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(STOPPED.to_string());
+        }
+        self.outbox
+            .lock()
+            .map_err(|err| err.to_string())?
+            .send(frame)
+            .map_err(|_| STOPPED.to_string())
     }
 
     pub(crate) fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -271,6 +359,8 @@ fn setting(settings: &Value, section: &str) -> Value {
 pub(crate) struct Doc {
     version: i32,
     lines: Vec<String>,
+    /// Its language, as it was opened with, to open it again in a server started in this one's place.
+    language_id: String,
 }
 
 /// Replaces `lines[from..to]` with `new` and returns the change as the protocol says it: a range and its new text.
@@ -330,6 +420,10 @@ pub(crate) struct Server {
     capabilities: Value,
     docs: Mutex<HashMap<String, Doc>>,
     child: Mutex<Option<Box<dyn crate::os::BlockingProcess>>>,
+    /// The pack it was started for, to start it again (None for one made in a test).
+    pack: Option<super::languages::LanguagePack>,
+    /// The project's variables it was started with (`project_env`), to start it again when they change.
+    env: Vec<(String, String)>,
 }
 
 /// What the window needs to know about a server: whether it runs, and what it can be asked.
@@ -405,6 +499,8 @@ impl Server {
             capabilities: result.get("capabilities").cloned().unwrap_or(Value::Null),
             docs: Mutex::new(HashMap::new()),
             child: Mutex::new(None),
+            pack: None,
+            env: Vec::new(),
         })
     }
 
@@ -469,6 +565,7 @@ impl Server {
             Doc {
                 version: 1,
                 lines: text.split('\n').map(String::from).collect(),
+                language_id: language_id.to_string(),
             },
         );
         Ok(())
@@ -767,6 +864,15 @@ pub(crate) fn markup_text(value: &Value) -> String {
 
 /// A snippet's text with its tab stops and placeholders filled in plainly: `${1:name}` is `name`, `$1` nothing.
 pub(crate) fn plain_snippet(text: &str) -> String {
+    plain_snippet_within(text, 0)
+}
+
+/// How deep placeholders inside placeholders are filled in: a server's snippet nested deeper (thousands deep, it
+/// overflowed the stack and ended the app) keeps the rest as its text.
+const SNIPPET_DEPTH: usize = 16;
+
+/// `plain_snippet` for a placeholder `nested` placeholders deep.
+fn plain_snippet_within(text: &str, nested: usize) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -799,7 +905,11 @@ pub(crate) fn plain_snippet(text: &str) -> String {
                             }
                             inner.push(ch);
                         }
-                        out.push_str(&plain_snippet(&inner));
+                        if nested < SNIPPET_DEPTH {
+                            out.push_str(&plain_snippet_within(&inner, nested + 1));
+                        } else {
+                            out.push_str(&inner);
+                        }
                     }
                     Some('|') => {
                         // A choice: the first one.
@@ -1190,16 +1300,27 @@ pub(crate) fn diagnostics(params: &Value, root: &Path) -> Option<Value> {
 
 /// The servers running, by project folder and pack.
 type Servers = HashMap<(String, String), Arc<Server>>;
-static SERVERS: LazyLock<Mutex<Servers>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Held while a server starts, so two files opening at once start one server.
-static STARTING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// An app's running servers. Each app has its own: shared by the whole process, one test's app closing its project
+/// stopped the servers of every other test's.
+#[derive(Clone, Default)]
+pub struct LspState {
+    servers: Arc<Mutex<Servers>>,
+    /// Held while a server starts, so two files opening at once start one server.
+    starting: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn state_of(app: &AppCtx) -> LspState {
+    app.try_state::<LspState>().map(|state| (*state).clone()).unwrap_or_default()
+}
 
 fn key(root: &Path, pack: &str) -> (String, String) {
     (root.to_string_lossy().replace('\\', "/"), pack.to_string())
 }
 
-fn running(root: &Path, pack: &str) -> Option<Arc<Server>> {
-    let servers = SERVERS.lock().ok()?;
+fn running(app: &AppCtx, root: &Path, pack: &str) -> Option<Arc<Server>> {
+    let state = state_of(app);
+    let servers = state.servers.lock().ok()?;
     servers
         .get(&key(root, pack))
         .filter(|server| server.connection.is_alive())
@@ -1212,11 +1333,12 @@ async fn server_for(
     root: &Path,
     pack: &super::languages::LanguagePack,
 ) -> Result<Arc<Server>, Box<LspStatus>> {
-    if let Some(server) = running(root, &pack.id) {
+    if let Some(server) = running(app, root, &pack.id) {
         return Ok(server);
     }
-    let _starting = STARTING.lock().await;
-    if let Some(server) = running(root, &pack.id) {
+    let state = state_of(app);
+    let _starting = state.starting.lock().await;
+    if let Some(server) = running(app, root, &pack.id) {
         return Ok(server);
     }
     let failed = |state: &str, message: String| {
@@ -1231,7 +1353,10 @@ async fn server_for(
     // Finding the server, running its check (up to `CHECK_TIMEOUT`) and starting it wait on the computer, so they run
     // off the async threads (2026-12-09: they ran here, holding up a runtime thread for as long as a check took).
     let os = crate::os::of(app);
-    let (blocking_pack, cwd) = (pack.clone(), root.to_path_buf());
+    // (The project's variables passed to its programs, as its scripts get them: the C# server restores packages from
+    // feeds whose credentials can be among them)
+    let env = super::project_env::for_project(app, root).await;
+    let (blocking_pack, cwd, vars) = (pack.clone(), root.to_path_buf(), env.clone());
     let started = crate::app::spawn_blocking(move || {
         let pack = blocking_pack;
         let program = match super::languages::check_server(os.as_ref(), &pack) {
@@ -1259,6 +1384,7 @@ async fn server_for(
         let spec = crate::os::Spec::new(program.to_string_lossy())
             .args(pack.server.args.iter().cloned())
             .cwd(&cwd)
+            .project_vars(&vars)
             .piped_in()
             .piped_out()
             .piped_err();
@@ -1281,22 +1407,13 @@ async fn server_for(
     let said = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
     if let Some(stderr) = started.stderr {
         let said = said.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Ok(mut lines) = said.lock() {
-                    if lines.len() >= 20 {
-                        lines.pop_front();
-                    }
-                    lines.push_back(line);
-                }
-            }
-        });
+        std::thread::spawn(move || keep_last_lines(stderr, &said));
     }
     let root_text = root.to_string_lossy().replace('\\', "/");
     let notify_app = app.clone();
     let notify_root = root.to_path_buf();
     let end_app = app.clone();
-    let end_key = key(root, &pack.id);
+    let (end_state, end_key) = (state.clone(), key(root, &pack.id));
     let (end_pack, end_name, end_root) = (pack.id.clone(), pack.name.clone(), root_text.clone());
     let folders = serde_json::json!([{
         "uri": path_uri(root).unwrap_or_default(),
@@ -1317,7 +1434,7 @@ async fn server_for(
         },
         move || {
             // Said once, and only for a server that was running, not one that was asked to stop.
-            if forget_ended(&end_key) {
+            if forget_ended(&end_state, &end_key) {
                 crate::events::send(
                     &end_app,
                     "lsp-status",
@@ -1329,7 +1446,7 @@ async fn server_for(
             }
         },
     );
-    let server = match Server::initialize(
+    let mut server = match Server::initialize(
         connection,
         root,
         &pack.id,
@@ -1358,20 +1475,46 @@ async fn server_for(
     if let Ok(mut slot) = server.child.lock() {
         *slot = Some(child);
     }
+    server.pack = Some(pack.clone());
+    server.env = env;
     let server = Arc::new(server);
-    if let Ok(mut servers) = SERVERS.lock() {
-        servers.insert(key(root, &pack.id), server.clone());
-    }
+    keep_server(&state, key(root, &pack.id), server.clone());
     Ok(server)
+}
+
+/// Keeps `server` as the one running under `key`. One still kept there is no longer answering (its connection ended
+/// as this one started, or it stopped reading what it was sent), or this one wouldn't have been started: its process
+/// is ended, never left running with nothing to stop it.
+fn keep_server(state: &LspState, key: (String, String), server: Arc<Server>) {
+    let replaced = state.servers.lock().ok().and_then(|mut servers| servers.insert(key, server));
+    if let Some(old) = replaced {
+        crate::app::spawn(async move { old.stop().await });
+    }
+}
+
+/// Reads what a server prints about itself until its output ends, so its pipe never fills, keeping the last lines in
+/// `said`. Read as bytes: text that isn't UTF-8 (a Windows program's own code page) once ended the reading, and the
+/// server then stopped for good the next time it printed with its pipe full.
+fn keep_last_lines(output: impl Read, said: &Mutex<std::collections::VecDeque<String>>) {
+    let mut input = BufReader::new(output);
+    while let Ok(Some((line, _))) = read_line_capped(&mut input, SAID_LINE_MAX, true) {
+        let line = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string();
+        if let Ok(mut lines) = said.lock() {
+            if lines.len() >= 20 {
+                lines.pop_front();
+            }
+            lines.push_back(line);
+        }
+    }
 }
 
 /// Forgets the server kept under `key` once its connection has ended, saying whether one was, and waits for its
 /// process in the background (stopping it if it's still there), so none is left behind. A server started again under
 /// the same key after the one ending was asked to stop is still running, so it's kept: forgetting it would leave its
 /// process running with nothing to stop it.
-fn forget_ended(key: &(String, String)) -> bool {
+fn forget_ended(state: &LspState, key: &(String, String)) -> bool {
     let ended = {
-        let Ok(mut servers) = SERVERS.lock() else {
+        let Ok(mut servers) = state.servers.lock() else {
             return false;
         };
         if !servers.get(key).is_some_and(|server| !server.connection.is_alive()) {
@@ -1396,9 +1539,10 @@ fn with_stop(text: &str) -> String {
 }
 
 /// Stops the servers of every project but `keep`, as a project closes.
-pub(crate) fn stop_others(keep: &str) {
+pub(crate) fn stop_others(app: &AppCtx, keep: &str) {
     let keep = keep.replace('\\', "/");
-    let leaving: Vec<Arc<Server>> = SERVERS
+    let leaving: Vec<Arc<Server>> = state_of(app)
+        .servers
         .lock()
         .map(|mut servers| {
             let keys: Vec<_> = servers
@@ -1417,8 +1561,9 @@ pub(crate) fn stop_others(keep: &str) {
 }
 
 /// Stops the servers of a pack, as it is removed.
-pub(crate) fn stop_pack(pack: &str) {
-    let leaving: Vec<Arc<Server>> = SERVERS
+pub(crate) fn stop_pack(app: &AppCtx, pack: &str) {
+    let leaving: Vec<Arc<Server>> = state_of(app)
+        .servers
         .lock()
         .map(|mut servers| {
             let keys: Vec<_> = servers
@@ -1436,9 +1581,67 @@ pub(crate) fn stop_pack(pack: &str) {
     }
 }
 
+/// The open project's variables, their values or its environment may have changed: each of its servers started with
+/// other values than its programs get now is started again in its place, with the files it had open, so it sees
+/// them. Looked at in the background, and only when the project has a server running.
+pub(crate) fn env_may_have_changed(app: &AppCtx) {
+    let Some(root) = app.try_state::<CurrentProject>().and_then(|p| p.lock().ok().map(|p| p.path.clone())).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let root_key = root.replace('\\', "/");
+    let any = state_of(app).servers.lock().is_ok_and(|servers| servers.keys().any(|(r, _)| *r == root_key));
+    if !any {
+        return;
+    }
+    let app = app.clone();
+    crate::app::spawn(async move {
+        restart_changed(&app, Path::new(&root)).await;
+    });
+}
+
+/// Starts again each server of the project at `root` whose variables (`project_env`) aren't what its programs get now.
+async fn restart_changed(app: &AppCtx, root: &Path) {
+    let env = super::project_env::for_project(app, root).await;
+    let state = state_of(app);
+    let _starting = state.starting.lock().await;
+    let root_key = root.to_string_lossy().replace('\\', "/");
+    // (Taken out first, so the end of the one stopped isn't said as a server stopping)
+    let stale: Vec<Arc<Server>> = state_of(app)
+        .servers
+        .lock()
+        .map(|mut servers| {
+            let keys: Vec<_> = servers.iter().filter(|((r, _), server)| *r == root_key && server.pack.is_some() && server.env != env).map(|(key, _)| key.clone()).collect();
+            keys.into_iter().filter_map(|key| servers.remove(&key)).collect()
+        })
+        .unwrap_or_default();
+    drop(_starting);
+    for old in stale {
+        let docs: Vec<(String, String, String)> = old
+            .docs
+            .lock()
+            .map(|docs| docs.iter().map(|(path, doc)| (path.clone(), doc.language_id.clone(), doc.lines.join("\n"))).collect())
+            .unwrap_or_default();
+        old.stop().await;
+        let Some(pack) = old.pack.clone() else { continue };
+        match server_for(app, root, &pack).await {
+            Ok(server) => {
+                for (path, language_id, text) in docs {
+                    let _ = server.open(&path, &language_id, &text);
+                }
+            }
+            Err(status) => {
+                let mut said = serde_json::to_value(*status).unwrap_or(Value::Null);
+                said["root"] = Value::String(root_key.clone());
+                crate::events::send(app, "lsp-status", said);
+            }
+        }
+    }
+}
+
 /// Stops every server, as the app quits.
-pub(crate) async fn stop_all() {
-    let all: Vec<Arc<Server>> = SERVERS
+pub(crate) async fn stop_all(app: &AppCtx) {
+    let all: Vec<Arc<Server>> = state_of(app)
+        .servers
         .lock()
         .map(|mut servers| servers.drain().map(|(_, server)| server).collect())
         .unwrap_or_default();
@@ -1461,12 +1664,12 @@ fn project_root(state: &&CurrentProject) -> Result<PathBuf, String> {
 }
 
 /// The running server for a file of the open project, if its pack has one running.
-fn server_of(state: &&CurrentProject, path: &str) -> Result<Option<Arc<Server>>, String> {
+fn server_of(app: &AppCtx, state: &&CurrentProject, path: &str) -> Result<Option<Arc<Server>>, String> {
     let root = project_root(state)?;
     let Some((pack, _)) = super::languages::pack_for(path) else {
         return Ok(None);
     };
-    Ok(running(&root, &pack.id))
+    Ok(running(app, &root, &pack.id))
 }
 
 /// Opens a file with its language's server, starting the server when needed. None when no pack covers the file.
@@ -1504,27 +1707,27 @@ pub(crate) async fn lsp_open(
 /// An edit to an open file, as the lines it replaced. False when the server doesn't have the file, which the window
 /// then opens again.
 pub(crate) async fn lsp_change(
-    state: &CurrentProject,
+    app: &AppCtx, state: &CurrentProject,
     path: String,
     from_line: usize,
     to_line: usize,
     lines: Vec<String>,
 ) -> Result<bool, String> {
-    match server_of(&state, &path)? {
+    match server_of(app, &state, &path)? {
         Some(server) => server.change(&path, from_line, to_line, lines),
         None => Ok(false),
     }
 }
 
-pub(crate) async fn lsp_close(state: &CurrentProject, path: String) -> Result<(), String> {
-    match server_of(&state, &path)? {
+pub(crate) async fn lsp_close(app: &AppCtx, state: &CurrentProject, path: String) -> Result<(), String> {
+    match server_of(app, &state, &path)? {
         Some(server) => server.close(&path),
         None => Ok(()),
     }
 }
 
-pub(crate) async fn lsp_saved(state: &CurrentProject, path: String) -> Result<(), String> {
-    match server_of(&state, &path)? {
+pub(crate) async fn lsp_saved(app: &AppCtx, state: &CurrentProject, path: String) -> Result<(), String> {
+    match server_of(app, &state, &path)? {
         Some(server) => server.saved(&path),
         None => Ok(()),
     }
@@ -1533,14 +1736,14 @@ pub(crate) async fn lsp_saved(state: &CurrentProject, path: String) -> Result<()
 /// Asks the file's server `kind` (completion, hover, signatureHelp, definition, typeDefinition, references, rename,
 /// formatting, documentSymbol or foldingRange) at a place.
 pub(crate) async fn lsp_request(
-    state: &CurrentProject,
+    app: &AppCtx, state: &CurrentProject,
     path: String,
     kind: String,
     line: u32,
     ch: u32,
     extra: Option<Value>,
 ) -> Result<Value, String> {
-    let server = server_of(&state, &path)?
+    let server = server_of(app, &state, &path)?
         .ok_or_else(|| String::from("No language server is running for this file."))?;
     server
         .ask(&path, &kind, line, ch, &extra.unwrap_or(Value::Null))
@@ -1568,6 +1771,198 @@ mod tests {
             Some(serde_json::json!({ "a": "é" }))
         );
         assert_eq!(read_frame(&mut input).unwrap(), None);
+    }
+
+    /// A header line is read only as far as a header can be long: what isn't a language server's output, with no
+    /// line end, is refused, never gathered for as long as it comes.
+    #[test]
+    fn a_header_line_that_never_ends_is_refused() {
+        let mut input = Cursor::new(vec![b'x'; HEADER_MAX * 4]);
+        let refused = read_frame(&mut input).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!((input.position() as usize) < HEADER_MAX * 4, "not read to its end");
+        // A header that isn't UTF-8 is passed over, as any header that isn't the length is
+        let mut frame = b"X-Note: caf\xe9\r\n".to_vec();
+        write_frame(&mut frame, &serde_json::json!({ "a": 1 })).unwrap();
+        assert_eq!(read_frame(&mut Cursor::new(frame)).unwrap(), Some(serde_json::json!({ "a": 1 })));
+    }
+
+    /// What a server prints about itself is read to its end whatever it holds: text that isn't UTF-8, and a line of
+    /// any length, of which only its start is kept.
+    #[test]
+    fn what_a_server_prints_is_read_to_its_end_whatever_its_encoding() {
+        let mut printed = b"starting\r\nerreur: fichier introuvable \xe9\xe8\n".to_vec();
+        printed.extend(vec![b'y'; SAID_LINE_MAX * 3]);
+        printed.extend(b"\nthe last line\n");
+        let said = Mutex::new(std::collections::VecDeque::new());
+        keep_last_lines(Cursor::new(printed), &said);
+        let said: Vec<String> = said.into_inner().unwrap().into_iter().collect();
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(said[0], "starting");
+        assert!(said[1].starts_with("erreur: fichier introuvable"), "{}", said[1]);
+        assert_eq!(said[2].len(), SAID_LINE_MAX);
+        assert_eq!(said[3], "the last line");
+    }
+
+    /// A writer that takes nothing until the test lets it: a server that has stopped reading what it's sent.
+    struct Stuck(std::sync::mpsc::Receiver<()>);
+
+    impl Write for Stuck {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A server that stops reading never holds up whoever sends to it (each edit typed is sent), and once more waits
+    /// to be written than could be wanted it's taken for stopped.
+    #[test]
+    fn a_server_that_stops_reading_never_holds_up_what_is_sent_to_it() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (reads, _still_open) = std::io::pipe().unwrap();
+        let connection = Connection::start(reads, Stuck(held), Value::Null, Value::Null, |_, _| {}, || {});
+        let (sent, done) = std::sync::mpsc::channel();
+        let sending = connection.clone();
+        std::thread::spawn(move || {
+            let all: Vec<Result<(), String>> = (0..3).map(|_| sending.notify("textDocument/didChange", serde_json::json!({}))).collect();
+            let _ = sent.send(all);
+        });
+        let all = done.recv_timeout(Duration::from_secs(60)).expect("sending waited on a server that isn't reading");
+        assert!(all.iter().all(Result::is_ok), "{all:?}");
+        assert!(connection.is_alive());
+        let much = "x".repeat(8 * 1024 * 1024);
+        let refused = (0..OUTBOX_MAX / much.len() + 2).find_map(|_| connection.notify("textDocument/didChange", serde_json::json!({ "text": much })).err());
+        assert_eq!(refused.as_deref(), Some(STOPPED));
+        assert!(!connection.is_alive(), "taken for stopped");
+        drop(release);
+    }
+
+    /// A writer whose other end has closed: a server that closed its input.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A server whose input has closed is taken for stopped at once: the question sent ends with that, and it isn't
+    /// kept as running (the question waited out its time, and every later message failed while it was).
+    #[tokio::test]
+    async fn a_server_whose_input_closed_is_taken_for_stopped() {
+        let (reads, _still_open) = std::io::pipe().unwrap();
+        let connection = Connection::start(reads, Closed, Value::Null, Value::Null, |_, _| {}, || {});
+        let asked = tokio::time::timeout(Duration::from_secs(60), connection.request("textDocument/hover", Value::Null)).await.expect("answered");
+        assert_eq!(asked.unwrap_err(), STOPPED);
+        assert!(!connection.is_alive());
+    }
+
+    /// A server started where one no longer answering is still kept ends that one's process, which nothing else
+    /// would (it was dropped still running).
+    #[tokio::test]
+    async fn a_server_started_in_place_of_one_no_longer_answering_ends_its_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let played = crate::os::play(&app);
+        played.set_session_var("PATH", "/usr/bin").program("fake-ls-kept", |mut call| {
+            {
+                let mut input = BufReader::new(&mut call.stdin);
+                let out = &mut call.stdout;
+                while let Ok(Some(message)) = read_frame(&mut input) {
+                    match message.get("method").and_then(Value::as_str) {
+                        Some("initialize") => {
+                            let _ = write_frame(out, &serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "capabilities": {} } }));
+                        }
+                        Some("shutdown") => {
+                            let _ = write_frame(out, &serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": null }));
+                        }
+                        Some("exit") => return 0,
+                        _ => {}
+                    }
+                }
+            }
+            // (Never told to exit, it doesn't end by itself)
+            call.wait_until_ended();
+            0
+        });
+        let pack = super::super::languages::LanguagePack {
+            id: String::from("fake-kept"),
+            name: String::from("Fake"),
+            server: super::super::languages::PackServer { command: String::from("fake-ls-kept"), ..Default::default() },
+            ..Default::default()
+        };
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let Ok(first) = server_for(&app, &root, &pack).await else { panic!("the first server starts") };
+        let first_pid = played.calls_of("fake-ls-kept")[0].pid;
+        // (As when it stops reading what it's sent)
+        first.connection.alive.store(false, Ordering::SeqCst);
+        drop(first);
+        let Ok(second) = server_for(&app, &root, &pack).await else { panic!("the second server starts") };
+        tokio::time::timeout(Duration::from_secs(60), played.ended(first_pid)).await.expect("the first server's process was left running");
+        let second_pid = played.calls_of("fake-ls-kept")[1].pid;
+        // (Another app closing its project leaves this one's running: each test's app is its own)
+        let (other, _) = crate::app::tests::test_app(&dir.path().join("other"));
+        stop_others(&other, "");
+        assert!(running(&app, &root, &pack.id).is_some_and(|server| Arc::ptr_eq(&server, &second)), "stopped by another app");
+        assert!(played.is_running(second_pid));
+        second.stop().await;
+        state_of(&app).servers.lock().unwrap().remove(&key(&root, &pack.id));
+    }
+
+    /// A language server gets the project's variables marked as environment variables (the C# server restores
+    /// packages from a feed that needs them), and is started again with the files it had open when their values
+    /// change, so it sees them.
+    #[tokio::test]
+    async fn a_server_gets_the_projects_marked_variables_and_restarts_when_they_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let played = crate::os::play(&app);
+        played.set_session_var("PATH", "/usr/bin").program("fake-ls-env", |mut call| {
+            let mut input = BufReader::new(&mut call.stdin);
+            let out = &mut call.stdout;
+            while let Ok(Some(message)) = read_frame(&mut input) {
+                match message.get("method").and_then(Value::as_str) {
+                    Some("initialize") | Some("shutdown") => {
+                        let _ = write_frame(out, &serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "capabilities": {} } }));
+                    }
+                    Some("exit") => return 0,
+                    _ => {}
+                }
+            }
+            0
+        });
+        let pack = super::super::languages::LanguagePack {
+            id: String::from("fake-env"),
+            name: String::from("Fake"),
+            server: super::super::languages::PackServer { command: String::from("fake-ls-env"), ..Default::default() },
+            ..Default::default()
+        };
+        let root = dir.path().join("project");
+        crate::services::project_env::tests::trusted_project(&app, &root, &["GH_USER|text|", "GH_PAT|secret|"], &[("GH_USER", serde_json::json!("erik")), ("GH_PAT", serde_json::json!("ghp_1"))]);
+        let Ok(first) = server_for(&app, &root, &pack).await else { panic!("the server starts") };
+        first.open("Program.cs", "csharp", "class A {}").unwrap();
+        let call = played.calls_of("fake-ls-env").pop().unwrap();
+        assert_eq!((call.var("GH_USER"), call.var("GH_PAT")), (Some("erik"), Some("ghp_1")));
+        // Nothing changed: the same server
+        restart_changed(&app, &root).await;
+        assert_eq!(played.calls_of("fake-ls-env").len(), 1);
+        app.state::<CurrentProject>().lock().unwrap().data.insert(String::from("GH_PAT"), serde_json::json!("ghp_2"));
+        restart_changed(&app, &root).await;
+        let calls = played.calls_of("fake-ls-env");
+        assert_eq!(calls.len(), 2, "started again");
+        assert_eq!(calls[1].var("GH_PAT"), Some("ghp_2"));
+        tokio::time::timeout(Duration::from_secs(60), played.ended(calls[0].pid)).await.expect("the first one ended");
+        let second = running(&app, &root, &pack.id).expect("kept in its place");
+        assert!(second.docs.lock().unwrap().contains_key("Program.cs"), "its files opened again");
+        second.stop().await;
+        state_of(&app).servers.lock().unwrap().remove(&key(&root, &pack.id));
     }
 
     #[test]
@@ -1640,6 +2035,19 @@ mod tests {
         );
         assert_eq!(plain_snippet("${1|one,two|}"), "one");
         assert_eq!(plain_snippet("cost \\$5"), "cost $5");
+    }
+
+    /// A server's snippet of placeholders nested far deeper than any is written is filled in only so deep, the rest
+    /// kept as its text, never followed to its bottom (which overflowed the stack and ended the app).
+    #[test]
+    fn a_snippet_nested_without_end_is_filled_in_only_so_deep() {
+        let deep = 200_000;
+        let snippet = format!("{}x{}", "${1:".repeat(deep), "}".repeat(deep));
+        let filled = plain_snippet(&snippet);
+        let kept = deep - SNIPPET_DEPTH - 1;
+        assert_eq!(filled, format!("{}x{}", "${1:".repeat(kept), "}".repeat(kept)));
+        let shallow = format!("{}x{}", "${1:".repeat(SNIPPET_DEPTH), "}".repeat(SNIPPET_DEPTH));
+        assert_eq!(plain_snippet(&shallow), "x");
     }
 
     #[test]
@@ -1799,7 +2207,7 @@ mod tests {
     }
 
     /// A server kept under `key`, its connection reading `reader`.
-    fn kept_server(key: &(String, String), reader: impl Read + Send + 'static) -> Arc<Server> {
+    fn kept_server(state: &LspState, key: &(String, String), reader: impl Read + Send + 'static) -> Arc<Server> {
         let connection = Connection::start(reader, std::io::sink(), Value::Null, Value::Null, |_, _| {}, || {});
         let server = Arc::new(Server {
             pack_id: key.1.clone(),
@@ -1809,8 +2217,10 @@ mod tests {
             capabilities: Value::Null,
             docs: Mutex::new(HashMap::new()),
             child: Mutex::new(None),
+            pack: None,
+            env: Vec::new(),
         });
-        SERVERS.lock().unwrap().insert(key.clone(), server.clone());
+        state.servers.lock().unwrap().insert(key.clone(), server.clone());
         server
     }
 
@@ -1835,8 +2245,9 @@ mod tests {
     /// A server that ends by itself is forgotten and its process waited for, never left behind.
     #[test]
     fn a_server_that_ends_by_itself_has_its_process_waited_for() {
+        let state = LspState::default();
         let key = (String::from("/reaped-project"), String::from("reaped"));
-        let server = kept_server(&key, Cursor::new(Vec::new()));
+        let server = kept_server(&state, &key, Cursor::new(Vec::new()));
         let waited = Arc::new(AtomicBool::new(false));
         *server.child.lock().unwrap() = Some(Box::new(Waited(waited.clone())));
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -1844,7 +2255,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the connection never ended");
             std::thread::yield_now();
         }
-        assert!(forget_ended(&key));
+        assert!(forget_ended(&state, &key));
         while !waited.load(Ordering::SeqCst) || server.child.lock().unwrap().is_some() {
             assert!(std::time::Instant::now() < deadline, "its process was never waited for");
             std::thread::yield_now();
@@ -1853,21 +2264,22 @@ mod tests {
 
     #[test]
     fn an_old_servers_end_never_forgets_the_server_started_again_in_its_place() {
+        let state = LspState::default();
         let key = (String::from("/forget-ended-project"), String::from("forget-ended"));
         // The server started again under the key still runs (its output stays open).
         let (reads, _still_open) = std::io::pipe().unwrap();
-        kept_server(&key, reads);
-        assert!(!forget_ended(&key));
-        assert!(SERVERS.lock().unwrap().contains_key(&key));
+        kept_server(&state, &key, reads);
+        assert!(!forget_ended(&state, &key));
+        assert!(state.servers.lock().unwrap().contains_key(&key));
         // One whose output has ended is forgotten.
-        let ended = kept_server(&key, Cursor::new(Vec::new()));
+        let ended = kept_server(&state, &key, Cursor::new(Vec::new()));
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while ended.connection.is_alive() {
             assert!(std::time::Instant::now() < deadline, "the connection never ended");
             std::thread::yield_now();
         }
-        assert!(forget_ended(&key));
-        assert!(!SERVERS.lock().unwrap().contains_key(&key));
+        assert!(forget_ended(&state, &key));
+        assert!(!state.servers.lock().unwrap().contains_key(&key));
     }
 
     /// A server's check waits on the computer off the async threads: a task on the same single thread runs while the

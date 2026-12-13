@@ -51,7 +51,7 @@ try {
     }
 }
 catch {
-    if (Test-Path $Output) {
+    if (Test-Path -LiteralPath $Output) {
         Write-Warning "The icons couldn't be read from $Root, so the bundled ones are kept as they are: $($_.Exception.Message)"
         exit 0
     }
@@ -63,7 +63,7 @@ $bundle = [ordered]@{
     icons = $definitions
 }
 $json = ($bundle | ConvertTo-Json -Depth 5 -Compress) + "`n"
-$old = if (Test-Path $Output) { [System.IO.File]::ReadAllText($Output) } else { '' }
+$old = if (Test-Path -LiteralPath $Output) { [System.IO.File]::ReadAllText($Output) } else { '' }
 if ($old -eq $json) {
     Write-Host "The $($definitions.Count) bundled icons are up to date."
     exit 0

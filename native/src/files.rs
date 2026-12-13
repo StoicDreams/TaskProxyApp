@@ -14,10 +14,19 @@ use taskproxy::commands::Args;
 
 #[path = "files_ai.rs"]
 mod ai_write;
+#[path = "files_ahead.rs"]
+mod ahead;
 #[path = "files_assist.rs"]
 mod assist;
+#[path = "files_coverage.rs"]
+mod coverage;
+pub use coverage::{COVERAGE_KEY, coverage_shown, legend_ui};
+#[cfg(test)]
+pub use coverage::LEGEND;
 #[path = "files_find.rs"]
 mod find;
+#[path = "files_folds.rs"]
+mod folds;
 #[path = "files_panes.rs"]
 mod panes;
 #[path = "files_markdown.rs"]
@@ -26,6 +35,8 @@ pub mod markdown;
 pub mod media;
 #[path = "files_preview.rs"]
 pub mod preview;
+#[path = "files_proxy.rs"]
+mod proxy;
 #[path = "files_sound.rs"]
 pub mod sound;
 #[path = "files_video.rs"]
@@ -36,6 +47,10 @@ use ai_write::AiModel;
 const DRAFT_DELAY: Duration = Duration::from_millis(400);
 /// The side pane's width: the tree.
 const SIDE_W: f32 = 280.0;
+/// The bar's switch colouring lines by the tests' code coverage.
+pub const SHOW_COVERAGE: &str = "Show Coverage";
+/// The switch for the editors' minimap.
+pub const MINIMAP: &str = "Minimap";
 /// Text this large or larger is shown read-only, as the web editor does.
 const READ_ONLY_AT: usize = 5 * 1024 * 1024;
 
@@ -47,6 +62,9 @@ pub struct Entry {
     pub dir: bool,
     pub ignored: bool,
 }
+
+/// A line's highlighting: its runs' lengths and classes.
+type LineTokens = Vec<(u32, u16)>;
 
 /// A file open in a tab.
 pub struct Tab {
@@ -65,12 +83,36 @@ pub struct Tab {
     pub conflict: bool,
     /// Its language server's state (`lsp_open`'s answer), when its project has one for the file.
     pub lsp: Option<Value>,
-    highlighting: bool,
+    /// How far its highlighting ahead of being in view has come.
+    ahead: ahead::Ahead,
     /// An image file's preview.
     pub image: Option<preview::Preview>,
     /// A markdown file, SVG or Web UI icon shown drawn (Preview) rather than as text (Raw).
     pub previewing: bool,
     drawing: Option<preview::Drawing>,
+    /// A save is on its way: another waits for its answer (`save_again`, whether it overwrites), so it goes with the
+    /// hash that save gives the file rather than the one before, which the file no longer has.
+    saving: bool,
+    save_again: Option<bool>,
+    /// The editor's text as a preview last drew it, by its revision: copied again only once it changes (a preview
+    /// drawn every frame copied the whole text every frame).
+    text_kept: Option<(u64, Arc<str>)>,
+}
+
+impl Tab {
+    /// The editor's text, copied only when it changed since last asked.
+    fn text_now(&mut self) -> Option<Arc<str>> {
+        let editor = self.editor.as_ref()?;
+        let revision = editor.revision();
+        if let Some((kept, text)) = &self.text_kept
+            && *kept == revision
+        {
+            return Some(text.clone());
+        }
+        let text: Arc<str> = Arc::from(editor.text());
+        self.text_kept = Some((revision, text.clone()));
+        Some(text)
+    }
 }
 
 /// A range in a file, in UTF-16 units as the services count, as a match, a definition or a diagnostic has.
@@ -138,8 +180,10 @@ pub enum Action {
 enum Incoming {
     /// The file's symbols, from its language server.
     Symbols { path: String, result: Result<Value, String> },
-    /// The file's formatting edits.
-    Formatted { path: String, result: Result<Value, String> },
+    /// The file's formatting edits, for its text at `revision`.
+    Formatted { path: String, revision: u64, result: Result<Value, String> },
+    /// The file's folds, from its language server, for its text at `revision`.
+    Folds { path: String, revision: u64, result: Result<Value, String> },
     /// The clipboard's text, for Paste in the editor's menu.
     Paste { path: String, result: Result<Value, String> },
     Listed {
@@ -164,11 +208,22 @@ enum Incoming {
         err: String,
     },
     /// The trust patch's own answer: what waited for the project to be trusted runs on Ok, and is dropped on Err.
+    /// A save of the open files landed, or not.
+    Synced(Result<(), String>),
     Trusted(Result<(), String>),
+    /// Lines' highlighting, asked for with the text at `revision`, `ahead` of being in view or not (None: the
+    /// highlighter couldn't answer).
     Tokens {
         path: String,
         from: usize,
-        lines: Vec<Vec<(u32, u16)>>,
+        revision: u64,
+        ahead: bool,
+        lines: Option<Vec<LineTokens>>,
+    },
+    /// Lines before an edit whose highlighting it changed: their tokens are dropped, to be asked for again.
+    Stale {
+        path: String,
+        lines: std::ops::Range<usize>,
     },
     /// A file action went through: the folders whose listing changed.
     Changed {
@@ -176,6 +231,8 @@ enum Incoming {
         dirs: Vec<String>,
     },
     Failed(String),
+    /// A folder open in the tree isn't there any more (deleted outside Task Proxy): it's forgotten.
+    Gone { dir: String },
     /// `path` went to the trash: its tabs, and those of files inside it, close with their changes.
     Deleted {
         path: String,
@@ -189,6 +246,8 @@ enum Incoming {
     },
     /// Git's marks for the tree.
     Marks(BTreeMap<String, char>),
+    /// A script converted to Proxy Terminal (`explorer_to_proxy`): the script, and what was done.
+    ToProxy { from: String, result: Result<Value, String> },
     /// A file or folder moved or was renamed: the tabs closed for it, open again where they are now.
     Moved {
         from: String,
@@ -222,15 +281,23 @@ enum Incoming {
     LspReopen {
         path: String,
     },
+    /// A file's lines with coverage (`tests_coverage_file`), asked for with coverage as it was then (`generation`).
+    CoverageLines { path: String, generation: u64, result: Result<Value, String> },
+    /// The tests or their coverage changed.
+    CoverageChanged,
+    /// Showing coverage was switched and saved.
+    CoverageSaved,
     /// A language server's errors and warnings for a file of a project.
     Diagnostics {
         root: String,
         path: String,
         list: Vec<Value>,
     },
-    /// A rename's edits, by file: `[{line, ch, endLine, endCh, text}]`.
+    /// A rename's edits, by file: `[{line, ch, endLine, endCh, text}]`; and the open files' texts' revisions when it
+    /// was asked, which the edits are for.
     RenameEdits {
         files: Map<String, Value>,
+        revisions: HashMap<String, u64>,
     },
     /// Where a definition or the references are.
     Locations {
@@ -244,6 +311,7 @@ enum Incoming {
     },
     /// Word wrap's switch reached the app's data.
     WrapSaved,
+    MinimapSaved,
     /// A language server's help (completions, hover, signature help) for a place in a file.
     Help {
         path: String,
@@ -281,6 +349,11 @@ enum Highlight {
     LspClose {
         path: String,
     },
+    /// Asks the language server for the file's folds, for its text at `revision` (`files_folds.rs`).
+    LspFolds {
+        path: String,
+        revision: u64,
+    },
     Open {
         path: String,
         text: String,
@@ -295,6 +368,9 @@ enum Highlight {
         path: String,
         from: usize,
         to: usize,
+        /// The editor's revision asked for, and whether it's ahead of being in view (`files_ahead.rs`).
+        revision: u64,
+        ahead: bool,
     },
     Close {
         path: String,
@@ -376,6 +452,8 @@ pub struct Files {
     pub media: media::Media,
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
+    /// Raised as another project opens: answers asked for before then are dropped (`Answers`).
+    epoch: Arc<std::sync::atomic::AtomicU64>,
     wake: Arc<dyn Fn() + Send + Sync>,
     highlight: Highlighter,
     /// The project the files are of: a project opened since starts everything again.
@@ -410,6 +488,8 @@ pub struct Files {
     pub side: Side,
     pub chosen: Option<String>,
     pub action: Option<Action>,
+    /// Convert to Proxy Terminal found a `.proxsh` file there already: the script and that file, asked about first.
+    pub replacing_proxy: Option<(String, String)>,
     pub name: String,
     /// Search asked for from here (its button, or the editor's selection with the shortcut): the text to search, for
     /// the shell's Search to open with All Files.
@@ -426,6 +506,8 @@ pub struct Files {
     /// The file `_explorer` last named as shown, to tell when another screen chose one, as the Git Controller's
     /// Open in Files does.
     seen_active: String,
+    /// Saves of the open files going: until they land, what is kept names the file shown before.
+    syncing: usize,
     /// Scripts' parameter values by path, as `_explorer.params` keeps them.
     pub params: Map<String, Value>,
     /// The command shown with the script's full path, rather than from the project's folder.
@@ -457,14 +539,25 @@ pub struct Files {
     pub lsp_trust: Option<String>,
     /// A file whose language server starts once the project is trusted.
     lsp_after_trust: Option<String>,
+    /// A piece of a file is being highlighted ahead of being in view.
+    ahead_asked: bool,
     /// Languages was asked for, for the window to show (the web Tools' Plugins, where language packs are installed).
     pub open_languages: bool,
     /// Images given to the context that closed tabs showed, to free with the next frame.
     unused_textures: Vec<fabric_ui::TextureId>,
     /// Word wrap as just switched, until the app's data (`app-editor-wrap`) has it.
     wrap_switched: Option<bool>,
+    /// The minimap switched on or off, until it's saved.
+    minimap_switched: Option<bool>,
+    /// Lines coloured by code coverage: what's been asked for (`files_coverage.rs`).
+    coverage: coverage::CoverageLines,
     /// Completions to ask for once typing pauses: the file, and when.
     complete_after: Option<(String, Instant)>,
+    /// The language server's folds to ask for once edits pause: the file, and when.
+    folds_after: Option<(String, Instant)>,
+    /// The folds asked for, by file and its text's revision, for tests to see.
+    #[cfg(test)]
+    folds_asked: Vec<(String, u64)>,
     /// The script shown's parameters, for its path and its text's revision: read again only when either changes
     /// (they were read from the whole text, copied, every frame).
     script_params: Option<(String, u64, Vec<crate::script::Param>)>,
@@ -484,29 +577,64 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// Sends work to the highlighter and language servers, each job in its turn after the ones sent before it.
+/// Where an answer lands: in the inbox only while Files is still on the project it was asked in (`epoch`), so an
+/// answer about another project's file (its text, hash, save, tokens) never lands on this one's tab of the same path.
+#[derive(Clone)]
+struct Answers {
+    inbox: Arc<Mutex<Vec<Incoming>>>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    asked: u64,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Answers {
+    fn push(&self, item: Incoming) {
+        if let Ok(mut inbox) = self.inbox.lock()
+            && self.epoch.load(std::sync::atomic::Ordering::SeqCst) == self.asked
+        {
+            inbox.push(item);
+        }
+        (self.wake)();
+    }
+}
+
+/// Sends work to the highlighter and language servers, each job in its turn after the ones of its kind sent before it.
 struct Highlighter {
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// The highlighter's turns: its edits reach it in order, each before the lines asked for after it.
     turns: Arc<taskproxy::app::OrderedTurns>,
+    /// The language servers' turns, apart from the highlighter's: a server's answer can take seconds (one loading
+    /// its project waits up to half a minute), and the colours of the lines in view waited behind it (2026-12-11).
+    lsp_turns: Arc<taskproxy::app::OrderedTurns>,
 }
 
 impl Highlighter {
-    /// Runs `job` once the jobs sent before it have finished.
+    /// Runs `job` once the jobs of its kind (the highlighter's, or the language servers') sent before it have finished.
     fn send(&self, job: Highlight) {
-        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        taskproxy::app::spawn_ordered(self.turns.clone(), highlight_job(app, inbox, wake, job));
+        let turns = self.turns_for(&job);
+        let answers = Answers {
+            inbox: self.inbox.clone(),
+            asked: self.epoch.load(std::sync::atomic::Ordering::SeqCst),
+            epoch: self.epoch.clone(),
+            wake: self.wake.clone(),
+        };
+        taskproxy::app::spawn_ordered(turns, highlight_job(self.app.clone(), answers, job));
+    }
+
+    /// The turns `job` waits its turn on: the highlighter's, or the language servers'.
+    fn turns_for(&self, job: &Highlight) -> Arc<taskproxy::app::OrderedTurns> {
+        match job {
+            Highlight::Open { .. } | Highlight::Edit { .. } | Highlight::Lines { .. } | Highlight::Close { .. } => self.turns.clone(),
+            Highlight::LspOpen { .. } | Highlight::LspChange { .. } | Highlight::LspSaved { .. } | Highlight::LspClose { .. } | Highlight::LspFolds { .. } => self.lsp_turns.clone(),
+        }
     }
 }
 
 /// Asks the services for one highlighter or language server job, and puts what comes back in the inbox.
-async fn highlight_job(
-    app: AppCtx,
-    inbox: Arc<Mutex<Vec<Incoming>>>,
-    wake: Arc<dyn Fn() + Send + Sync>,
-    job: Highlight,
-) {
+async fn highlight_job(app: AppCtx, answers: Answers, job: Highlight) {
     let (name, args) = match &job {
         Highlight::Open { path, text } => (
             "highlight_open",
@@ -521,7 +649,7 @@ async fn highlight_job(
             "highlight_edit",
             json!({ "docId": path, "fromLine": from, "toLine": to, "lines": lines }),
         ),
-        Highlight::Lines { path, from, to } => (
+        Highlight::Lines { path, from, to, .. } => (
             "highlight_lines",
             json!({ "docId": path, "from": from, "to": to }),
         ),
@@ -540,6 +668,10 @@ async fn highlight_job(
         ),
         Highlight::LspSaved { path } => ("lsp_saved", json!({ "path": path })),
         Highlight::LspClose { path } => ("lsp_close", json!({ "path": path })),
+        Highlight::LspFolds { path, .. } => (
+            "lsp_request",
+            json!({ "path": path, "kind": "foldingRange", "line": 0, "ch": 0, "extra": null }),
+        ),
     };
     let result = match Args::new(args) {
         Ok(args) => {
@@ -551,56 +683,54 @@ async fn highlight_job(
     let result = match (&job, result) {
         // The server said what it can do, or why it isn't running.
         (Highlight::LspOpen { path, .. }, Ok(status)) => {
-            if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Lsp {
-                    path: path.clone(),
-                    status,
-                });
-            }
-            wake();
+            answers.push(Incoming::Lsp { path: path.clone(), status });
+            return;
+        }
+        (Highlight::LspFolds { path, revision }, result) => {
+            answers.push(Incoming::Folds { path: path.clone(), revision: *revision, result });
             return;
         }
         // An edit the server's copy couldn't take: the file is opened again whole.
         (Highlight::LspChange { path, .. }, Ok(Value::Bool(false))) => {
-            if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::LspReopen { path: path.clone() });
+            answers.push(Incoming::LspReopen { path: path.clone() });
+            return;
+        }
+        // An edit whose highlighting reached back before it (a `fail`): those lines' tokens are asked for again.
+        (Highlight::Edit { path, from, .. }, Ok(stale)) => {
+            if let Some(first) = stale.as_u64().map(|n| n as usize).filter(|first| first < from) {
+                answers.push(Incoming::Stale { path: path.clone(), lines: first..*from });
             }
-            wake();
             return;
         }
         (_, result) => result,
     };
-    if let (Highlight::Lines { path, from, .. }, Ok(Value::Array(lines))) =
-        (&job, result)
-    {
-        let lines = lines
-            .iter()
-            .map(|line| {
-                line.as_array()
-                    .map(|tokens| {
-                        tokens
-                            .iter()
-                            .map(|token| {
-                                let length = token[0].as_u64().unwrap_or(0) as u32;
-                                let class =
-                                    fabric_ui::widgets::code_editor::code_class(
-                                        token[1].as_str().unwrap_or(""),
-                                    );
-                                (length, class)
+    if let Highlight::Lines { path, from, revision, ahead, .. } = &job {
+        let lines = result.ok().and_then(|lines| {
+            let lines = lines.as_array()?;
+            Some(
+                lines
+                    .iter()
+                    .map(|line| {
+                        line.as_array()
+                            .map(|tokens| {
+                                tokens
+                                    .iter()
+                                    .map(|token| {
+                                        let length = token[0].as_u64().unwrap_or(0) as u32;
+                                        let class =
+                                            fabric_ui::widgets::code_editor::code_class(
+                                                token[1].as_str().unwrap_or(""),
+                                            );
+                                        (length, class)
+                                    })
+                                    .collect()
                             })
-                            .collect()
+                            .unwrap_or_default()
                     })
-                    .unwrap_or_default()
-            })
-            .collect();
-        if let Ok(mut inbox) = inbox.lock() {
-            inbox.push(Incoming::Tokens {
-                path: path.clone(),
-                from: *from,
-                lines,
-            });
-        }
-        wake();
+                    .collect()
+            )
+        });
+        answers.push(Incoming::Tokens { path: path.clone(), from: *from, revision: *revision, ahead: *ahead, lines });
     }
 }
 
@@ -624,10 +754,13 @@ impl Files {
             not_text: None,
             conflict: false,
             lsp: None,
-            highlighting: false,
+            ahead: ahead::Ahead::default(),
             image: None,
             previewing: false,
             drawing: None,
+            saving: false,
+            save_again: None,
+            text_kept: None,
         });
     }
 }
@@ -635,19 +768,30 @@ impl Files {
 impl Files {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Files {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
+        let epoch: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         // Each job runs in its turn on Files' own turns, so each edit reaches the highlighter after the ones before
         // it, and each is a piece of work of its own (2026-12-09: one task taking jobs for as long as Files lived was
         // counted as going all that time, so a test holding Files or the Shell could never settle).
         let highlight = Highlighter {
             app: app.clone(),
             inbox: inbox.clone(),
+            epoch: epoch.clone(),
             wake: wake.clone(),
             turns: Arc::default(),
+            lsp_turns: Arc::default(),
         };
         let listener = {
             // A language server's errors and warnings, for the open project's files.
             let (inbox, wake) = (inbox.clone(), wake.clone());
             taskproxy::events::listen(&app, move |event, payload| {
+                // (The tests' coverage may have changed: open files' colours are asked for again)
+                if event == taskproxy::services::test_runner::CHANGED {
+                    if let Ok(mut inbox) = inbox.lock() {
+                        inbox.push(Incoming::CoverageChanged);
+                    }
+                    wake();
+                    return;
+                }
                 if event != "lsp-diagnostics" {
                     return;
                 }
@@ -673,6 +817,7 @@ impl Files {
             media: media::Media::new(app.clone(), wake.clone()),
             app,
             inbox,
+            epoch,
             wake,
             highlight,
             project: None,
@@ -697,6 +842,7 @@ impl Files {
             side: Side::Tree,
             chosen: None,
             action: None,
+            replacing_proxy: None,
             name: String::new(),
             open_search: None,
             drafts: Map::new(),
@@ -705,6 +851,7 @@ impl Files {
             pending_place: None,
             pending_found: None,
             seen_active: String::new(),
+            syncing: 0,
             params: Map::new(),
             full_path: false,
             run_after_save: None,
@@ -721,12 +868,40 @@ impl Files {
             ai: ai_write::AiState::default(),
             lsp_trust: None,
             lsp_after_trust: None,
+            ahead_asked: false,
             open_languages: false,
             unused_textures: Vec::new(),
             wrap_switched: None,
+            minimap_switched: None,
+            coverage: coverage::CoverageLines::default(),
             complete_after: None,
+            folds_after: None,
+            #[cfg(test)]
+            folds_asked: Vec::new(),
             script_params: None,
         }
+    }
+
+    /// Where an answer asked for now lands: dropped once another project opens.
+    fn answers(&self) -> Answers {
+        Answers {
+            inbox: self.inbox.clone(),
+            asked: self.epoch.load(std::sync::atomic::Ordering::SeqCst),
+            epoch: self.epoch.clone(),
+            wake: self.wake.clone(),
+        }
+    }
+
+    /// Another project opened: answers asked for until now are dropped, those on their way and those waiting in the
+    /// inbox (what the events listener heard stays: its diagnostics say their project, and coverage is asked again).
+    fn new_epoch(&mut self) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            inbox.retain(|item| matches!(item, Incoming::Diagnostics { .. } | Incoming::CoverageChanged | Incoming::Wake));
+        }
+        // (The answer it waits for is dropped with the rest)
+        self.ahead_asked = false;
+        self.syncing = 0;
     }
 
     fn call(
@@ -735,12 +910,7 @@ impl Files {
         args: Value,
         then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static,
     ) {
-        let (app, inbox, wake, name) = (
-            self.app.clone(),
-            self.inbox.clone(),
-            self.wake.clone(),
-            name.to_string(),
-        );
+        let (app, answers, name) = (self.app.clone(), self.answers(), name.to_string());
         let ordered = name.starts_with("patch_");
         crate::ui::spawn_command(app.turns(), ordered, async move {
             let result = match Args::new(args) {
@@ -749,16 +919,13 @@ impl Files {
                 }
                 Err(err) => Err(err),
             };
-            if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(then(result));
-            }
-            wake();
+            answers.push(then(result));
         });
     }
 
     /// Reads git's marks for the tree, from every repo in the project (as the web Files does).
     fn read_marks(&self) {
-        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let (app, answers) = (self.app.clone(), self.answers());
         taskproxy::app::spawn(async move {
             let ask = |name: &'static str, args: Value| {
                 let app = app.clone();
@@ -777,10 +944,7 @@ impl Files {
                     }
                 }
             }
-            if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Marks(marks_of(&lines)));
-            }
-            wake();
+            answers.push(Incoming::Marks(marks_of(&lines)));
         });
     }
 
@@ -857,10 +1021,14 @@ impl Files {
                 self.action = Some(Action::Delete(path.to_string()));
             }
         }
+        if proxy::convertible(path, dir) && ui.menu_item("Convert to Proxy Terminal").clicked() {
+            self.convert_to_proxy(path, false);
+        }
         if ui.menu_item("Copy Path").clicked() {
             self.copy_path(path);
         }
-        if ui.menu_item("Reveal in File Manager").clicked() {
+        // (On this computer's own screen only: a remote browser's has no file manager here to show)
+        if !crate::remote_screens::is_remote() && ui.menu_item("Reveal in File Manager").clicked() {
             self.call("explorer_reveal", json!({ "path": path }), |result| match result {
                 Ok(_) => Incoming::Wake,
                 Err(err) => Incoming::Failed(err),
@@ -916,6 +1084,10 @@ impl Files {
                     dir,
                     entries: Vec::new(),
                 },
+                // (A folder remembered open since it was deleted elsewhere is no failure of anyone's to show)
+                Err(err) if !dir.is_empty() && taskproxy::services::is_folder_not_found(&err) => {
+                    Incoming::Gone { dir }
+                }
                 Err(err) => Incoming::Failed(err),
             },
         );
@@ -935,6 +1107,7 @@ impl Files {
         if self.project.as_deref() == Some(id.as_str()) {
             return;
         }
+        self.new_epoch();
         let unused = self.shown_textures();
         self.unused_textures = unused;
         for tab in std::mem::take(&mut self.tabs) {
@@ -980,6 +1153,9 @@ impl Files {
 
     /// Opens `path` in a tab, or shows its tab when it is open already, and shows it in the tree.
     pub fn open(&mut self, path: &str) {
+        // (The project's own tabs read first: another screen may open a file before Files has shown in the project, and
+        // reading them on Files' first frame dropped it)
+        self.load_project();
         self.open_tab(path, true);
         self.reveal(path);
         self.unsynced = Some(Instant::now());
@@ -1015,10 +1191,13 @@ impl Files {
             not_text: None,
             conflict: false,
             lsp: None,
-            highlighting: false,
+            ahead: ahead::Ahead::default(),
             image: None,
             previewing: false,
             drawing: None,
+            saving: false,
+            save_again: None,
+            text_kept: None,
         });
         if show || self.active.is_none() {
             self.active = Some(self.tabs.len() - 1);
@@ -1076,7 +1255,9 @@ impl Files {
             return;
         }
         let active = explorer["active"].as_str().unwrap_or_default();
-        if active == self.seen_active {
+        // (2026-12-13: while its own save was going, the file kept from before read as another screen's choice, and a
+        // tab just closed, moved or left was opened again)
+        if active == self.seen_active || self.syncing > 0 {
             return;
         }
         self.seen_active = active.to_string();
@@ -1104,6 +1285,22 @@ impl Files {
                 Err(err) => Incoming::Failed(err),
             },
         );
+    }
+
+    /// Whether editors show a minimap in their scrollbar's place: the app's data's `app-editor-minimap`, on unless
+    /// it's false.
+    pub fn minimap(&self) -> bool {
+        self.minimap_switched.unwrap_or_else(|| taskproxy::shell_view::app_value(&self.app, "app-editor-minimap") != Value::Bool(false))
+    }
+
+    /// Switches the minimap for every editor.
+    pub fn toggle_minimap(&mut self) {
+        let on = !self.minimap();
+        self.minimap_switched = Some(on);
+        self.call("patch_app_data", json!({ "patch": { "set": { "app-editor-minimap": on } }, "screen": "native-files" }), |result| match result {
+            Ok(_) => Incoming::MinimapSaved,
+            Err(err) => Incoming::Failed(err),
+        });
     }
 
     /// The images the tabs show, and those waiting to be freed, to free.
@@ -1152,6 +1349,9 @@ impl Files {
                     if preview::is_image(&path) {
                         tab.image = Some(preview::Preview::Reading);
                         self.read_image(&path);
+                    } else if value["large"] == Value::Bool(true) {
+                        // (The services read no text past this size, which may well be text: a long log)
+                        tab.not_text = Some(String::from("This file is over 20 MB, too large to show as text here."));
                     } else {
                         tab.not_text = Some(String::from(
                             "This file isn't text, so it can't be shown here.",
@@ -1178,8 +1378,8 @@ impl Files {
                 editor.label = format!("Contents of {path}");
                 editor.read_only = shown.len() >= READ_ONLY_AT;
                 tab.dirty = shown != tab.saved;
+                tab.ahead.opened(editor.revision());
                 tab.editor = Some(editor);
-                tab.highlighting = true;
                 self.highlight.send(Highlight::LspOpen {
                     path: path.clone(),
                     text: shown.clone(),
@@ -1190,14 +1390,16 @@ impl Files {
                 });
                 self.drafts.remove(&path);
                 self.show_problems(&path);
+                // (A new editor: its coverage asked for again)
+                self.coverage.asked.remove(&path);
                 if let Some(edits) = self.pending_edits.remove(&path) {
                     self.apply_edits(&path, &edits);
                 }
             }
             Incoming::Saved { path, text, hash } => {
                 self.highlight.send(Highlight::LspSaved { path: path.clone() });
-                let draft = self.drafts.remove(&path);
-                let _ = draft;
+                self.drafts.remove(&path);
+                let mut again = None;
                 if let Some(tab) = self.tab_mut(&path) {
                     tab.hash = hash;
                     tab.saved = text;
@@ -1206,9 +1408,18 @@ impl Files {
                         .editor
                         .as_ref()
                         .is_some_and(|editor| editor.text() != tab.saved);
+                    tab.saving = false;
+                    again = tab.save_again.take().filter(|_| tab.dirty);
                 }
                 self.note = Some(format!("Saved {path}."));
                 self.unsynced = Some(Instant::now());
+                // (A save asked for meanwhile goes now, with the hash this one gave)
+                if let Some(force) = again
+                    && let Some(at) = self.tabs.iter().position(|tab| tab.path == path)
+                {
+                    self.save(at, force);
+                    return;
+                }
                 if self.run_after_save.as_deref() == Some(path.as_str()) {
                     self.run_after_save = None;
                     self.run(&path);
@@ -1218,10 +1429,14 @@ impl Files {
                 self.drop_run_after_save(&path);
                 if let Some(tab) = self.tab_mut(&path) {
                     tab.conflict = true;
+                    (tab.saving, tab.save_again) = (false, None);
                 }
             }
             Incoming::SaveFailed { path, err } => {
                 self.drop_run_after_save(&path);
+                if let Some(tab) = self.tab_mut(&path) {
+                    (tab.saving, tab.save_again) = (false, None);
+                }
                 self.note = Some(err);
             }
             Incoming::Trusted(Ok(())) => {
@@ -1240,11 +1455,11 @@ impl Files {
                 self.lsp_after_trust = None;
                 self.ai.after_trust = false;
             }
-            Incoming::Tokens { path, from, lines } => {
-                if let Some(editor) = self.tab_mut(&path).and_then(|tab| tab.editor.as_mut()) {
-                    for (offset, tokens) in lines.into_iter().enumerate() {
-                        editor.set_tokens(from + offset, tokens);
-                    }
+            Incoming::Tokens { path, from, revision, ahead, lines } => self.tokens_came(&path, from, revision, ahead, lines),
+            Incoming::Stale { path, lines } => {
+                if let Some(Tab { editor: Some(editor), ahead, .. }) = self.tab_mut(&path) {
+                    ahead.from(lines.start);
+                    editor.forget_tokens(lines);
                 }
             }
             Incoming::Changed { note, dirs } => {
@@ -1254,12 +1469,30 @@ impl Files {
                 }
             }
             Incoming::Failed(err) => self.note = Some(err),
+            Incoming::Synced(result) => {
+                self.syncing = self.syncing.saturating_sub(1);
+                if let Err(err) = result {
+                    self.note = Some(err);
+                    // (What's kept still names the file before: not another screen's choice)
+                    if let Some((_, kept)) = taskproxy::shell_view::project_value(&self.app, "_explorer") {
+                        self.seen_active = kept["active"].as_str().unwrap_or_default().to_string();
+                    }
+                }
+            }
+            Incoming::Gone { dir } => {
+                let inside = format!("{dir}/");
+                self.expanded.retain(|open| *open != dir && !open.starts_with(&inside));
+                self.folders.retain(|open, _| *open != dir && !open.starts_with(&inside));
+                self.unsynced = Some(Instant::now());
+            }
+            Incoming::ToProxy { from, result } => self.converted(&from, result),
             Incoming::Deleted { path, note, dirs } => {
                 self.deleted(&path);
                 self.receive(Incoming::Changed { note, dirs });
             }
             Incoming::Symbols { path, result } => self.take_symbols(path, result),
-            Incoming::Formatted { path, result } => self.take_formatted(path, result),
+            Incoming::Formatted { path, revision, result } => self.take_formatted(path, revision, result),
+            Incoming::Folds { path, revision, result } => self.take_folds(&path, revision, result),
             Incoming::Paste { path, result } => self.take_paste(path, result),
             Incoming::FoundNames { text, paths } => {
                 if text == self.filter.trim() {
@@ -1292,6 +1525,7 @@ impl Files {
                 if let Some(tab) = self.tab_mut(&path) {
                     tab.lsp = Some(status).filter(|status| !status.is_null());
                 }
+                self.folds_for_server(&path);
             }
             Incoming::LspReopen { path } => {
                 if let Some(text) = self
@@ -1302,6 +1536,9 @@ impl Files {
                     self.highlight.send(Highlight::LspOpen { path, text });
                 }
             }
+            Incoming::CoverageLines { path, generation, result } => self.coverage_came(&path, generation, result),
+            Incoming::CoverageChanged => self.coverage_changed(),
+            Incoming::CoverageSaved => self.coverage.switched = None,
             Incoming::Diagnostics { root, path, list } => {
                 let open = taskproxy::shell_view::open_project(&self.app)
                     .map(|project| project.path.replace('\\', "/"));
@@ -1328,7 +1565,24 @@ impl Files {
                 }
                 self.show_problems(&path);
             }
-            Incoming::RenameEdits { files } => {
+            Incoming::RenameEdits { files, revisions } => {
+                // Edits for text since changed would land in the wrong places: none are made (2026-12-10: they were)
+                let changed: Vec<&String> = files
+                    .keys()
+                    .filter(|path| {
+                        let tab = self.tabs.iter().find(|tab| tab.path == **path);
+                        match revisions.get(*path) {
+                            // (Open then: its text must be the same text still)
+                            Some(then) => tab.and_then(|tab| tab.editor.as_ref()).map(CodeEditor::revision) != Some(*then),
+                            // (Read from disk then: it must not have changes now)
+                            None => tab.is_some_and(|tab| tab.dirty),
+                        }
+                    })
+                    .collect();
+                if let Some(first) = changed.first() {
+                    self.note = Some(format!("{first} changed while the language server renamed, so nothing was renamed. Rename again."));
+                    return;
+                }
                 // Every file it changes is opened with its changes made, not saved, for the user to check.
                 let count = files.len();
                 for (path, edits) in files {
@@ -1368,6 +1622,7 @@ impl Files {
             Incoming::Protected(request, env) => self.confirm.pending = Some((request, env)),
             Incoming::AiModels(result) => self.ai_models_read(result),
             Incoming::WrapSaved => self.wrap_switched = None,
+            Incoming::MinimapSaved => self.minimap_switched = None,
             Incoming::Help { path, at, help } => self.show_help(&path, at, help),
             Incoming::Decoded { path, result } => {
                 if let Some(tab) = self.tab_mut(&path) {
@@ -1384,7 +1639,17 @@ impl Files {
 
     /// Saves the tab at `at`, over a file changed on disk only when `force`.
     pub fn save(&mut self, at: usize, force: bool) {
-        let Some(tab) = self.tabs.get(at) else { return };
+        let Some(tab) = self.tabs.get_mut(at) else { return };
+        if tab.editor.is_none() {
+            return;
+        }
+        // (One save of a file at a time: a second sent with the hash the first replaces was refused as changed on
+        // disk, by this very save, 2026-12-10)
+        if tab.saving {
+            tab.save_again = Some(force || tab.save_again == Some(true));
+            return;
+        }
+        tab.saving = true;
         let Some(editor) = &tab.editor else { return };
         let text = editor.text();
         let contents = if tab.eol == "crlf" {
@@ -1394,7 +1659,7 @@ impl Files {
         };
         let path = tab.path.clone();
         let args =
-            json!({ "path": path, "contents": contents, "baseHash": tab.hash, "force": force });
+            json!({ "path": path, "contents": contents, "baseHash": tab.hash, "force": force, "project": self.project });
         self.call("explorer_save", args, move |result| match result {
             Ok(hash) => Incoming::Saved {
                 path,
@@ -1420,18 +1685,23 @@ impl Files {
             return;
         };
         let saved = tab.saved.clone();
+        let path = tab.path.clone();
         if let Some(editor) = tab.editor.as_mut() {
             editor.set_text(&saved);
             tab.dirty = false;
             tab.conflict = false;
             self.highlight.send(Highlight::LspOpen {
-                path: tab.path.clone(),
+                path: path.clone(),
                 text: saved.clone(),
             });
             self.highlight.send(Highlight::Open {
-                path: tab.path.clone(),
+                path: path.clone(),
                 text: saved,
             });
+            // (Text set afresh has none of what was put on it: its problems shown again, its coverage asked again;
+            // 2026-12-10, both went until the file was opened again)
+            self.show_problems(&path);
+            self.coverage.asked.remove(&path);
         }
         self.unsynced = Some(Instant::now());
     }
@@ -1510,7 +1780,7 @@ impl Files {
         };
         // (Added to the list by the services, not sent whole as seen here: a trust from another screen not landed yet
         // was dropped, 2026-12-09)
-        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let (app, answers) = (self.app.clone(), self.answers());
         taskproxy::app::spawn_ordered(app.turns(), async move {
             let result = match Args::new(json!({ "path": project.path, "screen": "native-files" })) {
                 Ok(args) => {
@@ -1526,10 +1796,7 @@ impl Files {
             };
             // (Its own answer, which alone runs what waited for trust: any file action's answer ran it before, and a
             // trust that failed left it waiting for the next, 2026-12-09)
-            if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Trusted(result.map(|_| ())));
-            }
-            wake();
+            answers.push(Incoming::Trusted(result.map(|_| ())));
         });
     }
 
@@ -1546,10 +1813,7 @@ impl Files {
     pub fn flush(&mut self) {
         self.ai.instructions.flush();
         if self.unsynced.is_some() {
-            self.keep_state(|result| match result {
-                Ok(_) => Incoming::Wake,
-                Err(err) => Incoming::Failed(err),
-            });
+            self.keep_state();
         }
     }
 
@@ -1559,17 +1823,11 @@ impl Files {
         if changed.elapsed() < DRAFT_DELAY {
             return;
         }
-        self.keep_state(|result| match result {
-            Ok(_) => Incoming::Wake,
-            Err(err) => Incoming::Failed(err),
-        });
+        self.keep_state();
     }
 
     /// Keeps the drafts and open tabs in the project's data now.
-    fn keep_state(
-        &mut self,
-        then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static,
-    ) {
+    fn keep_state(&mut self) {
         self.unsynced = None;
         let Some(project) = self.project.clone() else {
             return;
@@ -1600,8 +1858,9 @@ impl Files {
         self.call(
             "patch_project_data",
             json!({ "id": project, "patch": patch, "screen": "native-files" }),
-            then,
+            |result| Incoming::Synced(result.map(|_| ())),
         );
+        self.syncing += 1;
     }
 
     /// Opens a place's file with the place chosen.
@@ -1672,9 +1931,11 @@ impl Files {
     pub fn rename_symbol(&mut self, name: &str) {
         let Some(here) = self.here() else { return };
         let args = json!({ "path": here.path, "kind": "rename", "line": here.line, "ch": here.ch, "extra": { "newName": name } });
-        self.call("lsp_request", args, |result| match result {
+        let revisions: HashMap<String, u64> = self.tabs.iter().filter_map(|tab| Some((tab.path.clone(), tab.editor.as_ref()?.revision()))).collect();
+        self.call("lsp_request", args, move |result| match result {
             Ok(found) => Incoming::RenameEdits {
                 files: found["files"].as_object().cloned().unwrap_or_default(),
+                revisions,
             },
             Err(err) => Incoming::Failed(err),
         });
@@ -1774,7 +2035,7 @@ impl Files {
                 let path = join(dir, &name);
                 (
                     "explorer_create",
-                    json!({ "path": path, "dir": folder }),
+                    json!({ "path": path, "dir": folder, "project": self.project }),
                     vec![dir.clone()],
                     format!("Made {path}."),
                 )
@@ -1792,7 +2053,7 @@ impl Files {
             }
             Action::Delete(path) => (
                 "explorer_delete",
-                json!({ "path": path }),
+                json!({ "path": path, "project": self.project }),
                 vec![parent_of(path)],
                 format!("Moved {path} to the trash."),
             ),
@@ -1880,7 +2141,7 @@ impl Files {
         let (from, to) = (from.to_string(), to.to_string());
         self.call(
             "explorer_rename",
-            json!({ "from": from, "to": to }),
+            json!({ "from": from, "to": to, "project": self.project }),
             move |result| match result {
                 Ok(_) => Incoming::Moved {
                     from,
@@ -1969,8 +2230,11 @@ impl Files {
             self.receive(item);
         }
         self.sync();
+        self.coverage_tick();
         self.complete_when_due();
+        self.folds_when_due();
         self.fix_when_open();
+        self.highlight_ahead();
         if self.project.is_none() {
             crate::layout::screen_header(ui, "Files", None, &[]);
             crate::layout::empty_state(ui, "No project open", "Open a project to browse, edit and search its files here.", None);
@@ -2088,6 +2352,7 @@ impl Files {
         let check = Rect::from_min_max(vec2(row.max.x - check_w, row.min.y), row.max);
         ui.child_ui(check, Direction::Vertical).checkbox(&mut self.hide_ignored, "Hide ignored");
         self.action_ui(ui);
+        self.replace_proxy_ui(ui);
         if let Some(note) = self.note.clone()
             && crate::widgets::alert(ui, &note, "info", true)
         {
@@ -2387,29 +2652,42 @@ impl Files {
         self.panes_ui(ui);
     }
 
-    /// Tab `at`'s file: its bar (path, Word Wrap, Revert, Save), and the file. `focused`: its pane has focus, so the
-    /// find bar and the editor's tools are its.
+    /// Tab `at`'s file: its bar (path, Word Wrap, Minimap, Show Coverage, Revert, Save), and the file. `focused`: its pane has
+    /// focus, so the find bar and the editor's tools are its.
     fn tab_ui(&mut self, ui: &mut Ui, at: usize, focused: bool) {
         let (path, dirty, conflict) = {
             let tab = &self.tabs[at];
             (tab.path.clone(), tab.dirty, tab.conflict)
         };
         let mut wrap = self.wrap();
-        // The file's path, Word Wrap and Revert at the left edge, Save at the right
+        let mut minimap = self.minimap();
+        let mut covered = self.coverage_on();
+        // The file's path, Word Wrap, Minimap, Show Coverage and Revert at the left edge, Save at the right
         let save = if dirty { "Save" } else { "Saved" };
-        let ((wrapped, revert), saved) = crate::widgets::action_row(
+        let ((wrapped, mapped, coverage, revert), saved) = crate::widgets::action_row(
             ui,
             |ui| {
                 crate::widgets::row_label(ui, &path);
                 // (Named with its keys as they're bound now: 2026-12-08, it always said Alt+Z)
                 let label = crate::keys::tip(ui, "Word Wrap", "files.wordWrap");
                 let wrapped = crate::widgets::row_checkbox(ui, &mut wrap, &label).changed();
-                (wrapped, ui.add_enabled(dirty, |ui| crate::widgets::button(ui, "Revert", "secondary")).clicked())
+                let mapped = crate::widgets::row_checkbox(ui, &mut minimap, MINIMAP).changed();
+                let shown = crate::widgets::row_checkbox(ui, &mut covered, SHOW_COVERAGE);
+                // (What the colours mean: red was read as tests failing, and no colour as untested)
+                ui.tooltip(&shown, &coverage::legend_text());
+                let coverage = shown.changed();
+                (wrapped, mapped, coverage, ui.add_enabled(dirty, |ui| crate::widgets::button(ui, "Revert", "secondary")).clicked())
             },
             &[crate::widgets::Action::new(save, "primary").enabled(dirty)],
         );
         if wrapped {
             self.toggle_wrap();
+        }
+        if mapped {
+            self.toggle_minimap();
+        }
+        if coverage {
+            self.toggle_coverage();
         }
         if revert {
             self.revert(at);
@@ -2444,8 +2722,17 @@ impl Files {
                 }
             }
             // Sound Fabric Media decodes, and video whose picture it decodes, play here; others in the isolated web
-            // view, from the local file server
-            let played = self.media.ui(ui, &path);
+            // view, from the local file server. One plays at a time: a pane without focus showing another while one
+            // plays says so (2026-12-10: two panes of sound or video, or one beside a PDF, each stopped the other's
+            // every frame, reading the files again and again).
+            let played = if !media::Media::may_play(&path) {
+                false
+            } else if focused || self.media.shows(&path) || self.media.idle() {
+                self.media.ui(ui, &path)
+            } else {
+                ui.wrapped_label("A sound or video plays in another pane. Choose this pane to play this one here.");
+                true
+            };
             if let Some(note) = self.media.note.take() {
                 self.note = Some(note);
             }
@@ -2508,11 +2795,12 @@ impl Files {
             self.find_bar_ui(ui, at);
         }
         let features: Vec<String> = self.tabs[at].lsp.as_ref().filter(|s| s["state"] == "running").and_then(|s| s["features"].as_array().cloned()).unwrap_or_default().iter().filter_map(|f| f.as_str().map(String::from)).collect();
-        let Some(editor) = self.tabs[at].editor.as_mut() else {
+        let Tab { editor: Some(editor), ahead, .. } = &mut self.tabs[at] else {
             ui.weak("Reading…");
             return;
         };
         editor.wrap = wrap;
+        editor.minimap = minimap;
         let before = editor.primary_selection().head;
         let response = ui.code_editor(editor);
         // Its right-click menu, done once the editor's frame is
@@ -2533,6 +2821,7 @@ impl Files {
                     last_new,
                 } => {
                     changed = true;
+                    ahead.sent(editor.revision(), first);
                     let lines =
                         editor.lines()[first..=last_new.min(editor.line_count() - 1)].to_vec();
                     self.highlight.send(Highlight::LspChange {
@@ -2556,6 +2845,7 @@ impl Files {
                 _ => {}
             }
         }
+        let revision = editor.revision();
         for url in links {
             self.call("open_url", serde_json::json!({ "url": url }), |result| match result {
                 Ok(_) => Incoming::Wake,
@@ -2567,6 +2857,8 @@ impl Files {
                 path: path.clone(),
                 from: lines.start,
                 to: lines.end,
+                revision,
+                ahead: false,
             });
         }
         if changed {
@@ -2586,6 +2878,7 @@ impl Files {
         }
         if changed {
             self.after_typing(at, before);
+            self.folds_after_edit(&path);
         }
         if let Some(ask) = menu_ask {
             self.menu_asked(ui, at, ask);
@@ -2905,7 +3198,7 @@ mod tests {
         harness: &mut Harness<'_>,
         done: impl Fn(&Files) -> bool,
     ) {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        let answered = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 harness.step();
                 if done(&files.borrow()) {
@@ -2914,8 +3207,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
-        .await
-        .expect("the services answered");
+        .await;
+        assert!(answered.is_ok(), "the services answered: {}", harness.tree().dump());
+        crate::ui::settled(harness).await;
     }
 
     fn screen(app: &AppCtx) -> (std::rc::Rc<std::cell::RefCell<Files>>, Harness<'static>) {
@@ -2939,6 +3233,57 @@ mod tests {
         files.borrow_mut().open("src/main.rs");
         crate::ui::settled(&mut harness).await;
         assert!(files.borrow().tabs.iter().any(|t| t.path == "src/main.rs" && t.editor.is_some()));
+    }
+
+    /// A line an edit after it changes the highlighting of is coloured again: `===` typed under a line makes it a
+    /// Markdown heading (2026-12-12: the editor kept the colours it had, as it asks again only from the edit down).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_an_edit_under_it_makes_a_heading_is_coloured_again() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("README.md");
+        let heading = fabric_ui::widgets::code_editor::code_class("heading");
+        let words = |f: &Files| f.tabs.iter().find(|t| t.path == "README.md").and_then(|t| t.editor.as_ref()).and_then(|e| e.tokens(2).map(<[_]>::to_vec));
+        until(&files, &mut harness, |f| words(f).is_some()).await;
+        assert!(!words(&files.borrow()).unwrap().iter().any(|(_, class)| *class == heading), "a paragraph at first");
+        let type_at = |files: &std::rc::Rc<std::cell::RefCell<Files>>, line: usize, ch: usize, text: &str| {
+            let mut f = files.borrow_mut();
+            let tab = f.tabs.iter_mut().find(|t| t.path == "README.md").unwrap();
+            let editor = tab.editor.as_mut().unwrap();
+            editor.set_selections(vec![fabric_ui::widgets::code_editor::Selection::caret(fabric_ui::widgets::code_editor::Pos::new(line, ch))], None, false);
+            editor.type_text(text, 0.0);
+        };
+        // A line under it first, coloured, then `===` typed on that line alone: the edit is after the words' line
+        type_at(&files, 2, 6, "\n");
+        until(&files, &mut harness, |f| words(f).is_some()).await;
+        crate::ui::settled(&mut harness).await;
+        type_at(&files, 3, 0, "===");
+        until(&files, &mut harness, |f| words(f).is_some_and(|tokens| tokens.iter().any(|(_, class)| *class == heading))).await;
+    }
+
+    /// The whole of each open file is highlighted behind the lines in view, those not shown too, so the minimap has
+    /// its colors to the end and a file switched to is colored already; an edit colors the rest of it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_files_are_highlighted_to_their_ends_before_theyre_scrolled_or_switched_to() {
+        let (app, dir) = project().await;
+        let root = dir.path().join("repo");
+        let long = (0..1500).map(|n| format!("fn f{n}() {{}}")).collect::<Vec<_>>().join("\n");
+        std::fs::write(root.join("src/long.rs"), &long).unwrap();
+        std::fs::write(root.join("src/other.rs"), &long).unwrap();
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/other.rs");
+        files.borrow_mut().open("src/long.rs");
+        let whole = |f: &Files, path: &str| f.tabs.iter().find(|t| t.path == path).and_then(|t| t.editor.as_ref()).is_some_and(|e| (0..1500).all(|line| e.tokens(line).is_some_and(|runs| runs.iter().any(|(_, class)| *class != 0))));
+        until(&files, &mut harness, |f| whole(f, "src/long.rs") && whole(f, "src/other.rs")).await;
+        // A comment opened on the first line: every line after it is one, to the end
+        {
+            let mut f = files.borrow_mut();
+            let editor = f.tabs.iter_mut().find(|t| t.path == "src/long.rs").unwrap().editor.as_mut().unwrap();
+            editor.set_selections(vec![fabric_ui::widgets::code_editor::Selection::caret(fabric_ui::widgets::code_editor::Pos::new(0, 0))], None, false);
+            editor.type_text("/*", 0.0);
+        }
+        let comment = fabric_ui::widgets::code_editor::code_class("comment");
+        until(&files, &mut harness, |f| f.tabs.iter().find(|t| t.path == "src/long.rs").and_then(|t| t.editor.as_ref()).is_some_and(|e| (1..1500).all(|line| e.tokens(line).is_some_and(|runs| runs.iter().all(|(_, class)| *class == comment))))).await;
     }
 
     /// Deleting a folder closes the tabs of the files inside it once it's in the trash, dropping their unsaved changes,
@@ -2969,6 +3314,75 @@ mod tests {
         crate::ui::settled(&mut harness).await;
         assert_eq!(paths(&files.borrow()), ["README.md"]);
         assert!(!files.borrow().drafts.contains_key("src/main.rs"), "{:?}", files.borrow().drafts);
+    }
+
+    /// A file another screen opens before Files was first shown in the project (a test's failure, a search result)
+    /// stays open and shown once Files shows: Files reads the project's open tabs first (before, reading them on its
+    /// first frame dropped the file opened).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_opened_before_files_first_shows_stays_open() {
+        let (app, _dir) = project().await;
+        let files = std::rc::Rc::new(std::cell::RefCell::new(Files::new(app.clone(), Arc::new(|| {}))));
+        files.borrow_mut().go_to_place(Place { path: String::from("src/main.rs"), line: 1, ch: 0, end_line: 1, end_ch: 0, text: String::new() });
+        let drawn = files.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1100.0, 800.0));
+        crate::ui::settled(&mut harness).await;
+        let f = files.borrow();
+        assert_eq!(f.active.map(|at| f.tabs[at].path.as_str()), Some("src/main.rs"), "{:?}", f.tabs.iter().map(|t| &t.path).collect::<Vec<_>>());
+    }
+
+    /// Lines are coloured by the tests' coverage of the text as read: covered, partly and uncovered each in its tone;
+    /// an answer asked of coverage since changed is dropped; edits move the colours with their lines and an answer
+    /// meanwhile leaves them; a file changed on disk since the run has none; switched off in the bar, none, and the
+    /// switch is kept in the app's data.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lines_are_coloured_by_the_coverage_of_the_text_read() {
+        use fabric_ui::widgets::LineTone::{Danger, Success, Warning};
+        use fabric_ui::widgets::code_editor::{Pos, Selection};
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/main.rs");
+        crate::ui::settled(&mut harness).await;
+        let tones = |files: &Files| files.tabs[0].editor.as_ref().unwrap().line_tones().iter().map(|(l, t)| (*l, *t)).collect::<Vec<_>>();
+        let answer = |files: &std::rc::Rc<std::cell::RefCell<Files>>, lines: Value, hash: &str| {
+            let generation = files.borrow().coverage.generation;
+            files.borrow_mut().receive(Incoming::CoverageLines { path: String::from("src/main.rs"), generation, result: Ok(json!({ "lines": lines, "hash": hash })) });
+        };
+        let hash = files.borrow().tabs[0].hash.clone();
+        assert!(files.borrow().coverage.asked.contains_key("src/main.rs"), "asked for once open");
+        answer(&files, json!([[1, "c"], [2, "p"], [3, "f"], [4, "u"]]), &hash);
+        assert_eq!(tones(&files.borrow()), vec![(0, Success), (1, Warning), (2, Danger)], "uncovered lines keep the gutter as it is");
+        // Show Coverage's tooltip says what the colours mean
+        let tip = harness.get(Role::CheckBox, SHOW_COVERAGE).description.clone().unwrap_or_default();
+        assert!(tip.contains("Covered: the tests ran it.") && tip.contains("Failed: a failing test failed here.") && tip.contains("No color: no test ran it"), "{tip}");
+        // An answer asked of coverage before it changed is dropped
+        let old = files.borrow().coverage.generation;
+        files.borrow_mut().receive(Incoming::CoverageChanged);
+        files.borrow_mut().receive(Incoming::CoverageLines { path: String::from("src/main.rs"), generation: old, result: Ok(json!({ "lines": [], "hash": hash })) });
+        assert_eq!(tones(&files.borrow()).len(), 3);
+        // Edited: the colours move with their lines, and an answer while it has changes leaves them
+        {
+            let mut f = files.borrow_mut();
+            let editor = f.tabs[0].editor.as_mut().unwrap();
+            editor.set_selections(vec![Selection::caret(Pos::new(0, 0))], None, false);
+            editor.type_text("// a\n", 0.0);
+            f.tabs[0].dirty = true;
+        }
+        answer(&files, json!([]), &hash);
+        assert_eq!(tones(&files.borrow()), vec![(1, Success), (2, Warning), (3, Danger)]);
+        // Changed on disk since the run: none
+        files.borrow_mut().tabs[0].dirty = false;
+        answer(&files, json!([]), "another text's");
+        assert!(tones(&files.borrow()).is_empty());
+        // Switched off in the bar: none, kept in the app's data
+        answer(&files, json!([[1, "c"]]), &hash);
+        assert_eq!(tones(&files.borrow()), vec![(0, Success)]);
+        harness.click(Role::CheckBox, SHOW_COVERAGE);
+        crate::ui::settled(&mut harness).await;
+        assert!(tones(&files.borrow()).is_empty());
+        assert_eq!(taskproxy::shell_view::app_value(&app, COVERAGE_KEY), Value::Bool(false));
+        assert!(!files.borrow().coverage_on());
     }
 
     #[test]
@@ -3312,6 +3726,32 @@ mod tests {
         assert_eq!(explorer_opening(Value::Null, "b.md")["open"], json!(["b.md"]));
     }
 
+    /// A save asked in one project that runs once another is open is refused, and the other project's file of the
+    /// same name, even with the same text, left as it was (2026-12-10: it was saved into whichever project was open).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_asked_in_one_project_never_lands_in_another() {
+        let (app, dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/main.rs");
+        until(&files, &mut harness, |files| files.tabs.first().is_some_and(|tab| tab.editor.is_some())).await;
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(other.join("src")).unwrap();
+        let theirs = "fn main() {\n    println!(\"hi\");\n}\n";
+        std::fs::write(other.join("src/main.rs"), theirs).unwrap();
+        // (Opened before Files hears of it)
+        let args = Args::new(json!({ "project": { "name": "Other", "path": other.to_string_lossy().replace('\\', "/") } })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        {
+            let mut files = files.borrow_mut();
+            files.tabs[0].editor.as_mut().unwrap().set_text("// mine\n");
+            files.tabs[0].dirty = true;
+            files.save(0, false);
+        }
+        crate::ui::settle(&mut harness);
+        assert_eq!(std::fs::read_to_string(other.join("src/main.rs")).unwrap(), theirs);
+        assert_eq!(std::fs::read_to_string(dir.path().join("repo/src/main.rs")).unwrap(), theirs);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_changed_on_disk_asks_before_it_is_overwritten() {
         let (app, dir) = project().await;
@@ -3416,6 +3856,52 @@ mod tests {
         harness.click(Role::Code, "Contents of src/notes.txt").step();
         harness.press(fabric_ui::Key::Escape).step();
         assert!(!files.borrow().has_found(), "Escape takes the marks away");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_remembered_open_but_deleted_elsewhere_is_forgotten_without_an_error() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        {
+            let mut files = files.borrow_mut();
+            for dir in ["src", "  ", "  /inner"] {
+                files.expanded.insert(String::from(dir));
+            }
+            files.refresh();
+        }
+        until(&files, &mut harness, |files| {
+            files.folders.contains_key("src") && !files.expanded.iter().any(|dir| dir.starts_with("  "))
+        })
+        .await;
+        harness.step();
+        let files = files.borrow();
+        assert!(files.expanded.contains("src"));
+        assert_eq!(files.note, None);
+    }
+
+    /// A tab closed stays closed while the open files are saved: what's kept names it until the save lands, which read
+    /// as another screen having chosen it. (A runtime of one thread: the save lands only when the test awaits.)
+    #[tokio::test]
+    async fn a_closed_tab_stays_closed_while_the_open_files_are_saved() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("README.md");
+        files.borrow_mut().open("src/main.rs");
+        let kept = || taskproxy::shell_view::project_value(&app, "_explorer").map(|(_, e)| e["active"].clone());
+        until(&files, &mut harness, |_| kept() == Some(json!("src/main.rs"))).await;
+        {
+            let mut f = files.borrow_mut();
+            let at = f.tabs.iter().position(|tab| tab.path == "src/main.rs").unwrap();
+            f.close(at);
+            f.unsynced = Some(Instant::now() - DRAFT_DELAY);
+        }
+        harness.steps(3);
+        assert_eq!(kept(), Some(json!("src/main.rs")), "not landed yet");
+        let open = || files.borrow().tabs.iter().map(|tab| tab.path.clone()).collect::<Vec<_>>();
+        assert_eq!(open(), ["README.md"]);
+        until(&files, &mut harness, |_| kept() == Some(json!("README.md"))).await;
+        assert_eq!(open(), ["README.md"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4071,6 +4557,22 @@ mod tests {
         assert!(label.contains('W') && label.contains("Shift") && !label.contains("Alt+Z"), "{label}");
     }
 
+    /// Editors show a minimap in their scrollbar's place unless it's switched off, kept in the app's data.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_minimap_is_on_by_default_and_its_switch_turns_it_off_for_every_editor() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/main.rs");
+        until(&files, &mut harness, |files| files.tabs.first().is_some_and(|tab| tab.editor.is_some())).await;
+        harness.step();
+        assert!(files.borrow().tabs[0].editor.as_ref().unwrap().minimap);
+        harness.click(Role::CheckBox, MINIMAP).step();
+        until(&files, &mut harness, |files| files.minimap_switched.is_none()).await;
+        harness.step();
+        assert!(!files.borrow().tabs[0].editor.as_ref().unwrap().minimap);
+        assert_eq!(taskproxy::shell_view::app_value(&app, "app-editor-minimap"), json!(false));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn markdown_and_svg_files_are_drawn_in_preview_and_a_link_opens_its_file() {
         let (app, dir) = project().await;
@@ -4115,6 +4617,8 @@ mod tests {
         .await;
         harness.step();
         harness.click(Role::RadioButton, "Preview").step();
+        // (Its picture is drawn off the window's thread)
+        crate::ui::settled(&mut harness).await;
         assert!(harness.query(Role::Image, "logo.svg").is_some());
         // Raw shows the text again
         harness.click(Role::RadioButton, "Raw").step();
@@ -4264,6 +4768,78 @@ mod tests {
         }
     }
 
+    /// The colours of a file come while its language server is still busy: every job went in one queue, so lines in
+    /// view stayed plain while a server's answer (a C# server loading its project) took its time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn colours_come_while_the_language_server_is_busy() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        // (A language server's job that doesn't end until the test lets it)
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let lsp_turns = files.borrow().highlight.turns_for(&Highlight::LspFolds { path: String::from("src/main.rs"), revision: 0 });
+        taskproxy::app::spawn_ordered(lsp_turns, async move {
+            let _ = held.await;
+        });
+        files.borrow_mut().open("src/main.rs");
+        // (Not `until`, which waits for everything going: the server's job goes on)
+        let colored = || files.borrow().tabs.first().is_some_and(|tab| tab.editor.as_ref().is_some_and(|e| e.tokens(0).is_some()));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !colored() {
+                harness.step();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("colored while the server's job goes on");
+        let _ = release.send(());
+    }
+
+    /// A running language server with folding ranges is asked for the file's folds when it says so, and again once
+    /// edits pause, for the text then; its answer folds what brackets don't show, and one that couldn't answer leaves
+    /// brackets and indentation. A server without them is never asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_language_servers_folds_are_asked_for_on_opening_and_after_edits() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/main.rs");
+        until(&files, &mut harness, |files| files.tabs.first().is_some_and(|tab| tab.editor.as_ref().is_some_and(|e| e.tokens(0).is_some()))).await;
+        let path = String::from("src/main.rs");
+        let revision = || files.borrow().tabs[0].editor.as_ref().unwrap().revision();
+        let fold_end = |line: usize| files.borrow_mut().tabs[0].editor.as_mut().unwrap().fold_end(line);
+        // Without folding ranges among its features: never asked
+        files.borrow_mut().receive(Incoming::Lsp { path: path.clone(), status: json!({ "state": "running", "features": ["definition"] }) });
+        assert!(files.borrow().folds_asked.is_empty());
+        // With them: asked for the text now
+        files.borrow_mut().receive(Incoming::Lsp { path: path.clone(), status: json!({ "state": "running", "features": ["foldingRange"] }) });
+        assert_eq!(files.borrow().folds_asked, vec![(path.clone(), revision())]);
+        // (No server runs here: the services' answer is that it couldn't, and brackets fold)
+        crate::ui::settle(&mut harness);
+        assert_eq!(fold_end(1), None);
+        assert_eq!(fold_end(0), Some(1));
+        // What a server answers
+        let now = revision();
+        files.borrow_mut().receive(Incoming::Folds { path: path.clone(), revision: now, result: Ok(json!([{ "start": 1, "end": 2 }])) });
+        assert_eq!(fold_end(1), Some(2), "the server's");
+        // Edited: asked again once edits pause, for the edited text
+        harness.click(Role::Code, "Contents of src/main.rs").step();
+        harness.type_text("x");
+        assert!(files.borrow().folds_after.is_some());
+        let before = revision();
+        // (No server takes the edit here: the services open the file again and say none runs, so none is asked)
+        crate::ui::settle(&mut harness);
+        assert!(files.borrow().folds_after.is_none());
+        assert_eq!(files.borrow().folds_asked.len(), 1, "not asked of a server gone");
+        // A server running, once the pause is over: asked for the text then
+        files.borrow_mut().tabs[0].lsp = Some(json!({ "state": "running", "features": ["foldingRange"] }));
+        files.borrow_mut().folds_after = Some((path.clone(), Instant::now()));
+        harness.step();
+        assert_eq!(revision(), before);
+        let asked = files.borrow().folds_asked.clone();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1], (path.clone(), revision()));
+        assert_ne!(asked[1].1, asked[0].1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_language_servers_problems_show_on_the_file_and_its_definitions_and_references_open_their_places()
      {
@@ -4393,8 +4969,10 @@ mod tests {
             "src/main.rs": [{ "line": 0, "ch": 3, "endLine": 0, "endCh": 7, "text": "start" }],
             "README.md": [{ "line": 2, "ch": 0, "endLine": 2, "endCh": 5, "text": "Calls" }],
         });
+        let revisions = HashMap::from([(String::from("src/main.rs"), files.borrow().tabs[0].editor.as_ref().unwrap().revision())]);
         files.borrow_mut().receive(Incoming::RenameEdits {
             files: edits.as_object().unwrap().clone(),
+            revisions,
         });
         until(&files, &mut harness, |files| {
             files
@@ -4451,6 +5029,185 @@ mod tests {
         harness.steps(3);
         assert_eq!(SCRIPT_PARAMS_READ.with(|n| n.get()) - before, 2, "read again once edited");
         assert!(harness.query(Role::CheckBox, "Fast").is_some(), "{}", harness.tree().dump());
+    }
+
+    /// Files with no project, for tests of what it does with what it holds.
+    fn bare() -> (Files, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        (Files::new(app, Arc::new(|| {})), dir)
+    }
+
+    /// An answer asked for in the project open before never lands on this project's file of the same path: its text,
+    /// hash or save (2026-12-10: answers carried a path alone, so one on its way as another project opened landed on
+    /// the new project's tab, whose next save then went with the other file's hash).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_asked_in_the_project_before_never_lands_in_this_one() {
+        let (app, dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("README.md");
+        until(&files, &mut harness, |files| files.tabs.first().is_some_and(|tab| tab.editor.is_some())).await;
+        let before = files.borrow().answers();
+        // Another project opens, with a README.md of its own
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("README.md"), "# Other\n").unwrap();
+        let args = Args::new(json!({ "project": { "name": "Other", "path": other.to_string_lossy().replace('\\', "/") } })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        harness.step();
+        files.borrow_mut().open("README.md");
+        let text = |files: &Files| files.tabs.iter().find(|t| t.path == "README.md").and_then(|t| t.editor.as_ref()).map(CodeEditor::text);
+        until(&files, &mut harness, |files| text(files).as_deref() == Some("# Other\n")).await;
+        crate::ui::settled(&mut harness).await;
+        // What the project before asked lands now: none of it is taken
+        before.push(Incoming::Read { path: String::from("README.md"), value: Ok(json!({ "text": "# Repo\n", "hash": "the other file's", "eol": "lf" })) });
+        before.push(Incoming::Saved { path: String::from("README.md"), text: String::from("# Repo\n"), hash: String::from("the other file's") });
+        harness.step();
+        let f = files.borrow();
+        assert_eq!(text(&f).as_deref(), Some("# Other\n"));
+        assert!(f.tabs.iter().all(|t| t.hash != "the other file's"), "{:?}", f.tabs.iter().map(|t| &t.hash).collect::<Vec<_>>());
+    }
+
+    /// A save asked for while one of the same file is on its way waits for it and goes with the hash it gave, so the
+    /// newest text is saved and nothing is called changed on disk (2026-12-10: the second went with the hash the first
+    /// replaced, and was refused as changed on disk by the first).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_save_waits_for_the_first_and_goes_with_its_hash() {
+        let (app, dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("src/main.rs");
+        until(&files, &mut harness, |files| files.tabs.first().is_some_and(|tab| tab.editor.is_some())).await;
+        {
+            let mut files = files.borrow_mut();
+            for text in ["// one\n", "// two\n"] {
+                files.tabs[0].editor.as_mut().unwrap().set_text(text);
+                files.tabs[0].dirty = true;
+                files.save(0, false);
+            }
+        }
+        until(&files, &mut harness, |files| files.tabs[0].conflict || !files.tabs[0].dirty).await;
+        crate::ui::settled(&mut harness).await;
+        assert!(!files.borrow().tabs[0].conflict, "called changed on disk by its own save");
+        assert!(!files.borrow().tabs[0].dirty);
+        assert_eq!(std::fs::read_to_string(dir.path().join("repo/src/main.rs")).unwrap(), "// two\n");
+    }
+
+    /// Revert shows the file's problems on it again, and asks for its coverage again (2026-12-10: text set afresh had
+    /// neither until the file was opened again).
+    #[test]
+    fn revert_shows_the_files_problems_and_asks_for_its_coverage_again() {
+        let (mut files, _dir) = bare();
+        files.open_tab_for_test("a.rs", "fn a() {}\n");
+        let place = Place { path: String::from("a.rs"), line: 0, ch: 3, end_line: 0, end_ch: 4, text: String::from("warning\u{1}unused") };
+        files.problems.insert(String::from("a.rs"), vec![place]);
+        files.show_problems("a.rs");
+        files.coverage.asked.insert(String::from("a.rs"), files.coverage.generation);
+        files.tabs[0].editor.as_mut().unwrap().set_text("fn b() {}\n");
+        files.tabs[0].dirty = true;
+        files.revert(0);
+        let editor = files.tabs[0].editor.as_ref().unwrap();
+        assert_eq!(editor.text(), "fn a() {}\n");
+        assert_eq!(editor.diagnostics().len(), 1, "its problems shown again");
+        assert!(!files.coverage.asked.contains_key("a.rs"), "its coverage asked for again");
+    }
+
+    /// A language server's formatting or rename answered for text since changed is left out, saying so: its edits
+    /// would land in the wrong places (2026-12-10: they were made); answered for the text as it is, they're made.
+    #[test]
+    fn formatting_or_a_rename_for_text_changed_since_is_left_out() {
+        let (mut files, _dir) = bare();
+        files.open_tab_for_test("a.rs", "fn a() {}\n");
+        let edit = json!([{ "line": 0, "ch": 3, "endLine": 0, "endCh": 4, "text": "renamed" }]);
+        let asked = files.tabs[0].editor.as_ref().unwrap().revision();
+        files.tabs[0].editor.as_mut().unwrap().set_text("// typed\nfn a() {}\n");
+        let text = |files: &Files| files.tabs[0].editor.as_ref().unwrap().text();
+        files.take_formatted(String::from("a.rs"), asked, Ok(edit.clone()));
+        assert_eq!(text(&files), "// typed\nfn a() {}\n");
+        assert!(files.note.as_deref().is_some_and(|n| n.contains("changed while it was being formatted")), "{:?}", files.note);
+        files.receive(Incoming::RenameEdits { files: json!({ "a.rs": edit }).as_object().unwrap().clone(), revisions: HashMap::from([(String::from("a.rs"), asked)]) });
+        assert_eq!(text(&files), "// typed\nfn a() {}\n");
+        assert!(files.note.as_deref().is_some_and(|n| n.contains("changed while the language server renamed")), "{:?}", files.note);
+        // For the text as it is: made
+        let now = files.tabs[0].editor.as_ref().unwrap().revision();
+        let edit = json!([{ "line": 1, "ch": 3, "endLine": 1, "endCh": 4, "text": "b" }]);
+        files.take_formatted(String::from("a.rs"), now, Ok(edit));
+        assert_eq!(text(&files), "// typed\nfn b() {}\n");
+    }
+
+    /// A preview drawn frame after frame copies its file's text once, and again only once it's edited (2026-12-10:
+    /// Preview copied the whole text out of the editor every frame).
+    #[test]
+    fn a_preview_copies_its_text_only_when_it_changes() {
+        let (mut files, _dir) = bare();
+        files.open_tab_for_test("a.md", "# A\n");
+        let first = files.tabs[0].text_now().unwrap();
+        assert!(Arc::ptr_eq(&first, &files.tabs[0].text_now().unwrap()), "the same copy");
+        files.tabs[0].editor.as_mut().unwrap().set_text("# B\n");
+        let edited = files.tabs[0].text_now().unwrap();
+        assert_eq!(&*edited, "# B\n");
+        assert!(!Arc::ptr_eq(&first, &edited));
+    }
+
+    /// A file too large for the services to read as text says so, rather than that it isn't text.
+    #[test]
+    fn a_file_too_large_to_read_says_so() {
+        let (mut files, _dir) = bare();
+        files.open_tab_for_test("big.log", "");
+        files.tabs[0].editor = None;
+        files.receive(Incoming::Read { path: String::from("big.log"), value: Ok(json!({ "text": null, "large": true, "binary": false, "hash": "", "eol": "lf" })) });
+        assert_eq!(files.tabs[0].not_text.as_deref(), Some("This file is over 20 MB, too large to show as text here."));
+    }
+
+    /// Two panes showing sound files read only the focused pane's, once: the other says one plays in another pane
+    /// (2026-12-10: each pane stopped the other's sound every frame and read its own file again, every frame).
+    #[test]
+    fn two_panes_of_sound_read_the_focused_ones_file_once() {
+        let (mut files, _dir) = bare();
+        for path in ["a.wav", "b.wav"] {
+            files.open_tab_for_test(path, "");
+            let tab = files.tabs.last_mut().unwrap();
+            tab.editor = None;
+            tab.not_text = Some(String::from("A sound or video file."));
+        }
+        let pane = |p: &str| panes::Node::Pane { tabs: vec![p.to_string()], active: Some(p.to_string()) };
+        files.panes = panes::Node::Split { across: true, ratio: 0.5, a: Box::new(pane("a.wav")), b: Box::new(pane("b.wav")) };
+        files.focus = vec![0];
+        files.active = Some(0);
+        let files = std::rc::Rc::new(std::cell::RefCell::new(files));
+        let drawn = files.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().panes_ui(ui));
+        harness.set_size(vec2(1100.0, 600.0));
+        harness.steps(6);
+        assert_eq!(files.borrow().media.reads.load(std::sync::atomic::Ordering::SeqCst), 1, "read once");
+        assert!(files.borrow().media.shows("a.wav"));
+        assert!(harness.query(Role::Label, "A sound or video plays in another pane. Choose this pane to play this one here.").is_some(), "{}", harness.tree().dump());
+        crate::ui::settle(&mut harness);
+    }
+
+    /// A remote browser's screen offers no Reveal in File Manager (nor Open in VS Code): there's no file manager of
+    /// its own here to show.
+    #[test]
+    fn a_remote_screens_tree_menu_has_no_reveal() {
+        // (Each on a thread of its own: a remote screen is told by its thread)
+        let items = |remote: bool| {
+            std::thread::spawn(move || {
+                if remote {
+                    crate::remote_screens::testing_mark_remote();
+                }
+                let (files, _dir) = bare();
+                let files = std::cell::RefCell::new(files);
+                let mut harness = Harness::new(|ui| files.borrow_mut().tree_menu(ui, "README.md", false));
+                harness.step();
+                harness.all(Role::MenuItem).iter().map(|n| n.label.clone()).collect::<Vec<_>>()
+            })
+            .join()
+            .unwrap()
+        };
+        let here = items(false);
+        assert!(here.iter().any(|l| l == "Reveal in File Manager") && here.iter().any(|l| l == "Open in VS Code"), "{here:?}");
+        let remote = items(true);
+        assert!(remote.iter().any(|l| l == "Copy Path"), "{remote:?}");
+        assert!(!remote.iter().any(|l| l == "Reveal in File Manager" || l == "Open in VS Code"), "{remote:?}");
     }
 
     /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.

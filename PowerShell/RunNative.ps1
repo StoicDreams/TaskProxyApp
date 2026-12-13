@@ -66,7 +66,8 @@ function Get-Latest([string[]]$paths) {
 # Runs a program to its end, returning whether it worked; one taking longer than $timeout is stopped (with what it
 # started) and counts as stuck.
 function Invoke-Program([string]$file, [string[]]$arguments, [string]$where, [TimeSpan]$timeout = [TimeSpan]::Zero) {
-    $process = Start-Process -FilePath $file -ArgumentList $arguments -WorkingDirectory $where -NoNewWindow -PassThru
+    # (The folder as it is: Start-Process reads [ ] in its name as a wildcard, and finds no such folder)
+    $process = Start-Process -FilePath $file -ArgumentList $arguments -WorkingDirectory ([WildcardPattern]::Escape($where)) -NoNewWindow -PassThru
     $handle = $process.Handle  # (Kept, so the exit code can be read on Windows)
     if ($timeout -gt [TimeSpan]::Zero) {
         if (-not $process.WaitForExit([int]$timeout.TotalMilliseconds)) {
@@ -118,9 +119,9 @@ function Start-App {
     $arguments = if ($Backend -eq 'winit') { @('--backend', 'winit') } else { @() }
     Write-Step 'Starting the native app.' 'Green'
     $script:app = if ($arguments.Count) {
-        Start-Process -FilePath $binary -ArgumentList $arguments -WorkingDirectory $native -PassThru
+        Start-Process -FilePath $binary -ArgumentList $arguments -WorkingDirectory ([WildcardPattern]::Escape($native)) -PassThru
     } else {
-        Start-Process -FilePath $binary -WorkingDirectory $native -PassThru
+        Start-Process -FilePath $binary -WorkingDirectory ([WildcardPattern]::Escape($native)) -PassThru
     }
 }
 

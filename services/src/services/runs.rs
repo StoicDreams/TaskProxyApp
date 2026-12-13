@@ -58,6 +58,8 @@ pub(crate) struct RunInfo {
     pub args: Vec<String>,
     /// Whether it runs in a pseudo-terminal, so it takes input and Ctrl+C.
     pub interactive: bool,
+    /// What runs it, as Terminals names it ("PowerShell" or "Proxy Terminal"), once it has started.
+    pub shell: String,
     /// Numbers each run, across every terminal, so output and endings from an earlier run are told apart.
     pub run: u64,
     /// Raised on every change, across every terminal, so a screen keeps the newest of two updates.
@@ -80,6 +82,9 @@ pub(crate) struct RunRequest {
     /// Runs `script_content` even when a file in the project has the terminal's name, as for a terminal a
     /// script opened by name.
     pub content_only: bool,
+    /// What the script is written in: PowerShell, or Proxy Terminal's language (a page's ` ```proxsh ` block), which
+    /// always runs with Proxy Terminal.
+    pub language: crate::services::page_scripts::ScriptLanguage,
 }
 
 /// The project a run belongs to and runs in.
@@ -320,6 +325,7 @@ impl RunStore {
                 .unwrap_or_else(|| request.script_content.clone()),
             args: request.args.clone(),
             interactive: false,
+            shell: String::new(),
             run,
             rev,
             cleared,
@@ -338,19 +344,21 @@ impl RunStore {
         info
     }
 
-    /// Records whether a run that started takes input.
+    /// Records whether a run that started takes input, and what runs it.
     pub fn set_interactive(
         &mut self,
         project_id: &str,
         terminal_id: &str,
         run: u64,
         interactive: bool,
+        shell: &str,
     ) -> Option<RunInfo> {
         let rev = self.rev + 1;
         let entry = self
             .run_mut(project_id, terminal_id)
             .filter(|entry| entry.info.run == run)?;
         entry.info.interactive = interactive;
+        entry.info.shell = shell.to_string();
         entry.info.rev = rev;
         let info = entry.info.clone();
         self.rev = rev;
@@ -663,6 +671,7 @@ pub(crate) fn play(app: &AppCtx, terminal_id: &str, script: &str) -> Result<(Str
         cols: None,
         rows: None,
         content_only: true,
+        language: Default::default(),
     };
     let Begun::Started(info) = app.state::<Runs>().lock()?.start(&target, &request, false, now_ms())? else {
         return Err(ALREADY_RUNNING.into());
@@ -745,11 +754,11 @@ async fn launch(
         .state::<Runs>()
         .lock()?
         .grant(key.clone(), target, &info.id, info.run);
-    let env = if granted {
-        script_api::script_env(crate::os::of(app).as_ref(), &key)
-    } else {
-        Vec::new()
-    };
+    // The project's variables marked to be passed as environment variables, then the script API's
+    let mut env = crate::services::project_env::for_project(app, Path::new(&target.project_path)).await;
+    if granted {
+        env.extend(script_api::script_env(crate::os::of(app).as_ref(), &key));
+    }
     let started: Result<ScriptStarted, String> =
         terminal_controller::spawn_script(app, &processes, target, info.run, request, &env).await;
     let runs = app.state::<Runs>();
@@ -778,6 +787,7 @@ async fn launch(
                 &info.id,
                 info.run,
                 started.interactive,
+                &started.shell,
             );
             if let Some(updated) = &updated {
                 emit_changed(app, updated);
@@ -939,6 +949,7 @@ pub(crate) async fn run_script(
         cols,
         rows,
         content_only: false,
+        language: Default::default(),
     };
     let begun = runs
         .lock()?
@@ -1209,6 +1220,7 @@ mod tests {
             cols: Some(100),
             rows: Some(20),
             content_only: true,
+            language: Default::default(),
         };
         let (info, ended) = {
             let mut store = app.state::<Runs>().lock().unwrap();
@@ -1243,6 +1255,7 @@ mod tests {
             cols: None,
             rows: None,
             content_only: false,
+            language: Default::default(),
         }
     }
 
@@ -1402,18 +1415,16 @@ mod tests {
     }
 
     #[test]
-    fn interactive_comes_from_how_it_started() {
+    fn interactive_and_the_shell_come_from_how_it_started() {
         let mut store = RunStore::default();
         let a = started(store.start(&target("p"), &request("a.ps1"), false, 0));
+        assert_eq!(store.info("p", "a.ps1").unwrap().shell, "");
+        let info = store.set_interactive("p", "a.ps1", a.run, true, "Proxy Terminal").unwrap();
+        assert!(info.interactive);
+        assert_eq!(info.shell, "Proxy Terminal");
         assert!(
             store
-                .set_interactive("p", "a.ps1", a.run, true)
-                .unwrap()
-                .interactive
-        );
-        assert!(
-            store
-                .set_interactive("p", "a.ps1", a.run + 1, true)
+                .set_interactive("p", "a.ps1", a.run + 1, true, "Proxy Terminal")
                 .is_none()
         );
     }

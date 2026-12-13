@@ -87,8 +87,26 @@ pub(crate) fn own_key(app: &AppCtx) -> Option<String> {
     store.signing_key().ok().map(|key| key.public_key())
 }
 
-/// Runs a browser's command, if its level allows it and it didn't pass through this computer already (`via`).
+/// Runs a browser's command, if its level allows it and it didn't pass through this computer already (`via`). Why
+/// it failed is sent with every secret known masked (`masked_error`).
 pub(crate) async fn dispatch(
+    app: &AppCtx,
+    caller: &Caller,
+    cmd: &str,
+    args: Value,
+    via: &[String],
+) -> Result<Value, String> {
+    dispatch_checked(app, caller, cmd, args, via).await.map_err(|err| masked_error(app, &err))
+}
+
+/// An error as a browser is sent it: every secret value known in it as `***`, as a run's output has them. Errors
+/// quote what failed (an address a request was sent to with its values filled in, a command's line, what a server
+/// answered), which is this computer's to read, not a browser's.
+pub(crate) fn masked_error(app: &AppCtx, error: &str) -> String {
+    crate::services::secrets::redact_text(error, &crate::services::secrets::known_values_now(app))
+}
+
+async fn dispatch_checked(
     app: &AppCtx,
     caller: &Caller,
     cmd: &str,
@@ -214,11 +232,11 @@ pub(crate) async fn require_query_block(app: &AppCtx, query: &str) -> Result<(),
     if found { Ok(()) } else { Err(String::from("Only the queries on the project's own pages can be run from here.")) }
 }
 
-/// Refuses a script that isn't a block on one of the open project's pages.
-pub(crate) async fn require_page_block(app: &AppCtx, script: &str) -> Result<(), String> {
+/// Refuses a script that isn't a block in `language` on one of the open project's pages.
+pub(crate) async fn require_page_block(app: &AppCtx, script: &str, language: page_scripts::ScriptLanguage) -> Result<(), String> {
     let root = PathBuf::from(lock(app.state::<CurrentProject>())?.path.clone());
     let script = script.to_string();
-    let found = task::spawn_blocking(move || page_scripts::page_has_block(&root, &script))
+    let found = task::spawn_blocking(move || page_scripts::page_has_block(&root, &script, language))
         .await
         .map_err(|err| err.to_string())?;
     if found {
@@ -528,6 +546,18 @@ mod tests {
         "remote_browser_remove",
         // Projects' names, folders and remotes with any user name or password taken out.
         "remote_projects",
+        // Possible secrets found, each masked (never its value: `secret_scan::Finding`), the line drafted with the
+        // secret replaced and any other on it masked, and what was done.
+        "secrets_check",
+        "secrets_history",
+        "secrets_draft",
+        "secrets_fix",
+        "secrets_not_secret",
+        // A release's draft is written from the repo's commits, and what saving or publishing it did.
+        "release_draft",
+        "release_write",
+        "release_save",
+        "release_publish",
         // Log sources: paths, servers, and a key file's path as written (its `{VARIABLES}` unfilled); following
         // one starts nothing but ssh with them.
         "logs_settings",
@@ -552,6 +582,9 @@ mod tests {
         "tickets_list",
         "ticket_log_time",
         "ticket_moves",
+        // The team's ticket format (where a commit message names a ticket), read and saved: no values.
+        "tickets_format",
+        "tickets_format_save",
         // OpenAPI files' names, and request blocks made from one: the project's files, no values.
         "openapi_files",
         "openapi_import",
@@ -577,6 +610,17 @@ mod tests {
         "triggers_status",
         "triggers_save",
         "trigger_run",
+        // The Tests tool: tests' names, files and results (failure messages and names masked for a browser), finding
+        // them and running them in the project's terminal.
+        "tests_list",
+        "tests_history",
+        "tests_refresh",
+        "tests_run",
+        "tests_stop",
+        // Code coverage: files' paths and line numbers, and whether each framework's coverage tool is installed.
+        "tests_coverage",
+        "tests_coverage_file",
+        "tests_coverage_tools",
         // A project's services (a file of the project), their states, starting and stopping them.
         "project_services",
         "project_services_save",
@@ -588,6 +632,9 @@ mod tests {
         "setup_check",
         // Requirements AI proposes from the project's files: names, paths and reasons, secrets masked before sending.
         "setup_suggest",
+        // Requirements found from the project's files without AI, and the setup script written: names, paths, reasons.
+        "setup_detect",
+        "setup_write_script",
         // The AI Guide: an answer, and proposals of names, paths, commands and reasons, secrets masked before sending.
         "ai_guide_ask",
         "project_services_guide",
@@ -642,6 +689,9 @@ mod tests {
         "get_project_icons",
         "get_project_images",
         "set_project_icon",
+        // Names only, never a value
+        "get_env_variables",
+        "set_env_variable",
         "load_projects",
         "get_project_file",
         "read_page_file",
@@ -657,6 +707,8 @@ mod tests {
         "logs_query_csv",
         "commit_jobs",
         "page_script_preview",
+        // A favorite's script filled, masked as a page script's is
+        "favorite_preview",
         // A page's request: its preview masks secrets, and a browser's answer has every secret known masked.
         "page_request_preview",
         "page_request",
@@ -675,6 +727,10 @@ mod tests {
         "repos_commit",
         "repos_script",
         "repos_cancel",
+        // Search and replace across them: every secret value known masked before anything is searched.
+        "repos_search",
+        "repos_replace_preview",
+        "repos_replace",
         "get_project_git_status",
         "get_git_repo_status",
         "get_project_ci_status",
@@ -686,6 +742,7 @@ mod tests {
         "get_git_branches",
         "get_git_remote_status",
         "git_fetch",
+        // The user's processes: a browser gets each command line with every secret known masked.
         "list_processes",
         "close_processes",
         "plugin_list",
@@ -741,6 +798,7 @@ mod tests {
         "explorer_create",
         "explorer_rename",
         "explorer_delete",
+        "explorer_to_proxy",
         "highlight_open",
         "highlight_edit",
         "highlight_lines",
@@ -749,6 +807,9 @@ mod tests {
         "git_restore_all",
         "language_installed",
         "language_catalog",
+        // Theme packages: their names, credits and colours
+        "theme_installed",
+        "theme_catalog",
         "ollama_status",
         "ollama_models",
         "ollama_loaded",
@@ -811,6 +872,57 @@ mod tests {
         // What runs while handling it knows where it came from.
         assert_eq!(with_origin(vec!["computer-a".into()], async { origin() }).await, vec![String::from("computer-a")]);
         assert!(origin().is_empty());
+    }
+
+    /// Why a browser's command failed is sent with every secret known masked, whole and as its hint: errors quote
+    /// what failed, such as an address with its values filled in.
+    #[tokio::test]
+    async fn an_error_sent_to_a_browser_has_every_secret_known_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let secret = format!("tok_{}", "Zq81".repeat(4));
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.insert(String::from("deploy_token"), serde_json::json!(secret));
+        let caller = Caller { key: "browser".into(), name: "Firefox".into(), level: Level::View };
+        // (An error that quotes what it was sent: here the command's own name)
+        let quoted = format!("fetch https://x.example/?key={secret} and {}", crate::services::secrets::secret_hint(&secret).unwrap());
+        let error = dispatch(&app, &caller, &quoted, Value::Null, &[]).await.unwrap_err();
+        assert!(error.contains("https://x.example/?key=*** and ***"), "{error}");
+        assert!(!error.contains(&secret) && !error.contains(&secret[..7]), "{error}");
+    }
+
+    /// A browser sees the processes' command lines with every secret known masked: a program a script started with
+    /// a token on its line showed it. This computer's own screen sees them as they are.
+    #[tokio::test]
+    async fn a_browser_sees_command_lines_with_every_secret_known_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let secret = format!("tok_{}", "Zq81".repeat(4));
+        app.state::<crate::datatypes::SharedAppData>().lock().unwrap().data.insert(String::from("deploy_token"), serde_json::json!(secret));
+        let played = crate::os::play(&app);
+        let process = |pid: u32, name: &str, cmd: Vec<std::ffi::OsString>| crate::os::ProcessRecord {
+            pid,
+            session: Some(pid),
+            name: name.into(),
+            cmd,
+            started: u64::from(pid),
+            status: String::from("Run"),
+            user: Some(String::from("me")),
+            ..Default::default()
+        };
+        played.set_processes(crate::os::ProcessSnapshot {
+            processes: vec![
+                process(700, "taskproxy", vec!["taskproxy".into()]),
+                process(500, "curl", vec!["curl".into(), "-H".into(), format!("Authorization: Bearer {secret}").into()]),
+            ],
+            cpu_count: 1,
+            me: 700,
+            ..Default::default()
+        });
+        let caller = Caller { key: "browser".into(), name: "Firefox".into(), level: Level::View };
+        let listed = dispatch(&app, &caller, "list_processes", json!({ "ports": false }), &[]).await.unwrap();
+        assert!(listed.to_string().contains("Bearer ***") && !listed.to_string().contains(&secret), "{listed}");
+        let here = crate::commands::from_window(&app, "taskproxy", "list_processes", crate::commands::Args::new(json!({ "ports": false })).unwrap()).await.unwrap();
+        assert!(here.to_string().contains(&secret), "{here}");
     }
 
     /// A script reached through a link into `.git` (a hook) isn't one of the project's own scripts.

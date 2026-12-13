@@ -23,14 +23,18 @@ const ERROR_DAYS: u64 = 14;
 const ERRORS_EVERY: Duration = Duration::from_secs(3);
 
 enum Incoming {
-    Parts(String, Result<Parts, String>),
-    /// Saved, in the project it was saved in.
-    Saved(Option<String>, Result<Parts, String>),
+    /// The parts read, with their file's hash, for the project asked in.
+    Parts(String, Result<(Parts, String), String>),
+    /// Saved (the file's new hash), in the project it was saved in.
+    Saved(Option<String>, Result<String, String>),
     Commits(Option<String>, String, Result<Value, String>),
     Errors(Option<String>, String, Result<Value, String>),
     /// A part's open tickets, from the ticket plugins.
     Tickets(Option<String>, String, Result<Value, String>),
     Note(String, &'static str),
+    /// A script refused as the project isn't trusted: its path and whether it was confirmed, to run again once it is,
+    /// and why.
+    Refused((String, bool), String),
     /// An answer for the dialog with this serial.
     Edit(u64, edit::Reply),
 }
@@ -53,6 +57,9 @@ pub struct PartsPage {
     inbox: Arc<Mutex<Vec<Incoming>>>,
     project: Option<String>,
     pub parts: Option<Result<Parts, String>>,
+    /// The parts file's saves, against the copy read (`save_conflict`): a save refused as the file changed since is
+    /// kept, and shown, until Reload or Save Anyway.
+    saves: crate::save_conflict::Saves<Parts>,
     /// The part shown, by id.
     pub chosen: Option<String>,
     pub filter: String,
@@ -69,6 +76,8 @@ pub struct PartsPage {
     /// A part asked to be deleted, by id.
     confirm_delete: Option<String>,
     pub note: Option<(String, &'static str)>,
+    /// The question asked when the project isn't trusted to run its scripts.
+    trust: crate::trust::TrustAsk<(String, bool)>,
     pub asked: Vec<Asked>,
     /// A script waiting for the protected environment's question.
     confirm: crate::protect::Confirm<String>,
@@ -89,7 +98,7 @@ fn id_for(name: &str, parts: &Parts) -> String {
 impl PartsPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PartsPage {
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        PartsPage { guide, app, wake, inbox: Arc::default(), project: None, parts: None, chosen: None, filter: String::new(), commits: None, errors: None, open_tickets: None, errors_at: None, asking_errors: false, editing: None, edit_serial: 0, confirm_delete: None, note: None, asked: Vec::new(), confirm: crate::protect::Confirm::default(), reveal: None }
+        PartsPage { guide, app, wake, inbox: Arc::default(), project: None, parts: None, saves: crate::save_conflict::Saves::default(), chosen: None, filter: String::new(), commits: None, errors: None, open_tickets: None, errors_at: None, asking_errors: false, editing: None, edit_serial: 0, confirm_delete: None, note: None, trust: crate::trust::TrustAsk::default(), asked: Vec::new(), confirm: crate::protect::Confirm::default(), reveal: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -120,6 +129,7 @@ impl PartsPage {
         }
         self.project = project.clone();
         self.parts = None;
+        self.saves.reset();
         self.chosen = None;
         self.commits = None;
         self.errors = None;
@@ -128,8 +138,21 @@ impl PartsPage {
         self.editing = None;
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
         self.confirm_delete = None;
-        if let Some(project) = project {
-            self.call("parts_list", json!({}), move |r| Incoming::Parts(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
+        self.read();
+    }
+
+    /// Reads the open project's parts, with their file's hash.
+    fn read(&self) {
+        if let Some(project) = self.project.clone() {
+            self.call("parts_list", json!({}), move |r| {
+                Incoming::Parts(
+                    project,
+                    r.and_then(|v| {
+                        let hash = v["hash"].as_str().unwrap_or(crate::save_conflict::NO_FILE).to_string();
+                        serde_json::from_value(v).map(|parts| (parts, hash)).map_err(|e| e.to_string())
+                    }),
+                )
+            });
         }
     }
 
@@ -138,31 +161,41 @@ impl PartsPage {
         for item in items {
             match item {
                 Incoming::Parts(project, result) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
-                        self.parts = Some(result);
+                    // (While a save is on its way, or refused, the screen keeps showing its own change)
+                    if self.project.as_deref() == Some(project.as_str()) && !self.saves.saving() && self.saves.conflict.is_none() {
+                        if let Ok((_, hash)) = &result {
+                            self.saves.read(hash);
+                        }
+                        self.parts = Some(result.map(|(parts, _)| parts));
                     }
                 }
                 // (A save answered once another project opened is that one's no longer: its parts aren't these)
                 Incoming::Saved(project, _) if project != self.project => {}
-                Incoming::Saved(_, result) => match result {
-                    Ok(parts) => {
-                        if self.chosen.as_ref().is_some_and(|c| !parts.parts.iter().any(|p| p.id == *c)) {
-                            self.chosen = None;
-                        }
-                        self.parts = Some(Ok(parts));
+                Incoming::Saved(_, result) => match self.saves.answered(result) {
+                    crate::save_conflict::Answered::Saved(Some(next)) => self.send(next),
+                    crate::save_conflict::Answered::Saved(None) => {
                         self.editing = None;
                         self.commits = None;
                         self.errors = None;
                         self.open_tickets = None;
                         self.note = Some((String::from("Parts saved."), "success"));
                     }
-                    Err(err) => match self.editing.as_mut() {
-                        Some(e) => {
-                            e.saving = false;
-                            e.error = Some(format!("The part couldn't be saved: {err}"));
+                    // (Shown by the page, with Reload and Save Anyway: the dialog's change is kept in it)
+                    crate::save_conflict::Answered::Conflict => {
+                        self.editing = None;
+                        self.note = None;
+                    }
+                    crate::save_conflict::Answered::Failed(err) => {
+                        match self.editing.as_mut() {
+                            Some(e) => {
+                                e.saving = false;
+                                e.error = Some(format!("The part couldn't be saved: {err}"));
+                            }
+                            None => self.note = Some((format!("The parts couldn't be saved: {err}"), "danger")),
                         }
-                        None => self.note = Some((format!("The parts couldn't be saved: {err}"), "danger")),
-                    },
+                        // (What the file holds shown again, in place of the change that wasn't saved)
+                        self.read();
+                    }
                 },
                 Incoming::Edit(serial, reply) => {
                     if let Some(e) = self.editing.as_mut().filter(|e| e.serial == serial) {
@@ -183,6 +216,11 @@ impl PartsPage {
                         self.note = Some((text, variant));
                     }
                 }
+                Incoming::Refused(again, err) => {
+                    if !self.trust.ask_if_refused(&self.app, &err, again.clone()) {
+                        self.note = Some((format!("{} couldn't start: {err}", again.0), "danger"));
+                    }
+                }
             }
         }
     }
@@ -192,9 +230,21 @@ impl PartsPage {
         self.parts.as_ref()?.as_ref().ok()?.parts.iter().find(|p| p.id == *id).cloned()
     }
 
-    fn save(&self, parts: Parts) {
-        let (sent, project) = (parts.clone(), self.project.clone());
-        self.call("parts_save", json!({ "parts": parts }), move |r| Incoming::Saved(project, r.map(|_| sent)));
+    /// Saves `parts`, shown at once, against the file as read: one at a time, a refusal kept as the conflict.
+    fn save(&mut self, parts: Parts) {
+        if self.chosen.as_ref().is_some_and(|c| !parts.parts.iter().any(|p| p.id == *c)) {
+            self.chosen = None;
+        }
+        self.parts = Some(Ok(parts.clone()));
+        if let Some(next) = self.saves.save(parts) {
+            self.send(next);
+        }
+    }
+
+    /// Sends a save: the parts, the hash of the file they were made from, and whether to write over a newer one.
+    fn send(&self, (parts, base, force): (Parts, String, bool)) {
+        let project = self.project.clone();
+        self.call("parts_save", json!({ "parts": parts, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
     }
 
     /// Asks for the part's commits once, and its errors every `ERRORS_EVERY`.
@@ -239,7 +289,7 @@ impl PartsPage {
         let (path, said) = (path.to_string(), path.to_string());
         self.call("run_script", json!({ "terminalId": path.clone(), "args": [], "queue": crate::terminals::switch_on(&self.app, "app-script-queue"), "inSeparateWindow": crate::terminals::switch_on(&self.app, "app-script-separate-window"), "confirmed": confirmed }), move |r| match r {
             Ok(_) => Incoming::Note(format!("Started {said}."), "success"),
-            Err(err) => Incoming::Note(format!("{said} couldn't start: {err}"), "danger"),
+            Err(err) => Incoming::Refused((said, confirmed), err),
         });
         self.asked.push(Asked::Started(path));
     }
@@ -259,6 +309,10 @@ impl PartsPage {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load();
         self.receive();
+        let wake = self.wake.clone();
+        if let Some((path, confirmed)) = self.trust.ui(ui, &self.app, &wake) {
+            self.send_script(&path, confirmed);
+        }
         if let Some(path) = self.confirm.ui(ui, "run this script") {
             self.send_script(&path, true);
         }
@@ -279,6 +333,16 @@ impl PartsPage {
             && crate::widgets::alert(ui, &text, variant, true)
         {
             self.note = None;
+        }
+        // A save refused as the parts file changed since it was read: Reload or Save Anyway
+        match self.saves.ui(ui, taskproxy::services::parts::PARTS_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => self.read(),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.saves.save_anyway() {
+                    self.send(next);
+                }
+            }
+            None => {}
         }
         // The AI Guide's proposal, and the list read again once what was chosen is saved
         if self.guide.ui(ui) {
@@ -411,7 +475,7 @@ impl PartsPage {
             ui.small(&part.group);
         }
         if !part.description.is_empty()
-            && let Some(url) = crate::webui_md::markdown_ui(ui, &part.description)
+            && let Some(url) = crate::page_media::markdown_ui(ui, &self.app, &part.description)
         {
             let (inbox, wake) = (self.inbox.clone(), self.wake.clone());
             crate::layout::open_link(&self.app, &url, move |err| {
@@ -649,7 +713,8 @@ mod tests {
         page.project = Some(String::from("/projects/open-now"));
         page.parts = Some(Ok(Parts::default()));
         let other = Parts { parts: vec![Part { id: String::from("shop"), name: String::from("Shop"), ..Default::default() }] };
-        page.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/projects/before")), Ok(other)));
+        page.saves.save(other);
+        page.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/projects/before")), Ok(String::from("theirs"))));
         page.receive();
         assert_eq!(page.parts, Some(Ok(Parts::default())), "this project's parts kept");
         assert!(page.note.is_none());
@@ -666,6 +731,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
             std::thread::sleep(Duration::from_millis(5));
         }
+        crate::ui::settle(h);
     }
 
     /// Clicks a widget once it's shown, brought into view in the dialog's scrolling form first.
@@ -703,7 +769,8 @@ mod tests {
 
     /// A part is added in the dialog choosing its file, its log search's value, its page and its script from the
     /// project's own, then shows its commits, its errors from the log index, its docs and its scripts, each a button
-    /// that asks the shell for what it opens.
+    /// that asks the shell for what it opens. Its script, in a project not trusted yet, asks to trust it and runs once
+    /// it is (2026-12-12: only a note said to trust it).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_part_is_added_from_choices_and_shows_its_commits_errors_docs_and_scripts() {
         let dir = tempfile::tempdir().unwrap();
@@ -720,6 +787,8 @@ mod tests {
         std::fs::write(root.join(".taskproxy/logs/sources.json"), json!({ "sources": [{ "id": "app", "name": "App", "path": "logs/app.log", "index": true }] }).to_string()).unwrap();
         std::fs::write(root.join(".taskproxy/Navigation.json"), json!([{ "name": "Guides", "icon": "folder", "url": "", "children": [{ "name": "Contact Guide", "icon": "book", "url": "/guide", "children": null }] }]).to_string()).unwrap();
         let page = parts_on(dir.path(), &root).await;
+        let app = page.borrow().app.clone();
+        crate::testing::play_pwsh(&app, |_, _| 0);
         let drawn = page.clone();
         let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         h.set_size(vec2(1200.0, 1400.0)).step();
@@ -755,6 +824,10 @@ mod tests {
         crate::ui::settle(&mut h);
         h.click(Role::Button, "Deploy");
         crate::ui::settle(&mut h);
+        until(&mut h, "asked to trust", &|h| h.query(Role::Button, "Trust Project").is_some());
+        h.click(Role::Button, "Trust Project");
+        until(&mut h, "started once trusted", &|h| h.all(Role::Label).iter().any(|n| n.label == "Started scripts/Deploy.ps1."));
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
         h.click(Role::Button, "Open in Logs");
         crate::ui::settle(&mut h);
         let asked: Vec<String> = page.borrow_mut().asked.drain(..).map(|a| match a {
@@ -762,7 +835,7 @@ mod tests {
             Asked::Logs(search) => format!("logs {search}"),
             Asked::Started(terminal) => format!("started {terminal}"),
         }).collect();
-        assert_eq!(asked, ["go /guide", "started scripts/Deploy.ps1", "logs form=contact"]);
+        assert_eq!(asked, ["go /guide", "started scripts/Deploy.ps1", "started scripts/Deploy.ps1", "logs form=contact"], "asked, then again once trusted");
         // Listed beside it, with Edit and Open
         h.get(Role::Button, "Open Contact form");
         h.get(Role::Button, "Edit Contact form");
@@ -809,7 +882,51 @@ mod tests {
         until(&mut h, "asked again", &|h| h.query(Role::AlertDialog, "Delete Part").is_some());
         h.click(Role::Button, "Delete").step();
         until(&mut h, "deleted, and parts explained", &|h| h.query(Role::Label, "No parts yet").is_some());
-        assert!(serde_json::from_str::<Parts>(&std::fs::read_to_string(root.join(PARTS_FILE)).unwrap()).unwrap().parts.is_empty());
+        // (Shown at once, and written after)
+        until(&mut h, "deleted from its file", &|_| std::fs::read_to_string(root.join(PARTS_FILE)).is_ok_and(|t| serde_json::from_str::<Parts>(&t).is_ok_and(|p| p.parts.is_empty())));
+    }
+
+    /// A part deleted after the parts file changed on disk (a pull) is refused and shown as a conflict, the file left
+    /// as it is; Reload (asked first) shows the file's parts, and Save Anyway writes the change over the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_over_a_parts_file_changed_since_is_a_conflict_until_reloaded_or_saved_anyway() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(PARTS_FILE), json!({ "parts": [{ "id": "shop", "name": "Shop" }, { "id": "web", "name": "Web" }] }).to_string()).unwrap();
+        let page = parts_on(dir.path(), &root).await;
+        let drawn = page.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 1400.0)).step();
+        let ids = |page: &std::rc::Rc<std::cell::RefCell<PartsPage>>| page.borrow().parts.clone().and_then(Result::ok).map(|p| p.parts.into_iter().map(|p| p.id).collect::<Vec<_>>()).unwrap_or_default();
+        let delete_shop = |h: &mut fabric_ui::Harness<'_>| {
+            click_shown(h, Role::Button, "Edit Shop");
+            click_shown(h, Role::Button, "Delete Part");
+            until(h, "asked", &|h| h.query(Role::AlertDialog, "Delete Part").is_some());
+            h.click(Role::Button, "Delete").step();
+        };
+        until(&mut h, "listed", &|_| ids(&page).len() == 2);
+        // A pull adds Docs meanwhile
+        let theirs = json!({ "parts": [{ "id": "shop", "name": "Shop" }, { "id": "web", "name": "Web" }, { "id": "docs", "name": "Docs" }] }).to_string();
+        std::fs::write(root.join(PARTS_FILE), &theirs).unwrap();
+        delete_shop(&mut h);
+        until(&mut h, "the conflict", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        assert_eq!(std::fs::read_to_string(root.join(PARTS_FILE)).unwrap(), theirs, "nothing written over it");
+        assert_eq!(ids(&page), ["web"], "the change kept until chosen");
+        // Reload asks first, then shows what the file holds
+        h.click(Role::Button, "Reload").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Discard My Change").step();
+        until(&mut h, "read again", &|h| h.query(Role::Button, "Save Anyway").is_none() && ids(&page) == ["shop", "web", "docs"]);
+        assert_eq!(std::fs::read_to_string(root.join(PARTS_FILE)).unwrap(), theirs);
+        // Changed again meanwhile: Save Anyway writes the change over it
+        std::fs::write(root.join(PARTS_FILE), json!({ "parts": [{ "id": "shop", "name": "Shop" }] }).to_string()).unwrap();
+        delete_shop(&mut h);
+        until(&mut h, "the conflict again", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        h.click(Role::Button, "Save Anyway").step();
+        until(&mut h, "saved anyway", &|h| h.query(Role::Label, "Parts saved.").is_some());
+        let saved: Parts = serde_json::from_str(&std::fs::read_to_string(root.join(PARTS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved.parts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["web", "docs"]);
     }
 
     /// An answer asked in another project (part ids can be the same there) is left out.

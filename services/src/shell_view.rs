@@ -139,10 +139,30 @@ pub fn open_project(app: &AppCtx) -> Option<OpenProject> {
 /// What a save made for one project says when another is open by then.
 pub const ANOTHER_PROJECT: &str = "Another project was opened first, so the change wasn't saved. Open the project again to make it there.";
 
+/// Refuses a change a remote browser's screen (`AppCtx::for_browser`) makes here directly, not as a command, unless
+/// its browser is approved now and may edit (the Work level, as `patch_project_data` needs to change the navigation),
+/// and logs it as that browser's. This computer's own screens pass. `what` names the change in the log.
+fn require_browser_may_edit(app: &AppCtx, what: &str) -> Result<(), String> {
+    use crate::remote::browsers::Level;
+    let Some(key) = app.browser_key() else {
+        return Ok(());
+    };
+    let Some(caller) = crate::remote::screens::approved_caller(app, key) else {
+        return Err(String::from("This browser is no longer approved, or Remote Connections is off."));
+    };
+    let allowed = if caller.level >= Level::Work {
+        Ok(())
+    } else {
+        Err(format!("This browser can't do that. Raise it to {:?} in Task Proxy's settings on the computer.", Level::Work))
+    };
+    app.state::<crate::remote::Remote>().record(&caller.key, &caller.name, what, allowed.clone());
+    allowed
+}
+
 /// Saves project `expected`'s navigation, as the Navigation Manager's Save does: kept as the project's, and written to
 /// its `.taskproxy/Navigation.json` (refused, as the web save is, when the file changed underneath). Refused
 /// (`ANOTHER_PROJECT`) when another project is open by then, checked under the project's lock, so a change made in one
-/// never lands in another (2026-12-09).
+/// never lands in another (2026-12-09). From a remote browser's screen, only a browser that may edit.
 pub async fn save_navigation(app: &AppCtx, expected: &str, navigation: &[NavLink]) -> Result<String, String> {
     fn item(link: &NavLink) -> crate::datatypes::ProjectNavItem {
         crate::datatypes::ProjectNavItem {
@@ -152,19 +172,29 @@ pub async fn save_navigation(app: &AppCtx, expected: &str, navigation: &[NavLink
             children: if link.url.is_some() { None } else { Some(link.children.iter().map(item).collect()) },
         }
     }
-    let data = {
-        let state = app.try_state::<CurrentProject>().ok_or_else(|| String::from("No project is open."))?;
-        let mut project = state.lock().map_err(|err| err.to_string())?;
-        if project.id.is_empty() {
-            return Err(String::from("No project is open."));
-        }
-        if project.id != expected {
-            return Err(String::from(ANOTHER_PROJECT));
-        }
-        project.navigation = navigation.iter().map(item).collect();
-        project.clone()
-    };
-    crate::services::projects::persist_project_data(data, app).await
+    save_navigation_items(app, expected, navigation.iter().map(item).collect()).await
+}
+
+/// Makes `items` project `expected`'s navigation and saves the project, once every save of it begun before has been
+/// written (so an older copy of the project never lands after this one).
+async fn save_navigation_items(app: &AppCtx, expected: &str, items: Vec<crate::datatypes::ProjectNavItem>) -> Result<String, String> {
+    require_browser_may_edit(app, "save_navigation")?;
+    crate::appdata::in_project_save_order(app, expected, async {
+        let data = {
+            let state = app.try_state::<CurrentProject>().ok_or_else(|| String::from("No project is open."))?;
+            let mut project = state.lock().map_err(|err| err.to_string())?;
+            if project.id.is_empty() {
+                return Err(String::from("No project is open."));
+            }
+            if project.id != expected {
+                return Err(String::from(ANOTHER_PROJECT));
+            }
+            project.navigation = items;
+            project.clone()
+        };
+        crate::services::projects::persist_project_data(data, app).await
+    })
+    .await
 }
 
 /// The open project's markdown files (what Settings' Import offers), by their paths in it.
@@ -178,22 +208,10 @@ pub fn project_docs(app: &AppCtx) -> Vec<String> {
 }
 
 /// Saves project `expected`'s navigation as an import gave it (JSON, as the web app keeps it), refused as
-/// `save_navigation` is when another project is open by then.
+/// `save_navigation` is when another project is open by then, or from a browser that may not edit.
 pub async fn save_navigation_value(app: &AppCtx, expected: &str, navigation: Value) -> Result<String, String> {
     let items: Vec<crate::datatypes::ProjectNavItem> = serde_json::from_value(navigation).map_err(|err| err.to_string())?;
-    let data = {
-        let state = app.try_state::<CurrentProject>().ok_or_else(|| String::from("No project is open."))?;
-        let mut project = state.lock().map_err(|err| err.to_string())?;
-        if project.id.is_empty() {
-            return Err(String::from("No project is open."));
-        }
-        if project.id != expected {
-            return Err(String::from(ANOTHER_PROJECT));
-        }
-        project.navigation = items;
-        project.clone()
-    };
-    crate::services::projects::persist_project_data(data, app).await
+    save_navigation_items(app, expected, items).await
 }
 
 /// The open project's navigation as the web app keeps it (JSON), for an import to add to.
@@ -205,6 +223,12 @@ pub fn navigation_value(app: &AppCtx) -> Value {
 
 /// What a refusal to run in a protected environment starts with: a screen asks, then sends it again confirmed.
 pub const PROTECTED: &str = crate::services::page_scripts::PROTECTED;
+
+/// The language of a page's script block, and the variables a block in it uses, as the services fill them.
+pub use crate::services::page_scripts::{ScriptLanguage, script_variables};
+
+/// A PowerShell script translated to Proxy Terminal's language, or each problem with its line.
+pub use crate::services::script_shell::to_proxy;
 
 /// The open project's active environment when it's marked protected (running a script or request there asks
 /// first): its name.
@@ -394,6 +418,23 @@ pub fn saved_project_image(app: &AppCtx, project: &str, path: &str) -> Result<Ve
         return Err(format!("'{path}' isn't an image of the project that can be its icon."));
     }
     std::fs::read(root.join(path)).map_err(|err| err.to_string())
+}
+
+/// A file of the open project's size and last change, to see whether it changed since it was read. Checked as
+/// `project_file_bytes` is.
+pub fn project_file_stamp(app: &AppCtx, path: &str) -> Result<(u64, Option<std::time::SystemTime>), String> {
+    let root = {
+        let project = app
+            .try_state::<CurrentProject>()
+            .ok_or_else(|| String::from("No project is open."))?
+            .lock()
+            .map_err(|err| format!("State failure: {err}"))?;
+        if project.path.is_empty() {
+            return Err(String::from("No project is open."));
+        }
+        PathBuf::from(&project.path)
+    };
+    crate::services::explorer::stamp(&root, path)
 }
 
 /// A file of the open project whole, as bytes, when it's no larger than `most`: for a native screen's preview of an
@@ -596,6 +637,43 @@ mod tests {
         let refused = save_navigation_value(&app, "made-in-another", serde_json::json!([{ "name": "Notes", "icon": "file", "url": "/notes" }])).await.unwrap_err();
         assert_eq!(refused, ANOTHER_PROJECT);
         assert!(app.state::<CurrentProject>().lock().unwrap().navigation.is_empty(), "the open project's navigation is as it was");
+    }
+
+    /// A remote browser's screen saves the navigation only when its browser may edit (the Work level), as a command
+    /// changing it needs: at View it changed the project's navigation and its file, with no command to refuse.
+    #[tokio::test]
+    async fn a_browsers_screen_saves_the_navigation_only_when_its_browser_may_edit() {
+        use crate::remote::browsers::Level;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = String::from("open-one");
+            project.path = repo.to_string_lossy().to_string();
+            let mut store = app.state::<crate::remote::Remote>().store.lock().unwrap();
+            store.enabled = true;
+            store.approve("phone", "Firefox on Android", 1);
+        }
+        let screen = app.for_browser("phone");
+        let link = NavLink { name: String::from("Notes"), icon: String::from("file"), url: Some(String::from("/notes")), children: Vec::new() };
+        let value = serde_json::json!([{ "name": "Notes", "icon": "file", "url": "/notes" }]);
+        let refused = save_navigation(&screen, "open-one", std::slice::from_ref(&link)).await.unwrap_err();
+        assert!(refused.contains("Raise it to Work"), "{refused}");
+        assert!(save_navigation_value(&screen, "open-one", value.clone()).await.unwrap_err().contains("Raise it to Work"));
+        assert!(app.state::<CurrentProject>().lock().unwrap().navigation.is_empty(), "nothing changed");
+        assert!(!repo.join(".taskproxy").exists(), "nothing written");
+        let logged = app.state::<crate::remote::Remote>().log.lock().unwrap().latest();
+        assert_eq!((logged[0].cmd.as_str(), logged[0].ok), ("save_navigation", false));
+        // Raised to Work, it saves; removed, it can't
+        app.state::<crate::remote::Remote>().store.lock().unwrap().set_level("phone", Level::Work).unwrap();
+        save_navigation(&screen, "open-one", std::slice::from_ref(&link)).await.unwrap();
+        assert_eq!(app.state::<CurrentProject>().lock().unwrap().navigation.len(), 1);
+        app.state::<crate::remote::Remote>().store.lock().unwrap().remove("phone");
+        assert!(save_navigation_value(&screen, "open-one", value).await.unwrap_err().contains("no longer approved"));
+        // This computer's own screen is never asked
+        save_navigation(&app, "open-one", &[]).await.unwrap();
     }
 
     #[test]

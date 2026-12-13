@@ -189,6 +189,17 @@ async fn a_profile_task_proxy_cant_use_is_refused_on_import_and_cancel_keeps_wha
     assert!(through(&w.app, "db.corp.example", 5432).await.unwrap().is_none(), "no profile: directly");
 }
 
+/// A file too large to be a profile is refused by its size, before it's read (one that isn't text said it couldn't
+/// be read, after reading all of it).
+#[tokio::test]
+async fn a_file_too_large_to_be_a_profile_is_refused_unread() {
+    let w = world("right").await;
+    let big = w.dir.path().join("video.ovpn");
+    std::fs::write(&big, vec![0xffu8; 1024 * 1024 + 1]).unwrap();
+    *w.host.picked.lock().unwrap() = Some(big);
+    assert!(vpn_import(&w.app).await.unwrap_err().contains("too large"));
+}
+
 #[test]
 fn a_host_looks_routed_by_last_times_routes_names_and_domains() {
     let mut s = VpnSettings::default();
@@ -258,4 +269,26 @@ fn a_browser_cant_change_the_vpn() {
 fn idle_minutes_too_many_to_count_never_overflow() {
     assert_eq!(idle_for(15), Duration::from_secs(15 * 60));
     assert_eq!(idle_for(u64::MAX), Duration::from_secs(u64::MAX));
+}
+
+/// Removing the profile while an older save of it (an import) is still writing waits for it, so the removal is what's
+/// left: written at once, the import landing after it put the removed profile back.
+#[tokio::test]
+async fn removing_the_profile_lands_after_an_older_save_of_it() {
+    let w = world("right").await;
+    vpn_import(&w.app).await.unwrap();
+    let project = open_project(&w.app).unwrap();
+    let file: &'static str = Box::leak(profile_file(&project).into_boxed_str());
+    let older = {
+        let app = w.app.clone();
+        async move {
+            crate::appdata::save_json_to_local_storage("VPN profile", &app, json!({ "profile": "older" }).to_string(), file).await.unwrap();
+        }
+    };
+    let removed = {
+        let app = w.app.clone();
+        async move { vpn_remove_profile(&app).await }
+    };
+    crate::appdata::tests::lands_after_an_older_save(&w.app, file, older, removed).await.unwrap();
+    assert_eq!(read_profile_text(&w.app, &project).await.unwrap(), None, "the removal is what's left");
 }

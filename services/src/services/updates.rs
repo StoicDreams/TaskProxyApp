@@ -32,18 +32,33 @@ pub(crate) async fn install_update(app: AppCtx) -> Result<String, String> {
 async fn after_install(app: &AppCtx, installed: crate::app::Installed) -> Result<String, String> {
     // Restarting or ending skips the save that normally happens when the window closes.
     let mut unsaved = Vec::new();
-    // (App data never read is the blank default, and is never written over what's saved: nothing of it to lose)
-    if let Ok(data) = get_state_data::<TaskProxyData>(app)
-        && data.is_saved
-        && let Err(err) = save_app_data_to_local_storage(app, &data).await
-    {
+    // Each read in its file's turn, after every save of it begun before, so an older copy never lands after this one
+    // (and this one, read before them, never replaced what they saved).
+    let app_saved = crate::appdata::in_save_order(app, crate::appdata::APPDATA_FILENAME, async {
+        // (App data never read is the blank default, and is never written over what's saved: nothing of it to lose)
+        match get_state_data::<TaskProxyData>(app) {
+            Ok(data) if data.is_saved => save_app_data_to_local_storage(app, &data).await.map(|_| ()),
+            _ => Ok(()),
+        }
+    })
+    .await;
+    if let Err(err) = app_saved {
         unsaved.push(err);
     }
-    if let Ok(data) = get_state_data::<ProjectData>(app)
-        && !data.id.is_empty()
-        && let Err(err) = persist_project_data(data, app).await
+    if let Ok(id) = get_state_data::<ProjectData>(app).map(|data| data.id)
+        && !id.is_empty()
     {
-        unsaved.push(err);
+        let project_saved = crate::appdata::in_project_save_order(app, &id, async {
+            // (Another project opened meanwhile was saved as it was left)
+            match get_state_data::<ProjectData>(app) {
+                Ok(data) if data.id == id => persist_project_data(data, app).await.map(|_| ()),
+                _ => Ok(()),
+            }
+        })
+        .await;
+        if let Err(err) = project_saved {
+            unsaved.push(err);
+        }
     }
     if !unsaved.is_empty() {
         let why = unsaved.join(" ");
@@ -73,7 +88,7 @@ fn current_binary() -> Result<PathBuf, String> {
     if let Some(appimage) = std::env::var_os("APPIMAGE") {
         return Ok(PathBuf::from(appimage));
     }
-    std::env::current_exe().map_err(|err| err.to_string())
+    crate::os::this_program().map_err(|err| err.to_string())
 }
 
 /// Tells the copy a restart starts that it replaces this one (the native app's `single::REPLACES`).
@@ -178,6 +193,32 @@ mod tests {
             assert!(err.contains("your changes couldn't be saved") && err.contains("Save them"), "{err}");
         }
         assert!(played.calls().is_empty(), "no new copy started: {:?}", played.calls());
+    }
+
+    /// The save before an update's restart waits for a save of the app's data begun before it, then writes the data as
+    /// it is by then: it wrote the copy it took at once, and the older save, landing after it, put older data back.
+    #[tokio::test]
+    async fn an_updates_save_lands_after_an_older_save_with_the_newer_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let set_region = |region: &str| {
+            let mut data = app.state::<SharedAppData>().lock().unwrap();
+            data.is_saved = true;
+            data.data.insert(String::from("region"), serde_json::json!(region));
+            data.clone()
+        };
+        let old = set_region("old");
+        let older = {
+            let app = app.clone();
+            async move { save_app_data_to_local_storage(&app, &old).await.map(|_| ()).unwrap() }
+        };
+        set_region("new");
+        let saved = {
+            let app = app.clone();
+            async move { after_install(&app, crate::app::Installed::Exit).await }
+        };
+        crate::appdata::tests::lands_after_an_older_save(&app, crate::appdata::APPDATA_FILENAME, older, saved).await.unwrap();
+        assert_eq!(get_app_data_from_local_storage(&app).await.unwrap().data["region"], "new");
     }
 
     #[tokio::test]

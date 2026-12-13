@@ -338,3 +338,45 @@ async fn tasks_behind_a_taskproxy_link_out_of_the_project_are_refused() {
     assert!(refused.contains("outside the project"), "{refused}");
     assert!(!elsewhere.join("data").exists(), "nothing written through the link");
 }
+
+/// A page that's a link out of the project isn't read for the import, and a saved project whose `.taskproxy` leads
+/// out of it has no items read through the link when every project's are listed.
+#[cfg(unix)]
+#[tokio::test]
+async fn links_out_of_a_project_are_never_read_for_imports_or_all_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _, root) = project(dir.path()).await;
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(outside.join("data")).unwrap();
+    std::fs::write(outside.join("notes.md"), "# Notes\n\n## A private plan\n\nNot the project's.\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("notes.md"), root.join(".taskproxy/pages/33333333-3333-3333-3333-333333333333.md")).unwrap();
+    let refused = call(&app, "tasks_import_preview", json!({ "pages": { "tasks": "/33333333-3333-3333-3333-333333333333" } })).await.unwrap_err();
+    assert!(refused.contains("outside the project"), "{refused}");
+    // Another saved project, its `.taskproxy` a link to a folder holding an item
+    std::fs::write(outside.join("data/problem-abc.md"), "---\nid: \"abc\"\ntype: \"problem\"\nname: \"Private\"\n---\n").unwrap();
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&outside, other.join(".taskproxy")).unwrap();
+    app.state::<SharedProjects>().lock().unwrap().push(crate::datatypes::Project { name: String::from("Other"), path: other.to_string_lossy().into_owned() });
+    let all = call(&app, "tasks_all_projects", json!({})).await.unwrap();
+    let listed = all["projects"].as_array().unwrap().iter().find(|p| p["name"] == "Other").unwrap();
+    assert_eq!(listed["items"], json!([]));
+    assert!(listed["error"].as_str().unwrap().contains("outside the project"), "{listed}");
+}
+
+/// A `.taskproxy/data` that becomes a link out of the project after its items were read (a checkout or pull brought
+/// it) is never written through: the next change is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn tasks_are_never_written_through_a_link_made_after_they_were_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _, root) = project(dir.path()).await;
+    call(&app, "tasks_new", json!({ "kind": "problem", "name": "Before the pull" })).await.unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::remove_dir_all(root.join(DATA_DIR)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.join(DATA_DIR)).unwrap();
+    let refused = call(&app, "tasks_new", json!({ "kind": "problem", "name": "After the pull" })).await.unwrap_err();
+    assert!(refused.contains("outside the project"), "{refused}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing written through the link");
+}

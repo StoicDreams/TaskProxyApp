@@ -435,8 +435,9 @@ enum Incoming {
     Copied(String, Result<Value, String>),
     /// A link in a markdown node (by its path) that couldn't be opened, and why.
     NotOpened(String, String),
-    /// A section's or panel's state that couldn't be kept, by the control that changed it (None: nothing near), and why.
-    NotKept(Option<String>, String),
+    /// A section's, panel's, the split's or the side page's state saved (save `save` of the plugin's `key`), or why it
+    /// couldn't be kept, by the control that changed it (None: nothing near).
+    Kept { plugin: String, key: String, save: u64, result: Result<(), (Option<String>, String)> },
     Image(String, Option<fabric_ui::images::DecodedImage>),
 }
 
@@ -512,6 +513,10 @@ pub struct PluginPage {
     /// a refresh is handed to that screen and a page it opens is navigated to.
     card: bool,
     asks: Asks,
+    /// States saved to `SECTIONS_KEY` that haven't landed yet, by plugin and key: the latest save of each and its
+    /// value, shown meanwhile (`section`).
+    kept: std::cell::RefCell<HashMap<(String, String), (u64, Value)>>,
+    kept_saves: std::cell::Cell<u64>,
 }
 
 impl Drop for PluginPage {
@@ -574,6 +579,8 @@ impl PluginPage {
             parent_refresh: false,
             card: false,
             asks: Asks::default(),
+            kept: Default::default(),
+            kept_saves: Default::default(),
         }
     }
 
@@ -730,13 +737,19 @@ impl PluginPage {
         }
     }
 
-    fn sections(&self) -> Value {
-        taskproxy::shell_view::app_value(&self.app, SECTIONS_KEY)
+    /// The plugin's `key` in `SECTIONS_KEY`: as changed here while that change's save is on its way, else as kept
+    /// (2026-12-10: read back from app data meanwhile, a section clicked open showed closed until its save landed,
+    /// and a second click before then saved it open again).
+    fn section(&self, key: &str) -> Value {
+        if let Some((_, value)) = self.kept.borrow().get(&(self.plugin.clone(), key.to_string())) {
+            return value.clone();
+        }
+        taskproxy::shell_view::app_value(&self.app, SECTIONS_KEY)[&self.plugin][key].clone()
     }
 
     /// Whether a section or panel is open: as the user left it, or as the plugin starts it.
     fn saved_open(&self, key: &str, fallback: bool) -> bool {
-        self.sections()[&self.plugin][key].as_bool().unwrap_or(fallback)
+        self.section(key).as_bool().unwrap_or(fallback)
     }
 
     /// Keeps `value` as the plugin's `key` in `SECTIONS_KEY`. Read and changed in its turn, once the changes sent
@@ -746,6 +759,10 @@ impl PluginPage {
     fn save_section(&self, key: &str, value: Value, near: Option<&str>) {
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         let (plugin, key, near) = (self.plugin.clone(), key.to_string(), near.map(String::from));
+        // (Shown as changed until this save lands)
+        let save = self.kept_saves.get() + 1;
+        self.kept_saves.set(save);
+        self.kept.borrow_mut().insert((plugin.clone(), key.clone()), (save, value.clone()));
         taskproxy::app::spawn_ordered(app.turns(), async move {
             let mut all = taskproxy::shell_view::app_value(&app, SECTIONS_KEY);
             if !all.is_object() {
@@ -763,10 +780,10 @@ impl PluginPage {
                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.map(|_| ()),
                 Err(err) => Err(err),
             };
-            if let (Err(err), Ok(mut inbox)) = (kept, inbox.lock()) {
-                inbox.push(Incoming::NotKept(near, err));
-                wake();
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Kept { plugin, key, save, result: kept.map_err(|err| (near, err)) });
             }
+            wake();
         });
     }
 
@@ -815,7 +832,7 @@ impl PluginPage {
             }
             None => Value::Null,
         };
-        if self.sections()[&self.plugin][self.side_key()] != value {
+        if self.section(&self.side_key()) != value {
             self.save_section(&self.side_key(), value, None);
         }
     }
@@ -853,7 +870,7 @@ impl PluginPage {
                     }
                     // The page left open beside this one opens again.
                     if !self.is_side && self.side.is_none() {
-                        let saved = self.sections()[&self.plugin][self.side_key()].clone();
+                        let saved = self.section(&self.side_key());
                         if let Some(page) = saved["page"].as_str().filter(|p| !p.is_empty()) {
                             let params = saved["params"].as_object().cloned().unwrap_or_default();
                             self.show_side(page, params, Some(saved["cover"].as_bool().unwrap_or(false)));
@@ -943,13 +960,20 @@ impl PluginPage {
                 Incoming::NotOpened(path, err) => {
                     self.notes.insert(path, (format!("The link couldn't be opened: {err}"), "danger"));
                 }
-                Incoming::NotKept(near, err) => {
-                    let said = format!("This couldn't be kept for next time: {err}");
-                    match near {
-                        Some(path) => {
-                            self.notes.insert(path, (said, "warning"));
+                Incoming::Kept { plugin, key, save, result } => {
+                    // (Landed: read from app data again, unless a later change to it is on its way)
+                    let at = (plugin, key);
+                    if self.kept.borrow().get(&at).is_some_and(|(newest, _)| *newest == save) {
+                        self.kept.borrow_mut().remove(&at);
+                    }
+                    if let Err((near, err)) = result {
+                        let said = format!("This couldn't be kept for next time: {err}");
+                        match near {
+                            Some(path) => {
+                                self.notes.insert(path, (said, "warning"));
+                            }
+                            None => self.asks.alerts.push((said, String::from("warning"))),
                         }
-                        None => self.asks.alerts.push((said, String::from("warning"))),
                     }
                 }
                 Incoming::Copied(trigger, result) => {
@@ -1156,7 +1180,7 @@ impl PluginPage {
         self.free_images(ui);
         let mut runs = Vec::new();
         if self.side.is_some() && !self.is_side {
-            let ratio = self.sections()[&self.plugin]["split:ratio"].as_f64().filter(|r| *r > 0.0 && *r < 1.0).unwrap_or(0.5) as f32;
+            let ratio = self.section("split:ratio").as_f64().filter(|r| *r > 0.0 && *r < 1.0).unwrap_or(0.5) as f32;
             let width = ui.available_width();
             let narrow = width < 700.0 || self.cover;
                 if narrow {
@@ -1582,7 +1606,7 @@ impl PluginPage {
             }
             "inputs" => {
                 let into = form.map(String::from).unwrap_or_else(|| path.to_string());
-                let fields = node["fields"].as_array().cloned().unwrap_or_default();
+                let fields = node["fields"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let mut at = 0;
                 while at < fields.len() {
                     // Each run of choices as framed boxes side by side, as the web page's `.plugin-inputs` lays them
@@ -1617,7 +1641,7 @@ impl PluginPage {
     /// longest (at least 8em, at most two fifths of the width), its value beside it an em along, rows half an em
     /// apart. A label with `edit` switches its value and its editor when clicked.
     fn properties_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, form: Option<&str>, runs: &mut Vec<Run>) {
-        let items = node["items"].as_array().cloned().unwrap_or_default();
+        let items = node["items"].as_array().map(Vec::as_slice).unwrap_or_default();
         let t = ui.theme().clone();
         let width = ui.available_width();
         let gap = t.text_size;
@@ -1852,8 +1876,8 @@ impl PluginPage {
     }
 
     fn table_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>) {
-        let columns = node["columns"].as_array().cloned().unwrap_or_default();
-        let rows = node["rows"].as_array().cloned().unwrap_or_default();
+        let columns = node["columns"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let rows = node["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
         if columns.is_empty() {
             return;
         }
@@ -1870,7 +1894,7 @@ impl PluginPage {
             .map(|(i, c)| {
                 // (Angled titles lean over their columns, so a column is only as wide as its values)
                 let mut w = if angled { 0.0 } else { ui.layout_text(&format!("{} ▲", title_of(c)), theme_now.text_size, None).size.x.ceil() + 1.6 };
-                for row in &rows {
+                for row in rows {
                     w = w.max(node_width(ui, &row["cells"][i]));
                 }
                 (w + pad.x * 2.0).min(360.0)
@@ -1893,8 +1917,8 @@ impl PluginPage {
     /// A table's header and rows, its columns `widths` wide, each cell `pad` inside its edges.
     #[allow(clippy::too_many_arguments)]
     fn table_body(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>, widths: &[f32], angled: bool, pad: fabric_ui::Vec2) {
-        let columns = node["columns"].as_array().cloned().unwrap_or_default();
-        let rows = node["rows"].as_array().cloned().unwrap_or_default();
+        let columns = node["columns"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let rows = node["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
         let theme_now = ui.theme().clone();
         let start = ui.cursor();
         let width: f32 = widths.iter().sum();
@@ -2170,7 +2194,7 @@ impl PluginPage {
     }
 
     fn form_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>) {
-        let fields = node["fields"].as_array().cloned().unwrap_or_default();
+        let fields = node["fields"].as_array().map(Vec::as_slice).unwrap_or_default();
         let shown: Vec<&Value> = fields.iter().filter(|f| f["kind"] != "hidden").collect();
         let extra = node["buttons"].as_array().is_some_and(|b| !b.is_empty()) || node["children"].as_array().is_some_and(|c| !c.is_empty());
         let inline = node["inline"].as_bool().unwrap_or(false) || (!extra && shown.len() <= 1 && !shown.iter().any(|f| matches!(f["kind"].as_str(), Some("textarea" | "multiselect" | "checkbox")) || f["suggest"].is_object()));
@@ -2194,7 +2218,7 @@ impl PluginPage {
             // where the line has too little room for the field
             let t = ui.theme().clone();
             let sp = t.item_spacing.x;
-            let buttons = node["buttons"].as_array().cloned().unwrap_or_default();
+            let buttons = node["buttons"].as_array().map(Vec::as_slice).unwrap_or_default();
             let submit_text = if busy { String::from("Loading Content") } else { label.clone() };
             let cancel_text = node["cancel"]["label"].as_str().unwrap_or("Cancel").to_string();
             let submit_action = match submit["icon"].as_str() {
@@ -2214,7 +2238,7 @@ impl PluginPage {
             let fields_bottom = {
                 let mut c = ui.child_ui(Rect::from_min_size(start, vec2(if one_line { fields_w } else { width }, 1e5)), fabric_ui::Direction::Vertical);
                 let mut focused = None;
-                for field in &fields {
+                for field in fields {
                     focused = self.field_ui(&mut c, field, path, ctx).or(focused);
                 }
                 match focused {
@@ -2246,7 +2270,7 @@ impl PluginPage {
         } else {
             // The form's cancel and its buttons, then its submit, last: in the form's own footer, the cancel at its left
             // edge and the submit at its right (Erik's standard)
-            for field in &fields {
+            for field in fields {
                 self.field_ui(ui, field, path, ctx);
             }
             let submit_text = if busy { String::from("Loading Content") } else { label.clone() };
@@ -2294,7 +2318,7 @@ impl PluginPage {
     /// `order`, and the item moved keeps focus when the plugin draws the list again.
     fn reorder_ui(&mut self, ui: &mut Ui, node: &Value, path: &str, ctx: Ctx, runs: &mut Vec<Run>) {
         let _ = runs;
-        let items = node["items"].as_array().cloned().unwrap_or_default();
+        let items = node["items"].as_array().map(Vec::as_slice).unwrap_or_default();
         let given: Vec<String> = items.iter().map(|i| value_text(&i["id"])).collect();
         // The order as moved here, until the plugin draws the list again
         let mut order = self.reorders.get(path).filter(|o| { let mut a = (*o).clone(); let mut b = given.clone(); a.sort(); b.sort(); a == b }).cloned().unwrap_or_else(|| given.clone());
@@ -2335,9 +2359,11 @@ impl PluginPage {
                 self.children_ui(ui, &item["children"], &format!("{path}/{id}"), ctx, None, runs);
             });
             let row = Rect::from_min_max(row_start, vec2(row_start.x + width, ui.cursor().y));
+            // (Where it was when the drag began: a list drawn again by the plugin meanwhile can have fewer items)
             if let Some(Reordering(list, from)) = ui.drop_target::<Reordering>(row)
                 && list == path
                 && from != pos
+                && from < order.len()
             {
                 moved = Some((from, pos));
             }
@@ -2562,6 +2588,30 @@ mod tests {
         }
         assert_eq!(Arc::strong_count(&wake), 2, "no waker spawned: only the page's and this one");
         assert!(page.borrow().mention_due.is_some() && page.borrow().reorder_due.is_some(), "still waiting");
+    }
+
+    /// An item dragged in a Reorder list the plugin draws again with fewer items before it's dropped is let go of:
+    /// the place it was dragged from was past the new list's end, and moving it panicked.
+    #[test]
+    fn an_item_dropped_after_its_list_shrank_is_let_go_of() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let item = |id: &str| json!({ "id": id, "children": [{ "type": "text", "text": id }] });
+        let list = |ids: &[&str]| json!({ "type": "reorder", "items": ids.iter().map(|id| item(id)).collect::<Vec<_>>(), "action": { "id": "order" } });
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::card(app, Arc::new(|| {}), "jira", list(&["first", "second", "third"]))));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let _ = drawn.borrow_mut().card_ui(ui);
+        });
+        harness.set_size(vec2(600.0, 400.0)).steps(2);
+        let handle = |harness: &fabric_ui::Harness, name: &str| harness.all(Role::Button).into_iter().find(|b| b.label.starts_with(&format!("{name}."))).expect("its handle").rect.center();
+        let (from, to) = (handle(&harness, "third"), handle(&harness, "first"));
+        harness.drag_hold(from, to);
+        page.borrow_mut().draw(list(&["first"]), None);
+        harness.release_at(to).steps(2);
+        assert!(page.borrow().reorder_due.is_none(), "nothing moved");
+        harness.get_label("first");
     }
 
     /// Let go (a remote screen's shell closing), the plugins' nav stops listening for plugins changing.
@@ -3047,6 +3097,34 @@ mod tests {
         .expect("kept open");
         harness.step();
         assert!(harness.get_label("Hidden part").label == "Hidden part");
+    }
+
+    /// A section clicked open shows open at once, before its save lands, and a second click closes it again: read
+    /// back from app data meanwhile, it stayed closed until the save landed, and the second click saved it open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_section_clicked_shows_as_clicked_before_its_save_lands() {
+        use fabric_ui::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PluginPage::card(app.clone(), Arc::new(|| {}), "jira", json!({ "type": "section", "key": "more", "title": "More", "children": [{ "type": "text", "text": "Hidden part" }] }))));
+        let drawn = page.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let _ = drawn.borrow_mut().card_ui(ui);
+        });
+        harness.set_size(vec2(800.0, 400.0)).step();
+        // (The saves wait behind this until it's let go)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        harness.click_label("▸ More").steps(2);
+        assert!(harness.tree().find(Role::Label, "Hidden part").is_some(), "open before its save lands");
+        harness.click_label("▾ More").steps(2);
+        assert!(harness.tree().find(Role::Label, "Hidden part").is_none(), "closed again");
+        release.send(()).unwrap();
+        crate::ui::settle(&mut harness);
+        assert!(page.borrow().kept.borrow().is_empty(), "both saves landed");
+        assert_eq!(taskproxy::shell_view::app_value(&app, SECTIONS_KEY)["jira"]["more"], json!(false), "kept closed");
     }
 
     /// Two sections opened one after the other are both kept open (2026-12-09: each save was built on app data as

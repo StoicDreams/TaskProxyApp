@@ -12,10 +12,10 @@ use serde_json::json;
 use taskproxy::services::setup_checks::{Requirement, Setup, known_tools};
 
 /// The kinds of requirement, as offered.
-pub const KINDS: [&str; 5] = ["A tool Task Proxy knows", "Another program", "A variable with a value", "A file", "A free port"];
+pub const KINDS: [&str; 6] = ["A tool Task Proxy knows", "Another program", "A variable with a value", "A file", "A free port", "A PowerShell module"];
 
 /// Each kind's icon, as offered.
-const KIND_ICONS: [&str; 5] = ["toolbox", "terminal", "key", "file", "plug"];
+const KIND_ICONS: [&str; 6] = ["toolbox", "terminal", "key", "file", "plug", "layers"];
 
 /// A requirement as the dialog edits it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -54,6 +54,8 @@ impl Editing {
             3
         } else if r.port.is_some() {
             4
+        } else if !r.module.is_empty() {
+            5
         } else {
             0
         };
@@ -76,11 +78,18 @@ impl Editing {
         let r = &self.requirement;
         let mut out = Requirement { name: r.name.trim().to_string(), scripts: r.scripts.clone(), ..Requirement::default() };
         match self.kind {
-            0 | 1 => {
+            0 | 1 | 5 => {
                 out.min = r.min.trim().to_string();
                 out.max = r.max.trim().to_string();
-                if self.kind == 0 {
+                if self.kind == 5 {
+                    out.module = r.module.trim().to_string();
+                } else if self.kind == 0 {
                     out.tool = r.tool.clone();
+                    // (Rust's toolchain, targets and components and .NET's workloads, as found in the project's files)
+                    out.channel = r.channel.clone();
+                    out.targets = r.targets.clone();
+                    out.components = r.components.clone();
+                    out.workloads = r.workloads.clone();
                 } else {
                     out.command = r.command.trim().to_string();
                     out.args = self.args.split_whitespace().map(String::from).collect();
@@ -96,6 +105,7 @@ impl Editing {
             1 => (out.command.is_empty() || out.name.is_empty()).then_some("Give the program a name and its command."),
             2 => out.variable.is_empty().then_some("Choose the variable."),
             3 => out.file.is_empty().then_some("Choose the file."),
+            5 => out.module.is_empty().then_some("Name the module."),
             _ => out.port.is_none().then_some("The port is a number from 1 to 65535."),
         };
         match missing {
@@ -118,11 +128,19 @@ impl SetupPage {
         self.form = Some(Form { file: PathPicker::new(self.app.clone(), self.wake.clone()), scripts: PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]) });
     }
 
+    /// Saves `requirements` (the dialogs build on them at once) against the setup file as read: one save at a time,
+    /// a refusal kept as the conflict.
     pub(super) fn save(&mut self, requirements: Vec<Requirement>) {
-        self.call("setup_save", json!({ "setup": Setup { requirements } }), |r| match r {
-            Ok(_) => Incoming::Saved,
-            Err(err) => Incoming::Note(format!("The requirements couldn't be saved: {err}"), "danger"),
-        });
+        self.listed = requirements.clone();
+        if let Some(next) = self.saves.save(requirements) {
+            self.send(next);
+        }
+    }
+
+    /// Sends a save: the requirements, the hash of the file they were made from, and whether to write over a newer.
+    pub(super) fn send(&self, (requirements, base, force): (Vec<Requirement>, String, bool)) {
+        let project = self.project.clone();
+        self.call("setup_save", json!({ "setup": Setup { requirements }, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
     }
 
     /// The project's and global variables' names, for a variable requirement.
@@ -183,13 +201,17 @@ impl SetupPage {
                         }
                         crate::widgets::text_field(ui, "Or one made later, by its path", &mut r.file, ".env", false);
                     }
+                    5 => {
+                        crate::widgets::text_field(ui, "Module", &mut r.module, "Pester", false);
+                        ui.small("Checked with PowerShell, and installed for you alone with Install-Module.");
+                    }
                     _ => {
                         let offered: Vec<String> = crate::pickers::PORTS.iter().map(u16::to_string).collect();
                         choose(ui, "Port", "Choose one", &offered, &mut e.port);
                         crate::widgets::text_field(ui, "Or another port", &mut e.port, "7000", false);
                     }
                 }
-                if e.kind <= 1 {
+                if e.kind <= 1 || e.kind == 5 {
                     ui.horizontal_wrapped(|ui| {
                         crate::widgets::text_field_above(ui, "Oldest version it takes", &mut r.min, "Any", false);
                         crate::widgets::text_field_above(ui, "Newest major it takes", &mut r.max, "Any", false);
@@ -253,6 +275,17 @@ mod tests {
         let program = Editing::of(None, &Requirement { name: String::from("Terraform"), command: String::from("terraform"), args: vec![String::from("-v")], ..Requirement::default() });
         assert_eq!((program.kind, program.args.as_str()), (1, "-v"));
         assert!(Editing { kind: 4, port: String::from("nope"), ..e }.requirement().is_err());
+    }
+
+    /// A module, and Rust's targets found in the project's files, are kept when the dialog saves them.
+    #[test]
+    fn the_dialog_keeps_a_module_and_a_toolchains_targets() {
+        let module = Requirement { module: String::from("Pester"), min: String::from("5.5"), ..Requirement::default() };
+        let e = Editing::of(Some(0), &module);
+        assert_eq!((e.kind, e.requirement()), (5, Ok(module)));
+        let rust = Requirement { tool: String::from("rust"), channel: String::from("nightly"), targets: vec![String::from("wasm32-unknown-unknown")], components: vec![String::from("clippy")], ..Requirement::default() };
+        assert_eq!(Editing::of(Some(0), &rust).requirement(), Ok(rust));
+        assert!(Editing { kind: 5, ..Editing::of(None, &Requirement::default()) }.requirement().is_err());
     }
 
     /// A requirement edited replaces itself even when the list changed while its dialog was open, never the one now

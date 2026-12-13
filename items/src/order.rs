@@ -36,27 +36,42 @@ fn just_after(a: &str) -> String {
     format!("{a}{}", digit(31))
 }
 
+/// (A loop, not a call for each digit: a key written by hand, or by a file from elsewhere, can be any length, and one
+/// of 200,000 `z`s ran the stack out when the next item was made.)
 fn midpoint(a: &[u8], b: Option<&[u8]>) -> String {
-    if let Some(b) = b {
-        // The digits both share (a read with trailing zeros) are kept, and the rest split.
-        let mut n = 0;
-        while n < b.len() && a.get(n).copied().unwrap_or(b'0') == b[n] {
-            n += 1;
+    let (mut a, mut b) = (a, b);
+    let mut out = String::new();
+    loop {
+        if let Some(upper) = b {
+            // The digits both share (a read with trailing zeros) are kept, and the rest split.
+            let mut n = 0;
+            while n < upper.len() && a.get(n).copied().unwrap_or(b'0') == upper[n] {
+                n += 1;
+            }
+            if n > 0 {
+                out.push_str(&String::from_utf8_lossy(&upper[..n]));
+                a = a.get(n..).unwrap_or(&[]);
+                b = Some(&upper[n..]);
+            }
         }
-        if n > 0 {
-            let rest = midpoint(a.get(n..).unwrap_or(&[]), Some(&b[n..]));
-            return format!("{}{rest}", String::from_utf8_lossy(&b[..n]));
+        let da = a.first().map_or(0, |&c| value(c));
+        let db = b.and_then(|b| b.first()).map_or(DIGITS.len(), |&c| value(c));
+        if db > da + 1 {
+            out.push(digit(da.midpoint(db)));
+            return out;
         }
-    }
-    let da = a.first().map_or(0, |&c| value(c));
-    let db = b.and_then(|b| b.first()).map_or(DIGITS.len(), |&c| value(c));
-    if db > da + 1 {
-        return digit(da.midpoint(db)).to_string();
-    }
-    match b {
-        // b's first digit alone is between a and b.
-        Some(b) if b.len() > 1 => (b[0] as char).to_string(),
-        _ => format!("{}{}", digit(da), midpoint(a.get(1..).unwrap_or(&[]), None)),
+        match b {
+            // b's first digit alone is between a and b.
+            Some(upper) if upper.len() > 1 => {
+                out.push(upper[0] as char);
+                return out;
+            }
+            _ => {
+                out.push(digit(da));
+                a = a.get(1..).unwrap_or(&[]);
+                b = None;
+            }
+        }
     }
 }
 
@@ -90,6 +105,19 @@ mod tests {
 
     fn valid(key: &str) -> bool {
         !key.is_empty() && !key.ends_with('0') && key.bytes().all(|c| DIGITS.contains(&c))
+    }
+
+    /// A key of any length has a key after it, and between it and the next: found by a loop, never a call a digit.
+    #[test]
+    fn a_key_of_any_length_has_a_next() {
+        let long = "z".repeat(200_000);
+        let after = key_between(Some(&long), None);
+        assert!(after.as_str() > long.as_str() && after.len() <= long.len() + 1);
+        let upper = format!("{long}z");
+        let between = key_between(Some(&long), Some(&upper));
+        assert!(between.as_str() > long.as_str() && between < upper);
+        let before = key_between(None, Some(&"0".repeat(200_000)));
+        assert!(!before.is_empty());
     }
 
     #[test]

@@ -386,11 +386,12 @@ mod tests {
         loop {
             crate::ui::settle(harness);
             if done(harness) {
-                return;
+                break;
             }
             assert!(std::time::Instant::now() < deadline, "never happened");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        crate::ui::settled(harness).await;
     }
 
     /// Statuses landing out of order: an older one, or one read for a project left since, never replaces the newest

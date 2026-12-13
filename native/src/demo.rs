@@ -165,9 +165,8 @@ const CHECKOUT_TEST: &str = "import { test, expect } from 'vitest';\nimport { ca
 const NAV_BEFORE: &str = "{\n  \"links\": [\"Home\", \"Shop\", \"Cart\"]\n}\n";
 const NAV_AFTER: &str = "{\n  \"links\": [\"Home\", \"Shop\", \"Deals\", \"Cart\"]\n}\n";
 
-/// What the test script prints, with the colours a terminal shows, and the pause before each part (milliseconds).
-/// The dev server's start, as a favorite's run shows it: `npm run dev` with Vite
-/// ready, left running.
+/// The dev server's start, as a favorite's run shows it: `npm run dev` with Vite ready, left running, with the pause
+/// before each part (milliseconds).
 pub const DEV_RUN: &[(u64, &str)] = &[
     (300, "\r\n> acme-storefront@2.4.2 dev\r\n> vite\r\n\r\n"),
     (500, "  \x1b[32m\x1b[1mVITE\x1b[22m v6.0.7\x1b[39m  \x1b[2mready in \x1b[0m\x1b[1m412\x1b[22m\x1b[2m\x1b[0m ms\x1b[22m\r\n\r\n"),
@@ -190,6 +189,7 @@ pub fn favorites(root: &str) -> serde_json::Value {
     ])
 }
 
+/// What the test script prints, with the colours a terminal shows, and the pause before each part (milliseconds).
 pub const TEST_RUN: &[(u64, &str)] = &[
     (0, "\x1b[36mRunning e2e tests\x1b[0m\r\n"),
     (300, "\r\n> acme-storefront@2.4.2 test:e2e\r\n> playwright test -g checkout\r\n\r\n"),
@@ -385,6 +385,19 @@ pub fn make_others(root: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(made)
 }
 
+/// The API's old address, which every project of the team's names, for the Search & Replace loop.
+pub const OLD_API: &str = "api.acme-legacy.test";
+
+/// A settings file naming the API's old address in each of the team's projects at `paths`, committed.
+pub fn share_old_api(paths: &[String]) -> Result<(), String> {
+    for path in paths {
+        let dir = Path::new(path);
+        write(dir, "config/api.json", &format!("{{\n  \"apiUrl\": \"https://{OLD_API}/v2\",\n  \"timeoutSeconds\": 30\n}}\n"))?;
+        SAM.commit_all(dir, "Feature: Read the API's address from config/api.json")?;
+    }
+    Ok(())
+}
+
 /// A workspace of the team's repositories (a project whose folder holds several, which the Git Controller's Repo
 /// list chooses between): the storefront as the demo makes it, checkout-api with two changes and three commits to
 /// pull, and ui-kit with one to push, each with a remote of its own beside the workspace. Its path.
@@ -517,6 +530,22 @@ pub fn plugin_root(id: &str) -> std::path::PathBuf {
         Some(root) => std::path::PathBuf::from(root).join("plugins").join(id),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../TaskProxyPlugins/plugins").join(id),
     }
+}
+
+/// Theme package `id` from TaskProxyPlugins' `themes/` folder (beside this repository, or `TASKPROXY_PLUGINS_ROOT`),
+/// installed in `app` as the Themes tab installs one: kept in its data folder's `themes/`, and read again.
+pub fn install_theme_package(app: &taskproxy::app::AppCtx, id: &str) -> Result<(), String> {
+    let root = match std::env::var_os("TASKPROXY_PLUGINS_ROOT") {
+        Some(root) => std::path::PathBuf::from(root),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../TaskProxyPlugins"),
+    };
+    let path = root.join("themes").join(id).join("package.json");
+    let text = std::fs::read_to_string(&path).map_err(|err| format!("The {id} theme package wasn't found ({}: {err}). Set TASKPROXY_PLUGINS_ROOT to the TaskProxyPlugins checkout.", path.display()))?;
+    let folder = app.data_dir()?.join("themes");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    std::fs::write(folder.join(format!("{id}.json")), text).map_err(|e| e.to_string())?;
+    // (The installed packages read again from this app's data folder, as removing one does)
+    taskproxy::app::block_on(async { taskproxy::commands::from_window(app, crate::host::WINDOW, "theme_remove", taskproxy::commands::Args::new(serde_json::json!({ "id": "none" }))?).await }).map(|_| ())
 }
 
 /// A file of plugin `id`'s, as JSON (`plugin.json`, or `demo/<screen>.json`).
@@ -801,6 +830,63 @@ pub fn log_sources() -> serde_json::Value {
         "sources": [source("application", "forms1: application.log", "application.log"), source("mailsent", "forms1: mailsent.log", "mailsent.log")],
         "filters": [{ "name": "Upload errors", "text": "FILEUPLOAD", "level": "error" }],
     })
+}
+
+/// The Tests loop's Vitest set-up: its config, so the Tests tool finds Vitest in the storefront.
+pub const VITEST_CONFIG: &str = "import { defineConfig } from 'vitest/config';\n\nexport default defineConfig({ test: { include: ['tests/**/*.test.js'] } });\n";
+/// The storefront's tests as `vitest list --json` names them, from `tests/checkout.test.js` (`CHECKOUT_TEST`).
+pub const STOREFRONT_TESTS: [&str; 2] = ["quantities count toward the total", "a discount never makes the total negative"];
+/// The Tests coverage loop's packages: Vitest and its coverage package, so coverage can be collected.
+pub const VITEST_PACKAGE_JSON: &str = "{\n  \"name\": \"storefront\",\n  \"devDependencies\": {\n    \"vitest\": \"^2.3.0\",\n    \"@vitest/coverage-v8\": \"^2.3.0\"\n  }\n}\n";
+/// Vitest's Run with Coverage button on the Coverage tab.
+pub const RUN_WITH_COVERAGE: &str = "Run Vitest with Coverage";
+/// The test the Tests loop's run fails, its message and the line it points to.
+pub const FAILING_TEST: &str = "a discount never makes the total negative";
+const FAILING_LINE: u32 = 9;
+
+/// Plays PowerShell for `app` as the Tests tool asks it, so nothing runs: `vitest list --json` lists the storefront's
+/// tests, and a run prints Vitest's output (each part after a pause when `paced`, for a recording) and writes its JSON
+/// report, the discount test failing at its `toBe`.
+pub fn play_tests(app: &taskproxy::app::AppCtx, paced: bool) {
+    let played = taskproxy::os::play(app);
+    played.pwsh(move |mut call| {
+        let root = call.cwd.clone().unwrap_or_default().to_string_lossy().replace('\\', "/");
+        let file = format!("{root}/tests/checkout.test.js");
+        if let Some(command) = call.arg_after("-Command").map(String::from) {
+            if command.contains("vitest list") {
+                let list: Vec<serde_json::Value> = STOREFRONT_TESTS.iter().map(|name| serde_json::json!({ "name": name, "file": file })).collect();
+                call.print(&serde_json::Value::Array(list).to_string());
+            }
+            return 0;
+        }
+        let script = std::fs::read_to_string(call.arg_after("-File").unwrap_or_default()).unwrap_or_default();
+        let pause = |ms: u64| if paced { std::thread::sleep(std::time::Duration::from_millis(ms)) };
+        call.print("\r\n \x1b[1;46m RUN \x1b[0m \x1b[36mv2.3.0\x1b[0m storefront\r\n\r\n");
+        pause(700);
+        call.print(" \x1b[32m✓\x1b[0m tests/checkout.test.js > quantities count toward the total \x1b[2m3ms\x1b[0m\r\n");
+        pause(500);
+        call.print(&format!(" \x1b[31m×\x1b[0m tests/checkout.test.js > {FAILING_TEST} \x1b[2m5ms\x1b[0m\r\n   \x1b[31m→ expected -15 to be +0\x1b[0m\r\n\r\n"));
+        pause(400);
+        call.print(" \x1b[2mTest Files\x1b[0m  \x1b[1;31m1 failed\x1b[0m (1)\r\n \x1b[2m     Tests\x1b[0m  \x1b[1;31m1 failed\x1b[0m | \x1b[1;32m1 passed\x1b[0m (2)\r\n");
+        // A run with coverage writes its lcov: the cart's lines run, its discount's branch partly, discounts.js never
+        if let Some(at) = script.find("--coverage.reportsDirectory='") {
+            let rest = &script[at + "--coverage.reportsDirectory='".len()..];
+            let folder = std::path::PathBuf::from(rest[..rest.find('\'').unwrap_or(rest.len())].replace("''", "'"));
+            let lcov = format!("SF:{root}/src/cart.js\nDA:1,2\nBRDA:1,0,0,1\nBRDA:1,0,1,1\nDA:2,2\nDA:3,2\nDA:4,3\nDA:6,2\nBRDA:6,1,0,2\nBRDA:6,1,1,0\nend_of_record\nSF:{root}/src/discounts.js\nDA:1,0\nend_of_record\n");
+            let _ = std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(folder.join("lcov.info"), lcov));
+        }
+        if let Some(at) = script.find("--outputFile.json='") {
+            let rest = &script[at + "--outputFile.json='".len()..];
+            let out = rest[..rest.find('\'').unwrap_or(rest.len())].replace("''", "'");
+            let message = format!("AssertionError: expected -15 to be +0 // Object.is equality\n    at {file}:{FAILING_LINE}:61");
+            let report = serde_json::json!({ "testResults": [{ "name": file, "assertionResults": [
+                { "ancestorTitles": [], "title": STOREFRONT_TESTS[0], "status": "passed", "duration": 3, "failureMessages": [] },
+                { "ancestorTitles": [], "title": FAILING_TEST, "status": "failed", "duration": 5, "failureMessages": [message] }
+            ] }] });
+            let _ = std::fs::write(out, report.to_string());
+        }
+        1
+    });
 }
 
 /// Plays the demo's ColdFusion server for `app`'s `ssh`, so nothing reaches a server: `tail -n` gives a log's last

@@ -222,6 +222,17 @@ pub(crate) fn ensure_inside_root(root: &Path, target: &Path) -> Result<(), Strin
     }
 }
 
+/// The text of the project file `relative` (from `root`), only the project's own once links are followed: a
+/// repository can bring a link to anywhere (`~/.ssh`, say), and what's read from a project's files reaches screens,
+/// AI and other computers.
+pub(crate) fn read_project_text(root: &Path, relative: impl AsRef<Path>) -> io::Result<String> {
+    let file = root.join(relative);
+    if ensure_inside_root(root, &file).is_err() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it leads outside the project"));
+    }
+    fs::read_to_string(file)
+}
+
 /// `target`'s path from `root`, as it really is: links followed as far as it exists (the rest as given, never `..`).
 /// None when it's outside `root`. A path's own words can't be trusted to say where it is: `g/hooks/x`, `g` a link
 /// to `.git`, is `.git/hooks/x`.
@@ -253,7 +264,9 @@ pub(crate) fn reaches_git_dir(root: &Path, target: &Path) -> bool {
     real_relative(root, target).is_none_or(|real| targets_git_dir(&real))
 }
 
-/// Replace a file in one step, so a crash mid-write cannot leave it truncated.
+/// Replace a file in one step, so a crash mid-write cannot leave it truncated. The file keeps its permissions (a
+/// script saved from Files lost its executable bit). A link is replaced by the file, never written through: where it
+/// leads is not for this to judge.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -267,6 +280,11 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         let mut file = fs::File::create(&temp)?;
         io::Write::write_all(&mut file, contents)?;
         file.sync_all()?;
+        if let Ok(replaced) = fs::symlink_metadata(path)
+            && replaced.is_file()
+        {
+            fs::set_permissions(&temp, replaced.permissions())?;
+        }
         fs::rename(&temp, path)
     })();
     if write_result.is_err() {
@@ -453,6 +471,29 @@ mod tests {
         write_atomic(&path, b"two").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    /// A file written over keeps its permissions (a script stays executable). A link is replaced by the file, and
+    /// what it led to is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_over_keeps_its_permissions_and_a_link_is_never_written_through() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("build.sh");
+        fs::write(&script, "echo one").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
+        write_atomic(&script, b"echo two").unwrap();
+        assert_eq!(fs::read_to_string(&script).unwrap(), "echo two");
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o750);
+
+        let link = dir.path().join("link.sh");
+        std::os::unix::fs::symlink("build.sh", &link).unwrap();
+        write_atomic(&link, b"echo three").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_file(), "the link became the file");
+        assert_eq!(fs::read_to_string(&link).unwrap(), "echo three");
+        assert_eq!(fs::read_to_string(&script).unwrap(), "echo two", "what it led to is as it was");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "no temp file left");
     }
 
     #[test]

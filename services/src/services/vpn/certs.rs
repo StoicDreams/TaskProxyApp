@@ -24,8 +24,9 @@ fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         }
         (len, 2 + n)
     };
-    let body = der.get(head..head + len)?;
-    Some((tag, body, &der[head + len..]))
+    let end = head.checked_add(len)?;
+    let body = der.get(head..end)?;
+    Some((tag, body, &der[end..]))
 }
 
 /// The common names (2.5.4.3) of a certificate's subject.

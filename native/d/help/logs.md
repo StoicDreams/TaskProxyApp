@@ -44,5 +44,6 @@ subtitle: ""
 
 - **Watched patterns**: Open **Watched patterns** on the Live tab and click **Watch a Pattern**: type a pattern such as `Exception` and click **Watch**. A new line of the source shown that has it (any case) raises an alert in Task Proxy, at most one every ten seconds for each pattern. Each pattern's **Edit** (at its row's right) opens the same dialog to change it; **Stop Watching**, at the dialog's left, stops watching it after asking.
 - **Runbooks**: Choose a page as a pattern's **Runbook** in its dialog (or **No runbook**), and its alert offers **Open Runbook**, which opens that page, such as the runbook for that failure.
+- **Save conflicts**: The sources (with their filters and watched patterns), the reports and the formats are files of the project, so a pull, a teammate or another screen can change one while it's shown. Saving then doesn't write over it: an alert under the header says the file changed, and nothing is lost until you choose. **Reload** (at the left, asked first) reads the file again, dropping your change; **Save Anyway** (at the right) writes your change over it. The reports' alert is beside **Save as Report**.
 
 <!-- /tabs -->

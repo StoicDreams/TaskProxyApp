@@ -641,6 +641,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "the project's folders", &|h| h.query(Role::Button, "site").is_some());
         h.click(Role::Button, "site").step();
@@ -689,6 +690,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "the first project's script", &|h| h.query(Role::Button, "First.ps1").is_some());
         open(&second, "Second").await;

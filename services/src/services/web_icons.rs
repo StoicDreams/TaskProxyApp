@@ -21,6 +21,11 @@ fn bundle() -> &'static Value {
 fn bundled(name: &str) -> Option<&'static str> {
     bundle()["icons"][name].as_str().filter(|text| is_definition(text))
 }
+
+/// Whether icon `name` is one the app is built with (on cdn.myfi.ws when it was built).
+pub fn is_bundled(name: &str) -> bool {
+    bundled(name).is_some()
+}
 /// The largest icon file read: Web UI's own are a few kilobytes.
 const MOST: usize = 256 * 1024;
 const FRESH: Duration = Duration::from_secs(7 * 24 * 60 * 60);

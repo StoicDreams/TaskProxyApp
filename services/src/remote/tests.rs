@@ -25,7 +25,7 @@ fn request(id: u64, cmd: &str) -> BrowserMessage {
     serde_json::from_value(json!({ "id": id, "cmd": cmd, "args": {} })).unwrap()
 }
 
-fn drain(receiver: &mut UnboundedReceiver<DesktopMessage>) -> Vec<DesktopMessage> {
+fn drain(receiver: &mut Outgoing) -> Vec<DesktopMessage> {
     let mut messages = Vec::new();
     while let Ok(message) = receiver.try_recv() {
         messages.push(message);
@@ -251,4 +251,71 @@ fn the_log_records_failures_with_their_reason() {
     assert!(entry.error.as_ref().unwrap().contains("Commit"));
     assert_eq!(entry.browser_name, "Firefox");
     assert_eq!(entry.browser, fixed::CODE);
+}
+
+/// A connection that doesn't take what it's sent has only so much kept for it: past that, events are left out (each
+/// still numbered, so it can tell), and sent again once what waited was taken. Replies are never left out.
+#[test]
+fn events_for_a_connection_that_falls_behind_are_left_out_until_it_catches_up() {
+    let remote = Remote::default();
+    let (id, mut outgoing) = remote.open(caller(Level::View));
+    remote.handle(id, hello(VERSION));
+    drain(&mut outgoing);
+    let chunk = json!({ "data": "x".repeat(MOST_EVENTS_WAITING / 4) });
+    for _ in 0..20 {
+        remote.send_event("terminal-data", &chunk);
+    }
+    let command = remote.handle(id, request(1, "get_runs")).unwrap();
+    remote.finish(id, &command, Ok(json!([])));
+    let sent = drain(&mut outgoing);
+    let events: Vec<u64> = sent.iter().filter_map(|message| match message {
+        DesktopMessage::Event { seq, .. } => Some(*seq),
+        _ => None,
+    }).collect();
+    assert_eq!(events, [1, 2, 3, 4], "only what fits waits");
+    assert!(matches!(sent.last(), Some(DesktopMessage::Reply(reply)) if reply.ok), "the reply is still sent");
+    // Caught up, it's sent events again, numbered after the ones it missed
+    remote.send_event("run-changed", &json!({}));
+    assert!(matches!(drain(&mut outgoing)[..], [DesktopMessage::Event { seq: 21, .. }]));
+}
+
+/// A connection may have only so many commands running at once: another is refused, with a reply saying so, until
+/// one ends.
+#[test]
+fn a_connection_runs_only_so_many_commands_at_once() {
+    let remote = Remote::default();
+    let (id, mut outgoing) = remote.open(caller(Level::View));
+    remote.handle(id, hello(VERSION));
+    let running: Vec<Command> = (0..MOST_RUNNING as u64).map(|n| remote.handle(id, request(n, "remote_screen_frame")).expect("room for it")).collect();
+    drain(&mut outgoing);
+    assert_eq!(remote.handle(id, request(9000, "get_runs")), None);
+    let refused = drain(&mut outgoing);
+    assert!(matches!(&refused[..], [DesktopMessage::Reply(reply)] if !reply.ok && reply.id == json!(9000) && reply.error.as_deref().is_some_and(|e| e.contains("still running"))), "{refused:?}");
+    remote.finish(id, &running[0], Ok(Value::Null));
+    assert!(remote.handle(id, request(9001, "get_runs")).is_some(), "room again once one ended");
+}
+
+/// A connection that takes none of its replies has only so many kept for it: past that it's ended (a reply can't be
+/// left out, as an event can), and the log says why. One that takes them keeps going however many it's sent.
+#[test]
+fn a_connection_that_takes_none_of_its_replies_is_ended_once_too_many_wait() {
+    let remote = Remote::default();
+    let (id, mut outgoing) = remote.open(caller(Level::View));
+    remote.handle(id, hello(VERSION));
+    drain(&mut outgoing);
+    let pong = || DesktopMessage::Pong { pong: json!(1) };
+    let half = MOST_REPLIES_WAITING / 2 + 1;
+    for _ in 0..4 {
+        remote.send_counted(id, pong(), half);
+        assert_eq!(drain(&mut outgoing).len(), 1, "taken as it's sent");
+    }
+    remote.send_counted(id, pong(), half);
+    remote.send_counted(id, pong(), half);
+    assert!(remote.has_connections(), "more than the most waits only now");
+    remote.send_counted(id, pong(), 1);
+    assert!(!remote.has_connections(), "ended");
+    assert_eq!(drain(&mut outgoing).len(), 2, "what waited is still taken");
+    assert!(matches!(outgoing.try_recv(), Err(TryRecvError::Disconnected)), "and then nothing: its loop ends");
+    let logged = remote.log.lock().unwrap().latest();
+    assert_eq!((logged[0].cmd.as_str(), logged[0].ok), ("disconnect", false));
 }

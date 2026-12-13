@@ -190,6 +190,7 @@ async fn open_terminal(
         cols: None,
         rows: None,
         content_only: true,
+        language: Default::default(),
     };
     runs::start_now(app, &grant.target, &run).await
 }
@@ -430,6 +431,7 @@ pub fn listen_for_e2e() -> io::Result<(String, std::sync::mpsc::Receiver<HeardTe
                     run: 9,
                     rev: 1,
                     cleared: 0,
+                    shell: String::new(),
                 };
                 let _ = seen.send(HeardTerminal {
                     name: request.name,
@@ -492,6 +494,7 @@ mod tests {
             script: String::new(),
             args: Vec::new(),
             interactive: true,
+            shell: String::new(),
             run: 9,
             rev: 1,
             cleared: 0,
@@ -638,6 +641,7 @@ mod tests {
             cols: None,
             rows: None,
             content_only: true,
+            language: Default::default(),
         };
         runs.lock()
             .unwrap()

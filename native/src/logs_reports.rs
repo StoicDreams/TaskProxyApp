@@ -28,7 +28,7 @@ pub struct Search {
     project: Option<String>,
     pub query: Query,
     /// The query last asked, and whether its answer is awaited.
-    asked: Option<Query>,
+    pub(super) asked: Option<Query>,
     asking: bool,
     asked_at: Option<Instant>,
     /// How many entries the index had when it was asked.
@@ -41,6 +41,10 @@ pub struct Search {
     indexing: bool,
     index_at: Option<Instant>,
     pub saved: Option<Result<Reports, String>>,
+    /// The reports file's saves (each with what to say once saved), against the copy read (`save_conflict`).
+    saves: crate::save_conflict::Saves<(Reports, String)>,
+    /// A save failed: the reports are read again, in place of the change that wasn't saved.
+    pub(super) read_again: bool,
     /// The report dialog, while open: the report edited (None: the search saved as a new one) and the name typed.
     pub report_form: Option<(Option<String>, String)>,
     /// The bar the search is narrowed to, by name.
@@ -90,6 +94,37 @@ pub fn term(field: &str, value: &str) -> String {
     if value.contains(|c: char| c.is_whitespace() || c == '"') { format!("{field}=\"{}\"", value.replace('"', "\"\"")) } else { format!("{field}={value}") }
 }
 
+impl Search {
+    /// The saved reports read, with their file's hash: shown, unless a save of the screen's is on its way or refused.
+    pub(super) fn read(&mut self, result: Result<(Reports, String), String>) {
+        if self.saves.saving() || self.saves.conflict.is_some() {
+            return;
+        }
+        if let Ok((_, hash)) = &result {
+            self.saves.read(hash);
+        }
+        self.saved = Some(result.map(|(reports, _)| reports));
+    }
+
+    /// A save's answer (the file's new hash): `said` once saved, why not in `note`, a refusal kept as the conflict.
+    /// The save that waited for it, to send now.
+    pub(super) fn answered(&mut self, result: Result<String, String>, said: String, note: &mut Option<(String, &'static str)>) -> Option<(Reports, String, bool, String)> {
+        match self.saves.answered(result) {
+            crate::save_conflict::Answered::Saved(Some(((reports, said), base, force))) => Some((reports, base, force, said)),
+            crate::save_conflict::Answered::Saved(None) => {
+                *note = Some((said, "success"));
+                None
+            }
+            crate::save_conflict::Answered::Conflict => None,
+            crate::save_conflict::Answered::Failed(err) => {
+                *note = Some((format!("The reports couldn't be saved: {err}"), "danger"));
+                self.read_again = true;
+                None
+            }
+        }
+    }
+}
+
 impl Logs {
     /// Starts again for the project open now.
     pub(super) fn search_for_project(&mut self) {
@@ -97,9 +132,22 @@ impl Logs {
             return;
         }
         self.search = Search { project: self.project.clone(), ..Default::default() };
+        self.ask_reports();
+    }
+
+    /// Asks for the open project's saved reports.
+    pub(super) fn ask_reports(&self) {
         if self.project.is_some() {
             let project = self.project.clone();
-            self.call("logs_reports", json!({}), move |r| Incoming::Reports(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
+            self.call("logs_reports", json!({}), move |r| {
+                Incoming::Reports(
+                    project,
+                    r.and_then(|v| {
+                        let hash = v["hash"].as_str().unwrap_or(crate::save_conflict::NO_FILE).to_string();
+                        serde_json::from_value(v).map(|reports| (reports, hash)).map_err(|e| e.to_string())
+                    }),
+                )
+            });
         }
     }
 
@@ -129,8 +177,8 @@ impl Logs {
         self.search.asked = Some(query.clone());
         self.search.asked_at = Some(Instant::now());
         self.search.asked_entries = indexed_entries(&self.search.status);
-        let sent = query.clone();
-        self.call("logs_query", json!({ "query": query }), move |r| Incoming::Answer(sent, r));
+        let (sent, project) = (query.clone(), self.project.clone());
+        self.call("logs_query", json!({ "query": query }), move |r| Incoming::Answer(project, sent, r));
     }
 
     pub(super) fn take_answer(&mut self, query: Query, result: Result<Value, String>) {
@@ -162,12 +210,31 @@ impl Logs {
         self.search.selection = Selection::new();
     }
 
-    fn save_reports(&mut self, reports: Reports, said: String) {
-        let (sent, project) = (reports.clone(), self.project.clone());
-        self.call("logs_save_reports", json!({ "reports": reports }), move |r| match r {
-            Ok(_) => Incoming::ReportsSaved(project, Ok(sent), said),
-            Err(err) => Incoming::ReportsSaved(project, Err(format!("The reports couldn't be saved: {err}")), said),
-        });
+    /// Saves `reports`, shown at once, against the file as read: one at a time, a refusal kept as the conflict.
+    pub(super) fn save_reports(&mut self, reports: Reports, said: String) {
+        self.search.saved = Some(Ok(reports.clone()));
+        if let Some(((reports, said), base, force)) = self.search.saves.save((reports, said)) {
+            self.send_reports((reports, base, force, said));
+        }
+    }
+
+    /// Sends a save of the reports: with the hash of the file they were made from, and whether to write over a newer.
+    pub(super) fn send_reports(&self, (reports, base, force, said): (Reports, String, bool, String)) {
+        let project = self.project.clone();
+        self.call("logs_save_reports", json!({ "reports": reports, "base": base, "force": force }), move |r| Incoming::ReportsSaved(project, r.map(|v| v.as_str().unwrap_or_default().to_string()), said));
+    }
+
+    /// The reports file's conflict, by Save as Report: Reload reads it again, Save Anyway writes the change over it.
+    fn reports_conflict_ui(&mut self, ui: &mut Ui) {
+        match self.search.saves.ui(ui, taskproxy::services::log_reports::REPORTS_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => self.ask_reports(),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some(((reports, said), base, force)) = self.search.saves.save_anyway() {
+                    self.send_reports((reports, base, force, said));
+                }
+            }
+            None => {}
+        }
     }
 
     /// Every entry the search finds, as a CSV file saved where the person chooses.
@@ -204,8 +271,9 @@ impl Logs {
 
     /// Opens the project's file an entry names (its `file` field) in Files.
     fn open_named_file(&mut self, path: String) {
+        let project = self.project.clone();
         self.call("logs_find_file", json!({ "path": path.clone() }), move |r| match r {
-            Ok(Value::String(found)) => Incoming::OpenFile(found),
+            Ok(Value::String(found)) => Incoming::OpenFile(project, found),
             Ok(_) => Incoming::Note(format!("{path} isn't in this project."), "warning"),
             Err(err) => Incoming::Note(err, "danger"),
         });
@@ -297,6 +365,7 @@ impl Logs {
         if save {
             self.search.report_form = Some((None, String::new()));
         }
+        self.reports_conflict_ui(ui);
         self.report_form_ui(ui, &saved);
         if let Some(name) = self.search.confirm_remove.clone() {
             let mut open = true;
@@ -503,7 +572,9 @@ impl Logs {
             at += 1;
         }
         self.row_note_ui(ui);
-        let options = ListOptions::new("Log entries", entries.len()).multi_select().version(self.search.version);
+        // (The rest of the page, or the least a list needs in a short window, where the page scrolls to it)
+        let height = crate::layout::rest_of_page(ui, crate::layout::PAGE_FILL_LEAST);
+        let options = ListOptions::new("Log entries", entries.len()).multi_select().version(self.search.version).height(height);
         ui.virtual_list("log-entries", options, &mut self.search.selection, |ui, row| {
             let entry = &entries[row.index];
             let rect = row.rect;
@@ -567,7 +638,8 @@ mod tests {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 std::thread::sleep(Duration::from_millis(5));
             }
-            h.step();
+            // (What's asked for since has landed too: a report's change shows before its file has it)
+            crate::ui::settle(h);
         };
         let total = |l: &Logs| l.search.answer.as_ref().and_then(|a| a.as_ref().ok()).and_then(|a| a["total"].as_u64());
         until(&mut h, "settings read", &|l, _| l.settings.is_some());

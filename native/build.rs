@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 #[path = "src/win_resources.rs"]
 mod win_resources;
 
+#[allow(dead_code)]
+#[path = "src/mac_runtime.rs"]
+mod mac_runtime;
+
 fn files(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -45,6 +49,23 @@ fn main() {
     )
     .unwrap();
     windows_resources(&manifest);
+    mac_runtime_library();
+}
+
+/// Links clang's runtime library on macOS (`mac_runtime`).
+fn mac_runtime_library() {
+    if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "macos" {
+        return;
+    }
+    let answers: Vec<String> = mac_runtime::QUESTIONS
+        .iter()
+        .filter_map(|question| std::process::Command::new("clang").arg(question).output().ok())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .collect();
+    match mac_runtime::library(&answers, Path::exists) {
+        Some(library) => println!("cargo:rustc-link-arg-bins={}", library.display()),
+        None => println!("cargo:warning=clang's runtime library wasn't found, so a release build may not link: clang answered {answers:?}"),
+    }
 }
 
 /// The exe's icon and version information on Windows (`win_resources`), as a `.res` file the MSVC linker takes.

@@ -46,7 +46,7 @@ enum Drafted {
 /// Where a project keeps its runbooks' runs' records.
 const RECORDS: &str = ".taskproxy/runbooks";
 
-/// The records offered, newest first (their names end with when they ran): (path, name).
+/// The records offered, newest first (their names are the page's id, then when the run started): (path, name).
 pub fn records_of(listed: &Value) -> Vec<(String, String)> {
     let mut records: Vec<(String, String)> = listed
         .as_array()
@@ -56,7 +56,10 @@ pub fn records_of(listed: &Value) -> Vec<(String, String)> {
         .filter_map(|p| Some((p["path"].as_str()?.to_string(), p["name"].as_str()?.to_string())))
         .filter(|(_, name)| name.ends_with(".md"))
         .collect();
-    records.sort_by(|a, b| b.1.cmp(&a.1));
+    // (By when they ran, after the page's id: sorted by the whole name, every run of one page came before any of the
+    // next, whenever they ran, 2026-12-10)
+    let started = |name: &str| name.split_once(' ').map_or(String::new(), |(_, at)| at.to_string());
+    records.sort_by(|a, b| started(&b.1).cmp(&started(&a.1)).then_with(|| b.1.cmp(&a.1)));
     records
 }
 
@@ -158,22 +161,24 @@ impl RunbooksPage {
     fn make(&mut self, answer: &str) {
         let page = page_from_answer(answer, "New Runbook");
         let url = format!("/{}", taskproxy::shell_view::new_page_id());
-        let mut nav = taskproxy::shell_view::open_project(&self.app).map(|o| o.navigation).unwrap_or_default();
-        nav.push(taskproxy::shell_view::NavLink { name: page.title.clone(), icon: String::from("file"), url: Some(url.clone()), children: Vec::new() });
+        let link = taskproxy::shell_view::NavLink { name: page.title.clone(), icon: String::from("file"), url: Some(url.clone()), children: Vec::new() };
         let text = taskproxy::services::page_format::write(&page);
         let (app, drafted, wake) = (self.app.clone(), self.drafted.clone(), self.wake.clone());
         // (Made in the project open now, and only there: 2026-12-09, a draft answered after another project opened
         // was written into that one)
         let project = crate::page_manage::open_project_id(&self.app).unwrap_or_default();
+        // (In turn as it's made, its file and its link together, as a page made from the navigation is)
+        let making = crate::page_manage::in_turn(app.turns(), async move {
+            crate::page_manage::require_open(&app, &project)?;
+            let args = Args::new(json!({ "filePath": crate::page_manage::page_file(&url), "contents": text, "base": taskproxy::services::whole_files::NO_FILE }))?;
+            taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_page_file", args).await?;
+            // (At the end of the navigation as it is then, not as it was when the draft was asked for)
+            let change = Box::new(move |nav: &mut Vec<taskproxy::shell_view::NavLink>| nav.push(link));
+            crate::page_manage::save_navigation_now(&app, &project, crate::page_manage::Navigation::Edit(change)).await?;
+            Ok::<String, String>(url)
+        });
         taskproxy::app::spawn(async move {
-            let made = async {
-                crate::page_manage::require_open(&app, &project)?;
-                let args = Args::new(json!({ "filePath": crate::page_manage::page_file(&url), "contents": text }))?;
-                taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_page_file", args).await?;
-                crate::page_manage::save_navigation_in(&app, &project, crate::page_manage::Navigation::Links(nav)).await?;
-                Ok::<String, String>(url)
-            }
-            .await;
+            let made = making.await;
             if let Ok(mut drafted) = drafted.lock() {
                 drafted.push(Drafted::Made(made));
             }
@@ -390,6 +395,19 @@ mod tests {
         assert!(plain.segments[0].ends_with("```"), "{:?}", plain.segments);
     }
 
+    /// Runs' records are offered newest first whichever runbook they're of (2026-12-10: sorted by their whole names,
+    /// which start with the page's id, every run of one page came first).
+    #[test]
+    fn records_are_offered_newest_first_across_runbooks() {
+        let listed = json!([
+            { "path": ".taskproxy/runbooks/b-page 2026-12-01 09-00.md", "name": "b-page 2026-12-01 09-00.md" },
+            { "path": ".taskproxy/runbooks/a-page 2026-12-07 10-30.md", "name": "a-page 2026-12-07 10-30.md" },
+            { "path": ".taskproxy/runbooks/notes", "name": "notes", "folder": true },
+        ]);
+        let names: Vec<String> = records_of(&listed).into_iter().map(|(_, name)| name).collect();
+        assert_eq!(names, ["a-page 2026-12-07 10-30.md", "b-page 2026-12-01 09-00.md"]);
+    }
+
     #[test]
     fn a_last_run_reads_as_a_time() {
         assert_eq!(last_said(&json!({ "lastRun": "2026-12-07 09-30", "stale": false })), "Last run 2026-12-07 09:30");
@@ -496,6 +514,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "the records", &|h| h.query(Role::Button, "Use Gateway down 2026-12-07 10-30").is_some());
         let buttons: Vec<String> = h.all(Role::Button).into_iter().map(|b| b.label).filter(|l| l.starts_with("Use ")).collect();

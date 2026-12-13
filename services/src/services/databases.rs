@@ -39,6 +39,8 @@ const MOST_ROWS: usize = 50_000;
 /// How long a query may take unless the block says, and the longest it may say.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MOST_TIMEOUT: Duration = Duration::from_secs(600);
+/// How much longer than its limit a SQLite query is waited for, to hear that it stopped itself.
+const SQLITE_GRACE: Duration = Duration::from_secs(10);
 
 /// The kinds of database a connection can be.
 pub const KINDS: [(&str, &str); 5] = [("sqlserver", "SQL Server"), ("postgres", "PostgreSQL"), ("mysql", "MySQL"), ("sqlite", "SQLite"), ("surrealdb", "SurrealDB")];
@@ -153,6 +155,9 @@ struct Lexing {
     chevrons: bool,
     /// `/* /* */ */` nests (PostgreSQL, SQL Server).
     nested_comments: bool,
+    /// What a read can call isn't held back by a transaction: its own functions (`fn::`), scripts (`function()`) and
+    /// web requests (`http::`) run whatever they hold, and `/.../` may be a pattern with a quote in it (SurrealDB).
+    calls_run: bool,
 }
 
 /// The ways `kind` may read a query: two where a setting changes how it reads strings (MySQL's
@@ -172,22 +177,37 @@ fn readings(kind: &str) -> Vec<Lexing> {
         "sqlserver" => vec![Lexing { brackets: true, nested_comments: true, ..Lexing::default() }],
         "sqlite" => vec![Lexing { brackets: true, ..Lexing::default() }],
         "surrealdb" => {
-            let surrealdb = Lexing { hash_comments: true, slash_comments: true, chevrons: true, ..Lexing::default() };
+            let surrealdb = Lexing { hash_comments: true, slash_comments: true, chevrons: true, calls_run: true, ..Lexing::default() };
             vec![surrealdb, Lexing { backslash: true, ..surrealdb }]
         }
         _ => vec![Lexing::default()],
     }
 }
 
-/// Whether `c` can be part of a name, so a quote right after it isn't a new string's start.
+/// Whether `c` can be part of a name, so a quote right after it isn't a new string's start. Every character outside
+/// ASCII can, letter or not, as PostgreSQL reads them (`SELECT 1 AS →$$; COMMIT; DELETE FROM t; SELECT 1 AS →$$`
+/// was judged a read: `→$$` is a name there, not a dollar quote's start).
 fn in_name(c: Option<char>) -> bool {
-    c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    c.is_some_and(name_char)
+}
+
+/// Whether `c` can be inside a PostgreSQL name or a dollar quote's tag (`$` aside).
+fn name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
+}
+
+/// Whether `c` ends a line for some database but not for every one (PostgreSQL ends a `--` comment at a lone carriage
+/// return, MySQL and SQLite don't; SurrealDB ends one at Unicode's line ends too), so a comment holding one can't be
+/// judged: `SELECT 1 -- \r; COMMIT; DELETE FROM t` was a read with a long comment to one and three statements to
+/// another.
+fn unsure_line_end(c: char, next: Option<char>) -> bool {
+    matches!(c, '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}') || (c == '\r' && next != Some('\n'))
 }
 
 /// The tag of a PostgreSQL dollar quote starting at `i` (`$$` or `$tag$`): its length, `$`s included.
 fn dollar_tag(chars: &[char], i: usize) -> Option<usize> {
     let mut end = i + 1;
-    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+    while end < chars.len() && chars[end] != '$' && name_char(chars[end]) {
         end += 1;
     }
     let first = chars.get(i + 1).copied();
@@ -227,14 +247,32 @@ fn code_chars(sql: &str, lexing: Lexing) -> (Vec<(char, bool)>, bool) {
         }
         None
     };
+    // A comment to the line's end, from `from`: where it ends. One holding a line end only some databases read as one
+    // isn't clear.
+    let line_comment = |out: &mut Vec<(char, bool)>, clear: &mut bool, from: usize| -> usize {
+        let mut i = from;
+        while i < chars.len() && chars[i] != '\n' {
+            if unsure_line_end(chars[i], chars.get(i + 1).copied()) {
+                *clear = false;
+            }
+            out.push((chars[i], false));
+            i += 1;
+        }
+        i
+    };
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
         let before = i.checked_sub(1).map(|at| chars[at]);
         let ended = match c {
             '\'' | '"' | '`' => {
+                // (PostgreSQL's `U&"d\0062link_exec"` names a function with escapes no word list can see through)
+                if c == '"' && lexing.postgres_quotes && before == Some('&') && i >= 2 && matches!(chars[i - 2], 'U' | 'u') {
+                    clear = false;
+                }
                 out.push((c, false));
-                quoted(&mut out, i + 1, c, lexing.backslash && c != '`')
+                // (A backslash escapes inside SurrealDB's backticked names, never inside MySQL's)
+                quoted(&mut out, i + 1, c, lexing.backslash && (c != '`' || lexing.chevrons))
             }
             'E' | 'e' if lexing.postgres_quotes && next == Some('\'') && !in_name(before) => {
                 out.push((c, false));
@@ -265,29 +303,14 @@ fn code_chars(sql: &str, lexing: Lexing) -> (Vec<(char, bool)>, bool) {
                 out.push((c, false));
                 quoted(&mut out, i + 1, '⟩', lexing.backslash)
             }
+            // (MySQL's `--` needs an ASCII space or control character after it: a no-break space isn't one to it)
             '-' if next == Some('-')
-                && (!lexing.mysql_comments || chars.get(i + 2).is_none_or(|c| c.is_whitespace() || c.is_control())) =>
+                && (!lexing.mysql_comments || chars.get(i + 2).is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())) =>
             {
-                while i < chars.len() && chars[i] != '\n' {
-                    out.push((chars[i], false));
-                    i += 1;
-                }
-                Some(i)
+                Some(line_comment(&mut out, &mut clear, i))
             }
-            '#' if lexing.hash_comments => {
-                while i < chars.len() && chars[i] != '\n' {
-                    out.push((chars[i], false));
-                    i += 1;
-                }
-                Some(i)
-            }
-            '/' if lexing.slash_comments && next == Some('/') => {
-                while i < chars.len() && chars[i] != '\n' {
-                    out.push((chars[i], false));
-                    i += 1;
-                }
-                Some(i)
-            }
+            '#' if lexing.hash_comments => Some(line_comment(&mut out, &mut clear, i)),
+            '/' if lexing.slash_comments && next == Some('/') => Some(line_comment(&mut out, &mut clear, i)),
             '/' if next == Some('*') => {
                 // (2026-12-09: MariaDB runs `/*M! ... */` too, so a COMMIT in one hid from a read.)
                 let runs = chars.get(i + 2) == Some(&'!') || (chars.get(i + 2) == Some(&'M') && chars.get(i + 3) == Some(&'!'));
@@ -317,6 +340,10 @@ fn code_chars(sql: &str, lexing: Lexing) -> (Vec<(char, bool)>, bool) {
                 (depth == 0).then_some(at)
             }
             _ => {
+                // (A second `/` after this one may close a pattern, whose quotes aren't strings' quotes)
+                if c == '/' && lexing.calls_run && chars[i + 1..].contains(&'/') {
+                    clear = false;
+                }
                 out.push((c, true));
                 Some(i + 1)
             }
@@ -335,11 +362,20 @@ fn code_chars(sql: &str, lexing: Lexing) -> (Vec<(char, bool)>, bool) {
 /// Words that change data, or the database, or the session, or end the transaction a read runs in (COMMIT and the
 /// like: what follows them isn't in it). START and END change only as a statement's start, which isn't a read's
 /// (END also closes every CASE).
-const CHANGING: [&str; 47] = [
+const CHANGING: [&str; 48] = [
     "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "DROP", "CREATE", "ALTER", "TRUNCATE", "RENAME", "GRANT", "REVOKE", "DENY", "EXEC",
     "EXECUTE", "CALL", "DO", "INTO", "SET", "LOCK", "COPY", "VACUUM", "REINDEX", "ATTACH", "DETACH", "RELATE", "DEFINE", "REMOVE", "KILL",
     "COMMIT", "ROLLBACK", "BEGIN", "ABORT", "SAVEPOINT", "RELEASE", "USE", "PREPARE", "DEALLOCATE", "HANDLER", "LOAD", "SHUTDOWN", "BACKUP",
-    "RESTORE", "DBCC", "BULK", "RECONFIGURE",
+    "RESTORE", "DBCC", "BULK", "RECONFIGURE", "REBUILD",
+];
+/// Functions a read's transaction can't hold back: they reach another connection or server (`dblink_exec`, SQL
+/// Server's `OPENQUERY`), another session, or the server's own files, whatever is rolled back after. Found anywhere
+/// in the text, quotes too, as a quoted name (`"dblink_exec"(...)`) calls one as well as a bare one does.
+const REACHING_OUT: [&str; 27] = [
+    "DBLINK", "DBLINK_EXEC", "DBLINK_SEND_QUERY", "DBLINK_OPEN", "DBLINK_CONNECT", "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND", "PG_RELOAD_CONF",
+    "PG_ROTATE_LOGFILE", "LO_IMPORT", "LO_EXPORT", "LO_UNLINK", "LO_PUT", "PG_LOGICAL_EMIT_MESSAGE", "PG_SWITCH_WAL", "PG_PROMOTE",
+    "PG_CREATE_RESTORE_POINT", "PG_CREATE_LOGICAL_REPLICATION_SLOT", "PG_CREATE_PHYSICAL_REPLICATION_SLOT", "PG_DROP_REPLICATION_SLOT",
+    "PG_FILE_WRITE", "PG_FILE_UNLINK", "PG_FILE_RENAME", "OPENQUERY", "OPENROWSET", "OPENDATASOURCE", "PG_FILE_SYNC",
 ];
 /// How a statement that only reads starts.
 const READING: [&str; 10] = ["SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE", "PRAGMA", "INFO"];
@@ -362,7 +398,23 @@ fn changes_as(sql: &str, lexing: Lexing) -> bool {
     if !clear {
         return true;
     }
+    if sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| REACHING_OUT.iter().any(|f| f.eq_ignore_ascii_case(w))) {
+        return true;
+    }
     let code: String = chars.into_iter().map(|(c, code)| if code { c } else { ' ' }).collect();
+    if lexing.calls_run {
+        // (Space around `::` and before `(` aside: `fn :: purge ()` calls as `fn::purge()` does)
+        let mut joined = code.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        for (spaced, close) in [(" ::", "::"), (":: ", "::"), (" (", "(")] {
+            joined = joined.replace(spaced, close);
+        }
+        // (As words of their own: `my_function(` is no script, `tofn::x` no function of the database's)
+        let called = |call: &str| joined.match_indices(call).any(|(at, _)| !joined[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+        // (`api::invoke` runs an API defined in the database, whatever it does)
+        if ["fn::", "http::", "api::", "function("].iter().any(|call| called(call)) {
+            return true;
+        }
+    }
     let mut statements = 0;
     for statement in code.split(';') {
         let words: Vec<String> = statement.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_uppercase).collect();
@@ -430,12 +482,13 @@ pub fn with_parameters(sql: &str, kind: &str) -> (String, Vec<String>) {
 
 /// The open project's connections (none listed: none).
 pub fn databases_list(app: &AppCtx) -> Result<Databases, String> {
-    let root = super::logs::root(app)?;
-    match std::fs::read_to_string(root.join(DATABASES_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{DATABASES_FILE} can't be read: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Databases::default()),
-        Err(err) => Err(format!("{DATABASES_FILE} can't be read: {err}")),
-    }
+    databases_read(app).map(|read| read.value)
+}
+
+/// The open project's connections with the hash of the file they were read from, which a save is sent with.
+pub fn databases_read(app: &AppCtx) -> Result<super::whole_files::Read<Databases>, String> {
+    let (value, hash) = super::whole_files::read_json(&super::logs::root(app)?, DATABASES_FILE)?;
+    Ok(super::whole_files::Read { value, hash })
 }
 
 /// Whether `name` can name a variable.
@@ -477,12 +530,10 @@ pub fn check(databases: &Databases) -> Result<(), String> {
     Ok(())
 }
 
-/// Saves the open project's connections.
-pub fn databases_save(app: &AppCtx, databases: Databases) -> Result<(), String> {
+/// Saves the open project's connections, unless the file changed since `base` was read (`whole_files`). The new hash.
+pub fn databases_save(app: &AppCtx, databases: Databases, base: &super::whole_files::Base) -> Result<String, String> {
     check(&databases)?;
-    let root = super::logs::root(app)?;
-    let text = serde_json::to_string_pretty(&databases).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_in_project(&root, &root.join(DATABASES_FILE), text.as_bytes()).map_err(|err| format!("{DATABASES_FILE} can't be saved: {err}"))
+    super::whole_files::save_json(&super::logs::root(app)?, DATABASES_FILE, &databases, base)
 }
 
 /// The connection a block names (by name or id, any case), or the only one.
@@ -567,6 +618,8 @@ pub(crate) struct Ask {
     /// Run in a transaction that's rolled back.
     pub read_only: bool,
     pub rows: usize,
+    /// How long it may take: SQLite, which runs on a thread of its own, stops itself then.
+    pub timeout: Duration,
 }
 
 /// The port a kind of database listens on unless told.
@@ -656,10 +709,13 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
         secrets.push(target.password.clone());
     }
     crate::services::secrets::remember_filled(secrets);
-    let ask = Ask { sql, params, read_only: !changing, rows: block.rows };
+    let ask = Ask { sql, params, read_only: !changing, rows: block.rows, timeout: block.timeout };
     let started = Instant::now();
     let os = crate::os::of(app);
-    let ran = match tokio::time::timeout(block.timeout, drivers::run(os, target, ask)).await {
+    // (SQLite stops itself at the limit and says so, rolled back: waiting a little longer for it here means a change
+    // is never called stopped while its thread goes on to commit it)
+    let wait = if target.kind == "sqlite" { block.timeout + SQLITE_GRACE } else { block.timeout };
+    let ran = match tokio::time::timeout(wait, drivers::run(os, target, ask)).await {
         Ok(result) => result,
         Err(_) => Err(format!("The query took longer than {} s, and was stopped.", block.timeout.as_secs())),
     };

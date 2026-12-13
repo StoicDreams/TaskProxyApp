@@ -3,7 +3,8 @@
 //! while there are unsaved changes, then each segment (dragged by its Edit button: dimmed where it was, a dashed line
 //! where it lands), then the bottom bar (Add, Revert, Save). Leaving with unsaved changes asks first (`ask_to_leave`,
 //! from `Shell::go`). Each segment with its tools down its left (Edit, and Revert once it changed), shown
-//! as markdown or edited beside its preview, and each PowerShell block with Copy and Run. Pages are read and written
+//! as markdown or edited in its editor's own markdown | preview split, and each script block (PowerShell or
+//! ` ```proxsh `) with Copy, Run, Favorite and Trigger. Pages are read and written
 //! in the page format (`page_format`: front matter, `<!-- segment -->`), and unsaved changes are kept with the project
 //! as the web one keeps them (`_pageDrafts`), so either app picks up where the other left off.
 
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 use taskproxy::services::page_format::{self, Page};
+use taskproxy::shell_view::ScriptLanguage;
 
 #[path = "pages_ai.rs"]
 mod ai_write;
@@ -22,6 +24,8 @@ mod ai_write;
 pub(crate) mod bar;
 #[path = "page_block_actions.rs"]
 mod block_actions;
+#[path = "page_convert.rs"]
+mod convert;
 #[path = "page_inputs.rs"]
 mod inputs;
 #[path = "page_queries.rs"]
@@ -30,6 +34,9 @@ mod queries;
 mod requests;
 #[path = "page_runbook.rs"]
 mod runbook;
+
+/// The page's file, as a conflict names it.
+const PAGE_FILE: &str = "This page's file";
 
 /// How long typing pauses before the draft is kept.
 const DRAFT_DELAY: Duration = Duration::from_millis(400);
@@ -370,9 +377,12 @@ pub fn parts(segment: &str) -> Vec<Part> {
     out
 }
 
-/// Whether a code block's language is PowerShell, which pages run.
-pub fn runs(language: &str) -> bool {
-    matches!(language, "pwsh" | "powershell" | "ps1" | "ps")
+/// The language of a block showing a website: ```` ```web:<address>:<height> ````.
+pub const WEB_BLOCK: &str = "web";
+
+/// The language a code block that runs is written in, or None for one that doesn't.
+pub fn script_language(language: &str) -> Option<ScriptLanguage> {
+    ScriptLanguage::of_block(language)
 }
 
 /// The terminal a page's script runs in, as the web page handler names it: project, page and the line before the
@@ -389,20 +399,11 @@ pub fn run_name(project: &str, page: &str, before: &str) -> String {
     join(&project, &page).chars().take(50).collect()
 }
 
-/// The PowerShell variables a script uses (`$name`), in order, as the web page handler finds them: each a page
-/// variable its block's values are sent for. `$null`, `$true`, `$false` and `$_` aren't.
-pub fn script_vars(script: &str) -> Vec<String> {
-    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\$([a-zA-Z_][a-zA-Z0-9_]*)").expect("pattern"));
-    let re = &*RE;
-    let mut out: Vec<String> = Vec::new();
-    for found in re.captures_iter(script) {
-        let name = found[1].to_string();
-        if ["null", "true", "false", "_"].contains(&name.to_lowercase().as_str()) || out.contains(&name) {
-            continue;
-        }
-        out.push(name);
-    }
-    out
+/// The variables a script uses, in order, as the services fill them: each a page variable its block's values are sent
+/// for. In PowerShell each `$name` (`$null`, `$true`, `$false` and `$_` aren't); in Proxy Terminal's language each
+/// `$name` and `let name =` (its own `$os`, `$env`, `$it` and the like aren't).
+pub fn script_vars(script: &str, language: ScriptLanguage) -> Vec<String> {
+    taskproxy::shell_view::script_variables(script, language)
 }
 
 /// A key as its `{PLACEHOLDER}`, as Web UI's `toSnake` then upper case make it (`gitPat` is `GIT_PAT`).
@@ -478,6 +479,8 @@ pub enum SegmentOp {
     Split(usize, usize),
     /// Joined with the segment after it.
     MergeDown(usize),
+    /// Moved from the first place to the second (dragged there).
+    Move(usize, usize),
 }
 
 /// A segment split at byte `at` of its text: what stays, and what goes into a segment after it, each without the
@@ -545,6 +548,15 @@ struct Loaded {
     segment_saved: Vec<String>,
 }
 
+/// A save of the page's file: its text, the page as shown when it was asked (`from`), and the file's name when it's an
+/// import into the page.
+#[derive(Clone, Debug, PartialEq)]
+struct PageSave {
+    text: String,
+    from: Box<Page>,
+    import: Option<String>,
+}
+
 /// The pages' unsaved changes last sent to each project (by its id) that haven't landed yet, and which sending each
 /// was: pages in two panes each keep theirs in one value (`_pageDrafts`), so each builds on the other's.
 static SENT_DRAFTS: std::sync::LazyLock<Mutex<HashMap<String, (u64, Value)>>> = std::sync::LazyLock::new(Mutex::default);
@@ -572,30 +584,50 @@ impl FinishedRuns {
     }
 }
 
+/// What a page's block waits for the project to be trusted to do again: a query run, a connection's tables read, or
+/// a request sent.
+#[derive(Clone)]
+pub(crate) enum PageRetry {
+    Query { key: String, code: String, changes: bool },
+    Tables(String),
+    Request { code: String, key: String, confirmed: bool },
+}
+
 enum Incoming {
+    /// A block's action refused as the project isn't trusted: what to do again once it is, and why.
+    Refused(PageRetry, String),
     Read { id: String, file: String, text: Result<String, String> },
     /// Files of the project's `.taskproxy/` changed on disk (`project-files-changed`), as through git or an editor.
     FilesChanged(Vec<String>),
-    /// The page shown, read again after its file changed on disk.
-    Reread { id: String, text: String },
-    /// The page (by id, in the project it was loaded from) saved as `text`.
-    Saved { id: String, project: Option<String>, text: String },
+    /// The page shown, read again after its file changed on disk, asked after `sent` saves of it had gone.
+    Reread { id: String, text: String, sent: u64 },
+    /// The page (by id, in the project it was loaded from) saved as `text`, from the page as it was shown then
+    /// (`from`: what's shown now is replaced only while it's still that), its file's hash now `hash`.
+    Saved { id: String, project: Option<String>, text: String, from: Box<Page>, hash: String },
     /// What changed in a stale page's named files since it last did, for Suggest an Edit.
     StaleChanges { id: String, result: Result<String, String> },
     /// A `taskproxy-tell` block's message went (or why not): the block, who, how.
     Told { index: usize, who: String, how: String, result: Result<(), String> },
-    SaveFailed(String),
-    Preview { script: String, masked: String },
+    /// A save of the page (by id, in the project it was loaded from) failed, or was refused as its file changed since
+    /// it was read (`save_conflict`).
+    SaveFailed { id: String, project: Option<String>, err: String },
+    /// The project's or the global variables changed.
+    ValuesChanged,
+    /// A script's masked copy, by its language and code (`script_ui`'s key), for the values of `round`.
+    Preview { round: u64, script: String, masked: String },
     Started { id: String, project: String },
     StartedThere(crate::run_on::RemoteRun),
+    /// Refused on another computer until asked: what waits, the environment (and computer) named, and whether it
+    /// looks like it deletes data.
+    AskEnv(EnvAsk, String, bool),
     Note(String, &'static str),
     AiModels(Result<Vec<crate::ai::AiModel>, String>),
     Written { id: String, result: Result<String, String> },
     Trusted(usize),
     /// What was read to import, for the page (by id) it was chosen on.
     Imported { body: String, before: bool, name: String, page: String },
-    /// A file imported into the page (by id, in its project) and saved as `text`.
-    ImportSaved { id: String, project: Option<String>, text: String, name: String },
+    /// A file imported into the page (by id, in its project) and saved as `text`, from the page as it was shown then.
+    ImportSaved { id: String, project: Option<String>, text: String, name: String, from: Box<Page>, hash: String },
     PageWritten { id: String, result: Result<String, String> },
     /// Pictures or files put into the project for the segment at `at` (pasted or dropped): their markdown, typed at
     /// the caret of its editor (`field`) when it's still edited, or added at its end.
@@ -618,10 +650,10 @@ enum Incoming {
 }
 
 /// What waits for a protected environment's question: a page script (with the project path it trusts first, if
-/// any), or a request (its text and its answer's key).
+/// any, and the other computer it runs on, None for this one), or a request (its text and its answer's key).
 #[derive(Clone, Debug, PartialEq)]
 pub enum EnvAsk {
-    Script { script: String, before: String, index: usize, trust: Option<String> },
+    Script { script: String, language: ScriptLanguage, before: String, index: usize, trust: Option<String>, on: Option<crate::run_on::Match> },
     Request { code: String, key: String },
 }
 
@@ -654,13 +686,18 @@ pub struct Pages {
     pub note: Option<(String, &'static str)>,
     /// A script waiting for the project to be trusted, which the user is asked first (its text, the line before it,
     /// and its place), as the web page asks before running a script from a project not trusted yet.
-    pub ask_trust: Option<(String, String, usize)>,
+    pub ask_trust: Option<(String, ScriptLanguage, String, usize)>,
+    /// The question asked when the project isn't trusted to run its blocks' queries or send their requests.
+    block_trust: crate::trust::TrustAsk<PageRetry>,
     /// A run or request waiting to be confirmed in a protected environment, and the environment's name.
     pub confirm_env: crate::protect::Confirm<EnvAsk>,
     draft_changed: Option<Instant>,
     /// Scripts filled with their values and masked, by the script.
     previews: HashMap<String, String>,
+    /// Those asked for with the values as they are now: one changed asks again (`refill_previews`).
     asked_previews: BTreeSet<String>,
+    /// How many times the values have changed: an answer to an ask before the last change is left.
+    preview_round: u64,
     /// Request blocks' answers.
     requests: requests::Answers,
     /// The Favorite and Trigger buttons beside a script's Run, and their dialogs.
@@ -690,6 +727,13 @@ pub struct Pages {
     heights: HashMap<u64, (f32, f32)>,
     measured_now: usize,
     filled: HashMap<String, std::rc::Rc<str>>,
+    /// How many code blocks come before each segment's (`count_code_starts`).
+    code_starts: Vec<usize>,
+    /// How many saves of the page (Save, Import) have been sent: a read of its file asked before the last is old.
+    saves_sent: u64,
+    /// The page's saves, one at a time against the file as it was read (`base`): one refused as the file changed
+    /// meanwhile (a pull, another computer) is kept, with Reload and Save Anyway by the Save button.
+    saves: crate::save_conflict::Saves<PageSave>,
     /// A script just started: its run's terminal and project, for Terminals to show.
     pub started: Option<(String, String)>,
     /// A script started on another computer, for Terminals to follow.
@@ -707,6 +751,8 @@ pub struct Pages {
     pub found: Option<PageFound>,
     /// A segment just moved by the keys, whose Edit button keeps focus.
     focus_segment: Option<usize>,
+    /// The segment a queued move by the keys puts the moved one at, whose Edit button takes focus once it's moved.
+    focus_after: Option<usize>,
     /// The page's own variables' values, set in Variables' Page scope (or by the page's front matter), for its
     /// scripts and placeholders; gone when another page opens, as the web page's are.
     pub values: BTreeMap<String, String>,
@@ -745,6 +791,11 @@ pub struct Pages {
     pub start_writing: Option<String>,
     /// The page's pane has focus, so the keymap's own keys (Ctrl+S) are its: another pane's page leaves them.
     pub keys: bool,
+    /// A PowerShell block's translation to Proxy Terminal, shown beside it once its PWSH label is clicked.
+    converting: Option<convert::Converting>,
+    /// The segment whose parts are being drawn in the page's own view (None in a segment's editor's preview, where a
+    /// block isn't converted).
+    shown_segment: Option<usize>,
 }
 
 impl Drop for Pages {
@@ -773,6 +824,14 @@ impl Pages {
                     wake();
                     return;
                 }
+                // (The project's and the global variables fill its scripts and requests)
+                if event == "data-changed" {
+                    if let Ok(mut inbox) = inbox.lock() {
+                        inbox.push(Incoming::ValuesChanged);
+                    }
+                    wake();
+                    return;
+                }
                 if event != "project-files-changed" {
                     return;
                 }
@@ -788,6 +847,7 @@ impl Pages {
             tabs_chosen: HashMap::new(),
             tab_not_kept: None,
             ask_trust: None,
+            block_trust: crate::trust::TrustAsk::default(),
             confirm_env: crate::protect::Confirm::default(),
             app,
             listener,
@@ -800,6 +860,7 @@ impl Pages {
             draft_changed: None,
             previews: HashMap::new(),
             asked_previews: BTreeSet::new(),
+            preview_round: 0,
             requests: requests::Answers::default(),
             block_actions,
             favorites_seen: None,
@@ -815,6 +876,9 @@ impl Pages {
             heights: HashMap::new(),
             measured_now: 0,
             filled: HashMap::new(),
+            code_starts: Vec::new(),
+            saves_sent: 0,
+            saves: crate::save_conflict::Saves::default(),
             started: None,
             started_remote: None,
             run_on: crate::run_on::RunOn::new(run_on_app, wake.clone()),
@@ -823,6 +887,7 @@ impl Pages {
             reveal: None,
             found: None,
             focus_segment: None,
+            focus_after: None,
             values: BTreeMap::new(),
             input_files: inputs::Files::default(),
             ai: ai_write::AiState::default(),
@@ -841,6 +906,8 @@ impl Pages {
             page_action: None,
             start_writing: None,
             keys: true,
+            converting: None,
+            shown_segment: None,
         }
     }
 
@@ -850,6 +917,10 @@ impl Pages {
         let page = Page { segments: saved.clone(), ..Page::default() };
         let now = Page { segments, ..Page::default() };
         self.loaded = Some(Loaded { id: String::from("p"), file: String::from(".taskproxy/pages/p.md"), base: String::new(), saved: page, now, segment_saved: saved });
+        // (Saved against its file as it is on disk, as a page read from it is)
+        let on_disk = taskproxy::shell_view::open_project_path(&self.app).and_then(|root| std::fs::read(std::path::Path::new(&root).join(".taskproxy/pages/p.md")).ok());
+        self.saves.reset();
+        self.saves.read(&on_disk.map_or_else(|| String::from(taskproxy::services::whole_files::NO_FILE), |bytes| taskproxy::services::whole_files::hash_of(&bytes)));
         self.project = self.open_project_id();
     }
 
@@ -902,6 +973,9 @@ impl Pages {
         }
         self.keep_draft();
         self.values.clear();
+        // (The page before's values, never shown in this one's)
+        self.previews.clear();
+        self.refill_previews();
         self.input_files = inputs::Files::default();
         self.asked = Some(id.to_string());
         self.editing.clear();
@@ -910,6 +984,7 @@ impl Pages {
         self.media.clear();
         self.editing_title = false;
         self.note = None;
+        self.converting = None;
         let (id, file) = (id.to_string(), format!(".taskproxy/pages/{id}.md"));
         self.call("get_project_file", json!({ "filePath": file }), move |result| {
             Some(Incoming::Read { id, file, text: result.map(|v| v.as_str().unwrap_or_default().to_string()) })
@@ -924,8 +999,8 @@ impl Pages {
         for segment in &segments {
             for part in every_part(&self.parts(segment)) {
                 if let Part::Code { language, code, .. } = part {
-                    if runs(language) {
-                        scripts.extend(script_vars(code));
+                    if let Some(language) = script_language(language) {
+                        scripts.extend(script_vars(code, language));
                     }
                     scripts.extend(inputs::variables_of(language, code));
                     // (What a request keeps from its answer is the page's too)
@@ -949,26 +1024,44 @@ impl Pages {
                 names.push(key.clone());
             }
         }
+        // (Each once, whatever its case: names ignore case, and the first spelling is listed)
         let mut seen = BTreeSet::new();
-        names.retain(|n| seen.insert(n.clone()));
+        names.retain(|n| seen.insert(n.to_ascii_lowercase()));
         names
             .into_iter()
             .map(|name| {
-                let value = self.values.get(&name).cloned().or_else(|| loaded.now.fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())).unwrap_or_default();
+                let value = self.page_value(&name).unwrap_or_default();
                 (name, value)
             })
             .collect()
     }
 
-    /// A page variable's value: set on the page, else its front matter's.
+    /// A page variable's value: set on the page, else its front matter's; by its name as written, else any spelling of
+    /// it (a variable's name ignores case, as PowerShell's do, so a block converted to Proxy Terminal, its names in
+    /// lower case, still binds the page's `ProjectName`).
     fn page_value(&self, name: &str) -> Option<String> {
-        self.values.get(name).cloned().or_else(|| self.loaded.as_ref().and_then(|l| l.now.fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())))
+        let set = self.values.get(name).or_else(|| self.values.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v));
+        let fields = || self.loaded.as_ref().and_then(|l| l.now.fields.iter().find(|(k, _)| k == name).or_else(|| l.now.fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))).map(|(_, v)| v.clone()));
+        set.cloned().or_else(fields)
     }
 
-    /// The page values a script is sent with: those of its `$variables` the page has.
-    fn page_values(&self, script: &str) -> Value {
+    /// The values the page `id` has, for a favorite run beside it: those set on it, then its front matter's. Its
+    /// other variables (`variables` lists them all, empty) aren't here: sent empty, they'd hide the project's values.
+    pub fn set_values(&self, id: &str) -> Vec<(String, String)> {
+        let Some(loaded) = self.loaded.as_ref().filter(|l| l.id == id) else { return Vec::new() };
+        let mut values: Vec<(String, String)> = self.values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (key, value) in &loaded.now.fields {
+            if !values.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                values.push((key.clone(), value.clone()));
+            }
+        }
+        values
+    }
+
+    /// The page values a script is sent with: those of its variables the page has.
+    fn page_values(&self, script: &str, language: ScriptLanguage) -> Value {
         let mut out = serde_json::Map::new();
-        for name in script_vars(script) {
+        for name in script_vars(script, language) {
             if let Some(value) = self.page_value(&name) {
                 out.insert(name, Value::String(value));
             }
@@ -978,9 +1071,29 @@ impl Pages {
 
     /// Sets one of the page's variables (from Variables' Page scope): its scripts' values are filled again.
     pub fn set_value(&mut self, key: &str, value: &str) {
-        self.values.insert(key.to_string(), value.to_string());
-        self.previews.clear();
+        // (Under the spelling it has already, if any: names ignore case)
+        let key = self.values.keys().find(|k| k.eq_ignore_ascii_case(key)).cloned().unwrap_or_else(|| key.to_string());
+        self.values.insert(key, value.to_string());
+        self.refill_previews();
+    }
+
+    /// Asks again for each script and request filled with its values, which changed. Each keeps showing as it was
+    /// until its answer; an answer to an earlier ask is left (2026-12-13: typing "Shop" could end showing "Sho", when
+    /// the answers came out of order, and a project's variable changed wasn't shown until the app was opened again).
+    fn refill_previews(&mut self) {
         self.asked_previews.clear();
+        self.preview_round += 1;
+    }
+
+    /// The script or request kept under `key`, filled and masked, once answered; asked for with `command` and `args`
+    /// when it hasn't been with the values as they are now.
+    fn preview_of(&mut self, key: String, command: &str, args: impl FnOnce(&Self) -> Value) -> Option<String> {
+        let shown = self.previews.get(&key).cloned();
+        if self.asked_previews.insert(key.clone()) {
+            let round = self.preview_round;
+            self.call(command, args(self), move |result| result.ok().and_then(|v| v.as_str().map(String::from)).map(|masked| Incoming::Preview { round, script: key, masked }));
+        }
+        shown
     }
 
     /// What `{PLACEHOLDERS}` in the page's prose are filled with: the page's values, then the project's, then the
@@ -1013,12 +1126,35 @@ impl Pages {
         }
     }
 
-    /// A segment's parts, split once for its text.
+    /// A segment's parts, split once for its text (found without copying it).
     fn parts(&mut self, text: &str) -> std::rc::Rc<Vec<Part>> {
+        if let Some(found) = self.parts_of.get(text) {
+            return found.clone();
+        }
         if self.parts_of.len() > MOST_KEPT {
             self.parts_of.clear();
         }
-        self.parts_of.entry(text.to_string()).or_insert_with(|| std::rc::Rc::new(parts(text))).clone()
+        let found = std::rc::Rc::new(parts(text));
+        self.parts_of.insert(text.to_string(), found.clone());
+        found
+    }
+
+    /// How many code blocks come before each segment's, for numbering them in the page's order as `segment_of_block`
+    /// counts them; worked out each frame from the parts kept.
+    fn count_code_starts(&mut self) {
+        // (Each frame, so nothing is copied: the page is lent out while its parts are found; a heading's or a line's
+        // text holds no code)
+        let loaded = self.loaded.take();
+        let segments = loaded.as_ref().map(|l| l.now.segments.as_slice()).unwrap_or_default();
+        let mut starts = std::mem::take(&mut self.code_starts);
+        starts.clear();
+        let mut before = 0;
+        for segment in segments {
+            starts.push(before);
+            before += counts(&self.parts(segment)).0;
+        }
+        self.code_starts = starts;
+        self.loaded = loaded;
     }
 
     /// Prose with its `{PLACEHOLDERS}` filled from this frame's values, filled once for them.
@@ -1062,15 +1198,22 @@ impl Pages {
                 }
                 let Some(l) = &self.loaded else { return };
                 if files.contains(&l.file) {
-                    let (id, file) = (l.id.clone(), l.file.clone());
+                    let (id, file, sent) = (l.id.clone(), l.file.clone(), self.saves_sent);
                     self.call("get_project_file", json!({ "filePath": file }), move |result| {
-                        result.ok().map(|v| Incoming::Reread { id, text: v.as_str().unwrap_or_default().to_string() })
+                        result.ok().map(|v| Incoming::Reread { id, text: v.as_str().unwrap_or_default().to_string(), sent })
                     });
                 }
             }
-            Incoming::Reread { id, text } => {
+            // (Read before a save went out: the file as it was then, which the save has replaced since; the save's own
+            // change is read again. Taken, it put the page back to the file before the save, 2026-12-10)
+            Incoming::Reread { sent, .. } if sent != self.saves_sent => {}
+            Incoming::Reread { id, text, .. } => {
                 let Some(l) = self.loaded.as_mut().filter(|l| l.id == id && l.base != text) else { return };
+                self.saves.read(&taskproxy::services::whole_files::hash_of(text.as_bytes()));
                 let read = page_format::parse(&text);
+                // (Its front matter's values may have changed)
+                self.asked_previews.clear();
+                self.preview_round += 1;
                 if l.now == l.saved {
                     // Nothing changed here: the page is the file as it is now, scripts included
                     l.saved = read;
@@ -1090,10 +1233,18 @@ impl Pages {
                     return;
                 }
                 self.asked = None;
+                // (Its saves are sent against the file as read here: one sent without it wrote over a page a pull had
+                // changed, 2026-12-10)
+                self.saves.reset();
                 let text = match text {
-                    Ok(text) => text,
-                    // (A page added to the navigation has no file until it's saved: it opens empty, as the web one's)
+                    Ok(text) => {
+                        self.saves.read(&taskproxy::services::whole_files::hash_of(text.as_bytes()));
+                        text
+                    }
+                    // (A page added to the navigation has no file until it's saved: it opens empty, as the web one's,
+                    // and its save makes the file, refused if one was made meanwhile)
                     Err(err) if err.contains("File not found") => String::new(),
+                    // (Saved against no file: refused while it can't be read)
                     Err(err) => {
                         self.note = Some((err, "danger"));
                         String::new()
@@ -1113,6 +1264,7 @@ impl Pages {
                 }
                 let fresh = self.start_writing.take_if(|made| *made == id).is_some() && now.segments.is_empty();
                 self.loaded = Some(Loaded { id, file, base: text, saved, now, segment_saved });
+                self.refill_previews();
                 self.project = self.open_project_id();
                 // A page just made: its first segment, ready to type in
                 if fresh {
@@ -1120,14 +1272,24 @@ impl Pages {
                 }
             }
             // (Only onto the page saved, while it's the one loaded: another's saved state and draft were replaced)
-            Incoming::Saved { id, project, .. } | Incoming::ImportSaved { id, project, .. } if !self.is_loaded(&id, &project) => {}
-            Incoming::Saved { text, .. } => {
-                if let Some(l) = self.loaded.as_mut() {
-                    l.saved = page_format::parse(&text);
-                    l.now = l.saved.clone();
-                    l.segment_saved = l.now.segments.clone();
-                    l.base = text;
+            Incoming::Saved { id, project, .. } | Incoming::ImportSaved { id, project, .. } | Incoming::SaveFailed { id, project, .. } if !self.is_loaded(&id, &project) => {}
+            Incoming::Saved { text, from, hash, .. } => {
+                if let crate::save_conflict::Answered::Saved(Some((next, base, force))) = self.saves.answered(Ok(hash)) {
+                    self.send_save(next, base, force);
                 }
+                let Some(l) = self.loaded.as_mut() else { return };
+                l.saved = page_format::parse(&text);
+                l.base = text;
+                if l.now != *from {
+                    // Changed here while it was saving: those changes are kept, unsaved, on the file as it is now
+                    // (2026-12-10: the page was put back to what was sent, so what was typed meanwhile was lost)
+                    self.keep_draft();
+                    self.note = Some((String::from("Page saved. Changes made while it was saving aren't saved yet."), "warning"));
+                    self.leave = self.leave.take().filter(|l| !l.saving);
+                    return;
+                }
+                l.now = l.saved.clone();
+                l.segment_saved = l.now.segments.clone();
                 self.forget_draft();
                 self.editing.clear();
                 self.note = Some((String::from("Page saved."), "success"));
@@ -1136,28 +1298,42 @@ impl Pages {
                     self.follow = Some(leave.to);
                 }
             }
-            Incoming::SaveFailed(err) => match self.leave.as_mut().filter(|l| l.saving) {
-                Some(leave) => {
-                    leave.saving = false;
-                    leave.error = Some(err);
+            Incoming::SaveFailed { err, .. } => {
+                // (Refused as the file changed since it was read: kept, its alert by the Save button)
+                let err = match self.saves.answered(Err(err)) {
+                    crate::save_conflict::Answered::Conflict => crate::save_conflict::conflict_text(PAGE_FILE),
+                    crate::save_conflict::Answered::Failed(err) => err,
+                    crate::save_conflict::Answered::Saved(_) => return,
+                };
+                match self.leave.as_mut().filter(|l| l.saving) {
+                    Some(leave) => {
+                        leave.saving = false;
+                        leave.error = Some(err);
+                    }
+                    None if self.saves.conflict.is_some() => {}
+                    None => self.note = Some((err, "danger")),
                 }
-                None => self.note = Some((err, "danger")),
-            },
+            }
             Incoming::InputFiles { filter, files } => {
                 self.input_files.0.insert(filter, Some(files));
             }
             Incoming::Answered { key, project, result } => self.answered(key, project, result),
+            Incoming::Refused(retry, err) => self.refused(retry, err),
             Incoming::AnswerPicture { key, result } => self.answer_picture(key, result),
             Incoming::RunEnded(terminal, exit) => self.runbook_ended(&terminal, exit),
             Incoming::Stale(project, found) => {
                 self.asking_stale = false;
                 self.stale = Some((project, found));
             }
-            Incoming::Preview { script, masked } => {
-                self.previews.insert(script, masked);
+            Incoming::Preview { round, script, masked } => {
+                if round == self.preview_round {
+                    self.previews.insert(script, masked);
+                }
             }
+            Incoming::ValuesChanged => self.refill_previews(),
             Incoming::Started { id, project } => self.started = Some((id, project)),
             Incoming::StartedThere(run) => self.started_remote = Some(run),
+            Incoming::AskEnv(ask, env, deletes) => self.confirm_env.ask(ask, env, deletes),
             Incoming::Note(note, variant) => self.note = Some((note, variant)),
             Incoming::TabNotKept(key, err) => self.tab_not_kept = Some((key, err)),
             Incoming::Told { index, who, how, result } => self.told(index, &who, &how, result),
@@ -1180,9 +1356,14 @@ impl Pages {
                 }
             }
             Incoming::ApiFiles(result) => self.bar.api_files = Some(result),
-            Incoming::ImportSaved { id, project, text, name } => {
-                self.receive(Incoming::Saved { id, project, text });
-                self.note = Some((format!("Imported {name} into this page."), "success"));
+            Incoming::ImportSaved { id, project, text, name, from, hash } => {
+                let replaced = self.loaded.as_ref().is_some_and(|l| l.now == *from);
+                self.receive(Incoming::Saved { id, project, text, from, hash });
+                self.note = Some(if replaced {
+                    (format!("Imported {name} into this page."), "success")
+                } else {
+                    (format!("Imported {name} into this page's file. Changes made meanwhile aren't saved yet: Revert shows the page with it."), "warning")
+                });
             }
             Incoming::PageWritten { id, result } => self.page_written(id, result),
             Incoming::Placed { at, field, markdown } => self.placed(at, field, markdown),
@@ -1271,15 +1452,70 @@ impl Pages {
 
     /// Saves the page to its file.
     pub fn save(&mut self) {
+        let Some(save) = self.page_save() else { return };
+        self.queue_save(save);
+    }
+
+    /// The page as shown now, as a save of its file.
+    fn page_save(&self) -> Option<PageSave> {
+        let l = self.loaded.as_ref()?;
+        Some(PageSave { text: page_format::write(&l.now), from: Box::new(l.now.clone()), import: None })
+    }
+
+    /// Sends `save` now, or after the save on its way (`save_conflict::Saves`).
+    fn queue_save(&mut self, save: PageSave) {
+        if let Some((save, base, force)) = self.saves.save(save) {
+            self.send_save(save, base, force);
+        }
+    }
+
+    /// Sends a save of the page's file against the file as read (`base`), or over it (`force`).
+    fn send_save(&mut self, save: PageSave, base: String, force: bool) {
         let Some(l) = &self.loaded else { return };
-        let text = page_format::write(&l.now);
-        let (saved, id, project) = (text.clone(), l.id.clone(), self.project.clone());
-        self.call("save_page_file", json!({ "filePath": l.file, "contents": text }), move |result| {
+        self.saves_sent += 1;
+        let (id, project) = (l.id.clone(), self.project.clone());
+        let args = json!({ "filePath": l.file, "contents": save.text, "base": base, "force": force });
+        self.call("save_page_file", args, move |result| {
             Some(match result {
-                Ok(_) => Incoming::Saved { id, project, text: saved },
-                Err(err) => Incoming::SaveFailed(err),
+                Ok(hash) => {
+                    let hash = hash.as_str().unwrap_or_default().to_string();
+                    let PageSave { text, from, import } = save;
+                    match import {
+                        Some(name) => Incoming::ImportSaved { id, project, text, name, from, hash },
+                        None => Incoming::Saved { id, project, text, from, hash },
+                    }
+                }
+                Err(err) => Incoming::SaveFailed { id, project, err },
             })
         });
+    }
+
+    /// The alert of a save refused as the page's file changed since it was read, by the Save button: Reload (asked
+    /// first: the page's changes are lost) reads the file again; Save Anyway writes the page as it is now over it (an
+    /// import refused: the page with the file imported).
+    fn conflict_ui(&mut self, ui: &mut Ui) {
+        match self.saves.ui(ui, PAGE_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => self.reload(),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                let anyway = match self.saves.conflict.as_ref().is_some_and(|c| c.import.is_some()) {
+                    true => self.saves.save_anyway(),
+                    false => self.page_save().and_then(|save| self.saves.save_anyway_with(save)),
+                };
+                if let Some((save, base, force)) = anyway {
+                    self.send_save(save, base, force);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Reads the page's file again, its changes here dropped (Reload, asked first).
+    fn reload(&mut self) {
+        let Some(id) = self.loaded_id() else { return };
+        self.forget_draft();
+        self.loaded = None;
+        self.editing.clear();
+        self.open(&id);
     }
 
     /// Puts the whole page back as its file has it.
@@ -1366,6 +1602,7 @@ impl Pages {
             SegmentOp::Delete(at) => self.delete_segment(at),
             SegmentOp::MoveUp(at) if at > 0 && at < count => self.move_segment(at, at - 1),
             SegmentOp::MoveDown(at) if at + 1 < count => self.move_segment(at, at + 1),
+            SegmentOp::Move(from, to) => self.move_segment(from, to),
             SegmentOp::AddAbove(at) => self.insert_segment(at, String::new(), String::new(), true),
             SegmentOp::AddBelow(at) => self.insert_segment(at + 1, String::new(), String::new(), true),
             SegmentOp::Duplicate(at) if at < count => {
@@ -1477,7 +1714,7 @@ impl Pages {
     }
 
     /// Runs a page's script, with its values filled in by the services.
-    fn run(&mut self, script: &str, before: &str, index: usize) {
+    fn run(&mut self, script: &str, language: ScriptLanguage, before: &str, index: usize) {
         // Page scripts come from the repository, so a project not trusted yet is asked about first (on another
         // computer, it trusts its own copy)
         let open = taskproxy::shell_view::open_project(&self.app).filter(|_| self.run_on.target().is_none());
@@ -1485,10 +1722,11 @@ impl Pages {
         if let Some(open) = &open
             && !trusted.as_array().is_some_and(|t| t.iter().any(|p| p.as_str() == Some(open.path.as_str())))
         {
-            self.ask_trust = Some((script.to_string(), before.to_string(), index));
+            self.ask_trust = Some((script.to_string(), language, before.to_string(), index));
             return;
         }
-        self.start_run(script, before, index, None, false);
+        let on = self.run_on.target();
+        self.start_run(script, language, before, index, None, false, on);
     }
 
     /// The open project's active environment when it's protected (running there asks first).
@@ -1496,15 +1734,17 @@ impl Pages {
         taskproxy::shell_view::protected_environment(&self.app)
     }
 
-    /// Runs a page script; with `trust`, the project at that path trusted first (before the run, which Rust checks).
-    fn start_run(&mut self, script: &str, before: &str, index: usize, trust: Option<String>, confirmed: bool) {
-        // In a protected environment, asked first (another computer asks its own)
+    /// Runs a page script, here or on the other computer `on`; with `trust`, the project at that path trusted first
+    /// (before the run, which Rust checks).
+    #[allow(clippy::too_many_arguments)]
+    fn start_run(&mut self, script: &str, language: ScriptLanguage, before: &str, index: usize, trust: Option<String>, confirmed: bool, on: Option<crate::run_on::Match>) {
+        // In a protected environment, asked first (another computer's own is asked once it refuses)
         if !confirmed
-            && self.run_on.target().is_none()
+            && on.is_none()
             && let Some(env) = self.protected_now()
         {
             let deletes = crate::protect::deletes_data(script);
-            self.confirm_env.ask(EnvAsk::Script { script: script.to_string(), before: before.to_string(), index, trust }, env, deletes);
+            self.confirm_env.ask(EnvAsk::Script { script: script.to_string(), language, before: before.to_string(), index, trust, on }, env, deletes);
             return;
         }
         let project = taskproxy::shell_view::open_project(&self.app).map(|p| p.name).unwrap_or_else(|| String::from("Project"));
@@ -1512,15 +1752,21 @@ impl Pages {
         let last = if before.is_empty() { format!("#{index}") } else { before.to_string() };
         let name = run_name(&project, &page, &last);
         self.runbook_ran(index, &name);
-        let args = json!({ "terminalId": name, "script": script, "pageValues": self.page_values(script), "confirmed": confirmed });
+        let args = json!({ "terminalId": name, "script": script, "pageValues": self.page_values(script, language), "language": language.arg(), "confirmed": confirmed });
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        // On another computer that has the project open too, the block saved on its page runs there
-        if let Some(target) = self.run_on.target() {
+        // On another computer that has the project open too, the block saved on its page runs there. That computer
+        // refuses one in a protected environment of its own until it's confirmed, so it's asked here, naming it and
+        // the computer, and sent again confirmed after Yes (2026-12-10: refused there, it could never be confirmed)
+        if let Some(target) = on {
+            let ask = EnvAsk::Script { script: script.to_string(), language, before: before.to_string(), index, trust, on: Some(target.clone()) };
             let script = script.to_string();
             taskproxy::app::spawn(async move {
-                let item = match crate::run_on::run_page_script(&app, &target, &name, &script, args["pageValues"].clone()).await {
+                let item = match crate::run_on::run_page_script(&app, &target, &name, &script, language, args["pageValues"].clone(), confirmed).await {
                     Ok(run) => Incoming::StartedThere(run),
-                    Err(err) => Incoming::Note(err, "warning"),
+                    Err(err) => match crate::run_on::refused_there(&err, &target).filter(|_| !confirmed) {
+                        Some(env) => Incoming::AskEnv(ask, env, crate::protect::deletes_data(&script)),
+                        None => Incoming::Note(err, "warning"),
+                    },
                 };
                 if let Ok(mut inbox) = inbox.lock() {
                     inbox.push(item);
@@ -1560,9 +1806,43 @@ impl Pages {
         });
     }
 
+    /// A block's query or request refused as the project isn't trusted: asked to trust it, to do it again once it is;
+    /// any other refusal is the block's answer.
+    pub(crate) fn refused(&mut self, retry: PageRetry, err: String) {
+        match &retry {
+            PageRetry::Query { key, .. } => {
+                let shown = self.queries.shown.entry(key.clone()).or_default();
+                shown.busy = false;
+            }
+            PageRetry::Tables(connection) => {
+                self.queries.tables.remove(connection);
+            }
+            PageRetry::Request { key, .. } => {
+                self.requests.sent.remove(key);
+            }
+        }
+        if !self.block_trust.ask_if_refused(&self.app, &err, retry) {
+            self.note = Some((err, "danger"));
+        }
+    }
+
+    /// The question asked when a block's query or request was refused, and what it does again once trusted.
+    fn block_trust_ui(&mut self, ui: &mut Ui) {
+        for (retry, err) in self.queries.take_refused() {
+            self.refused(retry, err);
+        }
+        let wake = self.wake.clone();
+        match self.block_trust.ui(ui, &self.app, &wake) {
+            Some(PageRetry::Query { key, code, changes }) => self.run_query(&key, &code, changes, false),
+            Some(PageRetry::Tables(connection)) => self.ask_tables(&connection),
+            Some(PageRetry::Request { code, key, confirmed }) => self.send_request(&code, &key, confirmed),
+            None => {}
+        }
+    }
+
     /// The question before running a script from a project not trusted yet, as the web page's.
     fn trust_ui(&mut self, ui: &mut Ui) {
-        let Some((script, before, index)) = self.ask_trust.clone() else { return };
+        let Some((script, language, before, index)) = self.ask_trust.clone() else { return };
         let path = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
         let mut open = true;
         let mut run = false;
@@ -1585,7 +1865,8 @@ impl Pages {
         }
         if run {
             self.ask_trust = None;
-            self.start_run(&script, &before, index, Some(path), false);
+            let on = self.run_on.target();
+            self.start_run(&script, language, &before, index, Some(path), false, on);
         }
     }
 
@@ -1646,7 +1927,7 @@ impl Pages {
             Some((EnvAsk::Request { .. }, _)) => "send this request",
         };
         match self.confirm_env.ui(ui, what) {
-            Some(EnvAsk::Script { script, before, index, trust }) => self.start_run(&script, &before, index, trust, true),
+            Some(EnvAsk::Script { script, language, before, index, trust, on }) => self.start_run(&script, language, &before, index, trust, true, on),
             Some(EnvAsk::Request { code, key }) => self.send_request(&code, &key, true),
             None => {}
         }
@@ -1695,12 +1976,15 @@ impl Pages {
                 self.note = Some((String::from("This page has no changes to save."), "info"));
             }
         }
-        let page_rect = ui.max_rect();
+        // (What's seen of the page: in the shell's page scroll area its room goes on far past the pane)
+        let page_rect = ui.max_rect().intersect(&ui.clip_rect());
         // The page's top bar: Add and the page's tools at the left, Revert and Save at the right, as the web page's
         self.page_bar_ui(ui, true);
+        self.conflict_ui(ui);
         self.stale_ui(ui);
         self.bar_dialogs_ui(ui);
         self.trust_ui(ui);
+        self.block_trust_ui(ui);
         self.env_ui(ui);
         self.block_actions.ui(ui);
         if let Some(note) = self.block_actions.note.take() {
@@ -1734,9 +2018,10 @@ impl Pages {
             self.title_ui(ui);
         }
         self.read_values();
+        self.count_code_starts();
         self.measured_now = 0;
         let screen = std::cell::RefCell::new(&mut *self);
-        ui.scroll_area("page", f32::INFINITY, |ui| {
+        crate::layout::page_scroll_area(ui, "page", |ui| {
             let count = screen.borrow().loaded.as_ref().map_or(0, |l| l.now.segments.len());
             for at in 0..count {
                 ui.push_id(("segment", at), |ui| screen.borrow_mut().segment_ui(ui, at));
@@ -1765,6 +2050,9 @@ impl Pages {
         // (Taken out once every segment is drawn: the list can't change while it's drawn)
         if let Some(op) = self.op.take() {
             self.apply(op);
+        }
+        if let Some(at) = self.focus_after.take() {
+            self.focus_segment = Some(at);
         }
     }
 
@@ -1960,7 +2248,12 @@ impl Pages {
             let (_, text) = kind_of(&segment);
             b.access(&r, Role::Group, &text);
             b.reserve(rect);
+        } else if editing && !matches!(kind_of(&segment).0, 1..=7) {
+            // A markdown segment's editor shows its own preview (its split, Both, Markdown or Preview): the editor
+            // takes the width, with what Find marks drawn in that preview
+            first_found = crate::webui_md::with_found(found.as_ref(), || self.editor_ui(&mut b, at)).1;
         } else if editing {
+            // (A heading or a line has no preview in its editor: it shows itself beside it)
             let half = (body.width() - 8.0) / 2.0;
             let edit_rect = Rect::from_min_max(body.min, vec2(body.min.x + half, body.max.y));
             let mut e = b.child_ui(edit_rect, Direction::Vertical);
@@ -2035,12 +2328,13 @@ impl Pages {
             ghost_ui(ui, &segment);
         }
         if r.has_focus {
+            // (Queued, with its focus to follow it: the list can't change while it's drawn)
             if at > 0 && ui.action("list.moveUp") {
-                self.move_segment(at, at - 1);
-                self.focus_segment = Some(at - 1);
+                self.op = Some(SegmentOp::MoveUp(at));
+                self.focus_after = Some(at - 1);
             } else if at + 1 < self.loaded.as_ref().map_or(0, |l| l.now.segments.len()) && ui.action("list.moveDown") {
-                self.move_segment(at, at + 1);
-                self.focus_segment = Some(at + 1);
+                self.op = Some(SegmentOp::MoveDown(at));
+                self.focus_after = Some(at + 1);
             }
         }
         // Over another segment: a dashed line across the page where the one dragged would land, before it (its top
@@ -2057,7 +2351,7 @@ impl Pages {
                 let y = if before { whole.min.y - 3.0 } else { whole.max.y + 3.0 };
                 ui.paint_dashed_stroke(Rect::from_min_max(vec2(whole.min.x, y - 1.0), vec2(whole.max.x, y + 1.0)), color, 0.0, 1.0);
                 if ui.drop_target_unmarked::<MovingSegment>(whole).is_some() {
-                    self.move_segment(from, to);
+                    self.op = Some(SegmentOp::Move(from, to));
                 }
             }
         }
@@ -2141,7 +2435,7 @@ impl Pages {
                 let app = self.app.clone();
                 let edit = crate::layout::markdown_editor_with(ui, &app, ("segment", at), &mut text, crate::layout::MarkdownEditor::new("Segment content", rows), |ui, shown| {
                     let found = self.parts(shown);
-                    let (mut index, mut tab_sets) = (0, 0);
+                    let (mut index, mut tab_sets) = (self.code_starts.get(at).copied().unwrap_or_default(), 0);
                     ui.segment(12.0, |ui| self.parts_ui(ui, &found, &page_key, &mut index, &mut tab_sets));
                 });
                 edited |= edit.changed;
@@ -2170,7 +2464,7 @@ impl Pages {
         self.ai_ui(ui, at);
     }
 
-    /// The segment shown: its markdown, a heading or a line, and its code blocks with Copy (and Run, for PowerShell).
+    /// The segment shown: its markdown, a heading or a line, and its code blocks with Copy (and Run, for a script block).
     fn shown_ui(&mut self, ui: &mut Ui, at: usize) {
         #[cfg(test)]
         SEGMENTS_DRAWN.with(|n| n.set(n.get() + 1));
@@ -2194,12 +2488,16 @@ impl Pages {
             ui.weak("Empty segment.");
             return;
         }
-        let mut index = 0;
+        // (Code blocks are numbered in the page's order, from the segments before it: numbered from 1 in each segment,
+        // two segments' request blocks shared one answer and a runbook's run marked another step, 2026-12-10)
+        let mut index = self.code_starts.get(at).copied().unwrap_or_default();
         let page_key = format!("page:{}#{at}", l.id);
         let found = self.parts(&text);
         // (In the theme's segment look, see-through, Web UI's 1.5 × padding inside, as the web page's segments)
         let mut tab_sets = 0;
+        self.shown_segment = Some(at);
         ui.segment(12.0, |ui| self.parts_ui(ui, &found, &page_key, &mut index, &mut tab_sets));
+        self.shown_segment = None;
     }
 
     /// A segment's parts drawn in order, `index` numbering its code blocks and `tab_sets` its tabs.
@@ -2213,10 +2511,10 @@ impl Pages {
                         self.link(&url);
                     }
                 }
-                Part::Code { language, code, before, .. } => {
+                Part::Code { language, code, before, title } => {
                     *index += 1;
                     let at = *index;
-                    ui.push_id(("code", at), |ui| self.code_ui(ui, language, code, before, at));
+                    ui.push_id(("code", at), |ui| self.code_ui(ui, language, title, code, before, at));
                 }
                 Part::Media(media) => ui.push_id(("media", &media.path), |ui| self.media.ui(ui, media)),
                 Part::Gallery(items) => ui.push_id(("gallery", &items[0].path), |ui| self.media.gallery_ui(ui, items)),
@@ -2325,9 +2623,36 @@ impl Pages {
         });
     }
 
+    /// A website from a page's block, `height` tall (the window's share for `vh`) and as wide as its place, with `text`
+    /// (the block's own, markdown) above it saying what it is. Until the project shows what's on the web, the text
+    /// and the address show with Load Website in its place: loading it tells the site this computer's address, and
+    /// its scripts could reach this computer's own servers and the network's.
+    fn website_ui(&mut self, ui: &mut Ui, url: &str, height: crate::site_view::Height, text: &str, index: usize) {
+        let page = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
+        let text = text.trim();
+        if !text.is_empty() {
+            let filled = self.filled(text);
+            if let Some(link) = crate::webui_md::prose_ui(ui, &format!("{page}#{index}#web"), &filled, crate::webui_md::Reading::WEB) {
+                self.link(&link);
+            }
+        }
+        if !self.media.web_allowed() {
+            ui.weak(url);
+            let r = crate::widgets::button(ui, "Load Website", "secondary");
+            ui.tooltip(&r, "Show this project's websites, pictures and videos from the web. Loading one tells its server this computer's address.");
+            if r.clicked() {
+                self.media.allow_web(true);
+            }
+            return;
+        }
+        let window = ui.ctx().window_rect().map_or(800.0, |r| r.height());
+        let data = crate::site_view::data_name(&self.app);
+        self.sites.ui(ui, &format!("{page}#{index}#{url}"), url, height.points(window), &data);
+    }
+
     /// A code block, as the web page draws one: a bar with Copy (and Run for PowerShell) and its language, over the
     /// code, highlighted. A PowerShell block shows its values filled in and masked, as they'll run.
-    fn code_ui(&mut self, ui: &mut Ui, language: &str, code: &str, before: &str, index: usize) {
+    fn code_ui(&mut self, ui: &mut Ui, language: &str, title: &str, code: &str, before: &str, index: usize) {
         // An HTTP request, sent from this computer
         if language == "taskproxy-request" {
             self.request_ui(ui, code, before, index);
@@ -2356,44 +2681,46 @@ impl Pages {
             }
             return;
         }
-        // A website, in the isolated web view
+        // A website, in the isolated web view: ```` ```web:https://example.com:80vh ````, its text saying what it is
+        if language == WEB_BLOCK {
+            match crate::site_view::web_block(title) {
+                Some((url, height)) => self.website_ui(ui, &url, height, code, index),
+                None => {
+                    ui.weak("A web block needs a web address after web:, such as web:https://example.com:80vh.");
+                }
+            }
+            return;
+        }
+        // The same, from its settings (`url:`, `height:`)
         if language == "taskproxy-website" {
             let settings = crate::site_view::block_settings(code);
             let url = settings.get("url").cloned().unwrap_or_default();
-            let height = settings.get("height").and_then(|h| h.trim_end_matches("px").parse::<f32>().ok()).unwrap_or(480.0).clamp(160.0, 2000.0);
-            let page = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
-            if crate::site_view::allowed(&url) && !self.media.web_allowed() {
-                // (Not until the project shows what's on the web: loading it tells the site this computer's address,
-                // and its scripts could reach this computer's own servers and the network's)
-                ui.weak(&url);
-                let r = crate::widgets::button(ui, "Load Website", "secondary");
-                ui.tooltip(&r, "Show this project's websites, pictures and videos from the web. Loading one tells its server this computer's address.");
-                if r.clicked() {
-                    self.media.allow_web(true);
-                }
-            } else if crate::site_view::allowed(&url) {
-                let data = crate::site_view::data_name(&self.app);
-                self.sites.ui(ui, &format!("{page}#{index}#{url}"), &url, height, &data);
+            let height = settings.get("height").and_then(|h| crate::site_view::Height::parse(h, true)).unwrap_or(crate::site_view::DEFAULT_HEIGHT);
+            if crate::site_view::allowed(&url) {
+                self.website_ui(ui, &url, height, "", index);
             } else {
                 ui.weak("This website block needs a url: setting with an http or https address.");
             }
             return;
         }
+        // A PowerShell block converted to Proxy Terminal: its translation beside it (below it where there's no room)
+        if self.converting_here(index, code) {
+            crate::page_layouts::columns_ui(ui, 2, 2, &mut |ui, k| if k == 0 { self.script_ui(ui, language, code, before, index) } else { self.convert_ui(ui) });
+            return;
+        }
+        self.script_ui(ui, language, code, before, index);
+    }
+
+    /// A script block, or another code block: its bar (Copy, and for a script Run, Favorite and Trigger, and for
+    /// PowerShell its label converting it to Proxy Terminal), then its code.
+    fn script_ui(&mut self, ui: &mut Ui, language: &str, code: &str, before: &str, index: usize) {
         let theme = ui.theme().clone();
-        let runs_here = runs(language);
-        let shown = if runs_here {
-            match self.previews.get(code) {
-                Some(masked) => masked.clone(),
-                None => {
-                    if self.asked_previews.insert(code.to_string()) {
-                        let script = code.to_string();
-                        self.call("page_script_preview", json!({ "script": script, "pageValues": self.page_values(&script) }), move |result| {
-                            result.ok().and_then(|v| v.as_str().map(String::from)).map(|masked| Incoming::Preview { script, masked })
-                        });
-                    }
-                    code.to_string()
-                }
-            }
+        let script_lang = script_language(language);
+        let runs_here = script_lang.is_some();
+        let shown = if let Some(script_lang) = script_lang {
+            // (Kept by language and code: the same text fills differently in PowerShell and Proxy Terminal)
+            let key = format!("{}\n{code}", script_lang.arg());
+            self.preview_of(key, "page_script_preview", |pages| json!({ "script": code, "pageValues": pages.page_values(code, script_lang), "language": script_lang.arg() })).unwrap_or_else(|| code.to_string())
         } else {
             code.to_string()
         };
@@ -2407,7 +2734,10 @@ impl Pages {
             (false, false)
         };
         let mut wanted = None;
-        let copy = crate::code_block::bar(ui, "", language, "Copy code", |row| {
+        // (Its label converts a PowerShell block shown on the page, never one in an editor's preview)
+        let convertible = script_lang == Some(ScriptLanguage::PowerShell) && self.shown_segment.is_some();
+        let action = convertible.then_some(crate::code_block::TagAction { name: "Convert to Proxy Terminal", tip: "Convert to Proxy Terminal", enabled: true });
+        let (copy, convert) = crate::code_block::bar_with(ui, "", language, Some("Copy code"), action, |row| {
             if runs_here {
                 let named = if before.is_empty() { format!("#{index}") } else { before.to_string() };
                 run = crate::icons::button_tip(row, "play", theme.row_height, &format!("Run script: {named}"), "Run Script").clicked();
@@ -2435,12 +2765,15 @@ impl Pages {
             let shown = shown.clone();
             self.call("copy_text", json!({ "text": shown }), |result| result.err().map(|err| Incoming::Note(err, "danger")));
         }
-        if run {
-            self.run(code, before, index);
+        if let (true, Some(script_lang)) = (run, script_lang) {
+            self.run(code, script_lang, before, index);
+        }
+        if convert {
+            self.convert(index, code);
         }
         // The code, highlighted as Files highlights it
         let tokens = self.highlights.tokens(&crate::code_block::block_path(language), &shown);
-        crate::code_block::lines(ui, &shown, tokens, false);
+        crate::code_block::lines(ui, &shown, tokens);
     }
 }
 
@@ -2572,15 +2905,9 @@ mod tests {
             harness.step();
         }
         assert_eq!(crate::webui_md::MARKDOWN_READ.with(|n| n.get()) - read, first, "read once, not every frame");
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while !pages.borrow_mut().highlights.ready() {
-                harness.step();
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("highlighted");
-        harness.step();
+        // (Until the highlighting asked for has ended and been drawn, however long that takes: not on real time)
+        crate::ui::settle(&mut harness);
+        assert!(pages.borrow_mut().highlights.ready(), "highlighted");
         assert_eq!(crate::code_block::HIGHLIGHTED_HERE.with(|n| n.get()), highlighted, "nothing highlighted on the window's thread");
     }
 
@@ -2686,7 +3013,7 @@ mod tests {
         taskproxy::app::spawn_ordered(app.turns(), async move {
             let _ = tokio::task::spawn_blocking(move || held.recv()).await;
         });
-        pages.ask_trust = Some((String::from("Write-Host hi"), String::new(), 0));
+        pages.ask_trust = Some((String::from("Write-Host hi"), ScriptLanguage::PowerShell, String::new(), 0));
         let mut harness = Harness::new(move |ui| pages.trust_ui(ui));
         harness.set_size(vec2(900.0, 700.0)).step();
         harness.click(Role::Button, "Trust Project & Run").step();
@@ -2743,6 +3070,44 @@ mod tests {
         assert_eq!((started.peer.as_str(), started.project_id.as_str()), ("d1", "p-there"));
     }
 
+    /// A script run on another computer whose environment there is protected is asked about here, naming the
+    /// environment and the computer, and sent there again confirmed after Yes (2026-12-10: that computer refused it,
+    /// and it could never be confirmed from here).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_refused_in_a_protected_environment_on_another_computer_asks_here_then_runs_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let kept = sent.clone();
+        taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", move |cmd, args| {
+            if cmd != "run_page_script" {
+                return Ok(Value::Null);
+            }
+            kept.lock().unwrap().push(args.clone());
+            if args["confirmed"] == true { Ok(json!({ "id": args["terminalId"], "projectId": "p-there" })) } else { Err(format!("{}staging. Running here asks first.", taskproxy::shell_view::PROTECTED)) }
+        })
+        .unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_connect", Args::new(json!({ "desktopId": "d1" })).unwrap()).await.unwrap();
+        let pages = Rc::new(RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
+        let page = Page { title: String::from("Dev"), segments: vec![String::from("Run it:\n\n```pwsh\nWrite-Host hi\n```")], ..Page::default() };
+        pages.borrow_mut().loaded = Some(Loaded { id: String::from("p"), file: String::from("f"), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::new()] });
+        let studio = crate::run_on::Match { peer: "d1".into(), name: "Studio".into(), project_name: "App".into(), project_path: "/work/app".into(), open: true };
+        pages.borrow_mut().run_on.set_matches(vec![studio]);
+        pages.borrow_mut().run_on.chosen = 1;
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(900.0, 700.0)).step();
+        harness.click(Role::Button, "Run script: Run it:");
+        crate::ui::settle(&mut harness);
+        harness.get(Role::AlertDialog, "Use staging on Studio?");
+        assert!(pages.borrow().started_remote.is_none(), "nothing ran there yet");
+        harness.click(Role::Button, "Yes, in staging on Studio");
+        crate::ui::settle(&mut harness);
+        assert_eq!(pages.borrow().started_remote.as_ref().map(|r| r.name.as_str()), Some("Studio"));
+        let confirmed: Vec<Value> = sent.lock().unwrap().iter().map(|a| a["confirmed"].clone()).collect();
+        assert_eq!(confirmed, [json!(false), json!(true)], "refused, then sent confirmed");
+    }
+
     /// The page bar's Write with AI and a segment's each have Instructions for AI, opening the pages' own, as the web
     /// rows do (2026-12-05: the native rows had no Instructions button, and the bar no model picker).
     #[tokio::test(flavor = "multi_thread")]
@@ -2787,14 +3152,14 @@ mod tests {
         let page = Page { title: String::from("Dev"), subtitle: String::new(), fields: vec![(String::from("Port"), String::from("8080"))], segments: vec![String::from("Run it:\n\n```pwsh\nWrite-Host $Name $Port $Other\n```")] };
         pages.loaded = Some(Loaded { id: String::from("p"), file: String::from("f"), base: String::new(), saved: page.clone(), now: page, segment_saved: vec![String::new()] });
         pages.set_value("Name", "Ada");
-        assert_eq!(pages.page_values("Write-Host $Name $Port $Other"), json!({ "Name": "Ada", "Port": "8080" }));
+        assert_eq!(pages.page_values("Write-Host $Name $Port $Other", ScriptLanguage::PowerShell), json!({ "Name": "Ada", "Port": "8080" }));
         let listed = pages.variables();
         assert_eq!(listed, vec![(String::from("Port"), String::from("8080")), (String::from("Name"), String::from("Ada")), (String::from("Other"), String::new())]);
     }
 
     #[test]
     fn page_variables_are_found_and_placeholders_filled_as_the_web_page_does() {
-        assert_eq!(script_vars("Write-Host $Name $null $_ $count $Name $True"), vec!["Name", "count"]);
+        assert_eq!(script_vars("Write-Host $Name $null $_ $count $Name $True", ScriptLanguage::PowerShell), vec!["Name", "count"]);
         assert_eq!(token_of("gitPat"), "GIT_PAT");
         assert_eq!(token_of("my-var name"), "MY_VAR_NAME");
         let values = vec![(String::from("name"), json!("Ada")), (String::from("greeting"), json!("Hi {NAME}")), (String::from("name"), json!("later"))];
@@ -2848,7 +3213,8 @@ mod tests {
             Part::Code { language: String::from("pwsh"), code: String::from("npm install"), before: String::from("Install the tools"), title: String::new() },
             Part::Prose(String::from("After.")),
         ]);
-        assert!(runs("pwsh") && runs("powershell") && !runs("rust"));
+        let runs = |language: &str| script_language(language).is_some();
+        assert!(runs("pwsh") && runs("powershell") && runs("proxsh") && !runs("proxy") && !runs("prox") && !runs("rust"));
         // Web UI's titled block: its language before the colon, its title its name (it had no Run button before)
         let titled = parts("Words\n\n```pwsh:Deploy the site\nnpm run deploy\n```");
         assert!(titled.iter().any(|p| matches!(p, Part::Code { language, before, title, .. } if language == "pwsh" && before == "Deploy the site" && title == "Deploy the site")), "{titled:?}");
@@ -2873,6 +3239,26 @@ mod tests {
         assert_eq!(l.segment_saved, vec!["b", "c", "a"]);
         assert_eq!(pages.editing.iter().copied().collect::<Vec<_>>(), vec![2]);
         assert!(pages.changed());
+    }
+
+    /// A segment being edited shows one preview, its editor's own (Both, Markdown or Preview), never a second beside
+    /// it (2026-12-10: the page's older preview pane drew the segment again to the right of the editor's split); a
+    /// heading, whose editor has no preview, still shows itself beside it.
+    #[test]
+    fn a_segment_edited_shows_one_preview_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let segments = ["A paragraph only the previews draw.", "## A heading edited"];
+        let (pages, mut harness) = drawn_page(app, &segments, &segments);
+        let shown = |harness: &Harness, role: Role, label: &str| harness.tree().all(role).iter().filter(|n| n.label == label).count();
+        assert_eq!(shown(&harness, Role::Paragraph, segments[0]), 1, "shown once while read");
+        pages.borrow_mut().editing.insert(0);
+        pages.borrow_mut().editing.insert(1);
+        harness.step();
+        harness.step();
+        assert!(harness.query(Role::MultilineTextInput, "Segment content").is_some(), "{}", harness.tree().dump());
+        assert_eq!(shown(&harness, Role::Paragraph, segments[0]), 1, "one preview while edited: {}", harness.tree().dump());
+        assert!(harness.query(Role::Heading, "A heading edited").is_some(), "a heading's only preview stays: {}", harness.tree().dump());
     }
 
     /// The page drawn in a harness, from its file's segments `saved` and the segments shown now.
@@ -3082,7 +3468,8 @@ mod tests {
     }
 
     /// A segment's headings show only their text, in a theme with a heading mark too: Web UI drew a theme's mark only
-    /// beside a page's own h2, never in a segment (2026-12-05: a square showed before every segment's `##`).
+    /// beside a page's own h2, never in a segment (2026-12-05: a square showed before every segment's `##`). The page
+    /// is drawn with the app's theme, which leaves the mark out.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_segments_headings_have_no_mark_before_their_text_in_a_theme_with_one() {
         assert!(crate::look::mark_of("graphite").is_some(), "a theme with a heading mark");
@@ -3097,8 +3484,11 @@ mod tests {
         let pages = Rc::new(RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
         pages.borrow_mut().open("p1");
         let drawn = pages.clone();
+        let drawn_with = Rc::new(std::cell::Cell::new(None));
+        let seen = drawn_with.clone();
         let mut harness = Harness::new(move |ui| {
             crate::look::apply(ui, &app);
+            seen.set(Some(ui.theme().mark.is_none()));
             drawn.borrow_mut().ui(ui);
         });
         harness.set_size(vec2(900.0, 800.0));
@@ -3111,12 +3501,10 @@ mod tests {
         .await
         .unwrap();
         harness.step();
-        // (Each heading starts where the text beside it does: no mark before it)
-        let text = harness.get(Role::Paragraph, "Some words.").rect.min.x;
-        for name in ["Check", "Then"] {
-            assert!((harness.get(Role::Heading, name).rect.min.x - text).abs() < 0.01, "{name} is its text alone");
+        for name in ["Run", "Check", "Then"] {
+            harness.get(Role::Heading, name);
         }
-        assert!(harness.get(Role::Heading, "Run").rect.min.x <= text, "Run is its text alone");
+        assert_eq!(drawn_with.get(), Some(true), "the page's headings drawn with no heading mark");
     }
 
     /// Two pages (in two panes) keeping their unsaved changes at once both keep them: each builds on what the other
@@ -3198,6 +3586,55 @@ mod tests {
         assert!(written.trim_end().ends_with("New words."), "{written}");
     }
 
+    /// A page whose file changed on disk since it was read (a pull) isn't saved over: its save is refused, the page's
+    /// changes kept with Reload and Save Anyway by Save; Save Anyway writes the page as it is now, and Reload (asked
+    /// first) shows the file as it is (2026-12-10: the save was sent without the hash it was read with, so it wrote
+    /// over the pulled page).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_changed_on_disk_since_it_was_read_is_not_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let root = dir.path().join("repo");
+        let file = root.join(".taskproxy/pages/p1.md");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(&file, "---\ntitle: Dev\n---\n\nOurs\n").unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let pages = Rc::new(RefCell::new(Pages::new(app.clone(), Arc::new(|| {}))));
+        pages.borrow_mut().open("p1");
+        let drawn = pages.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 1200.0));
+        crate::ui::settle(&mut harness);
+        let edit = |text: &str| pages.borrow_mut().loaded.as_mut().unwrap().now.segments[0] = text.to_string();
+        edit("Mine");
+        // (A pull changes it, unheard)
+        let theirs = "---\ntitle: Dev\n---\n\nTheirs\n";
+        std::fs::write(&file, theirs).unwrap();
+        crate::ui::settle(&mut harness);
+        harness.click(Role::Button, "Save").step();
+        crate::ui::settle(&mut harness);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs, "the pulled page is kept");
+        assert!(pages.borrow().changed(), "the change is kept");
+        assert!(harness.query(Role::Button, "Save Anyway").is_some(), "{}", harness.tree().dump());
+        edit("Mine, then more");
+        harness.click(Role::Button, "Save Anyway").step();
+        crate::ui::settle(&mut harness);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Mine, then more"), "the page as it is now written over it");
+        assert!(!pages.borrow().changed());
+        // Reload, asked first, shows the file as it is now
+        edit("Mine again");
+        std::fs::write(&file, theirs).unwrap();
+        harness.click(Role::Button, "Save").step();
+        crate::ui::settle(&mut harness);
+        harness.click(Role::Button, "Reload").step();
+        harness.click(Role::Button, "Discard My Change").step();
+        crate::ui::settle(&mut harness);
+        assert_eq!(segments(&pages), ["Theirs"]);
+        assert!(!pages.borrow().changed());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+    }
+
     /// The page drawn for a real project (`root`), its page `p1` with `saved` and `now`.
     async fn page_in_project(saved: &[&str], now: &[&str]) -> (tempfile::TempDir, std::path::PathBuf, AppCtx, Rc<RefCell<Pages>>, Harness<'static>) {
         let dir = tempfile::tempdir().unwrap();
@@ -3219,6 +3656,7 @@ mod tests {
         })
         .await
         .expect("done in time");
+        crate::ui::settled(harness).await;
     }
 
     /// A script block's Favorite button saves it as one of this computer's favorites from a dialog (named after the
@@ -3295,11 +3733,68 @@ mod tests {
             harness.step();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        crate::ui::settled(harness).await;
     }
 
     /// Whether the block's trigger dialog shows `title` (its triggers read and the dialog opened).
     fn harness_has(pages: &Rc<RefCell<Pages>>, title: &str) -> bool {
         pages.borrow().block_actions.trigger_title().as_deref() == Some(title)
+    }
+
+    /// A ` ```proxsh ` block gets Run, Favorite and Trigger as a PowerShell block does, and Run runs it with Proxy
+    /// Terminal from a `.proxsh` file, filled with the page's values at its `let`s; a block under its old name
+    /// (` ```proxy `) gets none of them. Its favorite and its trigger are made for its place among the page's scripts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxsh_block_gets_run_favorite_and_trigger_and_runs_with_proxy_terminal() {
+        let segment = "Greet them:\n\n```proxsh\nlet who = 'world'\necho \"hi $who\"\n```\n\nLike this:\n\n```proxy\nrm -r ~\n```";
+        let (_dir, root, app, pages, mut harness) = page_in_project(&[segment], &[segment]).await;
+        std::fs::write(root.join(".taskproxy/pages/p.md"), format!("---\ntitle: \"Dev\"\nwho: \"team\"\n---\n\nFirst:\n\n```pwsh\nWrite-Host first\n```\n\n<!-- segment -->\n\n{segment}\n")).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        let played = taskproxy::os::play(&app);
+        played.pwsh(|_| 0);
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let kept = ran.clone();
+        played.program(taskproxy::os::played::OWN_PROGRAM, move |call| {
+            let file = call.arg_after("-File").map(String::from).unwrap_or_default();
+            kept.lock().unwrap().push((file.clone(), std::fs::read_to_string(&file).unwrap_or_default()));
+            0
+        });
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "trust_project", Args::new(json!({ "path": path, "screen": "test" })).unwrap()).await.unwrap();
+        pages.borrow_mut().set_value("who", "team");
+        harness.step();
+        for button in ["Run script: Greet them:", "Favorite script: Greet them:", "Trigger for script: Greet them:"] {
+            assert!(harness.query(Role::Button, button).is_some(), "{button}: {}", harness.tree().dump());
+        }
+        for button in ["Run script: Like this:", "Favorite script: Like this:", "Trigger for script: Like this:"] {
+            assert!(harness.query(Role::Button, button).is_none(), "an example has no {button}");
+        }
+        // Run: Proxy Terminal, from a .proxsh file, filled, never PowerShell
+        crate::ui::settle(&mut harness);
+        harness.click(Role::Button, "Run script: Greet them:").step();
+        wait(&mut harness, "the block ran", || !ran.lock().unwrap().is_empty()).await;
+        let (file, script) = ran.lock().unwrap()[0].clone();
+        assert!(file.ends_with(".proxsh"), "{file}");
+        assert_eq!(script, "let who = 'team'\necho \"hi $who\"");
+        assert!(played.calls_of("pwsh").iter().all(|call| call.arg_after("-File").is_none()), "PowerShell never ran it");
+        // Favorite: the page's second script
+        harness.click(Role::Button, "Favorite script: Greet them:").step();
+        wait(&mut harness, "the favorite's dialog", || pages.borrow().block_actions.open()).await;
+        harness.step();
+        harness.click(Role::Button, "Add to Favorites").step();
+        wait(&mut harness, "the favorite saved", || !block_actions::favorites_now(&app).is_empty()).await;
+        let source = block_actions::favorites_now(&app)[0]["source"].clone();
+        assert_eq!((source["page"].as_str(), source["index"].as_u64(), source["count"].as_u64()), (Some("p"), Some(1), Some(2)));
+        // Trigger: the same block
+        harness.click(Role::Button, "Trigger for script: Greet them:").step();
+        wait(&mut harness, "the trigger's dialog", || harness_has(&pages, "Add Trigger")).await;
+        harness.step();
+        harness.click(Role::CheckBox, "When the project opens").step();
+        harness.click(Role::Button, "Save Trigger").step();
+        let file = root.join(taskproxy::services::triggers::TRIGGERS_FILE);
+        wait(&mut harness, "the trigger saved", || file.is_file()).await;
+        let saved: taskproxy::services::triggers::Triggers = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let block = saved.triggers[0].page.clone().expect("a page's script");
+        assert_eq!((block.page.as_str(), block.index, block.text.as_str()), ("p", 1, "let who = 'world'\necho \"hi $who\"\n"));
     }
 
     /// Ctrl+S (Cmd+S on macOS) saves a page with changes, as Save does, and says so when there's nothing to save.
@@ -3506,7 +4001,7 @@ mod tests {
         let mut pages = pages.borrow_mut();
         assert_eq!(pages.values.get("Episode").map(String::as_str), Some("12"));
         assert_eq!(pages.values.get("Stage").map(String::as_str), Some("prod"));
-        assert_eq!(pages.page_values("Write-Host $Episode $Stage"), json!({ "Episode": "12", "Stage": "prod" }));
+        assert_eq!(pages.page_values("Write-Host $Episode $Stage", ScriptLanguage::PowerShell), json!({ "Episode": "12", "Stage": "prod" }));
         let listed: Vec<String> = pages.variables().into_iter().map(|(name, _)| name).collect();
         assert!(listed.contains(&String::from("Episode")) && listed.contains(&String::from("Stage")), "{listed:?}");
     }
@@ -3524,6 +4019,35 @@ mod tests {
         until(&mut harness, || taskproxy::services::web_media::allowed(&app)).await;
         until(&mut harness, || !pages.borrow_mut().sites.take().0.is_empty()).await;
         assert!(harness.query(Role::Button, "Load Website").is_none());
+    }
+
+    /// A `web:` block shows its text, saying what the site is, with Load Website and no web view until the project
+    /// shows the web; then the web view is asked for at the block's address, its height after the address's port.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_web_block_shows_its_text_and_loads_its_address_once_the_project_shows_the_web() {
+        let segment = "```web:http://localhost:3000/admin:50vh\nThe team's admin dashboard.\n```";
+        let (_dir, _root, app, pages, mut harness) = page_in_project(&[segment], &[segment]).await;
+        harness.step();
+        harness.get(Role::Button, "Load Website");
+        assert!(harness.tree().dump().contains("The team's admin dashboard."), "{}", harness.tree().dump());
+        assert!(pages.borrow_mut().sites.take().0.is_empty(), "no web view before it's allowed");
+        harness.click(Role::Button, "Load Website").step();
+        until(&mut harness, || taskproxy::services::web_media::allowed(&app)).await;
+        until(&mut harness, || !pages.borrow().sites.requests.is_empty()).await;
+        let asked = pages.borrow_mut().sites.take().0;
+        assert_eq!(asked[0].content, crate::site_view::Content::Url(String::from("http://localhost:3000/admin")));
+        assert!(harness.tree().dump().contains("The team's admin dashboard."), "its text stays with it");
+        harness.get(Role::Button, "Reset");
+    }
+
+    /// A `web:` block with no address says what it needs, and asks for no web view.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_web_block_without_an_address_says_what_it_needs() {
+        let segment = "```web\nNothing here.\n```";
+        let (_dir, _root, _app, pages, mut harness) = page_in_project(&[segment], &[segment]).await;
+        harness.step();
+        harness.get(Role::Label, "A web block needs a web address after web:, such as web:https://example.com:80vh.");
+        assert!(pages.borrow_mut().sites.take().0.is_empty());
     }
 
     /// A request block is sent from this computer, filled with the page's values, in a trusted project; its answer
@@ -3829,6 +4353,33 @@ mod tests {
         assert!(ok.is_ok(), "{what}: {}", harness.tree().dump());
     }
 
+    /// In a project not trusted yet, a query block's Run and a request block's Send ask to trust it, in a dialog whose
+    /// Trust Project trusts it and does what was asked (2026-12-12: the block only said it wasn't trusted).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_untrusted_projects_query_and_request_blocks_ask_to_trust_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let untrust = json!({ "patch": { "set": { "app-trusted-projects": [] } }, "screen": "test" });
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(untrust).unwrap()).await.unwrap();
+        assert!(!taskproxy::shell_view::open_project_trusted(&app));
+        let played = taskproxy::os::play(&app);
+        played.reply("https://api.example.com/health", taskproxy::os::HttpReply { status: 200, headers: Vec::new(), body: b"ok".to_vec() });
+        let segment = "```taskproxy-query:Orders\nSELECT id FROM orders\n```\n```taskproxy-request:Health\nGET https://api.example.com/health\n```";
+        let (pages, mut harness) = drawn_page(app.clone(), &[segment], &[segment]);
+        harness.click(Role::Button, "Run query: Orders").steps(2);
+        step_until(&mut harness, &pages, "asked to trust", |h, _| h.query(Role::Button, "Trust Project").is_some()).await;
+        harness.click(Role::Button, "Cancel").steps(2);
+        step_until(&mut harness, &pages, "cancelled", |h, _| h.query(Role::Button, "Trust Project").is_none()).await;
+        assert!(!taskproxy::shell_view::open_project_trusted(&app), "cancelled: not trusted");
+        harness.click(Role::Button, "Send request: Health").steps(2);
+        step_until(&mut harness, &pages, "asked again", |h, _| h.query(Role::Button, "Trust Project").is_some()).await;
+        harness.click(Role::Button, "Trust Project").steps(2);
+        step_until(&mut harness, &pages, "sent once trusted", |h, _| h.tree().dump().contains("200 OK")).await;
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
+        harness.click(Role::Button, "Run query: Orders").steps(2);
+        step_until(&mut harness, &pages, "ran", |h, _| h.query(Role::ColumnHeader, "id").is_some()).await;
+    }
+
     /// A query block runs on its connection with the page's value as a parameter, its rows shown in a table that
     /// sorts by a column, and the connection's tables listed beside it.
     #[tokio::test(flavor = "multi_thread")]
@@ -4075,12 +4626,96 @@ mod tests {
         let mut pages = Pages::new(app, Arc::new(|| {}));
         pages.show_for_test(vec![String::from("Here")], vec![String::from("Here, edited")]);
         let elsewhere = String::from("Elsewhere\n");
-        pages.receive(Incoming::ImportSaved { id: String::from("other"), project: None, text: elsewhere.clone(), name: String::from("notes.md") });
-        pages.receive(Incoming::Saved { id: String::from("other"), project: None, text: elsewhere });
+        let from = Box::new(pages_now(&pages));
+        pages.receive(Incoming::ImportSaved { id: String::from("other"), project: None, text: elsewhere.clone(), name: String::from("notes.md"), from: from.clone(), hash: String::new() });
+        pages.receive(Incoming::Saved { id: String::from("other"), project: None, text: elsewhere, from: from.clone(), hash: String::new() });
         let l = pages.loaded.as_ref().unwrap();
         assert_eq!(l.now.segments, ["Here, edited"], "the page shown kept");
         assert!(pages.note.is_none());
-        pages.receive(Incoming::ImportSaved { id: String::from("p"), project: None, text: String::from("Imported\n"), name: String::from("notes.md") });
+        pages.receive(Incoming::ImportSaved { id: String::from("p"), project: None, text: String::from("Imported\n"), name: String::from("notes.md"), from, hash: String::new() });
         assert_eq!(pages.loaded.as_ref().unwrap().now.segments, ["Imported"], "its own lands");
+    }
+
+    fn pages_now(pages: &Pages) -> Page {
+        pages.loaded.as_ref().map(|l| l.now.clone()).unwrap_or_default()
+    }
+
+    /// What's typed while a save is on its way is kept, unsaved, once the save lands; with nothing typed meanwhile
+    /// the page is the file saved (2026-12-10: the save's answer put the page back to what was sent, so text typed
+    /// while it was saving was lost).
+    #[test]
+    fn changes_made_while_a_page_saves_are_kept_once_the_save_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut pages = Pages::new(app, Arc::new(|| {}));
+        pages.show_for_test(vec![String::from("Old")], vec![String::from("Sent")]);
+        let sent = pages_now(&pages);
+        let text = page_format::write(&sent);
+        pages.loaded.as_mut().unwrap().now.segments[0] = String::from("Typed meanwhile");
+        pages.receive(Incoming::Saved { id: String::from("p"), project: pages.project.clone(), text: text.clone(), from: Box::new(sent.clone()), hash: String::new() });
+        let l = pages.loaded.as_ref().unwrap();
+        assert_eq!(l.now.segments, ["Typed meanwhile"], "what was typed is kept");
+        assert_eq!(l.saved.segments, ["Sent"], "the file as saved");
+        assert!(pages.changed());
+        // Nothing typed meanwhile: the page is as saved
+        let sent = pages_now(&pages);
+        let text = page_format::write(&sent);
+        pages.receive(Incoming::Saved { id: String::from("p"), project: pages.project.clone(), text, from: Box::new(sent), hash: String::new() });
+        assert!(!pages.changed());
+        assert_eq!(pages.loaded.as_ref().unwrap().now.segments, ["Typed meanwhile"]);
+    }
+
+    /// A segment moved by Alt+Down on its pencil moves once the frame has drawn every segment, so that frame draws
+    /// each segment once and the next has it moved, its pencil keeping focus (2026-12-10: it moved while the list was
+    /// drawn, so the frame drew it twice and the segment after it not at all).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_segment_moved_by_its_keys_moves_once_the_list_is_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let (pages, mut harness) = drawn_page(app, &["First one.", "Second one.", "Third one."], &["First one.", "Second one.", "Third one."]);
+        harness.focus(Role::Button, "Edit segment").step();
+        let alt = fabric_ui::Modifiers { alt: true, ..Default::default() };
+        harness.run(fabric_ui::UiInput { events: vec![fabric_ui::InputEvent::Key(fabric_ui::Key::Down)], modifiers: alt, ..Default::default() });
+        for text in ["First one.", "Second one.", "Third one."] {
+            let drawn = harness.all(Role::Paragraph).into_iter().filter(|p| p.label == text).count();
+            assert_eq!(drawn, 1, "{text} drawn once in the frame it moved");
+        }
+        assert_eq!(segments(&pages), vec!["Second one.", "First one.", "Third one."]);
+        harness.step();
+        harness.step();
+        let edits: Vec<_> = harness.all(Role::Button).into_iter().filter(|b| b.label == "Edit segment").collect();
+        assert_eq!(harness.focused().map(|f| f.rect), Some(edits[1].rect), "its pencil keeps focus where it is now");
+    }
+
+    /// Code blocks are numbered in the page's order, so each segment's request block has an answer of its own and a
+    /// runbook's run marks the step whose block ran (2026-12-10: numbered from 1 in each segment, the first request
+    /// block of every segment shared one answer).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_blocks_are_numbered_in_the_pages_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let first = "```taskproxy-request:First\nGET https://api.example.com/one\n```";
+        let second = "## Then\n\n```taskproxy-request:Second\nGET https://api.example.com/two\n```";
+        let (pages, _harness) = drawn_page(app, &[first, second], &[first, second]);
+        let looked = pages.borrow().requests.looked.clone();
+        assert!(looked.contains("p#1") && looked.contains("p#2"), "each block its own key: {looked:?}");
+        assert_eq!(pages.borrow_mut().segment_of_block(2), Some(1), "the second block is the second segment's");
+    }
+
+    /// The file read again after a change on disk, but read before a save went out, is the file as it was before that
+    /// save, and isn't taken (2026-12-10: it landed after the save and put the page back to the older file).
+    #[test]
+    fn a_read_of_the_file_from_before_a_save_is_not_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut pages = Pages::new(app, Arc::new(|| {}));
+        pages.show_for_test(vec![String::from("Saved")], vec![String::from("Saved")]);
+        let asked_before = pages.saves_sent;
+        pages.save();
+        pages.receive(Incoming::Reread { id: String::from("p"), text: String::from("Older on disk\n"), sent: asked_before });
+        assert_eq!(pages.loaded.as_ref().unwrap().now.segments, ["Saved"], "the older file isn't shown");
+        let now = pages.saves_sent;
+        pages.receive(Incoming::Reread { id: String::from("p"), text: String::from("Newer on disk\n"), sent: now });
+        assert_eq!(pages.loaded.as_ref().unwrap().now.segments, ["Newer on disk"], "a read since is taken");
     }
 }

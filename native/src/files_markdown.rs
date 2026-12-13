@@ -138,6 +138,12 @@ fn part_ui(ui: &mut Ui, key: &str, part: &crate::pages::Part, reading: Reading) 
             ui.weak(&what);
             None
         }
+        // (A website shows in the page, in the isolated web view, which Files' preview doesn't make)
+        crate::pages::Part::Code { language, title, .. } if language == crate::pages::WEB_BLOCK => {
+            let url = crate::site_view::web_block(title).map(|(url, _)| url).unwrap_or_else(|| title.clone());
+            ui.weak(&format!("A website, shown in the page: {url}"));
+            None
+        }
         crate::pages::Part::Code { language, code, title, .. } => {
             webui_md::code_ui(ui, language, title, code);
             None
@@ -184,8 +190,8 @@ impl Files {
     /// A markdown file drawn from its text as it is in the editor (`preview_ui`), its links opened: the web's in the
     /// browser, the project's files in Files.
     pub(super) fn markdown_ui(&mut self, ui: &mut Ui, at: usize) {
-        let tab = &self.tabs[at];
-        let Some(text) = tab.editor.as_ref().map(|editor| editor.text()) else {
+        let tab = &mut self.tabs[at];
+        let Some(text) = tab.text_now() else {
             return;
         };
         let path = tab.path.clone();

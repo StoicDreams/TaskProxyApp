@@ -85,3 +85,45 @@ fn secrets_are_never_found() {
     assert!(!around.to_string().contains("tok-secret-123"), "{around}");
     assert_eq!(search(&root, &ask("", &["files"]), None, &[]).unwrap()["groups"], json!([]));
 }
+
+/// Pages are searched inside the project only: a pages folder that's a link out of it finds nothing there.
+#[cfg(unix)]
+#[test]
+fn pages_through_a_link_out_of_the_project_are_never_searched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let outside = dir.path().join("notes");
+    std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("private.md"), "deploy keys are kept here\n").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".taskproxy/pages")).unwrap();
+    let all = Ask { page: Some(String::from("private")), ..ask("deploy", &["page", "pages"]) };
+    assert_eq!(search(&root, &all, None, &[]).unwrap()["groups"], json!([]));
+}
+
+/// A page's matches are each placed in their segment, counted once down the page (counted again from the top for each
+/// match, a long page of many matches took time by its lines times its matches).
+#[test]
+fn a_pages_matches_are_placed_in_their_segments_reading_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+    let many = 1_500;
+    let mut text = String::from("---\ntitle: \"Long\"\n---\n\n");
+    for n in 0..many {
+        text.push_str(&format!("deploy {n}\n\n<!-- segment -->\n\n"));
+    }
+    std::fs::write(root.join(".taskproxy/pages/long.md"), &text).unwrap();
+    let found = search(&root, &Ask { page: Some(String::from("long")), ..ask("deploy", &["page"]) }, None, &[]).unwrap();
+    let matches = found["groups"][0]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), many);
+    for (n, m) in matches.iter().enumerate() {
+        assert_eq!(m["segment"], json!(n), "match {n}");
+        assert_eq!(m["segment"], json!(segment_of(&text, m["line"].as_u64().unwrap() as usize)));
+    }
+    // (The check above reads it per match; the search itself must not have)
+    SEGMENT_LINES_READ.with(|read| read.set(0));
+    let again = search(&root, &Ask { page: Some(String::from("long")), ..ask("deploy", &["page"]) }, None, &[]).unwrap();
+    assert_eq!(again, found);
+    assert!(SEGMENT_LINES_READ.with(|read| read.get()) <= text.lines().count(), "the page is read once to place its matches");
+}

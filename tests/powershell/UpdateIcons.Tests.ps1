@@ -43,7 +43,7 @@ BeforeAll {
     function Invoke-UpdateIcons($Cdn, [string]$Output) {
         Invoke-Script $Root (Join-Path $Scripts 'UpdateIcons.ps1') @('-Root', $Cdn.Root, '-Output', $Output)
     }
-    function New-BundlePath { Join-Path (New-TempFolder 'update-icons-') 'resources' 'icons' 'webui-icons.json' }
+    function New-BundlePath([string]$Folder = 'resources') { Join-Path (New-TempFolder 'update-icons-') $Folder 'icons' 'webui-icons.json' }
     $list = @(@{ name = 'bell'; tags = 'alert ring' }, @{ name = 'anchor'; tags = 'ship' }, @{ name = '../secret'; tags = '' }) | ConvertTo-Json -Compress
 }
 
@@ -66,6 +66,32 @@ Describe 'UpdateIcons.ps1' {
             $again.Code | Should -Be 0 -Because $again.Output
             $again.Output | Should -MatchExactly (Text 'up to date')
             (Get-Item $output).LastWriteTimeUtc | Should -Be $written
+        }
+        finally {
+            Stop-Cdn $cdn
+        }
+    }
+
+    It 'a bundle under a folder whose name has [ ] in it is kept when the CDN cannot be read, and left alone when unchanged' {
+        # (The folder was read as a wildcard, so the bundle there was taken for missing: the script failed offline, and
+        # rewrote an unchanged bundle)
+        $cdn = Start-Cdn @{ 'all.json' = $list; 'bell.webui' = "WEBUI-ICON-BELL`nM0 0" }
+        $output = New-BundlePath 'app [old]'
+        try {
+            Write-File (Split-Path $output -Parent) (Split-Path $output -Leaf) "{`"list`":[],`"icons`":{}}`n"
+            $kept = Invoke-UpdateIcons $cdn $output
+            $kept.Code | Should -Be 0 -Because $kept.Output
+            $kept.Output | Should -MatchExactly (Text 'bundled ones are kept')
+        }
+        finally {
+            Stop-Cdn $cdn
+        }
+        $cdn = Start-Cdn @{ 'all.json' = $list; 'bell.webui' = "WEBUI-ICON-BELL`nM0 0"; 'anchor.webui' = "WEBUI-ICON-ANCHOR`nM1 1" }
+        try {
+            (Invoke-UpdateIcons $cdn $output).Code | Should -Be 0
+            $again = Invoke-UpdateIcons $cdn $output
+            $again.Code | Should -Be 0 -Because $again.Output
+            $again.Output | Should -MatchExactly (Text 'up to date')
         }
         finally {
             Stop-Cdn $cdn

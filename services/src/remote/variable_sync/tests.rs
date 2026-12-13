@@ -293,6 +293,55 @@ async fn only_a_computer_approved_for_sync_may_exchange_at_any_level_and_never_a
     require_sync_computer(&app, &computer).unwrap();
 }
 
+/// A removal dated at the most a time can be, kept from before such were left out, doesn't overflow when the computer
+/// is approved again here (it panicked, with the sync store locked), and is dropped; one sent again by another
+/// computer is left out, so the computer stays approved (it was removed again for good).
+#[tokio::test]
+async fn approving_again_after_a_removal_dated_at_the_most_keeps_it_approved() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = ready_app(dir.path()).await;
+    let computer = crate::remote::keys::SigningKey::generate().unwrap().public_key();
+    let other = crate::remote::keys::SigningKey::generate().unwrap().public_key();
+    {
+        let mut remote = app.state::<crate::remote::Remote>().store.lock().unwrap();
+        remote.approve_kind(&computer, "Laptop", Kind::Computer, 1);
+        remote.approve_kind(&other, "Tablet", Kind::Computer, 1);
+    }
+    let at_most = || Removal { key: computer.clone(), at: u64::MAX };
+    state(&app).store.lock().unwrap().removed.push(at_most());
+    sync_computer(app.clone(), computer.clone(), true).await.unwrap();
+    sync_computer(app.clone(), other.clone(), true).await.unwrap();
+    require_sync_computer(&app, &computer).unwrap();
+    // Sent again by another computer approved for sync
+    let caller = Caller { key: other, name: "Tablet".into(), level: Level::View };
+    let sent = Exchange { removed: vec![at_most()], ..Exchange::default() };
+    crate::remote::dispatch::dispatch(&app, &caller, "sync_exchange", serde_json::to_value(sent).unwrap(), &[]).await.unwrap();
+    require_sync_computer(&app, &computer).unwrap();
+    assert!(state(&app).store.lock().unwrap().removed.is_empty());
+}
+
+/// Saving what's kept for sync waits for a save of it begun before and still writing, then writes it as it is by then:
+/// a computer removed from sync came back at the next start when the older copy landed last.
+#[tokio::test]
+async fn what_is_kept_saves_after_an_older_save_so_a_removed_computer_stays_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = ready_app(dir.path()).await;
+    state(&app).store.lock().unwrap().computers.push(Computer { key: "laptop".into(), name: "Laptop".into(), added: 1, last_synced: None });
+    let old = serde_json::to_string(&*state(&app).store.lock().unwrap()).unwrap();
+    let older = {
+        let app = app.clone();
+        async move { save_json_to_local_storage("Synced variables", &app, old, FILE).await.map(|_| ()).unwrap() }
+    };
+    state(&app).store.lock().unwrap().computers.clear();
+    let saved = {
+        let app = app.clone();
+        async move { save(&app).await }
+    };
+    crate::appdata::tests::lands_after_an_older_save(&app, FILE, older, saved).await.unwrap();
+    let kept: SyncStore = serde_json::from_slice(&get_data_from_local_storage(&app, FILE).await.unwrap()).unwrap();
+    assert!(kept.computers.is_empty());
+}
+
 #[tokio::test]
 async fn sync_available_goes_only_to_the_computers_named_never_to_a_browser() {
     let dir = tempfile::tempdir().unwrap();
@@ -469,6 +518,34 @@ mod between_computers {
         until("the laptop's is gone", || name_on(&laptop, &id).is_none()).await;
         assert_eq!(sync_status(laptop.clone()).await.unwrap()["tasks"]["on"], true);
         peers::peer_disconnect(laptop, String::from("desk-1")).await.unwrap();
+    }
+
+    /// An item saved while sync is comparing the items keeps what was saved: the comparison wrote the older text over
+    /// it when the save landed before the comparison and was itself compared only after (2026-12-13).
+    #[tokio::test]
+    async fn an_item_saved_while_sync_compares_keeps_its_edit() {
+        use crate::services::tasks::{FilterArg, ItemEdit, Scope, tasks_get, tasks_new, tasks_save};
+        let dir = tempfile::tempdir().unwrap();
+        let app = ready_app(dir.path()).await;
+        app.state::<SharedAppData>().lock().unwrap().is_saved = true;
+        load(&app).await;
+        sync_set(app.clone(), "tasks".into(), None, true).await.unwrap();
+        let made = tasks_new(&app, Scope::Computer, "problem", "Home", FilterArg::default(), false).await.unwrap();
+        let id = made["id"].as_str().unwrap().to_string();
+
+        let comparing = hold(&app).await;
+        let edit = ItemEdit { id: id.clone(), name: Some("Our home".into()), ..Default::default() };
+        let mut saving = Box::pin(tasks_save(&app, Scope::Computer, edit, made["version"].as_str().map(String::from), false));
+        // (As far as it goes while the comparison does)
+        let waits = std::future::poll_fn(|cx| std::task::Poll::Ready(saving.as_mut().poll(cx).is_pending())).await;
+        assert!(waits, "the save waits for the comparison");
+        reconcile_held(&app, Mode::Apply).await.unwrap();
+        drop(comparing);
+        saving.await.unwrap();
+
+        assert_eq!(tasks_get(&app, Scope::Computer, &id).unwrap()["name"], "Our home");
+        let kept = state(&app).store.lock().unwrap().entries.values().any(|entry| entry.current.value.as_deref().is_some_and(|text| text.contains("Our home")));
+        assert!(kept, "the edit is kept to pass on");
     }
 
     /// A laptop and a tablet each connect to the desk. A change on the laptop reaches the desk at once, and the

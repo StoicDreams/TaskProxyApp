@@ -129,6 +129,8 @@ pub(crate) async fn command(app: &AppCtx, name: &str, args: crate::commands::Arg
             Err(err) => Err(err),
         },
     };
+    // (Why it failed is shown in the browser: with every secret known masked, as a browser's own command's is)
+    let result = result.map_err(|err| super::dispatch::masked_error(app, &err));
     app.state::<super::Remote>().record(&caller.key, &caller.name, name, result.as_ref().map(|_| ()).map_err(String::clone));
     result
 }
@@ -297,6 +299,18 @@ mod tests {
         // Removed, it can do nothing
         app.state::<super::super::Remote>().store.lock().unwrap().remove("phone");
         assert!(from_window(&browser, "taskproxy", "get_version", Args::default()).await.unwrap_err().contains("no longer approved"));
+    }
+
+    /// Why a browser's screen's command failed is shown in the browser with every secret known masked, as a browser's
+    /// own command's is: errors quote what failed.
+    #[tokio::test]
+    async fn a_screens_failed_command_says_why_with_every_secret_known_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, browser) = approved(dir.path(), super::super::browsers::Level::View);
+        let secret = format!("tok_{}", "Zq81".repeat(4));
+        app.state::<SharedAppData>().lock().unwrap().data.insert("deploy_token".into(), json!(secret));
+        let error = from_window(&browser, "taskproxy", &format!("fetch {secret}"), Args::default()).await.unwrap_err();
+        assert!(error.contains("fetch ***") && !error.contains(&secret), "{error}");
     }
 
     #[tokio::test]

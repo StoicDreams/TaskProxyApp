@@ -79,7 +79,8 @@ impl DataRevs {
     }
 
     /// Applies a change to the open project's data, when `id` is that project. A change for a project that is no
-    /// longer open is dropped, and returns 0. Returns the new revision.
+    /// longer open isn't applied here, and returns 0 (`apply_project_patch` writes a screen's to the project's saved
+    /// values). Returns the new revision.
     pub(crate) fn patch_project(
         &self,
         project: &mut ProjectData,
@@ -165,6 +166,8 @@ pub(crate) fn apply_patch<T: Serialize + DeserializeOwned + Values>(
 /// definitions in force after it.
 /// `from_window` names the desktop window that made the change, which isn't sent it back.
 fn send_changed(app: &AppCtx, changed: DataChanged, from_window: Option<&str>) {
+    // (A value, or the environment chosen, a language server of the open project was started with may have changed)
+    super::lsp::env_may_have_changed(app);
     let for_devices = || {
         let globals = app.state::<SharedAppData>().lock().ok()?.variables.clone();
         let project = app.state::<CurrentProject>().lock().ok()?.variables.clone();
@@ -215,7 +218,9 @@ pub(crate) async fn apply_app_patch(
 }
 
 /// Applies a change to the open project's data from a screen: the desktop window labeled `from_window`, or a
-/// remote browser.
+/// remote browser. A desktop window's change for a saved project that isn't open now (a draft typed just before
+/// another opened) is written to that project's saved values in its turn (`patch_saved_project`), and answers 0, as
+/// does a remote browser's, which is dropped.
 pub(crate) async fn apply_project_patch(
     app_handle: AppCtx,
     state: &CurrentProject,
@@ -225,16 +230,26 @@ pub(crate) async fn apply_project_patch(
     screen: String,
     from_window: Option<&str>,
 ) -> Result<u64, String> {
-    let rev = {
+    let open = |state: &CurrentProject| -> Result<u64, String> {
         let mut project = state
             .lock()
             .map_err(|err| format!("State failure: {}", err))?;
-        let rev = revs.patch_project(&mut project, &id, &patch)?;
+        revs.patch_project(&mut project, &id, &patch)
+    };
+    let mut rev = open(state)?;
+    if rev == 0 && !id.is_empty() && from_window.is_some() {
+        // (In the project's save turn, which opening or leaving it holds from reading its values until it's saved:
+        // open by then, the change is the open project's)
+        let _turn = crate::appdata::project_save_turns(&app_handle, &[&id]).await;
+        rev = open(state)?;
         if rev == 0 {
+            patch_saved_project(&app_handle, &id, &patch).await?;
             return Ok(0);
         }
-        rev
-    };
+    }
+    if rev == 0 {
+        return Ok(0);
+    }
     send_changed(
         &app_handle,
         DataChanged {
@@ -247,6 +262,29 @@ pub(crate) async fn apply_project_patch(
         from_window,
     );
     Ok(rev)
+}
+
+/// Writes a change to the saved values of the project `id`, which isn't open: called in its save turn. Only its values
+/// change there (its other fields are its files', saved with it while it's open); a project with no saved values
+/// here isn't one of this computer's saved projects, and is refused.
+async fn patch_saved_project(app: &AppCtx, id: &str, patch: &DataPatch) -> Result<(), String> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(String::from("That isn't a project's id."));
+    }
+    if !patch.fields.is_empty() {
+        return Err(String::from("Only values can be changed in a project that isn't open."));
+    }
+    let file = format!("{}.enc", id);
+    let decrypted = crate::appdata::get_data_from_local_storage(app, &file).await?;
+    if decrypted.is_empty() {
+        return Err(String::from("That project isn't open, and has no saved values here, so the change wasn't kept."));
+    }
+    let path = crate::appdata::app_data_dir(app)?.join(&file);
+    let mut project = ProjectData::new();
+    project.data = crate::appdata::parse_or_preserve::<HashMap<String, Value>>(&path, &decrypted)?;
+    apply_patch(&mut project, patch, &FIXED_PROJECT_FIELDS)?;
+    let values = serde_json::to_string(&project.data).map_err(|err| err.to_string())?;
+    crate::appdata::save_json_to_local_storage("Project secrets", app, values, &file).await.map(|_| ())
 }
 
 /// Changes one value of the open project's data from Task Proxy itself, such as a plugin's host action, as a patch every
@@ -262,6 +300,22 @@ pub(crate) fn change_project_value(
     screen: &str,
     change: impl FnOnce(Option<&Value>) -> Option<Value>,
 ) -> Result<bool, String> {
+    change_project(app, project_path, screen, |project| {
+        change(project.data.get(key)).map(|value| DataPatch {
+            set: HashMap::from([(key.to_string(), value)]),
+            ..Default::default()
+        })
+    })
+}
+
+/// Changes the open project's data from Task Proxy itself as `change_project_value` does, with any patch: `change` is
+/// given the project as it is, under its lock, and answers the patch, or None to leave it.
+pub(crate) fn change_project(
+    app: &AppCtx,
+    project_path: &str,
+    screen: &str,
+    change: impl FnOnce(&ProjectData) -> Option<DataPatch>,
+) -> Result<bool, String> {
     let (id, rev, patch) = {
         let state = app.state::<CurrentProject>();
         let mut project = state
@@ -273,12 +327,8 @@ pub(crate) fn change_project_value(
         {
             return Ok(false);
         }
-        let Some(value) = change(project.data.get(key)) else {
+        let Some(patch) = change(&project) else {
             return Ok(true);
-        };
-        let patch = DataPatch {
-            set: HashMap::from([(key.to_string(), value)]),
-            ..Default::default()
         };
         let id = project.id.clone();
         let rev = app.state::<DataRevs>().patch_project(&mut project, &id, &patch)?;
@@ -374,6 +424,35 @@ mod tests {
         let mut again = TaskProxyData::new();
         revs.replay_before_load(&mut again);
         assert!(again.data.is_empty(), "{:?}", again.data);
+    }
+
+    /// A window's change sent for a saved project that is no longer open (a draft typed just before another opened)
+    /// is written to that project's saved values, and shows once it opens again; one for a project with no saved
+    /// values here is refused, never written (2026-12-10: it was dropped and answered as if done).
+    #[tokio::test]
+    async fn a_change_for_a_project_no_longer_open_is_kept_in_its_saved_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let call = |name: &'static str, args: Value| {
+            let app = app.clone();
+            async move { crate::commands::from_window(&app, "taskproxy", name, crate::commands::Args::new(args).unwrap()).await }
+        };
+        let path = |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            root.to_string_lossy().replace('\\', "/")
+        };
+        let (one, two) = (path("one"), path("two"));
+        let first = call("get_project_data", json!({ "project": { "name": "One", "path": one } })).await.unwrap()["id"].as_str().unwrap().to_string();
+        call("get_project_data", json!({ "project": { "name": "Two", "path": two } })).await.unwrap();
+        // (Sent while One was open, landing once Two is)
+        let drafts = json!({ "id": first, "patch": { "set": { "_fileDrafts": { "a.md": { "text": "typed" } } } }, "screen": "native-files" });
+        call("patch_project_data", drafts).await.unwrap();
+        let opened = call("get_project_data", json!({ "project": { "name": "One", "path": one } })).await.unwrap();
+        assert_eq!(opened["data"]["_fileDrafts"]["a.md"]["text"], json!("typed"), "{opened}");
+        let unknown = json!({ "id": "never-saved", "patch": { "set": { "x": 1 } }, "screen": "native-files" });
+        assert!(call("patch_project_data", unknown).await.is_err());
+        assert!(!dir.path().join("data/never-saved.enc").exists());
     }
 
     /// A patch can't say app data wasn't read: saving would stop, and every later patch would be kept to replay.

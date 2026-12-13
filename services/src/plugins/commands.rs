@@ -110,7 +110,17 @@ fn current_project(app: &AppCtx) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// One change to a plugin's settings at a time: each reads the file, changes it and writes it back, so two at once
+/// (the desktop and a browser, or a save while another project's sign-in is chosen) lost the first one's change.
+static SETTINGS_CHANGE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 async fn read_settings(app: &AppCtx, id: &str) -> Result<PluginSettings, String> {
+    let _one = SETTINGS_CHANGE.lock().await;
+    read_settings_to_change(app, id).await
+}
+
+/// `read_settings` for a change, made and written while the caller holds `SETTINGS_CHANGE`.
+async fn read_settings_to_change(app: &AppCtx, id: &str) -> Result<PluginSettings, String> {
     let bytes = get_data_from_local_storage(app, &settings_file(id)).await?;
     let project = current_project(app);
     let settings = PluginSettings::read(&bytes, project.as_deref()).map_err(|err| {
@@ -129,9 +139,12 @@ async fn read_settings(app: &AppCtx, id: &str) -> Result<PluginSettings, String>
 
 async fn write_settings(app: &AppCtx, id: &str, settings: &PluginSettings) -> Result<(), String> {
     let json = serde_json::to_string(settings).map_err(|err| err.to_string())?;
-    save_json_to_local_storage("plugin settings", app, json, &settings_file(id))
-        .await
-        .map(|_| ())
+    // (Changes are made one at a time under `SETTINGS_CHANGE`; the file's own turn keeps it in order with any other
+    // save of it too)
+    crate::appdata::in_save_order(app, &settings_file(id), async {
+        save_json_to_local_storage("plugin settings", app, json, &settings_file(id)).await.map(|_| ())
+    })
+    .await
 }
 
 /// Saves a plugin's settings for a project, then tells every screen, since they decide whether the project is set up
@@ -328,12 +341,21 @@ async fn save_store(app: &AppCtx, id: &str, project: &str, store: &Arc<Mutex<Plu
         store.changed = false;
         store.values.clone()
     };
-    // (The other projects' values as saved, this one's replaced)
-    let mut file = StoreFile::read(&get_data_from_local_storage(app, &store_file(id)).await?, id)?;
-    file.projects.insert(project.to_string(), values);
-    save_json_to_local_storage("plugin data", app, file.text()?, &store_file(id))
-        .await
-        .map(|_| ())
+    let saved = crate::appdata::in_save_order(app, &store_file(id), async {
+        // (The other projects' values as saved, this one's replaced)
+        let mut file = StoreFile::read(&get_data_from_local_storage(app, &store_file(id)).await?, id)?;
+        file.projects.insert(project.to_string(), values);
+        save_json_to_local_storage("plugin data", app, file.text()?, &store_file(id)).await.map(|_| ())
+    })
+    .await;
+    // (Not saved: still to save, so the plugin's next call saves it, rather than its values being lost with the app's
+    // end for having been marked saved)
+    if saved.is_err()
+        && let Ok(mut store) = store.lock()
+    {
+        store.changed = true;
+    }
+    saved
 }
 
 fn text_value(value: &Value) -> Option<String> {
@@ -727,9 +749,40 @@ pub(crate) async fn plugin_save_settings(
     }
     let project = current_project(&app_handle)
         .ok_or_else(|| format!("Open a project to set up {} for it.", manifest.name))?;
-    let mut settings = read_settings(&app_handle, &id).await?;
+    let _one = SETTINGS_CHANGE.lock().await;
+    let mut settings = read_settings_to_change(&app_handle, &id).await?;
     settings.save(&project, values);
     write_settings_shown(&app_handle, &id, &settings).await
+}
+
+/// Every installed plugin's secret settings in the sign-in the project at `project_path` uses (its token, say), as
+/// `(what, key, value)`: "GitHub's Token setting", `github_token` and the value, for the secret check (`secret_scan::known_for`) to find
+/// exactly. Read as `plugin_settings` reads them, never written (an old file is moved to the new form only when the
+/// plugin's own screens read it), and never sent anywhere. A plugin whose settings can't be read gives none.
+pub(crate) async fn secret_settings_for(app: &AppCtx, project_path: &str) -> Vec<(String, String, String)> {
+    let Ok(registry) = registry(app) else {
+        return Vec::new();
+    };
+    let project = crate::services::projects::project_id(project_path);
+    let open = current_project(app);
+    let mut out = Vec::new();
+    for installed in registry.list() {
+        let Ok(manifest) = registry.manifest(&installed) else { continue };
+        let secret: Vec<&crate::plugins::manifest::PluginVariable> = manifest.permissions.variables.iter().filter(|v| v.secret).collect();
+        if secret.is_empty() {
+            continue;
+        }
+        let Ok(bytes) = get_data_from_local_storage(app, &settings_file(&manifest.id)).await else { continue };
+        let Ok(settings) = PluginSettings::read(&bytes, open.as_deref()) else { continue };
+        let values = settings.values(Some(project.as_str()));
+        for variable in secret {
+            if let Some(value) = values.get(&variable.key).filter(|v| !v.trim().is_empty()) {
+                let label = if variable.label.is_empty() { &variable.key } else { &variable.label };
+                out.push((format!("{}'s {} setting", manifest.name, label), variable.key.clone(), value.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// The keys of every installed plugin's server settings (the spec's `server` variables): each says where the
@@ -786,7 +839,8 @@ pub(crate) async fn plugin_use_in_project(
     }
     let project = current_project(&app_handle)
         .ok_or_else(|| format!("Open a project to use {} in it.", manifest.name))?;
-    let mut settings = read_settings(&app_handle, &id).await?;
+    let _one = SETTINGS_CHANGE.lock().await;
+    let mut settings = read_settings_to_change(&app_handle, &id).await?;
     settings.use_in(&project, used);
     write_settings_shown(&app_handle, &id, &settings).await
 }
@@ -800,7 +854,8 @@ pub(crate) async fn plugin_use_sign_in(
     let manifest = manifest_of(&app_handle, &id)?;
     let project = current_project(&app_handle)
         .ok_or_else(|| format!("Open a project to set up {} for it.", manifest.name))?;
-    let mut settings = read_settings(&app_handle, &id).await?;
+    let _one = SETTINGS_CHANGE.lock().await;
+    let mut settings = read_settings_to_change(&app_handle, &id).await?;
     settings.link(&project, sign_in.as_deref())?;
     write_settings_shown(&app_handle, &id, &settings).await
 }
@@ -978,6 +1033,51 @@ pub(crate) async fn open_pull_in(
     };
     let scope = Scope { root: root.to_path_buf(), repo, values };
     run_in(app, plugin, "open_pull", input, Some(scope)).await
+}
+
+/// Makes a release through a plugin that contributes `releases` (the spec's releases), for repo `repo` of the project at
+/// `root` (its saved values `values`, or None for the open project's). `request` is the export's input without
+/// `repo`: `{tag, name, body, target, draft, prerelease}`. Answers the plugin's `{name, tag, url, draft}`. A
+/// recording's plugins answer `{ "createRelease": input, "project": root }`, with an `error` field for a refusal.
+pub(crate) async fn create_release_in(
+    app: &AppCtx,
+    plugin: &str,
+    root: &Path,
+    repo: &str,
+    values: Option<Arc<HashMap<String, Value>>>,
+    request: Value,
+) -> Result<Value, String> {
+    let repo = repo.replace('\\', "/");
+    if !repo.is_empty() {
+        safe_relative_path(&repo)?;
+    }
+    let mut input = request;
+    input["repo"] = json!(repo);
+    if let Some(shown) = shown(app) {
+        let contributes = shown
+            .list
+            .iter()
+            .any(|p| p.id == plugin && p.manifest.as_ref().is_some_and(|m| m.contributes("releases")));
+        if !contributes {
+            return Err(format!("{} doesn't make releases.", plugin));
+        }
+        let answer = (shown.action)(plugin, &json!({ "createRelease": input, "project": root.to_string_lossy() }));
+        return match answer.get("error").and_then(Value::as_str) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(answer),
+        };
+    }
+    let registry = registry(app)?;
+    let manifest = registry.manifest(&registry.enabled(plugin)?)?;
+    if !manifest.contributes("releases") {
+        return Err(format!("{} doesn't make releases.", manifest.name));
+    }
+    let values = match values {
+        Some(values) => values,
+        None => Arc::new(open_values(app)),
+    };
+    let scope = Scope { root: root.to_path_buf(), repo, values };
+    run_in(app, plugin, "create_release", input, Some(scope)).await
 }
 
 /// Each set-up plugin's tickets to link a commit to (the spec's `tickets`): the user's open ones matching
@@ -1436,8 +1536,11 @@ mod tests {
         assert!(run(&app, "scoped-test", "action", call("branch")).await.unwrap_err().contains("is not set up"));
         let bare = Scope { values: Arc::default(), ..scope };
         assert!(run_in(&app, "scoped-test", "action", call("branch"), Some(bare)).await.unwrap_err().contains("is not set up"));
-        let refused = open_pull_in(&app, "scoped-test", &other, "", Some(values), json!({ "branch": "feature-b" })).await;
+        let refused = open_pull_in(&app, "scoped-test", &other, "", Some(values.clone()), json!({ "branch": "feature-b" })).await;
         assert_eq!(refused.unwrap_err(), "Test Plugin doesn't open pull requests.");
+        let refused = create_release_in(&app, "scoped-test", &other, "", Some(values), json!({ "tag": "v2.1.0" })).await;
+        assert_eq!(refused.unwrap_err(), "Test Plugin doesn't make releases.");
+        assert!(create_release_in(&app, "scoped-test", &other, "../up", None, json!({})).await.is_err());
         assert!(open_pull_in(&app, "scoped-test", &other, "../up", None, json!({})).await.is_err());
     }
 
@@ -1463,6 +1566,26 @@ mod tests {
         assert_eq!(ticket_commit_in(&app, "tickets-only", json!({})).await.unwrap_err(), not_set_up);
     }
 
+    /// A plugin's secret settings in the sign-in a project uses are known to the secret check, by what they are; its
+    /// other settings, and another project's sign-in, are not.
+    #[tokio::test]
+    async fn a_projects_plugin_secrets_are_known_to_the_secret_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        open_project(&app, dir.path()).await;
+        let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+        manifest["id"] = json!("secret-test");
+        registry(&app).unwrap().install(&manifest.to_string(), runtime::tests::TEST_WASM, false).unwrap();
+        let values = HashMap::from([(String::from("test_site"), String::from("plain-site-value")), (String::from("test_token"), String::from("plugin-token-TestOnly-1"))]);
+        plugin_save_settings(app.clone(), String::from("secret-test"), values).await.unwrap();
+        let path = dir.path().join("repo").to_string_lossy().to_string();
+        assert_eq!(secret_settings_for(&app, &path).await, vec![(String::from("Test Plugin's Token setting"), String::from("test_token"), String::from("plugin-token-TestOnly-1"))]);
+        assert!(secret_settings_for(&app, &dir.path().join("other").to_string_lossy()).await.is_empty(), "another project's sign-in is its own");
+        let known = crate::services::secret_scan::known_for(&app, &path).await;
+        assert!(known.iter().any(|k| k.value == "plugin-token-TestOnly-1" && k.setting.as_deref() == Some("Test Plugin's Token setting")), "{known:?}");
+        assert!(!known.iter().any(|k| k.value == "plain-site-value"));
+    }
+
     /// Saving a plugin's settings for the project tells every screen, so its nav pages show once it's set up there
     /// (2026-12-08: a GitHub token saved left the nav without GitHub's pages).
     #[tokio::test]
@@ -1478,6 +1601,26 @@ mod tests {
         let values = HashMap::from([(String::from("test_site"), String::from("site")), (String::from("test_token"), String::from("token"))]);
         plugin_save_settings(app.clone(), String::from("settings-test"), values).await.unwrap();
         assert_eq!(told(), before + 1);
+    }
+
+    /// Two changes to a plugin's settings made at once both stay (each read the file and wrote it back, so the later
+    /// write lost the earlier one's setting).
+    #[tokio::test]
+    async fn settings_changed_at_once_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        open_project(&app, dir.path()).await;
+        let mut manifest: Value = serde_json::from_str(runtime::tests::TEST_MANIFEST).unwrap();
+        manifest["id"] = json!("at-once-test");
+        registry(&app).unwrap().install(&manifest.to_string(), runtime::tests::TEST_WASM, false).unwrap();
+        let save = |key: &str, value: &str| plugin_save_settings(app.clone(), String::from("at-once-test"), HashMap::from([(key.to_string(), value.to_string())]));
+        let (site, token) = tokio::join!(save("test_site", "site"), save("test_token", "token"));
+        site.unwrap();
+        token.unwrap();
+        let kept = plugin_settings(app.clone(), String::from("at-once-test")).await.unwrap();
+        let set = |key: &str| kept.settings.iter().any(|setting| setting.key == key && setting.is_set);
+        assert!(set("test_site") && set("test_token"), "{:?}", kept.settings);
+        assert_eq!(kept.sign_ins.len(), 1, "one sign-in, with both");
     }
 
     /// A plugin's button acts only in a project set up for it, as its calls do: in one that isn't, nothing is opened.
@@ -1543,6 +1686,24 @@ mod tests {
         let (_, repo, selected) = project_and_repo(&app);
         assert_eq!((repo.as_deref(), selected.as_deref()), (Some(root.as_path()), Some("")));
         assert_eq!(checked_out_branch(&app).map(|b| b.1).as_deref(), Some("feature-a"));
+    }
+
+    /// Storage that couldn't be saved is still to save: the next save writes it (it was marked saved before the
+    /// write, so a failed one was never tried again and the values went with the app's end).
+    #[tokio::test]
+    async fn storage_that_couldnt_be_saved_is_saved_by_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let store = Arc::new(Mutex::new(PluginStore { values: HashMap::from([(String::from("views"), json!([1, 2]))]), changed: true }));
+        // (What's saved can't be read, so this project's values can't be put in it)
+        save_json_to_local_storage("plugin data", &app, String::from("{ not json"), &store_file("unsaved-test")).await.unwrap();
+        assert!(save_store(&app, "unsaved-test", "p1", &store).await.is_err());
+        assert!(store.lock().unwrap().changed, "still to save");
+        save_json_to_local_storage("plugin data", &app, String::from("{}"), &store_file("unsaved-test")).await.unwrap();
+        save_store(&app, "unsaved-test", "p1", &store).await.unwrap();
+        let file = StoreFile::read(&get_data_from_local_storage(&app, &store_file("unsaved-test")).await.unwrap(), "unsaved-test").unwrap();
+        assert_eq!(file.projects["p1"]["views"], json!([1, 2]));
+        assert!(!store.lock().unwrap().changed);
     }
 
     /// What a plugin saves in one project is never seen in another, and stays after the app starts again; what was

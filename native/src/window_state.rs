@@ -7,6 +7,9 @@ const FILE: &str = "native-window.json";
 /// The smallest window the app opens at, as the Tauri app's.
 pub const MIN_WIDTH: i32 = 800;
 pub const MIN_HEIGHT: i32 = 600;
+/// The most a saved size or place may be, in pixels: X11's limit, past every desktop's monitors. A file edited by
+/// hand or left half-written can say anything, and a window asked for at billions of pixels is one no system makes.
+const MOST: i64 = 32_767;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowState {
@@ -41,12 +44,13 @@ pub fn load(dir: &Path) -> WindowState {
 pub fn saved(dir: &Path) -> Option<WindowState> {
     let text = std::fs::read_to_string(file(dir)).ok()?;
     let value = serde_json::from_str::<Value>(&text).ok()?;
-    let number = |name: &str| value.get(name).and_then(Value::as_i64).map(|n| n as i32);
+    // (A number past what a window can be is as none: cut to 32 bits, a huge one came back any size at all)
+    let number = |name: &str| value.get(name).and_then(Value::as_i64).filter(|n| n.abs() <= MOST).map(|n| n as i32);
     let fallback = WindowState::default();
     Some(WindowState {
         position: number("x").zip(number("y")),
-        width: number("width").unwrap_or(fallback.width).max(MIN_WIDTH),
-        height: number("height").unwrap_or(fallback.height).max(MIN_HEIGHT),
+        width: number("width").unwrap_or(fallback.width).clamp(MIN_WIDTH, MOST as i32),
+        height: number("height").unwrap_or(fallback.height).clamp(MIN_HEIGHT, MOST as i32),
         maximized: value
             .get("maximized")
             .and_then(Value::as_bool)
@@ -154,5 +158,17 @@ mod tests {
         std::fs::write(dir.path().join(FILE), r#"{"width":100,"height":50}"#).unwrap();
         let state = load(dir.path());
         assert_eq!((state.width, state.height), (MIN_WIDTH, MIN_HEIGHT));
+    }
+
+    /// A size or place no window can have (a file edited by hand) opens at one it can: the size within the most a
+    /// window may be, a place past it left to the system.
+    #[test]
+    fn a_window_saved_bigger_than_any_opens_at_a_size_it_can_have() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), r#"{"width":2147483647,"height":4294968196,"x":9000000000,"y":40}"#).unwrap();
+        let state = load(dir.path());
+        assert!(state.width <= MOST as i32 && state.height <= MOST as i32, "{state:?}");
+        assert!(state.height >= MIN_HEIGHT, "{state:?}");
+        assert_eq!(state.position, None);
     }
 }

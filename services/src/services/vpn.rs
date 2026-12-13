@@ -42,6 +42,8 @@ pub const SETTINGS_KEY: &str = "_vpn";
 pub const CHANGED: &str = "vpn-changed";
 /// Minutes unused before it disconnects, unless set.
 pub const IDLE_MINUTES: u64 = 15;
+/// The largest file read as a profile, in bytes.
+const MOST_PROFILE: u64 = 1024 * 1024;
 
 /// A port forward: `127.0.0.1:localPort` leads to `host:port` through the VPN.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -149,12 +151,19 @@ async fn read_profile_text(app: &AppCtx, project: &str) -> Result<Option<String>
     Ok(text["profile"].as_str().map(String::from))
 }
 
+/// Writes `kept` as `project`'s profile file once every save of it begun before has landed, so an import and a
+/// removal (or two imports) never land out of order, the older one left on disk.
+async fn save_profile(app: &AppCtx, project: &str, kept: Value) -> Result<String, String> {
+    let file = profile_file(project);
+    crate::appdata::in_save_order(app, &file, crate::appdata::save_json_to_local_storage("VPN profile", app, kept.to_string(), &file)).await
+}
+
 /// Keeps `text` as the open project's profile, once it reads as one Task Proxy can use.
 pub async fn import_text(app: &AppCtx, name: &str, text: &str) -> Result<Value, String> {
     let project = open_project(app)?;
     let read = profile::read(text)?;
     certs::client_config(&read)?;
-    crate::appdata::save_json_to_local_storage("VPN profile", app, json!({ "profile": text }).to_string(), &profile_file(&project)).await?;
+    save_profile(app, &project, json!({ "profile": text })).await?;
     disconnect_project(app, &project);
     let name = name.to_string();
     change_settings(app, &project, |s| {
@@ -173,8 +182,12 @@ pub async fn vpn_import(app: &AppCtx) -> Result<Value, String> {
     let Some(path) = app.host().pick_file(String::from("Import a VPN profile"), (String::from("OpenVPN profile"), vec![String::from("ovpn"), String::from("conf")])).await else {
         return vpn_status(app).await;
     };
+    // (Its size asked before it's read: a file chosen by mistake may be gigabytes)
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MOST_PROFILE) {
+        return Err(String::from("That file is too large to be a VPN profile."));
+    }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{} can't be read: {e}", path.display()))?;
-    if text.len() > 1024 * 1024 {
+    if text.len() as u64 > MOST_PROFILE {
         return Err(String::from("That file is too large to be a VPN profile."));
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -185,7 +198,7 @@ pub async fn vpn_import(app: &AppCtx) -> Result<Value, String> {
 pub async fn vpn_remove_profile(app: &AppCtx) -> Result<Value, String> {
     let project = open_project(app)?;
     disconnect_project(app, &project);
-    crate::appdata::save_json_to_local_storage("VPN profile", app, json!({}).to_string(), &profile_file(&project)).await?;
+    save_profile(app, &project, json!({})).await?;
     change_settings(app, &project, |s| {
         s.profile_name.clear();
         s.routes.clear();

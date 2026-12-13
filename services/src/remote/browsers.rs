@@ -9,7 +9,7 @@ use super::keys::{self, SigningKey};
 use super::signal::Offer;
 use crate::prelude::*;
 
-const FILE: &str = "remote-connections.enc";
+pub(crate) const FILE: &str = "remote-connections.enc";
 /// How long a waiting request is kept, and how long a refused browser stays refused.
 pub(crate) const WAITING_MS: u64 = 10 * 60 * 1000;
 pub(crate) const MAX_WAITING: usize = 10;

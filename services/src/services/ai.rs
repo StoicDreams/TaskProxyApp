@@ -48,18 +48,25 @@ pub(crate) const TASK_PROXY_CONTEXT: &str = r#"You are helping a developer insid
 Task Proxy's parts:
 - The project: a folder on the developer's computer. Its files that Task Proxy owns are in the project's .taskproxy folder, committed with the project: .taskproxy/pages/*.md (the pages), .taskproxy/Navigation.json (the pages' menu, a tree of folders and pages), .taskproxy/Variables.json (the names of variables; their values are kept by Task Proxy, never in the project), .taskproxy/scripts/*.ps1 (scripts saved for Task Proxy to run; any .ps1 file in the project can be run from Files), and .taskproxy/Project.json (the project's settings).
 - Pages: a page starts with <webui-data data-page-title="Title" data-page-subtitle="One line"></webui-data>. Its content is markdown. Each part is wrapped in <webui-page-segment> and </webui-page-segment> tags, with a heading such as ### Install Rust above it.
-- Run blocks: a fenced code block marked pwsh, powershell, or ps1 in a page gets a Run button. It runs as a PowerShell 7 script in the project's folder, in Terminals, where the developer watches the output and answers its prompts. Before it runs, a line such as $name = 'default' is given the value of the variable called name, from the page, the project, or the global variables. So steps belong in runnable blocks, not in text asking someone to copy a command into a terminal.
+- Run blocks: a fenced code block marked pwsh, powershell, or ps1 in a page gets a Run button. It runs as a PowerShell 7 script in the project's folder, in Terminals, where the developer watches the output and answers its prompts. A block marked proxsh is written in Proxy Terminal's own language (let name = 'value', $name, echo) and always runs with Proxy Terminal, built into Task Proxy (blocks marked proxy or prox, its old names, are plain code and never run). Before it runs, a line such as $name = 'default' (let name = 'default' in a proxsh block) is given the value of the variable called name, from the page, the project, or the global variables. So steps belong in runnable blocks, not in text asking someone to copy a command into a terminal.
 - Each block runs as its own script. Anything one block changes, such as $env:PATH or a variable, is gone in the next, so a block that needs a tool another block installed must add that tool's folder to $env:PATH itself and check for the tool with Get-Command first. Start each block with $ErrorActionPreference = 'Stop', check $LASTEXITCODE after native commands, and use $IsMacOS, $IsWindows, and $IsLinux for platform differences.
 - Scripts on a commit: the Git Controller can run a script before every commit, such as a Publish script, and stop the commit if it fails. The project's own tools, such as cargo or npm, must be installed on the developer's computer for those scripts to run.
 
 Never put a secret, token, or password in a draft. Use a variable for it, so the value stays in Task Proxy."#;
 
-pub(crate) const INTEGRATIONS: [(&str, &str); 10] = [
+pub(crate) const INTEGRATIONS: [(&str, &str); 11] = [
     (
         "git",
         "You write git commit messages. From the changes below, write a commit message: a short first line that \
          summarizes the change, then a blank line and the details when they help. Say what changed and why, not \
          how the diff looks. Reply with only the commit message.",
+    ),
+    (
+        "release",
+        "You write a release's notes for the people who use the software, not its developers. From the draft and the \
+         commits below, write the notes in markdown: keep the draft's sections (### headings), say each change as what \
+         it lets people do or what no longer goes wrong, join changes that are one to them, leave out what they never \
+         see, and keep each reference, such as [#12](...), with its change. Reply with only the notes.",
     ),
     (
         "review",
@@ -147,6 +154,11 @@ pub(crate) async fn plugin_write(app: &AppCtx, plugin: &str, instructions: &str,
 /// problem): with the instructions and model the user chose for it, as the window resolves them for its own drafts.
 /// The caller checks it's on.
 pub(crate) async fn integration_write(app: &AppCtx, integration: &str, instructions: &str, text: &str) -> Result<String, String> {
+    integration_write_as(app, integration, instructions, text, "").await
+}
+
+/// `integration_write` with a request id, which `ai_cancel` stops it by.
+pub(crate) async fn integration_write_as(app: &AppCtx, integration: &str, instructions: &str, text: &str, request_id: &str) -> Result<String, String> {
     let chosen = crate::shell_view::ai_default_model(app, integration).map(|model| ModelChoice {
         provider: model["provider"].as_str().unwrap_or_default().to_string(),
         model: model["model"].as_str().unwrap_or_default().to_string(),
@@ -156,7 +168,7 @@ pub(crate) async fn integration_write(app: &AppCtx, integration: &str, instructi
         String::from("No AI model is set up. Add a provider in Task Proxy's Settings, AI, Providers.")
     })?;
     let request = WriteRequest {
-        request_id: String::new(),
+        request_id: request_id.to_string(),
         integration: integration.to_string(),
         model,
         instructions: crate::shell_view::ai_instructions_for(app, integration),
@@ -909,7 +921,8 @@ fn upgrade_claude_commands(store: &mut AiStore) {
 
 async fn save_store(app: &AppCtx, store: &AiStore) -> Result<(), String> {
     let json = serde_json::to_string(store).map_err(|err| err.to_string())?;
-    save_json_to_local_storage("AI settings", app, json, SETTINGS_FILE).await?;
+    // (Read and changed under `STORE_LOCK`; the file's own turn keeps it in order with any other save of it too)
+    crate::appdata::in_save_order(app, SETTINGS_FILE, save_json_to_local_storage("AI settings", app, json, SETTINGS_FILE)).await?;
     Ok(())
 }
 
@@ -1084,9 +1097,12 @@ async fn provider(app: &AppCtx, provider_id: &str) -> Result<StoredProvider, Str
 
 static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
     crate::common::use_tls();
-    // Each call has its own timeout, from the settings, since local models can be slow.
+    // Each call has its own timeout, from the settings, since local models can be slow. Redirects only to the same
+    // place: a provider's key goes in headers of its own (`x-api-key`, Azure's `api-key`), which reqwest would send on
+    // to another host or plain http.
     reqwest::Client::builder()
         .user_agent("TaskProxy")
+        .redirect(crate::os::kept_redirects())
         .build()
         .ok()
 });
@@ -1503,8 +1519,17 @@ async fn bedrock_models(provider: &StoredProvider) -> Result<Vec<AiModel>, Strin
 static VERTEX_TOKENS: LazyLock<Mutex<HashMap<String, (String, std::time::Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// How long gcloud may take to give an access token: it asks Google's servers when the one it keeps has ended.
+const VERTEX_TOKEN_WAIT: Duration = Duration::from_secs(60);
+
 /// A Vertex AI access token from the user's gcloud sign-in, used again until it is near its end, or a new one.
 async fn vertex_token(provider: &StoredProvider, fresh: bool) -> Result<String, String> {
+    vertex_token_until(provider, fresh, tokio::time::sleep(VERTEX_TOKEN_WAIT)).await
+}
+
+/// `vertex_token`, giving up on gcloud once `give_up` ends: gcloud that never answered (waiting on the network, or
+/// on a question it asks) was waited for with no end, and the request with it, until it was cancelled.
+async fn vertex_token_until(provider: &StoredProvider, fresh: bool, give_up: impl Future<Output = ()>) -> Result<String, String> {
     if !fresh
         && let Some((token, got)) = VERTEX_TOKENS
             .lock()
@@ -1514,8 +1539,12 @@ async fn vertex_token(provider: &StoredProvider, fresh: bool) -> Result<String, 
     {
         return Ok(token);
     }
-    let token = run_command_capped(provider, "", "", None, REFUSAL_LIMIT)
-        .await
+    let asked = tokio::select! {
+        token = run_command_capped(provider, "", "", None, REFUSAL_LIMIT) => token,
+        // (Given up on, the command is dropped, which ends it and everything it started)
+        _ = give_up => Err(String::from("gcloud took too long to give an access token.")),
+    };
+    let token = asked
         .map_err(|err| {
             format!(
                 "{} needs you signed in to Google Cloud, with gcloud auth login. {}",
@@ -2042,6 +2071,10 @@ async fn run_command_capped(
         .tree();
     if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
         spec = spec.cwd(folder);
+        // (Run for a project: its variables marked to be passed to its programs, as its scripts get them)
+        if let Some(app) = &provider.reach.0 {
+            spec = spec.project_vars(&super::project_env::for_project(app, folder).await);
+        }
     }
     let started = os
         .start(&spec)
@@ -2471,10 +2504,11 @@ pub(crate) async fn ai_write(
     let work = async {
         check_trusted(&app_handle, &provider, folder.as_deref()).map_err(Failure::Local)?;
         check_model(&provider, &request.model.model).map_err(Failure::Local)?;
+        let mask = masker(&app_handle);
         // What another computer made is written with as it is, cut to this model's limit.
         if let Some(prepared) = &request.prepared {
             let user: String = prepared.user.chars().take(max_chars).collect();
-            return complete(&provider, &request.model.model, &prepared.system, &user, folder.as_deref(), timeout)
+            return complete(&provider, &request.model.model, &mask(&prepared.system), &mask(&user), folder.as_deref(), timeout)
                 .await
                 .map_err(Failure::Provider);
         }
@@ -2507,8 +2541,8 @@ pub(crate) async fn ai_write(
         complete(
             &provider,
             &request.model.model,
-            &system,
-            &user,
+            &mask(&system),
+            &mask(&user),
             folder.as_deref(),
             timeout,
         )
@@ -2520,6 +2554,13 @@ pub(crate) async fn ai_write(
     let result = running.run(work).await;
     note_outcome(&app_handle, &provider.id, &result).await;
     result.map_err(String::from)
+}
+
+/// Masks every secret value Task Proxy knows now (its variables' and those filled into scripts) in what is sent to a
+/// model: a diff, a reviewed file or a draft's context can hold one, and the provider is often another company's.
+fn masker(app: &AppCtx) -> impl Fn(&str) -> String {
+    let secrets = crate::services::secrets::known_values_now(app);
+    move |text: &str| crate::services::secrets::redact_text(text, &secrets)
 }
 
 const CHANGES_HEADING: &str = "The changes:\n\n";
@@ -2983,7 +3024,9 @@ pub(crate) async fn ai_review(
         } else {
             "The changes"
         };
-        let parts = review_parts(blocks, what, max_chars).map_err(Failure::Local)?;
+        let mask = masker(&app_handle);
+        let system = mask(&system);
+        let parts: Vec<String> = review_parts(blocks, what, max_chars).map_err(Failure::Local)?.iter().map(|part| mask(part)).collect();
         let total = parts.len() + usize::from(parts.len() > 1);
         let mut reports = Vec::new();
         for (index, part) in parts.iter().enumerate() {
@@ -3217,6 +3260,38 @@ mod tests {
         assert_eq!(ai_write(app.clone(), app.state(), request).await.unwrap(), "Done.");
         let body = sent.await.unwrap();
         assert!(body.contains("SYSTEM FROM LAPTOP") && body.contains("USER FROM LAPTOP"), "{body}");
+    }
+
+    /// A secret Task Proxy knows never goes to a model: masked in a draft's request and context, and in the files and
+    /// changes a review sends (they were sent as they were).
+    #[tokio::test]
+    async fn known_secrets_are_masked_in_what_drafts_and_reviews_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("shop");
+        Repository::init(&root).unwrap();
+        let secret = format!("deploy-{}-{}", "key", 4417);
+        fs::write(root.join("notes.txt"), format!("The deploy key is {secret}.\n")).unwrap();
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = String::from("secrets-masked");
+            project.path = root.to_string_lossy().to_string();
+            project.data.insert(String::from("deploy_key"), json!(secret));
+            project.variables = vec![String::from("deploy_key|secret|")];
+        }
+        let answer = r#"{"choices":[{"message":{"content":"Done."},"finish_reason":"stop"}]}"#;
+        let (base, sent) = serve_each(200, vec![answer, answer]).await;
+        let saved = ai_save_settings(app.clone(), SettingsUpdate { providers: vec![ProviderUpdate { name: "Server".into(), kind: ProviderKind::OpenAi, base_url: base, ..Default::default() }] }).await.unwrap();
+        let model = ModelChoice { provider: saved.providers[0].id.clone(), model: "m".into() };
+        let request = WriteRequest { integration: "files".into(), model: model.clone(), request: format!("Use {secret} here."), context: format!("key: {secret}"), ..Default::default() };
+        assert_eq!(ai_write(app.clone(), app.state(), request).await.unwrap(), "Done.");
+        let review = ReviewRequest { model, scope: "changes".into(), files: vec![String::from("notes.txt")], ..Default::default() };
+        assert_eq!(ai_review(app.clone(), app.state(), review).await.unwrap(), "Done.");
+        let sent = sent.await.unwrap();
+        assert_eq!(sent.len(), 2);
+        for body in sent {
+            assert!(!body.contains(&secret) && body.contains("***"), "{body}");
+        }
     }
 
     #[test]
@@ -4071,6 +4146,20 @@ mod tests {
         );
     }
 
+    /// An AI command run in a project's folder gets the project's variables marked as environment variables.
+    #[tokio::test]
+    async fn a_command_run_for_a_project_gets_its_marked_variables() {
+        let (command, played, dir) = on_played(command_provider("claude -p"), |mut call| {
+            call.print(&format!("pat={}", call.var("GH_PAT").unwrap_or("none")));
+            0
+        });
+        let root = dir.path().join("project");
+        crate::services::project_env::tests::trusted_project(command.reach.0.as_ref().unwrap(), &root, &["GH_PAT|secret|"], &[("GH_PAT", serde_json::json!("ghp_1"))]);
+        let reply = run_command_capped(&command, "opus", "prompt", Some(&root), 64 * 1024).await.unwrap();
+        assert_eq!(reply, "pat=ghp_1");
+        assert_eq!(played.calls_of("pwsh").last().unwrap().cwd.as_deref(), Some(root.as_path()));
+    }
+
     #[tokio::test]
     async fn ending_a_command_early_ends_every_process_it_started() {
         let (child_tx, child_rx) = std::sync::mpsc::channel();
@@ -4181,6 +4270,36 @@ mod tests {
         assert!(sent.contains("x-api-key: secret-key"));
         assert!(sent.contains("anthropic-version: 2023-06-01"));
         assert!(sent.contains(r#""system":"sys""#));
+    }
+
+    /// A provider that redirects to another address (another port, as another host or plain http would be) is never
+    /// followed there with its key in a header of its own: the redirect is its answer (the key was sent on).
+    #[tokio::test]
+    async fn a_providers_key_never_follows_a_redirect_elsewhere() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere_address = format!("http://{}", elsewhere.local_addr().unwrap());
+        let reached = tokio::spawn(async move {
+            let (mut socket, _) = elsewhere.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let read = socket.read(&mut buffer).await.unwrap();
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+            String::from_utf8_lossy(&buffer[..read]).to_string()
+        });
+        let redirecting = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", redirecting.local_addr().unwrap());
+        let redirect = tokio::spawn(async move {
+            let (mut socket, _) = redirecting.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let reply = format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: {elsewhere_address}/v1/messages\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let server = provider(ProviderKind::Anthropic, &address);
+        let refused = complete(&server, "m", "s", "u", None, Duration::from_secs(60)).await.unwrap_err();
+        assert!(refused.contains("307"), "the redirect is the answer: {refused}");
+        redirect.await.unwrap();
+        // (Followed, the request reached the other address with the key, and its answer was the reply)
+        reached.abort();
     }
 
     #[tokio::test]
@@ -4436,6 +4555,28 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("gcloud auth login"), "{}", error);
         assert!(error.contains("active account"), "{}", error);
+    }
+
+    /// A gcloud that never answers is given up on and ended, with why, never waited for with no end.
+    #[tokio::test]
+    async fn vertex_ai_gives_up_on_a_gcloud_that_never_answers_and_ends_it() {
+        let (started, start) = tokio::sync::oneshot::channel::<()>();
+        let started = std::sync::Mutex::new(Some(started));
+        let (vertex, played, _dir) = on_played(vertex_provider("http://127.0.0.1:1", "never-given"), move |call| {
+            if let Some(started) = started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            call.wait_until_ended();
+            0
+        });
+        // (Given up on once gcloud is running, whatever the time: no clock decides the test)
+        let asked = vertex_token_until(&vertex, true, async {
+            let _ = start.await;
+        });
+        let error = tokio::time::timeout(Duration::from_secs(60), asked).await.expect("gcloud was waited for with no end").unwrap_err();
+        assert!(error.contains("took too long") && error.contains("gcloud auth login"), "{error}");
+        let pid = played.calls_of("pwsh").into_iter().rfind(|call| call.args != ["-v"]).unwrap().pid;
+        tokio::time::timeout(Duration::from_secs(60), played.ended(pid)).await.expect("gcloud was left running");
     }
 
     #[test]
@@ -4777,10 +4918,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_cant_be_reached_is_named_without_its_address() {
-        // Nothing listens on a port bound and let go.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/v1?key=abc123", free.local_addr().unwrap());
-        drop(free);
+        // A server that closes each connection without answering. (A port bound and let go, for nothing to listen
+        // on, could be given to another test's server before this one's request reached it.)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/v1?key=abc123", listener.local_addr().unwrap());
+        let closing = tokio::spawn(async move {
+            loop {
+                let _ = listener.accept().await;
+            }
+        });
         let error = complete(
             &provider(ProviderKind::OpenAi, &address),
             "m",
@@ -4791,6 +4937,7 @@ mod tests {
         )
         .await
         .unwrap_err();
+        closing.abort();
         assert!(error.starts_with("Test can't be reached"), "{}", error);
         assert!(!error.contains("abc123"), "{}", error);
         assert!(!error.contains("127.0.0.1"), "{}", error);
@@ -5265,17 +5412,12 @@ mod tests {
     }
 
     /// With `core.ignorecase` on a case-sensitive file system, libgit2 looks for a renamed file by its old name.
-    /// That file says its changes could not be read, and the other files are still sent.
+    /// That file says its changes could not be read, and the other files are still sent. Only where names differing
+    /// in case are two files, as on Linux: on macOS's and Windows' disks they are one, and this can't happen.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_file_whose_changes_cannot_be_read_is_named_and_the_others_still_go() {
         let folder = tempfile::tempdir().unwrap();
-        // Two names differing only in case are one file on a case-insensitive disk, such as macOS's, where the
-        // setup below would overwrite the first file. There the case this test covers can't happen.
-        fs::write(folder.path().join("case-probe"), "").unwrap();
-        if folder.path().join("CASE-PROBE").exists() {
-            eprintln!("skipped: this folder's file system ignores case");
-            return;
-        }
         let repository = Repository::init(folder.path()).unwrap();
         fs::write(folder.path().join("cargo.toml"), "[package]\n").unwrap();
         fs::write(folder.path().join("a.txt"), "one\n").unwrap();

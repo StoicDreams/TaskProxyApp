@@ -42,8 +42,8 @@ try {
         $copy = Join-Path $temp 'app.AppImage'
         Copy-Item -LiteralPath $AppImage -Destination $copy
         chmod +x $copy
-        Push-Location $temp
-        try { & $copy --appimage-extract | Out-Null } finally { Pop-Location }
+        $startedIn = (Get-Location).ProviderPath; Set-Location -LiteralPath $temp
+        try { & $copy --appimage-extract | Out-Null } finally { Set-Location -LiteralPath $startedIn }
         if ($LASTEXITCODE) { throw "Unpacking $AppImage failed with exit code $LASTEXITCODE." }
         $AppDir = Join-Path $temp 'squashfs-root'
     }

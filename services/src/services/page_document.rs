@@ -84,6 +84,13 @@ pub fn markdown_document(title: &str, subtitle: &str, segments: &[String]) -> St
 
 // ---- Reading markdown ----
 
+// How many places this thread has looked at for a mark's other end, for the test that a paragraph is read in time
+// in proportion to its length.
+#[cfg(test)]
+thread_local! {
+    static PLACES_LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The inline runs of a paragraph's text: `**bold**`, `*italic*` or `_italic_`, `` `code` ``, `[text](url)`,
 /// `![alt](src)` (its description, in brackets, as the web export shows an image), and backslash escapes.
 pub fn inline(text: &str) -> Vec<Run> {
@@ -96,8 +103,28 @@ pub fn inline(text: &str) -> Vec<Run> {
             }
         };
         let mut i = 0;
-        let find = |from: usize, pat: &[char]| -> Option<usize> {
-            (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| chars[j..j + pat.len()] == *pat)
+        // Where each mark looked for was last looked for from, and found: marks are looked for from further and
+        // further on, so one not found from a place isn't there from any place after it, and one found ahead is
+        // still the next. Without it a paragraph of `[`s with no `](` was read to its end again from every one of
+        // them, taking time by the square of its length.
+        let mut looked: Vec<(Vec<char>, usize, Option<usize>)> = Vec::new();
+        let mut find = |from: usize, pat: &[char]| -> Option<usize> {
+            if let Some((_, was_from, found)) = looked.iter().find(|(mark, _, _)| mark.as_slice() == pat)
+                && from >= *was_from
+                && found.is_none_or(|at| at >= from)
+            {
+                return *found;
+            }
+            let found = (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| {
+                #[cfg(test)]
+                PLACES_LOOKED_AT.with(|looked| looked.set(looked.get() + 1));
+                chars[j..j + pat.len()] == *pat
+            });
+            match looked.iter_mut().find(|(mark, _, _)| mark.as_slice() == pat) {
+                Some(kept) => (kept.1, kept.2) = (from, found),
+                None => looked.push((pat.to_vec(), from, found)),
+            }
+            found
         };
         while i < chars.len() {
             let c = chars[i];
@@ -899,6 +926,28 @@ fn assemble(pages: &[PageOut], title: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A paragraph of marks that never close is read once through, not again from each of them (a paragraph of `[`s
+    /// took time by the square of its length), and reads as it did.
+    #[test]
+    fn a_paragraph_of_marks_that_never_close_is_read_once_through() {
+        for mark in ["[", "![", "[a]("] {
+            let many = 2_000;
+            let text = format!("{}end", format!("{mark}x ").repeat(many));
+            let length = text.chars().count();
+            PLACES_LOOKED_AT.with(|looked| looked.set(0));
+            let runs = inline(&text);
+            let looked = PLACES_LOOKED_AT.with(|looked| looked.get());
+            assert!(looked <= length * 4, "{mark}: {looked} places looked at for {length} characters");
+            assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<String>(), text, "{mark}: all of it is text");
+        }
+        // Marks that do close are found as before, each from where it starts
+        let runs = inline("[one](https://a.example) and `code` then [two](https://b.example) `more` [not a link] *it*");
+        let links: Vec<_> = runs.iter().filter_map(|r| r.link.as_deref()).collect();
+        assert_eq!(links, ["https://a.example", "https://b.example"]);
+        assert_eq!(runs.iter().filter(|r| r.code).map(|r| r.text.as_str()).collect::<Vec<_>>(), ["code", "more"]);
+        assert!(runs.iter().any(|r| r.italic && r.text == "it"));
+    }
 
     fn page() -> Vec<String> {
         vec![

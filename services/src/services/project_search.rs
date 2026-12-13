@@ -84,19 +84,41 @@ fn masked(text: &str, secrets: &[String]) -> String {
 
 /// The segment of a page file a line falls in (from 0): the `<!-- segment -->` lines before it, after the front matter.
 pub fn segment_of(text: &str, line: usize) -> usize {
-    text.lines().take(line).filter(|l| l.trim() == super::page_format::SEPARATOR).count()
+    text.lines()
+        .take(line)
+        .filter(|l| {
+            #[cfg(test)]
+            SEGMENT_LINES_READ.with(|read| read.set(read.get() + 1));
+            l.trim() == super::page_format::SEPARATOR
+        })
+        .count()
+}
+
+// How many lines this thread has read to place matches in their segments, for the test that a page is read once.
+#[cfg(test)]
+thread_local! {
+    static SEGMENT_LINES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A page's group: its title and id, and its matches, each with its segment.
 fn page_group(root: &Path, id: &str, label: Option<&str>, finder: &regex::Regex, secrets: &[String], left: &mut usize) -> Option<Value> {
-    let text = std::fs::read_to_string(root.join(".taskproxy/pages").join(format!("{id}.md"))).ok()?;
+    // (Inside the project once links are followed: a repository can bring its pages folder as a link to anywhere)
+    let file = root.join(".taskproxy/pages").join(format!("{id}.md"));
+    crate::common::ensure_inside_root(root, &file).ok()?;
+    let text = std::fs::read_to_string(file).ok()?;
     let title = super::page_format::parse(&text).title;
     let mut matches = Vec::new();
+    // (Each line's segment counted as the lines go: counted again from the top for each match, a long page of many
+    // matches took time by its lines times its matches)
+    let mut segment = 0;
     for (n, line) in text.lines().enumerate() {
         let start = matches.len();
         line_matches(finder, n, &masked(line, secrets), &mut matches, left);
         for m in &mut matches[start..] {
-            m["segment"] = json!(segment_of(&text, n));
+            m["segment"] = json!(segment);
+        }
+        if line.trim() == super::page_format::SEPARATOR {
+            segment += 1;
         }
     }
     let shown = label.map(String::from).unwrap_or_else(|| if title.is_empty() { id.to_string() } else { title });

@@ -41,6 +41,15 @@ impl KeptTab {
         Self { key, read_for: None, failed: Arc::default(), asked: Arc::default() }
     }
 
+    /// Shows the tab `name` (one of `names`) as though picked, kept with the open project, and not read back over
+    /// until another project opens: for a screen sent to one of its tabs from elsewhere.
+    pub fn choose(&mut self, app: &AppCtx, names: &[&str], at: &mut usize, name: &str) {
+        let Some(i) = names.iter().position(|n| *n == name) else { return };
+        *at = i;
+        self.read_for = Some(shell_view::project_variables(app).map(|(id, _)| id).unwrap_or_default());
+        self.keep(app, name);
+    }
+
     /// Sets `at` to the tab kept in the open project, once each time a project opens. Returns whether it did.
     pub fn restore(&mut self, app: &AppCtx, names: &[&str], at: &mut usize) -> bool {
         let project = shell_view::project_variables(app).map(|(id, _)| id).unwrap_or_default();

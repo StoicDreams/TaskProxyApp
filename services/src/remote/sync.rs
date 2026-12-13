@@ -118,6 +118,13 @@ impl Me {
     }
 }
 
+/// Counts one more change by this computer in `clock`. Clocks come from other computers too, so a count is never
+/// taken past the most there is: one sent at the most would otherwise overflow, which panics or starts again at 0.
+fn count_change(clock: &mut Clock, me: &Me) {
+    let count = clock.entry(me.id.clone()).or_default();
+    *count = count.saturating_add(1);
+}
+
 /// `candidates` without `current`'s value and without repeats, each value once.
 fn alternatives(current: &Version, candidates: impl IntoIterator<Item = Version>) -> Vec<Version> {
     let mut out: Vec<Version> = Vec::new();
@@ -165,7 +172,7 @@ pub(crate) fn local_change(
     now: u64,
 ) -> Entry {
     let mut clock = entry.map(|entry| entry.clock.clone()).unwrap_or_default();
-    *clock.entry(me.id.clone()).or_default() += 1;
+    count_change(&mut clock, me);
     Entry { key: key.clone(), clock, current: me.version(value, kind, deleted, now), others: Vec::new() }
 }
 
@@ -173,7 +180,7 @@ pub(crate) fn local_change(
 /// kept, this computer's shown first, and everyone is asked which to keep.
 fn joined_with_conflict(entry: &Entry, value: Option<String>, kind: &str, me: &Me, now: u64) -> Entry {
     let mut clock = entry.clock.clone();
-    *clock.entry(me.id.clone()).or_default() += 1;
+    count_change(&mut clock, me);
     let current = me.version(value, kind, false, now);
     let mut candidates = vec![entry.current.clone()];
     candidates.extend(entry.others.iter().cloned());
@@ -317,11 +324,23 @@ pub(crate) struct Removal {
     pub at: u64,
 }
 
-/// Takes in removals another computer sent: each computer approved here before it was removed there is removed here
-/// too. One approved again since keeps syncing. Returns whether anything changed.
-pub(crate) fn apply_removals(computers: &mut Vec<Computer>, removed: &mut Vec<Removal>, incoming: &[Removal]) -> bool {
+/// How far ahead of this computer's clock (milliseconds) a removal sent by another computer may be dated. Computers'
+/// clocks differ, but by far less than this; one dated further ahead is no computer's real removal, and is left out:
+/// kept, it could never be overtaken by approving the computer again (one dated at the most a time can be blocked it
+/// for good).
+pub(crate) const REMOVAL_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether a removal's date could be a real one, at `now` on this computer's clock (`REMOVAL_AHEAD_MS`).
+pub(crate) fn dated_possibly(removal: &Removal, now: u64) -> bool {
+    removal.at <= now.saturating_add(REMOVAL_AHEAD_MS)
+}
+
+/// Takes in removals another computer sent, at `now` on this computer's clock: each computer approved here before it
+/// was removed there is removed here too. One approved again since keeps syncing, and a removal dated further ahead
+/// than any clock could be is left out (`dated_possibly`). Returns whether anything changed.
+pub(crate) fn apply_removals(computers: &mut Vec<Computer>, removed: &mut Vec<Removal>, incoming: &[Removal], now: u64) -> bool {
     let mut changed = false;
-    for removal in incoming {
+    for removal in incoming.iter().filter(|removal| dated_possibly(removal, now)) {
         match removed.iter_mut().find(|kept| kept.key == removal.key) {
             Some(kept) if kept.at >= removal.at => {}
             Some(kept) => {
@@ -415,6 +434,23 @@ mod tests {
 
     fn local(name: &str, value: Option<&str>) -> LocalValue {
         LocalValue { key: key(name), value: value.map(String::from), kind: "secret".into(), defined: true }
+    }
+
+    /// A count another computer sent at the most there is doesn't overflow when a change is made here (it panicked,
+    /// with the sync store locked).
+    #[test]
+    fn a_change_after_a_count_at_the_most_there_is_never_overflows() {
+        let sent = Entry {
+            key: key("token"),
+            clock: clock(&[("a", u64::MAX)]),
+            current: me("b").version(Some("theirs".into()), "secret", false, 1),
+            others: vec![me("c").version(Some("other".into()), "secret", false, 1)],
+        };
+        let changed = local_change(Some(&sent), &key("token"), Some("mine".into()), "secret", false, &me("a"), 2);
+        assert_eq!(changed.clock["a"], u64::MAX);
+        assert_eq!(changed.current.value.as_deref(), Some("mine"));
+        assert_eq!(resolve(&sent, 1, &me("a"), 3).unwrap().current.value.as_deref(), Some("other"));
+        assert_eq!(joined_with_conflict(&sent, Some("mine".into()), "secret", &me("a"), 4).clock["a"], u64::MAX);
     }
 
     #[test]
@@ -588,11 +624,26 @@ mod tests {
         let computer = |key: &str, added| Computer { key: key.into(), name: key.into(), added, last_synced: None };
         let mut computers = vec![computer("c", 10), computer("d", 50)];
         let mut removed = Vec::new();
-        assert!(apply_removals(&mut computers, &mut removed, &[Removal { key: "c".into(), at: 20 }, Removal { key: "d".into(), at: 20 }]));
+        assert!(apply_removals(&mut computers, &mut removed, &[Removal { key: "c".into(), at: 20 }, Removal { key: "d".into(), at: 20 }], 30));
         assert_eq!(computers, vec![computer("d", 50)], "d was approved again after it was removed");
         assert_eq!(removed.len(), 2);
-        assert!(!apply_removals(&mut computers, &mut removed, &[Removal { key: "c".into(), at: 20 }]), "known already");
-        assert!(apply_removals(&mut computers, &mut removed, &[Removal { key: "d".into(), at: 60 }]));
+        assert!(!apply_removals(&mut computers, &mut removed, &[Removal { key: "c".into(), at: 20 }], 30), "known already");
+        assert!(apply_removals(&mut computers, &mut removed, &[Removal { key: "d".into(), at: 60 }], 30), "dated a little ahead: another clock");
+        assert!(computers.is_empty());
+    }
+
+    /// A removal dated further ahead of this computer's clock than any clock could be is left out, rather than kept to
+    /// remove the computer again every time it's approved (one dated at the most a time can be did so for good).
+    #[test]
+    fn a_removal_dated_further_ahead_than_any_clock_could_be_is_left_out() {
+        let now = 1_795_000_000_000;
+        let computer = Computer { key: "c".into(), name: "c".into(), added: now, last_synced: None };
+        let mut computers = vec![computer.clone()];
+        let mut removed = Vec::new();
+        let far = [Removal { key: "c".into(), at: u64::MAX }, Removal { key: "c".into(), at: now + REMOVAL_AHEAD_MS + 1 }];
+        assert!(!apply_removals(&mut computers, &mut removed, &far, now));
+        assert_eq!((computers.clone(), removed.len()), (vec![computer], 0));
+        assert!(apply_removals(&mut computers, &mut removed, &[Removal { key: "c".into(), at: now + REMOVAL_AHEAD_MS }], now));
         assert!(computers.is_empty());
     }
 

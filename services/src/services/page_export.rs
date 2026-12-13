@@ -99,7 +99,31 @@ pub(crate) fn store_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf
     Ok(path)
 }
 
+/// `path` as it really is: its folder's links followed as far as it exists, the rest as given.
+fn real(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    while fs::canonicalize(existing).is_err() {
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { return path.to_path_buf() };
+        rest.push(name.to_os_string());
+        existing = parent;
+    }
+    let mut real = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    real.extend(rest.iter().rev());
+    real
+}
+
+/// The project `path` is in, links followed, of the open project and every saved one: an environment file is said
+/// never to go into one (it holds the variables' values, and a project's files are committed).
+fn project_holding(app: &AppCtx, path: &Path) -> Option<String> {
+    let open = app.state::<crate::datatypes::CurrentProject>().lock().map(|p| p.path.clone()).unwrap_or_default();
+    let saved: Vec<String> = app.state::<crate::datatypes::SharedProjects>().lock().map(|l| l.iter().map(|p| p.path.clone()).collect()).unwrap_or_default();
+    let file = real(path);
+    std::iter::once(open).chain(saved).filter(|p| !p.trim().is_empty()).find(|root| file.starts_with(real(Path::new(root))))
+}
+
 /// Asks where to save the page and saves it there. Resolves to the file's name, or nothing when no file was chosen.
+/// An environment file is never saved inside a project (`project_holding`).
 pub async fn export_save(
     app: AppCtx,
     bytes: Option<Vec<u8>>,
@@ -115,6 +139,11 @@ pub async fn export_save(
     else {
         return Ok(None);
     };
+    if extension == "env"
+        && let Some(root) = project_holding(&app, &path)
+    {
+        return Err(format!("An environment file isn't saved inside a project ({root}): its values would be committed with it. Choose a folder outside the project."));
+    }
     fs::write(&path, &bytes).map_err(|err| format!("The page could not be saved: {err}"))?;
     Ok(Some(
         path.file_name()
@@ -145,6 +174,36 @@ pub async fn export_copy_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An environment file (Variables' Save as .env, which promises it never goes into the project) is refused
+    /// inside the open project's folder or any saved project's, links followed; outside them it's written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_env_file_is_never_saved_in_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host) = crate::app::tests::test_app(&dir.path().join("data"));
+        let (open, saved, away) = (dir.path().join("open"), dir.path().join("saved"), dir.path().join("away"));
+        for folder in [&open, &saved, &away] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        app.state::<crate::datatypes::CurrentProject>().lock().unwrap().path = open.to_string_lossy().into_owned();
+        app.state::<crate::datatypes::SharedProjects>().lock().unwrap().push(crate::datatypes::Project::new("Saved", &saved.to_string_lossy()));
+        // (A folder outside that's a link into a project is the project)
+        std::os::unix::fs::symlink(&saved, dir.path().join("into")).unwrap();
+        let headers = HashMap::from([(String::from("x-export-title"), String::from("Prod")), (String::from("x-export-kind"), String::from("env"))]);
+        for inside in [open.join(".env"), saved.join("config/.env"), dir.path().join("into/.env")] {
+            *host.save_to.lock().unwrap() = Some(inside.clone());
+            let refused = export_save(app.clone(), Some(b"KEY=secret".to_vec()), &headers).await.expect_err(&inside.display().to_string());
+            assert!(refused.contains("project"), "{refused}");
+            assert!(!inside.exists() && !saved.join(".env").exists(), "{} written", inside.display());
+        }
+        *host.save_to.lock().unwrap() = Some(away.join("prod.env"));
+        assert_eq!(export_save(app.clone(), Some(b"KEY=secret".to_vec()), &headers).await.unwrap().as_deref(), Some("prod.env"));
+        // (Another kind may go anywhere)
+        let page = HashMap::from([(String::from("x-export-title"), String::from("Notes")), (String::from("x-export-kind"), String::from("md"))]);
+        *host.save_to.lock().unwrap() = Some(open.join("notes.md"));
+        assert!(export_save(app, Some(b"# Notes".to_vec()), &page).await.is_ok());
+    }
 
     #[test]
     fn names_a_file_after_the_page_title() {

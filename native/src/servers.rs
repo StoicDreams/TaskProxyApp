@@ -13,14 +13,18 @@ use taskproxy::commands::Args;
 use taskproxy::services::servers::{SERVERS_FILE, Server, ServerAction, Servers};
 
 enum Incoming {
-    Servers(String, Result<Servers, String>),
-    /// Saved, in the project it was saved in.
-    Saved(Option<String>, Result<Servers, String>),
+    /// The servers read, with their file's hash, for the project asked in.
+    Servers(String, Result<(Servers, String), String>),
+    /// Saved (the file's new hash), in the project it was saved in.
+    Saved(Option<String>, Result<String, String>),
     /// A command started, in this terminal.
     Started(String),
-    /// A command refused until asked: the server's id, the action's name, and the protected environment.
-    Protected(String, String, String),
-    Note(String, &'static str),
+    /// A command refused until asked: the project it was asked in, the server's id, the action's name, and the
+    /// protected environment.
+    Protected(Option<String>, String, String, String),
+    /// A command refused as the project isn't trusted: what to send again once it is (server, action, terminal,
+    /// confirmed), and why.
+    Refused((String, String, String, bool), String),
     /// The hosts the project's database connections are on.
     Hosts(Vec<String>),
     /// A key file chosen in the desktop's dialog.
@@ -147,10 +151,15 @@ pub struct ServersPage {
     pub servers: Option<Result<Servers, String>>,
     /// The server edited in the dialog.
     pub editing: Option<Editing>,
+    /// The servers file's saves, against the copy read (`save_conflict`): a save refused as the file changed since is
+    /// kept, and shown (in the dialog while it's open), until Reload or Save Anyway.
+    saves: crate::save_conflict::Saves<Servers>,
     form: Option<Form>,
     /// The server asked to be deleted, as its dialog had it (found again by its id).
     confirm_delete: Option<Server>,
     pub note: Option<(String, &'static str)>,
+    /// The question asked when the project isn't trusted to run its servers' commands.
+    trust: crate::trust::TrustAsk<(String, String, String, bool)>,
     /// A command started, for the shell to show in Terminals.
     pub started: Option<String>,
     /// A command waiting for the protected environment's question: the server's id and the action's name.
@@ -171,7 +180,7 @@ pub fn address(server: &Server) -> String {
 
 impl ServersPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> ServersPage {
-        ServersPage { app, wake, inbox: Arc::default(), project: None, servers: None, editing: None, form: None, confirm_delete: None, note: None, started: None, confirm: crate::protect::Confirm::default() }
+        ServersPage { app, wake, inbox: Arc::default(), project: None, servers: None, editing: None, saves: crate::save_conflict::Saves::default(), form: None, confirm_delete: None, note: None, trust: crate::trust::TrustAsk::default(), started: None, confirm: crate::protect::Confirm::default() }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -197,10 +206,27 @@ impl ServersPage {
         self.servers = None;
         self.editing = None;
         self.form = None;
-        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it. So is a
+        // command waiting on its protected environment's question: Yes here ran this project's command of that name,
+        // confirmed, without asking about this project's environment)
         self.confirm_delete = None;
-        if let Some(project) = project {
-            self.call("servers_list", json!({}), move |r| Incoming::Servers(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
+        self.confirm = crate::protect::Confirm::default();
+        self.saves.reset();
+        self.read();
+    }
+
+    /// Reads the open project's servers, with their file's hash.
+    fn read(&self) {
+        if let Some(project) = self.project.clone() {
+            self.call("servers_list", json!({}), move |r| {
+                Incoming::Servers(
+                    project,
+                    r.and_then(|v| {
+                        let hash = v["hash"].as_str().unwrap_or(crate::save_conflict::NO_FILE).to_string();
+                        serde_json::from_value(v).map(|servers| (servers, hash)).map_err(|e| e.to_string())
+                    }),
+                )
+            });
         }
     }
 
@@ -209,32 +235,48 @@ impl ServersPage {
         for item in items {
             match item {
                 Incoming::Servers(project, result) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
-                        self.servers = Some(result);
+                    // (While a save is on its way, or refused, what's listed stays as it was read: an answer landing
+                    // meanwhile may be older than the save, and the conflict keeps the read it was made from)
+                    if self.project.as_deref() == Some(project.as_str()) && !self.saves.saving() && self.saves.conflict.is_none() {
+                        if let Ok((_, hash)) = &result {
+                            self.saves.read(hash);
+                        }
+                        self.servers = Some(result.map(|(servers, _)| servers));
                     }
                 }
                 Incoming::Saved(project, _) if project != self.project => {}
-                Incoming::Saved(_, result) => match result {
-                    Ok(servers) => {
-                        self.servers = Some(Ok(servers));
+                Incoming::Saved(_, result) => match self.saves.answered(result) {
+                    crate::save_conflict::Answered::Saved(Some(next)) => self.send_save(next),
+                    crate::save_conflict::Answered::Saved(None) => {
                         self.editing = None;
                         self.form = None;
                         self.note = Some((String::from("Servers saved."), "success"));
+                        self.read();
                     }
-                    // (Said in the dialog, by Save Server, while it's open)
-                    Err(err) => match self.editing.as_mut() {
-                        Some(e) => e.error = Some(format!("The server couldn't be saved: {err}")),
-                        None => self.note = Some((format!("The servers couldn't be saved: {err}"), "danger")),
-                    },
+                    // (Said in the dialog while it's open, with Reload and Save Anyway; else by the page's note)
+                    crate::save_conflict::Answered::Conflict => self.note = None,
+                    // (Said in the dialog, by Save Server, while it's open; what the file holds shown again)
+                    crate::save_conflict::Answered::Failed(err) => {
+                        match self.editing.as_mut() {
+                            Some(e) => e.error = Some(format!("The server couldn't be saved: {err}")),
+                            None => self.note = Some((format!("The servers couldn't be saved: {err}"), "danger")),
+                        }
+                        self.read();
+                    }
                 },
                 Incoming::Started(terminal) => self.started = Some(terminal),
-                Incoming::Protected(server, action, env) => {
+                // (Asked in another project: its question isn't this one's)
+                Incoming::Protected(project, ..) if project != self.project => {}
+                Incoming::Protected(_, server, action, env) => {
                     // (A command that looks like it deletes data asks for the environment's name typed)
                     let command = self.servers.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.servers.iter().find(|x| x.id == server)).and_then(|s| s.actions.iter().find(|a| a.name == action)).map(|a| a.command.clone()).unwrap_or_default();
                     self.confirm.ask((server, action), env, crate::protect::deletes_data(&command));
                 }
-                Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
-                Incoming::Note(..) => {}
+                Incoming::Refused(asked, err) => {
+                    if !self.trust.ask_if_refused(&self.app, &err, asked.clone()) {
+                        self.note = Some((format!("{} couldn't start: {err}", asked.2), "danger"));
+                    }
+                }
                 Incoming::Hosts(hosts) => {
                     if let Some(form) = self.form.as_mut() {
                         form.db_hosts = Some(hosts);
@@ -249,10 +291,36 @@ impl ServersPage {
         }
     }
 
-    fn save(&self, servers: Servers) {
-        let sent = servers.clone();
+    /// Saves `servers` against the file as read: one at a time, a refusal kept as the conflict. (What's listed
+    /// stays the file's, read again once saved: the dialog places its server in it, so a change shown before it's
+    /// saved would be placed twice)
+    fn save(&mut self, servers: Servers) {
+        if let Some(next) = self.saves.save(servers) {
+            self.send_save(next);
+        }
+    }
+
+    /// Sends a save: the servers, the hash of the file they were made from, and whether to write over a newer one.
+    fn send_save(&self, (servers, base, force): (Servers, String, bool)) {
         let project = self.project.clone();
-        self.call("servers_save", json!({ "servers": servers }), move |r| Incoming::Saved(project, r.map(|_| sent)));
+        self.call("servers_save", json!({ "servers": servers, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
+    }
+
+    /// A save refused as the servers file changed since it was read, by the page's note while no dialog is open:
+    /// Reload reads the file again, Save Anyway writes the change over it.
+    fn conflict_ui(&mut self, ui: &mut Ui) {
+        if self.editing.is_some() {
+            return;
+        }
+        match self.saves.ui(ui, SERVERS_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => self.read(),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.saves.save_anyway() {
+                    self.send_save(next);
+                }
+            }
+            None => {}
+        }
     }
 
     fn run(&self, server: &Server, action: &ServerAction) {
@@ -261,12 +329,13 @@ impl ServersPage {
     }
 
     fn send(&self, server: String, action: String, terminal: String, confirmed: bool) {
-        let asked = (server.clone(), action.clone());
+        let (asked, project) = ((server.clone(), action.clone()), self.project.clone());
+        let again = (server.clone(), action.clone(), terminal.clone(), confirmed);
         self.call("server_run", json!({ "server": server, "action": action, "confirmed": confirmed }), move |r| match r {
             Ok(_) => Incoming::Started(terminal),
             Err(err) => match crate::protect::refused_env(&err) {
-                Some(env) => Incoming::Protected(asked.0, asked.1, env),
-                None => Incoming::Note(format!("{terminal} couldn't start: {err}"), "danger"),
+                Some(env) => Incoming::Protected(project, asked.0, asked.1, env),
+                None => Incoming::Refused(again, err),
             },
         });
     }
@@ -274,6 +343,10 @@ impl ServersPage {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load();
         self.receive();
+        let wake = self.wake.clone();
+        if let Some((server, action, terminal, confirmed)) = self.trust.ui(ui, &self.app, &wake) {
+            self.send(server, action, terminal, confirmed);
+        }
         if let Some((server, action)) = self.confirm.ui(ui, "run this on the server") {
             let found = self.servers.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.servers.iter().find(|x| x.id == server).cloned());
             if let Some(found) = found
@@ -301,6 +374,7 @@ impl ServersPage {
         {
             self.note = None;
         }
+        self.conflict_ui(ui);
         let servers = match (&self.servers, servers) {
             (_, Some(servers)) => servers,
             (Some(Err(err)), _) => {
@@ -324,7 +398,7 @@ impl ServersPage {
         }
         let mut edit = None;
         let mut run = None;
-        ui.scroll_area("servers", f32::INFINITY, |ui| {
+        crate::layout::page_scroll_area(ui, "servers", |ui| {
             for (at, server) in servers.servers.iter().enumerate() {
                 if at > 0 {
                     ui.add_space(crate::layout::ROW_GAP);
@@ -408,13 +482,21 @@ impl ServersPage {
         let (mut open, mut pick) = (true, false);
         let port = e.port();
         let ready = !e.server.name.trim().is_empty() && !e.server.host.trim().is_empty() && port.is_ok();
-        let error = e.error.clone();
+        // (A save refused as the file changed since it was read: said here, with Reload and Save Anyway)
+        let conflict = self.saves.conflict.is_some();
+        let error = if conflict { Some(crate::save_conflict::conflict_text(SERVERS_FILE)) } else { e.error.clone() };
         let title = if e.at.is_some() { "Edit Server" } else { "Add Server" };
-        let answer = crate::layout::DialogForm::new(title, &[crate::widgets::Action::icon("Save Server", "check", "success").enabled(ready)])
+        let ready = ready && !self.saves.saving();
+        let actions = if conflict {
+            vec![crate::widgets::Action::icon("Reload", "refresh", "secondary"), crate::widgets::Action::icon("Save Anyway", "save", "danger").enabled(ready)]
+        } else {
+            vec![crate::widgets::Action::icon("Save Server", "check", "success").enabled(ready)]
+        };
+        let answer = crate::layout::DialogForm::new(title, &actions)
             .width(720.0)
             .danger(e.at.is_some().then(|| crate::widgets::Action::icon("Delete Server", "trash", "danger")))
             .hint((!ready).then_some("Give it a name and a host to save it."))
-            .alert(error.as_deref().map(|err| (err, "danger")))
+            .alert(error.as_deref().map(|err| (err, if conflict { "warning" } else { "danger" })))
             .show(ui, &mut open, |ui| {
                 crate::widgets::text_field(ui, "Name", &mut e.server.name, "Web 1", false);
                 crate::layout::section(ui, "Where it is", None, |_| {});
@@ -491,13 +573,30 @@ impl ServersPage {
             self.form = None;
             return;
         }
-        if answer.pressed == Some(0) && ready {
+        // Reload, asked first: the dialog closes and the file's servers are read again, this change lost
+        if conflict && answer.pressed == Some(0) {
+            self.saves.ask_reload();
+        }
+        if self.saves.reload_question(ui, SERVERS_FILE) {
+            (self.editing, self.form) = (None, None);
+            self.read();
+            return;
+        }
+        let anyway = conflict && answer.pressed == Some(1);
+        if (anyway || (!conflict && answer.pressed == Some(0))) && ready {
             match e.repeated_name() {
                 Some(name) => e.error = Some(format!("Two commands are named {name}: give each a name of its own.")),
                 None => {
                     let next = e.saved_in(servers);
                     e.error = None;
-                    self.save(next);
+                    if anyway {
+                        // (The dialog's change as it is now, over the file as it is now)
+                        if let Some(next) = self.saves.save_anyway_with(next) {
+                            self.send_save(next);
+                        }
+                    } else {
+                        self.save(next);
+                    }
                 }
             }
         }
@@ -550,6 +649,26 @@ mod tests {
         assert!(page.confirm_delete.is_none());
     }
 
+    /// A command waiting on one project's protected environment was asked again in the next project opened, and its
+    /// Yes ran that project's command of the same server and name, confirmed, never asking about its own environment;
+    /// a refusal answered for the project before raised the question in the next too.
+    #[test]
+    fn a_command_question_from_another_project_is_not_asked_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = ServersPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/before"));
+        page.confirm.ask((String::from("web"), String::from("Restart")), String::from("prod"), false);
+        page.load();
+        assert!(page.confirm.pending.is_none(), "asked in the project before");
+        page.inbox.lock().unwrap().push(Incoming::Protected(Some(String::from("/projects/before")), String::from("web"), String::from("Restart"), String::from("prod")));
+        page.receive();
+        assert!(page.confirm.pending.is_none(), "refused in the project before");
+        page.inbox.lock().unwrap().push(Incoming::Protected(None, String::from("web"), String::from("Restart"), String::from("prod")));
+        page.receive();
+        assert!(page.confirm.pending.is_some(), "refused here: asked");
+    }
+
     /// A server edited replaces itself even when the list changed while its dialog was open, never the server now at
     /// the place it had then; Delete finds it the same way.
     #[test]
@@ -583,6 +702,61 @@ mod tests {
         let saved = e.server();
         assert_eq!((saved.host.as_str(), saved.port, saved.actions.len(), saved.actions[0].name.as_str()), ("web1", None, 1, "uptime"));
         assert_eq!(Editing { other_port: true, port: String::from("70000"), ..e }.port(), Err(()));
+    }
+
+    /// A server saved after the servers file changed on disk (a pull) is refused, its dialog staying open with the
+    /// conflict and the file left as it is; Reload (asked first) closes it and reads the file, and Save Anyway writes
+    /// the dialog's server over the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_saved_over_a_file_changed_since_is_a_conflict_in_its_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(SERVERS_FILE), r#"{ "servers": [] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(ServersPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1200.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>, &ServersPage) -> bool| {
+            let started = Instant::now();
+            while !done(h, &page.borrow()) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                crate::ui::settle(h);
+            }
+            crate::ui::settle(h);
+        };
+        until(&mut h, "read", &|_, p| p.servers.is_some());
+        let theirs = r#"{ "servers": [{ "id": "db1", "name": "Db", "host": "db1" }] }"#;
+        let add = |page: &std::rc::Rc<std::cell::RefCell<ServersPage>>| page.borrow_mut().editing = Some(Editing { server: Server { name: String::from("Web"), host: String::from("web1"), ..Default::default() }, port: String::new(), other_port: false, commands: Vec::new(), at: None, was: None, error: None });
+        std::fs::write(root.join(SERVERS_FILE), theirs).unwrap();
+        add(&page);
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Save Server");
+        until(&mut h, "the conflict", &|h, _| h.query(Role::Button, "Save Anyway").is_some());
+        h.get(Role::Dialog, "Add Server");
+        assert_eq!(std::fs::read_to_string(root.join(SERVERS_FILE)).unwrap(), theirs, "nothing written over it");
+        h.click(Role::Button, "Reload");
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Discard My Change");
+        until(&mut h, "read again", &|_, p| p.editing.is_none() && p.servers.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.servers.iter().map(|s| s.name.as_str()).eq(["Db"]))));
+        std::fs::write(root.join(SERVERS_FILE), r#"{ "servers": [] }"#).unwrap();
+        add(&page);
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Save Server");
+        until(&mut h, "the conflict again", &|h, _| h.query(Role::Button, "Save Anyway").is_some());
+        h.click(Role::Button, "Save Anyway");
+        until(&mut h, "saved anyway", &|_, p| p.editing.is_none());
+        let saved: Servers = serde_json::from_str(&std::fs::read_to_string(root.join(SERVERS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Db", "Web"]);
     }
 
     /// Save Server refuses two commands of one name, saying so in the dialog, since a command is found by its name and
@@ -643,10 +817,9 @@ mod tests {
             let started = Instant::now();
             while !done(&page.borrow()) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
-            h.step();
+            crate::ui::settle(h);
         };
         until(&mut h, "read", &|p| p.servers.is_some());
         h.click(Role::Button, "Add Server");
@@ -673,7 +846,7 @@ mod tests {
         let started = Instant::now();
         while !asked.lock().unwrap().iter().any(|a| a == "pick file Choose a key file") {
             assert!(started.elapsed() < Duration::from_secs(60), "the desktop's dialog asked");
-            std::thread::sleep(Duration::from_millis(5));
+            crate::ui::settle(&mut h);
         }
         let ssh = format!("pick file in {}", dir.path().join("home/.ssh").display());
         assert!(asked.lock().unwrap().contains(&ssh), "opened in ~/.ssh: {:?}", asked.lock().unwrap());
@@ -693,22 +866,21 @@ mod tests {
         until(&mut h, "saved", &|p| p.editing.is_none() && p.servers.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.servers.len() == 1)));
         let saved = std::fs::read_to_string(root.join(SERVERS_FILE)).unwrap();
         assert!(saved.contains("\"host\": \"web1.example.com\"") && saved.contains("\"command\": \"df -h /\""), "{saved}");
-        // Not trusted yet: refused, said by the button
+        // Not trusted yet: asked to trust it (2026-12-12: only a note said to), and once trusted, ssh runs in
+        // Terminals with the command as written
         h.click(Role::Button, "Disk");
         crate::ui::settle(&mut h);
-        until(&mut h, "refused", &|p| p.note.as_ref().is_some_and(|n| n.0.contains("Trust ")));
-        // Trusted: ssh runs in Terminals with the command as written
-        let patch = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
-        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(patch).unwrap()).await.unwrap();
-        h.click(Role::Button, "Disk");
+        until(&mut h, "asked", &|p| p.trust.asking());
+        h.click(Role::Button, "Trust Project");
         crate::ui::settle(&mut h);
         until(&mut h, "started", &|p| p.started.is_some());
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
         assert_eq!(page.borrow().started.as_deref(), Some("Web 1: Disk"));
         let started = Instant::now();
         let ran = || pwsh.lock().unwrap().iter().map(|r| r.script.clone()).collect::<Vec<_>>();
         while !ran().iter().any(|s| s.contains("& ssh -o ConnectTimeout=15 -t -p 2222 -- 'deploy@web1.example.com' 'df -h /'")) {
             assert!(started.elapsed() < Duration::from_secs(60), "{:?}", ran());
-            std::thread::sleep(Duration::from_millis(5));
+            crate::ui::settle(&mut h);
         }
         // (Its run ended before the next, which would otherwise be refused as already running)
         let started = Instant::now();

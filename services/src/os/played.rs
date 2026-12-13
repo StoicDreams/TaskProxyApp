@@ -190,6 +190,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Default)]
 pub struct Played(Arc<Inner>);
 
+/// Task Proxy's own program on a played computer (`Os::own_program`): a test plays it with `program` to run Proxy
+/// Terminal as the real one does.
+pub const OWN_PROGRAM: &str = "taskproxy";
+
 /// The first pid a played program gets: far from Task Proxy's own, so nothing mistakes one for a real process.
 const FIRST_PID: u32 = 4_000_000;
 
@@ -879,6 +883,10 @@ impl Os for Played {
 
     fn host_name(&self) -> Option<String> {
         Some(String::from("played-computer"))
+    }
+
+    fn own_program(&self) -> Option<String> {
+        Some(String::from(OWN_PROGRAM))
     }
 
     fn os_release(&self) -> Option<String> {

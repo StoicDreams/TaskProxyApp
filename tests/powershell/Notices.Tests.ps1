@@ -9,11 +9,12 @@ BeforeAll {
     function Invoke-Notices([string]$Dir, [string[]]$Arguments = @()) { Invoke-Script $Dir (Join-Path $Dir 'PowerShell' 'Notices.ps1') $Arguments }
 
     # The app (taskproxy-native, in the project's workspace with the services) uses crate a, which ships its licence, b,
-    # which ships none, and the services (taskproxy), which use e; c is only for its tests, and d only builds a. g is from
-    # crates.io, patched to a local copy by the project's .cargo/config.toml, as the app's Fabric crates are.
-    function New-Project {
+    # which ships none, and the services (taskproxy), which use e; c is only for its tests, and d only builds a. g is a
+    # local copy the project's .cargo/config.toml patches in, as it does the Fabric checkouts, which the notices never read.
+    function New-Project([string]$Folder) {
         $dir = New-TempFolder 'notices-'
-        New-Item -ItemType Directory -Path (Join-Path $dir 'PowerShell') | Out-Null
+        if ($Folder) { $dir = Join-Path $dir $Folder }
+        New-Item -ItemType Directory -Path (Join-Path $dir 'PowerShell') -Force | Out-Null
         Copy-Item (Join-Path $Scripts 'Notices.ps1') (Join-Path $dir 'PowerShell' 'Notices.ps1')
         New-Item -ItemType Directory -Path (Join-Path $dir 'tools') | Out-Null
         Copy-Item (Join-Path $Root 'tools' 'notices') (Join-Path $dir 'tools' 'notices') -Recurse
@@ -21,7 +22,7 @@ BeforeAll {
         Write-File $dir 'Docs/LICENSE-APACHE' (Read-File $Root 'Docs/LICENSE-APACHE')
         Write-File $dir 'Cargo.toml' "[workspace]`nmembers = [`"services`", `"native`"]`nresolver = `"2`"`n"
         Write-File $dir 'services/Cargo.toml' (Get-Crate 'taskproxy' 'MIT OR Apache-2.0' "[dependencies]`ne = { path = `"../deps/e`" }`n")
-        Write-File $dir 'native/Cargo.toml' (Get-Crate 'taskproxy-native' 'MIT OR Apache-2.0' "[dependencies]`ntaskproxy = { path = `"../services`" }`na = { path = `"../deps/a`" }`nb = { path = `"../deps/b`" }`ng = `"1.0`"`n`n[dev-dependencies]`nc = { path = `"../deps/c`" }`n")
+        Write-File $dir 'native/Cargo.toml' (Get-Crate 'taskproxy-native' 'MIT OR Apache-2.0' "[dependencies]`ntaskproxy = { path = `"../services`" }`na = { path = `"../deps/a`" }`nb = { path = `"../deps/b`" }`n`n[dev-dependencies]`nc = { path = `"../deps/c`" }`n")
         Write-File $dir 'deps/a/Cargo.toml' (Get-Crate 'a' 'MIT' "[build-dependencies]`nd = { path = `"../d`" }`n")
         Write-File $dir 'deps/a/LICENSE-MIT' "Copyright (c) the a authors`r`nPermission is granted.   `r`n"
         Write-File $dir 'deps/b/Cargo.toml' (Get-Crate 'b' 'Zlib')
@@ -54,9 +55,8 @@ Describe 'Notices.ps1' {
         $text | Should -MatchExactly (Text "Copyright (c) the a authors`nPermission is granted.`n")
         $text | Should -MatchExactly '\nb\n {2}Licence: Zlib\n {2}By: b author\n {2}Texts: \[\d+\] the standard Zlib text\n'
         $text | Should -MatchExactly (Text (Read-File $Root 'tools/notices/licenses/Zlib.txt').Trim())
-        # The services' crates, and one the app's local patch gives
+        # The services' crates
         $text | Should -MatchExactly (Text 'e licence text')
-        $text | Should -MatchExactly (Text 'g licence text')
         # Not the app's own crates, nor what only tests it or builds a crate
         $text | Should -Not -MatchExactly '\n(taskproxy|taskproxy-native|c|d)\n {2}Licence'
         $text | Should -Not -MatchExactly (Text 'c licence text')
@@ -66,6 +66,16 @@ Describe 'Notices.ps1' {
         $text | Should -MatchExactly (Text 'Copyright (c) Stoic Dreams')
         # No version, so the file never holds the app's
         $text | Should -Not -MatchExactly (Text '2.3.4')
+    }
+
+    It 'writes the notices of a project whose folder name has [ ] in it, and checks them' {
+        # (The folder was read as a wildcard: no app was found to list, and cargo was never asked)
+        $dir = New-Project 'App [old]'
+        $result = Invoke-Notices $dir
+        $result.Code | Should -Be 0 -Because $result.Output
+        Read-File $dir 'native/THIRD-PARTY-NOTICES.txt' | Should -MatchExactly (Text 'e licence text')
+        $check = Invoke-Notices $dir '-Check'
+        $check.Code | Should -Be 0 -Because $check.Output
     }
 
     It 'lists two versions of one crate, and their texts, in version order whatever order they are depended on' {
@@ -90,6 +100,34 @@ Describe 'Notices.ps1' {
         $one = [regex]::Match($text, "---- \[(\d+)\] ----\n\nh 1 licence text").Groups[1].Value
         $two = [regex]::Match($text, "---- \[(\d+)\] ----\n\nh 2 licence text").Groups[1].Value
         @($found.Groups[1].Value, $found.Groups[2].Value) | Should -Be @($one, $two)
+    }
+
+    It "lists the licences of others' work a crate bundles, which its NOTICES.md names" {
+        $dir = New-Project
+        Write-File $dir 'deps/e/syntaxes/NOTICES.md' "# Notices`n`n| Package | Licence |`n| --- | --- |`n| One | One/LICENSE.txt |`n| Two | Two/COPYING |`n| Gone | Gone/LICENSE |`n"
+        Write-File $dir 'deps/e/syntaxes/One/LICENSE.txt' "one bundled licence`n"
+        Write-File $dir 'deps/e/syntaxes/Two/COPYING' "two bundled licence`n"
+        $result = Invoke-Notices $dir
+        $result.Code | Should -Be 0 -Because $result.Output
+        $text = Read-File $dir 'native/THIRD-PARTY-NOTICES.txt'
+        $text | Should -MatchExactly '
+e
+ {2}Licence: MIT
+ {2}By: e author
+ {2}Texts: \[\d+\] LICENSE, \[\d+\] syntaxes/One/LICENSE\.txt, \[\d+\] syntaxes/Two/COPYING\n'
+        $text | Should -MatchExactly (Text 'one bundled licence')
+        $text | Should -MatchExactly (Text 'two bundled licence')
+    }
+
+    # (2026-12-13: notices written from the checkouts differed from those of the crates on crates.io, which CI reads)
+    It 'reads the crates without the local patches of .cargo/config.toml, which never reach Cargo.lock' {
+        $dir = New-Project
+        # (As a local build leaves it)
+        Read-File $dir 'Cargo.lock' | Should -MatchExactly (Text 'patch.unused')
+        $result = Invoke-Notices $dir
+        $result.Code | Should -Be 0 -Because $result.Output
+        Read-File $dir 'native/THIRD-PARTY-NOTICES.txt' | Should -Not -MatchExactly (Text 'g licence text')
+        Read-File $dir 'Cargo.lock' | Should -Not -MatchExactly (Text 'patch.unused')
     }
 
     It '-Check passes on the file it writes, and fails on one that differs, writing nothing' {

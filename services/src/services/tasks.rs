@@ -114,10 +114,11 @@ pub(crate) fn with_store<T>(app: &AppCtx, scope: Scope, work: impl FnOnce(&mut S
         Scope::Project => {
             let root = open_root(app)?;
             let mut held = state.project.lock().map_err(|e| e.to_string())?;
+            // (`.taskproxy` may be a link a repository brought, leading out of the project: asked each time, as a
+            // checkout or pull can make it one after the store opened, and its writes would follow it)
+            crate::common::ensure_inside_root(&root, &root.join(DATA_DIR))
+                .map_err(|_| format!("{DATA_DIR} leads outside the project, so its tasks aren't read or written."))?;
             if held.as_ref().is_none_or(|(at, _)| *at != root) {
-                // (`.taskproxy` may be a link a repository brought, leading out of the project)
-                crate::common::ensure_inside_root(&root, &root.join(DATA_DIR))
-                    .map_err(|_| format!("{DATA_DIR} leads outside the project, so its tasks aren't read or written."))?;
                 let store = Store::open(root.join(DATA_DIR)).map_err(|err| format!("The project's tasks can't be read: {err}"))?;
                 *held = Some((root, store));
             }
@@ -145,12 +146,21 @@ fn changed(app: &AppCtx, scope: Scope, ids: &[String], removed: &[String]) {
     crate::events::send(app, CHANGED, json!({ "scope": scope.name(), "changed": ids, "removed": removed }));
 }
 
-/// After a change: the window told, and the computer's items compared for sync (awaited, so an exchange arriving
-/// right after can't take the change back).
-async fn after(app: &AppCtx, scope: Scope, ids: &[String], removed: &[String]) {
+/// Taken before changing a scope's items and given to `after`: while held, sync can't compare the computer's items. (An
+/// exchange with another computer ending between a change and its comparison took the item's older text for the one to
+/// keep and wrote it over the change, 2026-12-13.)
+async fn hold(app: &AppCtx, scope: Scope) -> Option<crate::remote::variable_sync::Working<'_>> {
+    match scope {
+        Scope::Computer => Some(crate::remote::variable_sync::hold(app).await),
+        Scope::Project => None,
+    }
+}
+
+/// After a change: the window told, and the computer's items compared for sync, still `held` from before the change.
+async fn after(app: &AppCtx, scope: Scope, ids: &[String], removed: &[String], held: Option<crate::remote::variable_sync::Working<'_>>) {
     changed(app, scope, ids, removed);
-    if scope == Scope::Computer {
-        crate::remote::variable_sync::tasks_edited(app).await;
+    if let Some(working) = held {
+        crate::remote::variable_sync::tasks_edited(app, working).await;
     }
 }
 
@@ -494,6 +504,7 @@ fn save_following_links(store: &mut Store, item: Item, base: Option<Version>, ol
 /// `theirsVersion` as the base keeps the edit.
 pub async fn tasks_save(app: &AppCtx, scope: Scope, edit: ItemEdit, base: Option<String>, from_browser: bool) -> Result<Value, String> {
     let base = version_of(base.as_deref())?;
+    let held = hold(app, scope).await;
     let answer = with_store(app, scope, |store| {
         let stored = store.get(&edit.id).cloned();
         let start = match (&stored, edit.kind.as_deref().and_then(Kind::from_name)) {
@@ -533,7 +544,7 @@ pub async fn tasks_save(app: &AppCtx, scope: Scope, edit: ItemEdit, base: Option
         }
     })?;
     if !answer.1.is_empty() {
-        after(app, scope, &answer.1, &[]).await;
+        after(app, scope, &answer.1, &[], held).await;
     }
     Ok(answer.0)
 }
@@ -548,6 +559,7 @@ pub async fn tasks_new(app: &AppCtx, scope: Scope, kind: &str, name: &str, filte
     if name.trim().is_empty() {
         return Err(String::from("An item needs a name."));
     }
+    let held = hold(app, scope).await;
     let item = with_store(app, scope, |store| {
         let mut item = store.new_item(kind, name, &filter.filter().inherited_tags(), &now());
         follow_flow(&mut item, true);
@@ -557,13 +569,14 @@ pub async fn tasks_new(app: &AppCtx, scope: Scope, kind: &str, name: &str, filte
         Ok(shown(store, store.get(&item.id).unwrap_or(&item)))
     })?;
     let id = item["id"].as_str().unwrap_or_default().to_string();
-    after(app, scope, &[id], &[]).await;
+    after(app, scope, &[id], &[], held).await;
     Ok(item)
 }
 
 /// Chooses a proposed solution: it becomes Planned (unless it's further along already), and the other solutions still
 /// proposed (Concept, or with no status) for the same problems are Cancelled. The ids changed.
 pub async fn tasks_choose_solution(app: &AppCtx, scope: Scope, id: &str) -> Result<Value, String> {
+    let held = hold(app, scope).await;
     let changed = with_store(app, scope, |store| {
         let chosen = store.get(id).cloned().ok_or_else(|| format!("No item {id}"))?;
         if chosen.kind != Kind::Solution {
@@ -595,24 +608,26 @@ pub async fn tasks_choose_solution(app: &AppCtx, scope: Scope, id: &str) -> Resu
         }
         Ok(changed)
     })?;
-    after(app, scope, &changed, &[]).await;
+    after(app, scope, &changed, &[], held).await;
     Ok(json!({ "changed": changed }))
 }
 
 /// Removes an item's file.
 pub async fn tasks_delete(app: &AppCtx, scope: Scope, id: &str) -> Result<Value, String> {
+    let held = hold(app, scope).await;
     let item = with_store(app, scope, |store| {
         require_links(store, &[], &[id])?;
         store.delete(id).map_err(error)
     })?;
-    after(app, scope, &[], std::slice::from_ref(&item.id)).await;
+    after(app, scope, &[], std::slice::from_ref(&item.id), held).await;
     Ok(json!({ "deleted": item.id }))
 }
 
 /// Moves an item between two others (by id; none for the start or end), writing only its file. Its new sort key.
 pub async fn tasks_move(app: &AppCtx, scope: Scope, id: &str, above: Option<String>, below: Option<String>) -> Result<Value, String> {
+    let held = hold(app, scope).await;
     let order = with_store(app, scope, |store| store.move_between(id, above.as_deref(), below.as_deref()).map_err(error))?;
-    after(app, scope, &[id.to_string()], &[]).await;
+    after(app, scope, &[id.to_string()], &[], held).await;
     Ok(json!({ "order": order }))
 }
 
@@ -623,6 +638,7 @@ pub async fn tasks_tag(app: &AppCtx, scope: Scope, id: &str, tag: &str, on: bool
     if tag.is_empty() {
         return Err(String::from("That isn't a tag."));
     }
+    let held = hold(app, scope).await;
     let answer = with_store(app, scope, |store| {
         let before = store.get(id).cloned().ok_or_else(|| format!("No item {id}"))?;
         let mut item = before.clone();
@@ -640,7 +656,7 @@ pub async fn tasks_tag(app: &AppCtx, scope: Scope, id: &str, tag: &str, on: bool
         Ok((saved, true))
     })?;
     if answer.1 {
-        after(app, scope, &[id.to_string()], &[]).await;
+        after(app, scope, &[id.to_string()], &[], held).await;
     }
     Ok(answer.0)
 }
@@ -652,11 +668,12 @@ pub fn tasks_quick_tags(app: &AppCtx, scope: Scope) -> Result<Value, String> {
 
 /// Sets the quick tags offered (plain words, each once). The set kept.
 pub async fn tasks_set_quick_tags(app: &AppCtx, scope: Scope, tags: Vec<String>) -> Result<Value, String> {
+    let held = hold(app, scope).await;
     let kept = with_store(app, scope, |store| {
         store.set_quick_tags(&tags).map_err(|err| err.to_string())?;
         Ok(store.quick_tags())
     })?;
-    after(app, scope, &[], &[]).await;
+    after(app, scope, &[], &[], held).await;
     Ok(json!(kept))
 }
 
@@ -672,6 +689,7 @@ pub fn tasks_story_preview(app: &AppCtx, scope: Scope, id: &str) -> Result<Value
 
 /// Publishes a problem: writes its story and removes the problem's and its solutions' files. The story.
 pub async fn tasks_publish(app: &AppCtx, scope: Scope, id: &str) -> Result<Value, String> {
+    let held = hold(app, scope).await;
     let (story, removed) = with_store(app, scope, |store| {
         let mut removed: Vec<String> = store.story_parts(id).iter().map(|s| s.id.clone()).collect();
         removed.push(id.to_string());
@@ -681,7 +699,7 @@ pub async fn tasks_publish(app: &AppCtx, scope: Scope, id: &str) -> Result<Value
         Ok((plain(&story), removed))
     })?;
     let story_id = story["id"].as_str().unwrap_or_default().to_string();
-    after(app, scope, &[story_id], &removed).await;
+    after(app, scope, &[story_id], &removed, held).await;
     Ok(story)
 }
 
@@ -703,7 +721,14 @@ pub async fn tasks_all_projects(app: &AppCtx, filter: FilterArg) -> Result<Value
                 .into_iter()
                 .map(|(name, path)| {
                     let dir = Path::new(&path).join(DATA_DIR);
-                    let read = if dir.is_dir() { Store::open(&dir).map_err(|err| err.to_string()) } else { Store::with_backend(taskproxy_items::MemoryBackend::new()).map_err(|err| err.to_string()) };
+                    // (As the open project's are: never through a `.taskproxy` that's a link out of the project)
+                    let read = if !dir.is_dir() {
+                        Store::with_backend(taskproxy_items::MemoryBackend::new()).map_err(|err| err.to_string())
+                    } else if crate::common::ensure_inside_root(Path::new(&path), &dir).is_err() {
+                        Err(format!("{DATA_DIR} leads outside the project, so its tasks aren't read."))
+                    } else {
+                        Store::open(&dir).map_err(|err| err.to_string())
+                    };
                     match read {
                         Ok(store) => json!({ "name": name, "path": path, "open": path == open, "items": store.list(&filter).into_iter().map(|i| shown(&store, i)).collect::<Vec<_>>() }),
                         Err(err) => json!({ "name": name, "path": path, "open": path == open, "items": [], "error": err }),

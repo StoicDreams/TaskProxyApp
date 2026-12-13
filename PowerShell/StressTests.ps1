@@ -55,7 +55,7 @@ function Invoke-UiStress([string[]]$Changed) {
         $changedSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$Changed)
         $found = [System.Collections.Generic.HashSet[string]]::new()
         foreach ($entry in Get-ChildItem '.test-cache' -Filter '*.json') {
-            $record = Get-Content $entry.FullName -Raw | ConvertFrom-Json
+            $record = Get-Content -LiteralPath $entry.FullName -Raw | ConvertFrom-Json
             $spec = ($record.id -split ' > ')[1]
             if (-not $spec -or $found.Contains($spec)) { continue }
             foreach ($key in $record.deps.PSObject.Properties.Name) {
@@ -64,7 +64,7 @@ function Invoke-UiStress([string[]]$Changed) {
         }
         # Specs changed themselves, including ones the cache never records, such as those that run scripts.
         foreach ($path in $Changed) {
-            if ($path -like 'tests/*.spec.mjs' -and (Test-Path $path)) { [void]$found.Add($path) }
+            if ($path -like 'tests/*.spec.mjs' -and (Test-Path -LiteralPath $path)) { [void]$found.Add($path) }
         }
         $specs = @($found | Sort-Object)
         if (-not $specs.Count) {
@@ -204,7 +204,9 @@ function Invoke-RustStress([string[]]$Changed) {
     }
 }
 
-Push-Location (Split-Path $PSScriptRoot -Parent)
+# (Back with Set-Location -LiteralPath: Pop-Location reads [ ] in the folder it returns to as a wildcard, 2026-12-10)
+$startedIn = (Get-Location).ProviderPath
+Set-Location -LiteralPath (Split-Path $PSScriptRoot -Parent)
 try {
     $ui = Test-Path 'package.json'
     $rust = Test-Path 'Cargo.toml'
@@ -231,5 +233,5 @@ try {
     if (-not $passed) { exit 1 }
 }
 finally {
-    Pop-Location
+    Set-Location -LiteralPath $startedIn
 }

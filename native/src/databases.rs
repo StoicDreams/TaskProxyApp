@@ -10,16 +10,27 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
-use taskproxy::services::databases::{Connection, Databases, KINDS, Place};
+use taskproxy::services::databases::{Connection, DATABASES_FILE, Databases, KINDS, Place};
 
 enum Incoming {
-    Listed(String, Result<Databases, String>),
-    Saved(Option<String>, Result<Databases, String>),
-    /// What the dialog chooses from: the project's SQLite files and saved servers' hosts.
-    Files(Vec<String>),
-    Hosts(Vec<String>),
-    /// A connection tested: its id, and its tables or why not.
-    Tested(String, Result<Value, String>),
+    /// The connections read, with their file's hash, for the project asked in.
+    Listed(String, Result<(Databases, String), String>),
+    /// Saved (the file's new hash), in the project it was saved in.
+    Saved(Option<String>, Result<String, String>),
+    /// What the dialog chooses from, for the project it was asked in: the project's SQLite files and saved servers'
+    /// hosts.
+    Files(Option<String>, Vec<String>),
+    Hosts(Option<String>, Vec<String>),
+    /// A connection tested, in the project it was asked in: its id, and its tables or why not.
+    Tested(Option<String>, String, Result<Value, String>),
+}
+
+impl Editing {
+    /// Whether a port typed (under Another port) isn't a port: it was saved as none, so the connection went to the
+    /// kind's own port without a word.
+    pub fn port_wrong(&self) -> bool {
+        self.connection.kind != "sqlite" && self.ports.iter().any(|(env, typed)| self.connection.environments.contains_key(env) && !typed.trim().is_empty() && typed.trim().parse::<u16>().ok().filter(|p| *p > 0).is_none())
+    }
 }
 
 /// The environment a place for every environment is kept under.
@@ -46,6 +57,9 @@ pub struct DatabasesPage {
     project: Option<String>,
     pub databases: Option<Result<Databases, String>>,
     pub editing: Option<Editing>,
+    /// The databases file's saves, against the copy read (`save_conflict`): a save refused as the file changed since
+    /// is kept, and shown (in the dialog while it's open), until Reload or Save Anyway.
+    saves: crate::save_conflict::Saves<Databases>,
     /// The connection asked to be deleted, as its dialog had it (found again by its id).
     deleting: Option<Connection>,
     files: Option<Vec<String>>,
@@ -102,7 +116,7 @@ pub fn place_text(kind: &str, place: &Place) -> String {
 
 impl DatabasesPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> DatabasesPage {
-        DatabasesPage { app, wake, inbox: Arc::default(), project: None, databases: None, editing: None, deleting: None, files: None, hosts: None, tested: BTreeMap::new(), note: None }
+        DatabasesPage { app, wake, inbox: Arc::default(), project: None, databases: None, editing: None, saves: crate::save_conflict::Saves::default(), deleting: None, files: None, hosts: None, tested: BTreeMap::new(), note: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -128,8 +142,22 @@ impl DatabasesPage {
         // (A connection asked to be deleted was the other project's: never one of this one's at its place)
         (self.databases, self.editing, self.deleting, self.files, self.hosts) = (None, None, None, None, None);
         self.tested.clear();
-        if let Some(project) = project {
-            self.call("databases_list", json!({}), move |r| Incoming::Listed(project, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))));
+        self.saves.reset();
+        self.read();
+    }
+
+    /// Reads the open project's connections, with their file's hash.
+    fn read(&self) {
+        if let Some(project) = self.project.clone() {
+            self.call("databases_list", json!({}), move |r| {
+                Incoming::Listed(
+                    project,
+                    r.and_then(|v| {
+                        let hash = v["hash"].as_str().unwrap_or(crate::save_conflict::NO_FILE).to_string();
+                        serde_json::from_value(v).map(|databases| (databases, hash)).map_err(|e| e.to_string())
+                    }),
+                )
+            });
         }
     }
 
@@ -138,33 +166,75 @@ impl DatabasesPage {
         for item in items {
             match item {
                 Incoming::Listed(project, result) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
-                        self.databases = Some(result);
+                    // (While a save is on its way, or refused, what's listed stays as it was read: an answer landing
+                    // meanwhile may be older than the save, and the conflict keeps the read it was made from)
+                    if self.project.as_deref() == Some(project.as_str()) && !self.saves.saving() && self.saves.conflict.is_none() {
+                        if let Ok((_, hash)) = &result {
+                            self.saves.read(hash);
+                        }
+                        self.databases = Some(result.map(|(databases, _)| databases));
                     }
                 }
                 Incoming::Saved(project, _) if project != self.project => {}
-                Incoming::Saved(_, Ok(databases)) => {
-                    self.databases = Some(Ok(databases));
-                    self.editing = None;
-                    self.note = Some((String::from("Connections saved."), "success"));
-                }
-                // (Said in the dialog, by Save Connection, while it's open)
-                Incoming::Saved(_, Err(err)) => match self.editing.as_mut() {
-                    Some(e) => e.error = Some(format!("The connection couldn't be saved: {err}")),
-                    None => self.note = Some((format!("The connections couldn't be saved: {err}"), "danger")),
+                Incoming::Saved(_, result) => match self.saves.answered(result) {
+                    crate::save_conflict::Answered::Saved(Some(next)) => self.send(next),
+                    crate::save_conflict::Answered::Saved(None) => {
+                        self.editing = None;
+                        self.note = Some((String::from("Connections saved."), "success"));
+                        self.read();
+                    }
+                    // (Said in the dialog while it's open, with Reload and Save Anyway; else by the page's note)
+                    crate::save_conflict::Answered::Conflict => self.note = None,
+                    // (Said in the dialog, by Save Connection, while it's open; what the file holds shown again)
+                    crate::save_conflict::Answered::Failed(err) => {
+                        match self.editing.as_mut() {
+                            Some(e) => e.error = Some(format!("The connection couldn't be saved: {err}")),
+                            None => self.note = Some((format!("The connections couldn't be saved: {err}"), "danger")),
+                        }
+                        self.read();
+                    }
                 },
-                Incoming::Files(files) => self.files = Some(files),
-                Incoming::Hosts(hosts) => self.hosts = Some(hosts),
-                Incoming::Tested(id, result) => {
+                // (Another project's answers aren't this one's: its files, its servers, or its connection of that id)
+                Incoming::Files(project, _) | Incoming::Hosts(project, _) | Incoming::Tested(project, ..) if project != self.project => {}
+                Incoming::Files(_, files) => self.files = Some(files),
+                Incoming::Hosts(_, hosts) => self.hosts = Some(hosts),
+                Incoming::Tested(_, id, result) => {
                     self.tested.insert(id, result);
                 }
             }
         }
     }
 
-    fn save(&self, databases: Databases) {
-        let (sent, project) = (databases.clone(), self.project.clone());
-        self.call("databases_save", json!({ "databases": databases }), move |r| Incoming::Saved(project, r.map(|_| sent)));
+    /// Saves `databases` against the file as read: one at a time, a refusal kept as the conflict. (What's listed
+    /// stays the file's, read again once saved: the dialog places its connection in it, so a change shown before
+    /// it's saved would be placed twice)
+    fn save(&mut self, databases: Databases) {
+        if let Some(next) = self.saves.save(databases) {
+            self.send(next);
+        }
+    }
+
+    /// Sends a save: the connections, the hash of the file they were made from, and whether to write over a newer one.
+    fn send(&self, (databases, base, force): (Databases, String, bool)) {
+        let project = self.project.clone();
+        self.call("databases_save", json!({ "databases": databases, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
+    }
+
+    /// A save refused as the databases file changed since it was read, by the page's note while no dialog is open:
+    /// Reload reads the file again, Save Anyway writes the change over it.
+    fn conflict_ui(&mut self, ui: &mut Ui) {
+        if self.editing.is_some() {
+            return;
+        }
+        match self.saves.ui(ui, DATABASES_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => self.read(),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.saves.save_anyway() {
+                    self.send(next);
+                }
+            }
+            None => {}
+        }
     }
 
     /// The project's environments by name, as the Variables tool keeps them.
@@ -212,6 +282,7 @@ impl DatabasesPage {
         {
             self.note = None;
         }
+        self.conflict_ui(ui);
         let databases = match (&self.databases, databases) {
             (_, Some(d)) => d,
             (Some(Err(err)), _) => {
@@ -233,7 +304,7 @@ impl DatabasesPage {
             return;
         }
         let mut act: Option<(&str, usize)> = None;
-        ui.scroll_area("databases", f32::INFINITY, |ui| {
+        crate::layout::page_scroll_area(ui, "databases", |ui| {
             for (i, c) in databases.connections.iter().enumerate() {
                 if i > 0 {
                     ui.add_space(crate::layout::ROW_GAP);
@@ -273,9 +344,9 @@ impl DatabasesPage {
         });
         match act {
             Some(("test", i)) => {
-                let id = databases.connections[i].id.clone();
+                let (id, project) = (databases.connections[i].id.clone(), self.project.clone());
                 self.tested.remove(&id);
-                self.call("db_schema", json!({ "connection": id }), move |r| Incoming::Tested(id, r));
+                self.call("db_schema", json!({ "connection": id }), move |r| Incoming::Tested(project, id, r));
             }
             Some(("edit", i)) => self.open_editor(Some(i), &databases),
             _ => {}
@@ -314,12 +385,14 @@ impl DatabasesPage {
         let was = at.map(|_| connection.clone());
         self.editing = Some(Editing { at, was, connection, ports, error: None });
         if self.files.is_none() {
-            self.call("database_files", json!({}), |r| Incoming::Files(r.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()));
+            let project = self.project.clone();
+            self.call("database_files", json!({}), move |r| Incoming::Files(project, r.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()));
         }
         if self.hosts.is_none() {
-            self.call("servers_list", json!({}), |r| {
+            let project = self.project.clone();
+            self.call("servers_list", json!({}), move |r| {
                 let servers = r.ok().map(|v| v["servers"].clone()).unwrap_or(Value::Null);
-                Incoming::Hosts(hosts_of(&servers))
+                Incoming::Hosts(project, hosts_of(&servers))
             });
         }
     }
@@ -333,14 +406,24 @@ impl DatabasesPage {
         let files = self.files.clone().unwrap_or_default();
         let hosts = self.hosts.clone().unwrap_or_default();
         let mut open = true;
-        let ready = !e.connection.name.trim().is_empty();
-        let error = e.error.clone();
+        let port_wrong = e.port_wrong();
+        let ready = !e.connection.name.trim().is_empty() && !port_wrong;
+        let hint = if port_wrong { "The port is a number from 1 to 65535." } else { "Give it a name to save it." };
+        // (A save refused as the file changed since it was read: said here, with Reload and Save Anyway)
+        let conflict = self.saves.conflict.is_some();
+        let error = if conflict { Some(crate::save_conflict::conflict_text(DATABASES_FILE)) } else { e.error.clone() };
         let title = if e.at.is_some() { "Edit Connection" } else { "New Connection" };
-        let answer = crate::layout::DialogForm::new(title, &[crate::widgets::Action::icon("Save Connection", "check", "success").enabled(ready)])
+        let can_save = ready && !self.saves.saving();
+        let actions = if conflict {
+            vec![crate::widgets::Action::icon("Reload", "refresh", "secondary"), crate::widgets::Action::icon("Save Anyway", "save", "danger").enabled(can_save)]
+        } else {
+            vec![crate::widgets::Action::icon("Save Connection", "check", "success").enabled(can_save)]
+        };
+        let answer = crate::layout::DialogForm::new(title, &actions)
             .width(720.0)
             .danger(e.at.is_some().then(|| crate::widgets::Action::icon("Delete Connection", "trash", "danger")))
-            .hint((!ready).then_some("Give it a name to save it."))
-            .alert(error.as_deref().map(|err| (err, "danger")))
+            .hint((!ready).then_some(hint))
+            .alert(error.as_deref().map(|err| (err, if conflict { "warning" } else { "danger" })))
             .show(ui, &mut open, |ui| {
                 crate::widgets::text_field(ui, "Name", &mut e.connection.name, "Orders", false);
                 let mut kind = KINDS.iter().position(|(k, _)| *k == e.connection.kind).unwrap_or(0);
@@ -453,13 +536,30 @@ impl DatabasesPage {
             self.deleting = e.was.clone();
             return;
         }
-        if answer.pressed == Some(0) {
+        // Reload, asked first: the dialog closes and the file's connections are read again, this change lost
+        if conflict && answer.pressed == Some(0) {
+            self.saves.ask_reload();
+        }
+        if self.saves.reload_question(ui, DATABASES_FILE) {
+            self.editing = None;
+            self.read();
+            return;
+        }
+        let anyway = conflict && answer.pressed == Some(1);
+        if (anyway || (!conflict && answer.pressed == Some(0))) && can_save {
             if e.connection.id.is_empty() {
                 e.connection.id = id_for(&e.connection.name, databases);
             }
             let kept = placed(databases, e.was.as_ref(), e.connection.clone());
             e.error = None;
-            self.save(kept);
+            if anyway {
+                // (The dialog's change as it is now, over the file as it is now)
+                if let Some(next) = self.saves.save_anyway_with(kept) {
+                    self.send(next);
+                }
+            } else {
+                self.save(kept);
+            }
         }
         if open && answer.stays_open() {
             self.editing = Some(e);
@@ -480,6 +580,20 @@ mod tests {
         assert_eq!(kind_name("sqlserver"), "SQL Server");
         let databases = Databases { connections: vec![Connection { id: String::from("orders"), ..Connection::default() }] };
         assert_eq!(id_for("Orders", &databases), "orders-2");
+    }
+
+    /// A port typed that isn't one (70000, say) was saved as none, so the connection went to the kind's own port
+    /// without a word: it isn't saved until it's a port.
+    #[test]
+    fn a_port_typed_wrong_is_not_saved() {
+        let place = |port: Option<u16>| Place { host: String::from("db"), port, ..Place::default() };
+        let editing = |kind: &str, typed: &str| Editing { at: None, was: None, connection: Connection { name: String::from("Orders"), kind: kind.into(), environments: BTreeMap::from([(String::from(EVERY), place(typed.parse().ok()))]), ..Connection::default() }, ports: BTreeMap::from([(String::from(EVERY), typed.to_string())]), error: None };
+        assert!(editing("postgres", "70000").port_wrong());
+        assert!(editing("postgres", "0").port_wrong());
+        assert!(editing("postgres", "54x").port_wrong());
+        assert!(!editing("postgres", "6543").port_wrong());
+        assert!(!editing("postgres", "").port_wrong(), "the kind's own");
+        assert!(!editing("sqlite", "70000").port_wrong(), "SQLite has no port");
     }
 
     /// Each saved server's host is offered once, however the servers are ordered.
@@ -504,6 +618,27 @@ mod tests {
         assert_eq!(placed(&now, None, named("", "Shop")).connections[2].id, "shop-2");
     }
 
+    /// Answers asked for in one project landed in the next opened: its SQLite files and servers offered in this one's
+    /// dialog, and its connection's Test result shown under this one's connection of the same id.
+    #[test]
+    fn another_projects_answers_are_not_shown_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = DatabasesPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/now"));
+        let before = Some(String::from("/projects/before"));
+        page.inbox.lock().unwrap().extend([
+            Incoming::Files(before.clone(), vec![String::from("data/old.db")]),
+            Incoming::Hosts(before.clone(), vec![String::from("old.example.com")]),
+            Incoming::Tested(before, String::from("orders"), Ok(json!([]))),
+        ]);
+        page.receive();
+        assert_eq!((page.files.clone(), page.hosts.clone(), page.tested.len()), (None, None, 0));
+        page.inbox.lock().unwrap().push(Incoming::Files(page.project.clone(), vec![String::from("data/shop.db")]));
+        page.receive();
+        assert_eq!(page.files, Some(vec![String::from("data/shop.db")]), "this project's");
+    }
+
     /// A connection asked to be deleted in one project is never deleted at its place in the next project opened.
     #[test]
     fn a_delete_asked_in_one_project_is_dropped_when_another_opens() {
@@ -515,6 +650,64 @@ mod tests {
         page.load();
         assert_eq!(page.project, None);
         assert_eq!(page.deleting, None);
+    }
+
+    /// A connection saved after the databases file changed on disk (a pull) is refused, its dialog staying open with
+    /// the conflict and the file left as it is; Reload (asked first) closes it and reads the file, and Save Anyway
+    /// writes the dialog's connection over the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_saved_over_a_file_changed_since_is_a_conflict_in_its_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let file = root.join(".taskproxy/databases.json");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(&file, r#"{ "connections": [] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(DatabasesPage::new(app, Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| ui.scroll_area("page", f32::INFINITY, |ui| drawn.borrow_mut().ui(ui)));
+        h.set_size(vec2(1100.0, 900.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>, &DatabasesPage) -> bool| {
+            let started = Instant::now();
+            while !done(h, &page.borrow()) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                crate::ui::settle(h);
+            }
+            crate::ui::settle(h);
+        };
+        until(&mut h, "read", &|_, p| p.databases.is_some());
+        let theirs = r#"{ "connections": [{ "id": "orders", "name": "Orders", "kind": "sqlite", "environments": { "*": { "file": "data/orders.db" } } }] }"#;
+        let add = |page: &std::rc::Rc<std::cell::RefCell<DatabasesPage>>| {
+            let connection = Connection { name: String::from("Shop"), kind: String::from("sqlite"), environments: BTreeMap::from([(String::from(EVERY), Place { file: String::from("data/shop.db"), ..Place::default() })]), ..Connection::default() };
+            page.borrow_mut().editing = Some(Editing { at: None, was: None, connection, ports: BTreeMap::new(), error: None });
+        };
+        std::fs::write(&file, theirs).unwrap();
+        add(&page);
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Save Connection");
+        until(&mut h, "the conflict", &|h, _| h.query(Role::Button, "Save Anyway").is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs, "nothing written over it");
+        h.click(Role::Button, "Reload");
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Discard My Change");
+        until(&mut h, "read again", &|_, p| p.editing.is_none() && p.databases.as_ref().is_some_and(|d| d.as_ref().is_ok_and(|d| d.connections.iter().map(|c| c.name.as_str()).eq(["Orders"]))));
+        std::fs::write(&file, r#"{ "connections": [] }"#).unwrap();
+        add(&page);
+        crate::ui::settle(&mut h);
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Save Connection");
+        until(&mut h, "the conflict again", &|h, _| h.query(Role::Button, "Save Anyway").is_some());
+        h.click(Role::Button, "Save Anyway");
+        until(&mut h, "saved anyway", &|_, p| p.editing.is_none());
+        let saved: Databases = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved.connections.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Orders", "Shop"]);
     }
 
     /// A connection is made from choices (its kind, a SQLite file of the project's, a password variable), saved to
@@ -538,9 +731,9 @@ mod tests {
             let started = Instant::now();
             while !done(h, &page.borrow()) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "read", &|h, _| h.query(Role::Button, "New Connection").is_some());
         h.click(Role::Button, "New Connection").step();

@@ -13,8 +13,14 @@ mod page_panes;
 /// The nav's width, the header's height and the favorites bar's, in points, as the web app has them. The webview
 /// fills the rest of the window.
 pub const NAV_W: f32 = 330.0;
-pub const HEADER_H: f32 = 50.0;
-pub const FAVORITES_H: f32 = 44.0;
+pub const FAVORITES_H: f32 = 50.0;
+/// Where it's kept which side of the window the title bar is along: "top", or the bottom (anything else).
+pub const TITLE_BAR_KEY: &str = "app-title-bar";
+
+/// Whether the title bar is along the window's top (Settings' Title Bar), rather than its bottom.
+pub fn title_bar_top(app: &AppCtx) -> bool {
+    shell_view::app_value(app, TITLE_BAR_KEY) == "top"
+}
 /// The Tools drawer's width, beside the page, when it is open.
 pub const PANEL_W: f32 = 420.0;
 /// The room the nav leaves between its links and its edge: Web UI's `--padding`.
@@ -23,15 +29,11 @@ pub const NAV_PAD: f32 = 8.0;
 const HELP_KEY: &str = "app-page-help-position";
 /// The Tools tab last shown, in each project's data (the web app's `session-tools-tab`, kept per project).
 const TOOL_KEY: &str = "_toolsTab";
-/// Plugins' tab last shown (Plugins or Languages), in each project's data.
+/// Plugins' tab last shown (Plugins, Languages or Themes), in each project's data.
 const PLUGINS_TAB_KEY: &str = "_toolsPluginsTab";
 /// The nav's folders left open, the project's own and plugins', by their place (`parent/name`), kept per project on
 /// this computer.
 const NAV_OPEN_KEY: &str = "_navOpen";
-/// The header's room for the environment's choice.
-const ENV_CHIP_W: f32 = 150.0;
-/// The header's room for a ticket's timer.
-const TIMER_W: f32 = 210.0;
 /// The narrowest and widest the Tools drawer is sized to.
 pub const TOOLS_MIN_W: f32 = 280.0;
 pub const TOOLS_MAX_W: f32 = 1200.0;
@@ -81,6 +83,27 @@ pub enum HelpGrab {
     Resize,
 }
 
+/// One step of carrying help's window along with a drag out of the app's window, where the window around the app moves
+/// it itself (GTK on X11): asking the system to carry a window it hasn't put on the screen yet does nothing there (the
+/// window manager takes it on only once it's mapped, after the ask), so the window was left where it opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HelpCarry {
+    /// The button's still held: the window's corner goes here on the desktop.
+    MoveTo(i32, i32),
+    /// Let go: the window's corner ends here, and it goes back into the page if let go over the app's window.
+    LetGo(i32, i32),
+    /// The pointer can't be read (on no screen of this display): left where it is.
+    Lost,
+}
+
+/// What carrying help's window, held at `grab` from its corner, does with the pointer now: where it is on the desktop
+/// and whether its first button is held.
+pub fn help_carry(pointer: Option<(i32, i32, bool)>, grab: Vec2) -> HelpCarry {
+    let Some((x, y, held)) = pointer else { return HelpCarry::Lost };
+    let (cx, cy) = (x - grab.x.round() as i32, y - grab.y.round() as i32);
+    if held { HelpCarry::MoveTo(cx, cy) } else { HelpCarry::LetGo(cx, cy) }
+}
+
 pub fn help_window_grab(at: Vec2, size: Vec2) -> Option<HelpGrab> {
     if at.x >= size.x - HELP_CORNER && at.y >= size.y - HELP_CORNER && at.x <= size.x && at.y <= size.y {
         Some(HelpGrab::Resize)
@@ -108,6 +131,7 @@ pub const PROJECT_LINKS: &[(&str, &str, &str)] = &[
     ("Runbooks", "/runbooks", "book-open|fill|bordered|theme:warning|backing"),
     ("Agents", "/agents", "robot|fill|bordered|theme:primary|backing"),
     ("Tasks", "/tasks", "kanban|fill|bordered|theme:primary|backing"),
+    ("Tests", "/tests", "test|fill|bordered|theme:primary|backing"),
 ];
 
 /// The room each of the project's screens' icons takes at the bottom of the nav, a side: the icon itself, with no
@@ -169,6 +193,7 @@ pub const TOOLS: &[(&str, &str, &str, Option<Panel>)] = &[
     ("alerts", "Alerts", "bell", Some(Panel::Alerts)),
     ("ai-guide", "AI Guide", "sparkles", Some(Panel::AiGuide)),
     ("plugins", "Plugins", "cloud_puzzle-piece", Some(Panel::Plugins)),
+    ("settings", "Settings", "gear", Some(Panel::Settings)),
     ("theme", "Theme", "palette", Some(Panel::Theme)),
     ("accessibility", "Accessibility", "universal-access", Some(Panel::Accessibility)),
     ("account", "Account", "user", Some(Panel::Account)),
@@ -216,46 +241,67 @@ fn link_note_ui(ui: &mut Ui, note: &mut Option<(LinkFrom, String)>, from: LinkFr
     }
 }
 
-/// A page the native app draws itself, in the webview's place.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NativePage {
-    Files,
-    Git,
-    /// Managing favorite scripts, opened from the favorites bar's pencil over the page, as the web bar opens.
-    Favorites,
-    /// One of the project's pages (`pages`), its route the page's id.
-    Page,
-    /// The app's home: Settings, once it has a key and a project (`home`).
-    Home,
-    /// One of the app's own pages of text (About, Privacy, ...), `app_pages::doc_title`, its route in `Shell::doc`.
-    Doc,
-    /// The Navigation Manager.
-    Nav,
-    /// A plugin's page (`plugin_page`), its route `/plugin/{id}/{page}`.
-    Plugin,
-    /// Git Across Repos: git actions and scripts in many projects at once (`repos`).
-    Repos,
-    /// The project's logs (`logs`).
-    Logs,
-    /// The project's parts, one view each (`parts`).
-    Parts,
-    Servers,
-    /// The project's database connections, for query blocks (`databases`).
-    Databases,
-    /// The project's VPN, which only Task Proxy's own connections use (`vpn`).
-    Vpn,
-    Setup,
-    Services,
-    Triggers,
-    Dependencies,
-    Runbooks,
-    Agents,
-    /// The project's Features, Problems, Solutions, Tasks and Stories (`tasks`).
-    Tasks,
-    /// Another of the account's computers' screens (`peer_screen`), its route `/computer/{desktopId}`.
-    Peer,
-    /// A route the app has no page for.
-    NotFound,
+/// Declares `NativePage` and `NativePage::ALL` from one list, so a page added to the enum is in `ALL`, and so in the
+/// test that every page can be scrolled to its end, without anyone remembering to add it there.
+macro_rules! native_pages {
+    ($(#[$attr:meta])* pub enum $name:ident { $($(#[$page_attr:meta])* $page:ident,)* }) => {
+        $(#[$attr])*
+        pub enum $name {
+            $($(#[$page_attr])* $page,)*
+        }
+
+        impl $name {
+            /// Every page, in the order declared.
+            #[cfg(test)]
+            pub const ALL: &'static [$name] = &[$($name::$page,)*];
+        }
+    };
+}
+
+native_pages! {
+    /// A page the native app draws itself, in the webview's place.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum NativePage {
+        Files,
+        Git,
+        /// Managing favorite scripts, opened from the favorites bar's pencil over the page, as the web bar opens.
+        Favorites,
+        /// One of the project's pages (`pages`), its route the page's id.
+        Page,
+        /// The app's home: Settings, once it has a key and a project (`home`).
+        Home,
+        /// One of the app's own pages of text (About, Privacy, ...), `app_pages::doc_title`, its route in `Shell::doc`.
+        Doc,
+        /// The Navigation Manager.
+        Nav,
+        /// A plugin's page (`plugin_page`), its route `/plugin/{id}/{page}`.
+        Plugin,
+        /// Git Across Repos: git actions and scripts in many projects at once (`repos`).
+        Repos,
+        /// The project's logs (`logs`).
+        Logs,
+        /// The project's parts, one view each (`parts`).
+        Parts,
+        Servers,
+        /// The project's database connections, for query blocks (`databases`).
+        Databases,
+        /// The project's VPN, which only Task Proxy's own connections use (`vpn`).
+        Vpn,
+        Setup,
+        Services,
+        Triggers,
+        Dependencies,
+        Runbooks,
+        Agents,
+        /// The project's Features, Problems, Solutions, Tasks and Stories (`tasks`).
+        Tasks,
+        /// The project's tests, run and their coverage (`tests_page`).
+        Tests,
+        /// Another of the account's computers' screens (`peer_screen`), its route `/computer/{desktopId}`.
+        Peer,
+        /// A route the app has no page for.
+        NotFound,
+    }
 }
 
 /// The screens the app has one of, each at its own route.
@@ -277,6 +323,7 @@ pub const SCREENS: &[NativePage] = &[
     NativePage::Runbooks,
     NativePage::Agents,
     NativePage::Tasks,
+    NativePage::Tests,
 ];
 
 /// Whether `path` is a project page's route: `/` and the page's id, a UUID, as the web app reads unknown routes.
@@ -288,6 +335,16 @@ pub fn is_page_path(path: &str) -> bool {
 }
 
 impl NativePage {
+    /// Whether the page fills its pane and scrolls what it shows itself, with nothing above that a short window could
+    /// leave out of reach: Files' tree beside the file, a plugin's page in its own scroll area (beside the page it
+    /// opened), Git Across Repos all in its own scroll area, and Tests, whose tabs sit over its scrolled body and whose
+    /// coverage is sized to the room left. Every other page is drawn in the shell's scroll area, so whatever it shows
+    /// can be scrolled to its end, and a part filling its rest takes `layout::rest_of_page`; a page added later is too,
+    /// unless it's named here.
+    pub fn scrolls_itself(self) -> bool {
+        matches!(self, NativePage::Files | NativePage::Plugin | NativePage::Repos | NativePage::Tests)
+    }
+
     /// The page's route, as the web app has it.
     pub fn path(self) -> &'static str {
         match self {
@@ -312,6 +369,7 @@ impl NativePage {
             NativePage::Runbooks => "/runbooks",
             NativePage::Agents => "/agents",
             NativePage::Tasks => "/tasks",
+            NativePage::Tests => "/tests",
             NativePage::Peer => "/computer",
             NativePage::NotFound => "/not-found",
         }
@@ -340,6 +398,7 @@ impl NativePage {
             NativePage::Runbooks => "Runbooks",
             NativePage::Agents => "Agents",
             NativePage::Tasks => "Tasks",
+            NativePage::Tests => "Tests",
             NativePage::Peer => "Another Computer",
             NativePage::NotFound => "Page Not Found",
         }
@@ -380,6 +439,7 @@ pub enum Panel {
     Account,
     Plugins,
     AiGuide,
+    Settings,
 }
 
 pub struct Shell {
@@ -420,9 +480,13 @@ pub struct Shell {
     pub search: crate::search::SearchPanel,
     /// The AI Guide, a tab of Tools.
     pub ai_guide: crate::ai_guide::GuidePanel,
+    /// The project's tests and their coverage.
+    pub tests: crate::tests_page::TestsPage,
     pub runbooks: crate::runbooks::RunbooksPage,
     pub agents: crate::agents::AgentsPage,
     after_open: Option<String>,
+    /// A search result to show once the project Git Across Repos asked to open opens.
+    after_open_found: Option<crate::search::Go>,
     pub variables: crate::variables::Variables,
     /// The theme category the Theme tool shows.
     pub theme_category: usize,
@@ -456,9 +520,10 @@ pub struct Shell {
     closing: bool,
     /// The Tools drawer's Account tab.
     pub account: crate::account::Account,
-    /// The Tools drawer's Plugins tab, and its Languages beside it (`plugins_tab` 1).
+    /// The Tools drawer's Plugins tab, and its Languages and Themes beside it (`plugins_tab` 1 and 2).
     pub plugins: crate::plugins::Plugins,
     pub languages: crate::languages::Languages,
+    pub themes: crate::theme_packages::ThemePackages,
     pub plugins_tab: usize,
     /// The app's page of text shown (`NativePage::Doc`): its route.
     pub doc: String,
@@ -496,6 +561,8 @@ pub struct Shell {
     /// Why a link followed couldn't be opened in the browser, with where it was followed from (and the doc page's
     /// route, for one followed on a doc page), as it lands.
     link_inbox: std::sync::Arc<std::sync::Mutex<Option<(LinkFrom, String, String)>>>,
+    /// Why values kept with the project (a tab last shown, folders left open) couldn't be, to say in the alerts.
+    kept_failures: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// That failure, said where the link was (Help, a doc page) until closed.
     link_note: Option<(LinkFrom, String)>,
     /// The doc page a doc link's failure belongs to: said only there, and dropped once another doc page shows
@@ -514,8 +581,10 @@ pub struct Shell {
     pub nav_w: f32,
     /// The widest nav link drawn this frame.
     nav_want: f32,
-    /// Where the header's Tools button was last drawn: a press there toggles the drawer itself, never closing it first.
+    /// Where the bar's Tools button was last drawn: a press there toggles the drawer itself, never closing it first.
     tools_button: Option<Rect>,
+    /// How wide the bar's buttons were last drawn, for placing them against its right end.
+    bar_buttons_w: f32,
     /// The nav's pages' height and the project picker's, as last drawn, for laying the nav out from the bottom up.
     nav_list_h: f32,
     nav_picker_h: f32,
@@ -600,9 +669,11 @@ impl Shell {
             timer: crate::ticket_timer::TimerView::default(),
             search: crate::search::SearchPanel::new(app.clone(), wake.clone()),
             ai_guide: crate::ai_guide::GuidePanel::new(app.clone(), wake.clone()),
+            tests: crate::tests_page::TestsPage::new(app.clone(), wake.clone()),
             runbooks: crate::runbooks::RunbooksPage::new(app.clone(), wake.clone()),
             agents: crate::agents::AgentsPage::new(app.clone(), wake.clone()),
             after_open: None,
+            after_open_found: None,
             variables: crate::variables::Variables::new(app.clone(), wake.clone()),
             theme_category: 0,
             theme_kept: crate::kept_tab::KeptTab::new("_themeTab"),
@@ -624,6 +695,7 @@ impl Shell {
             closing: false,
             plugins: crate::plugins::Plugins::new(app.clone(), wake.clone()),
             languages: crate::languages::Languages::new(app.clone(), wake.clone()),
+            themes: crate::theme_packages::ThemePackages::new(app.clone(), wake.clone()),
             plugins_tab: 0,
             doc: String::new(),
             help_open: false,
@@ -641,6 +713,7 @@ impl Shell {
             feedback: None,
             feedback_inbox: std::sync::Arc::default(),
             link_inbox: std::sync::Arc::default(),
+            kept_failures: std::sync::Arc::default(),
             link_note_doc: String::new(),
             link_note: None,
             wake: wake.clone(),
@@ -650,6 +723,8 @@ impl Shell {
             nav_w: NAV_W,
             nav_want: 0.0,
             tools_button: None,
+            // (Until they're measured: about as wide as eight of them)
+            bar_buttons_w: 352.0,
             nav_list_h: 0.0,
             nav_picker_h: 44.0,
             nav_scrolled_for: None,
@@ -786,6 +861,9 @@ impl Shell {
                     // (Git Across Repos opened it for a page of its own, such as its Git Controller)
                     let page = self.after_open.take().unwrap_or(page);
                     self.go(&page);
+                    if let Some(go) = self.after_open_found.take() {
+                        self.go_to_found(go);
+                    }
                     // Tools, when open, shows the tool last shown in this project
                     if self.panel.is_some()
                         && let Some(tool) = self.kept_tool()
@@ -809,6 +887,7 @@ impl Shell {
         }
         if !self.closing && !self.core.busy() && shell_view::app_data_loaded(&self.app) && shell_view::app_value(&self.app, "app-current-project").is_null() && shell_view::open_project(&self.app).is_some() {
             self.closing = true;
+            self.flush_for_close();
             self.core.close_project();
         }
         let route = match self.native_page {
@@ -822,8 +901,17 @@ impl Shell {
         }
     }
 
+    /// Opens the saved project at `path`: what the screens have waiting to be kept for the project open now (Files'
+    /// and Pages' drafts, kept once typing pauses) is sent first, and the project opens in turn after it, so it lands
+    /// in that project (2026-12-10: a draft typed just before switching was sent for a project no longer open, and
+    /// dropped).
+    fn open_project(&mut self, name: &str, path: &str) {
+        self.flush_for_close();
+        self.core.open_project(name, path);
+    }
+
     /// Sends what every screen has waiting to be kept (drafts and settings kept once typing pauses), as the window
-    /// closes, before everything is saved.
+    /// closes or another project opens, before everything is saved.
     pub fn flush_for_close(&mut self) {
         self.pages.keep_draft();
         for pages in self.other_pages() {
@@ -870,13 +958,18 @@ impl Shell {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
         self.restore_drawers();
-        let mut l = layout_docked(size, self.nav_open.then_some(self.nav_w), self.panel.is_some().then_some(self.tools_w), self.nav_right, self.tools_left, self.nav_docked, self.tools_docked);
+        let top = title_bar_top(&self.app);
+        let laid = |shell: &Self| {
+            let l = layout_docked(size, shell.nav_open.then_some(shell.nav_w), shell.panel.is_some().then_some(shell.tools_w), shell.nav_right, shell.tools_left, shell.nav_docked, shell.tools_docked);
+            if top { bar_on_top(l) } else { l }
+        };
+        let mut l = laid(self);
         // The Tools drawer being sized is drawn at the pointer of this frame, not where it was last frame
         if let Some(w) = self.tools_w_dragged(ui, l.tools)
             && w != self.tools_w
         {
             self.tools_w = w;
-            l = layout_docked(size, self.nav_open.then_some(self.nav_w), self.panel.is_some().then_some(self.tools_w), self.nav_right, self.tools_left, self.nav_docked, self.tools_docked);
+            l = laid(self);
         }
         self.whole = true;
         self.window_size = Some(size);
@@ -885,7 +978,6 @@ impl Shell {
         if let Some(nav) = l.nav.filter(|_| self.nav_docked) {
             self.nav_ui(&mut ui.child_ui(nav, Direction::Vertical));
         }
-        self.header_ui(&mut ui.child_ui(l.header, Direction::Vertical));
         if self.shows_native() {
             self.native_page_ui(&mut ui.child_ui(l.page, Direction::Vertical));
         }
@@ -1049,19 +1141,40 @@ impl Shell {
         }
     }
 
-    /// Sets `key` in the open project's data to `value`, when it isn't already.
+    /// Sets `key` in the open project's data to `value`. Sent every time, even when the project has it already: a
+    /// save of another value may still be on its way, and would otherwise be the last to land (a tool, another, then
+    /// the first again before the second's save landed kept the second).
     fn keep_project_value(&self, key: &str, value: serde_json::Value) {
         let Some((id, _)) = shell_view::project_variables(&self.app) else { return };
-        if shell_view::project_value(&self.app, key).is_some_and(|(_, v)| v == value) {
-            return;
-        }
+        self.keep_value_in(&id, key, value);
+    }
+
+    /// Keeps `key` as `value` in the project `id`'s data, saying in the alerts when it couldn't be.
+    fn keep_value_in(&self, id: &str, key: &str, value: serde_json::Value) {
         let args = serde_json::json!({ "id": id, "patch": { "set": { key: value } }, "screen": "native-shell" });
-        let app = self.app.clone();
+        let (app, failures, wake) = (self.app.clone(), self.kept_failures.clone(), self.wake.clone());
         taskproxy::app::spawn_ordered(app.turns(), async move {
-            if let Ok(args) = taskproxy::commands::Args::new(args) {
-                let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await;
+            let kept = match taskproxy::commands::Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            // (Said in the alerts: 2026-12-11, its failure was dropped, and the place left wasn't the one shown next
+            // time)
+            if let Err(err) = kept {
+                if let Ok(mut failures) = failures.lock() {
+                    failures.push(err);
+                }
+                wake();
             }
         });
+    }
+
+    /// Says in the alerts why values kept with the project couldn't be.
+    fn take_kept_failures(&mut self) {
+        let failures = self.kept_failures.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default();
+        for err in failures {
+            self.alert(format!("Where you left off couldn't be kept with the project: {err}"), String::from("warning"));
+        }
     }
 
     /// Shows `page` in the saved project at `path`, opening the project first when it isn't the open one.
@@ -1071,7 +1184,7 @@ impl Shell {
             self.go(page);
         } else {
             self.after_open = Some(page.to_string());
-            self.core.open_project(name, path);
+            self.open_project(name, path);
         }
     }
 
@@ -1097,6 +1210,7 @@ impl Shell {
             NativePage::Logs => ("Logs Help", vec![("", "d/help/logs.md")]),
             NativePage::Parts => ("Parts Help", vec![("", "d/help/parts.md")]),
             NativePage::Tasks => ("Tasks Help", vec![("", "d/help/tasks.md")]),
+            NativePage::Tests => ("Tests Help", vec![("", "d/help/tests.md")]),
             NativePage::Servers => ("Servers Help", vec![("", "d/help/servers.md")]),
             NativePage::Databases => ("Databases Help", vec![("", "d/help/databases.md")]),
             NativePage::Vpn => ("VPN Help", vec![("", "d/help/vpn.md")]),
@@ -1178,7 +1292,8 @@ impl Shell {
                     self.save_help();
                 } else if was || (to - pill.min).length() >= 4.0 {
                     self.help_grab = Some((grab, true));
-                    let to = vec2(to.x.clamp(area.min.x, area.max.x - w), to.y.clamp(area.min.y, area.max.y - h));
+                    // (Never past the window's far edge, nor its near one when the window is narrower than it)
+                    let to = vec2(to.x.min(area.max.x - w).max(area.min.x), to.y.min(area.max.y - h).max(area.min.y));
                     self.help_at = Some(vec2(area.max.x - w - to.x, area.max.y - h - to.y));
                     moved = true;
                 }
@@ -1248,7 +1363,7 @@ impl Shell {
         }
         // (Kept in the page as it's sized)
         let size = vec2(kept.width().clamp(min_w.min(area.width()), area.width()), kept.height().clamp(min_h.min(area.height()), area.height()));
-        let at = vec2(kept.min.x.clamp(area.min.x, area.max.x - size.x), kept.min.y.clamp(area.min.y, area.max.y - size.y));
+        let at = vec2(kept.min.x.min(area.max.x - size.x).max(area.min.x), kept.min.y.min(area.max.y - size.y).max(area.min.y));
         let rect = Rect::from_min_size(at, size);
         let mut close = false;
         let mut detach = false;
@@ -1477,6 +1592,7 @@ impl Shell {
         let app = self.app.clone();
         let mut link = None;
         self.take_link_failure();
+        self.take_kept_failures();
         let note = &mut self.link_note;
         content.scroll_area(("help-window", heading), body.height(), |ui| match &help {
             Some((_, parts)) => {
@@ -1529,6 +1645,13 @@ impl Shell {
     /// it.
     pub fn help_dropped_on(rect: Rect, window: Rect) -> bool {
         window.contains(rect.center())
+    }
+
+    /// Where help's window, at `rect` on the desktop, goes back into the page when let go over the app's window, whose
+    /// inside (what the app draws, not the system's frame round it) is at `inside` on the desktop: its place from that
+    /// corner, which `attach_help_at` takes. None when it wasn't let go over it.
+    pub fn help_drop_place(rect: Rect, inside: Rect) -> Option<Vec2> {
+        Self::help_dropped_on(rect, inside).then(|| rect.min - inside.min)
     }
 
     /// The detached Help window closed by the system (its window menu, Alt+F4): help closes, kept so.
@@ -1610,6 +1733,7 @@ impl Shell {
     pub fn native_page_ui(&mut self, ui: &mut Ui) {
         self.close_floating_on_press(ui, None);
         self.take_link_failure();
+        self.take_kept_failures();
         for (text, variant) in std::mem::take(&mut self.toasts) {
             let variant = match variant.as_str() {
                 "success" => fabric_ui::Variant::Success,
@@ -1635,13 +1759,29 @@ impl Shell {
         // What shows over the page, for the focused pane's
         let mut padded = ui.child_ui(page_inner(page), Direction::Vertical);
         self.over_page_ui(&mut padded);
-        ui.show_toasts();
+        // In the page's corner away from the title bar (its top while the bar is along the window's bottom, its bottom
+        // while the bar is along the top), never over the bars around it: 2026-12-11, one covered the Tools button
+        ui.show_toasts_in(toast_area(page, &self.floating), !title_bar_top(&self.app));
     }
 
     /// The page the shell holds (a pane's), drawn.
-    fn screen_ui(&mut self, ui: &mut Ui) {
+    pub(crate) fn screen_ui(&mut self, ui: &mut Ui) {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
+        // Every page scrolls: one taller than its pane is drawn in a scroll area of the shell's, kept for each page
+        // shown, unless it fills its pane and scrolls itself (Erik kept finding pages whose end couldn't be reached,
+        // one at a time, 2026-12-11)
+        match self.native_page {
+            Some(page) if !page.scrolls_itself() => {
+                let key = page_key(self.native_page, &self.page.path);
+                ui.scroll_area(("page", key), f32::INFINITY, |ui| self.page_ui(ui));
+            }
+            _ => self.page_ui(ui),
+        }
+    }
+
+    /// The page shown, and what it asked of the shell.
+    fn page_ui(&mut self, ui: &mut Ui) {
         match self.native_page {
             Some(NativePage::Files) => {
                 self.files.ui(ui);
@@ -1738,9 +1878,24 @@ impl Shell {
                 if self.setup.open_file.take().is_some() {
                     self.go("/files");
                 }
+                // (A configure step's Open Variables: where its values go)
+                if std::mem::take(&mut self.setup.open_variables) {
+                    self.open_screen("variables", None, None);
+                }
             }
             Some(NativePage::Databases) => self.databases.ui(ui),
             Some(NativePage::Tasks) => self.tasks.ui(ui),
+            Some(NativePage::Tests) => {
+                self.tests.ui(ui);
+                // A file's line (a failure's, or the first a file's coverage missed) opened in Files
+                if let Some((path, line)) = self.tests.open_place.take() {
+                    self.go("/files");
+                    self.files.go_to_place(crate::files::Place { path, line, ch: 0, end_line: line, end_ch: 0, text: String::new() });
+                }
+                if let Some(terminal) = self.tests.show.take() {
+                    self.open_screen("terminals", Some(&terminal), None);
+                }
+            }
             Some(NativePage::Vpn) => self.vpn.ui(ui),
             Some(NativePage::Servers) => {
                 self.servers.ui(ui);
@@ -1769,9 +1924,19 @@ impl Shell {
                 if let Some((name, path, page)) = self.repos.open.take() {
                     self.open_in_project(&name, &path, &page);
                 }
+                // (A search result in another project: that project opened first, then the result shown in its Files)
+                if let Some((name, path, go)) = self.repos.open_found.take() {
+                    let open = shell_view::open_project(&self.app).is_some_and(|p| p.path.replace('\\', "/") == path.replace('\\', "/"));
+                    if open {
+                        self.go_to_found(go);
+                    } else {
+                        self.after_open_found = Some(go);
+                        self.open_in_project(&name, &path, "/files");
+                    }
+                }
             }
             Some(NativePage::Favorites) => {
-                let page = self.variables.page.clone();
+                let page = self.page_values();
                 let path = self.page.path.clone();
                 self.favorites.panel_ui(ui, &path, &page);
                 // (Back to the page it was opened over)
@@ -1824,16 +1989,13 @@ impl Shell {
             }
             Some(NativePage::Doc) => {
                 let route = self.doc.clone();
-                let mut link = None;
                 if self.link_note.as_ref().is_some_and(|(from, _)| *from == LinkFrom::Doc) && self.link_note_doc != route {
                     self.link_note = None;
                 }
-                ui.scroll_area(("doc", &route), f32::INFINITY, |ui| {
-                    ui.add_space(8.0);
-                    link_note_ui(ui, &mut self.link_note, LinkFrom::Doc);
-                    link = crate::app_pages::doc_ui(ui, &self.app, &route);
-                });
-                if let Some(url) = link {
+                // (Scrolled in the shell's page scroll area)
+                ui.add_space(8.0);
+                link_note_ui(ui, &mut self.link_note, LinkFrom::Doc);
+                if let Some(url) = crate::app_pages::doc_ui(ui, &self.app, &route) {
                     self.follow_link(&url, LinkFrom::Doc);
                 }
             }
@@ -1860,6 +2022,7 @@ impl Shell {
     fn over_page_ui(&mut self, ui: &mut Ui) {
         crate::look::apply(ui, &self.app);
         self.take_link_failure();
+        self.take_kept_failures();
         self.page_manage_ui(ui);
         self.search_ui(ui);
         self.help_ui(ui);
@@ -1889,12 +2052,23 @@ impl Shell {
             (None, None) => page,
         };
         let go = self.search.ui(ui, area, &here);
+        // Search Across Projects: Git Across Repos' Search & Replace tab, with the text and how it searched files
+        if let Some((text, choices)) = self.search.across.take() {
+            self.repos.show_search(&text, &choices);
+            self.search.open = false;
+            self.go("/repos");
+        }
         // Escape, with Search closed, takes away what a result marked in the screen shown (an editor's own Escape
         // takes its marks first)
         if go.is_none() && !self.search.open && self.has_found() && ui.consume_plain_key(fabric_ui::Key::Escape) {
             self.clear_found();
         }
         let Some(go) = go else { return };
+        self.go_to_found(go);
+    }
+
+    /// Shows a search result where it was found, marked.
+    fn go_to_found(&mut self, go: crate::search::Go) {
         // (One result's marks at a time)
         self.clear_found();
         match go {
@@ -2364,7 +2538,23 @@ impl Shell {
             }
             Some(Panel::Alerts) => self.alerts_ui(ui),
             Some(Panel::AiGuide) => self.ai_guide_ui(ui),
-            Some(Panel::Theme) => crate::look::theme_ui(ui, &self.app, &mut self.theme_category, &mut self.theme_kept),
+            Some(Panel::Settings) => {
+                self.home.settings_tool_ui(ui);
+                if let Some(path) = self.home.follow.take() {
+                    self.go(&path);
+                }
+                if let Some(tool) = self.home.open_tool.take() {
+                    self.open_screen(tool, None, None);
+                }
+            }
+            Some(Panel::Theme) => {
+                // Get More Themes: theme packages are installed from Tools' Plugins, on its Themes tab
+                if crate::look::theme_ui(ui, &self.app, &mut self.theme_category, &mut self.theme_kept) {
+                    self.plugins_tab = 2;
+                    self.keep_project_value(PLUGINS_TAB_KEY, serde_json::json!("themes"));
+                    self.set_panel(Some(Panel::Plugins));
+                }
+            }
             Some(Panel::Accessibility) => crate::look::accessibility_ui(ui, &self.app),
             Some(Panel::Account) => {
                 self.account.ui(ui);
@@ -2373,20 +2563,27 @@ impl Shell {
                 }
             }
             Some(Panel::Plugins) => {
-                // Plugins and Languages, as the web tool's two tabs
+                // Plugins, Languages and Themes
                 // (The tab last shown in this project, kept with it)
                 let project = shell_view::project_variables(&self.app).map(|(id, _)| id).unwrap_or_default();
                 if project != self.plugins_tab_for {
                     self.plugins_tab_for = project;
                     if let Some((_, v)) = shell_view::project_value(&self.app, PLUGINS_TAB_KEY) {
-                        self.plugins_tab = usize::from(v == "languages");
+                        self.plugins_tab = match v.as_str() {
+                            Some("languages") => 1,
+                            Some("themes") => 2,
+                            _ => 0,
+                        };
                     }
                 }
                 // (Web UI's tabs, with their icons and the names/icons toggle the Tools row has)
-                if crate::widgets::web_tabs(ui, &mut self.plugins_tab, &[("Plugins", "cloud_puzzle-piece"), ("Languages", "code")], &mut self.tools_icons, "secondary") {
-                    self.keep_project_value(PLUGINS_TAB_KEY, serde_json::json!(if self.plugins_tab == 1 { "languages" } else { "plugins" }));
+                if crate::widgets::web_tabs(ui, &mut self.plugins_tab, &[("Plugins", "cloud_puzzle-piece"), ("Languages", "code"), ("Themes", "palette")], &mut self.tools_icons, "secondary") {
+                    let name = ["plugins", "languages", "themes"].get(self.plugins_tab).copied().unwrap_or("plugins");
+                    self.keep_project_value(PLUGINS_TAB_KEY, serde_json::json!(name));
                 }
-                if self.plugins_tab == 1 {
+                if self.plugins_tab == 2 {
+                    ui.scroll_area("themes", f32::INFINITY, |ui| self.themes.ui(ui));
+                } else if self.plugins_tab == 1 {
                     ui.scroll_area("languages", f32::INFINITY, |ui| self.languages.ui(ui));
                     if let Some(run) = self.languages.started.take() {
                         self.open_screen("terminals", Some(&run), None);
@@ -2435,6 +2632,7 @@ impl Shell {
             "accessibility" => self.set_panel(Some(Panel::Accessibility)),
             "account" => self.set_panel(Some(Panel::Account)),
             "ai-guide" => self.set_panel(Some(Panel::AiGuide)),
+            "settings" => self.set_panel(Some(Panel::Settings)),
             "plugins" => {
                 self.plugins_tab = 0;
                 // A plugin named: its settings shown
@@ -2445,6 +2643,10 @@ impl Shell {
             }
             "languages" => {
                 self.plugins_tab = 1;
+                self.set_panel(Some(Panel::Plugins));
+            }
+            "themes" => {
+                self.plugins_tab = 2;
                 self.set_panel(Some(Panel::Plugins));
             }
             "variables" => {
@@ -2518,13 +2720,19 @@ impl Shell {
         }
     }
 
-    pub fn header_ui(&mut self, ui: &mut Ui) {
+    /// What the window's bar does every frame, wherever it's drawn: the screens that watch on their own, their
+    /// alerts, and the clock (the header's, until the header went into the footer, 2026-12-10).
+    fn bar_watch(&mut self) {
         self.watch_drawers();
         self.sync_tray();
         // A project opened is checked for what it needs, and what's missing said (not on another's screen)
         if !crate::remote_screens::is_remote() {
             self.services.watch();
             self.triggers.watch();
+            // (A run a trigger started on its own is what Terminals shows, as any script's that starts is)
+            if let Some((terminal, project)) = self.triggers.started.take() {
+                self.terminals.show(Some(&terminal), project.as_deref());
+            }
             self.setup.watch();
             self.dependencies.watch();
             // (Through `alert`: newest first, a toast, and the most kept)
@@ -2541,20 +2749,11 @@ impl Shell {
             self.alert(text, variant);
         }
         self.tick();
-        // (Not the Tools button at the header's end, which opens and closes the drawer itself)
-        let tools_button = self.tools_button.unwrap_or_else(|| { let full = ui.max_rect(); Rect::from_min_max(vec2(full.max.x - 56.0, full.min.y), full.max) });
-        self.close_floating_on_press_except(ui, None, Some(tools_button));
-        // (The app's theme and accessibility settings, as the page has them)
-        crate::look::apply(ui, &self.app);
-        let full = ui.max_rect();
-        let ink = crate::widgets::title_bar(ui, full);
-        // (Runs are counted from what Terminals has been told)
-        self.terminals.take_incoming();
-        let mut row = ui.child_ui(full.expand(-6.0), Direction::Horizontal { wrap: false });
-        let ui = &mut row;
-        // (The nav, when it isn't docked open, opens from the logo at the left of the favorites bar)
-        ui.add_space(4.0);
-        let (title, subtitle) = match self.native_page {
+    }
+
+    /// The page's title and subtitle, as the bar shows them.
+    fn page_titles(&self) -> (String, String) {
+        match self.native_page {
             Some(NativePage::Page) => self.pages.title().unwrap_or_default(),
             Some(NativePage::Doc) => crate::app_pages::doc_title(&self.doc).unwrap_or_default(),
             Some(NativePage::Nav) => (String::from("Project Navigation"), String::from("Manage pages for this project")),
@@ -2563,38 +2762,46 @@ impl Shell {
             Some(NativePage::Peer) => (String::from("Another Computer"), self.peer_screen.name.clone()),
             Some(page) => (page.title().to_string(), String::new()),
             None => (self.page.title.clone(), self.page.subtitle.clone()),
-        };
+        }
+    }
+
+    /// The page's title in the middle of the bar (`rect`, in `ink`): cut short with "…" and its whole text its tooltip
+    /// when it's wider than the room it has, a project page's edited by clicking it.
+    fn bar_title_ui(&mut self, ui: &mut Ui, rect: Rect, ink: Color) {
+        let (title, subtitle) = self.page_titles();
         let title = if title.is_empty() { String::from("Task Proxy") } else { title };
         let shown = if subtitle.is_empty() { title.clone() } else { format!("{title} : {subtitle}") };
         let size = ui.theme().heading_size;
-        let galley = ui.layout_text(&shown, size, None);
-        // (The active environment's choice beside the icons, while a project is open)
-        let env_w = if shell_view::open_project(&self.app).is_some() { ENV_CHIP_W } else { 0.0 };
-        // (And a ticket's timer, while one is going)
-        let timer_w = if crate::ticket_timer::kept(&self.app).is_some() || !crate::ticket_timer::entries(&self.app).is_empty() { TIMER_W } else { 0.0 };
-        // (And the AI Guide beside Search, while a project is open)
-        // (Search and the AI Guide say their names beside their icons)
-        let named_w = if env_w > 0.0 { crate::icons::labeled_width(ui, "Search", 38.0) + ui.theme().item_spacing.x - 44.0 } else { 0.0 };
-        // (And Even Out Panes, while the page area is split)
-        let split = env_w > 0.0 && self.panes.tree.panes().len() > 1;
-        let right_w = 6.0 * 44.0 + env_w + named_w + timer_w + if split { 44.0 } else { 0.0 };
-        let room = (ui.available_width() - right_w).max(0.0);
-        let rect = ui.allocate(vec2(room, 38.0));
-        ui.paint_galley(vec2(rect.min.x, rect.center().y - galley.size.y / 2.0), &galley, ink);
-        let id = ui.next_id();
+        let (galley, cut) = ui.layout_text_fitted(&shown, size, rect.width().max(0.0));
+        let at = vec2(rect.center().x - galley.size.x / 2.0, rect.center().y - galley.size.y / 2.0);
+        let drawn = Rect::from_min_size(at, galley.size);
+        ui.paint_galley(at, &galley, ink);
+        let id = ui.make_id("page-title");
         let editable = (self.page.editable && self.native_page.is_none()) || self.native_page == Some(NativePage::Page);
-        let r = ui.interact(rect, id, if editable { Sense::CLICK } else { Sense::HOVER });
+        let r = ui.interact(drawn, id, if editable { Sense::CLICK } else { Sense::HOVER });
         ui.access(&r, Role::Heading, &title).level = Some(1);
+        if cut {
+            ui.tooltip(&r, &shown);
+        }
         // A project's page has its title edited by clicking it, as the page's header does
         if editable {
             let edit = ui.make_id(("edit-title", id));
-            ui.access_node(edit, rect, Role::Button, "Edit Title");
+            ui.access_node(edit, drawn, Role::Button, "Edit Title");
             ui.tooltip(&r, "Edit Title");
             if r.clicked() && self.native_page == Some(NativePage::Page) {
                 self.pages.editing_title = true;
             }
         }
-        if timer_w > 0.0 {
+    }
+
+    /// The bar's buttons, left to right in `ui`: a ticket's timer, Even Out Panes, Search, the environment and the
+    /// VPN while a project is open, then Check for Updates, Save, the screen saver, Feedback and Tools; and the keys
+    /// the keymap gives them, wherever focus is.
+    fn bar_buttons_ui(&mut self, ui: &mut Ui) {
+        let project_open = shell_view::open_project(&self.app).is_some();
+        let timing = crate::ticket_timer::kept(&self.app).is_some() || !crate::ticket_timer::entries(&self.app).is_empty();
+        let split = project_open && self.panes.tree.panes().len() > 1;
+        if timing {
             let app = self.app.clone();
             self.timer.header_ui(ui, &app);
         }
@@ -2605,7 +2812,7 @@ impl Shell {
         if split && crate::icons::button_tip(ui, EVEN_OUT_ICON, 38.0, EVEN_OUT, "Even out the widths and heights of the page's panes").clicked() {
             self.panes.tree.even_out();
         }
-        if env_w > 0.0 {
+        if project_open {
             let tip = crate::keys::tip(ui, "Search the project", "search.open");
             if crate::icons::labeled_button(ui, "magnifying-glass|theme:info|fill|backing|bordered", 38.0, "Search", &tip).clicked() {
                 self.search.toggle(None, None);
@@ -2743,13 +2950,28 @@ impl Shell {
         }
     }
 
+    /// The values the project page shown has, for a favorite's page scope (none over any other page).
+    fn page_values(&self) -> Vec<(String, String)> {
+        match self.page.path.strip_prefix('/') {
+            Some(id) if is_page_path(&self.page.path) => self.pages.set_values(id),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The window's bar along its bottom: the logo and project picker on the nav's side, the favorite scripts, the
+    /// page's title in the middle and the app's buttons at the right (2026-12-10: the title and buttons were a header
+    /// over the page).
     pub fn favorites_ui(&mut self, ui: &mut Ui) {
         crate::look::apply(ui, &self.app);
-        self.close_floating_on_press(ui, None);
+        self.bar_watch();
         let full = ui.max_rect();
-        let bg = ui.theme().header_bg;
-        ui.paint_rect(full, bg, 0.0);
-        let page = self.variables.page.clone();
+        // (Not the Tools button, which opens and closes the drawer itself)
+        let tools_button = self.tools_button.unwrap_or_else(|| Rect::from_min_max(vec2(full.max.x - 56.0, full.min.y), full.max));
+        self.close_floating_on_press_except(ui, None, Some(tools_button));
+        let ink = crate::widgets::title_bar(ui, full);
+        // (Runs are counted from what Terminals has been told)
+        self.terminals.take_incoming();
+        let page = self.page_values();
         self.favorites.receive(&page);
         if let Some((run, project)) = self.favorites.started.take() {
             self.open_screen("terminals", Some(&run), Some(&project));
@@ -2767,7 +2989,10 @@ impl Shell {
         // (On the nav's side: the logo in the corner, the project picker beside it, toward the favorites)
         let right = self.nav_right;
         let logo_x = if right { full.max.x - 4.0 - LOGO_SIDE } else { full.min.x + 4.0 };
-        let logo_at = Rect::from_min_size(vec2(logo_x, full.max.y - 4.0 - LOGO_SIDE), vec2(LOGO_SIDE, LOGO_SIDE));
+        // (Over the page beyond the bar: above it along the bottom, below it along the top)
+        let top = title_bar_top(&self.app);
+        let logo_y = if top { full.min.y + 4.0 } else { full.max.y - 4.0 - LOGO_SIDE };
+        let logo_at = Rect::from_min_size(vec2(logo_x, logo_y), vec2(LOGO_SIDE, LOGO_SIDE));
         let projects = shell_view::projects(&self.app);
         let picker_w = if logo_shown && !projects.is_empty() { BAR_PICKER_W.min((full.width() - LOGO_SIDE - 16.0) / 2.0).max(0.0) } else { 0.0 };
         let taken = if logo_shown { LOGO_SIDE + 4.0 + picker_w + if picker_w > 0.0 { 8.0 } else { 0.0 } } else { 0.0 };
@@ -2783,10 +3008,34 @@ impl Shell {
             let open = shell_view::open_project(&self.app);
             if let Some(project) = self.bar_picker.ui(&mut p, &projects, open.as_ref().map(|o| o.path.as_str())).and_then(|at| projects.get(at)) {
                 let (name, path) = (project.name.clone(), project.path.clone());
-                self.core.open_project(&name, &path);
+                self.open_project(&name, &path);
             }
         }
-        let mut row = ui.child_ui(bar_rect, Direction::Horizontal { wrap: false });
+        // The buttons against the bar's right end (where they were last measured), the title in the bar's middle
+        // between the favorites and them, and the favorites in what's left
+        let buttons_w = self.bar_buttons_w.min(bar_rect.width());
+        let buttons_rect = Rect::from_min_max(vec2(bar_rect.max.x - buttons_w, bar_rect.min.y), bar_rect.max);
+        let mut buttons = ui.child_ui(buttons_rect, Direction::Horizontal { wrap: false });
+        let started = buttons.cursor().x;
+        self.bar_buttons_ui(&mut buttons);
+        let used = buttons.cursor().x - started;
+        drop(buttons);
+        if (used - self.bar_buttons_w).abs() > 0.5 {
+            self.bar_buttons_w = used;
+            ui.ctx().request_repaint_after(0.0);
+        }
+        let gap = 12.0;
+        let (left, right) = (bar_rect.min.x, buttons_rect.min.x - gap);
+        let size = ui.theme().heading_size;
+        let (title, subtitle) = self.page_titles();
+        let shown = if subtitle.is_empty() { title } else { format!("{title} : {subtitle}") };
+        let want = ui.layout_text(if shown.is_empty() { "Task Proxy" } else { &shown }, size, None).size.x;
+        let title_w = want.min((right - left).max(0.0));
+        let centre = full.center().x.clamp(left + title_w / 2.0, (right - title_w / 2.0).max(left + title_w / 2.0));
+        let title_rect = Rect::from_min_max(vec2(centre - title_w / 2.0, bar_rect.min.y), vec2(centre + title_w / 2.0, bar_rect.max.y));
+        self.bar_title_ui(ui, title_rect, ink);
+        let favorites_rect = Rect::from_min_max(bar_rect.min, vec2((title_rect.min.x - gap).max(left), bar_rect.max.y));
+        let mut row = ui.child_ui(favorites_rect, Direction::Horizontal { wrap: false });
         if self.favorites.bar_ui(&mut row) {
             if self.native_page == Some(NativePage::Favorites) {
                 let back = self.page.path.clone();
@@ -2807,7 +3056,7 @@ impl Shell {
     fn start_menu_ui(&mut self, ui: &mut Ui, bar: Rect, logo_at: Rect) {
         let logo = *self.bar_logo.get_or_insert_with(|| fabric_ui::images::decode(LOGO).ok().and_then(|image| ui.ctx().load_image(image.width, image.height, image.rgba)));
         if self.start_menu {
-            // As tall as what it holds (the nav's links as last measured), up to the room under the header
+            // As tall as what it holds (the nav's links as last measured), up to the window's top
             let open = shell_view::open_project(&self.app);
             let screens = if open.is_some() { PROJECT_LINKS.len() } else { 0 };
             let width = self.nav_w.max(nav_least(ui));
@@ -2815,10 +3064,13 @@ impl Shell {
             let list_h = if open.is_some() { self.nav_list_h } else { 0.0 };
             let want = 36.0 + list_h + 4.0 + laid.height + 4.0;
             let window = ui.ctx().host_window_rect().or(ui.ctx().window_rect()).unwrap_or(bar);
-            let room = (bar.max.y - (window.min.y + HEADER_H + 8.0)).max(LOGO_SIDE + 80.0);
+            // (Up from the bar along the bottom, over its logo; down from under the logo along the top)
+            let top = title_bar_top(&self.app);
+            let room = if top { window.max.y - 8.0 - logo_at.max.y } else { bar.max.y - (window.min.y + 8.0) }.max(LOGO_SIDE + 80.0);
             let height = want.min(room).ceil();
             let x = if self.nav_right { bar.max.x - width } else { bar.min.x };
-            let rect = Rect::from_min_size(vec2(x, bar.max.y - height), vec2(width, height));
+            let y = if top { logo_at.max.y } else { bar.max.y - height };
+            let rect = Rect::from_min_size(vec2(x, y), vec2(width, height));
             let (before, before_page) = (self.page.path.clone(), self.native_page);
             let before_project = open.map(|o| o.path);
             ui.floating_area("start-menu", rect, |ui| {
@@ -2920,7 +3172,7 @@ impl Shell {
             }
             if let Some(project) = self.project_picker.ui(&mut p, &projects, open.as_ref().map(|o| o.path.as_str())).and_then(|at| projects.get(at)) {
                 let (name, path) = (project.name.clone(), project.path.clone());
-                self.core.open_project(&name, &path);
+                self.open_project(&name, &path);
             }
             p.add_space(2.0);
             let used = (p.cursor().y - start).ceil();
@@ -3038,7 +3290,10 @@ impl Shell {
                 b.paint_rect(place, bg.alpha(0.6), 2.0);
             }
             let mut cell = b.child_ui(place, Direction::Horizontal { wrap: false });
-            let r = crate::icons::button(&mut cell, icon, LINK_CELL, name);
+            // (Tests counts the tests that failed when last run)
+            let failing = if path == NativePage::Tests.path() { self.tests.failing() } else { 0 };
+            let icon = if failing > 0 { format!("{icon}|count:{failing}") } else { icon.to_string() };
+            let r = crate::icons::button(&mut cell, &icon, LINK_CELL, name);
             if r.clicked() {
                 self.go(path);
             }
@@ -3225,11 +3480,27 @@ fn nav_least(ui: &mut Ui) -> f32 {
     (ui.layout_text("0", size, None).size.x * 36.0).max(NAV_W)
 }
 
+/// Where alerts pop up: the page, beside any floating drawer open over it (the Tools drawer's tabs and buttons stay
+/// clickable), or the whole page when that leaves too little room.
+fn toast_area(page: Rect, floating: &[Rect]) -> Rect {
+    let mut area = page;
+    for drawer in floating {
+        if drawer.max.y <= page.min.y || drawer.min.y >= page.max.y {
+            continue;
+        }
+        if drawer.center().x > page.center().x {
+            area.max.x = area.max.x.min(drawer.min.x);
+        } else {
+            area.min.x = area.min.x.max(drawer.max.x);
+        }
+    }
+    if area.width() < 240.0 { page } else { area }
+}
+
 /// Where each part of a window of `size` points goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub nav: Option<Rect>,
-    pub header: Rect,
     /// The webview's place, or a native page's.
     pub page: Rect,
     pub favorites: Rect,
@@ -3284,11 +3555,19 @@ fn dock_toggle(docked: bool, right: bool, name: &str) -> (&'static str, String) 
     }
 }
 
+/// `l` with the title bar along the window's top, the page under it (Settings' Title Bar).
+pub fn bar_on_top(mut l: Layout) -> Layout {
+    let (top, bottom) = (l.page.min.y, l.favorites.max.y);
+    l.favorites = Rect::from_min_max(vec2(l.favorites.min.x, top), vec2(l.favorites.max.x, top + FAVORITES_H));
+    l.page = Rect::from_min_max(vec2(l.page.min.x, top + FAVORITES_H), vec2(l.page.max.x, bottom));
+    l
+}
+
 /// `layout_with`, each drawer docked beside the page (taking its room) or floating over it (`nav_docked`,
 /// `tools_docked`), where it's placed all the same. `nav` is the nav's width while it's open.
 pub fn layout_docked(size: Vec2, nav: Option<f32>, tools: Option<f32>, nav_right: bool, tools_left: bool, nav_docked: bool, tools_docked: bool) -> Layout {
     let min_middle = 200.0;
-    let size = size.max(vec2(min_middle, HEADER_H + FAVORITES_H + 1.0));
+    let size = size.max(vec2(min_middle, FAVORITES_H + 1.0));
     let tools_open = tools.is_some();
     let nav_open = nav.is_some();
     // (The nav at most two thirds of the window, as Web UI's side drawers are, leaving the page its room)
@@ -3319,8 +3598,7 @@ pub fn layout_docked(size: Vec2, nav: Option<f32>, tools: Option<f32>, nav_right
     let (x0, x1) = (left_w, size.x - right_w);
     Layout {
         nav,
-        header: Rect::from_min_max(vec2(x0, 0.0), vec2(x1, HEADER_H)),
-        page: Rect::from_min_max(vec2(x0, HEADER_H), vec2(x1, size.y - FAVORITES_H)),
+        page: Rect::from_min_max(vec2(x0, 0.0), vec2(x1, size.y - FAVORITES_H)),
         favorites: Rect::from_min_max(vec2(x0, size.y - FAVORITES_H), vec2(x1, size.y)),
         tools,
     }
@@ -3347,7 +3625,7 @@ mod tests {
 
     /// The header shows the open project's environment, chosen there, which switches the project's values to it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_header_shows_and_switches_the_environment() {
+    async fn the_title_bar_shows_and_switches_the_environment() {
         let (app, dir) = app();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -3362,7 +3640,7 @@ mod tests {
         call("patch_project_data", serde_json::json!({ "id": id, "patch": { "set": { "_environments": envs, "_activeEnvironment": "dev" } }, "screen": "test" })).await;
         let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
         let header = shell.clone();
-        let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
+        let mut harness = Harness::new(move |ui| header.borrow_mut().favorites_ui(ui));
         harness.set_size(vec2(1200.0, 600.0)).step();
         harness.get(Role::ComboBox, "Environment");
         harness.click(Role::ComboBox, "Environment").steps(2);
@@ -3398,7 +3676,7 @@ mod tests {
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let header = shell.clone();
-        let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
+        let mut harness = Harness::new(move |ui| header.borrow_mut().favorites_ui(ui));
         harness.set_size(vec2(1400.0, 600.0)).steps(2);
         // Search is in the header; the AI Guide is no longer
         harness.get(Role::Button, "Search");
@@ -3526,6 +3804,51 @@ mod tests {
         // Already open, it goes straight there
         shell.open_in_project("Lib", &path, "/plugin/github/new-pull");
         assert_eq!((shell.native_page, shell.page.path.as_str()), (Some(NativePage::Plugin), "/plugin/github/new-pull"));
+    }
+
+    /// A page's changes typed just before another project opens (not kept as a draft yet: typing hadn't paused) are
+    /// kept in the project they were typed in, and show when it opens again (2026-12-10: the project opened first,
+    /// and the draft sent for the project left was dropped).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_typed_just_before_another_project_opens_is_kept_in_its_own() {
+        let (app, dir) = app();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        std::fs::create_dir_all(&two).unwrap();
+        open(&app, &one).await;
+        let first = shell_view::open_project(&app).unwrap().id;
+        let mut shell = Shell::new(app.clone(), std::sync::Arc::new(|| {}));
+        shell.pages.show_for_test(vec![String::from("Saved.")], vec![String::from("Typed just now.")]);
+        let two = two.to_string_lossy().replace('\\', "/");
+        shell.open_in_project("Two", &two, "/");
+        wait_for("Two opened", || {
+            shell.tick();
+            shell_view::open_project(&app).is_some_and(|p| p.path == two)
+        })
+        .await;
+        let args = taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": one.to_string_lossy().replace('\\', "/") } })).unwrap();
+        let reopened = taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        assert_eq!(reopened["id"].as_str(), Some(first.as_str()));
+        let kept = reopened["data"]["_pageDrafts"]["p"]["segments"][0]["md"].as_str().unwrap_or_default().to_string();
+        assert!(kept.contains("Typed just now."), "{}", reopened["data"]);
+    }
+
+    /// A run a trigger started on its own (a commit's) is what Terminals shows, wherever the window is, as any
+    /// script's that starts is: only Run Now's was, and one a commit started had to be found by hand, 2026-12-10.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_a_trigger_started_on_its_own_is_shown_in_terminals() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().favorites_ui(ui));
+        harness.step();
+        assert_eq!(shell.borrow().terminals.pending_select, None);
+        taskproxy::shell_view::testing::send_event(&app, "triggers-changed", serde_json::json!({ "started": { "terminal": "Trigger: Publish", "projectId": null } }));
+        harness.step();
+        assert_eq!(shell.borrow().terminals.pending_select, Some((None, String::from("Trigger: Publish"))));
+        // (A favorite's, in the project it ran in)
+        taskproxy::shell_view::testing::send_event(&app, "triggers-changed", serde_json::json!({ "started": { "terminal": "scripts/Serve.ps1", "projectId": "site" } }));
+        harness.step();
+        assert_eq!(shell.borrow().terminals.pending_select, Some((Some(String::from("site")), String::from("scripts/Serve.ps1"))));
     }
 
     #[test]
@@ -3666,6 +3989,44 @@ mod tests {
         assert!(harness.query(Role::Button, "Close").is_none());
     }
 
+    /// A tool shown, another, then the first again before the second's save landed is the one kept (the first's
+    /// save was skipped as the project still had it, so the second's landed last). On one thread, so no save lands
+    /// until the test waits.
+    #[tokio::test]
+    async fn the_last_tool_shown_is_kept_over_a_save_still_on_its_way() {
+        let (app, dir) = app();
+        open(&app, dir.path()).await;
+        let shell = Shell::new(app.clone(), std::sync::Arc::new(|| {}));
+        let landed = |app: &AppCtx| {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = done.clone();
+            taskproxy::app::spawn_ordered(app.turns(), async move { flag.store(true, std::sync::atomic::Ordering::SeqCst) });
+            move || done.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        shell.keep_project_value(TOOL_KEY, serde_json::json!("alerts"));
+        wait_for("kept", landed(&app)).await;
+        assert_eq!(shell_view::project_value(&app, TOOL_KEY).map(|(_, v)| v), Some(serde_json::json!("alerts")));
+        shell.keep_project_value(TOOL_KEY, serde_json::json!("theme"));
+        shell.keep_project_value(TOOL_KEY, serde_json::json!("alerts"));
+        wait_for("kept", landed(&app)).await;
+        assert_eq!(shell_view::project_value(&app, TOOL_KEY).map(|(_, v)| v), Some(serde_json::json!("alerts")));
+    }
+
+    /// The Help bubble dragged in a window narrower or shorter than it stays put rather than ending the app (its
+    /// place was clamped between the window's near edge and a far bound under it, which panics).
+    #[test]
+    fn the_help_bubble_dragged_in_a_window_narrower_than_it_stays_put() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().go("/files");
+        let drawn = shell.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().help_ui(ui));
+        h.set_size(vec2(60.0, 30.0)).step();
+        h.drag(Role::Button, "Help", vec2(-20.0, -10.0)).steps(2);
+        assert!(!shell.borrow().help_open, "moved, not opened");
+        assert!(shell.borrow().help_at.is_some_and(|at| at.x.is_finite() && at.y.is_finite()));
+    }
+
     /// Waits on the test's runtime until `done` says so, failing after 60 s (the limit only ends a test that would hang).
     async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -3676,6 +4037,7 @@ mod tests {
     }
 
     /// Waits on this thread until `done` says so, failing after 60 s (the limit only ends a test that would hang).
+    #[track_caller]
     fn tokio_free_wait(mut done: impl FnMut() -> bool) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !done() {
@@ -3725,7 +4087,7 @@ mod tests {
         let (app, _dir) = app();
         let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
         let header = shell.clone();
-        let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
+        let mut harness = Harness::new(move |ui| header.borrow_mut().favorites_ui(ui));
         harness.set_size(vec2(1400.0, 600.0)).step();
         let (save, saver) = (harness.get(Role::Button, "Save").rect, harness.get(Role::Button, SAVER_BUTTON).rect);
         // (After Save on its row, nothing between them)
@@ -4008,6 +4370,141 @@ mod tests {
         assert!(all.iter().all(|r| r.min.x >= 0.0 && r.max.x <= 1200.0 && r.min.y >= 0.0), "in view: {all:?}");
     }
 
+    /// Every page can be scrolled to its end in a window too short for it: drawn in the shell's page scroll area, or in
+    /// its own when it fills its pane and scrolls itself, with nothing left past the pane's bottom out of reach. Every
+    /// page is checked, a page added later included (`NativePage::ALL`), so one that can't be scrolled fails here
+    /// rather than being found by hand, one at a time (Erik, 2026-12-11).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_page_can_be_scrolled_to_its_end_in_a_short_window() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        const H: f32 = 220.0;
+        harness.set_size(vec2(1000.0, H)).step();
+        assert!(!NativePage::ALL.is_empty());
+        for page in NativePage::ALL.iter().copied() {
+            // (The screens at their own routes; the rest at one of theirs)
+            let route = match page {
+                NativePage::Page => String::from("/3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47"),
+                NativePage::Home => String::from("/"),
+                NativePage::Doc => String::from("/about"),
+                NativePage::Plugin => String::from("/plugin/sample/main"),
+                NativePage::Peer => String::from("/computer/desk-1"),
+                NativePage::NotFound => String::from("/no-such-page"),
+                screen => screen.path().to_string(),
+            };
+            shell.borrow_mut().go(&route);
+            assert_eq!(shell.borrow().native_page, Some(page), "{route} opens {page:?}");
+            crate::ui::settle(&mut harness);
+            let tree = harness.tree();
+            assert!(!tree.all(Role::ScrollView).is_empty(), "{page:?} scrolls: {}", tree.dump());
+            // (Past the window's bottom is only what's in a scroll area, which brings it into sight)
+            let views: Vec<fabric_ui::Id> = tree.all(Role::ScrollView).iter().map(|v| v.id).collect();
+            let cut_off: Vec<String> = tree
+                .iter()
+                .filter(|n| n.rect.min.y >= H && n.role != Role::ScrollView && !views.iter().any(|v| tree.is_within(n.id, *v)))
+                .map(|n| format!("{:?} {:?}", n.role, n.label))
+                .collect();
+            assert!(cut_off.is_empty(), "{page:?}'s {cut_off:?} can't be scrolled to: {}", tree.dump());
+        }
+    }
+
+    /// A page scrolling its own body under its header fits the window it's in, so the shell's scroll area round it has
+    /// nothing to scroll and shows no second scrollbar beside the page's own (2026-12-11, pages showed two).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_scrolling_its_own_body_shows_no_second_scrollbar() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        const H: f32 = 700.0;
+        // (The nav not docked open: the favorites bar's logo stands over the page's bottom corner)
+        shell.borrow_mut().nav_open = false;
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
+        harness.set_size(vec2(1000.0, H)).step();
+        let mut wrong = Vec::new();
+        for page in NativePage::ALL.iter().copied().filter(|p| !p.scrolls_itself()) {
+            let route = match page {
+                NativePage::Page => String::from("/3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47"),
+                NativePage::Home => String::from("/"),
+                NativePage::Doc => String::from("/about"),
+                NativePage::Plugin => String::from("/plugin/sample/main"),
+                NativePage::Peer => String::from("/computer/desk-1"),
+                NativePage::NotFound => String::from("/no-such-page"),
+                screen => screen.path().to_string(),
+            };
+            shell.borrow_mut().go(&route);
+            crate::ui::settle(&mut harness);
+            let tree = harness.tree();
+            let views: Vec<fabric_ui::Id> = tree.all(Role::ScrollView).iter().map(|v| v.id).collect();
+            // (The shell's own area holds the others: only what's in an area inside it may reach past the window)
+            let Some(&outer) = views.iter().find(|v| !views.iter().any(|o| o != *v && tree.is_within(**v, *o))) else { continue };
+            let inner: Vec<fabric_ui::Id> = views.iter().copied().filter(|v| *v != outer).collect();
+            if inner.is_empty() {
+                continue;
+            }
+            let past: Vec<String> = tree
+                .iter()
+                .filter(|n| n.rect.max.y > H + 0.5 && n.role != Role::ScrollView && !inner.iter().any(|v| tree.is_within(n.id, *v)))
+                .map(|n| format!("{:?} {:?} {:?}", n.role, n.label, n.rect))
+                .collect();
+            if !past.is_empty() {
+                wrong.push(format!("{page:?}: {past:?}"));
+                continue;
+            }
+            // (Nor a few points past it, which no part shows but the shell's bar does: the wheel over the page's top,
+            // outside its own area, moves nothing)
+            let Some(top) = tree.iter().filter(|n| n.role != Role::ScrollView && !n.label.is_empty() && n.rect.min.y >= 0.0 && !inner.iter().any(|v| tree.is_within(n.id, *v))).min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y)).map(|n| (n.role, n.label.clone(), n.rect)) else { continue };
+            harness.scroll_at(vec2(top.2.center().x, top.2.center().y), vec2(0.0, -2000.0));
+            crate::ui::settle(&mut harness);
+            let moved = harness.tree().iter().find(|n| n.role == top.0 && n.label == top.1).map(|n| n.rect);
+            if moved.is_some_and(|r| (r.min.y - top.2.min.y).abs() > 0.5) {
+                wrong.push(format!("{page:?}: its top, {:?} {:?}, scrolls in the shell's area from {} to {:?}", top.0, top.1, top.2.min.y, moved.map(|r| r.min.y)));
+            }
+        }
+        assert!(wrong.is_empty(), "these pages reach past the window outside their own scroll areas, so the shell scrolls them too: {wrong:#?}");
+    }
+
+    /// The Theme tool's Get More Themes opens the Plugins tool on its Themes tab, which shows the theme packages.
+    #[test]
+    fn get_more_themes_opens_the_themes_tab_in_tools() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().set_panel(Some(Panel::Theme));
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().panel_ui(ui));
+        harness.set_size(vec2(600.0, 900.0)).step();
+        harness.click(Role::Button, "Get More Themes");
+        harness.steps(2);
+        assert_eq!((shell.borrow().panel, shell.borrow().plugins_tab), (Some(Panel::Plugins), 2));
+        harness.get(Role::Tab, "Themes");
+    }
+
+    /// A value kept with a project that couldn't be (here, one that isn't a saved project) is said in the alerts:
+    /// 2026-12-11, its failure was dropped, and the Plugins tab left wasn't the one shown next time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_not_kept_with_the_project_is_said_in_the_alerts() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow().keep_value_in("noproject", PLUGINS_TAB_KEY, serde_json::json!("themes"));
+        // (Failing after 60 s, only to end a test that would hang)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while shell.borrow().kept_failures.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the save's failure came back");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        shell.borrow_mut().take_kept_failures();
+        assert!(shell.borrow().alerts.iter().any(|(text, variant)| text.starts_with("Where you left off couldn't be kept with the project: ") && variant == "warning"), "{:?}", shell.borrow().alerts);
+    }
+
     #[test]
     fn files_asking_for_languages_opens_them_in_tools() {
         let (app, _dir) = app();
@@ -4027,7 +4524,7 @@ mod tests {
         let (app, _dir) = app();
         let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
         let drawn = shell.clone();
-        let mut harness = Harness::new(move |ui| drawn.borrow_mut().header_ui(ui));
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().favorites_ui(ui));
         harness.set_size(vec2(1200.0, 60.0)).step();
         assert!(harness.query(Role::Button, "Check for Updates").is_some());
         shell.borrow_mut().home.settings.update = Some(serde_json::json!({ "version": "2.3.1" }));
@@ -4036,8 +4533,29 @@ mod tests {
         assert!(harness.query(Role::Button, "2 updates available").is_some(), "{}", harness.tree().dump());
     }
 
+    /// The title bar (2026-12-10: a header over the page and the favorites under it): the page's title in its middle
+    /// and the app's buttons against its right end; along the window's top when Settings says so, the page under it.
     #[test]
-    fn the_header_shows_the_pages_title_and_saves_natively() {
+    fn the_title_bar_has_the_title_in_its_middle_and_the_buttons_at_its_right_along_either_side() {
+        let (app, _dir) = app();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().native_page = Some(NativePage::Files);
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().favorites_ui(ui));
+        harness.set_size(vec2(1400.0, FAVORITES_H)).steps(3);
+        // (Where each is, not how far in: the title across the middle, the buttons after it in the bar's right half)
+        let title = harness.get(Role::Heading, NativePage::Files.title()).rect;
+        let tools = harness.get(Role::Button, "Tools").rect;
+        assert!(title.min.x < 700.0 && title.max.x > 700.0, "across the middle: {title:?}");
+        assert!(tools.min.x > title.max.x && tools.min.x > 700.0, "at its right: {tools:?}");
+        let bottom = layout_docked(vec2(1000.0, 700.0), None, None, false, false, true, true);
+        assert_eq!((bottom.page, bottom.favorites), (Rect::from_min_max(vec2(0.0, 0.0), vec2(1000.0, 700.0 - FAVORITES_H)), Rect::from_min_max(vec2(0.0, 700.0 - FAVORITES_H), vec2(1000.0, 700.0))));
+        let top = bar_on_top(bottom);
+        assert_eq!((top.page, top.favorites), (Rect::from_min_max(vec2(0.0, FAVORITES_H), vec2(1000.0, 700.0)), Rect::from_min_max(vec2(0.0, 0.0), vec2(1000.0, FAVORITES_H))));
+    }
+
+    #[test]
+    fn the_title_bar_shows_the_pages_title_and_saves_natively() {
         let (app, _dir) = app();
         let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
         shell.borrow_mut().page = PageInfo {
@@ -4048,8 +4566,8 @@ mod tests {
         };
         shell.borrow_mut().native_page = Some(NativePage::Files);
         let header = shell.clone();
-        let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
-        harness.set_size(vec2(1000.0, HEADER_H)).step();
+        let mut harness = Harness::new(move |ui| header.borrow_mut().favorites_ui(ui));
+        harness.set_size(vec2(1000.0, FAVORITES_H)).step();
         assert!(harness.query(Role::Heading, "Files").is_some());
         harness.click(Role::Button, "Save").step();
         // (Saved by the core, which says how it went in the alerts: the app's data isn't loaded in this test)
@@ -4077,8 +4595,45 @@ mod tests {
         assert!(shell.borrow().alerts.iter().any(|(text, variant)| text.ends_with("is the newest Task Proxy.") && variant == "info"), "{:?}", shell.borrow().alerts);
     }
 
+    /// An alert pops up at the top of the page while the title bar is along the window's bottom, and at the page's
+    /// bottom while the bar is along the top, never over the bar, so the Tools button there still opens Tools
+    /// (2026-12-11: the alert covered it, and a click on Tools did nothing until it was dismissed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alerts_pop_up_away_from_the_title_bar_leaving_tools_clickable() {
+        const SAID: &str = "Acme Storefront's files show 2 requirements Setup doesn't list yet: open Setup to review them.";
+        for bar_top in [false, true] {
+            let (app, _dir) = app();
+            if bar_top {
+                taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", taskproxy::commands::Args::new(serde_json::json!({ "patch": { "set": { TITLE_BAR_KEY: "top" } }, "screen": "test" })).unwrap()).await.unwrap();
+            }
+            assert_eq!(title_bar_top(&app), bar_top);
+            let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+            let drawn = shell.clone();
+            let size = vec2(1000.0, 700.0);
+            let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+            window.set_size(size).step();
+            shell.borrow_mut().alert(String::from(SAID), String::from("info"));
+            window.steps(30);
+            let alert = window.get(Role::Status, SAID).rect;
+            let tools = window.get(Role::Button, "Tools").rect;
+            let overlap = alert.intersect(&tools);
+            assert!(overlap.width() <= 0.0 || overlap.height() <= 0.0, "{bar_top}: {alert:?} {tools:?}");
+            assert_eq!(alert.center().y < size.y / 2.0, !bar_top, "{bar_top}: {alert:?}");
+            window.click(Role::Button, "Tools").step();
+            assert!(shell.borrow().panel.is_some(), "{bar_top}: Tools opened");
+            // With Tools open over the page, the alert stays beside it, and its tools can be clicked
+            window.steps(30);
+            let alert = window.get(Role::Status, SAID).rect;
+            let theme = window.get(Role::ToggleButton, "Theme").rect;
+            let overlap = alert.intersect(&theme);
+            assert!(overlap.width() <= 0.0 || overlap.height() <= 0.0, "{bar_top}: {alert:?} {theme:?}");
+            window.click(Role::ToggleButton, "Theme").step();
+            assert_eq!(shell.borrow().panel, Some(Panel::Theme), "{bar_top}");
+        }
+    }
+
     #[test]
-    fn a_whole_window_has_the_nav_down_the_side_the_header_over_the_page_and_the_favorites_under_it() {
+    fn a_whole_window_has_the_nav_down_the_side_and_the_title_bar_under_the_page() {
         let (app, _dir) = app();
         let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
         let drawn = shell.clone();
@@ -4091,7 +4646,7 @@ mod tests {
         assert!(window.query(Role::Button, "First Project").is_some(), "{}", window.tree().dump());
         assert!(window.query(Role::Button, "Manage favorite scripts").is_some());
         let l = layout(size, true, false, false, false);
-        assert_eq!(l.page, Rect::from_min_max(vec2(NAV_W, HEADER_H), vec2(1000.0, 700.0 - FAVORITES_H)));
+        assert_eq!(l.page, Rect::from_min_max(vec2(NAV_W, 0.0), vec2(1000.0, 700.0 - FAVORITES_H)));
         assert_eq!(l.nav, Some(Rect::from_min_max(vec2(0.0, 0.0), vec2(NAV_W, 700.0))));
         // Closing the nav gives the page its room, and the logo at the favorites bar's left opens the start menu: the
         // nav's content in a panel of its own (the nav panel only ever shows docked), closed by a press elsewhere
@@ -4392,6 +4947,22 @@ mod tests {
         assert_eq!(shell.borrow().help_panel.map(|r| r.min), Some(vec2(120.0, 80.0)));
     }
 
+    /// Carried out of the app's window (GTK on X11), help's window follows the pointer held where it was taken while
+    /// the button's held, ends where it's let go, and goes back into the page at that place, from the app window's
+    /// inside (not its frame), only when let go with its middle over the window.
+    #[test]
+    fn help_carried_out_follows_the_pointer_and_attaches_where_let_go() {
+        let g = vec2(48.0, 22.0);
+        let moves: Vec<HelpCarry> = [(500, 300, true), (640, 320, true), (900, 330, true), (910, 340, false)].into_iter().map(|p| help_carry(Some(p), g)).collect();
+        assert_eq!(moves, vec![HelpCarry::MoveTo(452, 278), HelpCarry::MoveTo(592, 298), HelpCarry::MoveTo(852, 308), HelpCarry::LetGo(862, 318)]);
+        assert_eq!(help_carry(None, g), HelpCarry::Lost, "no pointer: left where it is");
+        // The app's inside at (100, 130) on the desktop, under a frame from (100, 100)
+        let inside = Rect::from_min_size(vec2(100.0, 130.0), vec2(900.0, 700.0));
+        let help = |x: f32, y: f32| Rect::from_min_size(vec2(x, y), vec2(400.0, 300.0));
+        assert_eq!(Shell::help_drop_place(help(300.0, 230.0), inside), Some(vec2(200.0, 100.0)), "from the inside's corner");
+        assert_eq!(Shell::help_drop_place(help(862.0, 318.0), inside), None, "its middle past the window");
+    }
+
     /// Dragging the Help bubble past the window's edge, where the system can carry the drag on, opens help detached.
     #[test]
     fn the_help_bubble_dragged_out_of_the_window_opens_detached() {
@@ -4501,16 +5072,14 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().native_page_ui(ui));
         harness.set_size(vec2(900.0, 700.0)).step();
         harness.step();
+        // (Where each is, not how far in or how wide: the field in the dialog, Cancel at its left, Send at its right)
         let dialog = harness.get(Role::Dialog, "Give us your Feedback!").rect;
-        let title = harness.get(Role::Heading, "Give us your Feedback!").rect;
-        // (Its content inset by the dialog's padding, as its title is)
-        let (left, right) = (title.min.x, dialog.max.x - (title.min.x - dialog.min.x));
         let field = harness.get(Role::MultilineTextInput, "Enter your feedback here!").rect;
-        assert!((field.min.x - left).abs() < 0.5 && field.width() > (right - left) * 0.9, "the field spans the dialog: {field:?} in {dialog:?}");
+        assert!(dialog.contains(field.center()), "the field in the dialog: {field:?} in {dialog:?}");
         let cancel = harness.get(Role::Button, "Cancel").rect;
         let send = harness.get(Role::Button, "Send Feedback").rect;
-        assert!((cancel.min.x - left).abs() < 0.5, "Cancel at the left: {cancel:?} in {dialog:?}");
-        assert!((send.max.x - right).abs() < 0.5, "Send Feedback at the right: {send:?} in {dialog:?}");
+        assert!(cancel.max.x < dialog.center().x && cancel.max.x <= send.min.x, "Cancel at the left: {cancel:?} in {dialog:?}");
+        assert!(send.min.x > dialog.center().x, "Send Feedback at the right: {send:?} in {dialog:?}");
     }
 
     #[test]
@@ -4534,7 +5103,7 @@ mod tests {
         let l = layout(size, true, true, true, true);
         assert_eq!(l.tools.unwrap().min.x, 0.0);
         assert_eq!(l.nav.unwrap().max.x, 1200.0);
-        assert_eq!(l.page, Rect::from_min_max(vec2(PANEL_W, HEADER_H), vec2(1200.0 - NAV_W, 800.0 - FAVORITES_H)));
+        assert_eq!(l.page, Rect::from_min_max(vec2(PANEL_W, 0.0), vec2(1200.0 - NAV_W, 800.0 - FAVORITES_H)));
         // (Both on one side: the nav outside)
         let l = layout(size, true, true, false, true);
         assert_eq!(l.tools.unwrap().min.x, NAV_W);
@@ -4568,7 +5137,7 @@ mod tests {
         window.click(Role::ToggleButton, "Processes").step();
         window.step();
         assert_eq!(shell.borrow().panel, Some(Panel::Processes));
-        window.click_at(vec2(NAV_W + 100.0, HEADER_H + 400.0)).step();
+        window.click_at(vec2(NAV_W + 100.0, 400.0)).step();
         assert_eq!(shell.borrow().panel, None);
         // Docked, it stays open past a press elsewhere
         window.click(Role::Button, "Tools").step();
@@ -4576,7 +5145,7 @@ mod tests {
         window.click(Role::Button, "Dock Tools").step();
         window.step();
         assert!(shell.borrow().tools_docked);
-        window.click_at(vec2(NAV_W + 100.0, HEADER_H + 400.0)).step();
+        window.click_at(vec2(NAV_W + 100.0, 400.0)).step();
         assert!(shell.borrow().panel.is_some());
         wait_for("kept as docked", || shell_view::app_value(&app, "app-drawer-shared")["docked"] == "true").await;
         // Hide: floating again, and closed
@@ -4594,8 +5163,8 @@ mod tests {
         let (app, _dir) = app();
         let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
         let header = shell.clone();
-        let mut harness = Harness::new(move |ui| header.borrow_mut().header_ui(ui));
-        harness.set_size(vec2(1000.0, HEADER_H)).step();
+        let mut harness = Harness::new(move |ui| header.borrow_mut().favorites_ui(ui));
+        harness.set_size(vec2(1000.0, FAVORITES_H)).step();
         assert!(harness.query(Role::Button, "Edit Title").is_none());
         shell.borrow_mut().page = PageInfo {
             path: "/3b8e5d21-7c4f-4a90-b6e2-9d1f0a5c8e47".into(),
@@ -4639,7 +5208,7 @@ mod tests {
     /// A window that draws its areas apart (GTK's, which never draws `window_ui`) reads the drawers back as they were
     /// kept: the Tools drawer docked, on its side, at its width.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_tools_drawer_is_read_back_docked_where_only_the_header_and_drawers_are_drawn() {
+    async fn the_tools_drawer_is_read_back_docked_where_only_the_title_bar_and_drawers_are_drawn() {
         // (The app's data read with a key of its own: never the OS keychain)
         taskproxy::shell_view::testing::use_throwaway_key();
         let (app, _dir) = app();
@@ -4652,8 +5221,8 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
         assert!(!shell.borrow().tools_docked);
         let drawn = shell.clone();
-        let mut header = Harness::new(move |ui| drawn.borrow_mut().header_ui(ui));
-        header.set_size(vec2(1000.0, HEADER_H)).step();
+        let mut header = Harness::new(move |ui| drawn.borrow_mut().favorites_ui(ui));
+        header.set_size(vec2(1000.0, FAVORITES_H)).step();
         let shell = shell.borrow();
         assert!(shell.tools_docked && shell.tools_left);
         assert_eq!(shell.tools_w, 520.0);
@@ -4901,6 +5470,60 @@ mod tests {
         call("get_project_data", serde_json::json!({ "project": { "name": "Repo", "path": path } })).await;
         call("patch_app_data", serde_json::json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" })).await;
         (format!("/{id}"), runs)
+    }
+
+    /// A favorite of a page's script runs, and shows, with the project's value of a variable the page names but has no
+    /// value for. With Variables open, the page's list of them was sent, each without a value as an empty one, which
+    /// hid the project's `DryRun` of false: the script ran with its own `$DryRun = $true`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_favorite_gets_the_projects_value_of_a_variable_its_page_has_none_for() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        let (route, runs) = page_with_a_script(&app, &root).await;
+        let id = route.trim_start_matches('/').to_string();
+        let script = "$DryRun = $true\nWrite-Host $DryRun";
+        std::fs::write(root.join(format!(".taskproxy/pages/{id}.md")), format!("---\ntitle: \"Dev\"\nsubtitle: \"\"\n---\n\nClean:\n\n```pwsh\n{script}\n```\n")).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        let favorite = crate::favorites::page_favorite("f1", "Clean", &path, &id, 0, &[serde_json::json!({ "index": 0, "text": script })]);
+        let call = |name: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", name, taskproxy::commands::Args::new(args).unwrap()).await.unwrap() }
+        };
+        call("patch_app_data", serde_json::json!({ "patch": { "set": { "app-favorite-scripts": [favorite] } }, "screen": "test" })).await;
+        taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
+        let project = taskproxy::shell_view::open_project(&app).unwrap().id;
+        call("patch_project_data", serde_json::json!({ "id": project, "patch": { "set": { "DryRun": "false" } }, "screen": "test" })).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().go(&route);
+        let size = vec2(1400.0, 900.0);
+        let drawn = shell.clone();
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        window.set_size(size).steps(3);
+        shell.borrow_mut().open_screen("variables", None, None);
+        tokio_free_wait(|| {
+            window.step();
+            shell.borrow().variables.page.iter().any(|(name, value)| name == "DryRun" && value.is_empty())
+        });
+        shell.borrow_mut().favorites.run("f1");
+        tokio_free_wait(|| {
+            window.step();
+            !runs.lock().unwrap().is_empty()
+        });
+        let ran = runs.lock().unwrap()[0].script.clone();
+        assert!(ran.contains("$DryRun = $false") && !ran.contains("$DryRun = $true"), "{ran}");
+        // What Favorites shows is what runs
+        shell.borrow_mut().favorites.chosen = Some(String::from("f1"));
+        let drawn = shell.clone();
+        let mut panel = Harness::new(move |ui| {
+            let favorites = &mut drawn.borrow_mut().favorites;
+            favorites.receive(&[]);
+            favorites.panel_ui(ui, "/files", &[]);
+        });
+        panel.set_size(size);
+        tokio_free_wait(|| {
+            panel.step();
+            shell.borrow().favorites.filled("f1").is_some_and(|script| script.contains("$DryRun = $false"))
+        });
     }
 
     /// A page's script run (a click on its Run) opens Terminals on that run, its terminal and its script, as the web

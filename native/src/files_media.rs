@@ -30,16 +30,35 @@ pub struct Media {
     pub note: Option<String>,
     /// Pictures no longer shown, freed on the next frame.
     pub(super) unused_textures: Vec<TextureId>,
+    /// Files read to play, for tests to count.
+    #[cfg(test)]
+    pub(super) reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Media {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Media {
-        Media { app, wake, inbox: Arc::default(), sound: None, video: None, player: None, note: None, unused_textures: Vec::new() }
+        Media {
+            app,
+            wake,
+            inbox: Arc::default(),
+            sound: None,
+            video: None,
+            player: None,
+            note: None,
+            unused_textures: Vec::new(),
+            #[cfg(test)]
+            reads: Default::default(),
+        }
     }
 
     /// Whether `path` is sound or video this may play itself, by its name (whether it can is known once it's read).
     pub fn may_play(path: &str) -> bool {
         sound::plays_natively(path) || video::may_play_natively(path)
+    }
+
+    /// Whether no file is read or playing.
+    pub fn idle(&self) -> bool {
+        self.sound.is_none() && self.video.is_none()
     }
 
     /// Whether the file at `path` is the one read or playing.
@@ -69,6 +88,9 @@ impl Media {
     pub fn stop(&mut self) {
         self.stop_sound();
         self.stop_video();
+        // (Reads still on their way are of files no longer shown, perhaps another project's of the same path: a file
+        // shown next is read again, into an inbox of its own)
+        self.inbox = Arc::default();
     }
 
     /// Stops what plays, and gives the pictures to free (the screen starting again).

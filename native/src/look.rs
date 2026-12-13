@@ -5,7 +5,9 @@
 //! native area draws with them (`apply`), and the page follows them as the web tools set them.
 
 use fabric_ui::themes::{Category, ThemeEntry};
-use fabric_ui::{Accessibility, Color, Mark, Palette, Rect, Role, Sense, Theme, Ui, vec2};
+use fabric_ui::{Accessibility, Color, Glows, HeadingStyle, Look, Mark, Palette, Rect, Role, SegmentLook, Sense, Texture, Theme, Ui, vec2};
+use std::rc::Rc;
+use taskproxy::services::theme_packages::{self, PackageTheme, ThemePackage};
 use serde_json::{Value, json};
 use taskproxy::app::AppCtx;
 
@@ -73,8 +75,8 @@ fn palette_color<'a>(p: &'a mut Palette, name: &str) -> Option<&'a mut Color> {
 pub fn theme_of(saved: &str, colors: &Value) -> Theme {
     #[cfg(test)]
     THEMES_MADE.with(|n| n.set(n.get() + 1));
-    let entry = Some(saved).filter(|n| !n.is_empty()).and_then(fabric_ui::themes::entry).or_else(|| fabric_ui::themes::entry("task-proxy"));
-    let Some(entry) = entry else { return Theme::default() };
+    let offered = offered();
+    let Some(entry) = offered.chosen(saved) else { return Theme::default() };
     let mut palette = Palette::from_hex(entry.dark, entry.colors);
     for (name, _) in EDITABLE {
         if let Some(c) = colors[format!("--color-{name}")].as_str().and_then(parse_hex)
@@ -99,33 +101,150 @@ thread_local! {
     pub static THEMES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The heading mark of the theme saved as `saved` (the default's for none, or one no longer offered).
-pub fn mark_of(saved: &str) -> Option<Mark> {
-    Some(saved).filter(|n| !n.is_empty()).and_then(fabric_ui::themes::entry).or_else(|| fabric_ui::themes::entry("task-proxy")).and_then(|entry| entry.look.mark)
+/// The heading mark the theme saved as `saved` comes with (the default's for none, or one no longer offered), which
+/// `theme_of` leaves out: for tests that need a theme with one.
+#[cfg(test)]
+pub fn mark_of(saved: &str) -> Option<fabric_ui::Mark> {
+    offered().chosen(saved).and_then(|entry| entry.look.mark)
+}
+
+/// A theme the Theme tool offers: one of Task Proxy's own, or one from a theme package installed here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    /// What it's saved as when chosen: Task Proxy's own by their ids (`nocturne`; the default as `task-proxy`, saved
+    /// as no theme), a package's as `package.theme`.
+    pub id: String,
+    pub name: String,
+    /// Its category's id: one of Task Proxy's (`space`) or one a package adds (`arcade`).
+    pub category: String,
+    pub dark: bool,
+    /// Background, title, primary, secondary, tertiary, active and button, as `0xrrggbb`.
+    pub colors: [u32; 7],
+    pub look: Look,
+    /// The name of the package it came from.
+    pub package: Option<String>,
+}
+
+impl Choice {
+    fn built_in(entry: &ThemeEntry) -> Choice {
+        Choice { id: entry.id.to_string(), name: entry.name.to_string(), category: entry.category.id().to_string(), dark: entry.dark, colors: entry.colors, look: entry.look, package: None }
+    }
+
+    /// A package's theme, or why it isn't offered: a look Fabric UI doesn't have, or colours that don't read well.
+    pub fn from_package(package: &ThemePackage, theme: &PackageTheme) -> Result<Choice, String> {
+        let colors = theme.colors.as_hex().ok_or_else(|| String::from("a colour isn't #rrggbb"))?;
+        let l = &theme.look;
+        let unknown = |what: &str, name: &str| format!("Task Proxy has no {what} called {name}");
+        fn named<T>(name: &Option<String>, find: fn(&str) -> Option<T>, what: &str, unknown: &dyn Fn(&str, &str) -> String) -> Result<Option<T>, String> {
+            name.as_deref().map(|n| find(n).ok_or_else(|| unknown(what, n))).transpose()
+        }
+        let look = Look {
+            heading_family: named(&l.heading_font, fabric_ui::themes::heading_font, "heading font", &unknown)?.unwrap_or(&[]),
+            heading_caps: l.heading_caps,
+            heading_style: named(&l.heading_style, HeadingStyle::named, "heading style", &unknown)?.unwrap_or_default(),
+            mark: named(&l.mark, Mark::named, "mark", &unknown)?,
+            texture: named(&l.texture, Texture::named, "texture", &unknown)?,
+            segment: named(&l.segment, SegmentLook::named, "segment look", &unknown)?.unwrap_or_default(),
+            glows: named(&l.glows, Glows::named, "glows", &unknown)?.unwrap_or_default(),
+        };
+        let unreadable = Theme::from_palette(&Palette::from_hex(theme.dark, colors), &look).unreadable();
+        if !unreadable.is_empty() {
+            return Err(format!("its colours don't read well ({})", unreadable.join(", ")));
+        }
+        Ok(Choice { id: theme_packages::saved_id(&package.id, &theme.id), name: theme.name.clone(), category: theme.category.clone(), dark: theme.dark, colors, look, package: Some(package.name.clone()) })
+    }
+
+    /// What it's saved as: the default as no theme, as the web Theme tool kept it.
+    pub fn saved_as(&self) -> &str {
+        if self.id == "task-proxy" { "" } else { &self.id }
+    }
+}
+
+/// Every theme offered, Task Proxy's own then the installed packages', and their categories in the order shown.
+#[derive(Debug, Default)]
+pub struct Offered {
+    pub themes: Vec<Choice>,
+    /// Each category's id and name: Task Proxy's own, then those packages add, by name.
+    pub categories: Vec<(String, String)>,
+    /// Themes left out: their package, their name and why.
+    pub left_out: Vec<(String, String, String)>,
+}
+
+impl Offered {
+    /// What's offered with these packages installed.
+    pub fn with(packages: &[ThemePackage]) -> Offered {
+        let mut offered = Offered {
+            themes: fabric_ui::themes::ALL.iter().map(Choice::built_in).collect(),
+            categories: Category::ALL.iter().map(|c| (c.id().to_string(), c.name().to_string())).collect(),
+            left_out: Vec::new(),
+        };
+        let mut added: Vec<(String, String)> = Vec::new();
+        for package in packages {
+            for theme in &package.themes {
+                match Choice::from_package(package, theme) {
+                    Ok(choice) => offered.themes.push(choice),
+                    Err(why) => offered.left_out.push((package.name.clone(), theme.name.clone(), why)),
+                }
+            }
+            // (Two packages adding one category share its tab, named as the first names it)
+            for category in &package.categories {
+                if !added.iter().any(|(id, _)| *id == category.id) {
+                    added.push((category.id.clone(), category.name.clone()));
+                }
+            }
+        }
+        added.sort_by_cached_key(|a| a.1.to_lowercase());
+        // (A category with no theme that reads well isn't shown)
+        added.retain(|(id, _)| offered.themes.iter().any(|t| t.category == *id));
+        offered.categories.extend(added);
+        offered
+    }
+
+    /// The theme saved as `saved`, or the default for none.
+    pub fn find(&self, saved: &str) -> Option<&Choice> {
+        let saved = if saved.is_empty() { "task-proxy" } else { saved };
+        self.themes.iter().find(|t| t.id == saved).or_else(|| fabric_ui::themes::entry(saved).and_then(|e| self.themes.iter().find(|t| t.id == e.id)))
+    }
+
+    /// The theme saved as `saved`, or the default for none, or one no longer offered.
+    pub fn chosen(&self, saved: &str) -> Option<&Choice> {
+        self.find(saved).or_else(|| self.find(""))
+    }
 }
 
 thread_local! {
-    /// The heading mark of the theme the areas on this thread draw with (`apply`).
-    static MARK: std::cell::Cell<Option<Mark>> = const { std::cell::Cell::new(None) };
+    /// What's offered, made again when the installed packages change (`theme_packages::changes`).
+    static OFFERED: std::cell::RefCell<Option<(u64, Rc<Offered>)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Sets the heading mark of the theme on this thread to `mark`, as `apply` does with the app's theme's.
-#[cfg(test)]
-pub fn use_mark(mark: Option<Mark>) {
-    MARK.with(|m| m.set(mark));
+/// Every theme offered now, with the packages installed.
+pub fn offered() -> Rc<Offered> {
+    let changes = theme_packages::changes();
+    OFFERED.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if let Some((made, offered)) = cell.as_ref()
+            && *made == changes
+        {
+            return offered.clone();
+        }
+        let offered = Rc::new(Offered::with(&theme_packages::installed()));
+        *cell = Some((changes, offered.clone()));
+        offered
+    })
 }
 
 /// Web UI's base text size, which the native screens match.
 pub const WEB_TEXT_SIZE: f32 = 16.0;
 
-/// The theme the app's data chooses, with its adjusted colours and the accessibility settings applied.
+/// The theme the app's data chooses, with its adjusted colours and the accessibility settings applied (as last chosen
+/// here while that's still being saved).
 pub fn theme(app: &AppCtx) -> Theme {
-    let name = taskproxy::shell_view::app_value(app, "session-theme");
+    let name = current(app, "session-theme");
     let name = name.as_str().unwrap_or_default().to_string();
-    let colors = taskproxy::shell_view::app_value(app, COLORS_KEY)[&name].clone();
-    let saved = taskproxy::shell_view::app_value(app, "app-accessibility");
+    let colors = current(app, COLORS_KEY)[&name].clone();
+    let saved = current(app, "app-accessibility");
     // (Made again only when what it's made from changes: every area made it every frame, several times a frame)
-    let from = (name, colors, saved);
+    let from = (name, colors, saved, theme_packages::changes());
     BUILT.with(|built| {
         let mut built = built.borrow_mut();
         if let Some((made_from, theme)) = built.as_ref()
@@ -139,8 +258,9 @@ pub fn theme(app: &AppCtx) -> Theme {
     })
 }
 
-/// What a theme is made from: its name, its adjusted colours and the accessibility settings.
-type MadeFrom = (String, Value, Value);
+/// What a theme is made from: its name, its adjusted colours, the accessibility settings, and which installed theme
+/// packages (`theme_packages::changes`).
+type MadeFrom = (String, Value, Value, u64);
 
 thread_local! {
     /// The theme last made on this thread, with the theme's name, its adjusted colours and the accessibility settings
@@ -152,8 +272,6 @@ thread_local! {
 pub fn apply(ui: &mut Ui, app: &AppCtx) {
     // (The app's key bindings, as they're kept: every area's keymap, a remote screen's too)
     crate::keys::apply(ui, app);
-    let name = taskproxy::shell_view::app_value(app, "session-theme");
-    MARK.with(|m| m.set(mark_of(name.as_str().unwrap_or_default())));
     let mut wanted = theme(app);
     // Code in the system's monospaced font, as the web app's code is (found once, then the same id)
     if let Some(mono) = ui.ctx().fonts.load_family(&["monospace"]) {
@@ -164,23 +282,72 @@ pub fn apply(ui: &mut Ui, app: &AppCtx) {
     }
 }
 
+/// The values these tools sent to app data that haven't landed yet, by app (`AppCtx::turns`) and key, with which
+/// sending each was: a second change builds on the first (two settings changed before the first's save landed kept
+/// only the second, built on app data from before the first), and the look shows it at once.
+type Sent = std::collections::HashMap<(usize, String), (u64, Value)>;
+static SENT: std::sync::LazyLock<std::sync::Mutex<Sent>> = std::sync::LazyLock::new(Default::default);
+static SENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sent_key(app: &AppCtx, key: &str) -> (usize, String) {
+    (std::sync::Arc::as_ptr(&app.turns()) as usize, key.to_string())
+}
+
+/// App value `key` as last chosen here: what was sent, until it lands, else what app data has.
+fn current(app: &AppCtx, key: &str) -> Value {
+    let sent = SENT.lock().ok().and_then(|sent| if sent.is_empty() { None } else { sent.get(&sent_key(app, key)).map(|(_, v)| v.clone()) });
+    sent.unwrap_or_else(|| taskproxy::shell_view::app_value(app, key))
+}
+
+/// Why a choice made in these tools couldn't be kept, per app, until a tool takes it to say.
+static FAILED: crate::layout::AppFailures = crate::layout::AppFailures::new();
+
+thread_local! {
+    /// Why the last choice here couldn't be kept, said in the Theme and Accessibility tools until closed.
+    static NOT_KEPT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Says why a choice couldn't be kept, until closed.
+fn not_kept_ui(ui: &mut Ui, app: &AppCtx) {
+    if let Some(err) = FAILED.take(app).pop() {
+        NOT_KEPT.with(|n| *n.borrow_mut() = Some(err));
+    }
+    if let Some(err) = NOT_KEPT.with(|n| n.borrow().clone())
+        && crate::widgets::alert(ui, &format!("Your choice couldn't be kept: {err}"), "warning", true)
+    {
+        NOT_KEPT.with(|n| *n.borrow_mut() = None);
+    }
+}
+
 /// Saves an app value, as the web tools do.
 fn save(app: &AppCtx, key: &str, value: Value) {
     let app = app.clone();
     let key = key.to_string();
+    let seq = SENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let at = sent_key(&app, &key);
+    if let Ok(mut sent) = SENT.lock() {
+        sent.insert(at.clone(), (seq, value.clone()));
+    }
     taskproxy::app::spawn_ordered(app.turns(), async move {
         let patch = json!({ "patch": { "set": { key: value } }, "screen": "native-look" });
-        if let Ok(args) = taskproxy::commands::Args::new(patch) {
-            let _ =
-                taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args)
-                    .await;
+        let kept = match taskproxy::commands::Args::new(patch) {
+            Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.map(|_| ()),
+            Err(err) => Err(err),
+        };
+        if let Ok(mut sent) = SENT.lock()
+            && sent.get(&at).is_some_and(|(s, _)| *s == seq)
+        {
+            sent.remove(&at);
+        }
+        if let Err(err) = kept {
+            FAILED.push(&app, err);
         }
     });
 }
 
 /// Saves one accessibility setting, keeping the others.
 pub fn save_accessibility(app: &AppCtx, key: &str, value: Value) {
-    let mut saved = taskproxy::shell_view::app_value(app, "app-accessibility");
+    let mut saved = current(app, "app-accessibility");
     if !saved.is_object() {
         saved = json!({});
     }
@@ -190,9 +357,10 @@ pub fn save_accessibility(app: &AppCtx, key: &str, value: Value) {
 
 /// The Accessibility tool.
 pub fn accessibility_ui(ui: &mut Ui, app: &AppCtx) {
-    let saved = taskproxy::shell_view::app_value(app, "app-accessibility");
+    let saved = current(app, "app-accessibility");
     let now = accessibility(&saved);
     crate::layout::screen_header(ui, "Accessibility", Some("Kept for you on this computer, for every project."), &[]);
+    not_kept_ui(ui, app);
     // Text size, Reset at the right of its title while it's changed
     let changed = (now.text_scale - 1.0).abs() > 0.001;
     let reset: Vec<crate::widgets::Action> = if changed { vec![crate::widgets::Action::new("Reset", "")] } else { Vec::new() };
@@ -271,7 +439,7 @@ fn tile_height(ui: &mut Ui) -> f32 {
 /// A theme's tile in `rect`, as the web Theme tool draws one (`themeTile`): a small picture of the theme (its page,
 /// title bar with "Aa", two lines of text and its colours) over its name, outlined in the active colour when it's
 /// the one chosen.
-fn tile(ui: &mut Ui, rect: Rect, entry: &ThemeEntry, chosen: bool) -> bool {
+pub fn tile(ui: &mut Ui, rect: Rect, entry: &Choice, chosen: bool) -> bool {
     let theme = ui.theme().clone();
     let em = theme.text_size;
     let id = ui.next_id();
@@ -323,12 +491,21 @@ fn tile(ui: &mut Ui, rect: Rect, entry: &ThemeEntry, chosen: bool) -> bool {
     }
     // Its name at the text size (never smaller, for those who need it larger), centred, ended with "…" when it
     // doesn't fit
-    let (name, _) = ui.layout_text_fitted(entry.name, em, inner_w);
+    let (name, cut) = ui.layout_text_fitted(&entry.name, em, inner_w);
     ui.paint_galley(vec2(rect.center().x - name.size.x / 2.0, preview.max.y + em * 0.35), &name, theme.text);
     if r.hovered {
         ui.set_cursor_icon(fabric_ui::CursorIcon::PointingHand);
     }
-    ui.access(&r, Role::ToggleButton, entry.name).selected = Some(chosen);
+    // (Its whole name when cut short, and the package it came from)
+    let tip = match (&entry.package, cut) {
+        (Some(package), _) => Some(format!("{}, from the {package} theme package", entry.name)),
+        (None, true) => Some(entry.name.clone()),
+        (None, false) => None,
+    };
+    if let Some(tip) = tip {
+        ui.tooltip(&r, &tip);
+    }
+    ui.access(&r, Role::ToggleButton, &entry.name).selected = Some(chosen);
     r.clicked()
 }
 
@@ -339,7 +516,7 @@ fn bold(ui: &mut Ui, text: &str) {
 
 /// One scheme's pane (`.scheme`: 0.5em of padding and between): its heading, then its themes as tiles, as many to
 /// a row as fit. Which one was clicked, if one was.
-fn scheme_ui<'e>(ui: &mut Ui, label: &str, entries: &[&'e ThemeEntry], is_chosen: &dyn Fn(&ThemeEntry) -> bool) -> Option<&'e ThemeEntry> {
+pub fn scheme_ui<'e>(ui: &mut Ui, label: &str, entries: &[&'e Choice], is_chosen: &dyn Fn(&Choice) -> bool) -> Option<&'e Choice> {
     let em = ui.theme().text_size;
     let pad = em * 0.5;
     let mut pick = None;
@@ -363,7 +540,7 @@ fn scheme_ui<'e>(ui: &mut Ui, label: &str, entries: &[&'e ThemeEntry], is_chosen
             for (k, entry) in entries.iter().enumerate() {
                 let (row, col) = (k / per_row, k % per_row);
                 let at = all.min + vec2(col as f32 * (tile_w + TILE_GAP), row as f32 * (tile_h + TILE_GAP));
-                if ui.push_id(entry.id, |ui| tile(ui, Rect::from_min_size(at, vec2(tile_w, tile_h)), entry, is_chosen(entry))) {
+                if ui.push_id(&entry.id, |ui| tile(ui, Rect::from_min_size(at, vec2(tile_w, tile_h)), entry, is_chosen(entry))) {
                     pick = Some(*entry);
                 }
             }
@@ -373,49 +550,67 @@ fn scheme_ui<'e>(ui: &mut Ui, label: &str, entries: &[&'e ThemeEntry], is_chosen
     pick
 }
 
-/// The Theme tool, as the web one is: a tab for each category, its light themes beside its dark ones as tiles, and
-/// Adjust colors for the theme chosen.
-pub fn theme_ui(ui: &mut Ui, app: &AppCtx, category: &mut usize, kept: &mut crate::kept_tab::KeptTab) {
-    let chosen = taskproxy::shell_view::app_value(app, "session-theme").as_str().unwrap_or_default().to_string();
-    let names: Vec<&str> = Category::ALL.iter().map(|c| c.name()).collect();
-    crate::layout::screen_header(ui, "Theme", Some("The app's colours, for every project. Choose one, then adjust its colours if you like."), &[]);
+/// The Theme tool, as the web one is: a tab for each category (Task Proxy's own, then those theme packages add), its
+/// light themes beside its dark ones as tiles, and Adjust colors for the theme chosen. True when Get More Themes was
+/// clicked, to open the Plugins tool's Themes tab.
+pub fn theme_ui(ui: &mut Ui, app: &AppCtx, category: &mut usize, kept: &mut crate::kept_tab::KeptTab) -> bool {
+    let chosen = current(app, "session-theme").as_str().unwrap_or_default().to_string();
+    let offered = offered();
+    let names: Vec<&str> = offered.categories.iter().map(|(_, name)| name.as_str()).collect();
+    let more = crate::widgets::Action::icon("Get More Themes", "palette", "");
+    let clicked_more = crate::layout::screen_header(ui, "Theme", Some("The app's colours, for every project. Choose one, then adjust its colours if you like."), &[more]).first().is_some_and(|r| r.clicked());
+    not_kept_ui(ui, app);
+    // A theme from a package that's been removed: said, with the default shown in its place
+    if !chosen.is_empty() && offered.find(&chosen).is_none() {
+        crate::widgets::alert(ui, "The theme you chose came from a theme package that isn't installed now, so Task Proxy's own theme is shown. Choose another, or install the package again from Get More Themes.", "warning", false);
+    }
     kept.tabs(ui, app, category, &names);
-    let Some(shown) = Category::ALL.get(*category).copied() else {
-        return;
+    let Some((shown, _)) = offered.categories.get(*category) else {
+        return clicked_more;
     };
-    let entries: Vec<&ThemeEntry> = fabric_ui::themes::ALL.iter().filter(|e| e.category == shown).collect();
-    // (The default is saved as no theme, as the web one keeps it)
-    let saved_as = |entry: &ThemeEntry| if entry.id == "task-proxy" { "" } else { entry.id };
-    let is_chosen = |entry: &ThemeEntry| chosen == saved_as(entry);
+    let entries: Vec<&Choice> = offered.themes.iter().filter(|e| e.category == *shown).collect();
+    let is_chosen = |entry: &Choice| chosen == entry.saved_as();
     let mut pick = None;
     ui.columns(2, |column, ui| {
         let dark = column == 1;
-        let shown: Vec<&ThemeEntry> = entries.iter().copied().filter(|e| e.dark == dark).collect();
+        let shown: Vec<&Choice> = entries.iter().copied().filter(|e| e.dark == dark).collect();
         if let Some(entry) = scheme_ui(ui, if dark { "Dark" } else { "Light" }, &shown, &is_chosen) {
-            pick = Some(saved_as(entry).to_string());
+            pick = Some(entry.saved_as().to_string());
         }
     });
     if let Some(id) = pick {
-        save(app, "session-theme", Value::String(id));
+        choose(app, &id);
     }
     colors_ui(ui, app, &chosen);
+    clicked_more
+}
+
+/// Chooses the theme saved as `id` (as `Choice::saved_as` gives it), for every project.
+pub fn choose(app: &AppCtx, id: &str) {
+    save(app, "session-theme", Value::String(id.to_string()));
+}
+
+/// The theme chosen now, as saved (empty for the default).
+pub fn chosen(app: &AppCtx) -> String {
+    current(app, "session-theme").as_str().unwrap_or_default().to_string()
 }
 
 /// Adjust colors (`.editor`: 1.5em above, 0.75em between): each of the theme's colours to change, its name at the
 /// row's left and a small swatch at its right that opens the colour picker, kept for that theme, and Reset while any
 /// are.
 fn colors_ui(ui: &mut Ui, app: &AppCtx, chosen: &str) {
-    let name = fabric_ui::themes::entry(if chosen.is_empty() { "task-proxy" } else { chosen }).map_or("current", |e| e.name);
+    let offered = offered();
+    let name = offered.chosen(chosen).map_or("current", |e| e.name.as_str());
     let theme_now = ui.theme().clone();
     let em = theme_now.text_size;
     let between = (em * 0.75 - theme_now.item_spacing.y).max(0.0);
     // Adjust Colors, with Reset at the right of its title while any are changed
-    let adjusted_now = taskproxy::shell_view::app_value(app, COLORS_KEY)[chosen].as_object().is_some_and(|o| !o.is_empty());
+    let adjusted_now = current(app, COLORS_KEY)[chosen].as_object().is_some_and(|o| !o.is_empty());
     let reset_text = format!("Reset {name} colors");
     let reset: Vec<crate::widgets::Action> = if adjusted_now { vec![crate::widgets::Action::icon(&reset_text, "refresh", "")] } else { Vec::new() };
     let reset_clicked = crate::layout::section_header(ui, "Adjust Colors", &reset).first().is_some_and(|r| r.clicked());
     ui.wrapped_label(&format!("Changes apply to the {name} theme. Text on each color switches between white and black to stay readable."));
-    let mut all = taskproxy::shell_view::app_value(app, COLORS_KEY);
+    let mut all = current(app, COLORS_KEY);
     if !all.is_object() {
         all = json!({});
     }
@@ -461,6 +656,97 @@ fn colors_ui(ui: &mut Ui, app: &AppCtx, chosen: &str) {
 mod tests {
     use super::*;
 
+    fn arcade(primary: &str, mark: Option<&str>) -> ThemePackage {
+        let mut look = json!({ "headingFont": "tech", "segment": "neon" });
+        if let Some(mark) = mark {
+            look["mark"] = json!(mark);
+        }
+        ThemePackage::parse(&json!({
+            "id": "arcade", "name": "Arcade", "version": "1.0.0",
+            "categories": [{ "id": "arcade", "name": "Arcade" }, { "id": "empty", "name": "Empty" }],
+            "themes": [
+                { "id": "vector", "name": "Vector", "category": "arcade", "dark": true, "look": look,
+                  "colors": { "background": "#05070d", "title": "#0b1a2a", "primary": primary, "secondary": "#1c2c3c", "tertiary": "#ff3df2", "active": "#39d0ff", "button": "#1f8f5a" } },
+                { "id": "starfighter", "name": "Starfighter", "category": "space", "dark": true,
+                  "colors": { "background": "#0a0c14", "title": "#141a2c", "primary": "#ff8a3d", "secondary": "#22283a", "tertiary": "#5ad1ff", "active": "#ffd23d", "button": "#3b5bd6" } },
+                { "id": "pale", "name": "Pale", "category": "empty", "dark": true,
+                  "colors": { "background": "#ffffff", "title": "#ffffff", "primary": "#ffffff", "secondary": "#ffffff", "tertiary": "#ffffff", "active": "#ffffff", "button": "#ffffff" } },
+            ],
+        }).to_string()).unwrap()
+    }
+
+    /// A package's themes are offered beside Task Proxy's own, its categories after Task Proxy's; a theme that
+    /// doesn't read well, or names a look Fabric UI doesn't have, is left out with why, and a category left with no
+    /// theme isn't shown.
+    #[test]
+    fn a_packages_themes_are_offered_beside_task_proxys_own() {
+        let offered = Offered::with(&[arcade("#39ff88", Some("star"))]);
+        let ids: Vec<&str> = offered.categories.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["classic", "colors", "organic", "electric", "earth", "sky", "space", "ocean", "arcade"]);
+        let vector = offered.find("arcade.vector").unwrap();
+        assert_eq!((vector.category.as_str(), vector.package.as_deref(), vector.look.mark), ("arcade", Some("Arcade"), Some(Mark::Star)));
+        assert_eq!(offered.find("arcade.starfighter").unwrap().category, "space");
+        assert_eq!(offered.left_out.len(), 1);
+        assert_eq!(offered.left_out[0].1, "Pale");
+        assert!(offered.left_out[0].2.starts_with("its colours don't read well"), "{}", offered.left_out[0].2);
+        let unknown = Offered::with(&[arcade("#39ff88", Some("hedgehog"))]);
+        assert!(unknown.find("arcade.vector").is_none());
+        assert!(unknown.left_out.iter().any(|(_, name, why)| name == "Vector" && why == "Task Proxy has no mark called hedgehog"));
+        // Task Proxy's own are found by their ids and names, the default as none
+        assert_eq!(offered.find("").unwrap().id, "task-proxy");
+        assert_eq!(offered.find("Deep Sea").unwrap().id, "deep-sea");
+        // A theme from a package not installed is not found, and the default is shown in its place
+        let none = Offered::with(&[]);
+        assert!(none.find("arcade.vector").is_none());
+        assert_eq!(none.chosen("arcade.vector").unwrap().id, "task-proxy");
+    }
+
+    /// A package's theme, chosen, is drawn with its colours and look, with the colours adjusted in it.
+    #[test]
+    fn a_packages_theme_chosen_is_drawn_with_its_colours() {
+        let offered = Offered::with(&[arcade("#39ff88", None)]);
+        let vector = offered.find("arcade.vector").unwrap();
+        let made = Theme::from_palette(&Palette::from_hex(vector.dark, vector.colors), &vector.look);
+        assert_eq!(made.palette.map(|p| p.primary), Some(fabric_ui::hex(0x39ff88)));
+        assert_eq!(vector.look.segment, SegmentLook::Neon);
+        assert_eq!(vector.saved_as(), "arcade.vector");
+    }
+
+    /// The Theme tool shows a package's category as a tab of its own, with its themes; a theme chosen from a package
+    /// that's gone says so, and Get More Themes asks for the Themes tab.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_theme_tool_shows_package_categories_and_says_when_a_chosen_package_is_gone() {
+        use fabric_ui::Harness;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let packages = vec![arcade("#39ff88", None)];
+        OFFERED.with(|o| *o.borrow_mut() = Some((theme_packages::changes(), Rc::new(Offered::with(&packages)))));
+        let drawn = app.clone();
+        let category = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let more = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (at, asked) = (category.clone(), more.clone());
+        let mut harness = Harness::new(move |ui| {
+            let mut c = at.get();
+            if theme_ui(ui, &drawn, &mut c, &mut crate::kept_tab::KeptTab::new("_themeTab")) {
+                asked.set(true);
+            }
+            at.set(c);
+        });
+        harness.set_size(vec2(500.0, 1400.0)).step();
+        harness.click(Role::Tab, "Arcade");
+        harness.step();
+        harness.get(Role::ToggleButton, "Vector");
+        assert!(harness.query(Role::ToggleButton, "Starfighter").is_none(), "in Space");
+        harness.click(Role::Button, "Get More Themes");
+        harness.step();
+        assert!(more.get());
+        // Chosen, then its package removed
+        choose(&app, "gone.theme");
+        harness.step();
+        harness.get_label("The theme you chose came from a theme package that isn't installed now, so Task Proxy's own theme is shown. Choose another, or install the package again from Get More Themes.");
+        OFFERED.with(|o| *o.borrow_mut() = None);
+    }
+
     /// A theme by name at Web UI's text size, as every native area draws it.
     fn web_sized(name: &str) -> Theme {
         let mut t = Theme::named(name).unwrap();
@@ -500,7 +786,7 @@ mod tests {
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let drawn = app.clone();
         let mut category = 0;
-        let mut harness = Harness::new(move |ui| theme_ui(ui, &drawn, &mut category, &mut crate::kept_tab::KeptTab::new("_themeTab")));
+        let mut harness = Harness::new(move |ui| { theme_ui(ui, &drawn, &mut category, &mut crate::kept_tab::KeptTab::new("_themeTab")); });
         // (As wide as the Tools drawer usually is)
         let room = 400.0;
         harness.set_size(vec2(room, 1400.0));
@@ -534,6 +820,25 @@ mod tests {
         assert_eq!(taskproxy::shell_view::app_value(&app, "session-theme"), json!(pick.id));
         harness.step();
         assert_eq!(harness.get(Role::ToggleButton, pick.name).selected, Some(true));
+    }
+
+    /// Two settings changed before the first's save lands are both kept: the second builds on the first, not on app
+    /// data read before it landed (which kept only the second). On one thread, so no save lands until the test waits.
+    #[tokio::test]
+    async fn two_settings_changed_at_once_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        save_accessibility(&app, "reduceMotion", json!(true));
+        save_accessibility(&app, "tooltips", json!(false));
+        assert!(theme(&app).reduce_motion, "shown at once, before it lands");
+        let work = taskproxy::app::settle::here();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while work.going() > 0 {
+            assert!(std::time::Instant::now() < deadline, "the saves never landed");
+            tokio::task::yield_now().await;
+        }
+        let kept = taskproxy::shell_view::app_value(&app, "app-accessibility");
+        assert_eq!((kept["reduceMotion"].clone(), kept["tooltips"].clone()), (json!(true), json!(false)), "{kept}");
     }
 
     #[test]

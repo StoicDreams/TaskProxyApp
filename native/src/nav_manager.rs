@@ -201,9 +201,11 @@ impl NavManager {
         let project = self.project.clone().unwrap_or_default();
         // (A page deleted, then put back before saving, keeps its file)
         let trash: Vec<String> = std::mem::take(&mut self.trash).into_iter().filter(|url| crate::page_manage::find_url(&nav, url).is_none()).collect();
-        // (What's saved is kept as saved only once the save says so: one that fails leaves the changes to save again)
+        // (What's saved is kept as saved only once the save says so: one that fails leaves the changes to save again. In
+        // turn as it's asked: taken from the task, a change sent after it could land before it)
+        let saving = crate::page_manage::save_navigation_in(&app, &project, crate::page_manage::Navigation::Links(nav.clone()));
         taskproxy::app::spawn(async move {
-            let mut result = crate::page_manage::save_navigation_in(&app, &project, crate::page_manage::Navigation::Links(nav.clone())).await;
+            let mut result = saving.await;
             let saved = result.is_ok().then_some(nav);
             // The pages deleted: their files to the system's trash, once the navigation no longer names them (kept for
             // the next save when this one failed)
@@ -211,13 +213,14 @@ impl NavManager {
                 trash
             } else {
                 for url in trash {
-                    let file = crate::page_manage::page_file(&url);
+                    // (Only a page's own file: a link's route isn't always a page's)
+                    let Some(file) = crate::page_manage::page_file_of(&url) else { continue };
                     let args = |v: serde_json::Value| taskproxy::commands::Args::new(v);
                     let Ok(read) = args(serde_json::json!({ "filePath": file })) else { continue };
                     if taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_file", read).await.is_err() {
                         continue;
                     }
-                    let Ok(delete) = args(serde_json::json!({ "path": file })) else { continue };
+                    let Ok(delete) = args(serde_json::json!({ "path": file, "project": project })) else { continue };
                     if let Err(err) = taskproxy::commands::from_window(&app, crate::host::WINDOW, "explorer_delete", delete).await {
                         result = Err(err);
                     }

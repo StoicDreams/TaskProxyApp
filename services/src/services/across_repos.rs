@@ -113,42 +113,56 @@ impl Batch {
     }
 }
 
-/// The batches going, by id.
-static BATCHES: std::sync::LazyLock<Mutex<HashMap<String, Arc<Batch>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The batches going in an app, by id: one of the app's states, so each app (and each test's) has its own, never
+/// sharing ids with another's.
+#[derive(Default)]
+pub(crate) struct Batches(
+    Mutex<HashMap<String, Arc<Batch>>>,
+    /// What each of this app's batches' scripts do once added to the batch, before they start (tests only): by batch
+    /// id, in the app's own state so no other app's batch of that id runs it.
+    #[cfg(test)]
+    Mutex<HashMap<String, tests::BeforeRun>>,
+);
 
-/// Says the batch `id` started, refusing an id already going.
-fn begin(id: &str) -> Result<Arc<Batch>, String> {
+/// The app's batches. An app built without them can't run a batch, rather than sharing anyone else's.
+fn batches(app: &AppCtx) -> Result<&Batches, String> {
+    app.try_state::<Batches>().ok_or_else(|| String::from("Git Across Repos isn't set up in this app."))
+}
+
+/// Says the batch `id` started in `app`, refusing an id already going there.
+fn begin(app: &AppCtx, id: &str) -> Result<Arc<Batch>, String> {
     if id.trim().is_empty() {
         return Err(String::from("A batch needs an id."));
     }
-    let mut batches = BATCHES.lock().map_err(|err| err.to_string())?;
-    if batches.contains_key(id) {
+    let mut going = batches(app)?.0.lock().map_err(|err| err.to_string())?;
+    if going.contains_key(id) {
         return Err(String::from("That batch is already going."));
     }
     let batch = Arc::new(Batch::default());
-    batches.insert(id.to_string(), batch.clone());
+    going.insert(id.to_string(), batch.clone());
     Ok(batch)
 }
 
-fn end(id: &str) {
-    if let Ok(mut batches) = BATCHES.lock() {
-        batches.remove(id);
+fn end(app: &AppCtx, id: &str) {
+    if let Ok(batches) = batches(app)
+        && let Ok(mut going) = batches.0.lock()
+    {
+        going.remove(id);
     }
 }
 
 /// A chosen project, as an action reads it.
 #[derive(Clone)]
-struct Target {
+pub(crate) struct Target {
     /// As saved, which is how results name it.
-    path: String,
-    name: String,
-    root: PathBuf,
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) root: PathBuf,
     selected: Option<String>,
     ignored: HashSet<String>,
     /// Its saved values, when it isn't the open project (None: the open project's are used).
     values: Option<Arc<HashMap<String, Value>>>,
-    data: Arc<HashMap<String, Value>>,
+    pub(crate) data: Arc<HashMap<String, Value>>,
 }
 
 impl Target {
@@ -178,7 +192,7 @@ fn normalize(path: &str) -> String {
 
 /// The chosen projects, each with what it's worked on with; a path that isn't a saved project is an error in its
 /// place.
-async fn targets(app: &AppCtx, paths: &[String]) -> Result<Vec<Result<Target, (String, String)>>, String> {
+pub(crate) async fn targets(app: &AppCtx, paths: &[String]) -> Result<Vec<Result<Target, (String, String)>>, String> {
     let state = app.state::<CurrentProject>();
     let known = app
         .state::<SharedProjects>()
@@ -222,7 +236,7 @@ async fn targets(app: &AppCtx, paths: &[String]) -> Result<Vec<Result<Target, (S
 
 /// Runs `job` for each project, a few at a time, sending each one's result as it ends, and gives the results in the
 /// order the projects were named. Projects not started when the batch is cancelled don't start.
-async fn across<Fut, T>(
+pub(crate) async fn across<Fut, T>(
     app: &AppCtx,
     id: &str,
     paths: &[String],
@@ -232,11 +246,11 @@ where
     Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
     T: Into<Done> + Send + 'static,
 {
-    let batch = begin(id)?;
+    let batch = begin(app, id)?;
     let found = match targets(app, paths).await {
         Ok(found) => found,
         Err(err) => {
-            end(id);
+            end(app, id);
             return Err(err);
         }
     };
@@ -277,7 +291,7 @@ where
         crate::events::send(&sent, RESULT, row(path, result.clone()));
     })
     .await;
-    end(id);
+    end(app, id);
     Ok(order
         .into_iter()
         .map(|path| {
@@ -460,12 +474,13 @@ pub(crate) async fn repos_branch(
 }
 
 /// Commits `message` in each project, as each one's review left it, through the commit queue (its Run Before Commit
-/// script first), waiting for each to end.
+/// script first), then syncs it (pulls, then pushes) when `sync`, waiting for each to end.
 pub(crate) async fn repos_commit(
     app: AppCtx,
     batch: String,
     message: String,
     items: Vec<CommitItem>,
+    sync: bool,
 ) -> Result<Vec<RowResult>, String> {
     if message.trim().is_empty() {
         return Err(String::from("You forgot to set your message!"));
@@ -491,7 +506,7 @@ pub(crate) async fn repos_commit(
                 item.files,
                 item.excluded,
                 item.ignored,
-                false,
+                sync,
                 item.script,
                 false,
                 Vec::new(),
@@ -577,6 +592,7 @@ pub(crate) async fn repos_script(
                         cols: None,
                         rows: None,
                         content_only: false,
+                        language: Default::default(),
                     }
                 }
                 Script::Command(command) => RunRequest {
@@ -589,13 +605,14 @@ pub(crate) async fn repos_script(
                     cols: None,
                     rows: None,
                     content_only: true,
+                    language: Default::default(),
                 },
             };
             if let Ok(mut scripts) = batch.scripts.lock() {
                 scripts.push((run_target.project_id.clone(), request.terminal_id.clone()));
             }
             #[cfg(test)]
-            tests::before_run(&id);
+            tests::before_run(&app, &id);
             #[cfg(not(test))]
             let _ = &id;
             // (Cancelled while it was being added: `repos_cancel` may have read the scripts before this one)
@@ -681,7 +698,8 @@ pub(crate) async fn repos_pull_requests(
 /// Cancels the batch `id`: projects not started don't start, and its scripts and commits running are stopped. A
 /// pull, push or checkout already going finishes. Returns whether the batch was going.
 pub(crate) fn repos_cancel(app: AppCtx, batch: String) -> Result<bool, String> {
-    let Some(going) = BATCHES
+    let Some(going) = batches(&app)?
+        .0
         .lock()
         .map_err(|err| err.to_string())?
         .get(&batch)
@@ -705,6 +723,33 @@ pub(crate) fn repos_cancel(app: AppCtx, batch: String) -> Result<bool, String> {
 mod tests {
     use super::*;
     use crate::app::tests::test_app;
+
+    /// An app made with every service's state (`with_app_states`) can run a batch: its batches are one of them (an app
+    /// without them can't run any).
+    #[test]
+    fn an_app_with_every_services_state_runs_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(dir.path());
+        let batch = begin(&app, "wired").expect("the app has its batches");
+        assert!(!batch.cancelled());
+        end(&app, "wired");
+    }
+
+    /// Two apps run batches of the same id at once, each its own: the batches going are each app's, never shared
+    /// (they were kept for the whole process, so two apps, or two tests, using one id refused each other's).
+    #[test]
+    fn two_apps_run_batches_of_the_same_id_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, _) = test_app(&dir.path().join("one"));
+        let (two, _) = test_app(&dir.path().join("two"));
+        let first = begin(&one, "same").unwrap();
+        let second = begin(&two, "same").expect("another app's batch of that id is its own");
+        assert!(begin(&one, "same").is_err(), "within one app an id going is still refused");
+        assert!(repos_cancel(two.clone(), String::from("same")).unwrap());
+        assert!(second.cancelled() && !first.cancelled(), "cancelling one app's batch leaves the other's");
+        end(&one, "same");
+        end(&two, "same");
+    }
 
     /// A repository at `path` whose first branch is main.
     fn init(path: &Path, bare: bool) -> Repository {
@@ -892,7 +937,7 @@ mod tests {
         // The second's script can't run: the project isn't trusted
         let mut second = item(&paths[1]);
         second.script = Some(JobScript { path: String::from("build.ps1"), content: String::from("exit 0") });
-        let results = repos_commit(app.clone(), String::from("c1"), String::from("Same change"), vec![item(&paths[0]), second]).await.unwrap();
+        let results = repos_commit(app.clone(), String::from("c1"), String::from("Same change"), vec![item(&paths[0]), second], false).await.unwrap();
         assert!(results[0].ok, "{results:?}");
         assert_eq!(head_message(&paths[0]), "Same change");
         let repository = Repository::open(&paths[0]).unwrap();
@@ -900,7 +945,40 @@ mod tests {
         assert!(head.get_path(Path::new("left.txt")).is_err(), "the excluded file stays out");
         assert!(!results[1].ok && results[1].text.contains("Trust"), "{results:?}");
         assert_eq!(head_message(&paths[1]), "start\n");
-        assert!(repos_commit(app, String::from("c2"), String::from(" "), Vec::new()).await.is_err());
+        assert!(repos_commit(app, String::from("c2"), String::from(" "), Vec::new(), false).await.is_err());
+    }
+
+    /// A commit that would take a secret commits nothing, in whichever project: a token's shape in one, and a global
+    /// secret variable's value in the other, each said with its file and line, never its value.
+    #[tokio::test]
+    async fn a_commit_that_would_take_a_secret_is_stopped_and_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(&dir.path().join("data"));
+        let paths = projects(dir.path(), &["one", "two"]);
+        save(&app, &paths);
+        // Made-up values, put together here so this file holds nothing shaped like a key
+        let token = format!("{}{}_{}", "gh", "p", "TestOnly0Fake1Value2NotReal3Abcdefgh");
+        let deploy = "global-deploy-TestOnly-value";
+        {
+            let state = app.state::<SharedAppData>();
+            let mut data = state.lock().unwrap();
+            data.variables.push(String::from("deploy_key|secret|"));
+            data.data.insert(String::from("deploy_key"), serde_json::json!(deploy));
+        }
+        std::fs::write(Path::new(&paths[0]).join("a.txt"), format!("changed\ntoken = {token}\n")).unwrap();
+        std::fs::write(Path::new(&paths[1]).join("a.txt"), format!("key: {deploy}\n")).unwrap();
+        let item = |path: &str| CommitItem { project: path.to_string(), repo: String::new(), files: vec![String::from("a.txt")], excluded: Vec::new(), ignored: Vec::new(), script: None };
+        let results = repos_commit(app.clone(), String::from("s1"), String::from("Leak"), vec![item(&paths[0]), item(&paths[1])], false).await.unwrap();
+        assert!(!results[0].ok && results[0].text.contains("a.txt:2 (a GitHub token)"), "{results:?}");
+        assert!(!results[1].ok && results[1].text.contains("a.txt:1 (the deploy_key variable's value)"), "{results:?}");
+        for (path, result) in paths.iter().zip(&results) {
+            assert_eq!(head_message(path), "start\n", "nothing committed in {path}");
+            assert!(!result.text.contains(&token) && !result.text.contains(deploy));
+        }
+        let jobs = crate::services::commit_queue::commit_jobs(app.state()).unwrap();
+        let stopped = jobs.finished.iter().find(|j| j.project_path == paths[0]).unwrap();
+        assert_eq!(stopped.findings.len(), 1);
+        assert!(!serde_json::to_string(&jobs).unwrap().contains(&token), "the jobs sent to screens never carry it");
     }
 
     /// A commit cancelled as soon as it's added, before it's begun, commits nothing (2026-12-09: Git Across Repos'
@@ -969,23 +1047,43 @@ mod tests {
         assert!(refused[1].text.contains("Trust"), "{refused:?}");
         assert!(repos_script(app.clone(), String::from("s2"), paths.clone(), Script::Command(String::from("  "))).await.is_err());
         assert!(!repos_cancel(app.clone(), String::from("s4")).unwrap(), "an unknown batch isn't going");
-        let started = begin("s5").unwrap();
-        assert!(begin("s5").is_err(), "an id already going is refused");
+        let started = begin(&app, "s5").unwrap();
+        assert!(begin(&app, "s5").is_err(), "an id already going is refused");
         assert!(repos_cancel(app.clone(), String::from("s5")).unwrap());
         assert!(started.cancelled());
-        end("s5");
+        end(&app, "s5");
     }
 
-    /// What each batch's scripts do once added to the batch, before they start: by batch id.
-    type BeforeRun = Box<dyn FnOnce() + Send>;
-    static BEFORE_RUN: std::sync::LazyLock<Mutex<HashMap<String, BeforeRun>>> =
-        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// What a batch's scripts do once added to the batch, before they start.
+    pub(super) type BeforeRun = Box<dyn FnOnce() + Send>;
 
-    pub(super) fn before_run(batch: &str) {
-        let hook = BEFORE_RUN.lock().unwrap().remove(batch);
+    /// Runs what app `app`'s batch `batch` was given to do before its scripts start, once.
+    pub(super) fn before_run(app: &AppCtx, batch: &str) {
+        let hook = batches(app).ok().and_then(|batches| batches.1.lock().unwrap().remove(batch));
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    /// Gives app `app`'s batch `batch` something to do before its scripts start.
+    fn on_before_run(app: &AppCtx, batch: &str, hook: BeforeRun) {
+        batches(app).unwrap().1.lock().unwrap().insert(batch.to_string(), hook);
+    }
+
+    /// One app's hook for a batch runs for that app's batch only, never another app's of the same id (they were kept
+    /// for the whole process).
+    #[test]
+    fn a_batchs_hook_is_its_own_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, _) = test_app(&dir.path().join("one"));
+        let (two, _) = test_app(&dir.path().join("two"));
+        let ran = Arc::new(AtomicBool::new(false));
+        let heard = ran.clone();
+        on_before_run(&one, "same", Box::new(move || heard.store(true, Ordering::SeqCst)));
+        before_run(&two, "same");
+        assert!(!ran.load(Ordering::SeqCst), "the other app's batch didn't run it");
+        before_run(&one, "same");
+        assert!(ran.load(Ordering::SeqCst));
     }
 
     /// A batch cancelled after a script passed the batch's own check but before `repos_cancel` saw it listed never
@@ -1000,8 +1098,9 @@ mod tests {
         save(&app, &paths);
         trust(&app, &paths);
         let canceller = app.clone();
-        BEFORE_RUN.lock().unwrap().insert(
-            String::from("late-cancel"),
+        on_before_run(
+            &app,
+            "late-cancel",
             Box::new(move || {
                 repos_cancel(canceller, String::from("late-cancel")).unwrap();
             }),
@@ -1075,7 +1174,7 @@ mod tests {
         for late in &results[4..] {
             assert_eq!((late.ok, late.text.as_str()), (false, "Cancelled before it started."), "{results:?}");
         }
-        assert!(BATCHES.lock().unwrap().get("x1").is_none(), "an ended batch is forgotten");
+        assert!(batches(&app).unwrap().0.lock().unwrap().get("x1").is_none(), "an ended batch is forgotten");
     }
 
     /// A commit made for a ticket and synced gets a note on the ticket through its plugin (the spec's `tickets`),

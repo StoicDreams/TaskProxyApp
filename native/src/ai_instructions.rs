@@ -22,7 +22,7 @@ use taskproxy::shell_view::{app_value, open_project, project_value, project_vari
 /// The book button's name and tooltip, and its dialog's title.
 pub const LABEL: &str = "Instructions for AI";
 /// The instruction blocks: the tab's name, what it's for, and what's shown in an empty box.
-pub const BLOCKS: [(&str, &str, &str, &str); 11] = [
+pub const BLOCKS: [(&str, &str, &str, &str); 12] = [
     ("shared", "Shared", "Sent with every AI request, before the instructions for what is being written. Such as how you like things written, or what to avoid. A project's own replaces the global one there.", "For example: Write in plain English, and keep it short."),
     ("git", "Commit Messages", "Sent when writing a commit message, such as the form your messages take.", "For example: Start each change on its own line with Feature: or Bug:."),
     ("review", "Code Reviews", "Sent with every code review, such as your rules for code and what matters most to you.", "For example: Check that every public function has a doc comment."),
@@ -34,6 +34,7 @@ pub const BLOCKS: [(&str, &str, &str, &str); 11] = [
     ("tasks", "Tasks", "Sent when importing pages on the Tasks page, to suggest the problem each solution answers.", "For example: A solution answers a problem only when it names the same screen."),
     ("setup", "Setup", "Sent when the AI Guide builds a project's Setup requirements from its files, such as tools your team always needs.", "For example: Every project here needs Docker for its database."),
     ("ai-guide", "AI Guide", "Sent with the AI Guide's questions and its proposals of services, parts, triggers and agents, such as how your team works.", "For example: We run everything through the scripts in scripts/, never npm directly."),
+    ("release", "Release Notes", "Sent when writing a release's notes, such as who reads them and what they leave out.", "For example: Write for people who aren't developers, and leave out changes to tests."),
 ];
 pub const SAVE_DELAY: Duration = Duration::from_millis(400);
 
@@ -95,21 +96,52 @@ impl Editor {
         self.blocks.iter().map(|at| BLOCKS[*at].0).collect()
     }
 
-    /// Sends a save, saying in the note when it didn't land: refused, or for a project closed before it went in
-    /// (2026-12-09: its answer was dropped, and what was typed was lost without a word).
-    fn send(&self, name: &str, args: Value) {
-        let (app, wake, failed, name) = (self.app.clone(), self.wake.clone(), self.failed.clone(), name.to_string());
-        let ordered = name.starts_with("patch_");
-        crate::ui::spawn_command(app.turns(), ordered, async move {
+    /// Saves `texts` (each block's, an empty one removed) into the global instructions (`project` None) or project
+    /// `project`'s own, read and changed in its turn, once the saves sent before it have landed, so a change made
+    /// meanwhile to another block, or to the project's models, is kept (2026-12-10: read as the frame saw it, a box
+    /// saved before a model chosen had landed put the model back). Says in the note when it didn't land: refused, or
+    /// for a project closed before it went in (2026-12-09: its answer was dropped, and what was typed was lost
+    /// without a word), which never gets it.
+    fn save_in_turn(&self, project: Option<String>, texts: Vec<(&'static str, String)>) {
+        let (app, wake, failed) = (self.app.clone(), self.wake.clone(), self.failed.clone());
+        crate::ui::spawn_command(app.turns(), true, async move {
+            let set = |into: &mut Value| {
+                if !into.is_object() {
+                    *into = json!({});
+                }
+                for (block, text) in &texts {
+                    if text.trim().is_empty() {
+                        into.as_object_mut().map(|o| o.remove(*block));
+                    } else {
+                        into[*block] = json!(text);
+                    }
+                }
+            };
+            let (name, args) = match &project {
+                None => {
+                    let mut next = app_value(&app, "app-ai-instructions");
+                    set(&mut next);
+                    ("patch_app_data", json!({ "patch": { "set": { "app-ai-instructions": next } }, "screen": "native-ai" }))
+                }
+                Some(project) => match project_value(&app, "_ai").filter(|(id, _)| id == project) {
+                    Some((id, mut ai)) => {
+                        if !ai.is_object() {
+                            ai = json!({});
+                        }
+                        set(&mut ai["instructions"]);
+                        ("patch_project_data", json!({ "id": id, "patch": { "set": { "_ai": ai } }, "screen": "native-ai" }))
+                    }
+                    None => ("", Value::Null),
+                },
+            };
             let kept = match Args::new(args) {
-                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
+                _ if name.is_empty() => Err(String::from("the project closed before it went in")),
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, name, args).await,
                 Err(err) => Err(err),
             };
-            let why = match kept {
-                Err(err) => Some(err),
-                Ok(rev) if name == "patch_project_data" && rev.as_u64() == Some(0) => Some(String::from("the project closed before it went in")),
-                Ok(_) => None,
-            };
+            // (A project closed before it went in keeps it in its saved values: the services refuse it only when they
+            // can't)
+            let why = kept.err();
             if let (Some(why), Ok(mut failed)) = (why, failed.lock()) {
                 *failed = Some(format!("What you typed wasn't saved: {why}"));
             }
@@ -184,28 +216,12 @@ impl Editor {
         }
         self.typed = None;
         let changed: Vec<Key> = self.boxes.iter().filter(|(key, text)| self.saved.get(*key) != Some(*text)).map(|(key, _)| *key).collect();
-        let set = |into: &mut Value, block: &str, text: &str| {
-            if text.trim().is_empty() {
-                into.as_object_mut().map(|o| o.remove(block));
-            } else {
-                into[block] = json!(text);
-            }
-        };
-        let globals: Vec<Key> = changed.iter().copied().filter(|k| k.0 == "global").collect();
+        let globals = self.taken(&changed, "global");
         if !globals.is_empty() {
-            let global = app_value(&self.app, "app-ai-instructions");
-            let mut next = if global.is_object() { global } else { json!({}) };
-            for key in globals {
-                let text = self.boxes[&key].clone();
-                set(&mut next, key.1, &text);
-                self.saved.insert(key, text);
-                self.pending.insert(key);
-            }
-            self.send("patch_app_data", json!({ "patch": { "set": { "app-ai-instructions": next } }, "screen": "native-ai" }));
+            self.save_in_turn(None, globals);
         }
-        let owns: Vec<Key> = changed.iter().copied().filter(|k| k.0 == "project").collect();
         let Some(Some(project)) = self.boxes_for.clone() else { return };
-        if owns.is_empty() {
+        if !changed.iter().any(|k| k.0 == "project") {
             return;
         }
         // Typed for a project that is no longer open, so it must not go into the one that is.
@@ -213,18 +229,20 @@ impl Editor {
             self.note = Some(String::from("What you typed for the project wasn't saved, as another project was opened first. Open it again to type it there."));
             return;
         }
-        let own = project_value(&self.app, "_ai").map(|(_, ai)| ai).unwrap_or(Value::Null);
-        let mut ai = if own.is_object() { own } else { json!({}) };
-        if !ai["instructions"].is_object() {
-            ai["instructions"] = json!({});
-        }
-        for key in owns {
+        let owns = self.taken(&changed, "project");
+        self.save_in_turn(Some(project), owns);
+    }
+
+    /// The boxes of `scope` among those `changed`, each block's text, now counted as saved and waiting to land.
+    fn taken(&mut self, changed: &[Key], scope: &str) -> Vec<(&'static str, String)> {
+        let mut texts = Vec::new();
+        for key in changed.iter().copied().filter(|k| k.0 == scope) {
             let text = self.boxes[&key].clone();
-            set(&mut ai["instructions"], key.1, &text);
-            self.saved.insert(key, text);
+            self.saved.insert(key, text.clone());
             self.pending.insert(key);
+            texts.push((key.1, text));
         }
-        self.send("patch_project_data", json!({ "id": project, "patch": { "set": { "_ai": ai } }, "screen": "native-ai" }));
+        texts
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -406,11 +424,45 @@ mod tests {
         loop {
             harness.step();
             if done() {
-                return;
+                break;
             }
             assert!(std::time::Instant::now() < deadline, "never happened");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        crate::ui::settled(harness).await;
+    }
+
+    /// What's typed for the project, saved while a model chosen for it is still on its way, keeps the model: it's read
+    /// in its turn (2026-12-10: read as the frame saw it, the box's save put the model back). The app's saves wait
+    /// until the test lets them go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_box_saved_while_a_model_is_on_its_way_keeps_the_model() {
+        let (app, _dir) = app().await;
+        let id = project_variables(&app).unwrap().0;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        // (A model chosen for the project, read and saved in its turn as Settings' Default Models does)
+        let (model_app, model_id) = (app.clone(), id.clone());
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let ai = json!({ "models": { "git": { "provider": "p", "model": "m" } } });
+            let args = Args::new(json!({ "id": model_id, "patch": { "set": { "_ai": ai } }, "screen": "test" })).unwrap();
+            taskproxy::commands::from_window(&model_app, crate::host::WINDOW, "patch_project_data", args).await.unwrap();
+        });
+        let mut editor = Editor::all(app.clone(), Arc::new(|| {}));
+        editor.boxes_for = Some(Some(id));
+        editor.boxes.insert(("project", "git"), String::from("Mine"));
+        editor.typed = Some(Instant::now());
+        editor.flush(true);
+        drop(release);
+        let work = taskproxy::app::settle::here();
+        while work.going() > 0 {
+            tokio::task::yield_now().await;
+        }
+        let ai = project_value(&app, "_ai").unwrap().1;
+        assert_eq!(ai["instructions"]["git"], json!("Mine"));
+        assert_eq!(ai["models"]["git"]["model"], json!("m"), "the model kept: {ai}");
     }
 
     /// A save that doesn't land, as for a project closed before it went in, says so in the note (2026-12-09: its
@@ -423,7 +475,7 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(fabric_ui::vec2(1000.0, 900.0)).step();
         crate::ui::settled(&mut harness).await;
-        editor.borrow().send("patch_project_data", json!({ "id": "a closed project", "patch": { "set": { "_ai": {} } }, "screen": "native-ai" }));
+        editor.borrow().save_in_turn(Some(String::from("a closed project")), vec![("git", String::from("Mine"))]);
         crate::ui::settled(&mut harness).await;
         let note = editor.borrow().note.clone().unwrap_or_default();
         assert!(note.contains("wasn't saved") && note.contains("project closed"), "{note}");

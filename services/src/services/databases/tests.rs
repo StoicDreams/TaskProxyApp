@@ -127,7 +127,6 @@ fn connections_are_checked_before_theyre_saved() {
     assert!(check(&typed_password).unwrap_err().contains("variable's name"));
 }
 
-/// A project with a SQLite database and a connection to it, its environments `dev` and `prod` (protected).
 /// Connections are never saved through a `.taskproxy` that's a link out of the project.
 #[cfg(unix)]
 #[test]
@@ -140,10 +139,11 @@ fn connections_are_never_saved_through_a_link_out_of_the_project() {
     std::fs::remove_dir_all(root.join(".taskproxy")).unwrap();
     std::os::unix::fs::symlink(&outside, root.join(".taskproxy")).unwrap();
     let databases = Databases { connections: vec![Connection { id: String::from("shop"), name: String::from("Shop"), kind: String::from("sqlite"), environments: std::collections::BTreeMap::from([(String::from("*"), Place { file: String::from("shop.db"), ..Place::default() })]) }] };
-    assert!(databases_save(&app, databases).unwrap_err().contains("outside the project"));
+    assert!(databases_save(&app, databases, &crate::services::whole_files::Base::unchecked()).unwrap_err().contains("outside the project"));
     assert!(!outside.join("databases.json").exists());
 }
 
+/// A project with a SQLite database and a connection to it, its environments `dev` and `prod` (protected).
 fn sqlite_project(dir: &std::path::Path) -> (AppCtx, String) {
     let (app, _) = crate::app::tests::test_app(dir);
     let root = dir.join("repo");
@@ -277,12 +277,12 @@ fn a_read_can_change_nothing() {
     let file = dir.path().join("x.db");
     rusqlite::Connection::open(&file).unwrap().execute_batch("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);").unwrap();
     let target = Target { kind: String::from("sqlite"), host: String::new(), port: 0, database: String::new(), user: String::new(), password: String::new(), file: file.clone(), namespace: String::new(), tls: String::new(), trust_cert: false, via: None };
-    let ask = Ask { sql: String::from("DELETE FROM t"), params: Vec::new(), read_only: true, rows: 10 };
+    let ask = Ask { sql: String::from("DELETE FROM t"), params: Vec::new(), read_only: true, rows: 10, timeout: Duration::from_secs(60) };
     assert!(drivers::sqlite(&target, &ask, Duration::from_secs(60)).is_err());
     let count: i64 = rusqlite::Connection::open(&file).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 1);
     // Several statements give a result each
-    let ask = Ask { sql: String::from("SELECT a FROM t; SELECT a + 1 AS b FROM t"), params: Vec::new(), read_only: true, rows: 10 };
+    let ask = Ask { sql: String::from("SELECT a FROM t; SELECT a + 1 AS b FROM t"), params: Vec::new(), read_only: true, rows: 10, timeout: Duration::from_secs(60) };
     let sets = drivers::sqlite(&target, &ask, Duration::from_secs(60)).unwrap();
     assert_eq!((sets.len(), sets[1].columns.clone(), sets[1].rows.clone()), (2, vec![String::from("b")], vec![vec![json!(2)]]));
 }
@@ -361,4 +361,191 @@ fn sqlite_files_are_found_in_the_project_ignored_or_not() {
     }
     std::fs::write(dir.path().join(".gitignore"), "*.db\n").unwrap();
     assert_eq!(sqlite_files(dir.path()), vec![String::from("data/app.db"), String::from("local.sqlite3")]);
+}
+
+/// PostgreSQL reads every character outside ASCII as part of a name, so a `$` or an `E` after one starts no quote,
+/// and a dollar quote's tag may hold one: neither hides what follows.
+#[test]
+fn postgres_names_and_tags_outside_ascii_cant_hide_a_change() {
+    for hidden in ["SELECT 1 AS \u{2192}$$ ; COMMIT; DELETE FROM t; SELECT 1 AS \u{2192}$$", "SELECT $\u{2192}$ ' $\u{2192}$ ; COMMIT; DELETE FROM t; --'", "SELECT \u{2192}E'\\'; COMMIT; DELETE FROM t; --'"] {
+        assert!(changes_data_in(hidden, "postgres"), "{hidden}");
+        assert!(changes_data(hidden), "{hidden}");
+    }
+    assert!(!changes_data_in("SELECT $\u{2192}$it's; DELETE$\u{2192}$ AS s, caf\u{e9}$x FROM t", "postgres"));
+}
+
+/// A line comment holding a line end that only some databases read as one can't be judged, so it asks first; MySQL's
+/// `--` is a comment only before an ASCII space.
+#[test]
+fn a_line_end_only_some_databases_read_cant_hide_a_change() {
+    for hidden in ["SELECT 1 -- \r; COMMIT; DELETE FROM t", "SELECT 1 -- \u{2028} ' \n ; COMMIT; DELETE FROM t -- '", "SELECT 1 # \u{85}; DELETE FROM t", "SELECT 1 // \u{c}; DELETE t"] {
+        for (kind, _) in KINDS {
+            assert!(changes_data_in(hidden, kind), "{kind}: {hidden:?}");
+        }
+    }
+    assert!(changes_data_in("SELECT 1 --\u{a0}' \n ' ; COMMIT; DELETE FROM t; #  '", "mysql"));
+    assert!(!changes_data("SELECT 1 -- a note\r\nFROM t"), "a Windows line end is every database's");
+}
+
+/// SurrealDB has no transaction to roll a read back in, so what a read could run is a change: its own functions,
+/// scripts, web requests, a pattern whose quote would hide what follows, and a backslash in a backticked name.
+#[test]
+fn surrealdb_calls_patterns_and_backticks_cant_hide_a_change() {
+    for hidden in [
+        "SELECT * FROM fn::purge()",
+        "SELECT fn :: purge() FROM t",
+        "SELECT * FROM http::post('https://example.com', {})",
+        "SELECT * FROM function() { return 1; }",
+        "SELECT /'/ FROM t; DELETE t; SELECT /'/ FROM t",
+        "SELECT `a\\` FROM t; ' ` ; DELETE t; # '",
+        "SELECT * FROM (REBUILD INDEX i ON t)",
+    ] {
+        assert!(changes_data_in(hidden, "surrealdb"), "{hidden}");
+        assert!(changes_data(hidden), "{hidden}");
+    }
+    for reads in ["SELECT total / 2 AS half FROM t", "SELECT `it's` FROM t", "SELECT 'fn::x', \"http::get\" FROM t", "SELECT my_function(a), string::len(b) FROM t"] {
+        assert!(!changes_data_in(reads, "surrealdb"), "{reads}");
+    }
+    assert!(!changes_data_in("SELECT a / b / c FROM t", "postgres"), "division is only unsure where patterns are written so");
+}
+
+/// A SQLite query over its time limit stops itself and is rolled back, whatever it was doing: a change is never
+/// committed after it's said to be stopped.
+#[tokio::test]
+async fn a_sqlite_change_over_its_limit_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = sqlite_project(dir.path());
+    let file = std::path::Path::new(&root).join("shop.db");
+    let target = Target { kind: String::from("sqlite"), host: String::new(), port: 0, database: String::new(), user: String::new(), password: String::new(), file: file.clone(), namespace: String::new(), tls: String::new(), trust_cert: false, via: None };
+    // (The count never ends by itself: only the limit ends it, however fast the computer)
+    let sql = String::from("DELETE FROM orders; WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c");
+    let ask = Ask { sql, params: Vec::new(), read_only: false, rows: 10, timeout: Duration::from_millis(1) };
+    let stopped = drivers::run(crate::os::of(&app), target, ask).await.unwrap_err();
+    assert!(stopped.contains("was stopped"), "{stopped}");
+    let count: i64 = rusqlite::Connection::open(&file).unwrap().query_row("SELECT count(*) FROM orders", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 3, "the delete before it was rolled back");
+}
+
+/// A PostgreSQL server on this computer's loopback that answers BEGIN, COMMIT and ROLLBACK, and to anything else (a
+/// simple query, or one prepared and run with parameters) a text column `n` of `rows` rows that never ends, as the
+/// rest of a table too large to send. It says what it was asked.
+async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else { return };
+        let message = |kind: u8, body: &[u8]| [&[kind][..], &(body.len() as i32 + 4).to_be_bytes(), body].concat();
+        let mut description = 1i16.to_be_bytes().to_vec();
+        description.extend_from_slice(b"n\0");
+        description.extend_from_slice(&[0i32.to_be_bytes().as_slice(), &0i16.to_be_bytes(), &25i32.to_be_bytes(), &(-1i16).to_be_bytes(), &(-1i32).to_be_bytes(), &0i16.to_be_bytes()].concat());
+        let table = |mut out: Vec<u8>| {
+            for n in 0..rows {
+                let value = n.to_string();
+                out.extend(message(b'D', &[1i16.to_be_bytes().as_slice(), &(value.len() as i32).to_be_bytes(), value.as_bytes()].concat()));
+            }
+            out
+        };
+        // The startup message, then signed in and ready
+        let mut len = [0u8; 4];
+        socket.read_exact(&mut len).await.unwrap();
+        let mut startup = vec![0u8; i32::from_be_bytes(len) as usize - 4];
+        socket.read_exact(&mut startup).await.unwrap();
+        socket.write_all(&[message(b'R', &0i32.to_be_bytes()), message(b'Z', b"I")].concat()).await.unwrap();
+        // What the extended protocol's messages since its last Sync asked for
+        let mut parsed = false;
+        let mut executed = false;
+        loop {
+            let mut kind = [0u8; 1];
+            if socket.read_exact(&mut kind).await.is_err() || socket.read_exact(&mut len).await.is_err() {
+                return;
+            }
+            let mut body = vec![0u8; i32::from_be_bytes(len) as usize - 4];
+            if socket.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let text = |body: &[u8]| String::from_utf8_lossy(body).split('\0').find(|s| !s.is_empty()).unwrap_or_default().to_string();
+            let out = match kind[0] {
+                b'Q' => {
+                    let sql = text(&body);
+                    heard.lock().unwrap().push(sql.clone());
+                    if ["BEGIN", "ROLLBACK", "COMMIT"].iter().any(|w| sql.starts_with(w)) {
+                        let word = sql.split_whitespace().next().unwrap_or_default();
+                        [message(b'C', format!("{word}\0").as_bytes()), message(b'Z', b"T")].concat()
+                    } else {
+                        table(message(b'T', &description))
+                    }
+                }
+                b'P' => {
+                    // (Its name first, then its text)
+                    let sql = String::from_utf8_lossy(&body).split('\0').nth(1).unwrap_or_default().to_string();
+                    heard.lock().unwrap().push(sql);
+                    parsed = true;
+                    continue;
+                }
+                b'E' => {
+                    executed = true;
+                    continue;
+                }
+                b'S' if parsed => {
+                    parsed = false;
+                    [message(b'1', b""), message(b't', &[1i16.to_be_bytes().as_slice(), &25i32.to_be_bytes()].concat()), message(b'T', &description), message(b'Z', b"T")].concat()
+                }
+                b'S' if executed => table(message(b'2', b"")),
+                b'X' => return,
+                _ => continue,
+            };
+            let endless = out.first() != Some(&b'C') && !parsed && (kind[0] == b'Q' || executed);
+            socket.write_all(&out).await.unwrap();
+            if endless {
+                // (No end: it waits until the client leaves)
+                let mut rest = Vec::new();
+                let _ = socket.read_to_end(&mut rest).await;
+                return;
+            }
+        }
+    });
+    (port, asked)
+}
+
+/// A PostgreSQL read keeps its rows as they come and stops once it has one more than it keeps, never waiting for the
+/// rest of a table too large to hold (every row was read into memory first, to keep the first thousand), with
+/// parameters or without.
+#[tokio::test]
+async fn a_postgres_read_stops_once_it_has_the_rows_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    crate::os::play(&app);
+    for params in [Vec::new(), vec![String::from("x")]] {
+        let (port, asked) = endless_postgres(5).await;
+        let target = Target { kind: String::from("postgres"), host: String::from("127.0.0.1"), port, database: String::from("shop"), user: String::from("pat"), password: String::new(), file: PathBuf::new(), namespace: String::new(), tls: String::from("disable"), trust_cert: false, via: None };
+        let sql = if params.is_empty() { "SELECT n FROM huge" } else { "SELECT n FROM huge WHERE a = $1" };
+        let ask = Ask { sql: String::from(sql), params, read_only: true, rows: 3, timeout: Duration::from_secs(60) };
+        let sets = tokio::time::timeout(Duration::from_secs(60), drivers::run(crate::os::of(&app), target, ask)).await.expect("it stops once it has its rows").unwrap();
+        assert_eq!((sets[0].rows.clone(), sets[0].truncated), (vec![vec![json!("0")], vec![json!("1")], vec![json!("2")]], true), "{sql}");
+        assert_eq!(asked.lock().unwrap()[..2], [String::from("BEGIN READ ONLY"), String::from(sql)]);
+    }
+}
+
+/// What a read's transaction can't hold back is a change, asked first: another connection or server reached
+/// (`dblink_exec`, `OPENQUERY`, quoted or not), another session ended, the server's files written, a SurrealDB API
+/// run, or a function named with escapes that can't be read.
+#[test]
+fn what_reaches_past_a_reads_transaction_is_a_change() {
+    for (hidden, kind) in [
+        ("SELECT dblink_exec('dbname=shop', 'DELETE FROM orders')", "postgres"),
+        ("SELECT \"dblink_exec\"('dbname=shop', 'DELETE FROM orders')", "postgres"),
+        ("SELECT * FROM public.DBLINK('dbname=shop', 'DELETE FROM orders RETURNING 1') AS t(n int)", "postgres"),
+        ("SELECT U&\"dblin\\006B_exec\"('dbname=shop', 'DELETE FROM orders')", "postgres"),
+        ("SELECT pg_terminate_backend(42)", "postgres"),
+        ("SELECT lo_export(16384, '/tmp/x')", "postgres"),
+        ("SELECT * FROM OPENQUERY(linked, 'DELETE FROM orders')", "sqlserver"),
+        ("SELECT * FROM api::invoke('/purge')", "surrealdb"),
+    ] {
+        assert!(changes_data_in(hidden, kind), "{kind}: {hidden}");
+        assert!(changes_data(hidden), "{hidden}");
+    }
+    assert!(!changes_data_in("SELECT link, blinked FROM orders", "postgres"), "only those functions' own names");
 }

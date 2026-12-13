@@ -153,7 +153,10 @@ struct Playing {
 
 enum Loaded {
     Image(String, Result<fabric_ui::images::DecodedImage, String>),
-    Include(String, Result<String, String>),
+    /// A file included, read, with its size and last change when it was.
+    Include(String, Result<String, String>, Option<Stamp>),
+    /// A file included, its size and last change now.
+    Checked(String, Option<Stamp>),
     Video(String, Result<Clip, String>),
 }
 
@@ -178,9 +181,27 @@ pub struct PageMedia {
     pub large: Option<Media>,
     /// Why a picture couldn't be copied.
     copy_notes: Arc<Mutex<Vec<String>>>,
-    /// Project files included in the page (`taskproxy-include`), by path: None while read.
-    includes: HashMap<String, Option<Result<String, String>>>,
+    /// Project files included in the page (`taskproxy-include`), by path.
+    includes: HashMap<String, Included>,
 }
+
+/// A file's size and last change.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+/// A project file included in the page, read again when it changes (a script writing results the page shows).
+struct Included {
+    /// What was read: None until it first is. Kept while it's read again.
+    text: Option<Result<String, String>>,
+    /// Its size and last change when read.
+    stamp: Option<Stamp>,
+    /// When it was last read or looked at.
+    checked: Instant,
+    /// Whether it's being read or looked at now.
+    busy: bool,
+}
+
+/// How often a file included is looked at for a change, while the page shows it.
+const CHECK_INCLUDED: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The most of a file included in a page.
 const MOST_INCLUDED: u64 = 1024 * 1024;
@@ -240,9 +261,21 @@ impl PageMedia {
                         });
                     }
                 }
-                Loaded::Include(path, result) => {
-                    if self.includes.contains_key(&path) {
-                        self.includes.insert(path, Some(result));
+                Loaded::Include(path, result, stamp) => {
+                    if let Some(included) = self.includes.get_mut(&path) {
+                        included.text = Some(result);
+                        included.stamp = stamp;
+                        included.checked = Instant::now();
+                        included.busy = false;
+                    }
+                }
+                Loaded::Checked(path, stamp) => {
+                    let Some(included) = self.includes.get_mut(&path) else { continue };
+                    if stamp == included.stamp {
+                        included.checked = Instant::now();
+                        included.busy = false;
+                    } else {
+                        self.read_include(path);
                     }
                 }
                 Loaded::Video(path, result) => {
@@ -313,8 +346,8 @@ impl PageMedia {
     }
 
     /// A `taskproxy-include` block (`src: ../docs/steps.md`, or one of Web UI's documents at
-    /// `https://cdn.myfi.ws/d/...`): the markdown file it names drawn in its place, as the page's own prose is. A link
-    /// clicked in it, for the page to follow.
+    /// `https://cdn.myfi.ws/d/...`): the markdown file it names drawn in its place, as the page's own prose is, and
+    /// read again when a project file changes (looked at once a second). A link clicked in it, for the page to follow.
     pub fn include_ui(&mut self, ui: &mut Ui, settings: &str, key: &str) -> Option<String> {
         // (Ids of its own: two includes drawn together never share what's kept of their blocks)
         ui.push_id(("include", key), |ui| self.include_in(ui, settings, key))
@@ -330,20 +363,20 @@ impl PageMedia {
             crate::widgets::alert(ui, "This include block needs a src: setting with a markdown file of the project (from this page's file, as ../../docs/steps.md), or one of Web UI's documents at https://cdn.myfi.ws/d/.", "warning", false);
             return None;
         };
-        if !self.includes.contains_key(&path) {
-            self.includes.insert(path.clone(), None);
-            let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.clone());
-            taskproxy::app::spawn_blocking(move || {
-                let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_INCLUDED)
-                    .and_then(|bytes| String::from_utf8(bytes).map_err(|_| String::from("It isn't text.")))
-                    .map(|text| text.replace('\r', ""));
-                PageMedia::push(&inbox, &wake, Loaded::Include(path, result));
-            });
-        }
         match self.includes.get(&path) {
+            None => {
+                self.includes.insert(path.clone(), Included { text: None, stamp: None, checked: Instant::now(), busy: true });
+                self.read_include(path.clone());
+            }
+            // Changed since (a script writing what the page shows): looked at once a second, off the window's thread
+            Some(included) if !included.busy && included.checked.elapsed() >= CHECK_INCLUDED => self.check_include(path.clone()),
+            Some(_) => {}
+        }
+        ui.ctx().request_repaint_after(CHECK_INCLUDED.as_secs_f64());
+        match self.includes.get(&path).and_then(|i| i.text.as_ref()) {
             // (Drawn from what's kept, never a copy of it each frame: a file included can be a megabyte)
-            Some(Some(Ok(text))) => crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), text, crate::webui_md::Reading::WEB),
-            Some(Some(Err(err))) => {
+            Some(Ok(text)) => crate::webui_md::prose_ui(ui, &format!("{key}#{path}"), text, crate::webui_md::Reading::WEB),
+            Some(Err(err)) => {
                 crate::widgets::alert(ui, &format!("{path} can't be included: {err}"), "warning", false);
                 None
             }
@@ -352,6 +385,42 @@ impl PageMedia {
                 None
             }
         }
+    }
+
+    /// Reads a file included, off the window's thread: its size and last change first, so a change made while it's
+    /// read is seen at the next look.
+    fn read_include(&mut self, path: String) {
+        if let Some(included) = self.includes.get_mut(&path) {
+            included.busy = true;
+        }
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn_blocking(move || {
+            let stamp = taskproxy::shell_view::project_file_stamp(&app, &path).ok();
+            let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_INCLUDED)
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|_| String::from("It isn't text.")))
+                .map(|text| text.replace('\r', ""));
+            PageMedia::push(&inbox, &wake, Loaded::Include(path, result, stamp));
+        });
+    }
+
+    /// Looks at whether a file included changed since it was read, off the window's thread. The window is woken only
+    /// for a change: an unchanged file is noted at the next frame, which the page asks for each `CHECK_INCLUDED`, so
+    /// pages side by side never redraw the window once more each for nothing.
+    fn check_include(&mut self, path: String) {
+        let Some(included) = self.includes.get_mut(&path) else { return };
+        included.busy = true;
+        let read = included.stamp;
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn_blocking(move || {
+            let stamp = taskproxy::shell_view::project_file_stamp(&app, &path).ok();
+            let changed = stamp != read;
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Loaded::Checked(path, stamp));
+            }
+            if changed {
+                wake();
+            }
+        });
     }
 
     /// Pictures and videos on lines next to each other: a grid of thumbnails the same size, each opened larger when
@@ -368,7 +437,7 @@ impl PageMedia {
                     }
                     let shows = match media.kind() {
                         MediaKind::Image => Some(media.path.clone()),
-                        _ => media.poster.clone(),
+                        _ => self.poster(media, allowed).map(String::from),
                     };
                     let rect = ui.allocate(vec2(side, side));
                     let id = ui.make_id(("thumb", &media.path));
@@ -447,6 +516,12 @@ impl PageMedia {
         if r.clicked() {
             self.allow_web(true);
         }
+    }
+
+    /// A video's poster to show: none from the web while the project doesn't load from it (asked anyway, its refusal
+    /// was kept, and the poster never showed once the web was allowed, 2026-12-10).
+    fn poster<'a>(&self, media: &'a Media, web_allowed: bool) -> Option<&'a str> {
+        media.poster.as_deref().filter(|poster| web_allowed || !is_web_address(poster))
     }
 
     /// Starts reading the picture at `path` (of the project, or the web) once.
@@ -593,7 +668,8 @@ impl PageMedia {
         if !active {
             // Not read until it's played: its poster, else a box the video's place, with Play
             let width = room.min(640.0);
-            let poster = media.poster.as_deref().and_then(|poster| self.texture(ui, poster));
+            let allowed = self.web_allowed();
+            let poster = self.poster(media, allowed).map(String::from).and_then(|poster| self.texture(ui, &poster));
             let rect = match poster {
                 Some((texture, w, h)) => {
                     let scale = (room / w).min(1.0);
@@ -741,6 +817,95 @@ impl PageMedia {
             ui.ctx().request_repaint_after(0.015);
         }
     }
+}
+
+/// The pieces of markdown outside a page (a task's fields, a markdown editor's preview): its prose, and the pictures
+/// and videos on lines of their own (outside code blocks), in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Piece {
+    Prose(String),
+    Media(Media),
+}
+
+/// `text` split into its prose and its pictures and videos (`media_line`), lines in code blocks left as prose.
+pub fn pieces(text: &str) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut prose: Vec<&str> = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        match fence {
+            Some(f) if trimmed.starts_with(f) => fence = None,
+            Some(_) => {}
+            None if trimmed.starts_with("```") => fence = Some("```"),
+            None if trimmed.starts_with("~~~") => fence = Some("~~~"),
+            None => {
+                if let Some(media) = media_line(line) {
+                    if !prose.is_empty() {
+                        out.push(Piece::Prose(prose.join("\n")));
+                        prose.clear();
+                    }
+                    out.push(Piece::Media(media));
+                    continue;
+                }
+            }
+        }
+        prose.push(line);
+    }
+    if !prose.is_empty() {
+        out.push(Piece::Prose(prose.join("\n")));
+    }
+    out
+}
+
+thread_local! {
+    /// The pictures and videos shown by `markdown_ui` on this thread, with the project they're from: let go when
+    /// another opens.
+    static SHOWN: std::cell::RefCell<Option<(String, PageMedia)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Markdown outside a page drawn as `webui_md::markdown_ui` draws it, with its pictures and videos on lines of their
+/// own shown and played as a page's are (files dropped into a task's fields, `.taskproxy/files`): a link clicked, or
+/// `/files` when Open in Files was pressed for a file it can't show (opened there).
+pub fn markdown_ui(ui: &mut Ui, app: &AppCtx, text: &str) -> Option<String> {
+    let found = pieces(text);
+    if !found.iter().any(|p| matches!(p, Piece::Media(_))) {
+        return crate::webui_md::markdown_ui(ui, text);
+    }
+    let project = taskproxy::shell_view::open_project(app).map(|p| p.path).unwrap_or_default();
+    SHOWN.with(|shown| {
+        let mut shown = shown.borrow_mut();
+        if shown.as_ref().is_none_or(|(p, _)| *p != project) {
+            if let Some((_, mut was)) = shown.take() {
+                was.clear();
+            }
+            // (Woken by the services' host, which draws the window again on anything it's told)
+            let host = app.clone();
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || host.host().emit(crate::ui::REDRAW, &serde_json::Value::Null, None));
+            *shown = Some((project.clone(), PageMedia::new(app.clone(), wake)));
+        }
+        let (_, media) = shown.as_mut()?;
+        media.tick(ui);
+        let mut link = None;
+        for (at, piece) in found.iter().enumerate() {
+            match piece {
+                Piece::Prose(prose) => link = ui.push_id(("prose", at), |ui| crate::webui_md::markdown_ui(ui, prose)).or(link),
+                Piece::Media(m) => ui.push_id(("media", at, &m.path), |ui| media.ui(ui, m)),
+            }
+        }
+        media.large_ui(ui);
+        if let Some(note) = media.note.take() {
+            crate::widgets::alert(ui, &note, "warning", false);
+        }
+        if let Some(url) = media.open_url.take() {
+            link = Some(url);
+        }
+        if let Some(path) = media.open_in_files.take() {
+            crate::files::open_in_files(app, &path);
+            link = Some(String::from("/files"));
+        }
+        link
+    })
 }
 
 #[cfg(test)]
@@ -907,6 +1072,7 @@ mod tests {
 
     /// A `taskproxy-include` block draws the markdown file it names: a file of the project, from the page's file, or
     /// one of Web UI's documents at cdn.myfi.ws (read through the computer and kept); anything else says what it needs.
+    /// A project file changed while shown (a script writing results the page shows) is drawn as it is now.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_include_block_draws_the_file_it_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -940,5 +1106,56 @@ mod tests {
         let tree = h.tree().dump();
         assert!(tree.contains("Run the tests.") && tree.contains("Every test passes every time."), "{tree}");
         assert!(tree.contains("This include block needs a src:"), "a web address elsewhere isn't read: {tree}");
+
+        std::fs::write(root.join("docs/steps.md"), "## Steps Changed\n\nRun the benchmarks again.\n").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while h.query(Role::Heading, "Steps Changed").is_none() {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("read again once changed: {}", h.tree().dump()));
+        let tree = h.tree().dump();
+        assert!(tree.contains("Run the benchmarks again.") && !tree.contains("Shared Steps"), "{tree}");
+    }
+
+    /// A project's video with a poster from the web shows no poster while the project doesn't load from the web, and
+    /// shows it once it does (2026-12-10: it was asked for anyway, refused, and the refusal kept, so it never showed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_videos_poster_from_the_web_shows_once_the_web_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let played = taskproxy::os::play(&app);
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 255, 255, 63, 144, 0, 0, 15, 249, 3,
+            253, 29, 51, 51, 112, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        played.answer("https://example.com/still.png", 200, png.to_vec());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let media = std::rc::Rc::new(std::cell::RefCell::new(PageMedia::new(app.clone(), Arc::new(|| {}))));
+        let drawn = media.clone();
+        let clip = media_line("![Clip](../media/clip.webm \"poster: https://example.com/still.png\")").unwrap();
+        let mut h = Harness::new(move |ui| {
+            let mut m = drawn.borrow_mut();
+            m.tick(ui);
+            m.ui(ui, &clip);
+        });
+        h.set_size(vec2(900.0, 1200.0));
+        crate::ui::settle(&mut h);
+        assert!(!media.borrow().images.contains_key("https://example.com/still.png"), "not asked for while the web is off");
+        media.borrow().allow_web(true);
+        crate::ui::settle(&mut h);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !media.borrow().shown("https://example.com/still.png") {
+                h.step();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the poster shown once allowed: {}", h.tree().dump()));
     }
 }

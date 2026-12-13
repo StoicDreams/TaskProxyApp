@@ -2,7 +2,7 @@
 
 <img src="https://www.taskproxy.com/ms-icon-310x310.png" alt="Stoic Dreams Task Proxy Logo" title="Stoic Dreams Task Proxy Logo" style="float:right;margin-top:-50px;height:60px;width:60px">
 
-[Version: 0.4.11](https://github.com/StoicDreams/TaskProxyApp)
+[Version: 0.4.12](https://github.com/StoicDreams/TaskProxyApp)
 
 [![Task Proxy GitHub Actions][gh-image]][gh-checks]
 
@@ -81,7 +81,10 @@ Folder | What it is
 --- | ---
 `services/` | The services (the `taskproxy` crate): everything the app does, without its window.
 `native/` | The app: its window and every screen, drawn with [Fabric UI](https://github.com/Wyrdloom/FabricUI).
+`items/` | The store behind the built-in Tasks page (the `taskproxy-items` crate): one markdown file for each item.
+`e2e/` | The end-to-end tests, which check the real computer and run only on a developer's.
 `tools/sign-update/` | Signs the release's update files.
+`tools/notices/` | The standard licence texts `PowerShell/Notices.ps1` writes into the third-party notices.
 
 ### Run Project
 
@@ -93,6 +96,7 @@ cargo run -p taskproxy-native --features web-view
 
 ```terminal
 cargo test -p taskproxy --lib
+cargo test -p taskproxy-items
 cargo test -p taskproxy-native
 ```
 
@@ -102,7 +106,7 @@ These need nothing of the computer they run on: they play its programs (git, Pow
 cargo test -p taskproxy-e2e
 ```
 
-The PowerShell scripts' tests use [Pester](https://pester.dev), which `TestScripts.ps1` installs for your user the first time, and Node.js for the tests of `Minify.ps1`.
+The PowerShell scripts' tests use [Pester](https://pester.dev), which `TestScripts.ps1` installs for your user the first time, and Node.js for the tests of `Minify.ps1`. They run on a developer's computer (`PowerShell/Publish.ps1` runs them before a commit), not in the deploy workflow.
 
 ```terminal
 pwsh ./PowerShell/TestScripts.ps1

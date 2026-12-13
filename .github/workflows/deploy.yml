@@ -5,11 +5,19 @@ on:
     branches:
       - main
 
+# Every job only reads the repository: the bundles go to the CDN, never to GitHub.
+permissions:
+  contents: read
+
+# Inline PowerShell runs with Proxy Terminal (proxsh) as GitHub runs it with pwsh: stopping at an error, and failing when
+# the last program did. Only steps using PowerShell's own modules (Azure's signing) still need pwsh.
 env:
-  VERSION: 0.4.11
+  VERSION: 0.4.12
 
 jobs:
-  test:
+  # The tests run side by side, each in its own job. The builds wait for all of them, as they sign and notarize what
+  # they build, which nothing is unless every test passed.
+  test-services:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +31,6 @@ jobs:
           cache-directories: ~/.cache/ort.pyke.io
           workspaces: |
             . -> target
-            . -> target
       - name: install dependencies
         # (GTK's headers to build the native app's GTK window, which its tests build but never open. The tests need
         # nothing installed to run: no display, WebKit, decoders or programs.)
@@ -35,22 +42,74 @@ jobs:
         # The end-to-end tests (e2e/, taskproxy-e2e) check the real computer and run only on a developer's, from
         # PowerShell/Publish.ps1: every cargo command here names its package, so they never run here.
         run: cargo test -p taskproxy --lib
+  test-items:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # ort-sys links from its download folder, so that folder must be cached along with target/.
+          prefix-key: v2-rust
+          cache-directories: ~/.cache/ort.pyke.io
+          workspaces: |
+            . -> target
       - name: run the task items' tests
         # The built-in Tasks' store (items/, taskproxy-items): pure, files in temporary folders.
         run: cargo test -p taskproxy-items
+  test-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # ort-sys links from its download folder, so that folder must be cached along with target/.
+          prefix-key: v2-rust
+          cache-directories: ~/.cache/ort.pyke.io
+          workspaces: |
+            . -> target
+      - name: install dependencies
+        # (GTK's headers to build the native app's GTK window, which its tests build but never open. The tests need
+        # nothing installed to run: no display, WebKit, decoders or programs.)
+        run: |
+          sudo apt update
+          sudo apt install build-essential libgtk-3-dev libssl-dev
       - name: run the native app's tests
         # Unit tests only, without the isolated web views (`web-view`, off by default), so the test binary loads no
         # WebKit; the computer, PowerShell, git, decoders, the GPU and fonts are stand-ins. What they stand in for is
         # checked on a developer's computer by the end-to-end tests (e2e/).
         run: cargo test -p taskproxy-native
+  check-notices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # ort-sys links from its download folder, so that folder must be cached along with target/.
+          prefix-key: v2-rust
+          cache-directories: ~/.cache/ort.pyke.io
+          workspaces: |
+            . -> target
+      # The scripts run with Proxy Terminal (proxsh), which runs PowerShell scripts without PowerShell. (rust-cache keeps
+      # ~/.cargo/bin, so it's built once and then only checked for a newer version.)
+      - name: install Proxy Terminal
+        run: cargo install proxsh --locked
       # Every bundle ships native/THIRD-PARTY-NOTICES.txt; Publish.ps1 writes it from the crates the app uses.
       - name: check the third-party notices
-        run: pwsh ./PowerShell/Notices.ps1 -Check
+        run: proxsh ./PowerShell/Notices.ps1 -Check
   # Each build makes its platform's bundles with cargo-packager (native/Cargo.toml's [package.metadata.packager]),
   # collects them where and as the Tauri app's were (native/packaging/collect.ps1), and signs the files the app updates
   # from with the updater's key. Builds only read the repository: versions go to the CDN, not to GitHub releases.
   build-windows:
-    needs: test
+    needs: [test-services, test-items, test-native, check-notices]
     permissions:
       contents: read
     runs-on: windows-latest
@@ -65,20 +124,25 @@ jobs:
           cache-directories: ~/AppData/Local/ort.pyke.io
           workspaces: |
             . -> target
+      # (The signing modules are PowerShell's own, from Azure: packaging/sign-windows.ps1, which cargo-packager runs, is
+      # the one script still run with PowerShell.)
       - name: install packaging and signing tools
+        shell: pwsh
         run: |
           cargo install cargo-packager --locked
+          cargo install proxsh --locked
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module -Name Az.Accounts
           Install-Module -Name Az.CodeSigning
           Install-Module -Name TrustedSigning
       - name: build the app
+        shell: proxsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; . ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{0}'))); exit $LASTEXITCODE"
         run: cargo build --release -p taskproxy-native --features web-view
       # The exe is "Task Proxy.exe", as the Tauri app's was, so an update replaces it in place and the shortcuts to it
       # keep working (the installer removes the "taskproxy-native.exe" the first native release installed beside it).
       - name: name the exe
         working-directory: native
-        shell: pwsh
+        shell: proxsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; . ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{0}'))); exit $LASTEXITCODE"
         run: |
           Copy-Item ../target/release/taskproxy-native.exe '../target/release/Task Proxy.exe' -Force
           $toml = (Get-Content Cargo.toml -Raw).Replace("`r`n", "`n")
@@ -87,6 +151,7 @@ jobs:
           Set-Content -Path Cargo.toml -Value $toml.Replace($from, 'binaries = [{ path = "Task Proxy", main = true }]') -NoNewline
       - name: make the bundles
         if: true
+        shell: proxsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; . ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{0}'))); exit $LASTEXITCODE"
         working-directory: native
         # The app and its installer are signed by packaging/sign-windows.ps1 (cargo-packager's sign-command).
         env:
@@ -102,7 +167,8 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pwsh ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
+        shell: proxsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; . ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{0}'))); exit $LASTEXITCODE"
+        run: ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
       - name: Save Windows files to artifact
         if: true
         uses: actions/upload-artifact@v4
@@ -110,11 +176,15 @@ jobs:
           name: taskproxyartifactswindows
           path: bundle/
   build-mac:
-    needs: test
+    needs: [test-services, test-items, test-native, check-notices]
     if: true
     permissions:
       contents: read
     runs-on: macos-latest
+    env:
+      # The oldest macOS the app runs on (minimum-system-version in native/Cargo.toml). Without it, the C libraries are
+      # built for the runner's own macOS.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
       - name: install Rust stable
@@ -122,19 +192,22 @@ jobs:
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v2-rust
+          # (Its own, so nothing built for the runner's macOS is kept)
+          prefix-key: v3-rust-macos11
           cache-directories: ~/Library/Caches/ort.pyke.io
           workspaces: |
             . -> target
       - name: install packaging tools
-        run: cargo install cargo-packager --locked
+        run: |
+          cargo install cargo-packager --locked
+          cargo install proxsh --locked
       - name: build the app
         run: cargo build --release -p taskproxy-native --features web-view
       # cargo-packager reads the signing identity only from its config, never from the environment: without it, the app
       # would be bundled unsigned and not notarized.
       - name: name the signing identity
         working-directory: native
-        shell: pwsh
+        shell: proxsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; . ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{0}'))); exit $LASTEXITCODE"
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
@@ -159,14 +232,14 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pwsh ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
+        run: proxsh ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
       - name: Save Mac files to artifact
         uses: actions/upload-artifact@v4
         with:
           name: taskproxyartifactsmac
           path: bundle/
   build-ubuntu:
-    needs: test
+    needs: [test-services, test-items, test-native, check-notices]
     if: true
     permissions:
       contents: read
@@ -187,6 +260,7 @@ jobs:
           sudo apt update
           sudo apt install build-essential curl wget file libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
           cargo install cargo-packager --locked
+          cargo install proxsh --locked
       - name: build the app
         run: cargo build --release -p taskproxy-native --features web-view
       # cargo-packager downloads the AppImage's AppRun with mode 764, which appimagetool refuses ("some users cannot
@@ -211,14 +285,14 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pwsh ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
+        run: proxsh ./native/packaging/collect.ps1 -Version ${{ env.VERSION }} -Out bundle
       - name: Save Ubuntu files to artifact
         uses: actions/upload-artifact@v4
         with:
           name: taskproxyartifactsubuntu
           path: bundle/
   publish-windows:
-    needs: build-windows
+    needs: [build-windows, test-services, test-items, test-native, check-notices]
     if: true
     runs-on: windows-latest
     steps:
@@ -236,7 +310,7 @@ jobs:
           local: "bundle"
           remote: "${{ secrets.CDN_APP_PATH }}/task-proxy/win/${{ env.VERSION }}/"
   publish-mac:
-    needs: build-mac
+    needs: [build-mac, test-services, test-items, test-native, check-notices]
     if: true
     runs-on: ubuntu-latest
     steps:
@@ -254,7 +328,7 @@ jobs:
           local: "bundle"
           remote: "${{ secrets.CDN_APP_PATH }}/task-proxy/mac/${{ env.VERSION }}/"
   publish-ubuntu:
-    needs: build-ubuntu
+    needs: [build-ubuntu, test-services, test-items, test-native, check-notices]
     if: true
     runs-on: ubuntu-latest
     steps:

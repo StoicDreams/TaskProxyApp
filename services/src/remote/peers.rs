@@ -267,7 +267,11 @@ pub(crate) async fn peer_connect(app: AppCtx, desktop_id: String) -> Result<Valu
             }
         }
     };
-    super::service::save_store(&app).await?;
+    // (Not connecting after all: said so, rather than left showing Connecting for good)
+    if let Err(reason) = super::service::save_store(&app).await {
+        set_state(&app, &desktop_id, generation, State::Failed { reason: reason.clone() });
+        return Err(reason);
+    }
     if remembered != info.public_key {
         set_state(&app, &desktop_id, generation, State::KeyChanged);
         changed(
@@ -282,7 +286,13 @@ pub(crate) async fn peer_connect(app: AppCtx, desktop_id: String) -> Result<Valu
         );
         return Ok(Value::Null);
     }
-    let signal = signal(&app).await?;
+    let signal = match signal(&app).await {
+        Ok(signal) => signal,
+        Err(reason) => {
+            set_state(&app, &desktop_id, generation, State::Failed { reason: reason.clone() });
+            return Err(reason);
+        }
+    };
     changed(&app, None);
     let task = {
         let app = app.clone();
@@ -659,6 +669,51 @@ mod tests {
         assert_eq!(via_for(&app), vec![own.clone()], "the desktop's own command starts with this computer");
         let handled = super::super::dispatch::with_origin(vec![String::from("computer-a")], async { via_for(&app) }).await;
         assert_eq!(handled, vec![String::from("computer-a"), own]);
+    }
+
+    /// A connection that couldn't begin (here: the computer's key couldn't be remembered, the settings unread) says
+    /// why, rather than showing Connecting for good with nothing going on.
+    #[tokio::test]
+    async fn a_connection_that_could_not_begin_says_why_instead_of_connecting_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        {
+            let mut store = app.state::<super::super::Remote>().store.lock().unwrap();
+            store.enabled = true;
+            store.unread = true;
+        }
+        peers(&app).listed.lock().unwrap().push(PeerInfo {
+            desktop_id: String::from("d1"),
+            name: String::from("Studio"),
+            public_key: String::from("studio-key"),
+            active: true,
+            last_seen: Value::Null,
+        });
+        let refused = peer_connect(app.clone(), String::from("d1")).await.unwrap_err();
+        assert!(refused.contains("couldn't be read"), "{refused}");
+        let state = peers(&app).peers.lock().unwrap().get("d1").map(|peer| peer.state.clone());
+        assert_eq!(state, Some(State::Failed { reason: refused }));
+    }
+
+    /// A connection begun while this app isn't signed in to MyFi says why, rather than showing Connecting for good.
+    #[tokio::test]
+    async fn a_connection_without_a_sign_in_says_why_instead_of_connecting_for_good() {
+        // (MyFi not played, and nobody plays it meanwhile: this test's computer has no sign-in kept)
+        let _turn = myfi::play_turn().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        app.state::<super::super::Remote>().store.lock().unwrap().enabled = true;
+        peers(&app).listed.lock().unwrap().push(PeerInfo {
+            desktop_id: String::from("d1"),
+            name: String::from("Studio"),
+            public_key: String::from("studio-key"),
+            active: true,
+            last_seen: Value::Null,
+        });
+        let refused = peer_connect(app.clone(), String::from("d1")).await.unwrap_err();
+        assert!(refused.contains("Sign in"), "{refused}");
+        let state = peers(&app).peers.lock().unwrap().get("d1").map(|peer| peer.state.clone());
+        assert_eq!(state, Some(State::Failed { reason: refused }));
     }
 
     #[tokio::test]

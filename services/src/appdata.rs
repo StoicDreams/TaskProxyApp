@@ -7,10 +7,12 @@ use std::sync::Mutex;
 const KEYCHAIN_SERVICE_NAME: &str = "com.task-proxy.app";
 const KEYCHAIN_USERNAME: &str = "task_proxy_user";
 const PROJECTS_FILENAME: &str = "projects.data.enc";
-const APPDATA_FILENAME: &str = "app.data.enc";
+pub(crate) const APPDATA_FILENAME: &str = "app.data.enc";
 
 const NONCE_LENGTH: usize = 12;
 const UNREADABLE_SUFFIX: &str = ".unreadable";
+/// What the name of a file a restored one took the place of ends with (before an id), kept beside it.
+const REPLACED_SUFFIX: &str = ".replaced";
 
 static MEMORY_PASSPHRASE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -92,21 +94,101 @@ pub(crate) async fn get_app_data(
             ));
         }
     };
-    if !data.is_saved {
-        data.is_saved = true;
-        _ = save_app_data_to_local_storage(&app_handle, &data).await;
-    }
-    {
-        let mut app_data = state
-            .lock()
-            .map_err(|err| format!("get_app_data State failure: {}", err))?;
-        // (What was changed while it was being read is kept, not replaced by what was on disk)
-        if let Some(revs) = app_handle.try_state::<crate::services::shared_data::DataRevs>() {
-            revs.replay_before_load(&mut data);
-        }
-        *app_data = data.clone();
+    let first_run = !data.is_saved;
+    data.is_saved = true;
+    let revs = app_handle.try_state::<crate::services::shared_data::DataRevs>();
+    let (data, adopted) = adopt_read(state, revs, data)?;
+    // (A first run's data is saved as it is in memory once adopted, in the order saves are made: saved from this
+    // read's own copy, it could land after a later save and put the blank data back on disk)
+    if first_run && adopted {
+        _ = save_app_data_now(&app_handle).await;
     }
     Ok(data)
+}
+
+/// Makes `read` (app data just read from disk) the app's data, with the changes made while it was being read applied
+/// to it, unless another read was adopted meanwhile: then the app's data is kept, since it holds every change made
+/// since, which this older read doesn't (two screens asking as the app starts each read the file, and the second
+/// one's copy replaced the first's with the changes made to it). The app's data now, and whether `read` became it.
+fn adopt_read(
+    state: &SharedAppData,
+    revs: Option<&crate::services::shared_data::DataRevs>,
+    mut read: TaskProxyData,
+) -> Result<(TaskProxyData, bool), String> {
+    let mut app_data = state
+        .lock()
+        .map_err(|err| format!("get_app_data State failure: {}", err))?;
+    if app_data.is_saved {
+        return Ok((app_data.to_owned(), false));
+    }
+    // (What was changed while it was being read is kept, not replaced by what was on disk)
+    if let Some(revs) = revs {
+        revs.replay_before_load(&mut read);
+    }
+    *app_data = read.clone();
+    Ok((read, true))
+}
+
+/// The gate of each saved file (by its path), held from reading what to save until it is written (`in_save_order`).
+static SAVE_GATES: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// Runs `save`, which reads what to save and then writes it to `file` (in the app's data folder), once every save of
+/// that file begun before it has finished. Saves that each copied the state and then wrote it on their own could
+/// land out of order: the older copy written last stayed on disk, losing the newer change (an autosave as the window
+/// closed, a browser's level lowered while another was approved). `save` must read the state inside itself (an
+/// `async` block does: it runs only once it's this save's turn), and must not save the same file through here again.
+pub(crate) async fn in_save_order<T>(app: &AppCtx, file: &str, save: impl Future<Output = T>) -> T {
+    let _turn = save_turn(app, file).await;
+    save.await
+}
+
+/// The turn `in_save_order` takes for `file`, held until it's dropped: for work that must hold more than one file's
+/// turn at once (`project_save_turns`).
+async fn save_turn(app: &AppCtx, file: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let gate = {
+        let mut gates = SAVE_GATES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // (Gates nobody holds or waits for are forgotten)
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        gates.entry(gate_key(app, file)).or_default().clone()
+    };
+    gate.lock_owned().await
+}
+
+/// The turns of the saved data of the projects `ids` (blank ones left out), held together until dropped, as
+/// `in_project_save_order` takes one: taken in one order whatever order they're named in, so two takers of the same
+/// two can't each hold one and wait for the other.
+pub(crate) async fn project_save_turns(app: &AppCtx, ids: &[&str]) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    let mut ids: Vec<&str> = ids.iter().copied().filter(|id| !id.is_empty()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut turns = Vec::with_capacity(ids.len());
+    for id in ids {
+        turns.push(save_turn(app, &format!("{}.enc", id)).await);
+    }
+    turns
+}
+
+/// The gate a save of `file` (in the app's data folder) takes its turn at: by the file's path.
+fn gate_key(app: &AppCtx, file: &str) -> String {
+    match app.data_dir() {
+        Ok(dir) => dir.join(file).to_string_lossy().into_owned(),
+        Err(_) => file.to_string(),
+    }
+}
+
+/// As `in_save_order`, for the saved data of the project with id `id`.
+pub(crate) async fn in_project_save_order<T>(app: &AppCtx, id: &str, save: impl Future<Output = T>) -> T {
+    in_save_order(app, &format!("{}.enc", id), save).await
+}
+
+/// Saves the app's data as it is in memory now, after every save of it begun before.
+pub(crate) async fn save_app_data_now(app_handle: &AppCtx) -> Result<String, String> {
+    in_save_order(app_handle, APPDATA_FILENAME, async {
+        let data = get_state_data::<TaskProxyData>(app_handle)?;
+        save_app_data_to_local_storage(app_handle, &data).await
+    })
+    .await
 }
 
 pub(crate) async fn save_app_data(
@@ -114,18 +196,21 @@ pub(crate) async fn save_app_data(
     state: &SharedAppData,
     data: TaskProxyData,
 ) -> Result<String, String> {
-    let data = {
-        let mut app_data = state
-            .lock()
-            .map_err(|err| format!("save_app_data State failure: {}", err))?;
-        let mut data = data;
-        if !data.is_saved {
-            data.is_saved = true;
-        }
-        *app_data = data.clone();
-        data
-    };
-    save_app_data_to_local_storage(&app_handle, &data).await
+    in_save_order(&app_handle, APPDATA_FILENAME, async {
+        let data = {
+            let mut app_data = state
+                .lock()
+                .map_err(|err| format!("save_app_data State failure: {}", err))?;
+            let mut data = data;
+            if !data.is_saved {
+                data.is_saved = true;
+            }
+            *app_data = data.clone();
+            data
+        };
+        save_app_data_to_local_storage(&app_handle, &data).await
+    })
+    .await
 }
 
 /// Set the encryption passphrase to the keychain, carrying existing data over to it.
@@ -515,7 +600,20 @@ fn restore_unreadable_files(dir: &Path, passphrase: &str) -> usize {
             .to_string_lossy()
             .into_owned();
         let original = name.split(UNREADABLE_SUFFIX).next().unwrap_or_default();
-        if !original.is_empty() && fs::rename(&path, path.with_file_name(original)).is_ok() {
+        if original.is_empty() {
+            continue;
+        }
+        // What's in its place now is kept aside, never written over: it may hold everything saved since under
+        // another key, not the blank data of a moment with the wrong key.
+        let place = path.with_file_name(original);
+        if place.exists() {
+            let aside = path.with_file_name(format!("{}{}-{}", original, REPLACED_SUFFIX, Uuid::now_v7().simple()));
+            if fs::rename(&place, &aside).is_err() {
+                continue;
+            }
+            eprintln!("Kept the data file a restored one replaces at {:?}", aside);
+        }
+        if fs::rename(&path, &place).is_ok() {
             restored += 1;
         }
     }
@@ -561,8 +659,116 @@ fn apply_new_passphrase(dir: &Path, new_key: String) -> Result<bool, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// How many saves of `file` hold its turn or wait for it (`in_save_order`).
+    pub(crate) fn saves_of(app: &AppCtx, file: &str) -> usize {
+        SAVE_GATES.lock().unwrap().get(&gate_key(app, file)).map_or(0, |gate| Arc::strong_count(gate) - 1)
+    }
+
+    /// Waits on a test's runtime until `done`, failing the test when it never is (a minute).
+    pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what} never happened");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Runs `save` (a save of `file` begun now) while a save of `file` begun before it is still writing, which writes
+    /// with `older` once let go, and gives what `save` answered. `save` must wait its turn and write after the older
+    /// one, so the newer state is what's left on disk; writing at once, it's written over by the older one.
+    pub(crate) async fn lands_after_an_older_save<T: Send + 'static>(
+        app: &AppCtx,
+        file: &'static str,
+        older: impl Future<Output = ()> + Send + 'static,
+        save: impl Future<Output = T> + Send + 'static,
+    ) -> T {
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let older = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                in_save_order(&app, file, async move {
+                    let _ = held.await;
+                    older.await;
+                })
+                .await
+            })
+        };
+        until("the older save taking its turn", || saves_of(app, file) == 1).await;
+        let save = tokio::spawn(save);
+        until("the save waiting its turn or done", || save.is_finished() || saves_of(app, file) == 2).await;
+        release.send(()).unwrap();
+        older.await.unwrap();
+        save.await.unwrap()
+    }
+
+    /// App data read a second time while the first read was adopted and changed since never replaces it: the app's
+    /// data holds every change made since, which the older read doesn't.
+    #[test]
+    fn a_second_read_never_replaces_app_data_adopted_and_changed_since() {
+        let state: SharedAppData = Arc::new(Mutex::new(TaskProxyData::new()));
+        let on_disk = || {
+            let mut read = TaskProxyData::new();
+            read.is_saved = true;
+            read.data.insert(String::from("region"), serde_json::json!("eu"));
+            read
+        };
+        let (first, adopted) = adopt_read(&state, None, on_disk()).unwrap();
+        assert!(adopted && first.is_saved);
+        state.lock().unwrap().data.insert(String::from("region"), serde_json::json!("changed since"));
+        let (second, adopted) = adopt_read(&state, None, on_disk()).unwrap();
+        assert!(!adopted, "the older read isn't adopted");
+        assert_eq!(second.data["region"], serde_json::json!("changed since"));
+        assert_eq!(state.lock().unwrap().data["region"], serde_json::json!("changed since"));
+    }
+
+    /// A save begun while another of the same file is between reading its state and writing it waits its turn, and
+    /// reads the state only then: so the newest state is always the one written last. Another file's saves don't wait.
+    #[tokio::test(flavor = "current_thread")]
+    async fn saves_of_one_file_are_written_in_the_order_their_state_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let state = Arc::new(Mutex::new(String::from("old")));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        // The first save has read the state and waits to write it (as on a slow disk)
+        let first = {
+            let (app, state, written) = (app.clone(), state.clone(), written.clone());
+            tokio::spawn(async move {
+                in_save_order(&app, "one.enc", async {
+                    let read = state.lock().unwrap().clone();
+                    let _ = held.await;
+                    written.lock().unwrap().push(read);
+                })
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        // The state changes, and a second save of it begins; so does a save of another file
+        *state.lock().unwrap() = String::from("new");
+        let second = {
+            let (app, state, written) = (app.clone(), state.clone(), written.clone());
+            tokio::spawn(async move {
+                in_save_order(&app, "one.enc", async {
+                    let read = state.lock().unwrap().clone();
+                    written.lock().unwrap().push(read);
+                })
+                .await
+            })
+        };
+        let other = {
+            let (app, written) = (app.clone(), written.clone());
+            tokio::spawn(async move { in_save_order(&app, "other.enc", async { written.lock().unwrap().push(String::from("other")) }).await })
+        };
+        other.await.unwrap();
+        assert_eq!(*written.lock().unwrap(), ["other"], "another file's save doesn't wait, and the second of this one does");
+        release.send(()).unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(*written.lock().unwrap(), ["other", "old", "new"]);
+    }
 
     /// A key kept in memory is used as it is; with none, a process that keeps its key in memory only has no key and
     /// never asks the keychain, and any other asks the keychain once and keeps what it gave.
@@ -616,6 +822,28 @@ mod tests {
         assert_eq!(restore_unreadable_files(dir.path(), "original"), 1);
         let restored = fs::read(&path).unwrap();
         assert_eq!(decrypt_bytes("original", &restored).unwrap(), b"precious");
+    }
+
+    /// A file kept aside is restored without destroying what was saved in its place since: that is kept aside in
+    /// turn, readable with the key again.
+    #[test]
+    fn restoring_a_file_kept_aside_keeps_what_was_saved_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.data.enc");
+        store_encrypted(&path, "original", b"precious").unwrap();
+        store_encrypted(&path, "other", b"weeks of work since").unwrap();
+        // The first key is entered again: what's there is carried over to it, then the file kept aside comes back
+        for (file, bytes) in reencrypt_files(dir.path(), "other", "original").unwrap() {
+            write_atomic(&file, &bytes).unwrap();
+        }
+        assert_eq!(restore_unreadable_files(dir.path(), "original"), 1);
+        assert_eq!(decrypt_bytes("original", &fs::read(&path).unwrap()).unwrap(), b"precious");
+        let aside: Vec<PathBuf> = fs::read_dir(dir.path()).unwrap().flatten().map(|entry| entry.path()).filter(|file| file.to_string_lossy().contains(REPLACED_SUFFIX)).collect();
+        assert_eq!(aside.len(), 1, "what was in its place is kept");
+        assert_eq!(decrypt_bytes("original", &fs::read(&aside[0]).unwrap()).unwrap(), b"weeks of work since");
+        // (Kept aside under a name that is neither a data file's nor one to restore)
+        assert!(encrypted_files(dir.path()).iter().all(|file| *file != aside[0]));
+        assert_eq!(restore_unreadable_files(dir.path(), "original"), 0);
     }
 
     #[test]

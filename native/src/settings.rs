@@ -4,11 +4,24 @@
 
 use fabric_ui::{Ui, Variant};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
 const PERFORMANCE: &str = "app-script-performance";
+/// What runs PowerShell scripts and page blocks (`services::script_shell`).
+const SCRIPT_SHELL: &str = "app-script-shell";
+const SHELLS: [(&str, &str); 3] = [("auto", "Automatic"), ("proxy", "Proxy Terminal"), ("pwsh", "PowerShell")];
+
+/// What a choice of shell means, as Settings says it.
+pub fn shell_note(shell: &str) -> &'static str {
+    match shell {
+        "proxy" => "Scripts run with Proxy Terminal, built into Task Proxy, and with PowerShell only when Proxy Terminal can't translate them (when it's installed).",
+        "pwsh" => "Scripts always run with PowerShell, which needs installing.",
+        _ => "Scripts run with PowerShell when it's installed, and otherwise with Proxy Terminal, built into Task Proxy, which runs the PowerShell it can translate.",
+    }
+}
 const PRIORITIES: [(&str, &str); 3] = [("normal", "Normal"), ("low", "Low"), ("lowest", "Lowest")];
 
 /// The saved performance choices: a priority offered (else Normal), and the threads (0 for every one).
@@ -65,10 +78,14 @@ pub struct Settings {
     opened: u64,
     /// What Start Now said.
     saver_note: Option<(String, Variant)>,
-    /// The screen saver's choices sent, until the app's data has them.
-    saver_sent: Option<crate::screen_saver::Config>,
+    /// Choices sent to be saved, shown until they land.
+    chosen: Chosen,
+    /// Why a choice couldn't be kept, by the card it was made on.
+    not_kept: HashMap<&'static str, String>,
 }
 
+/// Whether updates are checked for every 6 hours.
+const AUTO_CHECK_KEY: &str = "app-update-auto-check";
 /// How often updates are checked for with `app-update-auto-check` on.
 const AUTO_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
@@ -116,6 +133,119 @@ pub fn minutes_label(minutes: u32) -> String {
     }
 }
 
+/// Values a screen chose and sent to be saved, shown in place of what's kept until the latest send of each lands: a
+/// choice never flicks back to the one before while its save is on its way, and the next change is made from it, not
+/// from data its save hasn't reached yet (2026-12-10: two quick changes, the second made from data the first hadn't
+/// reached, put the first back). Keys are the screen's own names for what it sends; a send that fails gives way to
+/// what's kept, and says why (`take_failed`).
+#[derive(Clone, Default)]
+pub struct Chosen(Arc<Mutex<ChosenState>>);
+
+#[derive(Default)]
+struct ChosenState {
+    /// How many sends there were, numbering each.
+    sends: u64,
+    /// Each value sent, by its key, with the send it went in.
+    values: HashMap<String, (u64, Value)>,
+    /// Sends that failed: their keys, and why.
+    failed: Vec<(Vec<String>, String)>,
+}
+
+impl Chosen {
+    /// The value sent for `key` and not yet landed.
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.0.lock().ok().and_then(|s| s.values.get(key).map(|(_, v)| v.clone()))
+    }
+
+    /// The value sent for `key`, or else what's kept.
+    pub fn or(&self, key: &str, kept: impl FnOnce() -> Value) -> Value {
+        self.get(key).unwrap_or_else(kept)
+    }
+
+    /// Notes values sent together, each shown until this send (or a later one of it) lands: the send's number.
+    pub fn sent(&self, values: impl IntoIterator<Item = (String, Value)>) -> u64 {
+        let Ok(mut state) = self.0.lock() else { return 0 };
+        state.sends += 1;
+        let send = state.sends;
+        for (key, value) in values {
+            state.values.insert(key, (send, value));
+        }
+        send
+    }
+
+    /// Send `send` landed, or why it didn't: its values give way to what's kept (unless sent again since).
+    pub fn landed(&self, send: u64, result: Result<(), String>) {
+        let Ok(mut state) = self.0.lock() else { return };
+        let keys: Vec<String> = state.values.iter().filter(|(_, (at, _))| *at == send).map(|(k, _)| k.clone()).collect();
+        state.values.retain(|_, (at, _)| *at != send);
+        if let Err(err) = result {
+            state.failed.push((keys, err));
+        }
+    }
+
+    /// Why the last send that failed didn't land, once.
+    pub fn take_failed(&self) -> Option<String> {
+        let mut state = self.0.lock().ok()?;
+        let last = state.failed.pop().map(|(_, err)| err);
+        state.failed.clear();
+        last
+    }
+
+    /// Why the last send of `key` (or a field of it) that failed didn't land, once.
+    pub fn take_failed_for(&self, key: &str) -> Option<String> {
+        let mut state = self.0.lock().ok()?;
+        let field = field_key(key, "");
+        let mine = |keys: &Vec<String>| keys.iter().any(|k| k == key || k.starts_with(&field));
+        let last = state.failed.iter().rev().find(|(keys, _)| mine(keys)).map(|(_, err)| err.clone());
+        state.failed.retain(|(keys, _)| !mine(keys));
+        last
+    }
+
+    /// Saves app data's `key` as `value`, shown as chosen until it lands; `wake` draws again then.
+    pub fn save_app(&self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, screen: &str, key: &str, value: Value) {
+        let send = self.sent([(key.to_string(), value.clone())]);
+        let args = json!({ "patch": { "set": { key: value } }, "screen": screen });
+        let (app, wake, chosen) = (app.clone(), wake.clone(), self.clone());
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let kept = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            chosen.landed(send, kept);
+            wake();
+        });
+    }
+
+    /// Sets field `field` of app data's object `key` to `value` (removed when null), read and changed in its turn, once
+    /// the saves sent before it have landed, so a change made elsewhere to another field is kept. Shown as chosen, by
+    /// `key` and `field` (`field_key`), until it lands.
+    pub fn save_app_field(&self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, screen: &str, key: &str, field: &str, value: Value) {
+        let send = self.sent([(field_key(key, field), value.clone())]);
+        let (app, wake, chosen, screen, key, field) = (app.clone(), wake.clone(), self.clone(), screen.to_string(), key.to_string(), field.to_string());
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let mut next = taskproxy::shell_view::app_value(&app, &key);
+            if !next.is_object() {
+                next = json!({});
+            }
+            if value.is_null() {
+                next.as_object_mut().map(|o| o.remove(&field));
+            } else {
+                next[&field] = value;
+            }
+            let kept = match Args::new(json!({ "patch": { "set": { key: next } }, "screen": screen })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            chosen.landed(send, kept);
+            wake();
+        });
+    }
+}
+
+/// How `Chosen` names a field of an object it saves.
+pub fn field_key(key: &str, field: &str) -> String {
+    format!("{key}\u{0}{field}")
+}
 
 impl Settings {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Settings {
@@ -133,7 +263,8 @@ impl Settings {
             opened: 0,
             said: None,
             saver_note: None,
-            saver_sent: None,
+            chosen: Chosen::default(),
+            not_kept: HashMap::new(),
         }
     }
 
@@ -164,12 +295,34 @@ impl Settings {
         });
     }
 
+    /// Saves app data's `key`, shown as chosen until it lands.
     fn save(&self, key: &str, value: Value) {
-        self.call(
-            "patch_app_data",
-            json!({ "patch": { "set": { key: value } }, "screen": "native-settings" }),
-            |_| Incoming::Info(Value::Null),
-        );
+        self.chosen.save_app(&self.app, &self.wake, "native-settings", key, value);
+    }
+
+    /// App data's `key`: as chosen here until its save lands, then as kept.
+    fn kept(&self, key: &str) -> Value {
+        self.chosen.or(key, || taskproxy::shell_view::app_value(&self.app, key))
+    }
+
+    /// Says, on card `card`, why a choice of `keys` made on it couldn't be kept, until closed.
+    fn not_kept_ui(&mut self, ui: &mut Ui, card: &'static str, keys: &[&str]) {
+        for key in keys {
+            if let Some(err) = self.chosen.take_failed_for(key) {
+                self.not_kept.insert(card, err);
+            }
+        }
+        if let Some(err) = self.not_kept.get(card).cloned()
+            && crate::widgets::alert(ui, &format!("The choice couldn't be kept: {err}"), "danger", true)
+        {
+            self.not_kept.remove(card);
+        }
+    }
+
+    /// The scripts' priority and threads chosen (None keeps what's chosen now), saved together.
+    fn choose_performance(&self, priority: Option<&str>, threads: Option<u64>) {
+        let (now_priority, now_threads) = performance(&self.kept(PERFORMANCE));
+        self.save(PERFORMANCE, json!({ "priority": priority.unwrap_or(now_priority), "threads": threads.unwrap_or(now_threads) }));
     }
 
     /// Takes in what the services answered, and asks what this computer offers scripts the first time.
@@ -238,7 +391,7 @@ impl Settings {
             ui.weak("Reading what this computer offers…");
             return;
         };
-        let saved = taskproxy::shell_view::app_value(&self.app, PERFORMANCE);
+        let saved = self.kept(PERFORMANCE);
         let (priority, threads) = performance(&saved);
         crate::layout::section(ui, "Priority", None, |_| {});
         let mut at = PRIORITIES
@@ -247,10 +400,7 @@ impl Settings {
             .unwrap_or(0);
         let labels: Vec<&str> = PRIORITIES.iter().map(|(_, l)| *l).collect();
         if ui.segmented(&mut at, &labels).changed() {
-            self.save(
-                PERFORMANCE,
-                json!({ "priority": PRIORITIES[at].0, "threads": threads }),
-            );
+            self.choose_performance(Some(PRIORITIES[at].0), None);
         }
         ui.wrapped_label(priority_note(
             priority,
@@ -281,16 +431,23 @@ impl Settings {
         });
         if r.changed() {
             let value = shown.round() as u64;
-            self.save(
-                PERFORMANCE,
-                json!({ "priority": priority, "threads": if value >= all { 0 } else { value } }),
-            );
+            self.choose_performance(None, Some(if value >= all { 0 } else { value }));
         }
         ui.wrapped_label(if info["canLimitThreads"].as_bool().unwrap_or(false) {
             "Tools that size themselves to the computer, such as cargo, see only these threads and start fewer jobs."
         } else {
             "This computer can't keep scripts to some CPU threads, so only their priority can be lowered."
         });
+        // Which shell runs PowerShell scripts: Automatic, Proxy Terminal or PowerShell
+        crate::layout::section(ui, "Run PowerShell Scripts With", None, |_| {});
+        let saved = self.kept(SCRIPT_SHELL);
+        let mut at = SHELLS.iter().position(|(id, _)| saved == *id).unwrap_or(0);
+        let labels: Vec<&str> = SHELLS.iter().map(|(_, l)| *l).collect();
+        if ui.segmented(&mut at, &labels).changed() {
+            self.save(SCRIPT_SHELL, json!(SHELLS[at].0));
+        }
+        ui.wrapped_label(shell_note(SHELLS[at].0));
+        self.not_kept_ui(ui, "performance", &[PERFORMANCE, SCRIPT_SHELL]);
     }
 
     /// The room the thread count beside the slider takes: its widest reading, "12 of 12 threads" being wider than the
@@ -331,7 +488,7 @@ impl Settings {
     /// With checking every 6 hours on (`app-update-auto-check`): checks when it's due, quietly (what it finds shows
     /// on the header's Updates icon, `updates_found`).
     pub fn auto_check(&mut self, ui: &mut Ui) {
-        if crate::remote_screens::is_remote() || taskproxy::shell_view::app_value(&self.app, "app-update-auto-check") != json!(true) {
+        if crate::remote_screens::is_remote() || taskproxy::shell_view::app_value(&self.app, AUTO_CHECK_KEY) != json!(true) {
             return;
         }
         match self.checked_at {
@@ -506,27 +663,22 @@ impl Settings {
                 self.note = None;
             }
         }
-        let mut auto = taskproxy::shell_view::app_value(&self.app, "app-update-auto-check")
-            .as_bool()
-            .unwrap_or(false);
+        let mut auto = self.kept(AUTO_CHECK_KEY).as_bool().unwrap_or(false);
         if ui
             .checkbox(&mut auto, "Check for app and plugin updates every 6 hours")
             .changed()
         {
-            self.save("app-update-auto-check", Value::Bool(auto));
+            self.save(AUTO_CHECK_KEY, Value::Bool(auto));
         }
+        self.not_kept_ui(ui, "updates", &[AUTO_CHECK_KEY]);
     }
 
     /// The Screen Saver card: which saver (with a preview), when it starts by itself, and Start Now. Kept in
     /// `app-screen-saver`. From a remote screen it's this computer's saver that's set, and started.
     pub(crate) fn screen_saver_ui(&mut self, ui: &mut Ui) {
         use crate::screen_saver::{Config, MINUTES, Saver};
-        let saved = Config::read(&taskproxy::shell_view::app_value(&self.app, crate::screen_saver::KEY));
-        // (What was just chosen, until the app's data has it)
-        if self.saver_sent.as_ref() == Some(&saved) {
-            self.saver_sent = None;
-        }
-        let mut config = self.saver_sent.clone().unwrap_or(saved);
+        // (What was just chosen, until its save lands)
+        let mut config = Config::read(&self.kept(crate::screen_saver::KEY));
         let mut changed = false;
         ui.wrapped_label("Black screens over every monitor while you're away, made for OLED and HDR screens: dim, nearly all true black, and nothing kept in one place, so nothing burns in. Any key, click or move of the mouse brings your screens back. It doesn't lock this computer.");
         let mut at = Saver::ALL.iter().position(|s| *s == config.saver).unwrap_or(0);
@@ -562,8 +714,8 @@ impl Settings {
         }
         if changed {
             self.save(crate::screen_saver::KEY, config.to_value());
-            self.saver_sent = Some(config.clone());
         }
+        self.not_kept_ui(ui, "screen-saver", &[crate::screen_saver::KEY]);
         ui.horizontal(|ui| {
             let w = crate::widgets::buttons_width(ui, &["Start Now"]);
             ui.add_space((ui.available_width() - w).max(0.0));
@@ -585,6 +737,20 @@ impl Settings {
         }
     }
 
+    /// The title bar's side: the page's title, the favorites and the app's buttons along the window's top or its
+    /// bottom.
+    pub(crate) fn title_bar_ui(&mut self, ui: &mut Ui) {
+        ui.wrapped_label("The bar with the page's title, the favorite scripts and the app's buttons, along the window's top or bottom.");
+        let mut at = match self.chosen.get(crate::shell::TITLE_BAR_KEY) {
+            Some(side) => usize::from(side != "top"),
+            None => usize::from(!crate::shell::title_bar_top(&self.app)),
+        };
+        if ui.segmented(&mut at, &["Top", "Bottom"]).changed() {
+            self.save(crate::shell::TITLE_BAR_KEY, Value::String(String::from(if at == 0 { "top" } else { "bottom" })));
+        }
+        self.not_kept_ui(ui, "title-bar", &[crate::shell::TITLE_BAR_KEY]);
+    }
+
     /// The tray icon's switch (`app-tray`, off until turned on), and why it isn't shown when it couldn't be. Only the
     /// computer's own window turns it on.
     pub(crate) fn tray_ui(&mut self, ui: &mut Ui) {
@@ -593,11 +759,12 @@ impl Settings {
             return;
         }
         ui.wrapped_label("Task Proxy's icon in the system tray, whose menu runs the open project's favorite scripts.");
-        let mut on = taskproxy::shell_view::app_value(&self.app, crate::tray::KEY).as_bool().unwrap_or(false);
+        let mut on = self.kept(crate::tray::KEY).as_bool().unwrap_or(false);
         let r = ui.add_enabled(!crate::remote_screens::is_remote(), |ui| ui.checkbox(&mut on, "Show Task Proxy in the system tray"));
         if r.changed() {
             self.save(crate::tray::KEY, Value::Bool(on));
         }
+        self.not_kept_ui(ui, "tray", &[crate::tray::KEY]);
         if on && let Some(problem) = crate::tray::problem() {
             crate::widgets::alert(ui, &problem, "warning", false);
         }
@@ -776,6 +943,7 @@ mod tests {
                 harness.step();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
+            crate::ui::settle(harness);
         };
         until(&mut harness, &|| {
             let kept = Config::read(&taskproxy::shell_view::app_value(&app, crate::screen_saver::KEY));
@@ -785,6 +953,31 @@ mod tests {
         harness.click(Role::Button, "Start Now").step();
         assert_eq!(*heard.0.lock().unwrap(), vec![crate::ui::UiMessage::ScreenSaver(true)]);
         assert!(harness.query(Role::Label, "Started.").is_some(), "said by the button");
+    }
+
+    /// A priority chosen, then threads before the priority's save lands, are both kept, and shown meanwhile
+    /// (2026-12-10: the threads were saved with the priority read from data the first save hadn't reached, which put
+    /// the priority back). The app's saves wait until the test lets them go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_priority_and_threads_chosen_quickly_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        let settings = Settings::new(app.clone(), Arc::new(|| {}));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        settings.choose_performance(Some("low"), None);
+        settings.choose_performance(None, Some(4));
+        assert_eq!(performance(&settings.kept(PERFORMANCE)), ("low", 4), "shown as chosen before it lands");
+        drop(release);
+        let work = taskproxy::app::settle::here();
+        while work.going() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(performance(&taskproxy::shell_view::app_value(&app, PERFORMANCE)), ("low", 4));
+        assert_eq!(settings.chosen.get(PERFORMANCE), None, "what's kept is shown once it lands");
     }
 
     #[test]
@@ -829,7 +1022,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_priority_and_auto_check_are_saved_as_the_web_settings_keep_them() {
+    async fn the_priority_shell_and_auto_check_are_saved_as_the_web_settings_keep_them() {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(
             Ok(dir.path().join("data")),
@@ -850,6 +1043,7 @@ mod tests {
                 harness.step();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
+            crate::ui::settle(harness);
         };
         until(&mut harness, &|| settings.borrow().info.is_some());
         harness.step();
@@ -857,6 +1051,8 @@ mod tests {
         until(&mut harness, &|| {
             taskproxy::shell_view::app_value(&app, PERFORMANCE)["priority"] == "low"
         });
+        harness.click(Role::RadioButton, "Proxy Terminal").step();
+        until(&mut harness, &|| taskproxy::shell_view::app_value(&app, SCRIPT_SHELL) == json!("proxy"));
         harness
             .click(
                 Role::CheckBox,

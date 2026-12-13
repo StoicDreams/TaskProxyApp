@@ -186,8 +186,25 @@ async fn send(app: &AppCtx, kind: &str, url: &str, text: &str) -> Result<(), Str
     let text = crate::services::secrets::redact_text(text, &crate::services::secrets::known_values_now(app));
     let body = payload(kind, &text).to_string().into_bytes();
     let send = crate::os::HttpSend { method: String::from("POST"), url: url.to_string(), headers: vec![(String::from("Content-Type"), String::from("application/json"))], body, most: 64 * 1024, timeout: Duration::from_secs(20), via: None };
-    let reply = crate::os::of(app).http_send(send).await?;
+    // (Why it couldn't be sent names the address asked, which is the channel's key whether or not its variable is
+    // marked secret: it's never said, here or to a browser)
+    let reply = crate::os::of(app).http_send(send).await.map_err(|err| without_address(&err, url))?;
     if (200..300).contains(&reply.status) { Ok(()) } else { Err(format!("The webhook answered {}.", reply.status)) }
+}
+
+/// `err` without the webhook's address, as given or as the HTTP client writes it back (its host in lower case, a
+/// default port dropped, a path's spaces escaped).
+fn without_address(err: &str, url: &str) -> String {
+    let mut said = err.replace(url, "the webhook's address");
+    if let Ok(parsed) = url::Url::parse(url) {
+        said = said.replace(parsed.as_str(), "the webhook's address");
+        // (Its path and query alone are the key too)
+        let key = &parsed[url::Position::BeforePath..];
+        if key.len() > 1 {
+            said = said.replace(key, "/…");
+        }
+    }
+    said
 }
 
 /// The event a failed send is said in, as an alert of the app's: `{ "text" }`.
@@ -407,6 +424,41 @@ mod tests {
         assert!(said[2].contains("Deploy") && said[3].contains("Triage") && said[5].contains("Release"), "{said:?}");
     }
 
+    /// The address is left out of an error however the HTTP client writes it back: its host's case changed, its
+    /// default port dropped, or its path alone.
+    #[test]
+    fn a_webhooks_address_is_left_out_however_its_written_back() {
+        let key = "k".repeat(12);
+        let url = format!("https://Hooks.Example.com:443/services/T1/B2/{key}");
+        let said = format!("Could not reach {url}: error sending request for url (https://hooks.example.com/services/T1/B2/{key}); see /services/T1/B2/{key}");
+        let hidden = without_address(&said, &url);
+        assert!(!hidden.contains(&key) && !hidden.contains("ooks.") && hidden.contains("the webhook's address"), "{hidden}");
+    }
+
+    /// A webhook that can't be reached is said without its address, which is the channel's key, even when its
+    /// variable isn't marked secret.
+    #[tokio::test]
+    async fn a_webhook_that_cant_be_reached_is_never_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, host) = crate::app::tests::test_app(dir.path());
+        let hook = format!("https://hooks.slack.example.com/services/T1/B2/{}", "k".repeat(12));
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = String::from("p1");
+            project.path = dir.path().to_string_lossy().to_string();
+            project.data.insert(String::from("slack_hook"), json!(hook));
+            project.data.insert(String::from(SETTINGS_KEY), json!({ "on": true, "kind": "slack", "webhook": "slack_hook", "commits": true, "logAlerts": true }));
+        }
+        // (Nothing answers the address on the played computer)
+        crate::os::play(&app);
+        for failed in [team_notify_test(app.clone()).await.unwrap_err(), team_notify_send(app.clone(), String::from("Deployed")).await.unwrap_err(), log_alert(app.clone(), String::from("app.log: ERROR")).await.unwrap_err()] {
+            assert!(failed.contains("the webhook's address") && !failed.contains("kkkk") && !failed.contains("hooks.slack"), "{failed}");
+        }
+        commit_pushed(&app, "main", "Fix", &[], None).await;
+        let said: Vec<String> = host.events.lock().unwrap().iter().filter(|e| e.0 == SEND_FAILED).map(|e| e.1["text"].as_str().unwrap_or_default().to_string()).collect();
+        assert!(said.len() == 1 && !said[0].contains("kkkk") && !said[0].contains("hooks.slack"), "{said:?}");
+    }
+
     /// A runbook step's message goes to the project's channel as written, its secrets masked; with no channel set up,
     /// or it turned off, it says so.
     #[tokio::test]
@@ -454,7 +506,7 @@ mod tests {
         played.reply(hook, crate::os::HttpReply { status: 200, ..Default::default() });
         // (The run's output, as a run kept it, naming a secret)
         let target = crate::services::runs::run_target(app.state(), app.state(), None).unwrap();
-        let request = crate::services::runs::RunRequest { terminal_id: String::from("Deploy"), script_content: String::from("x"), args: Vec::new(), in_separate_window: false, is_page_script: false, display_script: None, cols: None, rows: None, content_only: true };
+        let request = crate::services::runs::RunRequest { terminal_id: String::from("Deploy"), script_content: String::from("x"), args: Vec::new(), in_separate_window: false, is_page_script: false, display_script: None, cols: None, rows: None, content_only: true, language: Default::default() };
         let crate::services::runs::Begun::Started(info) = app.state::<crate::services::runs::Runs>().lock().unwrap().start(&target, &request, false, 0).unwrap() else { panic!("started") };
         crate::services::runs::output(&app, &target.project_id, "Deploy", info.run, String::from("deploying with tok-secret-123\nerror: it broke\n"));
         run_ended(&app, "p1", "Deploy", Some(0)).await;

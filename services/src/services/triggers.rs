@@ -4,8 +4,8 @@
 //! commit, optionally only when files matching a pattern changed), new log entries matching a search of the logs
 //! indexed on the Logs page, a CI pipeline finishing (failed, passed, or either) for a repo's pushed commit, the
 //! project opening, or Task Proxy opening (`app_opened`: every saved project's, each in its own project). Or a trigger
-//! runs one of this computer's favorite scripts, as the favorites bar runs it, or a PowerShell block on one of the
-//! project's pages (`page`), filled and run as the page's Run button runs it. Each computer turns on
+//! runs one of this computer's favorite scripts, as the favorites bar runs it, or a script block (PowerShell or ` ```proxsh `)
+//! on one of the project's pages (`page`), filled and run as the page's Run button runs it. Each computer turns on
 //! the triggers it runs (`_triggersOn` in the project's values here, never committed), so a teammate's never run
 //! unasked; they run only in trusted projects; `app-triggers-paused` pauses them all. A trigger's runs queue in its
 //! terminal (`Trigger: {name}`) rather than overlap, and the run says what started it.
@@ -75,7 +75,7 @@ pub struct Trigger {
     /// it, in the project it came from.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub favorite: String,
-    /// Or a PowerShell block on one of the project's pages, filled with the page's, the project's and the global
+    /// Or a script block (PowerShell or Proxy Terminal) on one of the project's pages, filled with the page's, the project's and the global
     /// values and run as the page's Run button runs it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<PageScript>,
@@ -110,8 +110,8 @@ pub struct Trigger {
     pub tickets_everyone: bool,
 }
 
-/// A PowerShell block on one of the project's pages, as a favorite keeps one: the page's id (its file in
-/// `.taskproxy/pages`), the block's place among the page's PowerShell blocks (from 0), its text when chosen, and how
+/// A script block (PowerShell or Proxy Terminal) on one of the project's pages, as a favorite keeps one: the page's id
+/// (its file in `.taskproxy/pages`), the block's place among the page's script blocks (from 0), its text when chosen, and how
 /// many blocks the page had then, to find it again after the page changes (`favorites::pick_block`), and the words
 /// naming it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -388,6 +388,9 @@ struct Watched {
     watch_failed: bool,
     opened: bool,
     last: HashMap<String, (NaiveDateTime, String)>,
+    /// For each trigger with an every-so-often schedule, when its count started: when it was first watched, then each
+    /// time it came due (whether or not its run then started).
+    every_from: HashMap<String, NaiveDateTime>,
     /// For each log trigger, the newest matching entry's time seen (from the first look on, only newer ones count).
     logs_seen: HashMap<String, i64>,
     /// Each repo's CI as last seen (its state and page), once looked at.
@@ -410,11 +413,12 @@ pub fn triggers_list(app: &AppCtx) -> Result<Triggers, String> {
 }
 
 fn read(root: &Path) -> Result<Triggers, String> {
-    match std::fs::read_to_string(root.join(TRIGGERS_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{TRIGGERS_FILE} can't be read: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Triggers::default()),
-        Err(err) => Err(format!("{TRIGGERS_FILE} can't be read: {err}")),
-    }
+    read_based(root).map(|(triggers, _)| triggers)
+}
+
+/// The project's triggers with the hash of the file they were read from, which a save is sent with.
+fn read_based(root: &Path) -> Result<(Triggers, String), String> {
+    super::whole_files::read_json(root, TRIGGERS_FILE)
 }
 
 /// Whether a trigger is one that can run: named, with what it runs and a moment to run, each of its moments as they
@@ -448,8 +452,9 @@ pub fn check(t: &Trigger) -> Result<(), String> {
     Ok(())
 }
 
-/// Saves the open project's triggers: each named, with an id of its own, what it runs, and when.
-pub fn triggers_save(app: &AppCtx, triggers: Triggers) -> Result<(), String> {
+/// Saves the open project's triggers: each named, with an id of its own, what it runs, and when, unless the file
+/// changed since `base` was read (`whole_files`). The new hash.
+pub fn triggers_save(app: &AppCtx, triggers: Triggers, base: &super::whole_files::Base) -> Result<String, String> {
     let mut ids = std::collections::HashSet::new();
     for t in &triggers.triggers {
         if t.id.trim().is_empty() || !ids.insert(t.id.clone()) {
@@ -457,21 +462,19 @@ pub fn triggers_save(app: &AppCtx, triggers: Triggers) -> Result<(), String> {
         }
         check(t)?;
     }
-    let root = super::logs::root(app)?;
-    let text = serde_json::to_string_pretty(&triggers).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_in_project(&root, &root.join(TRIGGERS_FILE), text.as_bytes()).map_err(|err| format!("{TRIGGERS_FILE} can't be saved: {err}"))
+    super::whole_files::save_json(&super::logs::root(app)?, TRIGGERS_FILE, &triggers, base)
 }
 
 /// The open project's triggers, which are on here, whether they're paused, and each one's last run: `{triggers, on,
-/// paused, last: {id: {at, why}}}`.
+/// paused, last: {id: {at, why}}, hash}` (`hash`: the triggers file's as read, which a save is sent with).
 pub fn triggers_status(app: &AppCtx) -> Result<Value, String> {
-    let list = triggers_list(app)?;
+    let (list, hash) = read_based(&super::logs::root(app)?)?;
     let root = crate::common::path_key(&super::logs::root(app)?.to_string_lossy());
     let on = crate::shell_view::project_value(app, ON_KEY).map(|(_, v)| v).unwrap_or(Value::Null);
     let paused = crate::shell_view::app_value(app, PAUSED_KEY) == true;
     let all = app.state::<TriggersState>().0.lock().map_err(|e| e.to_string())?;
     let last: serde_json::Map<String, Value> = all.get(&root).map(|w| w.last.iter().map(|(id, (at, why))| (id.clone(), json!({ "at": at.format("%Y-%m-%d %H:%M").to_string(), "why": why }))).collect()).unwrap_or_default();
-    Ok(json!({ "triggers": list.triggers, "on": if on.is_array() { on } else { json!([]) }, "paused": paused, "last": last }))
+    Ok(json!({ "triggers": list.triggers, "on": if on.is_array() { on } else { json!([]) }, "paused": paused, "last": last, "hash": hash }))
 }
 
 /// What runs a trigger: a `.ps1` of the project called by its path, else the command as written, after a line saying
@@ -502,6 +505,8 @@ pub async fn run_trigger(app: &AppCtx, trigger: &Trigger, why: &str, now: NaiveD
 /// terminal, queued after a run of it still going. Its last run is kept, and what it ran in is said: the terminal a
 /// script or favorite runs in (none for an agent's job).
 async fn run_in(app: &AppCtx, trigger: &Trigger, why: &str, now: NaiveDateTime, root: &Path, project: Option<&str>) -> Result<Option<String>, String> {
+    // (The project a favorite ran in, which Terminals finds its run by)
+    let mut ran_in: Option<String> = None;
     let terminal = if !trigger.agent.trim().is_empty() {
         // (An agent's job, kept with the agents' jobs: agents work in the open project)
         if project.is_some_and(|p| !crate::common::same_path(p, &root_of_open(app))) {
@@ -513,6 +518,7 @@ async fn run_in(app: &AppCtx, trigger: &Trigger, why: &str, now: NaiveDateTime, 
         let favorite = favorite_of(app, &trigger.favorite)?;
         let info = super::favorites::run_favorite(app.clone(), app.state(), app.state(), app.state(), favorite).await?;
         watch_favorite_run(app, &trigger.name, &info);
+        ran_in = Some(info.project_id.clone());
         Some(info.id)
     } else if let Some(block) = trigger.page.as_ref().filter(|b| !b.page.trim().is_empty()) {
         // (A page's block, filled with the page's own values, then the project's and the global ones, in its terminal)
@@ -520,8 +526,8 @@ async fn run_in(app: &AppCtx, trigger: &Trigger, why: &str, now: NaiveDateTime, 
         let page_values = page_fields(root, &block.page);
         let run = super::favorites::FavoriteRun { id: trigger.id.clone(), name: trigger.name.clone(), project: path, source: block.source(), params: Vec::new(), scopes: Default::default(), page_values };
         let terminal = format!("Trigger: {}", trigger.name.trim());
-        let first = format!("Write-Host {}\n", crate::common::powershell_quoted(&format!("Started by {why}")));
-        super::favorites::start_source(app, app.state(), app.state(), app.state(), &run, terminal.clone(), &first, true).await?;
+        let started_by = format!("Started by {why}");
+        super::favorites::start_source(app, app.state(), app.state(), app.state(), &run, terminal.clone(), Some(&started_by), true).await?;
         Some(terminal)
     } else {
         let target = super::runs::run_target(app.state(), app.state(), project)?;
@@ -549,7 +555,13 @@ async fn run_in(app: &AppCtx, trigger: &Trigger, why: &str, now: NaiveDateTime, 
     if let Ok(mut all) = app.state::<TriggersState>().0.lock() {
         all.entry(crate::common::path_key(&root.to_string_lossy())).or_default().last.insert(trigger.id.clone(), (now, why.to_string()));
     }
-    crate::events::send(app, "triggers-changed", json!({}));
+    // Terminals shows the run it started, as it shows any script's that starts, when that's in the open project
+    // (2026-12-10: only Run Now's was shown, and one a commit started had to be found)
+    let open = project.is_none_or(|p| crate::common::same_path(p, &root_of_open(app)));
+    match terminal.as_deref().filter(|_| open || ran_in.is_some()) {
+        Some(t) => crate::events::send(app, "triggers-changed", json!({ "started": { "terminal": t, "projectId": ran_in } })),
+        None => crate::events::send(app, "triggers-changed", json!({})),
+    }
     Ok(terminal)
 }
 
@@ -664,10 +676,20 @@ async fn on_here(app: &AppCtx, path: &str) -> Vec<String> {
     let open = app.state::<crate::datatypes::CurrentProject>().lock().ok().filter(|p| !p.path.is_empty() && crate::common::same_path(&p.path, path)).map(|p| p.data.get(ON_KEY).cloned());
     let value = match open {
         Some(value) => value,
-        None => crate::services::git_controller::read_saved_project_values(app, path).await.ok().and_then(|values| values.get(ON_KEY).cloned()),
+        None => {
+            #[cfg(test)]
+            if let Ok(mut reads) = SAVED_READS.lock() {
+                *reads.entry(crate::common::path_key(path)).or_default() += 1;
+            }
+            crate::services::git_controller::read_saved_project_values(app, path).await.ok().and_then(|values| values.get(ON_KEY).cloned())
+        }
     };
     value.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
 }
+
+/// How often each saved project's values were read to ask which of its triggers are on, by its path key.
+#[cfg(test)]
+static SAVED_READS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> = std::sync::LazyLock::new(Default::default);
 
 /// Runs trigger `id` of the open project now (Run Now), as it would run on its own, asked first in a protected
 /// environment (a favorite's: the project it runs in). Answers `{terminal}`: where its run shows in Terminals (null for
@@ -752,6 +774,11 @@ async fn look_at(app: &AppCtx, now: NaiveDateTime, root: &Path, saved: Option<&s
     let key = crate::common::path_key(&path);
     // (Can't be read now, such as while it's being saved: what's watched is kept until it can)
     let Ok(list) = read(root) else { return true };
+    // (A saved project with no triggers has nothing to watch: its saved values aren't decrypted to ask which are on,
+    // which every trusted saved project's were, every look)
+    if !open && list.triggers.is_empty() {
+        return false;
+    }
     let on: Vec<String> = on_here(app, &path).await;
     // (And the open project's agents turned on here that run on their own, each as a trigger of its `when`)
     let agents_on: Vec<String> = if open { crate::shell_view::project_value(app, super::agents::ON_KEY).and_then(|(_, v)| serde_json::from_value(v).ok()).unwrap_or_default() } else { Vec::new() };
@@ -880,10 +907,15 @@ async fn look_at(app: &AppCtx, now: NaiveDateTime, root: &Path, saved: Option<&s
                 due.push(((*t).clone(), String::from("the project opening"), true));
                 continue;
             }
+            // (An every-so-often schedule counts from its last run, or from when it was first watched or last came due if
+            // that's later: counted only from a run, one that had never run never came due, and one whose run couldn't
+            // start came due again at every look)
+            let counted_from = t.schedule.as_ref().filter(|s| s.every.is_some_and(|m| m > 0)).map(|_| *w.every_from.entry(t.id.clone()).or_insert(now));
             if let Some(s) = &t.schedule
                 && w.since.is_some()
-                && schedule_due(s, since, now, last)
+                && schedule_due(s, since, now, last.max(counted_from))
             {
+                w.every_from.insert(t.id.clone(), now);
                 due.push(((*t).clone(), String::from("its schedule"), false));
                 continue;
             }
@@ -1038,7 +1070,7 @@ pub fn guide_context(root: &Path, files: &[String], secrets: &[String]) -> Strin
     text.push_str(&format!("\n### CI workflows\n\n{}\n", if ci.is_empty() { String::from("None.") } else { ci.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n") }));
     let top: Vec<&String> = files.iter().filter(|f| !f.contains('/')).take(60).collect();
     text.push_str(&format!("\n### Files at the project's top\n\n{}\n", top.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")));
-    let services: Vec<String> = std::fs::read_to_string(root.join(super::project_services::SERVICES_FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["services"].as_array().cloned()).unwrap_or_default().iter().filter_map(|s| s["name"].as_str().map(|n| format!("- {n}: {}", s["run"].as_str().unwrap_or_default()))).collect();
+    let services: Vec<String> = crate::common::read_project_text(root, super::project_services::SERVICES_FILE).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["services"].as_array().cloned()).unwrap_or_default().iter().filter_map(|s| s["name"].as_str().map(|n| format!("- {n}: {}", s["run"].as_str().unwrap_or_default()))).collect();
     if !services.is_empty() {
         text.push_str(&format!("\n### The project's services\n\n{}\n", services.join("\n")));
     }
@@ -1153,7 +1185,7 @@ pub fn moments_text(t: &Value) -> String {
 /// saves what's chosen with `triggers_save`.
 pub async fn triggers_guide(app: AppCtx) -> Result<super::ai_guide::Proposal, String> {
     let root = super::ai_guide::ready(&app)?;
-    let current = read(&root)?;
+    let (current, hash) = read_based(&root)?;
     let secrets = super::secrets::known_values_now(&app);
     let gather_root = root.clone();
     let (context, scripts) = crate::app::spawn_blocking(move || {
@@ -1165,7 +1197,7 @@ pub async fn triggers_guide(app: AppCtx) -> Result<super::ai_guide::Proposal, St
     let answer = super::ai_guide::write(&app, &guide_request(), &context).await?;
     let suggested = guide_answer(&answer, &scripts).ok_or_else(|| String::from(super::ai_guide::UNREAD))?;
     let whole = serde_json::to_value(&current).map_err(|err| err.to_string())?;
-    Ok(super::ai_guide::compare(whole, "triggers", suggested, super::ai_guide::same_named, moments_text))
+    Ok(super::ai_guide::compare(whole, "triggers", suggested, super::ai_guide::same_named, moments_text).based(hash))
 }
 
 #[cfg(test)]

@@ -8,9 +8,9 @@ subtitle: ""
 
 A page is a list of segments. Each one is a heading, a line break, or a **segment** of markdown, and the page is saved to `.taskproxy/pages` so it is committed with your project.
 
-- **Edit**: Click the pencil beside a segment. The editor opens on the left and the result updates on the right as you type.
+- **Edit**: Click the pencil beside a segment. The editor shows the markdown with its preview beside it, updating as you type (**View**: **Both**, **Markdown** or **Preview**, the same for every markdown editor; with one alone, the strip at its side shows the other). A heading or a line shows itself beside its editor.
 - **Type**: Choose **segment**, a heading from **h1** to **h6**, or **line break** with the switch at the top. Text carries over when you change the type.
-- **Revert**: Click the arrow below the pencil to put the segment back as the page is saved and close the editor. It is only on while the segment has changes, which a mark beside the segment shows.
+- **Revert**: Click the arrow below the pencil to put the segment back as the page is saved; its editor stays open. It is only on while the segment has changes, which a mark beside the segment shows.
 - **Delete**: Click **Delete** in the editor. **Undo Delete** above the page puts it back where it was, and **Revert** in the top bar brings it back until the page is saved.
 - **Add**: Click **Add** in the top bar to add a segment at the top, or in the bottom bar to add one at the end. **Add Below** in a segment's editor adds one right after it. A new segment opens ready to type in.
 - **Move**: Click **Move Up** or **Move Down** in a segment's editor, drag a segment by its pencil, or focus the pencil and press {key:list.moveUp} or {key:list.moveDown}.
@@ -18,7 +18,8 @@ A page is a list of segments. Each one is a heading, a line break, or a **segmen
 - **Segment menu**: Right-click a segment's pencil to add a segment above or below it, duplicate, move, merge or delete it without opening its editor.
 - **Title**: Click the page title at the top of the window to change the title and subtitle.
 - **Save**: Press {key:save}, or click **Save** in the top or bottom bar. It is only on while the page has changes. Closing a segment's editor does not save the page.
-- **Unsaved changes**: Changes are kept until you save or revert them, even when you leave the page or close Task Proxy. Following a link away asks whether to save them first. **Revert** beside **Save** discards them all.
+- **Unsaved changes**: Changes are kept until you save or revert them, even when you leave the page, open another project or close Task Proxy. Following a link away asks whether to save them first. **Revert** beside **Save** discards them all.
+- **Changed on disk**: A page's file can change while it's shown (a pull, an editor, another computer). Shown the change, the page follows it, keeping yours. Saving over a change it hasn't shown yet doesn't write over it: an alert under the top bar says the file changed, and your changes stay until you choose. **Reload** (at the left, asked first) reads the page again, dropping your changes; **Save Anyway** (at the right) writes the page as it is now over it.
 - **Files changed since**: When a page names files of the project (in code, links or paths) that git shows changed after the page last did, a warning above the page names them. Edit and save what's no longer right (**Suggest an Edit** has AI read what changed in those files since the page last did, and draft the page's update to check and save, or revert), or click **It's Still Right**, which notes `checked:` with the day in the page's front matter: the page has changed after them, so the warning goes, and goes for the team once that's committed. A file that changes with every release (a `Cargo.toml` whose version is raised each time) brings it back after each one.
 - **Write with AI**: With AI on for pages (Settings, **AI**), **Write with AI** in the top bar rewrites the whole page from what you ask, and the one in a segment's editor writes that segment. Check the draft, then save or revert it.
 - **Export**: Choose **Export** in the top bar to save the page as a file, or copy it, as a PDF, a web page (HTML), Markdown without Task Proxy's components, the page's own Web UI Markdown file, or plain text. A copied PDF pastes as a file; copied HTML pastes formatted. Variables are exported as their `{NAME}`, never their values.
@@ -30,7 +31,7 @@ A page is a list of segments. Each one is a heading, a line break, or a **segmen
 - **Focus**: The pane you last clicked in has focus, outlined. The window's title is its page's title, and links in the navigation, **Search**, the **AI Guide**, **Help**, {key:save} and the page's variables all go with it.
 - **Opening pages once split**: While the page area has more than one pane, a page you open from the navigation, Search or the header opens in a new tab of the focused pane, next to the tab shown, rather than in its place. With one pane, it takes the place of the page shown. A link followed inside a page goes on in that page's own tab.
 - **One place each**: A page shows in one tab at a time. Going to one that's already open in a tab shows that tab, so a screen such as Files or the Git Controller is only ever in one pane.
-- **Sizing and closing**: Drag the line between two panes to size them, or click **Even Out Panes** (left of **Search** in the header, while the page area is split) to give every pane in a row the same width and every one in a column the same height. Closing a pane's last tab closes the pane. Closing a tab whose page has unsaved changes asks first, as leaving the page does.
+- **Sizing and closing**: Drag the line between two panes to size them, or click **Even Out Panes** (left of **Search** in the title bar, while the page area is split) to give every pane in a row the same width and every one in a column the same height. Closing a pane's last tab closes the pane. Closing a tab whose page has unsaved changes asks first, as leaving the page does.
 - **Kept**: The panes, their tabs and the pane with focus are kept for each project on this computer, and come back when you open it again.
 
 **Pictures and videos**
@@ -39,7 +40,7 @@ A page is a list of segments. Each one is a heading, a line break, or a **segmen
 - **Drop**: Drag pictures, videos or other files from your file manager onto a segment. Dropped below every segment, they go into a new segment at the end.
 - **Where they go**: Each file is copied into the project's `.taskproxy/media` folder, so it is committed with the page, under a safe name that never replaces another file. The segment gets `![name](../media/name.png)` where the caret is, or at its end: addresses are from the page's own file in `.taskproxy/pages`, so the page shows them in a repository too.
 - **In the page**: A picture on a line of its own shows in the page. A video shows a play button and plays in the page: WebM, Matroska, MP4, MOV and IVF videos in VP8, VP9 or AV1, and H.264 or HEVC through the computer's own decoders (on Linux, FFmpeg's, so `ffmpeg` installed), with their sound. Other videos say so, with **Open in Files**. Other files become links. Click a picture to open it larger, or right-click it to copy it.
-- **From the web**: `![name](https://...)` on a line of its own shows a picture, or plays a video, from a web address (https only, pictures up to 10 MB and videos up to 200 MB, kept in Task Proxy's data folder so they download once). Loading one tells its server your computer's address, so a project not trusted shows the address with **Load from the Web** instead; trusted projects load them. **Show Web Pictures** and **Hide Web Pictures** in the **Page** menu switch it for the project. A `taskproxy-website` block waits the same way, with **Load Website**, which switches it on for the project too.
+- **From the web**: `![name](https://...)` on a line of its own shows a picture, or plays a video, from a web address (https only, pictures up to 10 MB and videos up to 200 MB, kept in Task Proxy's data folder so they download once). Loading one tells its server your computer's address, so a project not trusted shows the address with **Load from the Web** instead; trusted projects load them. **Show Web Pictures** and **Hide Web Pictures** in the **Page** menu switch it for the project. A website block (see **Websites**, under **Markdown**) waits the same way, with **Load Website**, which switches it on for the project too.
 - **Size and posters**: Settings after the address set a picture's or video's largest width, and the picture a video shows until it plays: `![Chart](chart.png "width: 960")`, `![Demo](demo.mp4 "poster: demo.jpg")`. Without a poster, a picture of the same name ending `.jpg` beside the video is used when there is one.
 - **Galleries**: Pictures and videos on lines next to each other, with no blank line between them, show as a gallery of thumbnails 200 points wide (or each one's `width`), each opened larger when clicked.
 
@@ -148,7 +149,7 @@ Shows as:
 | Dev | https://dev.example.com | 1 |
 | Prod | https://example.com | 4 |
 
-**Code blocks** start and end with three backticks (or `~~~`). Name the language after the opening backticks to color the code, and add a colon and a title to name the block. Every code block has a copy button; PowerShell blocks run (see **Scripts & Variables**).
+**Code blocks** start and end with three backticks (or `~~~`). Name the language after the opening backticks to color the code, and add a colon and a title to name the block. Every code block has a copy button; PowerShell and `proxsh` blocks run (see **Scripts & Variables**).
 
 ````md:Code blocks
 ```json:appsettings.json
@@ -163,6 +164,16 @@ Shows as:
 ```
 
 **Pictures and videos** on a line of their own show in the page: `![Chart](../media/chart.png)`. See **Editing Pages** for pasting, sizes, posters and galleries. A picture inside a sentence shows its name.
+
+**Websites** show in the page in a code block whose language is `web:` and the address, then a colon and the height: in `px`, or in `vh`, a share of the window's height (`80vh` is four fifths of it). It is as wide as the segment, 480 points tall when no height is given, and the block's text shows above it to say what the site is. A website is shown on its own, apart from Task Proxy: it can't reach Task Proxy, your files or the app's own servers, it keeps its sign-ins and data apart from your browser's (for each project, and each environment unless **Manage Environments** in Variables says to share them), and links that open a new window open in your browser. **Back**, **Forward**, **Reload**, its address and **Open in the browser** are above it, and **Reset** goes back to the block's own address, wherever its links have taken it.
+
+````md:A website
+```web:https://example.com/status:60vh
+The team's status page: check it's green before deploying.
+```
+````
+
+An address without `https://` is taken as https, and `localhost` as http, with its port before the height: `web:localhost:3000:80vh`. In a project not trusted, the website waits for **Load Website** (see **Editing Pages**).
 
 **Comments** (`<!-- like this -->`) don't show, except those that make tabs (below) and layout components (see **Layout**). Other HTML tags show only the text inside them (see **HTML & Components**).
 
@@ -188,7 +199,7 @@ Install with your package manager.
 
 Inputs and included files work only in a project's pages, so their examples here are code only.
 
-**Including another file** shows a markdown file's content in its place, so shared steps are written once: a file of the project (from the page's own file, as `../../docs/steps.md`), or one of Web UI's documents at `https://cdn.myfi.ws/d/`.
+**Including another file** shows a markdown file's content in its place, so shared steps are written once: a file of the project (from the page's own file, as `../../docs/steps.md`), or one of Web UI's documents at `https://cdn.myfi.ws/d/`. A file of the project is shown as it is now: when it changes (a script writing results the page shows), the page shows the change within a second.
 
 ~~~md:Including a file
 ```taskproxy-include
@@ -279,11 +290,13 @@ Check the pipeline is green.
 
 <!-- tab: Scripts & Variables -->
 
-A code block in `powershell`, `pwsh`, `ps1` or `ps` gets a run button. Scripts run in your project's folder, and their output shows in Terminals. The first time you run a project's scripts, Task Proxy asks whether you trust the project.
+A code block in `powershell`, `pwsh`, `ps1` or `ps` gets a run button, and so does a `proxsh` block, written in Proxy Terminal's own language. A PowerShell block runs with PowerShell, or with Proxy Terminal's translation as Settings' **Run PowerShell Scripts With** says; a `proxsh` block always runs with Proxy Terminal, built into Task Proxy, so it needs nothing installed. (Before 2026-12-10 these were `proxy` blocks, and `prox` blocks were examples that never ran; both names are now plain code that never runs, so rename a `proxy` block to `proxsh` to keep its run button.) Scripts run in your project's folder, and their output shows in Terminals. The first time you run a project's scripts, Task Proxy asks whether you trust the project. While the project's active environment is protected (Variables, **Manage Environments**), running a script or sending a request asks first, naming the environment; one that looks like it deletes data asks for the environment's name typed.
 
-The run takes its name from the block's title (`pwsh:Install the tools`), or else from the line just above the block.
+**Run scripts on**: When another of your computers has this project too, the top bar's **Run scripts on** chooses where the page's scripts run: this computer, or another of your computers connected in Remote Connections with this project open. There, the block as saved on its copy of the page runs, with this page's values, once that computer trusts the project. When the project's environment there is protected, it asks here first, naming that environment and computer. Its output shows in Terminals named for that computer.
 
-Beside the run button are two more. The star, **Favorite**, opens a dialog to add the script to your favorite scripts, run from the bar at the bottom of the window: name it (it starts as the block's title, or the line above it) and choose whether it shows in this project or in every project, then **Add to Favorites**. A star filled means it's one already: its dialog renames it, or **Remove Favorite** (asked first). Set up its parameters and icon in Tools' **Favorites**. The bolt, **Trigger**, opens the Triggers screen's **Add Trigger** dialog with the script as what it runs, to choose when it runs on its own (a schedule, files changing, a git event, the project opening, …); a bolt filled means the project has a trigger for it, and the dialog edits that one. Both find the script on the page as saved, so save a new script first.
+The run takes its name from the block's title (`pwsh:Install the tools`, `proxsh:Install the tools`), or else from the line just above the block.
+
+Beside the run button are two more. The star, **Favorite**, opens a dialog to add the script to your favorite scripts, run from the bar at the bottom of the window: name it (it starts as the block's title, or the line above it) and choose whether it shows in this project or in every project, then **Add to Favorites**. A star filled means it's one already: its dialog renames it, or **Remove Favorite** (asked first). Set up its parameters and icon on the **Favorite Scripts** page, opened with the pencil at the start of the favorites bar. The bolt, **Trigger**, opens the Triggers screen's **Add Trigger** dialog with the script as what it runs, to choose when it runs on its own (a schedule, files changing, a git event, the project opening, …); a bolt filled means the project has a trigger for it, and the dialog edits that one. Both find the script on the page as saved, so save a new script first.
 
 ````md:A step with a script
 Install the tools
@@ -293,13 +306,22 @@ npm install
 ```
 ````
 
-**Variables in scripts**: Give a variable a default with `$Name = 'value'`. When a variable named `Name` has a value in the Page, Project, or Global scope, Task Proxy puts that value in its place before the script runs. The code block shows the value it will use, with values longer than six characters partly hidden.
+**Convert to Proxy Terminal**: Click a PowerShell block's **PWSH** label to see it translated to Proxy Terminal's language, in a second block beside it (below it where there isn't room). **Cancel** closes it and changes nothing. **Convert to Proxy** puts the translation in the page in place of the PowerShell block, as a `proxsh` block keeping its title; the page then has unsaved changes, so click **Save** to keep it. A block that can't be translated yet shows each problem with its line, and **Convert to Proxy** is off. The translation starts with the line `# proxsh: powershell`, which makes the block run with PowerShell's behaviors (True and False in capitals, hashtable keys in any case, and the like), so it does what the PowerShell block did. The translation writes variables' names in lower case (`$ProjectName` becomes `let projectname`), and the page's variables and inputs still fill them, since names match whatever their case. Convert a block from the page as shown, not while its segment is being edited.
+
+**Variables in scripts**: Give a variable a default with `$Name = 'value'` (in a `proxsh` block, `let Name = 'value'`). When a variable named `Name` has a value in the Page, Project, or Global scope, Task Proxy puts that value in its place before the script runs; names match whatever their case (`let name` takes `Name`'s value). The code block shows the value it will use, with values longer than six characters partly hidden.
 
 ```pwsh:Variables in a script
 $Branch = 'main'
 $DeployUrl = 'https://dev.example.com'
 git checkout $Branch
 ```
+
+````md:The same in a proxsh block
+```proxsh
+let Branch = 'main'
+git checkout $Branch
+```
+````
 
 **Variables in text**: Write a variable's name in capitals with underscores, inside curly braces, to show its value in the page. For example, `{MY_VARIABLE}` shows the value of `my_variable`.
 
@@ -313,7 +335,7 @@ kind: text
 ```
 ~~~
 
-**Requests**: A `taskproxy-request` block calls a web API from the page. Write the method and address, then headers a line each, then a blank line and the body. `{NAME}` is filled from the Page, Project or Global variable of that name (`{API_URL}` finds `apiUrl` too), so the active environment chooses Dev or Prod. The block shows the request as it'll be sent, with secrets partly hidden; **Send Request** sends it from this computer and shows the answer under it: its status, time and size, its headers, and its body: JSON as a tree that folds (**Tree**, or **Raw** as it came), a picture shown. The last answer of each block is kept with the project on this computer (the newest 40, long bodies cut), so it's there after a restart until it's sent again. `@save NAME = where` lines before the request keep a value from the answer as a Page variable for the next request or script: a JSON path such as `data.items[0].id`, or `header:Location`. A block can also be a `curl` command pasted as it is (from a browser's developer tools, say), and **Copy as curl** and **Copy as PowerShell** copy a block for sharing, its secrets as hidden as shown. Requests are sent only in a trusted project, as scripts run. To start from an API's description, the page bar's **Import**, then **API Description**, lists the project's OpenAPI and Swagger files (JSON or YAML): importing one adds a segment for each operation, with its summary and a request block (the first server's address, required query parameters and headers as `{name}`s, and a JSON body from its example or schema).
+**Requests**: A `taskproxy-request` block calls a web API from the page. Write the method and address, then headers a line each, then a blank line and the body. `{NAME}` is filled from the Page, Project or Global variable of that name (`{API_URL}` finds `apiUrl` too), so the active environment chooses Dev or Prod. The block shows the request as it'll be sent, with secrets partly hidden; **Send Request** sends it from this computer and shows the answer under it: its status, time and size, its headers, and its body: JSON as a tree that folds (**Tree**, or **Raw** as it came), a picture shown. The last answer of each block is kept with the project on this computer (the newest 40, long bodies cut), so it's there after a restart until it's sent again. `@save NAME = where` lines before the request keep a value from the answer as a Page variable for the next request or script: a JSON path such as `data.items[0].id`, or `header:Location`. A block can also be a `curl` command pasted as it is (from a browser's developer tools, say), and **Copy as curl** and **Copy as PowerShell** copy a block for sharing, its secrets as hidden as shown. Requests are sent only in a trusted project, as scripts run: **Send** asks you to trust it first where it isn't, then sends. To start from an API's description, the page bar's **Import**, then **API Description**, lists the project's OpenAPI and Swagger files (JSON or YAML): importing one adds a segment for each operation, with its summary and a request block (the first server's address, required query parameters and headers as `{name}`s, and a JSON body from its example or schema).
 
 **Database queries**: A `taskproxy-query` block runs SQL on one of the project's databases, set up on the **Databases** screen (SQL Server, PostgreSQL, MySQL, SQLite or SurrealDB, a place for each environment, passwords from variables). Its first lines may say `@connection Orders`, `@rows 500` and `@timeout 60`. Write `{NAME}` without quotes for a page, project or global value: it's sent as a parameter, never pasted into the SQL. **Run Query** shows the results as tables that sort by any column, with **Copy as CSV** and **Export CSV**; **Tables** lists the tables and columns, and **Write with AI** drafts the query from a question. A read can't change anything; a query that changes data asks first, and in a protected environment asks for the environment's name. See the Databases screen's help.
 
@@ -362,6 +384,6 @@ Run **Build** before **Release**.
 </webui-alert>
 ```
 
-Any other tag shows only the text inside it, `<br>` a line break and `<img>` its `alt` text. Web UI's other components (inputs, buttons, data tables) aren't drawn by Task Proxy; use markdown, a `taskproxy-input` block for a value, and a PowerShell block for an action.
+Any other tag shows only the text inside it, `<br>` a line break and `<img>` its `alt` text. Web UI's other components (inputs, buttons, data tables) aren't drawn by Task Proxy; use markdown, a `taskproxy-input` block for a value, and a PowerShell or `proxsh` block for an action.
 
 <!-- /tabs -->

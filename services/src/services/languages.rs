@@ -554,7 +554,7 @@ pub(crate) async fn language_install(
         .map_err(|err| format!("Languages: {}", err))?;
     forget_installed();
     // A server started from the old version stops, and starts again from the new one.
-    lsp::stop_pack(&pack.id);
+    lsp::stop_pack(&app_handle, &pack.id);
     task::spawn_blocking(move || shown(os.as_ref(), &pack))
         .await
         .map_err(|err| err.to_string())
@@ -569,7 +569,7 @@ pub(crate) async fn language_remove(app_handle: AppCtx, id: String) -> Result<()
         fs::remove_file(&file).map_err(|err| format!("Languages: {}", err))?;
     }
     forget_installed();
-    lsp::stop_pack(&id);
+    lsp::stop_pack(&app_handle, &id);
     Ok(())
 }
 
@@ -662,7 +662,9 @@ mod tests {
 
     #[test]
     fn installed_packs_are_read_from_their_folder_skipping_what_isnt_one() {
-        let folder = std::env::temp_dir().join(format!("languages-{}", Uuid::new_v4()));
+        // (A folder of the test's own, removed however the test ends)
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("languages");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("rust.json"), pack()).unwrap();
         fs::write(folder.join("broken.json"), "{").unwrap();
@@ -675,7 +677,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["rust"]
         );
-        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -693,10 +694,9 @@ mod tests {
         // On the PATH a program started now gets, which the user's session sets
         played.set_session_var("PATH", "/opt/tools/bin").program("rust-analyzer", |_| 0);
         pack.server.command = String::from("rust-analyzer");
-        let on_path = PathBuf::from("/opt/tools/bin").join("rust-analyzer");
-        if !cfg!(windows) {
-            assert_eq!(find_server(&played, &pack), Some(on_path));
-        }
+        // (Found by its program's name, `.exe` on Windows)
+        let on_path = PathBuf::from("/opt/tools/bin").join(if cfg!(windows) { "rust-analyzer.exe" } else { "rust-analyzer" });
+        assert_eq!(find_server(&played, &pack), Some(on_path));
     }
 
     #[test]

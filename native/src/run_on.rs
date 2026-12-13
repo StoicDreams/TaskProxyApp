@@ -60,26 +60,33 @@ fn started(target: &Match, run: &Value) -> RemoteRun {
 }
 
 /// Runs a page's script block on `target`, which must have the project open there.
-pub async fn run_page_script(app: &AppCtx, target: &Match, terminal_id: &str, script: &str, page_values: Value) -> Result<RemoteRun, String> {
+pub async fn run_page_script(app: &AppCtx, target: &Match, terminal_id: &str, script: &str, language: taskproxy::shell_view::ScriptLanguage, page_values: Value, confirmed: bool) -> Result<RemoteRun, String> {
     if !target.open {
         return Err(format!("Open {} on {} first: a page's scripts run in the project open there.", target.project_name, target.name));
     }
-    let run = ask(app, &target.peer, "run_page_script", json!({ "terminalId": terminal_id, "script": script, "pageValues": page_values })).await?;
+    let run = ask(app, &target.peer, "run_page_script", json!({ "terminalId": terminal_id, "script": script, "language": language.arg(), "pageValues": page_values, "confirmed": confirmed })).await?;
     Ok(started(target, &run))
 }
 
 /// Runs one of the project's script files (`path`, from the project's folder) on `target`.
-pub async fn run_script(app: &AppCtx, target: &Match, path: &str, args: Vec<String>) -> Result<RemoteRun, String> {
-    let run = ask(app, &target.peer, "run_script", json!({ "terminalId": path, "project": target.project_path, "args": args, "queue": false })).await?;
+pub async fn run_script(app: &AppCtx, target: &Match, path: &str, args: Vec<String>, confirmed: bool) -> Result<RemoteRun, String> {
+    let run = ask(app, &target.peer, "run_script", json!({ "terminalId": path, "project": target.project_path, "args": args, "queue": false, "confirmed": confirmed })).await?;
     Ok(started(target, &run))
 }
 
 /// Runs a favorite (`run_favorite`'s `favorite`) on `target`, from its own copy of the project.
-pub async fn run_favorite(app: &AppCtx, target: &Match, favorite: &Value) -> Result<RemoteRun, String> {
+pub async fn run_favorite(app: &AppCtx, target: &Match, favorite: &Value, confirmed: bool) -> Result<RemoteRun, String> {
     let mut favorite = favorite.clone();
     favorite["project"] = json!(target.project_path);
-    let run = ask(app, &target.peer, "run_favorite", json!({ "favorite": favorite })).await?;
+    let run = ask(app, &target.peer, "run_favorite", json!({ "favorite": favorite, "confirmed": confirmed })).await?;
     Ok(started(target, &run))
+}
+
+/// The protected environment another computer refused a run in, as it's asked about here: its name there, and the
+/// computer's (`staging on Studio`). That computer asks nobody, so the run is asked about here and sent again with
+/// `confirmed` (2026-12-10: a run there in a protected environment was refused, and could never be confirmed).
+pub fn refused_there(err: &str, target: &Match) -> Option<String> {
+    crate::protect::refused_env(err).map(|env| format!("{env} on {}", target.name))
 }
 
 /// The computers found with the open project too: the number of the ask that found them, the project they were found
@@ -207,6 +214,7 @@ impl RunOn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taskproxy::shell_view::ScriptLanguage;
 
     fn app() -> (AppCtx, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -297,13 +305,15 @@ mod tests {
         .unwrap();
         taskproxy::commands::from_window(&app, crate::host::WINDOW, "peer_connect", Args::new(json!({ "desktopId": "d1" })).unwrap()).await.unwrap();
         // A page's script needs its project open there
-        assert!(run_page_script(&app, &studio(false), "App: Page: Build", "Write-Host hi", json!({})).await.unwrap_err().contains("Open App on Studio first"));
-        let run = run_page_script(&app, &studio(true), "App: Page: Build", "Write-Host hi", json!({ "x": "1" })).await.unwrap();
+        assert!(run_page_script(&app, &studio(false), "App: Page: Build", "Write-Host hi", ScriptLanguage::PowerShell, json!({}), false).await.unwrap_err().contains("Open App on Studio first"));
+        // (A Proxy Terminal block says so, so it runs there with Proxy Terminal too)
+        let run = run_page_script(&app, &studio(true), "App: Page: Build", "echo hi", ScriptLanguage::Proxy, json!({ "x": "1" }), false).await.unwrap();
         assert_eq!(run, RemoteRun { peer: "d1".into(), name: "Studio".into(), project_id: "p-there".into(), terminal_id: "App: Page: Build".into() });
-        run_script(&app, &studio(false), "scripts/build.ps1", vec![]).await.unwrap();
-        run_favorite(&app, &studio(false), &json!({ "id": "f1", "project": "/here/app", "source": { "kind": "file", "path": "build.ps1" } })).await.unwrap();
+        run_script(&app, &studio(false), "scripts/build.ps1", vec![], true).await.unwrap();
+        run_favorite(&app, &studio(false), &json!({ "id": "f1", "project": "/here/app", "source": { "kind": "file", "path": "build.ps1" } }), false).await.unwrap();
         let sent = sent.lock().unwrap().clone();
-        assert_eq!(sent[0], (String::from("run_page_script"), json!({ "terminalId": "App: Page: Build", "script": "Write-Host hi", "pageValues": { "x": "1" } })));
+        assert_eq!(sent[0], (String::from("run_page_script"), json!({ "terminalId": "App: Page: Build", "script": "echo hi", "language": "proxsh", "pageValues": { "x": "1" }, "confirmed": false })));
+        assert_eq!(sent[1].1["confirmed"], true, "confirmed when asked here");
         assert_eq!(sent[1].0, "run_script");
         assert_eq!((sent[1].1["terminalId"].clone(), sent[1].1["project"].clone()), (json!("scripts/build.ps1"), json!("/work/app")));
         assert_eq!(sent[2].0, "run_favorite");

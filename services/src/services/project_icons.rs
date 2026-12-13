@@ -41,17 +41,35 @@ fn image_type(path: &Path) -> Option<&'static str> {
         .map(|(_, mime)| *mime)
 }
 
-fn settings_file(root: &Path) -> PathBuf {
+pub(crate) fn settings_file(root: &Path) -> PathBuf {
     root.join(".taskproxy").join(PROJECT_FILE)
 }
 
 /// The settings in Project.json, as an object. Fields Task Proxy doesn't know yet are kept as they are.
-fn read_settings(root: &Path) -> Map<String, Value> {
-    fs::read_to_string(settings_file(root))
+pub(crate) fn read_settings(root: &Path) -> Map<String, Value> {
+    crate::common::read_project_text(root, settings_file(root))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
+}
+
+/// The settings in Project.json to change and write back: none when there's no file yet, and why not when a file
+/// that's there can't be read as settings, such as one a merge left with conflict markers. Written over then, it
+/// would lose every other setting the project keeps there.
+pub(crate) fn settings_to_change(root: &Path) -> Result<Map<String, Value>, String> {
+    let file = settings_file(root);
+    let unreadable = |why: &dyn std::fmt::Display| format!("{} can't be read ({why}), so it wasn't changed. Fix or remove it first.", file.display());
+    match fs::read_to_string(&file) {
+        Ok(text) if text.trim().is_empty() => Ok(Map::new()),
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(settings)) => Ok(settings),
+            Ok(_) => Err(unreadable(&"it isn't a list of settings")),
+            Err(err) => Err(unreadable(&err)),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(err) => Err(unreadable(&err)),
+    }
 }
 
 /// A project file that can be the icon: an image inside the project, small enough, and not inside `.git`.
@@ -75,8 +93,11 @@ fn checked_image(root: &Path, icon: &str) -> Result<PathBuf, String> {
             icon
         ));
     }
+    // (A file, never a folder or a pipe named like an image: reading a pipe would wait for ever)
     let size = fs::metadata(&path)
-        .map_err(|_| format!("The project has no file '{}'.", icon))?
+        .ok()
+        .filter(|meta| meta.is_file())
+        .ok_or_else(|| format!("The project has no file '{}'.", icon))?
         .len();
     if size > MAX_ICON_BYTES {
         return Err(format!(
@@ -117,7 +138,7 @@ pub(crate) fn set_icon(root: &Path, icon: Option<&str>) -> Result<(), String> {
         checked_image(root, icon)?;
     }
     let file = settings_file(root);
-    let mut settings = read_settings(root);
+    let mut settings = settings_to_change(root)?;
     match icon {
         Some(icon) => {
             settings.insert(String::from("icon"), Value::String(icon.replace('\\', "/")));
@@ -341,6 +362,35 @@ mod tests {
         std::os::unix::fs::symlink(".git", dir.path().join("g")).unwrap();
         assert!(set_icon(dir.path(), Some("g/logo.svg")).is_err());
         set_icon(dir.path(), Some("img/logo.svg")).unwrap();
+    }
+
+    /// A Project.json that can't be read as settings is left as it is, never written over with only the icon.
+    #[test]
+    fn a_project_json_that_cant_be_read_is_never_written_over() {
+        let dir = project();
+        fs::create_dir_all(dir.path().join(".taskproxy")).unwrap();
+        let file = dir.path().join(".taskproxy/Project.json");
+        let conflicted = "<<<<<<< ours\n{\"later\":1}\n=======\n{\"later\":2}\n>>>>>>> theirs\n";
+        fs::write(&file, conflicted).unwrap();
+        for icon in [Some("img/logo.svg"), None] {
+            let err = set_icon(dir.path(), icon).unwrap_err();
+            assert!(err.contains("can't be read"), "{err}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), conflicted);
+        }
+        // An empty file has nothing to lose
+        fs::write(&file, "").unwrap();
+        set_icon(dir.path(), Some("img/logo.svg")).unwrap();
+        assert_eq!(icon_path(dir.path()).as_deref(), Some("img/logo.svg"));
+    }
+
+    /// Only a file can be the icon: a folder named like an image isn't one (nor served as one from a saved project).
+    #[test]
+    fn a_folder_named_like_an_image_cant_be_the_icon() {
+        let dir = project();
+        fs::create_dir_all(dir.path().join("shots.png")).unwrap();
+        assert!(!is_icon_image(dir.path(), "shots.png"));
+        assert!(set_icon(dir.path(), Some("shots.png")).unwrap_err().contains("no file"));
+        assert!(is_icon_image(dir.path(), "img/logo.svg"));
     }
 
     #[test]

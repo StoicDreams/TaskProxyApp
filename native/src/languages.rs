@@ -31,7 +31,8 @@ pub fn server_line(pack: &Value) -> String {
 }
 
 enum Incoming {
-    Loaded { installed: Result<Vec<Value>, String>, catalog: Result<Vec<Value>, String> },
+    /// The packs installed and the catalog, for read `ask`.
+    Loaded { ask: u64, installed: Result<Vec<Value>, String>, catalog: Result<Vec<Value>, String> },
     Note(String, &'static str),
     /// A pack installed or removed (or why not): said, and the packs read again now that it's done.
     Changed(String, &'static str),
@@ -53,6 +54,9 @@ pub struct Languages {
     wake: Arc<dyn Fn() + Send + Sync>,
     loaded: Option<(Listed, Listed)>,
     asked: bool,
+    /// The last read of the packs: only its answer is taken, so one asked before an install can't land after the
+    /// read that follows it and show the pack missing (2026-12-10).
+    load_ask: u64,
     pub note: Option<(String, &'static str)>,
     /// A step just started: its terminal, for Terminals to show.
     pub started: Option<String>,
@@ -62,7 +66,7 @@ pub struct Languages {
 
 impl Languages {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Languages {
-        Languages { app, inbox: Arc::default(), wake, loaded: None, asked: false, note: None, started: None, confirm_remove: None }
+        Languages { app, inbox: Arc::default(), wake, loaded: None, asked: false, load_ask: 0, note: None, started: None, confirm_remove: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Option<Incoming> + Send + 'static) {
@@ -87,6 +91,8 @@ impl Languages {
         self.asked = true;
         #[cfg(test)]
         LOADS.with(|n| n.set(n.get() + 1));
+        self.load_ask += 1;
+        let this_read = self.load_ask;
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
         taskproxy::app::spawn(async move {
             let ask = |name: &'static str| {
@@ -99,7 +105,7 @@ impl Languages {
             let installed = ask("language_installed").await;
             let catalog = ask("language_catalog").await;
             if let Ok(mut i) = inbox.lock() {
-                i.push(Incoming::Loaded { installed, catalog });
+                i.push(Incoming::Loaded { ask: this_read, installed, catalog });
             }
             wake();
         });
@@ -108,17 +114,26 @@ impl Languages {
     pub fn ui(&mut self, ui: &mut Ui) {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
-            match item {
-                Incoming::Loaded { installed, catalog } => self.loaded = Some((installed, catalog)),
-                Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
-                Incoming::Note(..) => {}
-                Incoming::Changed(text, variant) => {
-                    self.note = Some((text, variant));
-                    self.load();
-                }
-                Incoming::Started(name) => self.started = Some(name),
-            }
+            self.receive(item);
         }
+        self.draw(ui);
+    }
+
+    fn receive(&mut self, item: Incoming) {
+        match item {
+            Incoming::Loaded { ask, .. } if ask != self.load_ask => {}
+            Incoming::Loaded { installed, catalog, .. } => self.loaded = Some((installed, catalog)),
+            Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
+            Incoming::Note(..) => {}
+            Incoming::Changed(text, variant) => {
+                self.note = Some((text, variant));
+                self.load();
+            }
+            Incoming::Started(name) => self.started = Some(name),
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
         if !self.asked {
             self.load();
         }
@@ -426,6 +441,19 @@ mod tests {
         harness.step();
         assert_eq!(LOADS.with(|n| n.get()), before + 1);
         assert!(languages.borrow().note.is_some(), "what the install said shows");
+    }
+
+    /// The packs read before an install, landing after the read that followed it, are left out: they showed the pack
+    /// just installed as missing.
+    #[test]
+    fn an_older_reads_packs_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut languages = Languages::new(app, Arc::new(|| {}));
+        languages.load_ask = 2;
+        languages.receive(Incoming::Loaded { ask: 2, installed: Ok(vec![json!({ "id": "rust" })]), catalog: Ok(Vec::new()) });
+        languages.receive(Incoming::Loaded { ask: 1, installed: Ok(Vec::new()), catalog: Ok(Vec::new()) });
+        assert_eq!(languages.loaded.as_ref().and_then(|(installed, _)| installed.as_ref().ok()).map(Vec::len), Some(1));
     }
 
     #[test]

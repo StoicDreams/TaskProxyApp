@@ -632,11 +632,12 @@ mod tests {
         loop {
             crate::ui::settle(harness);
             if done(harness) {
-                return;
+                break;
             }
             assert!(std::time::Instant::now() < deadline, "never happened");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        crate::ui::settled(harness).await;
     }
 
     /// Statuses and lists of computers landing out of order: an older one landing last never replaces the newer (a

@@ -4,6 +4,7 @@
 //! or the project's script files, and to name, set up, order and remove them. They're the app's data
 //! (`app-favorite-scripts`), shared with the web bar, and Rust reads, fills and runs their scripts.
 
+use std::collections::HashMap;
 use fabric_ui::{Ui, Variant};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,7 @@ pub fn is_shown(favorite: &Value, open: &str) -> bool {
             .any(|p| p.as_str().is_some_and(|p| normalize(p) == normalize(open)))
 }
 
-/// A new favorite (`id`, named `name`) of block `at` of a page's PowerShell blocks (`blocks`, as `favorite_candidates`
+/// A new favorite (`id`, named `name`) of block `at` of a page's script blocks (`blocks`, as `favorite_candidates`
 /// lists them) on page `page` of the project at `project`, shown in that project, its parameters from data.
 pub fn page_favorite(id: &str, name: &str, project: &str, page: &str, at: usize, blocks: &[Value]) -> Value {
     let chosen = blocks.get(at).cloned().unwrap_or(Value::Null);
@@ -63,17 +64,33 @@ pub fn has_block(list: &[Value], project: &str, page: &str, text: &str) -> bool 
     })
 }
 
-/// A page script's parameters: the variables it sets (`$name =`), the app's own left out (`pageScriptParams`).
+/// A page script's parameters: the variables it sets (`$name =` in PowerShell, `let name =` or `global name =` in
+/// Proxy Terminal's language), the app's own left out (`pageScriptParams`).
 pub fn page_params(script: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let b = script.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'$'
-            && b.get(i + 1)
+        // (Proxy Terminal's `let name` or `global name`, at the start of a word: the name after it)
+        let keyword = ["let", "global"].into_iter().find(|k| {
+            b[i..].starts_with(k.as_bytes())
+                && b.get(i + k.len()).is_some_and(|c| *c == b' ' || *c == b'\t')
+                && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$'))
+        });
+        let name_at = match keyword {
+            Some(k) => {
+                let mut at = i + k.len();
+                while at < b.len() && (b[at] == b' ' || b[at] == b'\t') {
+                    at += 1;
+                }
+                Some(at)
+            }
+            None => (b[i] == b'$').then_some(i + 1),
+        };
+        if let Some(start) = name_at
+            && b.get(start)
                 .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
         {
-            let start = i + 1;
             let mut end = start;
             while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
                 end += 1;
@@ -120,7 +137,25 @@ pub fn params_for(saved: &[Value], found: &[(String, bool)]) -> Vec<Value> {
         .collect()
 }
 
+/// What a favorite's filled script was asked with: its run, then the project's and the global values.
+type Asked = (Value, HashMap<String, Value>, HashMap<String, Value>);
+
+/// What a favorite's run is asked with. `page` is the values of the page shown that its script uses.
+fn run_json(favorite: &Value, page: Map<String, Value>) -> Value {
+    json!({
+        "id": favorite["id"], "name": favorite["name"], "project": favorite["project"], "source": favorite["source"],
+        "params": favorite["params"], "scopes": favorite["scopes"], "pageValues": page,
+    })
+}
+
+/// A script's first line that does something, for its button's tooltip.
+fn first_line(script: &str) -> &str {
+    script.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or_default()
+}
+
 enum Incoming {
+    /// A page favorite's script as it would run, filled.
+    Preview(String, Box<Asked>, Result<String, String>),
     /// A favorite's script, to run or show.
     Script {
         id: String,
@@ -128,12 +163,13 @@ enum Incoming {
         run: bool,
     },
     Ran(Result<Value, String>),
-    /// Refused until asked: another project's protected environment(s), named.
-    Protected(Value, String),
+    /// Refused until asked: the protected environment(s) named, and the computer it was sent to (None for this one).
+    Protected(Value, Option<crate::run_on::Match>, String),
     /// A favorite started on another computer.
     RanThere(Result<crate::run_on::RemoteRun, String>),
     Candidates(Result<Value, String>),
-    Saved(Result<Value, String>),
+    /// Change `save` of the list saved, or why not.
+    Saved(u64, Result<Value, String>),
     /// A project's images that could be a favorite's icon.
     Images(String, Result<Value, String>),
     /// A favorite's image read: its project and path, and the picture.
@@ -159,6 +195,11 @@ pub struct Favorites {
     pub candidates: Option<Result<Value, String>>,
     /// Scripts read, by favorite id, to show.
     pub scripts: Map<String, Value>,
+    /// Page favorites' scripts as they would run now, filled, by favorite id: what each was asked with, and the script
+    /// once answered.
+    previews: HashMap<String, (Asked, Option<String>)>,
+    /// The values of the page shown, for a run's page scope.
+    page: Vec<(String, String)>,
     /// A favorite waiting for its project to be trusted.
     pub trust: Option<String>,
     pub removing: Option<String>,
@@ -167,8 +208,8 @@ pub struct Favorites {
     pub started: Option<(String, String)>,
     /// A run that started on another computer, for Terminals to follow.
     pub started_remote: Option<crate::run_on::RemoteRun>,
-    /// A favorite of the open project waiting for the protected environment's question.
-    pub confirm: crate::protect::Confirm<Value>,
+    /// A favorite waiting for the protected environment's question, and the computer it runs on (None for this one).
+    pub confirm: crate::protect::Confirm<(Value, Option<crate::run_on::Match>)>,
     /// Where the open project's favorites run: this computer, or another with the project too.
     pub run_on: crate::run_on::RunOn,
     /// Choosing a favorite's icon or emoji with the icon search: the favorite's id.
@@ -176,7 +217,15 @@ pub struct Favorites {
     /// Choosing one of its project's images: the favorite's id, the images, and the one chosen.
     pub image_pick: Option<ImagePick>,
     /// Images read, by project and path (None while reading, or when they can't be drawn).
-    images: std::collections::HashMap<(String, String), Option<Picture>>,
+    images: HashMap<(String, String), Option<Picture>>,
+    /// The list as changed here, while its changes are saved: the last change's number, and the list.
+    pending: Option<(u64, Vec<Value>)>,
+    saves: u64,
+}
+
+/// The favorites as kept in app data.
+fn kept_list(app: &AppCtx) -> Vec<Value> {
+    taskproxy::shell_view::app_value(app, KEY).as_array().cloned().unwrap_or_default()
 }
 
 impl Favorites {
@@ -191,13 +240,17 @@ impl Favorites {
             chosen: None,
             candidates: None,
             scripts: Map::new(),
+            previews: HashMap::new(),
+            page: Vec::new(),
             trust: None,
             removing: None,
             note: None,
             started: None,
             icon_pick: None,
             image_pick: None,
-            images: std::collections::HashMap::new(),
+            images: HashMap::new(),
+            pending: None,
+            saves: 0,
         }
     }
 
@@ -228,12 +281,12 @@ impl Favorites {
         });
     }
 
-    /// Every favorite, in order.
+    /// Every favorite, in order: as changed here while those changes are saved, else as kept.
     pub fn all(&self) -> Vec<Value> {
-        taskproxy::shell_view::app_value(&self.app, KEY)
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+        if let Some((_, list)) = &self.pending {
+            return list.clone();
+        }
+        kept_list(&self.app)
     }
 
     /// The favorites the open project shows.
@@ -247,21 +300,38 @@ impl Favorites {
             .collect()
     }
 
-    fn save(&self, list: Vec<Value>) {
-        self.call(
-            "patch_app_data",
-            json!({ "patch": { "set": { KEY: list } }, "screen": "native-favorites" }),
-            Incoming::Saved,
-        );
+    /// Changes the list: shown changed at once, and saved in its turn, made to the list as kept once the changes sent
+    /// before it have landed (2026-12-10: the whole list as the frame saw it was sent, so a change made before the
+    /// last had landed put that one back, and a name typed into lost the letters typed while its save was on its way).
+    fn change(&mut self, change: impl Fn(&mut Vec<Value>) + Send + Sync + 'static) {
+        let mut shown = self.all();
+        change(&mut shown);
+        self.saves += 1;
+        let save = self.saves;
+        self.pending = Some((save, shown));
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let mut list = kept_list(&app);
+            change(&mut list);
+            let saved = match Args::new(json!({ "patch": { "set": { KEY: list } }, "screen": "native-favorites" })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await,
+                Err(err) => Err(err),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Saved(save, saved));
+            }
+            wake();
+        });
     }
 
     /// Changes one favorite, by id.
-    fn update(&self, id: &str, change: impl FnOnce(&mut Value)) {
-        let mut list = self.all();
-        if let Some(favorite) = list.iter_mut().find(|f| f["id"] == id) {
-            change(favorite);
-        }
-        self.save(list);
+    fn update(&mut self, id: &str, change: impl Fn(&mut Value) + Send + Sync + 'static) {
+        let id = id.to_string();
+        self.change(move |list| {
+            if let Some(favorite) = list.iter_mut().find(|f| f["id"] == id.as_str()) {
+                change(favorite);
+            }
+        });
     }
 
     /// Runs a favorite: its script read first, to ask about trusting its project.
@@ -279,6 +349,36 @@ impl Favorites {
                 run: true,
             },
         );
+    }
+
+    /// Asks for a page favorite's script as it would run now, unless it's already asked with these same values.
+    fn ask_preview(&mut self, favorite: &Value) {
+        if favorite["source"]["kind"] == "file" {
+            return;
+        }
+        let page = if favorite["scopes"]["page"] == false { Map::new() } else { self.page.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect() };
+        let run = run_json(favorite, page);
+        let (project, global) = taskproxy::shell_view::variable_values(&self.app);
+        let id = favorite["id"].as_str().unwrap_or_default().to_string();
+        let asked = (run.clone(), project, global);
+        let shown = match self.previews.remove(&id) {
+            Some(same) if same.0 == asked => {
+                self.previews.insert(id, same);
+                return;
+            }
+            // (The one before stays shown until the answer)
+            Some((_, shown)) => shown,
+            None => None,
+        };
+        self.previews.insert(id.clone(), (asked.clone(), shown));
+        self.call("favorite_preview", json!({ "favorite": run }), move |result| {
+            Incoming::Preview(id, Box::new(asked), result.map(|s| s.as_str().unwrap_or_default().to_string()))
+        });
+    }
+
+    /// A favorite's script as it would run now, once answered.
+    pub fn filled(&self, id: &str) -> Option<&str> {
+        self.previews.get(id).and_then(|(_, shown)| shown.as_deref())
     }
 
     fn project_trusted(&self, project: &str) -> bool {
@@ -324,31 +424,22 @@ impl Favorites {
                 )
                 .collect();
             for (key, value) in page {
-                if wanted.iter().any(|w| w == key) || script.contains(&format!("${key}")) {
+                // (Names ignore case: a block converted to Proxy Terminal has its names in lower case)
+                if wanted.iter().any(|w| w.eq_ignore_ascii_case(key)) || script.contains(&format!("${key}")) {
                     page_values.insert(key.clone(), Value::String(value.clone()));
                 }
             }
         }
-        let run = json!({
-            "id": favorite["id"], "name": favorite["name"], "project": favorite["project"], "source": favorite["source"],
-            "params": favorite["params"], "scopes": favorite["scopes"], "pageValues": page_values,
-        });
+        let run = run_json(&favorite, page_values);
         // The open project's favorite can run on another computer that has the project, from its own copy
         if let Some(target) = self.run_on.target().filter(|_| normalize(&project) == normalize(&open)) {
-            let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-            taskproxy::app::spawn(async move {
-                let ran = crate::run_on::run_favorite(&app, &target, &run).await;
-                if let Ok(mut inbox) = inbox.lock() {
-                    inbox.push(Incoming::RanThere(ran));
-                }
-                wake();
-            });
+            self.run_there(run, target, false);
             return;
         }
         // The open project's, in a protected environment: asked first (another project's is asked once Rust says so)
         let run = if normalize(&project) == normalize(&open) {
-            match self.confirm.check(&self.app, run) {
-                Some(run) => run,
+            match self.confirm.check(&self.app, (run, None)) {
+                Some((run, _)) => run,
                 None => return,
             }
         } else {
@@ -356,8 +447,27 @@ impl Favorites {
         };
         let sent = run.clone();
         self.call("run_favorite", json!({ "favorite": run }), move |result| match result {
-            Err(err) if crate::protect::refused_env(&err).is_some() => Incoming::Protected(sent, crate::protect::refused_env(&err).unwrap_or_default()),
+            Err(err) if crate::protect::refused_env(&err).is_some() => Incoming::Protected(sent, None, crate::protect::refused_env(&err).unwrap_or_default()),
             result => Incoming::Ran(result),
+        });
+    }
+
+    /// Runs `run` on the computer `target`, from its own copy of the project. That computer refuses one in a protected
+    /// environment of its own until it's confirmed, so it's asked here, naming the environment and the computer, and
+    /// sent again `confirmed` after Yes.
+    fn run_there(&self, run: Value, target: crate::run_on::Match, confirmed: bool) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn(async move {
+            let ran = crate::run_on::run_favorite(&app, &target, &run, confirmed).await;
+            let refused = ran.as_ref().err().and_then(|err| crate::run_on::refused_there(err, &target)).filter(|_| !confirmed);
+            let item = match refused {
+                Some(env) => Incoming::Protected(run, Some(target), env),
+                None => Incoming::RanThere(ran),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(item);
+            }
+            wake();
         });
     }
 
@@ -413,8 +523,9 @@ impl Favorites {
         });
     }
 
-    /// Takes what the services answered. `page` is the page's variables, for a run's page scope.
+    /// Takes what the services answered. `page` is the values the page shown has, for a run's page scope.
     pub fn receive(&mut self, page: &[(String, String)]) {
+        self.page = page.to_vec();
         let items = self
             .inbox
             .lock()
@@ -436,6 +547,13 @@ impl Favorites {
                 Incoming::Script {
                     result: Err(err), ..
                 } => self.note = Some((err, Variant::Warning)),
+                // (One that can't be read: its script's own read says why)
+                // (Nor the answer to an earlier ask, which can come after the newest's)
+                Incoming::Preview(id, asked, result) => {
+                    if let Some(preview) = self.previews.get_mut(&id).filter(|preview| preview.0 == *asked) {
+                        preview.1 = result.ok();
+                    }
+                }
                 Incoming::Ran(Ok(run)) => {
                     self.started = Some((
                         run["id"].as_str().unwrap_or_default().to_string(),
@@ -443,12 +561,21 @@ impl Favorites {
                     ));
                 }
                 Incoming::RanThere(Ok(run)) => self.started_remote = Some(run),
-                Incoming::Protected(run, env) => self.confirm.ask(run, env, false),
-                Incoming::Ran(Err(err)) | Incoming::Saved(Err(err)) | Incoming::RanThere(Err(err)) => {
+                Incoming::Protected(run, there, env) => self.confirm.ask((run, there), env, false),
+                Incoming::Ran(Err(err)) | Incoming::RanThere(Err(err)) => {
                     self.note = Some((err, Variant::Warning))
                 }
                 Incoming::Candidates(result) => self.candidates = Some(result),
-                Incoming::Saved(Ok(_)) => {}
+                Incoming::Saved(save, result) => {
+                    // (The last change landed: the list is read as kept again. One that failed says why, and the list
+                    // shows as kept)
+                    if self.pending.as_ref().is_some_and(|(last, _)| *last == save) || result.is_err() {
+                        self.pending = None;
+                    }
+                    if let Err(err) = result {
+                        self.note = Some((err, Variant::Warning));
+                    }
+                }
                 Incoming::Images(id, result) => {
                     if let Some(pick) = self.image_pick.as_mut().filter(|p| p.0 == id) {
                         pick.1 = Some(result.map(|found| found["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()));
@@ -512,8 +639,10 @@ impl Favorites {
     /// each favorite the open project shows, its name and script's first line as its tooltip, or a hint when there
     /// are none.
     pub fn bar_ui(&mut self, ui: &mut Ui) -> bool {
-        if let Some(run) = self.confirm.ui(ui, "run this favorite") {
-            self.call("run_favorite", json!({ "favorite": run, "confirmed": true }), Incoming::Ran);
+        match self.confirm.ui(ui, "run this favorite") {
+            Some((run, Some(target))) => self.run_there(run, target, true),
+            Some((run, None)) => self.call("run_favorite", json!({ "favorite": run, "confirmed": true }), Incoming::Ran),
+            None => {}
         }
         let manage = crate::icons::button(ui, "pencil", 34.0, "Manage favorite scripts").clicked();
         ui.add_space(6.0);
@@ -531,7 +660,9 @@ impl Favorites {
         }
         for favorite in shown {
             let name = favorite["name"].as_str().unwrap_or("Favorite").to_string();
-            let preview = favorite["preview"].as_str().unwrap_or_default().lines().next().unwrap_or_default().to_string();
+            let id = favorite["id"].as_str().unwrap_or_default().to_string();
+            // (As it would run: the page's own text may say `$DryRun = $true` where the project's value makes it false)
+            let preview = self.filled(&id).map(first_line).unwrap_or_default().to_string();
             let tip = if preview.is_empty() { name.clone() } else { format!("{name}: {preview}") };
             let icon = favorite["icon"]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(crate::shell::FAVORITE_ICON).to_string();
             let r = match favorite["icon"]["image"].as_str().filter(|i| !i.is_empty()) {
@@ -541,8 +672,10 @@ impl Favorites {
                 }
                 None => crate::icons::button_tip(ui, &icon, 34.0, &name, &tip),
             };
+            if r.hovered() {
+                self.ask_preview(&favorite);
+            }
             if r.clicked() {
-                let id = favorite["id"].as_str().unwrap_or_default().to_string();
                 self.run(&id);
             }
         }
@@ -568,7 +701,7 @@ impl Favorites {
                 }
             });
             if let Some(name) = chosen {
-                self.update(&for_id, |f| f["icon"] = json!({ "name": name }));
+                self.update(&for_id, move |f| f["icon"] = json!({ "name": name }));
             } else if open {
                 self.icon_pick = Some((for_id, search));
             }
@@ -616,7 +749,7 @@ impl Favorites {
             });
             if used {
                 let image = chosen.clone();
-                self.update(&for_id, |f| f["icon"] = json!({ "image": image }));
+                self.update(&for_id, move |f| f["icon"] = json!({ "image": image }));
             } else if open && for_id == id {
                 self.image_pick = Some((for_id, images, chosen));
             }
@@ -669,9 +802,8 @@ impl Favorites {
             return;
         };
         let name = favorite["name"].as_str().unwrap_or_default().to_string();
-        let mut list = self.all();
-        list.push(favorite.clone());
-        self.save(list);
+        let added = favorite.clone();
+        self.change(move |list| list.push(added.clone()));
         self.chosen = Some(id.clone());
         self.candidates = None;
         self.note = Some((format!("Added {name} to your favorites."), Variant::Success));
@@ -680,6 +812,7 @@ impl Favorites {
     }
 
     fn load_script(&mut self, id: &str) {
+        self.previews.remove(id);
         if let Some(favorite) = self.all().into_iter().find(|f| f["id"] == id) {
             self.read_script(&favorite);
         }
@@ -699,20 +832,17 @@ impl Favorites {
     }
 
     /// Moves a favorite up or down the list.
-    pub fn reorder(&self, id: &str, up: bool) {
-        let mut list = self.all();
-        let Some(at) = list.iter().position(|f| f["id"] == id) else {
-            return;
-        };
-        let to = if up {
-            at.checked_sub(1)
-        } else {
-            Some(at + 1).filter(|t| *t < list.len())
-        };
-        if let Some(to) = to {
-            list.swap(at, to);
-            self.save(list);
-        }
+    pub fn reorder(&mut self, id: &str, up: bool) {
+        let id = id.to_string();
+        self.change(move |list| {
+            let Some(at) = list.iter().position(|f| f["id"] == id.as_str()) else {
+                return;
+            };
+            let to = if up { at.checked_sub(1) } else { Some(at + 1).filter(|t| *t < list.len()) };
+            if let Some(to) = to {
+                list.swap(at, to);
+            }
+        });
     }
 
     /// The Favorites panel: the list, adding one, and the one chosen set up.
@@ -861,7 +991,7 @@ impl Favorites {
         }
         let mut name = favorite["name"].as_str().unwrap_or_default().to_string();
         if crate::widgets::text_field_above(ui, "Name", &mut name, "Name", false).changed() && !name.trim().is_empty() {
-            self.update(&id, |f| f["name"] = Value::String(name.clone()));
+            self.update(&id, move |f| f["name"] = Value::String(name.clone()));
         }
         // Its icon: a Web UI icon or emoji, or one of its project's images
         ui.horizontal_wrapped(|ui| {
@@ -906,9 +1036,12 @@ impl Favorites {
             .and_then(Value::as_str)
             .unwrap_or("Loading...")
             .to_string();
+        // Shown as it would run: a page's script filled with the values it gets
+        self.ask_preview(favorite);
+        let filled = self.filled(&id).unwrap_or(&script);
         ui.rich_label(
             &fabric_ui::widgets::RichText::new()
-                .code(script.lines().take(12).collect::<Vec<_>>().join("\n")),
+                .code(filled.lines().take(12).collect::<Vec<_>>().join("\n")),
         );
         // Parameters: a file's from its param block, a page script's from what it sets
         let found: Vec<(String, bool)> = if source["kind"] == "file" {
@@ -969,7 +1102,7 @@ impl Favorites {
             });
         }
         if changed {
-            self.update(&id, |f| f["params"] = json!(params));
+            self.update(&id, move |f| f["params"] = json!(params));
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Data may come from");
@@ -977,7 +1110,7 @@ impl Favorites {
                 let mut on = favorite["scopes"][scope] != false;
                 let label = format!("{}{}", scope[..1].to_uppercase(), &scope[1..]);
                 if ui.checkbox(&mut on, &label).changed() {
-                    self.update(&id, |f| {
+                    self.update(&id, move |f| {
                         if !f["scopes"].is_object() {
                             f["scopes"] = json!({ "page": true, "project": true, "global": true });
                         }
@@ -998,7 +1131,7 @@ impl Favorites {
                 } else {
                     json!([favorite["project"]])
                 };
-                self.update(&id, |f| f["projects"] = only);
+                self.update(&id, move |f| f["projects"] = only.clone());
             }
         });
         if favorite["projects"]
@@ -1021,7 +1154,7 @@ impl Favorites {
                         .changed()
                     {
                         let path = project.path.clone();
-                        self.update(&id, |f| {
+                        self.update(&id, move |f| {
                             let list = f["projects"].as_array_mut();
                             if let Some(list) = list {
                                 if on {
@@ -1052,8 +1185,8 @@ impl Favorites {
             }
             if answer.pressed == Some(0) {
                 self.removing = None;
-                let list: Vec<Value> = self.all().into_iter().filter(|f| f["id"] != id.as_str()).collect();
-                self.save(list);
+                let gone = id.clone();
+                self.change(move |list| list.retain(|f| f["id"] != gone.as_str()));
                 self.chosen = None;
             }
         }
@@ -1074,6 +1207,45 @@ mod tests {
     use super::*;
     use fabric_ui::{Harness, Role, vec2};
     use std::time::{Duration, Instant};
+
+    /// A ` ```proxsh ` block's parameters are the names it sets with `let` or `global`, as a PowerShell block's are its
+    /// `$name =`: not those it only reads, changes with `+=` or compares, nor the app's own.
+    #[test]
+    fn a_proxy_blocks_parameters_are_what_it_sets_with_let() {
+        let script = "let target = 'debug'\nglobal  who = ''\nlet count += 1\nlet appName = 'x'\nif $target == 'x' { echo $other }\noutlet = 1\nlet target = 'again'";
+        assert_eq!(page_params(script), ["target", "who"]);
+    }
+
+    /// Two changes made before the first is saved both show at once and are both kept: each sent the whole list as
+    /// the frame saw it, so the second put back what the first changed (a name typed in lost its letters).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_made_before_the_last_is_saved_show_and_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let list = json!([{ "id": "a", "name": "Build", "params": [] }, { "id": "b", "name": "Test", "params": [] }]);
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", Args::new(json!({ "patch": { "set": { KEY: list } }, "screen": "test" })).unwrap()).await.unwrap();
+        let mut f = Favorites::new(app.clone(), Arc::new(|| {}));
+        // (The saves wait behind this until it's let go)
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        f.update("a", |fav| fav["name"] = json!("Build all"));
+        f.update("a", |fav| fav["params"] = json!([{ "name": "Fast" }]));
+        f.reorder("b", true);
+        let names = |list: &[Value]| list.iter().map(|fav| fav["name"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&f.all()), ["Test", "Build all"], "shown as changed before they're saved");
+        release.send(()).unwrap();
+        let started = Instant::now();
+        while f.pending.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the saves never landed");
+            f.receive(&[]);
+            tokio::task::yield_now().await;
+        }
+        let kept = kept_list(&app);
+        assert_eq!(names(&kept), ["Test", "Build all"], "the rename kept");
+        assert_eq!(kept[1]["params"], json!([{ "name": "Fast" }]), "the parameters kept with it");
+    }
 
     #[test]
     fn favorites_show_by_project_and_page_scripts_parameters_are_what_they_set() {
@@ -1125,12 +1297,12 @@ mod tests {
         .unwrap();
         taskproxy::shell_view::testing::remember_project(&app, "Repo", &path);
         let mut f = Favorites::new(app.clone(), Arc::new(|| {}));
+        // (A minute, as every test waits: 2000 tries of 5ms gave a slow computer ten seconds)
         let wait = |f: &mut Favorites, done: &dyn Fn(&Favorites) -> bool| {
-            let mut tries = 0;
-            while !done(f) && tries < 2000 {
+            let started = Instant::now();
+            while !done(f) && started.elapsed() < Duration::from_secs(60) {
                 f.receive(&[]);
-                std::thread::sleep(Duration::from_millis(5));
-                tries += 1;
+                std::thread::yield_now();
             }
             assert!(
                 done(f),
@@ -1167,6 +1339,53 @@ mod tests {
         assert_eq!((ran.param("Name"), ran.cwd.as_path()), (Some("Pat"), root.as_path()));
     }
 
+    /// A favorite run on another computer whose environment there is protected is asked about here, naming the
+    /// environment and the computer, and sent there again confirmed after Yes (2026-12-10: that computer refused it,
+    /// and it could never be confirmed from here).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_favorite_refused_in_a_protected_environment_on_another_computer_asks_here_then_runs_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        let command = |name: &'static str, args: Value| taskproxy::commands::from_window(&app, crate::host::WINDOW, name, Args::new(args).unwrap());
+        command("get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await.unwrap();
+        command("trust_project", json!({ "path": path, "screen": "test" })).await.unwrap();
+        let list = json!([{ "id": "f1", "name": "Deploy", "project": path, "source": { "kind": "file", "path": "deploy.ps1" }, "params": [] }]);
+        command("patch_app_data", json!({ "patch": { "set": { KEY: list } }, "screen": "test" })).await.unwrap();
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let kept = sent.clone();
+        taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", move |cmd, args| {
+            if cmd != "run_favorite" {
+                return Ok(Value::Null);
+            }
+            kept.lock().unwrap().push(args.clone());
+            if args["confirmed"] == true { Ok(json!({ "id": "f1", "projectId": "p-there" })) } else { Err(format!("{}staging. Running here asks first.", taskproxy::shell_view::PROTECTED)) }
+        })
+        .unwrap();
+        command("peer_connect", json!({ "desktopId": "d1" })).await.unwrap();
+        let f = std::rc::Rc::new(std::cell::RefCell::new(Favorites::new(app.clone(), Arc::new(|| {}))));
+        f.borrow_mut().run_on.set_matches(vec![crate::run_on::Match { peer: "d1".into(), name: "Studio".into(), project_name: "Repo".into(), project_path: "/work/repo".into(), open: true }]);
+        f.borrow_mut().run_on.chosen = 1;
+        let drawn = f.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut f = drawn.borrow_mut();
+            f.receive(&[]);
+            f.bar_ui(ui);
+        });
+        h.set_size(vec2(1200.0, 800.0));
+        f.borrow_mut().start("f1", "Write-Host deploy", &[]);
+        crate::ui::settle(&mut h);
+        h.get(Role::AlertDialog, "Use staging on Studio?");
+        assert!(f.borrow().started_remote.is_none(), "nothing ran there yet");
+        h.click(Role::Button, "Yes, in staging on Studio");
+        crate::ui::settle(&mut h);
+        assert_eq!(f.borrow().started_remote.as_ref().map(|r| r.name.as_str()), Some("Studio"));
+        let confirmed: Vec<Value> = sent.lock().unwrap().iter().map(|a| a["confirmed"].clone()).collect();
+        assert_eq!(confirmed, [json!(false), json!(true)], "refused, then sent confirmed");
+    }
+
     /// Add Script lists the page's scripts and the project's files in a dialog, one added with a click; removing the
     /// favorite chosen asks first in a dialog, Cancel keeping it.
     #[tokio::test(flavor = "multi_thread")]
@@ -1193,6 +1412,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         h.get_label("No favorites yet");
         h.click(Role::Button, "Add Script").step();
@@ -1253,6 +1473,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "its parameter", &|h| h.query(Role::ComboBox, "Variable for Name").is_some());
         h.click(Role::ComboBox, "Variable for Name").steps(2);

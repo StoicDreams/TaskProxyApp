@@ -378,7 +378,8 @@ async fn get_json(
             url: url.to_string(),
             headers,
             most: RESPONSE_MOST,
-            https_only: false,
+            // (A token rides on these: never over plain http, not even where a server sends the request on to)
+            https_only: true,
             timeout: Duration::from_secs(15),
         })
     };
@@ -930,6 +931,19 @@ mod played_server_tests {
         played.answer(url, 200, runs.to_string());
         let status = server.fetch(&played, "abc123", None).await.unwrap();
         assert_eq!(status.state, CiState::Success);
+    }
+
+    /// Every CI server is asked over https only, with or without a token, so one never travels over plain http.
+    #[tokio::test]
+    async fn ci_servers_are_asked_over_https_only() {
+        let played = crate::os::Played::new();
+        for remote in ["https://github.com/acme/shop.git", "http://gitlab.example.com/group/shop.git", "https://dev.azure.com/acme/Shop/_git/shop"] {
+            let server = CiServer::from_remote_url(remote).unwrap();
+            assert_eq!(server.fetch(&played, "abc123", Some(String::from("secret"))).await, None);
+        }
+        let asked = played.asked();
+        assert!(asked.len() >= 3, "{}", asked.len());
+        assert!(asked.iter().all(|asked| asked.https_only && asked.url.starts_with("https://")), "{:?}", asked.iter().map(|a| &a.url).collect::<Vec<_>>());
     }
 
     #[tokio::test]

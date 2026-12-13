@@ -17,22 +17,30 @@ enum Incoming {
     /// The status read for a project, and whether its triggers' file is there, for the read it answers (by its number).
     Status(u64, String, Result<Value, String>, bool),
     Changed,
-    Note(String, &'static str),
+    /// Run Now refused as the project isn't trusted: the trigger's id and name and whether it was confirmed, to run
+    /// again once it is, and why.
+    Refused((String, String, bool), String),
     /// A trigger's run failed: its terminal and exit code.
     Failed(String, i64),
+    /// A trigger started a run on its own: its terminal, and the project a favorite ran in.
+    Started(String, Option<String>),
     /// A trigger didn't run (a protected environment, a project that isn't trusted…): what the services said.
     NotRun(String),
     /// Run Now started: the terminal its run shows in (None for an agent's job).
     Ran(Option<String>),
-    /// Run Now refused in a protected environment the services found (another project's, a favorite's): the trigger's
-    /// id and name, and the environment.
-    Protected((String, String), String),
+    /// Run Now refused in a protected environment the services found (another project's, a favorite's): the project
+    /// it was asked in, the trigger's id and name, and the environment.
+    Protected(Option<String>, (String, String), String),
+    /// A change to On here saved (which one, `TriggersPage::on_asked`), or why not.
+    OnSaved(u64, Result<(), String>),
+    /// Pause every trigger saved (which change, `TriggersPage::paused_set`), or why not.
+    PausedSaved(u64, Result<(), String>),
     /// The project's agents, for the dialog: (id, name).
     Agents(Vec<(String, String)>),
     /// The log searches the dialog offers.
     Searches(Vec<String>),
-    /// The triggers saved.
-    Saved(Result<(), String>),
+    /// The triggers saved (the file's new hash), or why not.
+    Saved(Result<String, String>),
 }
 
 /// When a trigger runs, as people say it.
@@ -103,9 +111,15 @@ pub struct TriggersPage {
     /// Whether the project has its triggers' file, looked at with the status (off the window's thread).
     has_file: bool,
     pub note: Option<(String, &'static str)>,
+    /// The question asked to trust the project: from Run Now (the trigger to run once trusted), or the page's Trust
+    /// Project (nothing more).
+    trust: crate::trust::TrustAsk<Option<(String, String, bool)>>,
     pub open_file: Option<String>,
     /// A trigger's terminal to show in Terminals, for the shell.
     pub show: Option<String>,
+    /// A run a trigger started on its own (its terminal, and a favorite's project), for the shell to show in Terminals
+    /// wherever the window is.
+    pub started: Option<(String, Option<String>)>,
     /// Failed runs said, for the shell's alerts.
     pub alerts: Vec<(String, String)>,
     /// Run Now waiting for the protected environment's question: the trigger's id and name.
@@ -126,6 +140,22 @@ pub struct TriggersPage {
     for_block: Option<(String, taskproxy::services::triggers::PageScript)>,
     /// The triggers being saved, not yet answered.
     pub saving: bool,
+    /// The triggers file's saves, against the copy read (`save_conflict`): a save refused as the file changed since
+    /// is kept, and shown (in the dialog while it's open), until Reload or Save Anyway.
+    saves: crate::save_conflict::Saves<Vec<Trigger>>,
+    /// The triggers On here as this screen set them, and which change it was (`on_asked`): shown and built on until a
+    /// status read after that change's save arrives (each change was built from the project's values as last landed,
+    /// so turning one on, then another before the first's save landed, saved only the second and turned the first
+    /// off again; the switch flicked back meanwhile too).
+    on_set: Option<(u64, Vec<String>)>,
+    /// How many changes to On here (and to Pause every trigger) were made here, numbering each.
+    on_asked: u64,
+    /// The first read that comes after the latest change to On here was saved (which lets `on_set` go).
+    on_read_after: Option<u64>,
+    /// Pause every trigger as switched here, and which change it was: shown until a status read after its save
+    /// arrives (it flicked back to the status before until then), and the first such read.
+    paused_set: Option<(u64, bool)>,
+    paused_read_after: Option<u64>,
 }
 
 impl Drop for TriggersPage {
@@ -138,11 +168,12 @@ impl TriggersPage {
     /// Runs a trigger now (`confirmed` once asked in a protected environment), Terminals showing its run.
     fn run_now(&mut self, id: &str, name: &str, confirmed: bool) {
         let asked = (id.to_string(), name.to_string());
+        let project = self.project.clone();
         self.call("trigger_run", json!({ "id": id, "confirmed": confirmed }), move |r| match r {
             Ok(ran) => Incoming::Ran(ran["terminal"].as_str().map(String::from)),
             Err(err) => match crate::protect::refused_env(&err) {
-                Some(env) if !confirmed => Incoming::Protected(asked, env),
-                _ => Incoming::Note(err, "danger"),
+                Some(env) if !confirmed => Incoming::Protected(project, asked, env),
+                _ => Incoming::Refused((asked.0, asked.1, confirmed), err),
             },
         });
     }
@@ -158,7 +189,11 @@ impl TriggersPage {
                         (Some(failed), _) => Some(Incoming::NotRun(failed.to_string())),
                         // (A favorite's run a trigger started, in the favorite's own terminal)
                         (_, Some(terminal)) => Some(Incoming::Failed(terminal.to_string(), payload["runFailed"]["code"].as_i64().unwrap_or(1))),
-                        _ => Some(Incoming::Changed),
+                        // (A run a trigger started, which Terminals shows; the list is read again for its last run)
+                        _ => match payload["started"]["terminal"].as_str() {
+                            Some(terminal) => Some(Incoming::Started(terminal.to_string(), payload["started"]["projectId"].as_str().map(String::from))),
+                            None => Some(Incoming::Changed),
+                        },
                     },
                     "run-changed"
                         if payload["terminalId"].as_str().is_some_and(|t| t.starts_with("Trigger: "))
@@ -178,7 +213,7 @@ impl TriggersPage {
             })
         };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        TriggersPage { listener, guide, app, wake, inbox, project: None, status: None, has_file: false, note: None, open_file: None, show: None, alerts: Vec::new(), confirm: crate::protect::Confirm::default(), editing: None, form: None, confirm_delete: None, for_block: None, saving: false, asked: 0, taken: 0 }
+        TriggersPage { listener, guide, app, wake, inbox, project: None, status: None, has_file: false, note: None, trust: crate::trust::TrustAsk::default(), open_file: None, show: None, started: None, alerts: Vec::new(), confirm: crate::protect::Confirm::default(), editing: None, form: None, confirm_delete: None, for_block: None, saving: false, saves: crate::save_conflict::Saves::default(), asked: 0, taken: 0, on_set: None, on_asked: 0, on_read_after: None, paused_set: None, paused_read_after: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -219,8 +254,14 @@ impl TriggersPage {
         self.status = None;
         self.editing = None;
         self.form = None;
-        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it. So is a
+        // Run Now waiting on its protected environment's question: Yes here ran this project's trigger of that id,
+        // confirmed, without asking about this project's environment. And what On here was set to)
         self.confirm_delete = None;
+        self.confirm = crate::protect::Confirm::default();
+        (self.on_set, self.on_read_after) = (None, None);
+        self.saves.reset();
+        self.saving = false;
         self.read();
     }
 
@@ -232,13 +273,63 @@ impl TriggersPage {
                 Incoming::Status(number, project, result, has_file) => {
                     if number > self.taken && self.project.as_deref() == Some(project.as_str()) {
                         self.taken = number;
+                        if let Ok(status) = &result
+                            && self.saves.conflict.is_none()
+                        {
+                            self.saves.read(status["hash"].as_str().unwrap_or(crate::save_conflict::NO_FILE));
+                        }
                         self.status = Some(result);
                         self.has_file = has_file;
+                        if self.on_read_after.is_some_and(|after| number >= after) {
+                            (self.on_set, self.on_read_after) = (None, None);
+                        }
+                        if self.paused_read_after.is_some_and(|after| number >= after) {
+                            (self.paused_set, self.paused_read_after) = (None, None);
+                        }
+                    }
+                }
+                // Only the latest change's save lets what's read show again, once read after it. One that failed says
+                // so; the latest failing shows what's kept.
+                Incoming::OnSaved(asked, result) => {
+                    let latest = self.on_set.as_ref().is_some_and(|(at, _)| *at == asked);
+                    match result {
+                        Ok(()) if latest => {
+                            self.on_read_after = Some(self.asked + 1);
+                            again = true;
+                        }
+                        Ok(()) => {}
+                        Err(err) => {
+                            if latest {
+                                self.on_set = None;
+                            }
+                            self.note = Some((format!("On here couldn't be kept: {err}"), "danger"));
+                            again = true;
+                        }
+                    }
+                }
+                Incoming::PausedSaved(asked, result) => {
+                    let latest = self.paused_set.is_some_and(|(at, _)| at == asked);
+                    match result {
+                        Ok(()) if latest => {
+                            self.paused_read_after = Some(self.asked + 1);
+                            again = true;
+                        }
+                        Ok(()) => {}
+                        Err(err) => {
+                            if latest {
+                                self.paused_set = None;
+                            }
+                            self.note = Some((format!("Pause every trigger couldn't be kept: {err}"), "danger"));
+                            again = true;
+                        }
                     }
                 }
                 Incoming::Changed => again = true,
-                Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
-                Incoming::Note(..) => {}
+                Incoming::Refused(again, err) => {
+                    if !self.trust.ask_if_refused(&self.app, &err, Some(again)) {
+                        self.note = Some((err, "danger"));
+                    }
+                }
                 Incoming::Failed(terminal, code) => self.alerts.push((format!("{terminal} failed (exit code {code}). Its output is in Terminals."), String::from("danger"))),
                 Incoming::NotRun(said) => {
                     self.alerts.push((format!("A trigger didn't run. {said}"), String::from("warning")));
@@ -248,7 +339,16 @@ impl TriggersPage {
                     self.show = terminal;
                     again = true;
                 }
-                Incoming::Protected(asked, env) => self.confirm.ask(asked, env, false),
+                Incoming::Started(terminal, project) => {
+                    self.started = Some((terminal, project));
+                    again = true;
+                }
+                // (Asked in another project: its question isn't this one's)
+                Incoming::Protected(project, asked, env) => {
+                    if project == self.project {
+                        self.confirm.ask(asked, env, false);
+                    }
+                }
                 Incoming::Agents(agents) => {
                     if let Some(form) = self.form.as_mut() {
                         form.agents = Some(agents);
@@ -259,14 +359,23 @@ impl TriggersPage {
                         form.searches = Some(searches);
                     }
                 }
-                Incoming::Saved(Ok(())) => {
+                // (The dialog closes once its save lands; one that failed stays open, saying why, with what was chosen)
+                Incoming::Saved(result) => {
                     self.saving = false;
-                    self.note = Some((String::from("Triggers saved."), "success"));
-                    again = true;
-                }
-                Incoming::Saved(Err(err)) => {
-                    self.saving = false;
-                    self.note = Some((format!("The triggers couldn't be saved: {err}"), "danger"));
+                    match self.saves.answered(result) {
+                        crate::save_conflict::Answered::Saved(Some(next)) => self.send(next),
+                        crate::save_conflict::Answered::Saved(None) => {
+                            (self.editing, self.form) = (None, None);
+                            self.note = Some((String::from("Triggers saved."), "success"));
+                            again = true;
+                        }
+                        // (Said in the dialog while it's open, with Reload and Save Anyway; else by the page's note)
+                        crate::save_conflict::Answered::Conflict => self.note = None,
+                        crate::save_conflict::Answered::Failed(err) => match self.editing.as_mut() {
+                            Some(e) => e.error = Some(format!("The trigger couldn't be saved: {err}")),
+                            None => self.note = Some((format!("The triggers couldn't be saved: {err}"), "danger")),
+                        },
+                    }
                 }
             }
         }
@@ -275,24 +384,56 @@ impl TriggersPage {
         }
     }
 
-    /// Turns trigger `id` on or off for this computer.
+    /// The triggers On here: as set here while that's being saved, else as the project's values have them.
+    fn on_list(&self) -> Vec<String> {
+        match &self.on_set {
+            Some((_, list)) => list.clone(),
+            None => edit::on_here(&self.app),
+        }
+    }
+
+    /// Turns trigger `id` on or off for this computer, from `on_list`.
     fn switch(&mut self, id: &str, on: bool) {
-        let Some((project, now)) = taskproxy::shell_view::project_value(&self.app, ON_KEY) else { return };
-        let mut list: Vec<String> = serde_json::from_value(now).unwrap_or_default();
+        let Some((project, _)) = taskproxy::shell_view::project_value(&self.app, ON_KEY) else { return };
+        let mut list = self.on_list();
         list.retain(|i| i != id);
         if on {
             list.push(id.to_string());
         }
-        self.call("patch_project_data", json!({ "id": project, "patch": { "set": { ON_KEY: list } }, "screen": "native-triggers" }), |r| match r {
-            Ok(_) => Incoming::Changed,
-            Err(err) => Incoming::Note(err, "danger"),
-        });
+        self.on_asked += 1;
+        let asked = self.on_asked;
+        (self.on_set, self.on_read_after) = (Some((asked, list.clone())), None);
+        self.call("patch_project_data", json!({ "id": project, "patch": { "set": { ON_KEY: list } }, "screen": "native-triggers" }), move |r| Incoming::OnSaved(asked, r.map(|_| ())));
     }
 
-    /// Saves the project's triggers as `triggers`.
+    /// Saves the project's triggers as `triggers`, against the file as read (`save_conflict`).
     fn save(&mut self, triggers: Vec<Trigger>) {
+        if let Some(next) = self.saves.save(triggers) {
+            self.send(next);
+        }
+    }
+
+    /// Sends a save: the triggers, the hash of the file they were made from, and whether to write over a newer one.
+    fn send(&mut self, (triggers, base, force): (Vec<Trigger>, String, bool)) {
         self.saving = true;
-        self.call("triggers_save", json!({ "triggers": Triggers { triggers } }), |r| Incoming::Saved(r.map(|_| ())));
+        self.call("triggers_save", json!({ "triggers": Triggers { triggers }, "base": base, "force": force }), |r| Incoming::Saved(r.map(|v| v.as_str().unwrap_or_default().to_string())));
+    }
+
+    /// A save refused as the triggers file changed since it was read, by the page's note while no dialog is open:
+    /// Reload reads the file again, Save Anyway writes the change over it.
+    fn conflict_ui(&mut self, ui: &mut Ui) {
+        if self.editing.is_some() {
+            return;
+        }
+        match self.saves.ui(ui, TRIGGERS_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => self.read(),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.saves.save_anyway() {
+                    self.send(next);
+                }
+            }
+            None => {}
+        }
     }
 
     /// Opens the triggers' file in Files.
@@ -330,7 +471,8 @@ impl TriggersPage {
         }
         self.editor_ui(ui, &listed);
         self.delete_ui(ui, &listed);
-        self.editing.is_some() || self.confirm_delete.is_some() || self.saving
+        self.conflict_ui(ui);
+        self.editing.is_some() || self.confirm_delete.is_some() || self.saving || self.saves.conflict.is_some()
     }
 
     /// The AI Guide's guided actions here, while a project is open.
@@ -348,6 +490,13 @@ impl TriggersPage {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load();
         self.receive();
+        let wake = self.wake.clone();
+        match self.trust.ui(ui, &self.app, &wake) {
+            Some(Some((id, name, confirmed))) => self.run_now(&id, &name, confirmed),
+            // (Trusted from the page's own button: its triggers run here from now on)
+            Some(None) => self.read(),
+            None => {}
+        }
         if let Some((id, name)) = self.confirm.ui(ui, "run this trigger") {
             self.run_now(&id, &name, true);
         }
@@ -381,6 +530,7 @@ impl TriggersPage {
         {
             self.note = None;
         }
+        self.conflict_ui(ui);
         // The AI Guide's proposal, and the list read again once what was chosen is saved
         if self.guide.ui(ui) {
             self.read();
@@ -401,22 +551,30 @@ impl TriggersPage {
         let listed: Vec<Trigger> = serde_json::from_value(status["triggers"].clone()).unwrap_or_default();
         self.editor_ui(ui, &listed);
         self.delete_ui(ui, &listed);
-        let on: Vec<String> = serde_json::from_value(status["on"].clone()).unwrap_or_default();
+        // (As set here while that's being saved)
+        let on: Vec<String> = match &self.on_set {
+            Some((_, list)) => list.clone(),
+            None => serde_json::from_value(status["on"].clone()).unwrap_or_default(),
+        };
         crate::layout::toolbar(
             ui,
             |ui| {
-                let mut paused = status["paused"] == true;
+                // (As switched here while that's being saved)
+                let mut paused = self.paused_set.map_or(status["paused"] == true, |(_, paused)| paused);
                 if ui.toggle(&mut paused, "Pause every trigger").changed() {
-                    self.call("patch_app_data", json!({ "patch": { "set": { PAUSED_KEY: paused } }, "screen": "native-triggers" }), |r| match r {
-                        Ok(_) => Incoming::Changed,
-                        Err(err) => Incoming::Note(err, "danger"),
-                    });
+                    // (Numbered with the changes to On here, one count for every switch's change)
+                    self.on_asked += 1;
+                    let asked = self.on_asked;
+                    (self.paused_set, self.paused_read_after) = (Some((asked, paused)), None);
+                    self.call("patch_app_data", json!({ "patch": { "set": { PAUSED_KEY: paused } }, "screen": "native-triggers" }), move |r| Incoming::PausedSaved(asked, r.map(|_| ())));
                 }
             },
             &[],
         );
-        if !taskproxy::shell_view::open_project_trusted(&self.app) {
-            crate::widgets::alert(ui, "Triggers run only in a trusted project: run one of its scripts to trust it.", "warning", false);
+        if !taskproxy::shell_view::open_project_trusted(&self.app)
+            && crate::widgets::alert_with(ui, "Triggers run only in a trusted project.", "warning", &crate::widgets::Action::new("Trust Project…", "warning")).clicked()
+        {
+            self.trust.ask(None);
         }
         if triggers.is_empty() {
             let what = format!("A trigger runs one of the project's scripts, an agent, a command or a favorite script on its own: on a schedule, when files change, after a pull, checkout or commit (only when certain files changed, if you like), when the indexed logs get an entry matching a search, when a pipeline finishes, for new tickets, when the project opens, or when Task Proxy opens. They're saved in {TRIGGERS_FILE}, and each computer turns on the ones it runs here, so a teammate's never run unasked.");
@@ -427,7 +585,7 @@ impl TriggersPage {
         }
         let mut act: Option<(&str, usize)> = None;
         let mut switched: Option<(String, bool)> = None;
-        ui.scroll_area("triggers", f32::INFINITY, |ui| {
+        crate::layout::page_scroll_area(ui, "triggers", |ui| {
             for (at, t) in triggers.iter().enumerate() {
                 let id = t["id"].as_str().unwrap_or_default().to_string();
                 let name = t["name"].as_str().unwrap_or_default().to_string();
@@ -509,6 +667,146 @@ mod tests {
         assert!(page.confirm_delete.is_none());
     }
 
+    /// A Run Now waiting on one project's protected environment was asked again in the next project opened, and its
+    /// Yes ran that project's trigger of the same id, confirmed, never asking about its own environment; a refusal
+    /// answered for the project before raised the question in the next too.
+    #[test]
+    fn a_run_now_question_from_another_project_is_not_asked_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = TriggersPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/before"));
+        page.confirm.ask((String::from("deploy"), String::from("Deploy")), String::from("prod"), false);
+        page.load();
+        assert!(page.confirm.pending.is_none(), "asked in the project before");
+        page.inbox.lock().unwrap().push(Incoming::Protected(Some(String::from("/projects/before")), (String::from("deploy"), String::from("Deploy")), String::from("prod")));
+        page.receive();
+        assert!(page.confirm.pending.is_none(), "refused in the project before");
+        page.inbox.lock().unwrap().push(Incoming::Protected(None, (String::from("deploy"), String::from("Deploy")), String::from("prod")));
+        page.receive();
+        assert!(page.confirm.pending.is_some(), "refused here: asked");
+    }
+
+    /// Turning two triggers On here, the second before the first's save had landed, kept only the second (each was
+    /// built from the project's values as last landed), and the first's switch flicked back meanwhile. On one thread,
+    /// so no save lands until the test waits.
+    #[tokio::test]
+    async fn two_triggers_turned_on_here_one_after_the_other_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(TRIGGERS_FILE), r#"{ "triggers": [{ "id": "deps", "name": "Packages", "run": "npm ci", "git": ["pull"] }, { "id": "styles", "name": "Styles", "run": "npm run styles", "open": true }] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(TriggersPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1200.0)).step();
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Switch, "Run Packages on this computer").step();
+        h.click(Role::Switch, "Run Styles on this computer").step();
+        assert_eq!(h.get(Role::Switch, "Run Packages on this computer").toggled, Some(fabric_ui::Toggled::True), "still on while its save is on its way");
+        crate::ui::settled(&mut h).await;
+        assert_eq!(taskproxy::shell_view::project_value(&app, ON_KEY).map(|(_, v)| v), Some(json!(["deps", "styles"])));
+        assert!(page.borrow().on_set.is_none(), "what's read shows again");
+        for name in ["Packages", "Styles"] {
+            assert_eq!(h.get(Role::Switch, &format!("Run {name} on this computer")).toggled, Some(fabric_ui::Toggled::True));
+        }
+        // Pause every trigger, too, shows as switched while its save is on its way (it flicked back)
+        h.click(Role::Switch, "Pause every trigger").step();
+        h.step();
+        assert_eq!(h.get(Role::Switch, "Pause every trigger").toggled, Some(fabric_ui::Toggled::True), "still on while its save is on its way");
+        crate::ui::settled(&mut h).await;
+        assert_eq!(taskproxy::shell_view::app_value(&app, PAUSED_KEY), json!(true));
+        assert!(page.borrow().paused_set.is_none(), "what's read shows again");
+        assert_eq!(h.get(Role::Switch, "Pause every trigger").toggled, Some(fabric_ui::Toggled::True));
+    }
+
+    /// A trigger saved after the triggers file changed on disk (a pull) is refused, its dialog staying open with the
+    /// conflict and the file left as it is; Reload (asked first) closes it and reads the file, and Save Anyway writes
+    /// the dialog's trigger over the file.
+    #[tokio::test]
+    async fn a_trigger_saved_over_a_file_changed_since_is_a_conflict_in_its_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(TRIGGERS_FILE), r#"{ "triggers": [{ "id": "old", "name": "Old", "run": "npm ci", "open": true }] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(TriggersPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1400.0)).step();
+        crate::ui::settled(&mut h).await;
+        let theirs = r#"{ "triggers": [{ "id": "old", "name": "Old", "run": "npm ci", "open": true }, { "id": "theirs", "name": "Theirs", "run": "npm test", "open": true }] }"#;
+        let add = |page: &std::rc::Rc<std::cell::RefCell<TriggersPage>>| page.borrow_mut().open_editor(None, &Trigger { name: String::from("Packages"), run: String::from("npm ci"), open: true, ..Default::default() });
+        // A pull adds a trigger meanwhile
+        std::fs::write(root.join(TRIGGERS_FILE), theirs).unwrap();
+        add(&page);
+        crate::ui::settled(&mut h).await;
+        h.pass_time(1.0);
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Save Trigger");
+        crate::ui::settled(&mut h).await;
+        h.get(Role::Button, "Save Anyway");
+        h.get(Role::Dialog, "Add Trigger");
+        assert_eq!(std::fs::read_to_string(root.join(TRIGGERS_FILE)).unwrap(), theirs, "nothing written over it");
+        // Reload asks first, then closes the dialog and reads the file
+        h.click(Role::Button, "Reload");
+        crate::ui::settled(&mut h).await;
+        h.pass_time(1.0);
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Discard My Change");
+        crate::ui::settled(&mut h).await;
+        assert!(page.borrow().editing.is_none(), "the dialog closed");
+        let listed = |page: &std::rc::Rc<std::cell::RefCell<TriggersPage>>| page.borrow().status.clone().and_then(Result::ok).map(|s| s["triggers"].as_array().map_or(0, Vec::len)).unwrap_or(0);
+        assert_eq!(listed(&page), 2, "the file's triggers shown");
+        // Changed again: Save Anyway writes the dialog's trigger over it
+        std::fs::write(root.join(TRIGGERS_FILE), r#"{ "triggers": [] }"#).unwrap();
+        add(&page);
+        crate::ui::settled(&mut h).await;
+        h.pass_time(1.0);
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Save Trigger");
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Save Anyway");
+        crate::ui::settled(&mut h).await;
+        let saved: Triggers = serde_json::from_str(&std::fs::read_to_string(root.join(TRIGGERS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved.triggers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Old", "Theirs", "Packages"]);
+        assert!(page.borrow().editing.is_none(), "the dialog closed once saved");
+    }
+
+    /// A trigger whose save failed lost what was chosen in its dialog: the dialog closed as Save was pressed, and only
+    /// the page said the save failed. It stays open, saying why.
+    #[tokio::test]
+    async fn a_trigger_save_that_fails_keeps_its_dialog_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        // (A teammate's trigger with no moment to run: the services refuse to save the list holding it)
+        std::fs::write(root.join(TRIGGERS_FILE), r#"{ "triggers": [{ "id": "old", "name": "Old", "run": "npm ci" }] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(TriggersPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1400.0)).step();
+        crate::ui::settled(&mut h).await;
+        page.borrow_mut().open_editor(None, &Trigger { name: String::from("Packages"), run: String::from("npm ci"), open: true, ..Default::default() });
+        crate::ui::settled(&mut h).await;
+        h.pass_time(1.0);
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Save Trigger");
+        crate::ui::settled(&mut h).await;
+        let error = page.borrow().editing.as_ref().and_then(|e| e.error.clone());
+        assert!(error.as_deref().is_some_and(|e| e.starts_with("The trigger couldn't be saved")), "{error:?}");
+        assert_eq!(page.borrow().editing.as_ref().map(|e| e.trigger.name.clone()), Some(String::from("Packages")), "what was chosen kept");
+        h.get(Role::Dialog, "Add Trigger");
+    }
+
     /// Read again on every change, run and save, the answers can land in any order: only the last read's is shown
     /// (2026-12-09: an older answer landing last showed the triggers as they were).
     /// Answers keep being shown while reads keep being asked, as a stream of changes asks them (2026-12-09: only the
@@ -578,9 +876,9 @@ mod tests {
             let started = Instant::now();
             while !done(h) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "listed", &|h| h.query(Role::Switch, "Run Packages on this computer").is_some());
         h.get_label("After a pull");
@@ -591,6 +889,48 @@ mod tests {
         until(&mut h, "on here", &|_| taskproxy::shell_view::project_value(&app, ON_KEY).is_some_and(|(_, v)| v == json!(["deps"])));
         h.click(Role::Switch, "Pause every trigger").step();
         until(&mut h, "paused", &|_| taskproxy::shell_view::app_value(&app, PAUSED_KEY) == true);
+    }
+
+    /// In a project not trusted yet, the page says triggers need it trusted, with a Trust Project button, and Run Now
+    /// asks to trust it, running the trigger once trusted (2026-12-12: the page said to run one of its scripts, and
+    /// Run Now only said it wasn't trusted).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_untrusted_project_is_trusted_from_the_page_or_run_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(TRIGGERS_FILE), r#"{ "triggers": [{ "id": "deps", "name": "Packages", "run": "npm ci", "git": ["pull"] }] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let ran = crate::testing::play_pwsh(&app, |_, _| 0);
+        let page = std::rc::Rc::new(std::cell::RefCell::new(TriggersPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 900.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
+            let started = Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                crate::ui::settle(h);
+            }
+            crate::ui::settle(h);
+        };
+        until(&mut h, "listed", &|h| h.query(Role::Button, "Run Packages Now").is_some());
+        h.get_label("Triggers run only in a trusted project.");
+        // From the page's button: asked, and Cancel leaves it untrusted
+        h.click(Role::Button, "Trust Project…");
+        until(&mut h, "asked", &|h| h.query(Role::Button, "Trust Project").is_some());
+        h.click(Role::Button, "Cancel");
+        until(&mut h, "cancelled", &|h| h.query(Role::Button, "Trust Project").is_none());
+        assert!(!taskproxy::shell_view::open_project_trusted(&app));
+        // Run Now: asked, then run once trusted
+        h.click(Role::Button, "Run Packages Now");
+        until(&mut h, "asked by Run Now", &|h| h.query(Role::Button, "Trust Project").is_some());
+        h.click(Role::Button, "Trust Project");
+        until(&mut h, "ran", &|_| ran.lock().unwrap().iter().any(|r| r.script.contains("npm ci")));
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
+        until(&mut h, "the page's note gone", &|h| h.query(Role::Label, "Triggers run only in a trusted project.").is_none());
     }
 
     /// A trigger is added in its dialog from choices: a script picked from the project's .ps1 files (naming it), a
@@ -617,9 +957,9 @@ mod tests {
             let started = Instant::now();
             while !done(h) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
+            crate::ui::settle(h);
         };
         // Clicks again while it hasn't done what it's for: the dialog's lists (scripts, folders, agents) arrive off the
         // window's thread, and one arriving between the frame read and the click moves what's under it (2026-12-09)
@@ -630,8 +970,7 @@ mod tests {
                 if h.query(role, label).is_some() {
                     h.click(role, label);
                 }
-                h.steps(2);
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
         };
         until(&mut h, "read", &|h| h.query(Role::Button, "Add Trigger").is_some());
@@ -662,8 +1001,7 @@ mod tests {
                 break;
             }
             assert!(started.elapsed() < Duration::from_secs(60), "{saved}");
-            h.step();
-            std::thread::sleep(Duration::from_millis(5));
+            crate::ui::settle(&mut h);
         }
         // Deleted from its Edit dialog, asked first, leaving what triggers are for
         until(&mut h, "read again", &|h| h.query(Role::Button, "Edit Build").is_some() && h.query(Role::Dialog, "Edit Trigger").is_none());
@@ -701,9 +1039,9 @@ mod tests {
             let started = Instant::now();
             while !done(h) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
+            crate::ui::settle(h);
         };
         let click_until = |h: &mut Harness<'_>, role: Role, label: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
             let started = Instant::now();
@@ -712,8 +1050,7 @@ mod tests {
                 if h.query(role, label).is_some() {
                     h.click(role, label);
                 }
-                h.steps(2);
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
         };
         until(&mut h, "read", &|h| h.query(Role::Button, "Add Trigger").is_some());

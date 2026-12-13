@@ -142,6 +142,8 @@ pub struct SearchPanel {
     rect: Option<Rect>,
     grab: Option<(fabric_ui::Vec2, bool)>,
     project: Option<String>,
+    /// Search Across Projects was clicked: the text and choices, for Git Across Repos' Search & Replace tab.
+    pub across: Option<(String, Choices)>,
 }
 
 impl SearchPanel {
@@ -154,7 +156,7 @@ impl SearchPanel {
                 _ => None,
             }
         };
-        SearchPanel { app, wake, inbox: Arc::default(), open: false, focus_field: false, text: String::new(), chosen: None, results: None, asked: 0, asked_for: None, changed_at: None, selected: 0, rect, grab: None, project: None }
+        SearchPanel { app, wake, inbox: Arc::default(), open: false, focus_field: false, text: String::new(), chosen: None, results: None, asked: 0, asked_for: None, changed_at: None, selected: 0, rect, grab: None, project: None, across: None }
     }
 
     /// Opens it (or closes it, open), the field focused; with `text` and `scope` (Files' Search: All Files, its
@@ -315,7 +317,8 @@ impl SearchPanel {
             };
         }
         let size = vec2(kept.width().clamp(min_w.min(area.width()), area.width()), kept.height().clamp(min_h.min(area.height()), area.height()));
-        let at = vec2(kept.min.x.clamp(area.min.x, area.max.x - size.x), kept.min.y.clamp(area.min.y, area.max.y - size.y));
+        // (Never `clamp`, which panics when the far bound comes out a hair under the near one)
+        let at = vec2(kept.min.x.min(area.max.x - size.x).max(area.min.x), kept.min.y.min(area.max.y - size.y).max(area.min.y));
         let rect = Rect::from_min_size(at, size);
         // (Kept as it moves: on the frame it's let go the button is already up, so it would be drawn where it was taken
         // from, and kept there)
@@ -409,6 +412,12 @@ impl SearchPanel {
                         ui.text_edit(&mut choices.include, "Files to search (src/**, *.rs)");
                         ui.text_edit(&mut choices.exclude, "Files to leave out");
                     });
+                }
+                // (The same search of files in many saved projects at once, in Git Across Repos)
+                let r = crate::widgets::link(&mut content, "Search Across Projects");
+                content.tooltip(&r, "Search the files of every saved project, a group, or the ones picked, and replace in them, in Git Across Repos.");
+                if r.clicked() {
+                    self.across = Some((self.text.clone(), choices.clone()));
                 }
                 if choices != before {
                     self.keep(choices);

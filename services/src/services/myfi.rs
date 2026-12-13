@@ -122,9 +122,38 @@ pub(crate) fn play(account: Option<MyFiAccount>) {
     }
 }
 
-/// Held by each test that plays MyFi, which is the whole process's: two at once would change it under each other.
-#[cfg(all(test, feature = "test-support"))]
-pub(crate) static PLAY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Held by each test that plays MyFi, or needs it not played, which is the whole process's (`play_turn`).
+#[cfg(test)]
+static PLAY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A test's turn with MyFi, which is the whole process's: no other test plays it while this is held, it isn't played
+/// when the turn begins, and it's left not played when the turn ends (a test that played it left it so for every test
+/// after, which then never reached the sign-in they meant to check). A recording plays it for its whole process.
+#[cfg(test)]
+pub(crate) struct PlayTurn(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for PlayTurn {
+    fn drop(&mut self) {
+        unplay();
+    }
+}
+
+/// Waits for this test's turn with MyFi (`PlayTurn`).
+#[cfg(test)]
+pub(crate) async fn play_turn() -> PlayTurn {
+    let turn = PLAY_TESTS.lock().await;
+    unplay();
+    PlayTurn(turn)
+}
+
+/// MyFi no longer played.
+#[cfg(test)]
+fn unplay() {
+    if let Ok(mut played) = PLAYED.lock() {
+        *played = Played::default();
+    }
+}
 
 /// Approves the played sign-in waiting, signing in to `account`.
 #[cfg(feature = "test-support")]
@@ -324,6 +353,9 @@ impl MyFiApi {
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(15))
+            // (The API never sends its callers elsewhere, and the cookies kept go with every request this client
+            // makes, wherever to: a redirect followed would carry the session to the address it named)
+            .redirect(reqwest::redirect::Policy::none())
             .cookie_provider(cookies.clone())
             .build()
             .map_err(|err| err.to_string())?;
@@ -687,7 +719,7 @@ pub(crate) mod tests {
     #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn a_played_myfi_signs_in_once_approved_without_reaching_the_api() {
-        let _turn = PLAY_TESTS.lock().await;
+        let _turn = play_turn().await;
         play(None);
         assert_eq!(myfi_account().await.unwrap(), None);
         let started = myfi_sign_in_start().await.unwrap();
@@ -723,7 +755,8 @@ pub(crate) mod tests {
         pub body: String,
     }
 
-    /// One answer from the fake API: its status, body, and a Set-Cookie header when it sets one.
+    /// One answer from the fake API: its status (0 to close the connection without one), body, and a Set-Cookie header
+    /// when it sets one.
     pub(crate) struct Answer(u16, String, Option<String>);
 
     impl From<(u16, &str)> for Answer {
@@ -775,6 +808,10 @@ pub(crate) mod tests {
                     headers,
                     body: String::from_utf8(bytes).unwrap(),
                 });
+                // (Status 0: the connection is closed without an answer, as when the API can't be reached)
+                if status == 0 {
+                    continue;
+                }
                 let mut stream = stream;
                 let set_cookie = cookie
                     .map(|cookie| format!("Set-Cookie: {}\r\n", cookie))
@@ -794,6 +831,19 @@ pub(crate) mod tests {
 
     pub(crate) fn body_of(received: &Received) -> Value {
         serde_json::from_str(&received.body).unwrap()
+    }
+
+    /// An answer that sends the app to another address is never followed: the session's cookies would go there.
+    #[tokio::test]
+    async fn a_redirect_is_never_followed_with_the_session() {
+        let (elsewhere, heard_elsewhere) = fake_api(vec![(200, r#"{"id":7,"displayName":"Someone"}"#)]);
+        let moved = format!("moved=1\r\nLocation: {elsewhere}/app/account");
+        let (base, received) = fake_api(vec![Answer::from((302, "", moved.as_str()))]);
+        let api = MyFiApi::signed_in(&base, &[String::from("__Host-myfi-session=token-1")]).unwrap();
+        let answered = api.account().await;
+        assert!(answered.unwrap_err().contains("302"), "the redirect is the answer, and not an account");
+        assert_eq!(received.recv().unwrap().headers["cookie"], "__Host-myfi-session=token-1");
+        assert!(heard_elsewhere.try_recv().is_err(), "nothing was sent to the address it named");
     }
 
     #[tokio::test]
@@ -1107,19 +1157,25 @@ pub(crate) mod tests {
         assert!(!sign_ins.wait(&unreachable_api(), FAST).await.unwrap());
     }
 
+    /// Not reaching the API doesn't end the wait: it keeps asking until it's approved (here, after two asks that got
+    /// no answer).
+    #[tokio::test]
+    async fn waiting_keeps_asking_while_the_api_cannot_be_reached() {
+        let (base, received) = fake_api(vec![Answer::from((0, "")), Answer::from((0, "")), Answer::from(SIGNED_IN)]);
+        let sign_ins = SignIns::default();
+        sign_ins.begin("req".into(), "secret".into(), Duration::from_secs(60)).unwrap();
+        assert!(sign_ins.wait(&MyFiApi::new(&base).unwrap(), FAST).await.unwrap());
+        assert_eq!(received.try_iter().count(), 3, "asked until it was answered");
+    }
+
+    /// A sign-in past its time ends as expired, even while the API can't be reached (it timed a real wait of its own).
     #[tokio::test]
     async fn a_sign_in_expires_even_while_the_api_cannot_be_reached() {
         let sign_ins = SignIns::default();
-        sign_ins
-            .begin("req".into(), "secret".into(), Duration::from_millis(150))
-            .unwrap();
-        let started = Instant::now();
+        sign_ins.begin("req".into(), "secret".into(), Duration::ZERO).unwrap();
         let err = sign_ins.wait(&unreachable_api(), FAST).await.unwrap_err();
         assert!(err.contains("expired"), "{}", err);
-        assert!(
-            started.elapsed() >= Duration::from_millis(150),
-            "it kept asking until it expired"
-        );
+        assert!(!sign_ins.wait(&unreachable_api(), FAST).await.unwrap(), "and is gone");
     }
 
     #[tokio::test]

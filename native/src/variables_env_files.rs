@@ -9,8 +9,9 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// A `.env` file read to import: its path and text, or why not, once it's read.
-type Read = Arc<Mutex<Option<Result<(String, String), String>>>>;
+/// A `.env` file read to import, once it's read: the project it was read from (its path), and the file's path and its
+/// names and values (read off the window's thread), or why not.
+type Read = Arc<Mutex<Option<(String, Result<(String, Vec<(String, String)>), String>)>>>;
 /// The `.env` files found, with the project (its path) they were looked for in, once they're found.
 type Found = Arc<Mutex<Option<(String, Vec<String>)>>>;
 
@@ -22,17 +23,28 @@ pub struct EnvFiles {
     asked_for: Option<String>,
     pub chosen: usize,
     pub into: usize,
-    /// A file read to import: its path and text, or why not.
+    /// A file read to import, with the project it was read from.
     pub read: Read,
     pub comparing: bool,
 }
 
 /// A `.env` file's names and values, in order: `NAME=value`, `export NAME=value`, values quoted with `"` (escapes
-/// read) or `'` (as written), an unquoted value ending at ` #`; blank lines and `#` comments left out.
+/// read) or `'` (as written), a quoted value going on over the lines after it to the one that closes it, an unquoted
+/// value ending at ` #`; blank lines and `#` comments left out. In one pass, however long or odd the file.
 pub fn parse_env(text: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    // The first line from each on holding a `"`, and a `'`: where a value quoted and left open there ends (found
+    // from the end once, so a file of lines each opening a quote isn't read again from each)
+    let mut closing: Vec<[Option<usize>; 2]> = vec![[None, None]; lines.len() + 1];
+    for at in (0..lines.len()).rev() {
+        let after = closing[at + 1];
+        closing[at] = [if lines[at].contains('"') { Some(at) } else { after[0] }, if lines[at].contains('\'') { Some(at) } else { after[1] }];
+    }
     let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at].trim();
+        at += 1;
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -42,7 +54,20 @@ pub fn parse_env(text: &str) -> Vec<(String, String)> {
         if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-') {
             continue;
         }
-        let value = value.trim();
+        let mut value = value.trim().to_string();
+        // (Left open on its line, a quoted value takes the lines after it up to the one closing it, when one does: a
+        // key's lines were read as names, and the value cut at its first line)
+        if let Some(quote) = value.chars().next().filter(|q| *q == '"' || *q == '\'')
+            && !value[1..].contains(quote)
+            && let Some(end) = closing[at][usize::from(quote == '\'')]
+        {
+            for next in &lines[at..=end] {
+                value.push('\n');
+                value.push_str(next);
+            }
+            value.truncate(value.trim_end().len());
+            at = end + 1;
+        }
         let value = if let Some(inner) = value.strip_prefix('"').and_then(|v| v.rfind('"').map(|end| &v[..end])) {
             unescape(inner)
         } else if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.rfind('\'').map(|end| &v[..end])) {
@@ -154,23 +179,27 @@ impl Variables {
     pub(super) fn env_files_ui(&mut self, ui: &mut Ui) {
         let (environments, active) = self.environments();
         let names: Vec<String> = environments.iter().filter_map(|e| e["name"].as_str().map(String::from)).collect();
-        // A file read to import: into the environment chosen
-        if let Some(read) = self.env_files.read.lock().ok().and_then(|mut r| r.take()) {
+        let project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        // A file read to import: into the environment chosen, in the project it was read from (2026-12-10: one opened
+        // while it was read got its names and values)
+        if let Some((read_from, read)) = self.env_files.read.lock().ok().and_then(|mut r| r.take()) {
             match read {
-                Ok((path, text)) => {
+                Ok((path, _)) if read_from != project => {
+                    self.note = Some((format!("{path} wasn't imported, as another project was opened while it was read. Import it again there."), fabric_ui::Variant::Warning));
+                }
+                Ok((path, rows)) => {
                     let into = names.get(self.env_files.into).cloned().unwrap_or_else(|| active.clone());
-                    self.import_env(&path, &text, &into);
+                    self.import_env(&path, rows, &into);
                 }
                 Err(err) => self.note = Some((format!("The file couldn't be read: {err}"), fabric_ui::Variant::Error)),
             }
         }
         // (Asked again for each project opened: the files listed were the first project's, and imported from the one
         // open by their paths)
-        let project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
         if self.env_files.asked_for.as_deref() != Some(project.as_str()) {
             self.env_files.asked_for = Some(project.clone());
             self.env_files.chosen = 0;
-            let (app, files, wake) = (self.app.clone(), self.env_files.files.clone(), self.wake.clone());
+            let (app, files, wake, project) = (self.app.clone(), self.env_files.files.clone(), self.wake.clone(), project.clone());
             crate::ui::spawn_command(app.turns(), false, async move {
                 let found = match taskproxy::commands::Args::new(json!({ "filter": ".env*", "display": "" })) {
                     Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "search_project_files", args).await,
@@ -203,14 +232,15 @@ impl Variables {
                     if crate::widgets::button(ui, "Import", "primary").clicked()
                         && let Some(path) = files.get(self.env_files.chosen).cloned()
                     {
-                        let (app, read, wake) = (self.app.clone(), self.env_files.read.clone(), self.wake.clone());
+                        let (app, read, wake, from) = (self.app.clone(), self.env_files.read.clone(), self.wake.clone(), project.clone());
                         crate::ui::spawn_command(app.turns(), false, async move {
                             let got = match taskproxy::commands::Args::new(json!({ "filePath": path.clone() })) {
                                 Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_file", args).await,
                                 Err(err) => Err(err),
                             };
+                            let rows = got.map(|v| (path, parse_env(v.as_str().unwrap_or_default())));
                             if let Ok(mut read) = read.lock() {
-                                *read = Some(got.map(|v| (path, v.as_str().unwrap_or_default().to_string())));
+                                *read = Some((from, rows));
                             }
                             wake();
                         });
@@ -237,7 +267,7 @@ impl Variables {
     }
 
     fn compare_ui(&mut self, ui: &mut Ui, environments: &[Value], active: &str, names: &[String]) {
-        let Some((_, definitions)) = taskproxy::shell_view::project_variables(&self.app) else { return };
+        let Some((_, definitions)) = self.project_definitions() else { return };
         let rows = compare(&definitions, environments, active, &self.values_now());
         if rows.is_empty() {
             ui.weak("The project has no variables yet.");
@@ -264,19 +294,19 @@ impl Variables {
         }
     }
 
-    /// Reads `text` (the `.env` file `path`) into environment `into`: each name defined as a project variable when
-    /// it isn't (a secret by its name), and its value set there (and now, when `into` is active).
-    pub(super) fn import_env(&mut self, path: &str, text: &str, into: &str) {
-        let rows = parse_env(text);
+    /// Reads `rows` (the `.env` file `path`'s names and values) into environment `into`: each name defined as a
+    /// project variable when it isn't (a secret by its name), and its value set there (and now, when `into` is active).
+    pub(super) fn import_env(&mut self, path: &str, rows: Vec<(String, String)>, into: &str) {
         if rows.is_empty() {
             self.note = Some((format!("{path} has no NAME=value lines."), fabric_ui::Variant::Warning));
             return;
         }
-        let Some((_, definitions)) = taskproxy::shell_view::project_variables(&self.app) else { return };
+        let Some((_, mut definitions)) = self.project_definitions() else { return };
         let (mut environments, active) = self.environments();
-        let mut definitions = definitions.clone();
+        // (By a set of the names defined: looking through the list for each name took minutes for a long file)
+        let mut defined: std::collections::HashSet<String> = definitions.iter().map(|d| key_of(d).to_string()).collect();
         for (key, _) in &rows {
-            if !definitions.iter().any(|d| key_of(d) == key) {
+            if defined.insert(key.clone()) {
                 definitions.push(format!("{key}|{}|", if looks_secret(key) { "secret" } else { "text" }));
             }
         }
@@ -349,6 +379,42 @@ mod tests {
         let rows = vec![(String::from("HOME_DIR"), String::from("C:\\new\\tools")), (String::from("MIXED"), String::from("a\\\"b\nc\\"))];
         assert_eq!(parse_env(&write_env(&rows)), rows);
         assert_eq!(parse_env("RAW=\"C:\\temp\""), vec![(String::from("RAW"), String::from("C:\\temp"))], "an escape it doesn't know is kept");
+    }
+
+    /// A quoted value over several lines (a key's, say) is read whole, and its lines aren't read as names of their own;
+    /// a quote left open with none closing it is read on its own line, as before, leaving the lines after it be.
+    #[test]
+    fn a_quoted_value_over_several_lines_is_read_whole() {
+        let text = "BEFORE=1\nPRIVATE_KEY=\"-----BEGIN KEY-----\nMIIEabc=\nQQ==\n-----END KEY-----\"\nNOTE='one\ntwo' # kept apart\nAFTER=2\n";
+        assert_eq!(parse_env(text), vec![
+            (String::from("BEFORE"), String::from("1")),
+            (String::from("PRIVATE_KEY"), String::from("-----BEGIN KEY-----\nMIIEabc=\nQQ==\n-----END KEY-----")),
+            (String::from("NOTE"), String::from("one\ntwo")),
+            (String::from("AFTER"), String::from("2")),
+        ]);
+        assert_eq!(parse_env("OPEN=\"never closed\nNEXT=3\n"), vec![(String::from("OPEN"), String::from("\"never closed")), (String::from("NEXT"), String::from("3"))]);
+    }
+
+    /// A `.env` file read while another project was opened isn't imported into that one (2026-12-10: its names were
+    /// defined, and its values set, in the project opened meanwhile).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_read_while_another_project_opened_isnt_imported_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        std::fs::create_dir_all(dir.path().join("second")).unwrap();
+        let path = dir.path().join("second").to_string_lossy().replace('\\', "/");
+        let args = taskproxy::commands::Args::new(json!({ "project": { "name": "second", "path": path } })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        let shown = Arc::new(Mutex::new(Variables::new(app.clone(), Arc::new(|| {}))));
+        // (Read from the first project, landing once the second is open)
+        *shown.lock().unwrap().env_files.read.lock().unwrap() = Some((String::from("/elsewhere/first"), Ok((String::from(".env"), vec![(String::from("API_TOKEN"), String::from("t1"))]))));
+        let drawn = shown.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.lock().unwrap().env_files_ui(ui));
+        harness.set_size(fabric_ui::vec2(900.0, 600.0)).step();
+        crate::ui::settled(&mut harness).await;
+        let (_, definitions) = taskproxy::shell_view::project_variables(&app).unwrap();
+        assert!(definitions.is_empty(), "nothing defined in the project open now: {definitions:?}");
+        assert!(shown.lock().unwrap().note.as_ref().is_some_and(|(n, _)| n.contains("another project was opened")));
     }
 
     /// The `.env` files offered are the open project's: they were looked for once, so another project opened since

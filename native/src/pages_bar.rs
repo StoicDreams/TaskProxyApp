@@ -8,7 +8,7 @@
 //! - **Write with AI** rewrites the whole page from what's asked, unsaved, each part that didn't change still going
 //!   back to the file's own.
 
-use super::{Incoming, Pages};
+use super::{Incoming, PageSave, Pages};
 use fabric_ui::Ui;
 use serde_json::json;
 use std::collections::HashMap;
@@ -248,15 +248,8 @@ impl Pages {
             next.segments.extend(added);
         }
         next.segments.retain(|s| !s.trim().is_empty());
-        let text = page_format::write(&next);
-        let saved = text.clone();
-        let (name, file, id, project) = (name.to_string(), l.file.clone(), l.id.clone(), self.project.clone());
-        self.call("save_page_file", json!({ "filePath": file, "contents": text }), move |result| {
-            Some(match result {
-                Ok(_) => Incoming::ImportSaved { id, project, text: saved, name },
-                Err(err) => Incoming::Note(err, "danger"),
-            })
-        });
+        let save = PageSave { text: page_format::write(&next), from: Box::new(l.now.clone()), import: Some(name.to_string()) };
+        self.queue_save(save);
     }
 
     /// Saves or copies the page as `format`.

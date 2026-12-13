@@ -1,5 +1,6 @@
 //! Every dependency of the open project in one list: npm (`package.json`, versions from `package-lock.json`), Cargo
-//! (`Cargo.toml`, versions from `Cargo.lock`), NuGet (`*.csproj`'s `PackageReference`s) and pip
+//! (`Cargo.toml`, versions from `Cargo.lock`), NuGet (`*.csproj`'s `PackageReference`s, and central package
+//! management's `Directory.Packages.props` `PackageVersion`s, whose projects name packages without versions) and pip
 //! (`requirements.txt`), found in the project's folder and its folders (git-ignored ones left out). Each is looked up
 //! in its registry for the newest version that fits its range and the newest overall, and in OSV
 //! (`api.osv.dev`) for notices against the version used, with the version that fixes each. An update runs the package
@@ -33,6 +34,9 @@ pub struct Dependency {
     /// The version used: locked or installed, else the range's own version.
     pub current: String,
     pub dev: bool,
+    /// The .NET frameworks it must support (NuGet's: its project's, or every project's under central package
+    /// management's file), none when not known.
+    pub frameworks: Vec<String>,
 }
 
 /// A version's numbers, a pre-release's left out (and never offered).
@@ -111,7 +115,7 @@ pub fn read_npm(file: &str, text: &str, lock: Option<&str>) -> Vec<Dependency> {
             let range = range.as_str().unwrap_or_default().to_string();
             let locked = lock["packages"][format!("node_modules/{name}")]["version"].as_str().or(lock["dependencies"][name]["version"].as_str());
             let current = locked.map(String::from).or_else(|| version(&range).map(|v| v.to_string())).unwrap_or_default();
-            out.push(Dependency { manager: "npm", file: file.to_string(), name: name.clone(), range, current, dev });
+            out.push(Dependency { manager: "npm", file: file.to_string(), name: name.clone(), range, current, dev, frameworks: Vec::new() });
         }
     }
     out
@@ -142,7 +146,7 @@ pub fn read_cargo(file: &str, text: &str, lock: Option<&str>) -> Vec<Dependency>
                 _ => name.clone(),
             };
             let current = locked.get(&package).cloned().or_else(|| version(&range).map(|v| v.to_string())).unwrap_or_default();
-            out.push(Dependency { manager: "cargo", file: file.to_string(), name: package, range, current, dev });
+            out.push(Dependency { manager: "cargo", file: file.to_string(), name: package, range, current, dev, frameworks: Vec::new() });
         }
     };
     section(doc.get("dependencies"), false);
@@ -158,7 +162,32 @@ pub fn read_nuget(file: &str, text: &str) -> Vec<Dependency> {
         .filter_map(|c| {
             let range = c.get(2).or(c.get(3)).map(|m| m.as_str().to_string())?;
             let current = version(&range).map(|v| v.to_string()).unwrap_or_default();
-            Some(Dependency { manager: "nuget", file: file.to_string(), name: c[1].to_string(), range, current, dev: false })
+            Some(Dependency { manager: "nuget", file: file.to_string(), name: c[1].to_string(), range, current, dev: false, frameworks: Vec::new() })
+        })
+        .collect()
+}
+
+/// The name of central package management's file, where a repository's NuGet versions are set for its projects.
+pub const NUGET_PROPS: &str = "Directory.Packages.props";
+
+/// Central package management's `PackageVersion`s in a `Directory.Packages.props` (its projects' `PackageReference`s
+/// name no version, so they were never listed, 2026-12-11).
+pub fn read_nuget_props(file: &str, text: &str) -> Vec<Dependency> {
+    static ELEMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"<PackageVersion\b[^>]*>"#).expect("an element"));
+    static ATTRIBUTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"\b(Include|Version)="([^"]*)""#).expect("an attribute"));
+    ELEMENT
+        .find_iter(text)
+        .filter_map(|m| {
+            let (mut name, mut range) = (None, None);
+            for c in ATTRIBUTE.captures_iter(m.as_str()) {
+                match &c[1] {
+                    "Include" => name = Some(c[2].to_string()),
+                    _ => range = Some(c[2].to_string()),
+                }
+            }
+            let (name, range) = (name?, range?);
+            let current = version(&range).map(|v| v.to_string()).unwrap_or_default();
+            Some(Dependency { manager: "nuget", file: file.to_string(), name, range, current, dev: false, frameworks: Vec::new() })
         })
         .collect()
 }
@@ -176,7 +205,7 @@ pub fn read_pip(file: &str, text: &str) -> Vec<Dependency> {
                 return None;
             }
             let current = range.strip_prefix("==").and_then(version).map(|v| v.to_string()).unwrap_or_default();
-            Some(Dependency { manager: "pip", file: file.to_string(), name, range, current, dev: false })
+            Some(Dependency { manager: "pip", file: file.to_string(), name, range, current, dev: false, frameworks: Vec::new() })
         })
         .collect()
 }
@@ -187,6 +216,8 @@ const MOST_MANIFEST: u64 = 20 * 1024 * 1024;
 /// Every dependency the project's files name (git-ignored folders, such as `node_modules` and `target`, left out).
 pub fn find(root: &Path) -> Vec<Dependency> {
     let mut out = Vec::new();
+    // (Each .NET project's frameworks, by its folder from the root: what its packages must support)
+    let mut projects: Vec<(String, Vec<String>)> = Vec::new();
     for entry in ignore::WalkBuilder::new(root).build().flatten().take(100_000) {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
@@ -196,11 +227,12 @@ pub fn find(root: &Path) -> Vec<Dependency> {
         let relative = relative.to_string_lossy().replace('\\', "/");
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         // (Only the files it reads, and none too big to be one: a project can hold gigabytes of data and builds)
-        let known = matches!(name.as_str(), "package.json" | "Cargo.toml" | "requirements.txt") || name.ends_with(".csproj");
+        let known = matches!(name.as_str(), "package.json" | "Cargo.toml" | "requirements.txt" | NUGET_PROPS) || name.ends_with(".csproj");
         if !known || entry.metadata().map_or(true, |m| m.len() > MOST_MANIFEST) {
             continue;
         }
-        let read = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.len() <= MOST_MANIFEST).and_then(|_| std::fs::read_to_string(p).ok());
+        // (A lock file beside it that's a link out of the project isn't read)
+        let read = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.len() <= MOST_MANIFEST).and_then(|_| crate::common::read_project_text(root, p).ok());
         let sibling = |n: &str| read(&path.with_file_name(n));
         let Some(text) = read(path) else { continue };
         match name.as_str() {
@@ -211,11 +243,55 @@ pub fn find(root: &Path) -> Vec<Dependency> {
                 out.extend(read_cargo(&relative, &text, lock.as_deref()));
             }
             "requirements.txt" => out.extend(read_pip(&relative, &text)),
-            n if n.ends_with(".csproj") => out.extend(read_nuget(&relative, &text)),
+            NUGET_PROPS => out.extend(read_nuget_props(&relative, &text)),
+            n if n.ends_with(".csproj") => {
+                let frameworks = frameworks::of_project(root, path, &text);
+                let folder = relative.rsplit_once('/').map_or("", |(f, _)| f).to_string();
+                projects.push((folder, frameworks.clone()));
+                out.extend(read_nuget(&relative, &text).into_iter().map(|d| Dependency { frameworks: frameworks.clone(), ..d }));
+            }
             _ => {}
         }
     }
+    // (Central package management sets the versions of every project under its file, so each must be supported)
+    for d in out.iter_mut().filter(|d| d.manager == "nuget" && d.file.rsplit('/').next() == Some(NUGET_PROPS)) {
+        let folder = d.file.rsplit_once('/').map_or("", |(f, _)| f);
+        let mut all: Vec<String> = projects.iter().filter(|(p, _)| folder.is_empty() || p == folder || p.starts_with(&format!("{folder}/"))).flat_map(|(_, f)| f.clone()).collect();
+        all.sort();
+        all.dedup();
+        d.frameworks = all;
+    }
     out
+}
+
+/// Every dependency of the repositories in `scope` of the project at `root` (`test_runner::repos`: `""` its root),
+/// each found in its repository's folder and named from the project's root.
+pub fn find_in(root: &Path, scope: &[String]) -> Vec<Dependency> {
+    use super::test_runner::repos;
+    scope
+        .iter()
+        .flat_map(|repo| find(&repos::folder(root, repo)).into_iter().map(move |d| Dependency { file: repos::path(repo, &d.file), ..d }))
+        .collect()
+}
+
+/// NuGet's registration of a package: each version's dependency groups' frameworks, and whether it's listed.
+async fn nuget_registration(os: &dyn crate::os::Os, name: &str) -> Option<Vec<(String, bool, Vec<String>)>> {
+    let get = |url: String| async move {
+        let answer = os.http_get(HttpGet { url, headers: Vec::new(), most: MOST, https_only: true, timeout: Duration::from_secs(20) }).await.ok().filter(|a| a.is_success())?;
+        serde_json::from_slice::<Value>(&answer.body).ok()
+    };
+    let index = get(format!("https://api.nuget.org/v3/registration5-semver1/{}/index.json", name.to_lowercase())).await?;
+    let mut pages = Vec::new();
+    // (A package with many versions lists its pages by address, newest last: the newest few are enough to choose from)
+    let listed: Vec<&Value> = index["items"].as_array().into_iter().flatten().collect();
+    for page in listed.iter().rev().take(8) {
+        if page["items"].is_array() {
+            pages.push((*page).clone());
+        } else if let Some(url) = page["@id"].as_str().filter(|u| u.starts_with("https://api.nuget.org/")) {
+            pages.push(get(url.to_string()).await?);
+        }
+    }
+    Some(frameworks::registration_versions(&pages))
 }
 
 /// Where a package's versions are listed, and how they're read from it.
@@ -270,6 +346,13 @@ pub fn update_command(d: &Dependency, to: &str) -> Option<String> {
         "npm" => format!("npm install {}{}", a(&format!("{}@{to}", d.name)), if d.dev { " --save-dev" } else { "" }),
         "cargo" if fits("cargo", &d.range, &version(to).unwrap_or(semver::Version::new(0, 0, 0))) => format!("cargo update -p {} --precise {}", a(&d.name), a(to)),
         "cargo" => format!("cargo add {}{}", a(&format!("{}@{to}", d.name)), if d.dev { " --dev" } else { "" }),
+        // (Central package management's version, set in its file: `dotnet add package` needs a project, and the file
+        // is beside none. The name matched as it is, its regular expression's own characters escaped)
+        "nuget" if d.file.rsplit('/').next() == Some(NUGET_PROPS) => {
+            let file = crate::common::powershell_quoted(NUGET_PROPS);
+            let pattern = crate::common::powershell_quoted(&format!(r#"(<PackageVersion\b[^>]*\bInclude="{}"[^>]*\bVersion=")[^"]*"#, regex::escape(&d.name)));
+            format!("(Get-Content -LiteralPath {file} -Raw) -replace {pattern}, {} | Set-Content -LiteralPath {file} -NoNewline", crate::common::powershell_quoted(&format!("${{1}}{to}")))
+        }
         "nuget" => format!("dotnet add package {} --version {}", a(&d.name), a(to)),
         _ => format!("pip install {}", a(&format!("{}=={to}", d.name))),
     })
@@ -282,7 +365,17 @@ async fn look_up(app: &AppCtx, d: Dependency) -> Value {
     let os = crate::os::of(app);
     let (url, headers) = registry(d.manager, &d.name);
     let answer = os.http_get(HttpGet { url, headers, most: MOST, https_only: true, timeout: Duration::from_secs(20) }).await;
-    let versions = answer.ok().filter(|a| a.is_success()).and_then(|a| serde_json::from_slice::<Value>(&a.body).ok()).map(|a| versions_in(d.manager, &a)).unwrap_or_default();
+    let mut versions = answer.ok().filter(|a| a.is_success()).and_then(|a| serde_json::from_slice::<Value>(&a.body).ok()).map(|a| versions_in(d.manager, &a)).unwrap_or_default();
+    // (Only NuGet versions listed and supporting each framework the projects build for are offered: the newest
+    // ASP.NET Core packages support only the newest .NET)
+    if d.manager == "nuget"
+        && let Some(registered) = nuget_registration(os.as_ref(), &d.name).await
+    {
+        versions.retain(|v| {
+            let found = registered.iter().find(|(text, _, _)| version(text).as_ref() == Some(v) && !text.contains('-'));
+            found.is_none_or(|(_, listed, groups)| *listed && frameworks::supports(groups, &d.frameworks))
+        });
+    }
     let current = version(&d.current);
     let newest = versions.iter().max().cloned();
     let in_range = versions.iter().filter(|v| fits(d.manager, &d.range, v)).max().cloned();
@@ -355,7 +448,9 @@ fn informational(v: &Value) -> Option<String> {
 /// Every dependency of the open project, looked up (a few at once).
 pub async fn dependencies_list(app: AppCtx) -> Result<Value, String> {
     let root = super::logs::root(&app)?;
-    let found = crate::app::spawn_blocking(move || find(&root)).await.map_err(|e| e.to_string())?;
+    // (Only the repositories worked in, in a project holding several: those chosen, as Tests has them)
+    let scope = super::test_runner::repos::chosen(&app, &root);
+    let found = crate::app::spawn_blocking(move || find_in(&root, &scope)).await.map_err(|e| e.to_string())?;
     let mut rows = vec![Value::Null; found.len()];
     for (start, chunk) in found.chunks(AT_ONCE).enumerate() {
         let mut looks = tokio::task::JoinSet::new();
@@ -506,17 +601,90 @@ pub fn update_branch(name: &str, to: &str) -> String {
     format!("deps/{}-{}", clean(name), clean(to))
 }
 
-/// What updating runs, in PowerShell from the project's folder: onto a branch of its own first (`branch`), the
-/// update in the folder of the file, then (`test`) the project's tests, the last one's exit code the run's.
-pub fn update_script(folder: &str, command: &str, manager: &str, branch: Option<&str>, test: bool) -> String {
+/// The folder, from the project's, holding the lock file that `file`'s dependencies are locked in: its Cargo
+/// workspace's or npm workspaces' root (the nearest folder above whose `Cargo.toml` has `[workspace]`, or whose
+/// `package.json` names `workspaces`), else its own.
+pub fn lock_folder(root: &Path, file: &str, manager: &str) -> String {
+    let own = file.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let (manifest, marks): (&str, fn(&str) -> bool) = match manager {
+        "cargo" => ("Cargo.toml", |text| text.lines().any(|l| l.trim() == "[workspace]")),
+        "npm" => ("package.json", |text| serde_json::from_str::<Value>(text).is_ok_and(|v| v.get("workspaces").is_some())),
+        _ => return own.to_string(),
+    };
+    let mut folder = Some(own);
+    while let Some(at) = folder {
+        if std::fs::read_to_string(root.join(at).join(manifest)).is_ok_and(|text| marks(&text)) {
+            return at.to_string();
+        }
+        folder = (!at.is_empty()).then(|| at.rsplit_once('/').map_or("", |(up, _)| up));
+    }
+    own.to_string()
+}
+
+/// What updating `d` to `to` runs, as `(folder, command)` steps from the project's folder: its own update, and with it
+/// every file locked in the same lock file naming the same package, so they move together. A crate one member of a
+/// workspace moved alone left another asking for the old one: two versions of rusqlite link SQLite twice, which
+/// Cargo refuses, so the workspace didn't build, 2026-12-11. Crates outside every file's range are set in each
+/// `Cargo.toml` first, then locked once (`cargo add` resolves at once, which fails while another asks for the old
+/// one). None when `d` has no update command.
+pub fn update_steps(root: &Path, all: &[Dependency], d: &Dependency, to: &str) -> Option<Vec<(String, String)>> {
+    let folder_of = |file: &str| file.rsplit_once('/').map_or_else(|| String::from("."), |(f, _)| if f.is_empty() { String::from(".") } else { f.to_string() });
+    let lock = lock_folder(root, &d.file, d.manager);
+    let mut together = vec![d];
+    for other in all {
+        if other.manager == d.manager && other.name == d.name && other.file != d.file && !together.iter().any(|t| t.file == other.file) && lock_folder(root, &other.file, other.manager) == lock {
+            together.push(other);
+        }
+    }
+    if together.len() == 1 {
+        return Some(vec![(folder_of(&d.file), update_command(d, to)?)]);
+    }
+    let target = version(to)?;
+    if d.manager == "cargo" {
+        let precise = format!("cargo update -p {} --precise {}", argument(&d.name), argument(to));
+        if d.name.trim_start().starts_with('-') {
+            return None;
+        }
+        let lock = if lock.is_empty() { String::from(".") } else { lock };
+        let mut steps: Vec<(String, String)> = together.iter().filter(|t| !fits("cargo", &t.range, &target)).map(|t| (folder_of(&t.file), cargo_requirement(&t.name, to))).collect();
+        steps.push((lock, precise));
+        return Some(steps);
+    }
+    together.iter().map(|t| update_command(t, to).map(|c| (folder_of(&t.file), c))).collect()
+}
+
+/// The PowerShell setting crate `name`'s version requirement to `to` in the `Cargo.toml` here, wherever it names it
+/// (`name = "1.0"`, `name = { version = "1.0", ... }`), without locking it.
+fn cargo_requirement(name: &str, to: &str) -> String {
+    let file = crate::common::powershell_quoted("Cargo.toml");
+    let pattern = crate::common::powershell_quoted(&format!(r#"(?m)^(\s*{}\s*=\s*(?:\{{[^}}\r\n]*?\bversion\s*=\s*)?")[^"]*""#, regex::escape(name)));
+    format!("(Get-Content -LiteralPath {file} -Raw) -replace {pattern}, {} | Set-Content -LiteralPath {file} -NoNewline", crate::common::powershell_quoted(&format!("${{1}}{to}\"")))
+}
+
+/// What updating runs, in PowerShell from the project's folder: onto a branch of its own first (`branch`), each step's
+/// command in its folder (stopping at one that fails), then (`test`) the project's tests in the last step's folder,
+/// the last command's exit code the run's.
+pub fn update_script(steps: &[(String, String)], manager: &str, branch: Option<&str>, test: bool) -> String {
     let q = crate::common::powershell_quoted;
     let mut lines = Vec::new();
     if let Some(branch) = branch {
-        lines.push(format!("git -C {} switch -c {}", q(folder), q(branch)));
+        lines.push(format!("git -C {} switch -c {}", q(steps.first().map_or(".", |(f, _)| f.as_str())), q(branch)));
         lines.push(String::from("if ($LASTEXITCODE) { exit $LASTEXITCODE }"));
     }
-    lines.push(format!("Set-Location -LiteralPath {}", q(folder)));
-    lines.push(command.to_string());
+    // (From the project's folder each time: steps' folders are from it)
+    let home = String::from("$home_folder = (Get-Location).ProviderPath");
+    if steps.len() > 1 {
+        lines.push(home);
+    }
+    for (i, (folder, command)) in steps.iter().enumerate() {
+        if i > 0 {
+            lines.push(String::from("if ($LASTEXITCODE) { exit $LASTEXITCODE }"));
+            lines.push(format!("Set-Location -LiteralPath (Join-Path $home_folder {})", q(folder)));
+        } else {
+            lines.push(format!("Set-Location -LiteralPath {}", q(folder)));
+        }
+        lines.push(command.clone());
+    }
     if test {
         lines.push(String::from("if ($LASTEXITCODE) { exit $LASTEXITCODE }"));
         lines.push(String::from("Write-Host 'Running the tests after the update…'"));
@@ -537,19 +705,24 @@ pub async fn dependency_update(app: AppCtx, file: String, name: String, to: Stri
     }
     let root = super::logs::root(&app)?;
     let wanted = (file.replace('\\', "/"), name.clone());
-    let dependency = crate::app::spawn_blocking(move || find(&root).into_iter().find(|d| (d.file.clone(), d.name.clone()) == wanted))
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("{file} names no dependency {name}."))?;
-    let command = update_command(&dependency, &to).ok_or_else(|| format!("{name} isn't a package's name: it would be read as an option."))?;
+    crate::common::safe_relative_path(&file).map_err(|_| format!("{file} isn't a path inside the project."))?;
+    let (version_to, named) = (to.clone(), name.clone());
+    let (dependency, steps) = crate::app::spawn_blocking(move || {
+        let all = find(&root);
+        let dependency = all.iter().find(|d| (d.file.clone(), d.name.clone()) == wanted).cloned()?;
+        let steps = update_steps(&root, &all, &dependency, &version_to);
+        Some((dependency, steps))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("{file} names no dependency {named}."))?;
+    let steps = steps.ok_or_else(|| format!("{name} isn't a package's name: it would be read as an option."))?;
     super::page_scripts::require_confirmed_in(&app, &[None], confirmed).await?;
-    let folder = crate::common::safe_relative_path(&file).map_err(|_| format!("{file} isn't a path inside the project."))?;
-    let folder = folder.parent().map(|p| p.to_string_lossy().replace('\\', "/")).filter(|p| !p.is_empty()).unwrap_or_else(|| String::from("."));
     let target = super::runs::run_target(app.state(), app.state(), None)?;
     super::runs::require_trusted(&app, &target)?;
     let terminal = format!("Update: {}", dependency.name);
     let branch_name = branch.then(|| update_branch(&dependency.name, &to));
-    let script = update_script(&folder, &command, dependency.manager, branch_name.as_deref(), test);
+    let script = update_script(&steps, dependency.manager, branch_name.as_deref(), test);
     // (On a branch of its own: the commit message drafted for the Git Controller)
     if branch_name.is_some() {
         let from = if dependency.current.is_empty() { String::new() } else { format!(" from {}", dependency.current) };
@@ -558,6 +731,8 @@ pub async fn dependency_update(app: AppCtx, file: String, name: String, to: Stri
     super::runs::run_script(app.clone(), app.state(), app.state(), app.state(), terminal.clone(), script, Vec::new(), false, None, None, None, Some(true), Some(false), None).await?;
     Ok(terminal)
 }
+
+pub mod frameworks;
 
 #[cfg(test)]
 mod tests;

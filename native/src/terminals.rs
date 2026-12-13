@@ -34,6 +34,8 @@ pub struct Run {
     pub is_page_script: bool,
     pub is_live: bool,
     pub interactive: bool,
+    /// What ran it: "PowerShell" or "Proxy Terminal" (empty until it started)
+    pub shell: String,
     pub run: u64,
     pub cleared: u64,
     /// The script it ran (a page script's with its values masked).
@@ -56,6 +58,7 @@ impl Run {
             is_page_script: value["isPageScript"].as_bool().unwrap_or(false),
             is_live: value["isLive"].as_bool().unwrap_or(false),
             interactive: value["interactive"].as_bool().unwrap_or(false),
+            shell: text("shell"),
             run: value["run"].as_u64().unwrap_or(0),
             cleared: value["cleared"].as_u64().unwrap_or(0),
             script: text("script"),
@@ -82,12 +85,16 @@ impl Run {
         }
     }
 
-    /// Its state and how long it ran, as Terminals says it: `Running 00:00:01.234`.
+    /// Its state, how long it ran and what ran it, as Terminals says it: `Running 00:00:01.234 in Proxy Terminal`.
     pub fn status(&self, now_ms: u64) -> String {
         let end = if self.running { now_ms } else { self.ended_at.unwrap_or(now_ms) };
-        format!("{} {}", self.state(), elapsed(end.saturating_sub(self.started_at)))
+        let ran = format!("{} {}", self.state(), elapsed(end.saturating_sub(self.started_at)));
+        if self.shell.is_empty() { ran } else { format!("{ran} in {}", self.shell) }
     }
 }
+
+/// How often a running script's time is drawn again, in seconds.
+const TIMER_STEP: f64 = 0.1;
 
 /// A duration as hours, minutes, seconds and milliseconds, as in 00:23:45.473.
 pub fn elapsed(ms: u64) -> String {
@@ -439,16 +446,24 @@ enum Incoming {
         key: Key,
         text: Result<String, String>,
     },
-    /// The runner's script saved to its file: the text that was saved, and the services' note.
+    /// The runner's script saved to its file: the text that was saved, the services' note (None when it was saved to
+    /// run), and the file's hash now.
     RunnerSaved {
         key: Key,
         text: String,
-        note: String,
+        note: Option<String>,
+        hash: String,
+    },
+    /// The runner's script couldn't be saved to its file, or was refused as the file changed since it was read
+    /// (`save_conflict`).
+    RunnerSaveFailed {
+        key: Key,
+        err: String,
     },
     /// What a runner button did.
     Note(String, fabric_ui::Variant),
-    /// A script saved as a new file: its path.
-    SavedAs(String),
+    /// A script saved as a new file: its path, and its hash.
+    SavedAs(String, String),
     Failed(String),
     /// Whether PowerShell is installed, as the services found it (`get_powershell_status`).
     PowerShell(Result<Value, String>),
@@ -479,8 +494,11 @@ pub fn switch_on(app: &AppCtx, key: &str) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunRequest {
     pub run: Value,
-    /// The saved script's path and text, saved before it runs, since what runs is its file.
-    pub save: Option<(String, String)>,
+    /// The saved script (by its terminal), its text and the hash of its file as read (`base`): saved before it runs,
+    /// since what runs is its file.
+    pub save: Option<(Key, String, String)>,
+    /// The other computer it runs on, from its own copy of the file (`run`'s `terminalId` and `args`); None for this one.
+    pub on: Option<crate::run_on::Match>,
 }
 
 /// A terminal's screen: its emulator, the run it shows, and the last batch of output it read.
@@ -489,8 +507,30 @@ struct Screen {
     run: u64,
     cleared: u64,
     seq: u64,
-    /// Waiting for the output kept so far, which the batches arriving meanwhile are part of.
+    /// Waiting for the output kept so far.
     loading: bool,
+    /// The batches that arrived meanwhile (run, seq, data): those after what the output read has are shown once it
+    /// comes (2026-12-10: all were dropped, so a batch printed after the read and before its answer was never shown
+    /// until the program printed again). At most `HELD_MOST` bytes: past that, the output is read again.
+    held: Vec<(u64, u64, String)>,
+    held_bytes: usize,
+    held_over: bool,
+}
+
+/// The most output held for a screen while its kept output is read.
+const HELD_MOST: usize = 4 * 1024 * 1024;
+
+impl Screen {
+    fn new(cols: usize, rows: usize, run: u64, cleared: u64) -> Screen {
+        Screen { emulator: Emulator::new(cols, rows), run, cleared, seq: 0, loading: true, held: Vec::new(), held_bytes: 0, held_over: false }
+    }
+
+    /// Lets go of the batches held while the output was read.
+    fn drop_held(&mut self) {
+        self.held.clear();
+        self.held_bytes = 0;
+        self.held_over = false;
+    }
 }
 
 pub struct Terminals {
@@ -511,6 +551,10 @@ pub struct Terminals {
     pub shown: Shown,
     pub single: bool,
     pub runner: Runner,
+    /// The runner's saves of its script's file, one at a time against the file as read: one refused as the file
+    /// changed meanwhile (a pull, an editor) is kept, with Reload and Save Anyway by Save (2026-12-10: saved without
+    /// it, the script wrote over the file as changed).
+    runner_saves: crate::save_conflict::Saves<String>,
     /// A terminal waiting to be shown until the script's unsaved changes are kept or discarded.
     pub asking: Option<Option<Key>>,
     /// Kill All asking first.
@@ -525,7 +569,7 @@ pub struct Terminals {
     kept_read: bool,
     /// A terminal to show once its run is heard of, as one just started: its project (any, when none was open) and
     /// terminal.
-    pending_select: Option<(Option<String>, String)>,
+    pub(crate) pending_select: Option<(Option<String>, String)>,
     /// Commands sent and not answered yet.
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// PowerShell as the services found it (`{installed, instructions, canAutoInstall}`), or why they couldn't tell;
@@ -534,6 +578,8 @@ pub struct Terminals {
     /// Installing PowerShell, and what it last said.
     pub installing: bool,
     pub install_note: Option<(String, &'static str)>,
+    /// The note that scripts run with Proxy Terminal without PowerShell, closed for this session
+    pub proxy_note_closed: bool,
     /// A run waiting for the project to be trusted to run its scripts.
     pub ask_trust: Option<RunRequest>,
     /// A run waiting for the protected environment's question.
@@ -625,6 +671,7 @@ impl Terminals {
             shown: SHOWN_AT_FIRST,
             single: false,
             runner: Runner::default(),
+            runner_saves: crate::save_conflict::Saves::default(),
             asking: None,
             confirm_kill: false,
             problem: None,
@@ -636,6 +683,7 @@ impl Terminals {
             powershell: None,
             installing: false,
             install_note: None,
+            proxy_note_closed: false,
             ask_trust: None,
             confirm: crate::protect::Confirm::default(),
             ai: terminals_ai::AiState::default(),
@@ -771,16 +819,7 @@ impl Terminals {
             .get(&key)
             .map(|screen| (screen.emulator.cols, screen.emulator.rows))
             .unwrap_or(START_SIZE);
-        self.screens.insert(
-            key.clone(),
-            Screen {
-                emulator: Emulator::new(cols, rows),
-                run: run.0,
-                cleared: run.1,
-                seq: 0,
-                loading: true,
-            },
-        );
+        self.screens.insert(key.clone(), Screen::new(cols, rows, run.0, run.1));
         self.load_output(&key);
     }
 
@@ -846,6 +885,7 @@ impl Terminals {
                             screen.emulator =
                                 Emulator::new(screen.emulator.cols, screen.emulator.rows);
                             (screen.run, screen.cleared, screen.seq) = (run.run, run.cleared, 0);
+                            screen.drop_held();
                         }
                         let show =
                             self.pending_select.as_ref().is_some_and(|(project, id)| *id == key.1 && project.as_ref().is_none_or(|p| *p == key.0)) && run.running;
@@ -884,7 +924,17 @@ impl Terminals {
                 let Some(screen) = self.screens.get_mut(&key) else {
                     return;
                 };
-                if run != screen.run || screen.loading || seq <= screen.seq {
+                if run != screen.run || seq <= screen.seq {
+                    return;
+                }
+                // (Held while the output kept so far is read: shown after it, unless it already has it)
+                if screen.loading {
+                    if screen.held_bytes + data.len() <= HELD_MOST {
+                        screen.held_bytes += data.len();
+                        screen.held.push((run, seq, data));
+                    } else {
+                        screen.held_over = true;
+                    }
                     return;
                 }
                 // A batch missed, as when the window was busy: read what is kept again.
@@ -896,12 +946,7 @@ impl Terminals {
                 screen.seq = seq;
                 let replies = screen.emulator.feed(&data);
                 if interactive {
-                    for reply in replies {
-                        self.quiet(
-                            "write_terminal_input",
-                            json!({ "terminalId": key.1, "projectId": key.0, "data": reply }),
-                        );
-                    }
+                    self.answer(&key, replies);
                 }
             }
             Incoming::Output { key, output } => {
@@ -927,6 +972,32 @@ impl Terminals {
                         .emulator
                         .feed(output["data"].as_str().unwrap_or_default());
                 }
+                // The batches held meanwhile that came after what was read, in order; a gap among them, or more
+                // than could be held, reads the output again
+                let (mut held, over) = (std::mem::take(&mut screen.held), screen.held_over);
+                screen.drop_held();
+                held.retain(|(run, seq, _)| *run == screen.run && *seq > screen.seq);
+                held.sort_by_key(|(_, seq, _)| *seq);
+                held.dedup_by_key(|(_, seq, _)| *seq);
+                let mut replies = Vec::new();
+                let mut again = over;
+                for (_, seq, data) in held {
+                    if screen.seq > 0 && seq != screen.seq + 1 {
+                        again = true;
+                        break;
+                    }
+                    screen.seq = seq;
+                    replies.extend(screen.emulator.feed(&data));
+                }
+                if again {
+                    screen.loading = true;
+                    self.load_output(&key);
+                    return;
+                }
+                let interactive = self.runs.iter().any(|known| known.key() == key && known.running && known.interactive);
+                if interactive {
+                    self.answer(&key, replies);
+                }
             }
             Incoming::Scripts(scripts) => self.scripts = scripts,
             Incoming::RemoteStarted(run) => {
@@ -937,6 +1008,7 @@ impl Terminals {
                 if self.runner.key.as_ref() == Some(&key) {
                     match text {
                         Ok(text) => {
+                            self.runner_saves.read(&taskproxy::services::whole_files::hash_of(text.as_bytes()));
                             self.runner.text = text.clone();
                             self.runner.saved = Some(text);
                         }
@@ -950,17 +1022,34 @@ impl Terminals {
                     }
                 }
             }
-            Incoming::RunnerSaved { key, text, note } => {
+            Incoming::RunnerSaved { key, text, note, hash } => {
                 if self.runner.key.as_ref() == Some(&key) {
                     self.runner.saved = Some(text);
+                    if let crate::save_conflict::Answered::Saved(Some((next, base, force))) = self.runner_saves.answered(Ok(hash)) {
+                        self.send_runner_save(key, next, base, force);
+                    }
                 }
-                self.runner.note = Some((note, fabric_ui::Variant::Success));
+                if let Some(note) = note {
+                    self.runner.note = Some((note, fabric_ui::Variant::Success));
+                }
+            }
+            Incoming::RunnerSaveFailed { key, err } => {
+                if self.runner.key.as_ref() != Some(&key) {
+                    self.runner.note = Some((err, fabric_ui::Variant::Error));
+                } else if let crate::save_conflict::Answered::Failed(err) = self.runner_saves.answered(Err(err)) {
+                    self.runner.note = Some((err, fabric_ui::Variant::Error));
+                } else {
+                    // (Refused as the file changed: said by its alert, with Reload and Save Anyway)
+                    self.runner.note = None;
+                }
             }
             Incoming::Note(note, variant) => self.runner.note = Some((note, variant)),
-            Incoming::SavedAs(path) => {
+            Incoming::SavedAs(path, hash) => {
                 if let Some(key) = self.runner.key.as_mut() {
                     key.1 = path.clone();
                 }
+                self.runner_saves.reset();
+                self.runner_saves.read(&hash);
                 self.runner.saved = Some(self.runner.text.clone());
                 self.runner.note = Some((format!("Saved {path}."), fabric_ui::Variant::Success));
                 self.refresh_scripts();
@@ -982,6 +1071,13 @@ impl Terminals {
             Incoming::AiModels(result) => self.ai_models_read(result),
             Incoming::Written { id, result } => self.written(id, result),
             Incoming::AiTrusted(asked) => self.write_with_ai(&asked),
+        }
+    }
+
+    /// Sends a terminal's program the answers to what its live output asked.
+    fn answer(&self, key: &Key, replies: Vec<String>) {
+        for reply in replies {
+            self.quiet("write_terminal_input", json!({ "terminalId": key.1, "projectId": key.0, "data": reply }));
         }
     }
 
@@ -1068,6 +1164,7 @@ impl Terminals {
         let values = self.runner.values.clone();
         let full_path = self.runner.full_path;
         self.runner = Runner { key: key.clone(), values, full_path, ..Runner::default() };
+        self.runner_saves.reset();
         let Some(key) = key else {
             self.selected = None;
             return;
@@ -1111,7 +1208,7 @@ impl Terminals {
     }
 
     /// What running the runner's script sends: its terminal, text and arguments, in a separate window or the queue
-    /// as the app's settings say, with a saved script's file to save first.
+    /// as the app's settings say.
     pub fn run_request(&self) -> RunRequest {
         let text = self.runner.text.clone();
         let id = self.runner.key.as_ref().map(|k| k.1.clone()).unwrap_or_default();
@@ -1121,7 +1218,8 @@ impl Terminals {
             "inSeparateWindow": self.setting("app-script-separate-window"), "queue": self.setting("app-script-queue"),
             "cols": cols, "rows": rows,
         });
-        RunRequest { run, save: self.runner.is_file().then_some((id, text)) }
+        // (What's saved first, if anything, is added by `run_runner`)
+        RunRequest { run, save: None, on: None }
     }
 
     /// Runs the runner's script: a saved script is saved first, since what runs is its file.
@@ -1142,26 +1240,61 @@ impl Terminals {
                 return;
             }
             self.runner.note = None;
-            let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
             let path = self.runner.key.as_ref().map(|k| k.1.clone()).unwrap_or_default();
-            let args = self.runner_args();
-            taskproxy::app::spawn(async move {
-                let item = match crate::run_on::run_script(&app, &target, &path, args).await {
-                    Ok(run) => Incoming::RemoteStarted(run),
-                    Err(err) => Incoming::Note(err, fabric_ui::Variant::Warning),
-                };
-                if let Ok(mut inbox) = inbox.lock() {
-                    inbox.push(item);
-                }
-                wake();
-            });
+            self.start_there(RunRequest { run: json!({ "terminalId": path, "args": self.runner_args() }), save: None, on: Some(target) });
             return;
         }
-        if request.save.is_some() {
-            self.runner.saved = Some(text);
+        let mut request = request;
+        // A saved script changed here is saved first, against its file as read (unchanged, its file runs as it is)
+        if self.runner.is_file() && self.runner.changed() {
+            let Some(key) = self.runner.key.clone() else { return };
+            match self.runner_saves.save(text) {
+                Some((text, base, _)) => request.save = Some((key, text, base)),
+                None => {
+                    self.runner.note = Some((String::from("The script is still saving: run it once it's saved."), fabric_ui::Variant::Info));
+                    return;
+                }
+            }
         }
         self.runner.note = None;
         self.start_run(request, None);
+    }
+
+    /// Starts `request` on the other computer it names, from that computer's own copy of the file. That computer
+    /// refuses one in a protected environment of its own until it's confirmed, so it's asked here, naming the
+    /// environment and the computer, and sent again confirmed after Yes (2026-12-10: refused there, it could never be
+    /// confirmed).
+    fn start_there(&self, request: RunRequest) {
+        let Some(target) = request.on.clone() else { return };
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let path = request.run["terminalId"].as_str().unwrap_or_default().to_string();
+        let args: Vec<String> = request.run["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+        let confirmed = request.run["confirmed"] == true;
+        taskproxy::app::spawn(async move {
+            let item = match crate::run_on::run_script(&app, &target, &path, args, confirmed).await {
+                Ok(run) => Incoming::RemoteStarted(run),
+                Err(err) => match crate::run_on::refused_there(&err, &target).filter(|_| !confirmed) {
+                    Some(env) => Incoming::Protected(request, env),
+                    None => Incoming::Note(err, fabric_ui::Variant::Warning),
+                },
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(item);
+            }
+            wake();
+        });
+    }
+
+    /// The protected environment's question while a run waits for it; Yes sends it again confirmed, where it was to run.
+    fn confirm_ui(&mut self, ui: &mut Ui) {
+        if let Some(mut request) = self.confirm.ui(ui, "run this script") {
+            request.run["confirmed"] = Value::Bool(true);
+            if request.on.is_some() {
+                self.start_there(request);
+            } else {
+                self.start_run(request, None);
+            }
+        }
     }
 
     /// Starts `request`, trusting the project at the path `trusted` first, when given. A run the
@@ -1177,14 +1310,29 @@ impl Terminals {
             };
             let separate = request.run["inSeparateWindow"].as_bool().unwrap_or(false);
             let asked_trust = trusted.is_some();
+            let mut request = request;
+            // The script's file saved first (against the file as read): saved or not, the runner hears it
+            if let Some((key, text, base)) = request.save.take() {
+                let saved = ask("save_project_file", json!({ "filePath": key.1, "contents": text, "base": base })).await;
+                let heard = match saved {
+                    Ok(answer) => Incoming::RunnerSaved { key, text, note: None, hash: answer["hash"].as_str().unwrap_or_default().to_string() },
+                    Err(err) => Incoming::RunnerSaveFailed { key, err },
+                };
+                let failed = matches!(heard, Incoming::RunnerSaveFailed { .. });
+                if let Ok(mut inbox) = inbox.lock() {
+                    inbox.push(heard);
+                }
+                if failed {
+                    in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    wake();
+                    return;
+                }
+            }
             let said = async {
                 // (Added by the services to the trusted projects as they are then: the list as this screen saw it
                 // dropped a project trusted meanwhile, 2026-12-09)
                 if let Some(path) = trusted {
                     ask("trust_project", json!({ "path": path, "screen": "native-terminals" })).await?;
-                }
-                if let Some((path, text)) = &request.save {
-                    ask("save_project_file", json!({ "filePath": path, "contents": text })).await?;
                 }
                 let started = ask("run_script", request.run.clone()).await?;
                 Ok::<_, String>(if started["result"].as_str() == Some("Queued") {
@@ -1226,16 +1374,40 @@ impl Terminals {
             return;
         }
         let Some(key) = self.runner.key.clone() else { return };
-        let text = self.runner.text.clone();
         // (Saved only once the save answers: set before, a save that failed left the edits looking saved, and choosing
         // another script dropped them without asking, 2026-12-09)
+        if let Some((text, base, force)) = self.runner_saves.save(self.runner.text.clone()) {
+            self.send_runner_save(key, text, base, force);
+        }
+    }
+
+    /// Sends a save of the runner's script's file against the file as read (`base`), or over it (`force`).
+    fn send_runner_save(&self, key: Key, text: String, base: String, force: bool) {
         let path = key.1.clone();
-        self.call("save_project_file", json!({ "filePath": path, "contents": text }), move |result| {
+        self.call("save_project_file", json!({ "filePath": path, "contents": text, "base": base, "force": force }), move |result| {
             Some(match result {
-                Ok(note) => Incoming::RunnerSaved { key, text, note: note.as_str().unwrap_or("Saved.").to_string() },
-                Err(err) => Incoming::Note(err, fabric_ui::Variant::Error),
+                Ok(answer) => {
+                    let note = answer["note"].as_str().unwrap_or("Saved.").to_string();
+                    Incoming::RunnerSaved { key, text, note: Some(note), hash: answer["hash"].as_str().unwrap_or_default().to_string() }
+                }
+                Err(err) => Incoming::RunnerSaveFailed { key, err },
             })
         });
+    }
+
+    /// The alert of a save refused as the script's file changed since it was read, by Save: Reload (asked first: the
+    /// changes here are lost) reads the file again; Save Anyway writes the script as it is now over it.
+    fn runner_conflict_ui(&mut self, ui: &mut Ui) {
+        let Some(key) = self.runner.key.clone() else { return };
+        match self.runner_saves.ui(ui, &key.1) {
+            Some(crate::save_conflict::Choice::Reload) => self.load_runner(Some(key)),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some((text, base, force)) = self.runner_saves.save_anyway_with(self.runner.text.clone()) {
+                    self.send_runner_save(key, text, base, force);
+                }
+            }
+            None => {}
+        }
     }
 
     /// Saves the runner's script as `.taskproxy/scripts/{name}.ps1`, unless one is there by that name.
@@ -1252,9 +1424,11 @@ impl Terminals {
         }
         self.runner.save_as = None;
         let saved = path.clone();
-        self.call("save_project_file", json!({ "filePath": path, "contents": self.runner.text }), move |result| {
+        // (A new file: never over one made meanwhile)
+        let args = json!({ "filePath": path, "contents": self.runner.text, "base": taskproxy::services::whole_files::NO_FILE });
+        self.call("save_project_file", args, move |result| {
             Some(match result {
-                Ok(_) => Incoming::SavedAs(saved),
+                Ok(answer) => Incoming::SavedAs(saved, answer["hash"].as_str().unwrap_or_default().to_string()),
                 Err(err) => Incoming::Note(err, fabric_ui::Variant::Error),
             })
         });
@@ -1281,12 +1455,11 @@ impl Terminals {
         self.take_incoming();
         let open = self.open_id();
         self.header_ui(ui);
-        // PowerShell isn't there: how to install it, in place of the scripts (as the web one says)
+        // PowerShell isn't there: scripts run with Proxy Terminal, and how to install PowerShell for the rest
         if let Some(status) = self.powershell.clone() {
             let installed = status.as_ref().is_ok_and(|s| s["installed"].as_bool().unwrap_or(false));
-            if !installed {
+            if !installed && !self.proxy_note_closed {
                 self.install_ui(ui, status.ok());
-                return;
             }
         }
         if let Some(problem) = self.problem.clone()
@@ -1306,10 +1479,7 @@ impl Terminals {
         }
         self.discard_ui(ui, &list);
         self.trust_ui(ui);
-        if let Some(mut request) = self.confirm.ui(ui, "run this script") {
-            request.run["confirmed"] = Value::Bool(true);
-            self.start_run(request, None);
-        }
+        self.confirm_ui(ui);
         self.script_row_ui(ui, &list, &open);
         let screen = std::cell::RefCell::new(self);
         let options = fabric_ui::widgets::SplitOptions::horizontal("Script and terminal", 320.0).min(SPLIT_MIN, SPLIT_MIN);
@@ -1407,21 +1577,16 @@ impl Terminals {
         }
     }
 
-    /// PowerShell Not Found: how to install it (the services' instructions), and Install PowerShell where it can be
-    /// installed from here.
+    /// Without PowerShell: that scripts run with Proxy Terminal (closed for the session), how to install PowerShell
+    /// (the services' instructions), and Install PowerShell where it can be installed from here.
     fn install_ui(&mut self, ui: &mut Ui, status: Option<Value>) {
-        let warning = crate::widgets::color(ui, "warning").unwrap_or(ui.theme().accent);
-        ui.add_space(PADDING * 2.0);
-        let side = ui.theme().text_size * 3.0;
-        let w = ui.available_width();
-        let at = ui.allocate(fabric_ui::vec2(w, side));
-        crate::icons::paint(ui, "triangle_exclamation|fill", fabric_ui::Rect::from_min_size(fabric_ui::vec2(at.center().x - side / 2.0, at.min.y), fabric_ui::vec2(side, side)), warning);
-        ui.add_space(PADDING * 2.0);
-        ui.heading("PowerShell Not Found");
-        let Some(status) = status else {
-            ui.wrapped_label("Task Proxy couldn't tell whether PowerShell is installed, which it runs scripts with.");
+        ui.add_space(PADDING);
+        let said = "PowerShell isn't installed, so scripts run with Proxy Terminal, built into Task Proxy: it runs the PowerShell it can translate and says what it can't. Install PowerShell to run the rest.";
+        if crate::widgets::alert(ui, said, "info", true) {
+            self.proxy_note_closed = true;
             return;
-        };
+        }
+        let Some(status) = status else { return };
         if let Some(text) = status["instructions"].as_str() {
             // (By the app's one markdown renderer: its install commands as code blocks with Copy)
             let reading = crate::webui_md::Reading { joined: true, ..crate::webui_md::Reading::WEB };
@@ -1713,6 +1878,9 @@ impl Terminals {
         {
             self.runner.note = None;
         }
+        if editable {
+            self.runner_conflict_ui(ui);
+        }
         if editable && !params.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 for param in params.iter() {
@@ -1778,7 +1946,7 @@ impl Terminals {
             self.call("copy_text", json!({ "text": code }), |result| result.err().map(Incoming::Failed));
         }
         let tokens = self.highlights.tokens("command.ps1", code);
-        crate::code_block::lines(ui, code, tokens, true);
+        crate::code_block::lines(ui, code, tokens);
     }
 
     /// The terminal: "Terminal:" and its run's state, Stop, Select All and Clear Output at the right, then its
@@ -1799,6 +1967,10 @@ impl Terminals {
                 let c = crate::widgets::color(ui, theme).unwrap_or(ui.theme().text);
                 let shown = fabric_ui::widgets::mix(c, ui.theme().text, 0.6);
                 ui.colored_label(shown, &run.status(now_ms));
+                // (A running script's time counts on while nothing else draws: no output, no pointer, 2026-12-10)
+                if run.running {
+                    ui.ctx().request_repaint_after(TIMER_STEP);
+                }
             }
             // (The buttons at the right, after the space the state takes)
             let left = ui.available_width() - buttons_w - 1.0;
@@ -1968,12 +2140,26 @@ fn with(base: &Value, more: Value) -> Value {
 /// Where a bracketed paste ends, as the program reads it.
 const PASTE_END: &str = "\x1b[201~";
 
-/// A paste with every bracket end marker left out, including one that leaving another out puts together.
-fn without_paste_end(mut text: String) -> String {
-    while text.contains(PASTE_END) {
-        text = text.replace(PASTE_END, "");
+/// A paste with every bracket end marker left out, including one that leaving another out puts together: in one
+/// pass, each marker taken off as it's completed (2026-12-10: replaced again until none was left, markers nested in
+/// each other took a pass each, so a pasted page of them held the window for minutes).
+fn without_paste_end(text: String) -> String {
+    #[cfg(test)]
+    PASTE_PASSES.with(|n| n.set(n.get() + 1));
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(c);
+        if out.ends_with(PASTE_END) {
+            out.truncate(out.len() - PASTE_END.len());
+        }
     }
-    text
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many passes over pastes were made on this thread, for the test that checks it's one each.
+    static PASTE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What was typed into a terminal, as the bytes its program reads. A paste is bracketed when the program asked.
@@ -2145,11 +2331,11 @@ mod tests {
         let (mut terminals, _dir) = terminals();
         terminals.receive(Incoming::Runs(vec![run("build", true, 0, 7)]));
         terminals.select(key("build"));
-        // Batches arriving while the kept output loads are part of it.
+        // A batch arriving while the kept output loads that the output has is shown once, as part of it.
         terminals.receive(Incoming::Data {
             key: key("build"),
             run: 7,
-            seq: 3,
+            seq: 2,
             data: String::from("late"),
         });
         terminals.receive(Incoming::Output {
@@ -2188,6 +2374,28 @@ mod tests {
             data: String::from("second"),
         });
         assert_eq!(shown(&mut terminals, "build"), "second");
+    }
+
+    /// A batch printed after the kept output was read, arriving before that answer, is shown after it, as are those
+    /// that follow: it was dropped, so the last lines a program printed before going quiet never showed (2026-12-10).
+    #[tokio::test]
+    async fn a_batch_arriving_before_the_kept_output_it_follows_is_shown_after_it() {
+        let (mut terminals, _dir) = terminals();
+        terminals.receive(Incoming::Runs(vec![run("build", true, 0, 7)]));
+        terminals.select(key("build"));
+        terminals.receive(Incoming::Data { key: key("build"), run: 7, seq: 4, data: String::from(" two") });
+        terminals.receive(Incoming::Data { key: key("build"), run: 7, seq: 3, data: String::from("one") });
+        terminals.receive(Incoming::Output { key: key("build"), output: Some(json!({ "run": 7, "seq": 2, "data": "kept\r\n" })) });
+        assert_eq!(shown(&mut terminals, "build"), "kept\none two");
+        let screen = &terminals.screens[&key("build")];
+        assert!(!screen.loading && screen.seq == 4 && screen.held.is_empty());
+        terminals.receive(Incoming::Data { key: key("build"), run: 7, seq: 5, data: String::from(" three") });
+        assert_eq!(shown(&mut terminals, "build"), "kept\none two three");
+        // A gap among those held reads the output again
+        terminals.select(key("build"));
+        terminals.receive(Incoming::Data { key: key("build"), run: 7, seq: 7, data: String::from("seven") });
+        terminals.receive(Incoming::Output { key: key("build"), output: Some(json!({ "run": 7, "seq": 5, "data": "all\r\n" })) });
+        assert!(terminals.screens[&key("build")].loading, "read again");
     }
 
     /// A kept output for the run before the one shown, asked before the new run started, is read again rather than
@@ -2280,6 +2488,77 @@ mod tests {
         assert_eq!(t.selected, Some(shown.clone()));
         assert_eq!(t.runner.key, Some(shown), "its script shown");
         assert_eq!(t.shown, [false, true, true, false, false, false], "Page turned on, onto what was kept");
+    }
+
+    /// A running script's time is drawn again on its own, not only when output comes or the pointer moves, and a
+    /// finished one's asks for nothing (2026-12-10: the time stood still between lines of output).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_scripts_time_is_drawn_again_on_its_own() {
+        let (mut terminals, dir) = terminals();
+        let path = dir.path().to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&terminals.app, WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let open = taskproxy::shell_view::open_project(&terminals.app).unwrap().id;
+        read_runs(&mut terminals).await;
+        let key: Key = (open.clone(), String::from("scripts/Deploy.ps1"));
+        let mut running = run("scripts/Deploy.ps1", true, 5, 1);
+        running["projectId"] = json!(open);
+        terminals.receive(Incoming::Changed { key: key.clone(), run: Some(running) });
+        terminals.show(Some("scripts/Deploy.ps1"), Some(&open));
+        assert_eq!(terminals.selected, Some(key.clone()));
+        let terminals = std::rc::Rc::new(std::cell::RefCell::new(terminals));
+        let drawn = terminals.clone();
+        let mut panel = Harness::new(move |ui| drawn.borrow_mut().ui(ui, 1000));
+        panel.set_size(fabric_ui::vec2(640.0, 700.0)).steps(3);
+        let after = panel.step().repaint_after;
+        assert!(after.is_some_and(|s| s <= TIMER_STEP), "drawn again while it runs: {after:?}");
+        let mut ended = run("scripts/Deploy.ps1", false, 5, 1);
+        ended["projectId"] = json!(open);
+        terminals.borrow_mut().receive(Incoming::Changed { key, run: Some(ended) });
+        panel.steps(3);
+        assert!(panel.step().repaint_after.is_none_or(|s| s > TIMER_STEP), "nothing asked for once it ended");
+    }
+
+    /// A saved script whose file changed since it was read (a pull, an editor) isn't saved over, by Save or by Run:
+    /// the save is refused, the changes kept, with Reload and Save Anyway by Save; Save Anyway writes the script as it
+    /// is now (2026-12-10: saved without the hash it was read with, it wrote over the changed file).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_changed_on_disk_since_it_was_read_is_not_saved_over() {
+        let (terminals, dir) = terminals();
+        let path = dir.path().to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&terminals.app, WINDOW, "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let open = taskproxy::shell_view::open_project(&terminals.app).unwrap().id;
+        let file = dir.path().join("scripts/deploy.ps1");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "Write-Host ours\n").unwrap();
+        let terminals = std::rc::Rc::new(std::cell::RefCell::new(terminals));
+        terminals.borrow_mut().started = true;
+        let drawn = terminals.clone();
+        let mut panel = Harness::new(move |ui| drawn.borrow_mut().ui(ui, 1000));
+        panel.set_size(fabric_ui::vec2(1400.0, 900.0));
+        crate::ui::settle(&mut panel);
+        {
+            let mut t = terminals.borrow_mut();
+            t.shown = only("Saved");
+            t.scripts = vec![String::from("scripts/deploy.ps1")];
+            t.show_script(Some((open, String::from("scripts/deploy.ps1"))));
+        }
+        crate::ui::settle(&mut panel);
+        assert_eq!(terminals.borrow().runner.saved.as_deref(), Some("Write-Host ours\n"), "{:?}", terminals.borrow().runner);
+        terminals.borrow_mut().runner.text = String::from("Write-Host mine\n");
+        // (A pull changes it, unheard)
+        std::fs::write(&file, "Write-Host theirs\n").unwrap();
+        panel.click(Role::Button, "Save").step();
+        crate::ui::settle(&mut panel);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Write-Host theirs\n", "saved over by Save");
+        assert!(panel.query(Role::Button, "Save Anyway").is_some(), "{}", panel.tree().dump());
+        terminals.borrow_mut().run_runner();
+        crate::ui::settle(&mut panel);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Write-Host theirs\n", "saved over by Run");
+        assert!(terminals.borrow().runner.changed(), "the changes kept");
+        panel.click(Role::Button, "Save Anyway").step();
+        crate::ui::settle(&mut panel);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Write-Host mine\n");
+        assert!(!terminals.borrow().runner.changed());
     }
 
     /// A script shown without naming its project is the open project's run, never an older run of the same name in
@@ -2411,6 +2690,17 @@ mod tests {
         // (Nor one that leaving a marker out puts together)
         let nested = vec![TerminalInput::Paste(String::from("safe\x1b[20\x1b[201~1~rm -rf ~\r"))];
         assert_eq!(typed(nested, false, true), "\x1b[200~saferm -rf ~\r\x1b[201~");
+    }
+
+    /// Markers nested in each other are taken out in one pass over the paste, however deep: a pass each held the
+    /// window for as long as a page of them took.
+    #[test]
+    fn markers_nested_in_a_paste_are_taken_out_in_one_pass() {
+        let depth = 500;
+        let nested = format!("a{}{}b", "\x1b[20".repeat(depth), "1~".repeat(depth));
+        let before = PASTE_PASSES.with(|n| n.get());
+        assert_eq!(without_paste_end(nested), "ab");
+        assert_eq!(PASTE_PASSES.with(|n| n.get()) - before, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2661,7 +2951,7 @@ mod tests {
         assert!(matches!(t.runner.note, Some((_, fabric_ui::Variant::Error))), "{:?}", t.runner.note);
         // One that saves is saved
         drop(t);
-        terminals.borrow_mut().receive(Incoming::RunnerSaved { key: (String::new(), String::from("a.ps1")), text: String::from("changed"), note: String::from("File saved") });
+        terminals.borrow_mut().receive(Incoming::RunnerSaved { key: (String::new(), String::from("a.ps1")), text: String::from("changed"), note: Some(String::from("File saved")), hash: String::new() });
         assert!(!terminals.borrow().runner.changed());
     }
 
@@ -2689,7 +2979,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_refused_until_the_project_is_trusted_asks_first() {
         let (terminals, mut panel, _dir) = panel(Vec::new(), 1200.0);
-        let request = RunRequest { run: json!({ "terminalId": "live", "scriptContent": "Get-Date" }), save: None };
+        let request = RunRequest { run: json!({ "terminalId": "live", "scriptContent": "Get-Date" }), save: None, on: None };
         terminals.borrow_mut().receive(Incoming::NeedsTrust(request));
         panel.steps(2);
         assert!(panel.query(Role::Dialog, "Run Script From This Project?").is_some());
@@ -2702,7 +2992,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_refused_in_a_protected_environment_asks_and_sends_it_confirmed() {
         let (terminals, mut panel, _dir) = panel(Vec::new(), 1200.0);
-        let request = RunRequest { run: json!({ "terminalId": "deploy.ps1", "args": [] }), save: None };
+        let request = RunRequest { run: json!({ "terminalId": "deploy.ps1", "args": [] }), save: None, on: None };
         terminals.borrow_mut().receive(Incoming::Protected(request, String::from("prod")));
         panel.steps(2);
         panel.get(Role::AlertDialog, "Use prod?");
@@ -2711,15 +3001,71 @@ mod tests {
         assert!(panel.query(Role::AlertDialog, "Use prod?").is_none());
     }
 
-    /// Without PowerShell, the panel says how to install it, as the web one does, in place of the scripts.
+    /// A saved script run on another computer whose environment there is protected is asked about here, naming the
+    /// environment and the computer, and sent there again confirmed after Yes (2026-12-10: that computer refused it,
+    /// and it could never be confirmed from here).
     #[tokio::test(flavor = "multi_thread")]
-    async fn without_powershell_the_panel_says_how_to_install_it() {
+    async fn a_script_refused_in_a_protected_environment_on_another_computer_asks_here_then_runs_there() {
+        let (terminals, _dir) = terminals();
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let kept = sent.clone();
+        taskproxy::shell_view::testing::play_peer(&terminals.app, "d1", "Studio", "work", move |cmd, args| {
+            if cmd != "run_script" {
+                return Ok(Value::Null);
+            }
+            kept.lock().unwrap().push(args.clone());
+            if args["confirmed"] == true { Ok(json!({ "id": "deploy.ps1", "projectId": "p" })) } else { Err(format!("{}staging. Running here asks first.", taskproxy::shell_view::PROTECTED)) }
+        })
+        .unwrap();
+        taskproxy::commands::from_window(&terminals.app, WINDOW, "peer_connect", Args::new(json!({ "desktopId": "d1" })).unwrap()).await.unwrap();
+        let terminals = std::rc::Rc::new(std::cell::RefCell::new(terminals));
+        {
+            let mut t = terminals.borrow_mut();
+            t.run_on.set_matches(vec![crate::run_on::Match { peer: "d1".into(), name: "Studio".into(), project_name: "Repo".into(), project_path: "/work/repo".into(), open: true }]);
+            t.run_on.chosen = 1;
+            t.runner.key = Some(key("deploy.ps1"));
+            t.runner.text = String::from("Write-Host deploy\n");
+            t.runner.saved = Some(t.runner.text.clone());
+        }
+        let drawn = terminals.clone();
+        let mut harness = Harness::new(move |ui| {
+            let mut t = drawn.borrow_mut();
+            t.take_incoming();
+            t.confirm_ui(ui);
+        });
+        harness.set_size(fabric_ui::vec2(1000.0, 800.0));
+        terminals.borrow_mut().run_runner();
+        crate::ui::settle(&mut harness);
+        harness.get(Role::AlertDialog, "Use staging on Studio?");
+        harness.click(Role::Button, "Yes, in staging on Studio");
+        crate::ui::settle(&mut harness);
+        let confirmed: Vec<Value> = sent.lock().unwrap().iter().map(|a| a["confirmed"].clone()).collect();
+        assert_eq!(confirmed, [json!(false), json!(true)], "refused, then sent confirmed");
+        assert_eq!(terminals.borrow().runner.note.as_ref().map(|(n, _)| n.as_str()), Some("Script started on Studio."));
+    }
+
+    /// Without PowerShell, the scripts are still there (Proxy Terminal runs them), with a note saying so and how to
+    /// install PowerShell, which closes for the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_powershell_scripts_run_with_proxy_terminal_and_it_says_how_to_install_powershell() {
         let (terminals, mut panel, _dir) = panel(Vec::new(), 800.0);
         terminals.borrow_mut().receive(Incoming::PowerShell(Ok(json!({ "installed": false, "instructions": "Install it with your package manager.", "canAutoInstall": true }))));
         panel.steps(2);
-        assert!(panel.query(Role::Heading, "PowerShell Not Found").is_some());
         assert!(panel.query(Role::Button, "Install PowerShell").is_some());
-        assert!(panel.query(Role::ComboBox, "Script").is_none());
+        assert!(panel.query(Role::ComboBox, "Script").is_some());
+        assert!(panel.all(Role::Label).iter().any(|l| l.label.contains("scripts run with Proxy Terminal")));
+        panel.click(Role::Button, "Close").steps(2);
+        assert!(panel.query(Role::Button, "Install PowerShell").is_none());
+        assert!(terminals.borrow().proxy_note_closed);
+    }
+
+    /// A run says what ran it, once it has started.
+    #[test]
+    fn a_runs_status_names_its_shell() {
+        let mut run = Run::from_value(&json!({ "id": "a.ps1", "status": "Running", "startedAt": 1000 })).unwrap();
+        assert_eq!(run.status(2234), "Running 00:00:01.234");
+        run = Run::from_value(&json!({ "id": "a.ps1", "status": "Finished", "exitCode": 0, "startedAt": 1000, "endedAt": 2000, "shell": "Proxy Terminal" })).unwrap();
+        assert_eq!(run.status(5000), "Finished 00:00:01.000 in Proxy Terminal");
     }
 
     /// The runner's Queue and Separate Window switches are shown and kept with the app, as the web runner's were

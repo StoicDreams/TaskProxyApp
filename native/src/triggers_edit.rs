@@ -9,7 +9,7 @@ use crate::pickers::{PathPicker, choose, log_searches, pattern_ui, schedule_ui, 
 use fabric_ui::Ui;
 use crate::layout::DialogForm;
 use serde_json::{Value, json};
-use taskproxy::services::triggers::{Schedule, Trigger};
+use taskproxy::services::triggers::{Schedule, TRIGGERS_FILE, Trigger};
 
 /// What a trigger runs, as the dialog offers it (the last only for a trigger set up from a page's script block).
 pub const DOES: [&str; 5] = ["A script of the project", "An agent", "A command", "A favorite script", "A page's script"];
@@ -62,6 +62,9 @@ pub struct Editing {
     /// Whether it's on here, on this computer (a trigger runs only where it is): on for a new one, since it's being
     /// made here (2026-12-09: one made from a script's bolt was never turned on, so it never ran).
     pub on_here: bool,
+    /// Why the last save failed, shown above the dialog's buttons (the dialog stays open until its save lands, so a
+    /// save that fails keeps what was chosen).
+    pub error: Option<String>,
 }
 
 impl Editing {
@@ -84,7 +87,7 @@ impl Editing {
             "*" => 1,
             _ => 2,
         };
-        Editing { at, was: at.map(|_| trigger.clone()), trigger: trigger.clone(), does, time: schedule.at, every: schedule.every.map(|e| e.to_string()).unwrap_or_default(), weekdays: schedule.weekdays, tickets, on_here: at.is_none() }
+        Editing { at, was: at.map(|_| trigger.clone()), trigger: trigger.clone(), does, time: schedule.at, every: schedule.every.map(|e| e.to_string()).unwrap_or_default(), weekdays: schedule.weekdays, tickets, on_here: at.is_none(), error: None }
     }
 
     /// The trigger saved: what it runs as chosen (the others cleared), its schedule when one's chosen.
@@ -181,7 +184,7 @@ impl TriggersPage {
     pub(super) fn open_editor(&mut self, at: Option<usize>, trigger: &Trigger) {
         let mut editing = Editing::of(at, trigger);
         if at.is_some() {
-            editing.on_here = on_here(&self.app).contains(&trigger.id);
+            editing.on_here = self.on_list().contains(&trigger.id);
         }
         self.editing = Some(editing);
         self.form = Some(Form {
@@ -206,11 +209,21 @@ impl TriggersPage {
         let Some(mut form) = self.form.take() else { return };
         let mut open = true;
         let ready = taskproxy::services::triggers::check(&e.trigger());
+        let saving = self.saving;
+        // (A save refused as the file changed since it was read: said here, with Reload and Save Anyway)
+        let conflict = self.saves.conflict.is_some();
+        let error = if conflict { Some(crate::save_conflict::conflict_text(TRIGGERS_FILE)) } else { e.error.clone() };
         let title = if e.at.is_some() { "Edit Trigger" } else { "Add Trigger" };
-        let answer = DialogForm::new(title, &[crate::widgets::Action::icon("Save Trigger", "check", "success").enabled(ready.is_ok())])
+        let actions = if conflict {
+            vec![crate::widgets::Action::icon("Reload", "refresh", "secondary"), crate::widgets::Action::icon("Save Anyway", "save", "danger").enabled(ready.is_ok() && !saving)]
+        } else {
+            vec![crate::widgets::Action::icon("Save Trigger", "check", "success").enabled(ready.is_ok() && !saving)]
+        };
+        let answer = DialogForm::new(title, &actions)
             .width(720.0)
             .danger(e.at.is_some().then(|| crate::widgets::Action::icon("Delete Trigger", "trash", "danger")))
             .hint(ready.as_ref().err().map(String::as_str))
+            .alert(error.as_deref().map(|err| (err, if conflict { "warning" } else { "danger" })))
             .show(ui, &mut open, |ui| {
                 crate::widgets::text_field(ui, "Name", &mut e.trigger.name, "Install packages", false);
                 ui.checkbox(&mut e.on_here, "On here: it runs on this computer");
@@ -322,22 +335,46 @@ impl TriggersPage {
                     ui.checkbox(&mut e.trigger.tickets_everyone, "Everyone's, not only yours");
                 }
             });
+        if answer.alert_closed {
+            e.error = None;
+        }
         // Delete: the dialog closes, and it's asked first
         if answer.danger {
             self.confirm_delete = e.was.clone();
             return;
         }
-        let save = answer.pressed == Some(0) && taskproxy::services::triggers::check(&e.trigger()).is_ok();
+        // Reload, asked first: the dialog closes and the file's triggers are read again, this change lost
+        if conflict && answer.pressed == Some(0) {
+            self.saves.ask_reload();
+        }
+        if self.saves.reload_question(ui, TRIGGERS_FILE) {
+            (self.editing, self.form) = (None, None);
+            self.read();
+            return;
+        }
+        // (Once: a second press while saving would add a new one twice. The dialog closes once its save lands)
+        let anyway = conflict && answer.pressed == Some(1);
+        let save = (anyway || (!conflict && answer.pressed == Some(0))) && !saving && taskproxy::services::triggers::check(&e.trigger()).is_ok();
         if save {
             let next = placed(triggers, e.at, e.trigger());
-            // (A new one is given its id as it's placed, last)
+            // (A new one is given its id as it's placed, last: kept, so a save pressed again after one that failed
+            // makes the same trigger)
             let id = if e.trigger.id.is_empty() { next.last().map(|t| t.id.clone()).unwrap_or_default() } else { e.trigger.id.clone() };
-            self.save(next);
-            if !id.is_empty() && on_here(&self.app).contains(&id) != e.on_here {
+            e.trigger.id.clone_from(&id);
+            e.error = None;
+            if anyway {
+                // (The dialog's change as it is now, over the file as it is now)
+                if let Some(next) = self.saves.save_anyway_with(next) {
+                    self.send(next);
+                }
+            } else {
+                self.save(next);
+            }
+            if !id.is_empty() && self.on_list().contains(&id) != e.on_here {
                 self.switch(&id, e.on_here);
             }
         }
-        if open && answer.stays_open() && !save {
+        if open && answer.stays_open() {
             self.editing = Some(e);
             self.form = Some(form);
         }

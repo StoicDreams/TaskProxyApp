@@ -66,26 +66,6 @@ impl ProjectData {
     }
 }
 
-// impl ProjectNavItem {
-//     pub fn new() -> Self {
-//         let url = format!("/{}", newid());
-//         ProjectNavItem {
-//             name: String::new(),
-//             icon: String::from("circle_star|backing|theme:primary"),
-//             url: Some(url),
-//             children: None,
-//         }
-//     }
-//     pub fn group() -> Self {
-//         ProjectNavItem {
-//             name: String::new(),
-//             icon: String::from("circle_star|backing|theme:primary"),
-//             url: None,
-//             children: Some(Vec::new()),
-//         }
-//     }
-// }
-
 impl TaskProxyData {
     pub fn new() -> Self {
         TaskProxyData {

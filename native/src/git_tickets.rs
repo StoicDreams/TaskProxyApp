@@ -95,6 +95,14 @@ pub fn with_format(message: &str, reference: &str, format: &Format) -> String {
 /// The tickets listed (for the search they were asked with), or why not.
 type Listed = Arc<Mutex<Option<(String, Result<Vec<Value>, String>)>>>;
 
+/// What the services answered about the team's format.
+enum FormatAnswer {
+    /// The format read, with its file's hash.
+    Read(Result<(Format, String), String>),
+    /// A save's answer: the file's new hash, or why not.
+    Saved(Result<String, String>),
+}
+
 #[derive(Default)]
 pub struct Tickets {
     pub search: String,
@@ -110,7 +118,10 @@ pub struct Tickets {
     /// The team's format, as being changed here (unsaved while it differs from `format_read`, the project's).
     pub format: Format,
     pub format_read: Format,
-    format_answer: Arc<Mutex<Option<Result<Format, String>>>>,
+    format_answer: Arc<Mutex<Vec<FormatAnswer>>>,
+    /// The format file's saves, against the copy read (`save_conflict`), and the format on its way.
+    saves: crate::save_conflict::Saves<Format>,
+    sending: Option<Format>,
     /// What saving the format said.
     pub format_note: Option<(String, &'static str)>,
     /// Where each chosen ticket can move once its commit is pushed (`ticket_moves`), by `plugin|key`.
@@ -143,36 +154,80 @@ impl Tickets {
         });
     }
 
-    /// Reads the team's format (none kept: the default).
+    /// Reads the team's format (none kept, or one that can't be read: the default), with its file's hash.
     fn read_format(&self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>) {
         let (app, answer, wake) = (app.clone(), self.format_answer.clone(), wake.clone());
         crate::ui::spawn_command(app.turns(), false, async move {
-            let got = match Args::new(json!({ "filePath": FORMAT_FILE })) {
-                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "get_project_file", args).await,
+            let got = match Args::new(json!({})) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "tickets_format", args).await,
                 Err(err) => Err(err),
             };
-            let format = got.ok().and_then(|v| v.as_str().and_then(|t| serde_json::from_str::<Format>(t).ok())).unwrap_or_default();
+            let read = got.map(|v| (serde_json::from_value::<Format>(v["format"].clone()).unwrap_or_default(), v["hash"].as_str().unwrap_or_default().to_string()));
             if let Ok(mut answer) = answer.lock() {
-                *answer = Some(Ok(format));
+                answer.push(FormatAnswer::Read(read));
             }
             wake();
         });
     }
 
-    /// Saves the format being changed to the project's file, for the team.
+    /// Saves the format being changed to the project's file, for the team, against the file as read: one save at a
+    /// time, a refusal kept as the conflict.
     fn save_format(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>) {
-        let text = serde_json::to_string_pretty(&self.format).unwrap_or_default() + "\n";
-        let (app, answer, wake, format) = (app.clone(), self.format_answer.clone(), wake.clone(), self.format.clone());
+        if let Some(next) = self.saves.save(self.format.clone()) {
+            self.send_format(app, wake, next);
+        }
+    }
+
+    /// Sends a save: the format, the hash of the file it was made from, and whether to write over a newer one.
+    fn send_format(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, (format, base, force): (Format, String, bool)) {
+        self.sending = Some(format.clone());
+        let (app, answer, wake) = (app.clone(), self.format_answer.clone(), wake.clone());
         crate::ui::spawn_command(app.turns(), false, async move {
-            let got = match Args::new(json!({ "filePath": FORMAT_FILE, "contents": text })) {
-                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_project_file", args).await,
+            let got = match Args::new(json!({ "format": format, "base": base, "force": force })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "tickets_format_save", args).await,
                 Err(err) => Err(err),
             };
             if let Ok(mut answer) = answer.lock() {
-                *answer = Some(got.map(|_| format));
+                answer.push(FormatAnswer::Saved(got.map(|v| v.as_str().unwrap_or_default().to_string())));
             }
             wake();
         });
+    }
+
+    /// What the services answered about the format, taken in.
+    fn take_format_answers(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>) {
+        let answers = self.format_answer.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+        for got in answers {
+            match got {
+                // (While a save is on its way, or refused, what's changed here stays as it is)
+                FormatAnswer::Read(_) if self.saves.saving() || self.saves.conflict.is_some() => {}
+                FormatAnswer::Read(Ok((format, hash))) => {
+                    self.saves.read(&hash);
+                    // (What's changed here is replaced only when nothing was)
+                    if self.format == self.format_read {
+                        self.format = format.clone();
+                    }
+                    self.format_read = format;
+                }
+                FormatAnswer::Read(Err(err)) => self.format_note = Some((format!("The team's format couldn't be read: {err}"), "danger")),
+                FormatAnswer::Saved(result) => {
+                    let sent = self.sending.take();
+                    match self.saves.answered(result) {
+                        crate::save_conflict::Answered::Saved(next) => {
+                            if let Some(sent) = sent {
+                                self.format_read = sent;
+                            }
+                            match next {
+                                Some(next) => self.send_format(app, wake, next),
+                                None => self.format_note = Some((String::from("Saved for the team, with the project's files."), "success")),
+                            }
+                        }
+                        crate::save_conflict::Answered::Conflict => self.format_note = None,
+                        crate::save_conflict::Answered::Failed(err) => self.format_note = Some((format!("The format couldn't be saved: {err}"), "danger")),
+                    }
+                }
+            }
+        }
     }
 
     /// Where the reference goes, changed and saved for the team.
@@ -222,6 +277,19 @@ impl Tickets {
         );
         if changed && pressed[0].clicked() {
             self.save_format(app, wake);
+        }
+        // A save refused as the file changed since it was read: Reload (the change here dropped) or Save Anyway
+        match self.saves.ui(ui, FORMAT_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => {
+                self.format = self.format_read.clone();
+                self.read_format(app, wake);
+            }
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.saves.save_anyway() {
+                    self.send_format(app, wake, next);
+                }
+            }
+            None => {}
         }
         if let Some((text, variant)) = self.format_note.clone()
             && crate::widgets::alert(ui, &text, variant, true)
@@ -293,6 +361,8 @@ impl Tickets {
             self.chosen.clear();
             self.format = Format::default();
             self.format_read = Format::default();
+            self.saves.reset();
+            self.sending = None;
             // (Answers still on their way are the last project's: they go to mailboxes no longer read)
             self.answer = Listed::default();
             self.format_answer = Arc::default();
@@ -302,20 +372,7 @@ impl Tickets {
             self.ask(app, wake);
             self.read_format(app, wake);
         }
-        if let Some(got) = self.format_answer.lock().ok().and_then(|mut a| a.take()) {
-            match got {
-                Ok(format) => {
-                    // (Read, or saved: kept as the project's; what's changed here is replaced only when nothing was)
-                    if self.format == self.format_read {
-                        self.format = format.clone();
-                    } else if self.format == format {
-                        self.format_note = Some((String::from("Saved for the team, with the project's files."), "success"));
-                    }
-                    self.format_read = format;
-                }
-                Err(err) => self.format_note = Some((format!("The format couldn't be saved: {err}"), "danger")),
-            }
-        }
+        self.take_format_answers(app, wake);
         for (id, moves) in self.moves_answer.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default() {
             self.moves.insert(id, moves);
         }
@@ -436,6 +493,59 @@ mod tests {
         assert_eq!(with_format("Fix", "PROJ-12", &format("template", "", "{message}")), "PROJ-12 Fix");
         // What the person typed is never filled: only the template's own places
         assert_eq!(with_format("Show {ref} and {message} as typed", "PROJ-12", &format("template", "", "[{ref}] {message} {x}")), "[PROJ-12] Show {ref} and {message} as typed {x}");
+    }
+
+    /// The team's format saved after its file changed on disk (a pull) is refused and shown as a conflict by Save
+    /// Format, the file left as it is; Reload (asked first) shows the file's format, and Save Anyway writes over it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_format_saved_over_a_file_changed_since_is_a_conflict_until_reloaded_or_saved_anyway() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(FORMAT_FILE), r#"{"place":"end"}"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let tickets = std::rc::Rc::new(std::cell::RefCell::new(Tickets::default()));
+        tickets.borrow().read_format(&app, &wake);
+        let drawn = tickets.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            let mut t = drawn.borrow_mut();
+            t.take_format_answers(&app, &wake);
+            t.format_ui(ui, &app, &wake);
+        });
+        h.set_size(fabric_ui::vec2(900.0, 800.0)).step();
+        let until = |h: &mut fabric_ui::Harness<'_>, what: &str, done: &dyn Fn(&fabric_ui::Harness<'_>) -> bool| {
+            let started = std::time::Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                crate::ui::settle(h);
+            }
+            crate::ui::settle(h);
+        };
+        until(&mut h, "read", &|_| tickets.borrow().format_read.place == "end");
+        let file = root.join(FORMAT_FILE);
+        std::fs::write(&file, r#"{"place":"trailer"}"#).unwrap();
+        tickets.borrow_mut().format.place = String::from("start");
+        h.step();
+        h.click(fabric_ui::Role::Button, "Save Format").step();
+        until(&mut h, "the conflict", &|h| h.query(fabric_ui::Role::Button, "Save Anyway").is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"place":"trailer"}"#, "nothing written over it");
+        assert_eq!(tickets.borrow().format.place, "start", "the change kept until chosen");
+        h.click(fabric_ui::Role::Button, "Reload").step();
+        h.pass_time(1.0).steps(2);
+        h.click(fabric_ui::Role::Button, "Discard My Change").step();
+        until(&mut h, "read again", &|h| h.query(fabric_ui::Role::Button, "Save Anyway").is_none() && tickets.borrow().format.place == "trailer");
+        std::fs::write(&file, r#"{"place":"end"}"#).unwrap();
+        tickets.borrow_mut().format.place = String::from("start");
+        h.step();
+        h.click(fabric_ui::Role::Button, "Save Format").step();
+        until(&mut h, "the conflict again", &|h| h.query(fabric_ui::Role::Button, "Save Anyway").is_some());
+        h.click(fabric_ui::Role::Button, "Save Anyway").step();
+        until(&mut h, "saved anyway", &|_| tickets.borrow().format_note.as_ref().is_some_and(|n| n.1 == "success"));
+        let saved: Format = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!((saved.place.as_str(), tickets.borrow().format_read.place.as_str()), ("start", "start"));
     }
 
     /// A trailer and a template are chosen from those teams use, not typed.

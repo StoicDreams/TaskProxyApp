@@ -7,6 +7,9 @@
 //! - `section` and `section_header`: a titled part of a screen, the same gap above each.
 //! - `empty_state`: what a list would hold, and the action that adds the first.
 //! - `list_detail`: a list beside the item chosen, one at a time when there isn't room for both.
+//! - `rest_of_page`, `fill_rest` and `page_scroll_area`: a list, split or scrolled part filling the rest of a page,
+//!   never less than `PAGE_FILL_LEAST`, so in a short window the shell's page scroll area takes what's above it out of
+//!   the way instead of squeezing it to nothing.
 //! - `chip_toggles`: a labelled row of toggle chips (filters, statuses, tags).
 //! - `DialogForm`: an add or edit dialog: fields scrolling, a hint or alert above the buttons, Cancel then a danger
 //!   action at the left, the primary action at the right, always in sight.
@@ -25,6 +28,44 @@ use taskproxy::app::{AppCtx, OrderedTurns};
 pub const SECTION_GAP: f32 = 12.0;
 /// The space between rows inside a section.
 pub const ROW_GAP: f32 = 6.0;
+
+/// The least height a part filling the rest of a page is given (its list, its split, its scrolled body). The shell
+/// draws pages in a scroll area of its own, so in a window too short for that much under the page's header, filters
+/// and forms, the page scrolls to it rather than leaving it a sliver, or nothing. Only that short: at 280, Tasks in a
+/// 700-point window took more than was left, and the shell's scrollbar showed beside its own, 2026-12-11.
+pub const PAGE_FILL_LEAST: f32 = 200.0;
+
+/// The height left in sight under what's drawn so far, as the page sits unscrolled: what a part filling the rest of a
+/// page takes, at least `least` where the page can be scrolled to it. `ui` is the page's own, as the shell gives it
+/// (inside the shell's scroll area its room goes on a million points down, so the room left is what the area shows less
+/// what's above, wherever it's scrolled to; drawn on its own, it's the height left).
+pub fn rest_of_page(ui: &Ui, least: f32) -> f32 {
+    let (area, clip) = (ui.max_rect(), ui.clip_rect());
+    let rest = clip.height().min(area.height()) - (ui.cursor().y - area.min.y);
+    // (Only where what's past the bottom can be scrolled to: where the room ends at what's seen, more would be cut off)
+    if area.max.y > clip.max.y + 0.5 { rest.max(least) } else { rest.max(0.0) }
+}
+
+/// Draws `f` in the rest of the page (`rest_of_page`), for a part that fills the room it's given from `max_rect` or
+/// `available_height` (Git's tabs, the commit's files beside the file's two sides): the room is the page's rest, not
+/// the million points of the shell's scroll area.
+pub fn fill_rest<R>(ui: &mut Ui, least: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
+    let height = rest_of_page(ui, least);
+    let rect = fabric_ui::Rect::from_min_size(ui.cursor(), fabric_ui::vec2(ui.available_width(), height));
+    // (Its widgets' ids from its own, not from how many widgets are drawn above it: an alert shown over it never moves
+    // them, and with them the focus and what its widgets keep)
+    let r = ui.push_id("rest-of-page", |ui| f(&mut ui.child_ui(rect, fabric_ui::Direction::Vertical)));
+    ui.reserve(rect);
+    r
+}
+
+/// A page's scrolled body under its header and forms, filling the rest of the page (`rest_of_page`): as tall as the
+/// room left in a window with room, and `PAGE_FILL_LEAST` in a short one, where the shell's page scroll area brings it
+/// into sight.
+pub fn page_scroll_area<R>(ui: &mut Ui, id: impl std::hash::Hash, f: impl FnOnce(&mut Ui) -> R) -> R {
+    let height = rest_of_page(ui, PAGE_FILL_LEAST);
+    ui.scroll_area(id, height, f)
+}
 
 /// A screen's header: `title` as its heading at the left, `actions` (the primary one last) at the right of the same
 /// row, or below it at the right when the row is too narrow, wrapping from the left when even they don't fit; then
@@ -111,15 +152,16 @@ impl<'a> ListDetail<'a> {
     }
 }
 
-/// A list beside the item chosen, the splitter between them, down to the bottom of `ui`: one at a time, with a strip
-/// that shows the other, when there isn't room for both. `show` brings a pane forward while only one fits (the item
+/// A list beside the item chosen, the splitter between them, filling the rest of the page (`rest_of_page`, so `ui` is
+/// the page's own): one at a time, with a strip that shows the other, when there isn't room for both. `show` brings a pane forward while only one fits (the item
 /// when one is chosen, the list when it's let go): pass it the frame the choice changes. Returns what each pane drew.
 pub fn list_detail<A, B>(ui: &mut Ui, id: &str, layout: ListDetail, show: Option<SplitPane>, list: impl FnOnce(&mut Ui) -> A, detail: impl FnOnce(&mut Ui) -> B) -> (Option<A>, Option<B>) {
     if let Some(pane) = show {
         ui.show_split_pane(id, pane);
     }
     let initial = (ui.available_width() * layout.share).max(layout.min.0);
-    let options = SplitOptions::horizontal(layout.label, initial).min(layout.min.0, layout.min.1).alone_first(SplitPane::First);
+    let height = rest_of_page(ui, PAGE_FILL_LEAST);
+    let options = SplitOptions::horizontal(layout.label, initial).min(layout.min.0, layout.min.1).height(height).alone_first(SplitPane::First);
     let r = ui.split_collapsing(id, options, layout.names, false, list, detail);
     (r.first, r.second)
 }
@@ -481,17 +523,77 @@ pub struct MarkdownEditor<'a> {
     pub rows: usize,
     /// Web UI's colour framing the field ("" for the page's line).
     pub theme: &'a str,
+    /// Files dragged in from a file manager are put into the project's `.taskproxy/files/<files>` folder (a task's
+    /// id, say) and their markdown where they were let go, the preview showing their pictures and videos; None:
+    /// dropping isn't offered (a pull request's text, read elsewhere).
+    pub files: Option<&'a str>,
 }
 
 impl<'a> MarkdownEditor<'a> {
     pub fn new(hint: &'a str, rows: usize) -> MarkdownEditor<'a> {
-        MarkdownEditor { hint, rows, theme: "" }
+        MarkdownEditor { hint, rows, theme: "", files: None }
     }
 
     pub fn theme(mut self, theme: &'a str) -> Self {
         self.theme = theme;
         self
     }
+
+    /// Takes files dropped in, into `.taskproxy/files/<context>`.
+    pub fn files(mut self, context: &'a str) -> Self {
+        self.files = Some(context);
+        self
+    }
+}
+
+/// Files dropped into a markdown editor, as the services put them into the project: the markdown for each, and where
+/// they were let go (None: on its preview, or the window system didn't say), or why they couldn't be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dropped {
+    pub markdown: Vec<String>,
+    pub at: Option<fabric_ui::Vec2>,
+    pub failed: Option<String>,
+}
+
+/// The drops the services have answered, by the markdown editor's id, for it to take when it's next drawn.
+static DROPS: std::sync::LazyLock<Mutex<std::collections::HashMap<fabric_ui::Id, Vec<Dropped>>>> = std::sync::LazyLock::new(Mutex::default);
+
+thread_local! {
+    /// What each markdown editor last said of files dropped into it (success or warning), by its id, until closed.
+    static DROP_NOTES: RefCell<std::collections::HashMap<fabric_ui::Id, (String, &'static str)>> = RefCell::default();
+}
+
+/// The text `dropped` adds to a markdown field: each file's markdown in a paragraph of its own.
+pub fn dropped_text(markdown: &[String]) -> String {
+    format!("\n\n{}\n\n", markdown.join("\n\n"))
+}
+
+/// `text` with `markdown` added at its end, in a paragraph of its own.
+pub fn appended(text: &str, markdown: &[String]) -> String {
+    let body = text.trim_end();
+    if body.is_empty() { markdown.join("\n\n") } else { format!("{body}\n\n{}\n", markdown.join("\n\n")) }
+}
+
+/// Puts files dropped on the editor `id` (`files`, let go at `at`) into the project's `.taskproxy/files/<context>`,
+/// for the editor to take when the services answer.
+fn import_dropped(app: &AppCtx, id: fabric_ui::Id, context: &str, files: Vec<std::path::PathBuf>, at: Option<fabric_ui::Vec2>) {
+    let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    let args = json!({ "files": files, "context": context });
+    let app = app.clone();
+    crate::ui::spawn_command(app.turns(), false, async move {
+        let result = match taskproxy::commands::Args::new(args) {
+            Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "page_media_import", args).await,
+            Err(err) => Err(err),
+        };
+        let dropped = match result {
+            Ok(placed) => Dropped { markdown: placed.as_array().into_iter().flatten().filter_map(|p| p["markdown"].as_str().map(String::from)).collect(), at, failed: None },
+            Err(err) => Dropped { markdown: Vec::new(), at, failed: Some(err) },
+        };
+        if let Ok(mut drops) = DROPS.lock() {
+            drops.entry(id).or_default().push(dropped);
+        }
+        app.host().emit(crate::ui::REDRAW, &Value::Null, None);
+    });
 }
 
 /// What a `markdown_editor` did this frame.
@@ -508,7 +610,10 @@ pub struct MarkdownEdit {
 /// Markdown typed beside its live preview, drawn as `webui_md::markdown_ui` draws markdown.
 pub fn markdown_editor(ui: &mut Ui, app: &AppCtx, id: impl std::hash::Hash, text: &mut String, options: MarkdownEditor) -> MarkdownEdit {
     let mut link = None;
-    let mut edit = markdown_editor_with(ui, app, id, text, options, |ui, text| link = crate::webui_md::markdown_ui(ui, text));
+    let media = options.files.is_some();
+    let mut edit = markdown_editor_with(ui, app, id, text, options, |ui, text| {
+        link = if media { crate::page_media::markdown_ui(ui, app, text) } else { crate::webui_md::markdown_ui(ui, text) };
+    });
     edit.link = link;
     edit
 }
@@ -545,6 +650,10 @@ pub fn markdown_editor_with(ui: &mut Ui, app: &AppCtx, id: impl std::hash::Hash,
             MarkdownView::Preview => ui.show_split_pane("split", SplitPane::Second),
             MarkdownView::Both => {}
         }
+        // (Where files can be dropped: the markdown and its preview)
+        let area = fabric_ui::Rect::from_min_size(ui.cursor(), fabric_ui::vec2(ui.available_width(), height));
+        let drop_id = ui.make_id("dropped");
+        let taken = options.files.and_then(|_| DROPS.lock().ok().and_then(|mut d| d.remove(&drop_id))).unwrap_or_default();
         let text = RefCell::new(text);
         let split = SplitOptions::horizontal("Markdown and its preview", (ui.available_width() * 0.5).max(160.0)).min(200.0, 200.0).height(height).alone_first(SplitPane::First);
         let r = ui.split_collapsing(
@@ -577,9 +686,57 @@ pub fn markdown_editor_with(ui: &mut Ui, app: &AppCtx, id: impl std::hash::Hash,
                 set_markdown_view(app, next);
             }
         }
-        let changed = r.first.as_ref().is_some_and(|f| f.changed());
+        let mut changed = r.first.as_ref().is_some_and(|f| f.changed());
+        if let Some(context) = options.files {
+            let field = r.first.as_ref().map(|f| (f.id, f.rect));
+            changed |= take_dropped(ui, app, drop_id, context, area, field, taken, &mut text.borrow_mut());
+        }
         MarkdownEdit { changed, field: r.first, link: None }
     })
+}
+
+/// A markdown editor's files dropped: those let go over it (`area`) this frame sent to the services, and those the
+/// services put into the project (`taken`) written into `text`, where they were let go on the text `field` (its id
+/// and place), else at its end; what came of them said under it. Whether `text` changed here.
+#[allow(clippy::too_many_arguments)]
+fn take_dropped(ui: &mut Ui, app: &AppCtx, id: fabric_ui::Id, context: &str, area: fabric_ui::Rect, field: Option<(fabric_ui::Id, fabric_ui::Rect)>, taken: Vec<Dropped>, text: &mut String) -> bool {
+    let shown = area.intersect(&ui.clip_rect());
+    let at = ui.ctx().input().events.iter().find_map(|e| match e {
+        fabric_ui::InputEvent::Dropped { at: Some(p), .. } if shown.contains(*p) => Some(*p),
+        _ => None,
+    });
+    let files = ui.take_dropped_files(area);
+    if !files.is_empty() {
+        // (Let go on the text: there; on the preview, at the end)
+        let on_text = at.filter(|p| field.is_some_and(|(_, rect)| rect.contains(*p)));
+        import_dropped(app, id, context, files, on_text);
+    }
+    let mut changed = false;
+    for dropped in taken {
+        if let Some(err) = dropped.failed {
+            DROP_NOTES.with(|n| n.borrow_mut().insert(id, (format!("The files couldn't be put into the project: {err}"), "warning")));
+            continue;
+        }
+        if dropped.markdown.is_empty() {
+            continue;
+        }
+        match (dropped.at, field) {
+            (Some(p), Some((field, _))) => ui.insert_in_text_field_at(field, &dropped_text(&dropped.markdown), p),
+            _ => {
+                *text = appended(text, &dropped.markdown);
+                changed = true;
+            }
+        }
+        let names = if dropped.markdown.len() == 1 { String::from("1 file") } else { format!("{} files", dropped.markdown.len()) };
+        DROP_NOTES.with(|n| n.borrow_mut().insert(id, (format!("Put {names} into the project's {} folder and here.", taskproxy::services::page_media::context_dir(context)), "success")));
+    }
+    let note = DROP_NOTES.with(|n| n.borrow().get(&id).cloned());
+    if let Some((note, variant)) = note
+        && crate::widgets::alert(ui, &note, variant, true)
+    {
+        DROP_NOTES.with(|n| n.borrow_mut().remove(&id));
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -702,6 +859,54 @@ mod tests {
         h.pass_time(1.0).steps(2);
         h.click(Role::Button, "Delete").step();
         assert!(h.state().answer.as_ref().is_some_and(|a| a.danger && !a.cancelled));
+    }
+
+    /// Files dropped on a markdown editor that takes them go into the project's `.taskproxy/files/<context>`, their
+    /// markdown where they were let go on the text, or at its end when let go on the preview, and a message says so;
+    /// an editor that doesn't take them leaves them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_dropped_on_a_markdown_editor_go_into_the_project_where_they_were_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let args = taskproxy::commands::Args::new(json!({ "project": { "name": "Repo", "path": root.to_string_lossy().replace('\\', "/") } })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        let shot = dir.path().join("Shot 1.png");
+        std::fs::write(&shot, b"png").unwrap();
+        let notes = dir.path().join("notes.pdf");
+        std::fs::write(&notes, b"pdf").unwrap();
+        let drawn = app.clone();
+        let mut h = Harness::new_state(
+            move |ui, (text, takes): &mut (String, bool)| {
+                let options = MarkdownEditor::new("Notes", 6);
+                markdown_editor(ui, &drawn, "notes", text, if *takes { options.files("task-1") } else { options });
+            },
+            (String::from("First line.\nSecond line."), false),
+        );
+        h.set_size(vec2(1000.0, 500.0)).steps(2);
+        let field = h.get(Role::MultilineTextInput, "Notes").rect;
+        // Not taken by an editor that doesn't take files
+        h.drop_files(std::slice::from_ref(&shot), Some(field.min + vec2(2.0, 8.0)));
+        crate::ui::settle(&mut h);
+        assert_eq!(h.state().0, "First line.\nSecond line.");
+        // On the text, at its start: there
+        h.state_mut().1 = true;
+        h.step();
+        h.drop_files(std::slice::from_ref(&shot), Some(field.min + vec2(2.0, 8.0)));
+        crate::ui::settle(&mut h);
+        h.steps(2);
+        let text = h.state().0.clone();
+        let at = text.find("![Shot-1](../files/task-1/Shot-1.png)").expect("its markdown");
+        assert!(at < text.find("First line.").unwrap(), "where it was let go: {text:?}");
+        assert_eq!(std::fs::read(root.join(".taskproxy/files/task-1/Shot-1.png")).unwrap(), b"png");
+        assert!(h.query(Role::Label, "Put 1 file into the project's .taskproxy/files/task-1 folder and here.").is_some(), "said by the field");
+        // On the preview: at the end, a link for a file that isn't a picture or video
+        h.drop_files(std::slice::from_ref(&notes), Some(vec2(field.max.x + 60.0, field.center().y)));
+        crate::ui::settle(&mut h);
+        h.steps(2);
+        assert!(h.state().0.ends_with("Second line.\n\n[notes.pdf](../files/task-1/notes.pdf)\n"), "{:?}", h.state().0);
+        assert!(root.join(".taskproxy/files/task-1/notes.pdf").exists());
     }
 
     #[test]

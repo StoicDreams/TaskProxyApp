@@ -9,6 +9,8 @@ const FILE: &str = "remote-log.enc";
 pub(crate) const KEEP: usize = 1000;
 /// Errors are cut to this many characters.
 const ERROR_CHARS: usize = 300;
+/// A command's name is cut to this many characters: longer than any command's.
+const CMD_CHARS: usize = 80;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +45,11 @@ impl AuditLog {
             && error.chars().count() > ERROR_CHARS
         {
             entry.error = Some(error.chars().take(ERROR_CHARS).collect::<String>() + "…");
+        }
+        // (A command's name is whatever the browser sent, which needn't be a command's: megabytes of it, kept a
+        // thousand times over and saved, would fill this computer's memory and disk)
+        if entry.cmd.chars().count() > CMD_CHARS {
+            entry.cmd = entry.cmd.chars().take(CMD_CHARS).collect::<String>() + "…";
         }
         self.entries.push_back(entry);
         while self.entries.len() > KEEP {
@@ -95,18 +102,22 @@ pub(crate) async fn load(app: &AppCtx) -> Result<AuditLog, String> {
 
 /// Saves the log if it changed. Called on the autosave interval and on close, not after every command.
 pub(crate) async fn save(app: &AppCtx, log: &Mutex<AuditLog>) -> Result<(), String> {
-    let json = log.lock().map_err(|err| err.to_string())?.take_changes();
-    let Some(json) = json else {
-        return Ok(());
-    };
-    let saved = save_json_to_local_storage("Remote log", app, json, FILE).await.map(|_| ());
-    // (Not saved: still to save, so the next autosave tries again)
-    if saved.is_err()
-        && let Ok(mut log) = log.lock()
-    {
-        log.dirty = true;
-    }
-    saved
+    // (Read once it's this save's turn, so a save begun earlier never lands after this one with fewer entries)
+    crate::appdata::in_save_order(app, FILE, async {
+        let json = log.lock().map_err(|err| err.to_string())?.take_changes();
+        let Some(json) = json else {
+            return Ok(());
+        };
+        let saved = save_json_to_local_storage("Remote log", app, json, FILE).await.map(|_| ());
+        // (Not saved: still to save, so the next autosave tries again)
+        if saved.is_err()
+            && let Ok(mut log) = log.lock()
+        {
+            log.dirty = true;
+        }
+        saved
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -134,6 +145,40 @@ mod tests {
         assert_eq!(latest.len(), KEEP);
         assert_eq!(latest[0].at, KEEP as u64 + 4);
         assert_eq!(latest[KEEP - 1].at, 5);
+    }
+
+    /// Saving the log waits for a save of it begun before and still writing, then writes it as it is by then: the older
+    /// copy, landing last, lost the entries recorded since.
+    #[tokio::test]
+    async fn the_log_saved_lands_after_an_older_save_with_every_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let log = Arc::new(Mutex::new(AuditLog::default()));
+        log.lock().unwrap().record(entry(1));
+        let old = serde_json::to_string(&*log.lock().unwrap()).unwrap();
+        let older = {
+            let app = app.clone();
+            async move { save_json_to_local_storage("Remote log", &app, old, FILE).await.map(|_| ()).unwrap() }
+        };
+        log.lock().unwrap().record(entry(2));
+        let saved = {
+            let (app, log) = (app.clone(), log.clone());
+            async move { save(&app, &log).await }
+        };
+        crate::appdata::tests::lands_after_an_older_save(&app, FILE, older, saved).await.unwrap();
+        assert_eq!(load(&app).await.unwrap().latest().len(), 2);
+    }
+
+    /// A name sent as a command's that is far longer than any command's is cut, not kept whole a thousand times.
+    #[test]
+    fn a_long_command_name_is_cut() {
+        let mut log = AuditLog::default();
+        log.record(Entry { cmd: "é".repeat(5000), ..entry(1) });
+        log.record(entry(2));
+        let latest = log.latest();
+        assert_eq!(latest[1].cmd.chars().count(), CMD_CHARS + 1);
+        assert_eq!(latest[0].cmd, "get_runs", "a command's own name is kept whole");
+        assert!(crate::commands::COMMANDS.iter().all(|(name, _)| name.len() <= CMD_CHARS));
     }
 
     #[test]

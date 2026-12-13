@@ -3,12 +3,19 @@
 //! was found, an Install or Update step for a tool (run in Terminals, or its page opened), Install All, and each
 //! checked again once its install ends. Requirements are added, edited and deleted (asked first) in a dialog of
 //! choices (`setup_edit.rs`). The AI Guide (a tab of Tools) builds the requirements from the project's files
-//! (`guide_actions`, `guide_run`), applied only as chosen in its dialog (`setup_ai.rs`).
+//! (`guide_actions`, `guide_run`), applied only as chosen in its dialog (`setup_ai.rs`). **Detect Requirements** (and
+//! opening a project) finds them from the project's own files without AI (`setup_detect`), shown in the same dialog.
+//! Each install step and each step configuring the project is a script shown to be read before it's run in Terminals
+//! (Proxy Terminal's language where PowerShell isn't installed), and **Write Setup Script** saves the whole setup as
+//! one script in the project (`setup_write_script`), asking first before one there is replaced.
 
 #[path = "setup_edit.rs"]
 mod edit;
 #[path = "setup_ai.rs"]
 mod update_ai;
+
+#[cfg(feature = "record")]
+pub use update_ai::DETECTED_TITLE;
 
 use fabric_ui::Ui;
 use serde_json::{Value, json};
@@ -23,14 +30,52 @@ enum Incoming {
     /// An install's run ended: check again.
     Ended,
     Note(String, &'static str),
-    /// The requirements saved.
-    Saved,
-    /// The project's requirements as its file has them, for the dialog.
-    Listed(String, Vec<Requirement>),
+    /// The requirements saved (the file's new hash, or why not), in the project they were saved in.
+    Saved(Option<String>, Result<String, String>),
+    /// The project's requirements as its file has them, for the dialog, with the file's hash.
+    Listed(String, Vec<Requirement>, String),
     /// A script started without what it needs (`setup-missing`): said in the alerts.
     Missing(String),
     /// What AI proposed for a project (`setup_suggest`).
     Suggested(String, Result<Value, String>),
+    /// What the project's files show it needs (`setup_detect`): asked with the button (its dialog opens), or on opening
+    /// the project (said, to review).
+    Detected(String, Result<Value, String>, bool),
+    /// What Write Setup Script answered, for a project.
+    Wrote(String, Result<Value, String>),
+}
+
+/// The script formats Write Setup Script offers, as chosen: (format, what it's called).
+pub const FORMATS: [(&str, &str); 2] = [("ps1", "PowerShell (PowerShell/Setup.ps1)"), ("proxsh", "Proxy Terminal (Setup.proxsh)")];
+
+/// The buttons' names.
+pub const DETECT: &str = "Detect Requirements";
+pub const WRITE_SCRIPT: &str = "Write Setup Script";
+
+/// What the page shows of each script in a check: (`shown`, `language`) set on each requirement's `install` and each
+/// configure step's `script`: as it is where PowerShell is installed, else Proxy Terminal's translation of it (left as
+/// PowerShell when it can't be translated). Done off the window's thread, with the check.
+pub fn shown_scripts(mut checked: Value) -> Value {
+    let proxy = checked["pwsh"] == false;
+    let show = |item: &mut Value, key: &str| {
+        let Some(script) = item[key].as_str().map(str::to_string) else { return };
+        let translated = if proxy { taskproxy::shell_view::to_proxy(&script).ok().map(|t| t.trim_end().to_string()) } else { None };
+        let (shown, language) = match translated {
+            Some(text) => (text, "proxsh"),
+            None => (script, "pwsh"),
+        };
+        item["shown"] = json!(shown);
+        item["language"] = json!(language);
+    };
+    for r in checked["requirements"].as_array_mut().into_iter().flatten() {
+        show(r, "install");
+    }
+    for step in checked["configure"].as_array_mut().into_iter().flatten() {
+        if step["script"].as_str().is_some_and(|s| !s.is_empty()) {
+            show(step, "script");
+        }
+    }
+    checked
 }
 
 /// The terminal a requirement's install runs in.
@@ -73,6 +118,9 @@ pub struct SetupPage {
     has_file: bool,
     checking: bool,
     pub note: Option<(String, &'static str)>,
+    /// The question asked before running a step from the project's own files in a project not trusted yet: the
+    /// steps (name and script) to run once it's trusted.
+    trust: crate::trust::TrustAsk<Vec<(String, String)>>,
     /// Files to open in Files, for the shell.
     pub open_file: Option<String>,
     /// An install started, for the shell to show in Terminals.
@@ -83,6 +131,9 @@ pub struct SetupPage {
     first_check: Option<String>,
     /// The requirements as the project's file has them, the one edited in the dialog, and what it chooses from.
     listed: Vec<Requirement>,
+    /// The setup file's saves, against the copy read (`save_conflict`): a save refused as the file changed since is
+    /// kept, and shown, until Reload or Save Anyway.
+    saves: crate::save_conflict::Saves<Vec<Requirement>>,
     pub editing: Option<edit::Editing>,
     form: Option<edit::Form>,
     /// The requirement asked to be deleted, as its dialog had it (found again as it was when asked).
@@ -90,6 +141,19 @@ pub struct SetupPage {
     /// Building the requirements with AI asked, and what it proposed (its dialog open).
     suggesting: bool,
     proposing: Option<update_ai::Proposing>,
+    /// Finding the requirements from the project's files, and what was found on opening it, to review.
+    detecting: bool,
+    pub detected: Option<taskproxy::services::setup_suggest::Proposal>,
+    /// What Detect Requirements and Write Setup Script said, by their buttons.
+    pub detect_note: Option<(String, &'static str)>,
+    pub script_note: Option<(String, &'static str)>,
+    /// Write Setup Script: writing, the format being chosen (an index of `FORMATS`) when it's unclear, and the format
+    /// whose file is there (asked before it's replaced).
+    writing: bool,
+    choosing_format: Option<usize>,
+    replacing: Option<String>,
+    /// Variables asked to be shown, for the shell.
+    pub open_variables: bool,
 }
 
 /// What a project's first check says when something's missing: None when all is ready (or can't be checked yet).
@@ -136,7 +200,37 @@ impl SetupPage {
                 }
             })
         };
-        SetupPage { listener, app, wake, inbox, project: None, checked: None, has_file: false, checking: false, note: None, open_file: None, started: None, alerts: Vec::new(), first_check: None, listed: Vec::new(), editing: None, form: None, confirm_delete: None, suggesting: false, proposing: None }
+        SetupPage {
+            listener,
+            app,
+            wake,
+            inbox,
+            project: None,
+            checked: None,
+            has_file: false,
+            checking: false,
+            note: None,
+            trust: crate::trust::TrustAsk::default(),
+            open_file: None,
+            started: None,
+            alerts: Vec::new(),
+            first_check: None,
+            listed: Vec::new(),
+            saves: crate::save_conflict::Saves::default(),
+            editing: None,
+            form: None,
+            confirm_delete: None,
+            suggesting: false,
+            proposing: None,
+            detecting: false,
+            detected: None,
+            detect_note: None,
+            script_note: None,
+            writing: false,
+            choosing_format: None,
+            replacing: None,
+            open_variables: false,
+        }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -158,11 +252,88 @@ impl SetupPage {
         let Some(project) = self.project.clone() else { return };
         self.checking = true;
         let listed = project.clone();
-        self.call("setup_list", json!({}), move |r| Incoming::Listed(listed, r.ok().and_then(|v| serde_json::from_value(v["requirements"].clone()).ok()).unwrap_or_default()));
+        self.call("setup_list", json!({}), move |r| match r.ok().and_then(|v| Some((serde_json::from_value(v["requirements"].clone()).ok()?, v["hash"].as_str()?.to_string()))) {
+            Some((requirements, hash)) => Incoming::Listed(listed, requirements, hash),
+            // (Unread: nothing listed, and a save made from it refused unless the file's still not there)
+            None => Incoming::Listed(listed, Vec::new(), String::new()),
+        });
         self.call("setup_check", json!({}), move |r| {
             let has_file = has_setup_file(&project);
-            Incoming::Checked(project, r, has_file)
+            Incoming::Checked(project, r.map(shown_scripts), has_file)
         });
+    }
+
+    /// Finds the requirements from the project's files: the dialog opens on what's found when `open` (the button),
+    /// else what's new is said, to review (on opening the project). Reads only, trusted or not.
+    pub fn detect(&mut self, open: bool) {
+        let Some(project) = self.project.clone() else { return };
+        if self.detecting {
+            return;
+        }
+        self.detecting = true;
+        if open {
+            self.detect_note = None;
+        }
+        self.call("setup_detect", json!({}), move |r| Incoming::Detected(project, r, open));
+    }
+
+    /// Writes the setup script in `format` (None: the project's scripts' format, asked when it's unclear), replacing
+    /// one there only when `replace`.
+    pub fn write_script(&mut self, format: Option<&str>, replace: bool) {
+        let Some(project) = self.project.clone() else { return };
+        if self.writing {
+            return;
+        }
+        self.writing = true;
+        self.script_note = None;
+        self.call("setup_write_script", json!({ "format": format, "replace": replace }), move |r| Incoming::Wrote(project, r));
+    }
+
+    /// What Write Setup Script answered: the format asked when unclear, a replace asked when there's one, else what
+    /// was written (or why not), by its button.
+    fn wrote(&mut self, project: String, result: Result<Value, String>) {
+        if self.project.as_deref() != Some(project.as_str()) {
+            return;
+        }
+        self.writing = false;
+        match result {
+            Ok(answer) if answer["ask"] == true => self.choosing_format = Some(0),
+            Ok(answer) if answer["exists"].is_string() => self.replacing = answer["format"].as_str().map(String::from),
+            Ok(answer) => {
+                let path = answer["written"].as_str().unwrap_or_default();
+                self.script_note = Some((format!("Wrote {path}: the whole setup, safe to run again. Commit it with the project."), "success"));
+            }
+            Err(err) => self.script_note = Some((format!("The setup script couldn't be written: {err}"), "danger")),
+        }
+    }
+
+    /// What detection found: in its dialog when asked with the button, else kept to review when it adds or changes
+    /// anything (and said once in the alerts).
+    fn detected_now(&mut self, project: String, result: Result<Value, String>, open: bool) {
+        if self.project.as_deref() != Some(project.as_str()) {
+            return;
+        }
+        self.detecting = false;
+        let proposal = match result.and_then(|v| serde_json::from_value::<taskproxy::services::setup_suggest::Proposal>(v).map_err(|err| err.to_string())) {
+            Ok(proposal) => proposal,
+            Err(err) => {
+                if open {
+                    self.detect_note = Some((format!("The project's files couldn't be read for its requirements: {err}"), "danger"));
+                }
+                return;
+            }
+        };
+        if open {
+            self.detected = None;
+            self.proposing = Some(update_ai::Proposing::found(project, proposal));
+            return;
+        }
+        let offered = update_ai::Proposing::offered(&proposal);
+        if offered > 0 {
+            let name = taskproxy::shell_view::open_project(&self.app).map(|p| p.name).unwrap_or_else(|| String::from("This project"));
+            self.alerts.push((format!("{name}'s files show {offered} requirement{} Setup doesn't list yet: open Setup to review {}.", if offered == 1 { "" } else { "s" }, if offered == 1 { "it" } else { "them" }), String::from("info")));
+            self.detected = Some(proposal);
+        }
     }
 
     fn load(&mut self) {
@@ -173,13 +344,23 @@ impl SetupPage {
         self.first_check = project.clone();
         self.project = project;
         self.checked = None;
+        self.saves.reset();
         self.editing = None;
         self.form = None;
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
         self.confirm_delete = None;
         self.suggesting = false;
         self.proposing = None;
+        self.detecting = false;
+        self.detected = None;
+        self.detect_note = None;
+        self.script_note = None;
+        self.writing = false;
+        self.choosing_format = None;
+        self.replacing = None;
         self.check();
+        // (What the project's files show it needs, found as it opens: read only, nothing sent)
+        self.detect(false);
     }
 
     /// Every frame, wherever the window is: a project opened is checked, and what it's missing said once.
@@ -211,21 +392,40 @@ impl SetupPage {
                 Incoming::Missing(said) => self.alerts.push((said, String::from("warning"))),
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
-                Incoming::Saved => {
-                    self.note = Some((String::from("Requirements saved."), "success"));
-                    self.check();
-                }
+                // (A save answered once another project opened is said nowhere: it cleared that project's requirements
+                // found on opening, and said they were saved there)
+                Incoming::Saved(project, _) if project != self.project => {}
+                Incoming::Saved(_, result) => match self.saves.answered(result) {
+                    crate::save_conflict::Answered::Saved(Some(next)) => self.send(next),
+                    crate::save_conflict::Answered::Saved(None) => {
+                        // (What the files showed is looked at again with Detect Requirements, against what's saved now)
+                        self.detected = None;
+                        self.note = Some((String::from("Requirements saved."), "success"));
+                        self.check();
+                    }
+                    crate::save_conflict::Answered::Conflict => self.note = None,
+                    crate::save_conflict::Answered::Failed(err) => {
+                        self.note = Some((format!("The requirements couldn't be saved: {err}"), "danger"));
+                        // (What the file holds listed again, in place of the change that wasn't saved)
+                        self.check();
+                    }
+                },
                 Incoming::Suggested(project, result) => self.suggested(project, result),
-                Incoming::Listed(project, listed) => {
-                    if self.project.as_deref() == Some(project.as_str()) {
+                Incoming::Detected(project, result, open) => self.detected_now(project, result, open),
+                Incoming::Wrote(project, result) => self.wrote(project, result),
+                Incoming::Listed(project, listed, hash) => {
+                    // (While a save is on its way, or refused, the dialogs keep building on the screen's own change)
+                    if self.project.as_deref() == Some(project.as_str()) && !self.saves.saving() && self.saves.conflict.is_none() {
                         self.listed = listed;
+                        self.saves.read(&hash);
                     }
                 }
             }
         }
     }
 
-    /// Runs a requirement's install step in Terminals (one at a time, queued).
+    /// Runs a requirement's install step, or a configure step, in Terminals (one at a time, queued): its PowerShell,
+    /// which Proxy Terminal runs as the translation shown where PowerShell isn't installed.
     fn install(&mut self, name: &str, command: &str) {
         let terminal = terminal_of(name);
         let request = json!({ "terminalId": terminal, "scriptContent": command, "args": [], "inSeparateWindow": false, "queue": true, "isPageScript": false });
@@ -240,30 +440,67 @@ impl SetupPage {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load();
         self.receive();
+        let wake = self.wake.clone();
+        if let Some(steps) = self.trust.ui(ui, &self.app, &wake) {
+            for (name, command) in steps {
+                self.install(&name, &command);
+            }
+        }
         let rows: Option<Vec<Value>> = match &self.checked {
             Some(Ok(checked)) if self.project.is_some() => Some(checked["requirements"].as_array().cloned().unwrap_or_default()),
             _ => None,
         };
-        // Its file, when there is one, then Add Requirement
+        let configure: Vec<Value> = match &self.checked {
+            Some(Ok(checked)) => checked["configure"].as_array().cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        // Its file, when there is one, Detect Requirements and Write Setup Script, then Add Requirement at the right
         let has_file = rows.is_some() && self.has_file;
         let mut actions = Vec::new();
         if has_file {
             actions.push(crate::widgets::Action::icon("Open setup.json", "file", "secondary"));
         }
         if rows.is_some() {
+            actions.push(crate::widgets::Action::icon(DETECT, "magnifying-glass", "secondary").enabled(!self.detecting));
+            actions.push(crate::widgets::Action::icon(WRITE_SCRIPT, "save", "secondary").enabled(!self.writing && self.has_file));
             actions.push(crate::widgets::Action::icon("Add Requirement", "plus", "success"));
         }
-        let pressed = crate::layout::screen_header(ui, "Setup", Some("What the project needs on a computer, checked on this one, with a button to install what's missing."), &actions);
-        if has_file && pressed[0].clicked() {
-            crate::files::open_in_files(&self.app, SETUP_FILE);
-            self.open_file = Some(SETUP_FILE.to_string());
+        let pressed = crate::layout::screen_header(ui, "Setup", Some("What the project needs on a computer, checked on this one, with a script to install what's missing and configure the project."), &actions);
+        let mut at = 0;
+        if has_file {
+            if pressed[0].clicked() {
+                crate::files::open_in_files(&self.app, SETUP_FILE);
+                self.open_file = Some(SETUP_FILE.to_string());
+            }
+            at += 1;
         }
-        if rows.is_some() && pressed.last().is_some_and(|p| p.clicked()) {
-            self.open_editor(None, &Requirement::default());
+        if rows.is_some() {
+            ui.tooltip(&pressed[at], "Read the project's files (manifests, toolchain files, scripts) for what it needs, without AI: nothing is sent anywhere.");
+            if pressed[at].clicked() {
+                self.detect(true);
+            }
+            ui.tooltip(&pressed[at + 1], if self.has_file { "Save the whole setup as one script in the project, which installs what's missing and configures the project." } else { "Add a requirement first." });
+            if pressed[at + 1].clicked() && self.has_file {
+                self.write_script(None, false);
+            }
+            if pressed[at + 2].clicked() {
+                self.open_editor(None, &Requirement::default());
+            }
         }
         if self.project.is_none() {
             ui.wrapped_label("Open a project to see what it needs.");
             return;
+        }
+        // What the header's buttons said, by them
+        if self.detecting && self.detected.is_none() {
+            ui.weak("Reading the project's files for what it needs…");
+        }
+        for note in [&mut self.detect_note, &mut self.script_note] {
+            if let Some((text, variant)) = note.clone()
+                && crate::widgets::alert(ui, &text, variant, true)
+            {
+                *note = None;
+            }
         }
         if self.suggesting {
             ui.weak(update_ai::UPDATING);
@@ -272,6 +509,27 @@ impl SetupPage {
             && crate::widgets::alert(ui, &text, variant, true)
         {
             self.note = None;
+        }
+        // A save refused as the setup file changed since it was read: Reload or Save Anyway
+        match self.saves.ui(ui, SETUP_FILE) {
+            Some(crate::save_conflict::Choice::Reload) => self.check(),
+            Some(crate::save_conflict::Choice::SaveAnyway) => {
+                if let Some(next) = self.saves.save_anyway() {
+                    self.send(next);
+                }
+            }
+            None => {}
+        }
+        // What the files showed on opening, to review
+        if let Some(found) = &self.detected {
+            let offered = update_ai::Proposing::offered(found);
+            let said = format!("The project's files show {offered} requirement{} not listed here yet, or listed with another version.", if offered == 1 { "" } else { "s" });
+            let (_, pressed) = crate::widgets::action_row(ui, |ui| ui.wrapped_label(&said), &[crate::widgets::Action::icon("Review Detected Requirements", "eye", "info")]);
+            if pressed[0].clicked()
+                && let (Some(project), Some(found)) = (self.project.clone(), self.detected.take())
+            {
+                self.proposing = Some(update_ai::Proposing::found(project, found));
+            }
         }
         let rows = match (&self.checked, rows) {
             (_, Some(rows)) => rows,
@@ -289,17 +547,20 @@ impl SetupPage {
         self.editor_ui(ui, &listed);
         self.delete_ui(ui, &listed);
         self.proposal_ui(ui);
+        self.write_ui(ui);
         if rows.is_empty() {
-            let what = format!("A requirement is what this project needs on a computer, saved in {SETUP_FILE}: tools with the versions it takes (.NET, Node.js, PowerShell, Git, Docker, Python, Rust and Go are ready-made, chosen from a list), other programs, variables that must have a value, files that must exist, and ports that must be free. Everyone who opens the project then sees here what their computer is missing, with a button to install it.");
+            let what = format!("A requirement is what this project needs on a computer, saved in {SETUP_FILE}: tools with the versions it takes (.NET, Node.js, PowerShell, Git, Docker, Python, Rust, Go and the tools installed with them are ready-made, chosen from a list), other programs, PowerShell modules, variables that must have a value, files that must exist, and ports that must be free. Everyone who opens the project then sees here what their computer is missing, with a script to install it. {DETECT} finds them from the project's files.");
             if crate::layout::empty_state(ui, "No requirements yet", &what, Some(crate::widgets::Action::icon("Add Requirement", "plus", "success"))) {
                 self.open_editor(None, &Requirement::default());
             }
             return;
         }
+        // (A step from the project's own files asks to trust the project before it runs, when it isn't yet)
         let trusted = taskproxy::shell_view::open_project_trusted(&self.app);
-        let installable = |r: &Value| r["install"].as_str().is_some() && (trusted || r["own"] != true);
+        let needs_trust = |r: &Value| !trusted && r["own"] == true;
         // How many are ready, with Check Again and Install All at the right
-        let pending: Vec<(String, String)> = rows.iter().filter(|r| installable(r)).map(|r| (r["name"].as_str().unwrap_or_default().to_string(), r["install"].as_str().unwrap_or_default().to_string())).collect();
+        let pending: Vec<(String, String)> = rows.iter().filter(|r| r["install"].as_str().is_some()).map(|r| (r["name"].as_str().unwrap_or_default().to_string(), r["install"].as_str().unwrap_or_default().to_string())).collect();
+        let pending_needs_trust = rows.iter().any(|r| r["install"].as_str().is_some() && needs_trust(r));
         let ready = rows.iter().filter(|r| r["state"] == "met").count();
         let (_, pressed) = crate::layout::toolbar(
             ui,
@@ -312,14 +573,19 @@ impl SetupPage {
             self.check();
         }
         if pressed[1].clicked() {
-            for (name, command) in pending {
-                self.install(&name, &command);
+            if pending_needs_trust {
+                self.trust.ask(pending);
+            } else {
+                for (name, command) in pending {
+                    self.install(&name, &command);
+                }
             }
         }
         let mut edit = None;
-        let mut install = None;
+        let mut install: Option<(String, String, bool)> = None;
         let mut page = None;
-        ui.scroll_area("setup", f32::INFINITY, |ui| {
+        let mut variables = false;
+        crate::layout::page_scroll_area(ui, "setup", |ui| {
             for (i, r) in rows.iter().enumerate() {
                 let name = r["name"].as_str().unwrap_or_default().to_string();
                 let (said, variant) = state_text(r["state"].as_str().unwrap_or_default());
@@ -333,6 +599,13 @@ impl SetupPage {
                             crate::widgets::badge(ui, said, variant);
                         });
                         ui.weak(&format!("Needs {}; found {}.", r["needs"].as_str().unwrap_or_default(), r["found"].as_str().unwrap_or_default()));
+                        // The script that installs it, to read before it runs
+                        if let Some(shown) = r["shown"].as_str() {
+                            if r["admin"] == true {
+                                ui.small("Needs administrator rights: the system asks for your password in Terminals.");
+                            }
+                            crate::webui_md::code_ui(ui, r["language"].as_str().unwrap_or("pwsh"), &format!("{name}'s install script"), shown);
+                        }
                         // Its install page, Edit (where Delete is), then Install or Update last
                         let install_page = format!("Open {name}'s Install Page");
                         let step = if r["state"] == "version" { format!("Update {name}") } else { format!("Install {name}") };
@@ -344,7 +617,7 @@ impl SetupPage {
                             actions.push(crate::widgets::Action::icon("Edit", "pencil", "secondary"));
                         }
                         if r["install"].as_str().is_some() {
-                            actions.push(crate::widgets::Action::icon(&step, "download", "primary").enabled(installable(r)));
+                            actions.push(crate::widgets::Action::icon(&step, "download", "primary"));
                         }
                         let (_, pressed) = crate::widgets::action_row(ui, |_| {}, &actions);
                         let mut at = 0;
@@ -362,15 +635,65 @@ impl SetupPage {
                             at += 1;
                         }
                         if let Some(command) = r["install"].as_str() {
-                            ui.tooltip(&pressed[at], if installable(r) { command } else { "This step comes from the project's files: trust the project (run one of its scripts) to run it." });
-                            if pressed[at].clicked() && installable(r) {
-                                install = Some((name.clone(), command.to_string()));
+                            ui.tooltip(&pressed[at], if needs_trust(r) { "Run the script above in Terminals, once you trust the project it comes from" } else { "Run the script above in Terminals" });
+                            if pressed[at].clicked() {
+                                install = Some((name.clone(), command.to_string(), needs_trust(r)));
+                            }
+                        }
+                    });
+                });
+            }
+            // Then the steps that configure the project, each a script to read before it runs
+            if !configure.is_empty() {
+                crate::layout::section(ui, "Configure the project", Some("Once its tools are installed: each step's script is shown before it runs in Terminals."), |_| {});
+            }
+            for (i, step) in configure.iter().enumerate() {
+                let title = step["title"].as_str().unwrap_or_default().to_string();
+                if i > 0 {
+                    ui.add_space(crate::layout::ROW_GAP);
+                }
+                ui.push_id(("configure", i), |ui| {
+                    crate::widgets::bordered(ui, fabric_ui::Color::TRANSPARENT, None, |ui| {
+                        crate::widgets::row_strong(ui, &title);
+                        ui.wrapped_label(step["about"].as_str().unwrap_or_default());
+                        if step["admin"] == true {
+                            ui.small("May need administrator rights: the system asks for your password in Terminals.");
+                        }
+                        let asks = needs_trust(step);
+                        if let Some(shown) = step["shown"].as_str() {
+                            crate::webui_md::code_ui(ui, step["language"].as_str().unwrap_or("pwsh"), &format!("{title}: script"), shown);
+                        }
+                        // Variables (where its values go), then Run at the right
+                        let mut actions = Vec::new();
+                        let link = step["link"] == "variables";
+                        if link {
+                            actions.push(crate::widgets::Action::icon("Open Variables", "key", if step["script"].as_str().is_some_and(|s| !s.is_empty()) { "secondary" } else { "primary" }));
+                        }
+                        let script = step["script"].as_str().filter(|s| !s.is_empty());
+                        if script.is_some() {
+                            actions.push(crate::widgets::Action::icon("Run", "play", "primary"));
+                        }
+                        let (_, pressed) = crate::widgets::action_row(ui, |_| {}, &actions);
+                        if link {
+                            ui.access(&pressed[0], fabric_ui::Role::Button, &format!("Open Variables for {title}"));
+                            if pressed[0].clicked() {
+                                variables = true;
+                            }
+                        }
+                        if let (Some(script), Some(run)) = (script, pressed.last()) {
+                            ui.access(run, fabric_ui::Role::Button, &format!("Run {title}"));
+                            ui.tooltip(run, if asks { "Run the script above in Terminals, once you trust the project whose code it runs" } else { "Run the script above in Terminals" });
+                            if run.clicked() {
+                                install = Some((title.clone(), script.to_string(), asks));
                             }
                         }
                     });
                 });
             }
         });
+        if variables {
+            self.open_variables = true;
+        }
         if let Some(page) = page {
             self.call("open_url", json!({ "url": page }), |r| match r {
                 Ok(_) => Incoming::Note(String::new(), "info"),
@@ -382,8 +705,40 @@ impl SetupPage {
         {
             self.open_editor(Some(i), &found.clone());
         }
-        if let Some((name, command)) = install {
-            self.install(&name, &command);
+        match install {
+            Some((name, command, true)) => self.trust.ask(vec![(name, command)]),
+            Some((name, command, false)) => self.install(&name, &command),
+            None => {}
+        }
+    }
+
+    /// Write Setup Script's dialogs: the format chosen when the project's scripts don't say (Cancel at the left, Write
+    /// at the right), and whether to replace the script that's there (Cancel at the left, Replace at the right).
+    fn write_ui(&mut self, ui: &mut Ui) {
+        if let Some(mut at) = self.choosing_format.take() {
+            let mut open = true;
+            let labels: Vec<&str> = FORMATS.iter().map(|(_, l)| *l).collect();
+            let answer = crate::layout::DialogForm::new(WRITE_SCRIPT, &[crate::widgets::Action::icon("Write", "save", "success")]).width(560.0).show(ui, &mut open, |ui| {
+                ui.wrapped_label("The project has scripts of both kinds, or none: choose which the setup script is. PowerShell's runs wherever PowerShell is installed; Proxy Terminal's runs in Task Proxy, or with Proxy Terminal's own program.");
+                crate::widgets::select_with(ui, "Write it as", &mut at, &labels, &["terminal", "terminal"], fabric_ui::TileSelect::default());
+            });
+            if answer.pressed == Some(0) {
+                self.write_script(Some(FORMATS[at.min(FORMATS.len() - 1)].0), false);
+            } else if open && answer.stays_open() {
+                self.choosing_format = Some(at);
+            }
+        }
+        if let Some(format) = self.replacing.clone() {
+            let mut open = true;
+            let path = if format == "proxsh" { taskproxy::services::setup_script::PROXSH_PATH } else { taskproxy::services::setup_script::PS1_PATH };
+            if let Some(yes) = ui.confirm_dialog(&mut open, "Replace Setup Script", &format!("{path} is there already. Replace it with the setup written from the requirements now? What's in it now is lost unless it's committed."), "Replace", "Cancel") {
+                self.replacing = None;
+                if yes {
+                    self.write_script(Some(&format), true);
+                }
+            } else if !open {
+                self.replacing = None;
+            }
         }
     }
 }
@@ -405,6 +760,20 @@ mod tests {
         page.confirm_delete = Some(Requirement { tool: String::from("git"), ..Default::default() });
         page.load();
         assert!(page.confirm_delete.is_none());
+    }
+
+    /// Requirements saved in one project, answered once another opened, say nothing there and leave what its files
+    /// showed on opening to review (the answer cleared it and said "Requirements saved.").
+    #[test]
+    fn a_save_answered_after_another_project_opened_leaves_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = SetupPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/now"));
+        page.detected = Some(taskproxy::services::setup_suggest::Proposal::default());
+        page.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/projects/before")), Ok(String::from("theirs"))));
+        page.receive();
+        assert!(page.detected.is_some() && page.note.is_none(), "{:?}", page.note);
     }
 
     #[test]
@@ -534,6 +903,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "checked", &|h| h.query(Role::Button, "Edit Node.js").is_some());
         assert_eq!(page.borrow().guide_actions().iter().map(|(id, _, _)| *id).collect::<Vec<_>>(), vec![update_ai::BUILD]);
@@ -606,6 +976,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "checked", &|h| h.query(Role::Button, "Add Requirement").is_some());
         h.click(Role::Button, "Add Requirement").step();
@@ -649,6 +1020,247 @@ mod tests {
         until(&mut h, "deleted", &|h| h.query(Role::Label, "No requirements yet").is_some());
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join(SETUP_FILE)).unwrap()).unwrap();
         assert_eq!(saved["requirements"], json!([]));
+    }
+
+    /// A requirement saved after the setup file changed on disk (a pull) is refused and shown as a conflict by the
+    /// screen's saves, the file left as it is; Reload (asked first) lists the file's requirements, and Save Anyway
+    /// writes the change over the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_over_a_setup_file_changed_since_is_a_conflict_until_reloaded_or_saved_anyway() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(SETUP_FILE), r#"{"requirements":[{"tool":"git"}]}"#).unwrap();
+        let app = opened(&root, &dir.path().join("data"), false).await;
+        let page = std::rc::Rc::new(std::cell::RefCell::new(SetupPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1400.0)).step();
+        until(&mut h, "listed", &|h| h.query(Role::Button, "Edit Git").is_some());
+        until(&mut h, "read", &|_| page.borrow().listed.len() == 1);
+        let add_dotnet = |h: &mut Harness<'_>| {
+            h.click(Role::Button, "Add Requirement").step();
+            h.pass_time(1.0).steps(2);
+            h.click(Role::ComboBox, "Tool").steps(2);
+            h.click(Role::ListBoxOption, ".NET SDK").steps(2);
+            h.click(Role::Button, "Save Requirement").step();
+        };
+        // A pull adds Node.js meanwhile
+        let theirs = r#"{"requirements":[{"tool":"git"},{"tool":"node"}]}"#;
+        std::fs::write(root.join(SETUP_FILE), theirs).unwrap();
+        add_dotnet(&mut h);
+        until(&mut h, "the conflict", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        assert_eq!(std::fs::read_to_string(root.join(SETUP_FILE)).unwrap(), theirs, "nothing written over it");
+        assert_eq!(page.borrow().listed.len(), 2, "the change kept until chosen");
+        // Reload asks first, then lists what the file holds
+        h.click(Role::Button, "Reload").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Discard My Change").step();
+        until(&mut h, "read again", &|h| h.query(Role::Button, "Edit Node.js").is_some() && h.query(Role::Button, "Save Anyway").is_none());
+        assert_eq!(page.borrow().listed.iter().map(|r| r.tool.as_str()).collect::<Vec<_>>(), ["git", "node"]);
+        assert_eq!(std::fs::read_to_string(root.join(SETUP_FILE)).unwrap(), theirs);
+        // Changed again meanwhile: Save Anyway writes the change over it
+        std::fs::write(root.join(SETUP_FILE), r#"{"requirements":[{"tool":"python"}]}"#).unwrap();
+        add_dotnet(&mut h);
+        until(&mut h, "the conflict again", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        h.click(Role::Button, "Save Anyway").step();
+        until(&mut h, "saved anyway", &|h| h.query(Role::Label, "Requirements saved.").is_some());
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join(SETUP_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["requirements"], json!([{ "tool": "git" }, { "tool": "node" }, { "tool": "dotnet" }]));
+    }
+
+    /// A project opened in a test, its page drawn by a harness; trusted when `trusted`.
+    async fn opened(root: &std::path::Path, data: &std::path::Path, trusted: bool) -> AppCtx {
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(data.to_path_buf()), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path.clone() } })).unwrap()).await.unwrap();
+        if trusted {
+            let trust = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
+            taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(trust).unwrap()).await.unwrap();
+        }
+        app
+    }
+
+    fn until(h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool) {
+        let started = Instant::now();
+        while !done(h) {
+            assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+            crate::ui::settle(h);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        crate::ui::settle(h);
+    }
+
+    /// Opening a project finds what its files show it needs (said, to review); Detect Requirements opens the dialog
+    /// with the new and changed ones checked and the one no longer found unchecked; Apply saves only what's checked.
+    /// An untrusted project's files are read the same, and nothing of it is run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detect_requirements_proposes_what_the_files_show_and_saves_only_those_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{ "engines": { "node": ">=22" }, "packageManager": "pnpm@9.1.0" }"#).unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/x\n\ngo 1.22\n").unwrap();
+        std::fs::write(root.join(SETUP_FILE), r#"{ "requirements": [{ "tool": "node", "min": "20" }, { "tool": "docker" }] }"#).unwrap();
+        let app = opened(&root, &dir.path().join("data"), false).await;
+        let played = taskproxy::os::play(&app);
+        let page = std::rc::Rc::new(std::cell::RefCell::new(SetupPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1100.0, 1400.0)).step();
+        until(&mut h, "found on opening", &|h| h.query(Role::Button, "Review Detected Requirements").is_some());
+        assert!(page.borrow().alerts.iter().any(|(said, _)| said == "repo's files show 3 requirements Setup doesn't list yet: open Setup to review them."), "{:?}", page.borrow().alerts);
+        h.click(Role::Button, DETECT);
+        until(&mut h, "the dialog", &|h| h.query(Role::Dialog, update_ai::DETECTED_TITLE).is_some());
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.get_label("Changes: oldest version from 20 to 22.");
+        h.get_label("package.json's packageManager is pnpm@9.1.0 (from package.json)");
+        assert_eq!(h.get(Role::CheckBox, "Go").toggled, Some(true.into()), "new ones start checked");
+        assert_eq!(h.get(Role::CheckBox, "Remove Docker").toggled, Some(false.into()), "removals never start checked");
+        h.click(Role::CheckBox, "Go");
+        h.click(Role::CheckBox, "Remove Docker");
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Apply");
+        let started = Instant::now();
+        loop {
+            let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join(SETUP_FILE)).unwrap()).unwrap();
+            if saved["requirements"] != json!([{ "tool": "node", "min": "20" }, { "tool": "docker" }]) {
+                assert_eq!(saved["requirements"], json!([{ "tool": "node", "min": "22" }, { "tool": "pnpm", "min": "9.1.0" }]));
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{saved}");
+            crate::ui::settle(&mut h);
+        }
+        until(&mut h, "saved", &|h| h.query(Role::Label, "Requirements saved.").is_some());
+        assert!(h.query(Role::Button, "Review Detected Requirements").is_none(), "reviewed");
+        assert!(played.calls().iter().all(|c| c.program != "pwsh"), "nothing of the project's run: {:?}", played.calls());
+    }
+
+    /// Each requirement missing shows the script that installs it, to read first; the steps that configure the
+    /// project each show theirs with Run, which runs it in Terminals, and a variable to set opens Variables.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn install_and_configure_scripts_are_shown_before_they_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(".env.example"), "API_TOKEN=\n").unwrap();
+        std::fs::write(root.join(SETUP_FILE), r#"{ "requirements": [{ "tool": "git" }, { "variable": "API_TOKEN" }, { "file": ".env" }] }"#).unwrap();
+        let app = opened(&root, &dir.path().join("data"), true).await;
+        let played = taskproxy::os::play(&app);
+        played.set_os_release("ID=ubuntu\nID_LIKE=debian\n");
+        let _runs = crate::testing::play_pwsh_on(&played, |_, _| 0);
+        let page = std::rc::Rc::new(std::cell::RefCell::new(SetupPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1100.0, 2400.0)).step();
+        until(&mut h, "checked", &|h| h.query(Role::Button, "Install Git").is_some() && h.query(Role::Button, "Run Create .env from .env.example").is_some());
+        h.get_label("Git's install script");
+        if cfg!(target_os = "linux") {
+            h.get_label("Needs administrator rights: the system asks for your password in Terminals.");
+        }
+        h.get_label("Create .env from .env.example: script");
+        h.click(Role::Button, "Run Create .env from .env.example");
+        crate::ui::settle(&mut h);
+        assert_eq!(page.borrow().started.as_deref(), Some("Setup: Create .env from .env.example"));
+        h.click(Role::Button, "Open Variables for Set API_TOKEN in Variables");
+        crate::ui::settle(&mut h);
+        assert!(page.borrow().open_variables);
+    }
+
+    /// A step from the project's own files, in a project not trusted yet, asks to trust it before it runs: Cancel runs
+    /// nothing, Trust Project runs it (2026-12-12: its button was disabled, its tooltip saying to run one of the
+    /// project's scripts).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_projects_own_step_asks_to_trust_it_then_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        let own = "echo own";
+        std::fs::write(root.join(SETUP_FILE), json!({ "requirements": [{ "tool": "git", "min": "99", "install": { "linux-apt": own, "linux": own, "windows": own, "macos": own } }] }).to_string()).unwrap();
+        let app = opened(&root, &dir.path().join("data"), false).await;
+        let played = taskproxy::os::play(&app);
+        played.set_os_release("ID=ubuntu\nID_LIKE=debian\n");
+        played.program("git", |mut call| {
+            call.print("git version 2.0.0\n");
+            0
+        });
+        let runs = crate::testing::play_pwsh_on(&played, |_, _| 0);
+        let page = std::rc::Rc::new(std::cell::RefCell::new(SetupPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1100.0, 1600.0)).step();
+        until(&mut h, "checked", &|h| h.query(Role::Button, "Update Git").is_some());
+        h.click(Role::Button, "Update Git");
+        until(&mut h, "asked", &|h| h.query(Role::Button, "Trust Project").is_some());
+        h.click(Role::Button, "Cancel");
+        until(&mut h, "cancelled", &|h| h.query(Role::Button, "Trust Project").is_none());
+        assert!(page.borrow().started.is_none() && !taskproxy::shell_view::open_project_trusted(&app), "nothing ran");
+        h.click(Role::Button, "Update Git");
+        until(&mut h, "asked again", &|h| h.query(Role::Button, "Trust Project").is_some());
+        h.click(Role::Button, "Trust Project");
+        until(&mut h, "ran once trusted", &|_| runs.lock().unwrap().iter().any(|r| r.script.contains(own)));
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
+    }
+
+    /// Where PowerShell isn't installed, each script is shown as Proxy Terminal's, which is what runs it.
+    #[test]
+    fn scripts_show_as_proxy_terminals_without_powershell() {
+        let checked = json!({ "pwsh": false, "requirements": [{ "install": "if (Get-Command git -ErrorAction SilentlyContinue) { Write-Host 'there' }" }], "configure": [{ "script": "" }, { "script": "Copy-Item -LiteralPath '.env.example' -Destination '.env'" }] });
+        let shown = shown_scripts(checked);
+        assert_eq!(shown["requirements"][0]["language"], "proxsh");
+        assert!(shown["requirements"][0]["shown"].as_str().unwrap().contains("which --info git"), "{shown}");
+        assert_eq!(shown["configure"][1]["shown"], "# proxsh: powershell\ncp \".env.example\" \".env\"");
+        assert!(shown["configure"][0]["shown"].is_null(), "a step with nothing to run shows no script");
+        let with = shown_scripts(json!({ "pwsh": true, "requirements": [{ "install": "winget install Git.Git" }] }));
+        assert_eq!((with["requirements"][0]["language"].as_str(), with["requirements"][0]["shown"].as_str()), (Some("pwsh"), Some("winget install Git.Git")));
+    }
+
+    /// Write Setup Script asks the format when the project's scripts don't say, writes it, and asks before replacing
+    /// it (Cancel keeps it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn write_setup_script_asks_its_format_and_before_replacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(SETUP_FILE), r#"{ "requirements": [{ "tool": "git" }] }"#).unwrap();
+        let app = opened(&root, &dir.path().join("data"), false).await;
+        let page = std::rc::Rc::new(std::cell::RefCell::new(SetupPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1100.0, 1400.0)).step();
+        until(&mut h, "checked", &|h| h.query(Role::Button, WRITE_SCRIPT).is_some_and(|b| !b.disabled));
+        h.click(Role::Button, WRITE_SCRIPT);
+        until(&mut h, "the format asked", &|h| h.query(Role::Dialog, WRITE_SCRIPT).is_some());
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::ComboBox, "Write it as");
+        crate::ui::settle(&mut h);
+        h.click(Role::ListBoxOption, FORMATS[1].1);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Write");
+        until(&mut h, "written", &|h| h.query(Role::Label, "Wrote Setup.proxsh: the whole setup, safe to run again. Commit it with the project.").is_some());
+        let prox = std::fs::read_to_string(root.join(taskproxy::services::setup_script::PROXSH_PATH)).unwrap();
+        assert!(prox.contains("# Git: any version") && prox.contains("which"), "{prox}");
+        // Again: the project's scripts are Proxy Terminal's now, and its file is there, so it's asked first
+        std::fs::write(root.join(taskproxy::services::setup_script::PROXSH_PATH), "# mine\n").unwrap();
+        h.click(Role::Button, WRITE_SCRIPT);
+        until(&mut h, "asked to replace", &|h| h.query(Role::AlertDialog, "Replace Setup Script").is_some());
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Cancel");
+        crate::ui::settle(&mut h);
+        assert_eq!(std::fs::read_to_string(root.join(taskproxy::services::setup_script::PROXSH_PATH)).unwrap(), "# mine\n", "kept");
+        h.click(Role::Button, WRITE_SCRIPT);
+        until(&mut h, "asked again", &|h| h.query(Role::AlertDialog, "Replace Setup Script").is_some());
+        h.pass_time(1.0);
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Replace");
+        let started = Instant::now();
+        while std::fs::read_to_string(root.join(taskproxy::services::setup_script::PROXSH_PATH)).unwrap() == "# mine\n" {
+            assert!(started.elapsed() < Duration::from_secs(60), "not replaced");
+            crate::ui::settle(&mut h);
+        }
     }
 
     /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.

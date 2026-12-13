@@ -33,6 +33,16 @@ pub const FORMATS_FILE: &str = ".taskproxy/logs/formats.json";
 pub const REPORTS_FILE: &str = ".taskproxy/logs/reports.json";
 /// The most entries a source keeps; the oldest go first.
 pub const MOST_ENTRIES: usize = 1_000_000;
+/// The most all the indexed sources' entries may hold in memory together, in bytes (their text and fields): each
+/// source's share is this over how many are indexed, its oldest let go past it. A million entries of the longest kept
+/// would be tens of gigabytes, and a limit for each source alone grew with every source added. Small in tests, which
+/// fill it.
+const MOST_HELD: usize = if cfg!(test) { 2 * 1024 * 1024 } else { 256 * 1024 * 1024 };
+
+/// A source's share of `MOST_HELD` while `sources` are indexed.
+fn share_of(sources: usize) -> usize {
+    MOST_HELD / sources.max(1)
+}
 /// The longest entry kept, in bytes.
 const MOST_ENTRY: usize = 32 * 1024;
 /// How much of a file is read in a pass.
@@ -436,11 +446,12 @@ pub fn csv_record(text: &str) -> (Vec<String>, usize) {
 
 /// A project's own formats (none saved: none).
 fn project_formats(root: &Path) -> Result<Vec<LogFormat>, String> {
-    match std::fs::read_to_string(root.join(FORMATS_FILE)) {
-        Ok(text) => serde_json::from_str::<Formats>(&text).map(|f| f.formats).map_err(|err| format!("{FORMATS_FILE} can't be read: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(format!("{FORMATS_FILE} can't be read: {err}")),
-    }
+    project_formats_read(root).map(|(formats, _)| formats)
+}
+
+/// A project's own formats with the hash of the file they were read from.
+fn project_formats_read(root: &Path) -> Result<(Vec<LogFormat>, String), String> {
+    super::whole_files::read_json::<Formats>(root, FORMATS_FILE).map(|(f, hash)| (f.formats, hash))
 }
 
 /// Every format a project can use: its own, then the built-in ones it doesn't replace.
@@ -450,14 +461,16 @@ pub(crate) fn all_formats(root: &Path) -> Result<Vec<LogFormat>, String> {
     Ok(own.into_iter().chain(built).collect())
 }
 
-/// The open project's formats and the built-in ones.
+/// The open project's formats and the built-in ones, with the hash of the project's file, which a save is sent with.
 pub fn logs_formats(app: &AppCtx) -> Result<Value, String> {
     let root = logs::root(app)?;
-    Ok(json!({ "project": project_formats(&root)?, "builtIn": built_in(), "file": FORMATS_FILE }))
+    let (project, hash) = project_formats_read(&root)?;
+    Ok(json!({ "project": project, "builtIn": built_in(), "file": FORMATS_FILE, "hash": hash }))
 }
 
-/// Saves the open project's own formats, each checked.
-pub fn logs_save_formats(app: &AppCtx, formats: Vec<LogFormat>) -> Result<(), String> {
+/// Saves the open project's own formats, each checked, unless the file changed since `base` was read
+/// (`whole_files`). The new hash.
+pub fn logs_save_formats(app: &AppCtx, formats: Vec<LogFormat>, base: &super::whole_files::Base) -> Result<String, String> {
     let mut ids = std::collections::HashSet::new();
     for f in &formats {
         if f.id.trim().is_empty() || !ids.insert(f.id.clone()) {
@@ -468,9 +481,7 @@ pub fn logs_save_formats(app: &AppCtx, formats: Vec<LogFormat>) -> Result<(), St
     for f in &formats {
         Reader::of(&whole(&f.id, &all, 0)?)?;
     }
-    let root = logs::root(app)?;
-    let text = serde_json::to_string_pretty(&Formats { formats }).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_in_project(&root, &root.join(FORMATS_FILE), text.as_bytes()).map_err(|err| format!("{FORMATS_FILE} can't be saved: {err}"))
+    super::whole_files::save_json(&logs::root(app)?, FORMATS_FILE, &Formats { formats }, base)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -490,21 +501,19 @@ pub struct Reports {
     pub reports: Vec<Report>,
 }
 
-pub fn logs_reports(app: &AppCtx) -> Result<Reports, String> {
-    match std::fs::read_to_string(logs::root(app)?.join(REPORTS_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{REPORTS_FILE} can't be read: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Reports::default()),
-        Err(err) => Err(format!("{REPORTS_FILE} can't be read: {err}")),
-    }
+/// The open project's saved reports with the hash of the file they were read from, which a save is sent with.
+pub fn logs_reports(app: &AppCtx) -> Result<super::whole_files::Read<Reports>, String> {
+    let (value, hash) = super::whole_files::read_json(&logs::root(app)?, REPORTS_FILE)?;
+    Ok(super::whole_files::Read { value, hash })
 }
 
-pub fn logs_save_reports(app: &AppCtx, reports: Reports) -> Result<(), String> {
+/// Saves the open project's reports, each named, unless the file changed since `base` was read (`whole_files`). The
+/// new hash.
+pub fn logs_save_reports(app: &AppCtx, reports: Reports, base: &super::whole_files::Base) -> Result<String, String> {
     if reports.reports.iter().any(|r| r.name.trim().is_empty()) {
         return Err(String::from("Each report needs a name."));
     }
-    let text = serde_json::to_string_pretty(&reports).map_err(|err| err.to_string())? + "\n";
-    let root = logs::root(app)?;
-    crate::common::write_in_project(&root, &root.join(REPORTS_FILE), text.as_bytes()).map_err(|err| format!("{REPORTS_FILE} can't be saved: {err}"))
+    super::whole_files::save_json(&logs::root(app)?, REPORTS_FILE, &reports, base)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -522,6 +531,30 @@ impl Entry {
     fn field(&self, name: &str) -> Option<&str> {
         self.fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| &**v)
     }
+
+    /// About how many bytes it holds in memory.
+    fn held(&self) -> usize {
+        std::mem::size_of::<Entry>() + self.text.len() + self.fields.iter().map(|(_, v)| v.len() + std::mem::size_of::<(Arc<str>, Box<str>)>()).sum::<usize>()
+    }
+
+    /// Its line in the index's file.
+    fn line(&self) -> String {
+        json!({ "t": self.t, "f": self.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "x": &*self.text }).to_string()
+    }
+}
+
+/// Lets the oldest of `entries` go until no more than `MOST_ENTRIES` are left, holding no more than `share` bytes
+/// (`held`, kept right): whether any went.
+fn let_oldest_go(entries: &mut Vec<Entry>, held: &mut usize, share: usize) -> bool {
+    let mut gone = 0;
+    let mut freed = 0;
+    while gone < entries.len() && (entries.len() - gone > MOST_ENTRIES || held.saturating_sub(freed) > share) {
+        freed += entries[gone].held();
+        gone += 1;
+    }
+    entries.drain(..gone);
+    *held = held.saturating_sub(freed);
+    gone > 0
 }
 
 /// A file read so far: how far, and its first bytes' hash (and how many), which know it if it moves.
@@ -547,6 +580,8 @@ struct SourceState {
 struct SourceIndex {
     name: String,
     entries: RwLock<Vec<Entry>>,
+    /// The bytes `entries` hold (`Entry::held`), changed only with `entries` locked for writing.
+    held: std::sync::atomic::AtomicUsize,
     status: Mutex<String>,
     stop: AtomicBool,
     /// Its thread has ended.
@@ -567,6 +602,8 @@ pub struct LogIndexState {
     root: Mutex<String>,
     sources: Mutex<HashMap<String, Arc<SourceIndex>>>,
     offset_ms: Arc<AtomicI64>,
+    /// How many sources are indexed now, which `MOST_HELD` is shared between.
+    indexed: Arc<std::sync::atomic::AtomicUsize>,
     /// The last run started on each index's files, by its entries file, whichever project or placeholder has
     /// replaced it in `sources` since: a run started on the same files waits for it to end.
     running: Mutex<HashMap<PathBuf, Arc<SourceIndex>>>,
@@ -580,9 +617,32 @@ fn index_dir(app: &AppCtx, root: &Path) -> Result<PathBuf, String> {
     Ok(app.data_dir()?.join("log-index").join(name))
 }
 
-/// A source id as a file name.
+/// A source id as a file name of its own: the id when it's lower-case letters, digits, `-` and `_`, else those of
+/// it with a hash of the whole id, so two ids never share a file (`a/b` and `a_b` did, as `App` and `app` do where
+/// names' case is ignored, and the second one's index waited for the first's for ever).
 fn file_of(id: &str) -> String {
-    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+    if !id.is_empty() && id.len() <= 80 && id.chars().all(plain) {
+        return id.to_string();
+    }
+    use sha2::Digest;
+    let hash: String = sha2::Sha256::digest(id.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let kept: String = id.chars().map(|c| c.to_ascii_lowercase()).map(|c| if plain(c) { c } else { '_' }).take(60).collect();
+    format!("{kept}.{hash}")
+}
+
+/// Removes the index files in `dir` of sources that aren't in `wanted` any more (no longer indexed, or removed from
+/// the project): what was read of their logs isn't left on the disk for good.
+fn forget_unwanted(dir: &Path, wanted: &std::collections::HashSet<String>) {
+    let names: std::collections::HashSet<String> = wanted.iter().map(|id| file_of(id)).collect();
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let source = [".jsonl.tmp", ".jsonl", ".state.json"].iter().find_map(|end| name.strip_suffix(end));
+        if source.is_some_and(|source| !names.contains(source)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Starts indexing each source of the open project marked `index` (and stops what isn't, or belongs to a project no
@@ -609,6 +669,8 @@ pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
     let within = logs::kept_within(app, &root);
     let home = crate::os::of(app).home();
     let mut wanted = std::collections::HashSet::new();
+    // (Before any run starts, so each keeps to its share from its first batch)
+    state.indexed.store(settings.sources.iter().filter(|s| s.index).count(), Ordering::Relaxed);
     for source in settings.sources.iter().filter(|s| s.index) {
         wanted.insert(source.id.clone());
         // (Opening a project indexes its sources: an untrusted one's never reach outside it)
@@ -668,6 +730,7 @@ pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
             state_file: dir.join(format!("{}.state.json", file_of(&source.id))),
             config,
             offset_ms: state.offset_ms.clone(),
+            indexed: state.indexed.clone(),
         };
         match source.kind {
             SourceKind::File | SourceKind::Folder => logs::spawn_named("log-index", move || run.local()),
@@ -685,6 +748,17 @@ pub fn logs_index(app: &AppCtx, offset: i64) -> Result<Value, String> {
         }
         keep
     });
+    forget_unwanted(&dir, &wanted);
+    // (Sources added since: those indexed before let their oldest go to their smaller share now, not at their next
+    // batch, which a quiet log may never have)
+    let share = share_of(state.indexed.load(Ordering::Relaxed));
+    for index in sources.values() {
+        let mut entries = index.entries.write().unwrap_or_else(|e| e.into_inner());
+        let mut held = index.held.load(Ordering::Relaxed);
+        if let_oldest_go(&mut entries, &mut held, share) {
+            index.held.store(held, Ordering::Relaxed);
+        }
+    }
     Ok(status_of(&sources))
 }
 
@@ -727,6 +801,8 @@ struct Run {
     state_file: PathBuf,
     config: String,
     offset_ms: Arc<AtomicI64>,
+    /// How many sources are indexed (`LogIndexState::indexed`).
+    indexed: Arc<std::sync::atomic::AtomicUsize>,
     /// The run of the same source it replaced, which it waits for to end.
     previous: Option<Arc<SourceIndex>>,
 }
@@ -770,6 +846,8 @@ impl Run {
         }
         let mut names: HashMap<String, Arc<str>> = HashMap::new();
         let mut entries = Vec::new();
+        let mut held = 0usize;
+        let share = self.share();
         if let Ok(file) = std::fs::File::open(&self.entries_file) {
             for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
@@ -778,13 +856,26 @@ impl Run {
                     let k = names.entry(k.to_string()).or_insert_with(|| Arc::from(k)).clone();
                     Some((k, Box::from(val)))
                 });
-                entries.push(Entry { t: v["t"].as_i64().unwrap_or(0), fields: fields.collect(), text: Box::from(v["x"].as_str().unwrap_or_default()) });
+                let entry = Entry { t: v["t"].as_i64().unwrap_or(0), fields: fields.collect(), text: Box::from(v["x"].as_str().unwrap_or_default()) };
+                held += entry.held();
+                entries.push(entry);
+                // (A file written before there was a limit may hold more than is kept)
+                if held > share + share / 4 {
+                    let_oldest_go(&mut entries, &mut held, share);
+                }
             }
         }
-        if let Ok(mut kept) = self.index.entries.write() {
-            *kept = entries;
-        }
+        let_oldest_go(&mut entries, &mut held, share);
+        let mut kept = self.index.entries.write().unwrap_or_else(|e| e.into_inner());
+        *kept = entries;
+        self.index.held.store(held, Ordering::Relaxed);
+        drop(kept);
         state
+    }
+
+    /// This source's share of `MOST_HELD` now.
+    fn share(&self) -> usize {
+        share_of(self.indexed.load(Ordering::Relaxed))
     }
 
     fn save(&self, state: &SourceState) {
@@ -793,19 +884,38 @@ impl Run {
         }
     }
 
+    /// Writes the index's file again with only `entries`, a line at a time to a file beside it that then takes its
+    /// place (the whole of it was built in memory first, as much again as the index).
+    fn write_again(&self, entries: &[Entry]) -> std::io::Result<()> {
+        let beside = self.entries_file.with_extension("jsonl.tmp");
+        let written = (|| {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&beside)?);
+            for entry in entries {
+                file.write_all(entry.line().as_bytes())?;
+                file.write_all(b"\n")?;
+            }
+            file.into_inner().map_err(|err| err.into_error())?.sync_all()?;
+            std::fs::rename(&beside, &self.entries_file)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&beside);
+        }
+        written
+    }
+
     /// Keeps a batch: its entries written to the index's file, then `state` (how far it's read, when it changed)
-    /// saved, and only then the entries put where searches see them, letting the oldest go past `MOST_ENTRIES`. (In
+    /// saved, and only then the entries put where searches see them, letting the oldest go past `MOST_ENTRIES` or
+    /// its share of `MOST_HELD` bytes. (In
     /// that order, a search that sees them can never be ahead of what's saved: reading again after a restart starts
     /// past them, 2026-12-07, when a search saw entries whose state wasn't saved yet and CI's read started again
     /// from the start.)
     fn keep(&self, new: Vec<Entry>, state: Option<&SourceState>) {
-        let line = |e: &Entry| json!({ "t": e.t, "f": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "x": &*e.text }).to_string();
         if !new.is_empty() {
             if let Some(dir) = self.entries_file.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.entries_file) {
-                let text: String = new.iter().map(|e| line(e) + "\n").collect();
+                let text: String = new.iter().map(|e| e.line() + "\n").collect();
                 let _ = file.write_all(text.as_bytes());
             }
         }
@@ -816,13 +926,14 @@ impl Run {
             return;
         }
         let mut entries = self.index.entries.write().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.index.held.load(Ordering::Relaxed) + new.iter().map(Entry::held).sum::<usize>();
         entries.extend(new);
-        if entries.len() > MOST_ENTRIES + MOST_ENTRIES / 4 {
-            let drop = entries.len() - MOST_ENTRIES;
-            entries.drain(..drop);
-            let text: String = entries.iter().map(|e| line(e) + "\n").collect();
-            let _ = crate::common::write_atomic(&self.entries_file, text.as_bytes());
+        // (Only once a quarter over, so the file isn't written again for every batch)
+        let share = self.share();
+        if (entries.len() > MOST_ENTRIES + MOST_ENTRIES / 4 || held > share + share / 4) && let_oldest_go(&mut entries, &mut held, share) {
+            let _ = self.write_again(&entries);
         }
+        self.index.held.store(held, Ordering::Relaxed);
     }
 
     /// An entry from its text.
@@ -1041,15 +1152,18 @@ impl Run {
             if let Some(errors) = errors {
                 let (restarted, said) = (restarted.clone(), said.clone());
                 scope.spawn(move || {
-                    for line in std::io::BufReader::new(errors).lines().map_while(Result::ok) {
+                    // (A line at a time, each cut at its longest: a server's error output may write no line ends)
+                    logs::each_line(errors, |line| {
                         if line.contains("truncated") || line.contains("has been replaced") {
                             restarted.store(true, Ordering::Relaxed);
                         }
                         *said.lock().unwrap_or_else(|e| e.into_inner()) = line;
-                    }
+                    });
                 });
             }
-            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            // (Only so much waits to be taken: a server sending faster than its lines are read is made to wait, not
+            // kept in memory)
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
             if let Some(out) = out {
                 scope.spawn(move || {
                     let mut out = std::io::BufReader::new(out);
@@ -1235,7 +1349,7 @@ pub fn bucket_of(t: i64, bucket: &str) -> Option<(i64, String)> {
     let start = match bucket {
         "hour" => at.date().and_hms_opt(at.hour(), 0, 0)?,
         "day" => at.date().and_hms_opt(0, 0, 0)?,
-        "week" => (at.date() - chrono::Duration::days(at.weekday().num_days_from_monday() as i64)).and_hms_opt(0, 0, 0)?,
+        "week" => at.date().checked_sub_signed(chrono::Duration::days(at.weekday().num_days_from_monday() as i64))?.and_hms_opt(0, 0, 0)?,
         "month" => NaiveDate::from_ymd_opt(at.year(), at.month(), 1)?.and_hms_opt(0, 0, 0)?,
         _ => return None,
     };
@@ -1283,8 +1397,16 @@ fn chosen(app: &AppCtx, query: &Query) -> Result<Vec<(String, Arc<SourceIndex>)>
     Ok(out)
 }
 
-/// Runs `each` on every entry `query` finds, with its source's id.
-fn each_found(app: &AppCtx, query: &Query, mut each: impl FnMut(&str, &Entry)) -> Result<(), String> {
+/// The entries of the indexes a query reads, held for reading while it's answered.
+type Held<'a> = Vec<(&'a str, std::sync::RwLockReadGuard<'a, Vec<Entry>>)>;
+
+fn held(indexes: &[(String, Arc<SourceIndex>)]) -> Held<'_> {
+    indexes.iter().map(|(id, index)| (id.as_str(), index.entries.read().unwrap_or_else(|e| e.into_inner()))).collect()
+}
+
+/// Runs `each` on every entry of `held` that `query` finds, with its source's id: the entries themselves, never
+/// copies (a search finding a million entries copied each one to keep the few it shows).
+fn each_found<'h>(app: &AppCtx, held: &'h Held<'_>, query: &Query, mut each: impl FnMut(&'h str, &'h Entry)) {
     let terms = terms(&query.search);
     let now = chrono::Utc::now().timestamp_millis() + app.state::<LogIndexState>().offset_ms.load(Ordering::Relaxed);
     let to = query.to.unwrap_or(i64::MAX);
@@ -1292,13 +1414,11 @@ fn each_found(app: &AppCtx, query: &Query, mut each: impl FnMut(&str, &Entry)) -
         Some(m) => query.from.unwrap_or(i64::MIN).max(query.to.unwrap_or(now).saturating_sub(i64::try_from(m).unwrap_or(i64::MAX).saturating_mul(60_000))),
         None => query.from.unwrap_or(i64::MIN),
     };
-    for (id, index) in chosen(app, query)? {
-        let entries = index.entries.read().unwrap_or_else(|e| e.into_inner());
+    for (id, entries) in held {
         for e in entries.iter().filter(|e| e.t >= from && e.t <= to && terms.iter().all(|t| found(t, e))) {
-            each(&id, e);
+            each(id, e);
         }
     }
-    Ok(())
 }
 
 /// A part with a logs search: its id, name, the search's terms, and its ticket links to a plugin's Create page.
@@ -1335,22 +1455,56 @@ fn parts_of(parts: &[PartSearch], e: &Entry) -> Vec<Value> {
         .collect()
 }
 
+/// An entry found and its source, ordered by nothing of its own (the time and the order found order it).
+struct Shown<'h>(&'h str, &'h Entry);
+
+impl PartialEq for Shown<'_> {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Shown<'_> {}
+impl PartialOrd for Shown<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Shown<'_> {
+    fn cmp(&self, _: &Self) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many entries this thread's searches made into answers.
+    static ENTRIES_SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What `query` finds: how many, the newest (`limit`, 500 by default), counts by `group` and over time, the fields
 /// seen, and how each source's index is going.
 pub fn logs_query(app: &AppCtx, query: Query) -> Result<Value, String> {
     let parts = part_searches(app);
     let limit = query.limit.unwrap_or(500).min(MOST_SHOWN);
     let mut total = 0u64;
-    let mut newest: Vec<(i64, String, Entry)> = Vec::new();
+    // The newest `limit` found, the oldest of them on top to give way: by time, then the earlier found first
+    let mut newest: std::collections::BinaryHeap<std::cmp::Reverse<(i64, std::cmp::Reverse<u64>, Shown<'_>)>> = std::collections::BinaryHeap::new();
     let mut groups: HashMap<String, (u64, i64, i64)> = HashMap::new();
     let mut fields: BTreeMap<String, u64> = BTreeMap::new();
     let mut times: Vec<(i64, String)> = Vec::new();
     let counting = !query.group.is_empty();
     let over_time = !query.bucket.is_empty();
-    each_found(app, &query, |id, e| {
+    let indexes = chosen(app, &query)?;
+    let held = held(&indexes);
+    each_found(app, &held, &query, |id, e| {
         total += 1;
         for (k, _) in &e.fields {
-            *fields.entry(k.to_string()).or_default() += 1;
+            match fields.get_mut(&**k) {
+                Some(count) => *count += 1,
+                None => {
+                    fields.insert(k.to_string(), 1);
+                }
+            }
         }
         let key = if counting { e.field(&query.group).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| String::from("(none)")) } else { String::new() };
         if counting {
@@ -1362,15 +1516,28 @@ pub fn logs_query(app: &AppCtx, query: Query) -> Result<Value, String> {
         if over_time {
             times.push((e.t, key));
         }
-        // The newest `limit`, kept as they come
-        if newest.len() < limit || newest.first().is_some_and(|f| f.0 < e.t) {
-            let at = newest.partition_point(|n| n.0 < e.t);
-            newest.insert(at, (e.t, id.to_string(), e.clone()));
-            if newest.len() > limit {
-                newest.remove(0);
+        if limit > 0 {
+            let found = std::cmp::Reverse((e.t, std::cmp::Reverse(total), Shown(id, e)));
+            if newest.len() < limit {
+                newest.push(found);
+            } else if newest.peek().is_some_and(|oldest| found < *oldest) {
+                newest.pop();
+                newest.push(found);
             }
         }
-    })?;
+    });
+    // (Newest first; only these are copied)
+    let shown: Vec<Value> = newest
+        .into_sorted_vec()
+        .into_iter()
+        .map(|std::cmp::Reverse((t, _, Shown(source, e)))| {
+            #[cfg(test)]
+            ENTRIES_SHOWN.with(|shown| shown.set(shown.get() + 1));
+            json!({ "t": t, "source": source, "fields": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "text": &*e.text, "parts": parts_of(&parts, e) })
+        })
+        .collect();
+    // (Let go before the sources' status is read, which reads their entries' count)
+    drop(held);
     let mut groups: Vec<(String, (u64, i64, i64))> = groups.into_iter().collect();
     groups.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
     // Over time: a series for each of the five groups counted most, and the rest together
@@ -1404,10 +1571,9 @@ pub fn logs_query(app: &AppCtx, query: Query) -> Result<Value, String> {
         let sources = state.sources.lock().map_err(|_| String::from("The log index is busy."))?;
         status_of(&sources)
     };
-    newest.reverse();
     Ok(json!({
         "total": total,
-        "entries": newest.into_iter().map(|(t, source, e)| json!({ "t": t, "source": source, "fields": e.fields.iter().map(|(k, v)| [&**k, &**v]).collect::<Vec<_>>(), "text": &*e.text, "parts": parts_of(&parts, &e) })).collect::<Vec<_>>(),
+        "entries": shown,
         "groups": groups.into_iter().take(200).map(|(key, (count, first, last))| json!({ "key": key, "count": count, "first": first, "last": last })).collect::<Vec<_>>(),
         "series": series,
         "buckets": buckets,
@@ -1429,8 +1595,10 @@ fn csv_value(text: &str) -> String {
 /// Every entry `query` finds as CSV, oldest first: its time, its source, and each field seen (in `columns`' order
 /// first, if given), so a list (who was emailed) goes to a spreadsheet.
 pub fn logs_query_csv(app: &AppCtx, query: Query, columns: Vec<String>) -> Result<String, String> {
-    let mut found: Vec<(String, Entry)> = Vec::new();
-    each_found(app, &query, |id, e| found.push((id.to_string(), e.clone())))?;
+    let indexes = chosen(app, &query)?;
+    let held = held(&indexes);
+    let mut found: Vec<(&str, &Entry)> = Vec::new();
+    each_found(app, &held, &query, |id, e| found.push((id, e)));
     found.sort_by_key(|f| f.1.t);
     let mut names: Vec<String> = columns;
     for (_, e) in &found {
@@ -1511,6 +1679,13 @@ mod tests {
         }
     }
 
+    /// Stops every index of the open project, so a test leaves no reading thread behind for the rest of the run.
+    fn stop_all(app: &AppCtx) {
+        for index in app.state::<LogIndexState>().sources.lock().unwrap().values() {
+            index.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn field<'a>(entry: &'a Value, name: &str) -> Option<&'a str> {
         entry["fields"].as_array()?.iter().find(|p| p[0] == name).and_then(|p| p[1].as_str())
     }
@@ -1557,6 +1732,7 @@ mod tests {
             source,
             config: String::new(),
             offset_ms: Arc::new(AtomicI64::new(0)),
+            indexed: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             previous: None,
         }
     }
@@ -1596,7 +1772,7 @@ mod tests {
         let root = logs::root(&app).unwrap();
         std::fs::write(root.join("app.log"), "one line\n").unwrap();
         let source = LogSource { id: String::from("app"), name: String::from("App"), kind: SourceKind::File, path: String::from("app.log"), index: true, ..Default::default() };
-        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         let state = app.state::<LogIndexState>();
         *state.root.lock().unwrap() = root.to_string_lossy().to_string();
         // The run before, still going, already replaced by a source that couldn't be read (no config, no run)
@@ -1618,6 +1794,138 @@ mod tests {
         index.stop.store(true, Ordering::Relaxed);
     }
 
+    /// Two sources' ids never name the same index file, whatever they hold and whether or not file names' case
+    /// counts (`a/b` and `a_b` shared one, and the second's index waited for the first's to end for ever).
+    #[test]
+    fn two_ids_never_share_an_index_file() {
+        assert_eq!(file_of("mail-2_x"), "mail-2_x", "a plain id is its own name");
+        let names: Vec<String> = ["a/b", "a_b", "a.b", "App", "app", "", "..", &"x".repeat(300), &"x".repeat(301)].iter().map(|id| file_of(id)).collect();
+        for (i, name) in names.iter().enumerate() {
+            assert!(names.iter().enumerate().all(|(j, other)| i == j || !other.eq_ignore_ascii_case(name)), "{name} is shared");
+        }
+        assert!(names.iter().all(|n| n.len() < 100 && !n.contains(['/', '\\'])), "{names:?}");
+    }
+
+    /// The first days there are count into weeks without a panic.
+    #[test]
+    fn a_week_at_the_start_of_time_is_none_never_a_panic() {
+        let first = chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp_millis();
+        for day in 0..8 {
+            let _ = bucket_of(first + day * 86_400_000, "week");
+        }
+        assert!(bucket_starts(first, first + 8 * 86_400_000, "week").len() <= 3);
+    }
+
+    /// The bytes indexes may hold are shared by every source indexed: each keeps to its share as it reads, and one
+    /// indexed before more were added lets its oldest go to its smaller share at once, however quiet its log.
+    #[test]
+    fn every_indexed_source_shares_one_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = logs::root(&app).unwrap();
+        let text = "x".repeat(1000);
+        let batch = |from: i64| (from..from + 1000).map(|t| Entry { t, fields: Vec::new(), text: Box::from(text.as_str()) }).collect::<Vec<_>>();
+        // A run's own batches, with four sources indexed
+        let run = run_of(&app, LogSource { id: String::from("app"), ..Default::default() });
+        run.indexed.store(4, Ordering::Relaxed);
+        for from in [0, 1000, 2000] {
+            run.keep(batch(from), None);
+        }
+        assert!(run.index.held.load(Ordering::Relaxed) <= share_of(4), "{} held", run.index.held.load(Ordering::Relaxed));
+        // An index read while it was the only one, then three more sources added
+        let source = |id: &str| LogSource { id: id.to_string(), name: id.to_string(), kind: SourceKind::File, path: format!("{id}.log"), index: true, ..Default::default() };
+        for id in ["quiet", "b", "c", "d"] {
+            std::fs::write(root.join(format!("{id}.log")), "one line\n").unwrap();
+        }
+        logs::save_log_settings(&app, LogSettings { sources: vec![source("quiet")], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+        logs_index(&app, 0).unwrap();
+        answer_until(&app, &Query::default(), |g| g["total"] == 1);
+        let quiet = app.state::<LogIndexState>().sources.lock().unwrap().get("quiet").cloned().unwrap();
+        {
+            let mut entries = quiet.entries.write().unwrap();
+            *entries = batch(10_000);
+            quiet.held.store(entries.iter().map(Entry::held).sum(), Ordering::Relaxed);
+        }
+        assert!(quiet.held.load(Ordering::Relaxed) > share_of(4));
+        logs::save_log_settings(&app, LogSettings { sources: ["quiet", "b", "c", "d"].map(source).to_vec(), ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+        logs_index(&app, 0).unwrap();
+        let held = quiet.held.load(Ordering::Relaxed);
+        assert!(held <= share_of(4) && held == quiet.entries.read().unwrap().iter().map(Entry::held).sum::<usize>(), "{held} held");
+        logs::save_log_settings(&app, LogSettings::default(), &crate::services::whole_files::Base::unchecked()).unwrap();
+        logs_index(&app, 0).unwrap();
+    }
+
+    /// An index holds only so many bytes of entries, the oldest let go from memory and from its file, which a
+    /// restart reads back as it was left.
+    #[test]
+    fn an_index_holds_only_so_many_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let run = run_of(&app, LogSource { id: String::from("app"), ..Default::default() });
+        let text = "x".repeat(1000);
+        let batch = |from: i64| (from..from + 1000).map(|t| Entry { t, fields: Vec::new(), text: Box::from(text.as_str()) }).collect::<Vec<_>>();
+        for from in [0, 1000, 2000, 3000] {
+            run.keep(batch(from), None);
+        }
+        let (count, first, held) = {
+            let entries = run.index.entries.read().unwrap();
+            (entries.len(), entries[0].t, entries.iter().map(Entry::held).sum::<usize>())
+        };
+        assert!(held <= MOST_HELD && first > 0 && count < 4000, "{count} entries holding {held} bytes");
+        assert_eq!(held, run.index.held.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read_to_string(&run.entries_file).unwrap().lines().count(), count, "the file holds the same");
+        assert!(!run.entries_file.with_extension("jsonl.tmp").exists());
+        // Read back by the next run
+        let again = run_of(&app, LogSource { id: String::from("app"), ..Default::default() });
+        std::fs::write(&again.state_file, "{}").unwrap();
+        again.load();
+        assert_eq!((again.index.entries.read().unwrap().len(), again.index.held.load(Ordering::Relaxed)), (count, held));
+    }
+
+    /// The index files of a source that's no longer indexed are removed, the others' left.
+    #[test]
+    fn index_files_of_sources_no_longer_indexed_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let root = logs::root(&app).unwrap();
+        std::fs::write(root.join("app.log"), "one line\n").unwrap();
+        let source = |id: &str| LogSource { id: id.to_string(), name: id.to_string(), kind: SourceKind::File, path: String::from("app.log"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source("app"), source("other")], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+        logs_index(&app, 0).unwrap();
+        assert_eq!(answer_until(&app, &Query::default(), |g| g["total"] == 2)["total"], 2);
+        let index = index_dir(&app, &root).unwrap();
+        assert!(index.join("app.jsonl").is_file() && index.join("other.state.json").is_file());
+        logs::save_log_settings(&app, LogSettings { sources: vec![source("other")], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+        logs_index(&app, 0).unwrap();
+        let left: std::collections::BTreeSet<String> = index.read_dir().unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left.into_iter().collect::<Vec<_>>(), ["other.jsonl", "other.state.json"]);
+        logs::save_log_settings(&app, LogSettings::default(), &crate::services::whole_files::Base::unchecked()).unwrap();
+        logs_index(&app, 0).unwrap();
+    }
+
+    /// A search gives the newest entries it finds, newest first (those of one time in the order found), and makes
+    /// only those into its answer, however many it finds.
+    #[test]
+    fn a_search_makes_only_the_entries_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let state = app.state::<LogIndexState>();
+        *state.root.lock().unwrap() = logs::root(&app).unwrap().to_string_lossy().to_string();
+        let index = Arc::new(SourceIndex { name: String::from("App"), ..Default::default() });
+        // (Times 0, 0, 1, 1, ... in the order read)
+        *index.entries.write().unwrap() = (0..1000).map(|i| Entry { t: i / 2, fields: vec![(Arc::from("n"), Box::from(i.to_string().as_str()))], text: Box::from("line") }).collect();
+        state.sources.lock().unwrap().insert(String::from("app"), index);
+        ENTRIES_SHOWN.with(|shown| shown.set(0));
+        let got = logs_query(&app, Query { limit: Some(5), ..Default::default() }).unwrap();
+        assert_eq!(got["total"], 1000);
+        let shown: Vec<&str> = got["entries"].as_array().unwrap().iter().map(|e| field(e, "n").unwrap()).collect();
+        assert_eq!(shown, ["998", "999", "996", "997", "994"]);
+        assert_eq!(ENTRIES_SHOWN.with(|shown| shown.get()), 5);
+        assert_eq!(logs_query(&app, Query { limit: Some(0), ..Default::default() }).unwrap()["entries"], json!([]));
+        let csv = logs_query_csv(&app, Query { search: String::from("n=7"), ..Default::default() }, Vec::new()).unwrap();
+        assert_eq!(csv, "time,source,n\r\n1970-01-01 00:00:00,app,7\r\n");
+    }
+
     #[test]
     fn an_empty_needle_is_held_by_anything() {
         assert!(holds("abc", ""));
@@ -1634,7 +1942,7 @@ mod tests {
         let root = logs::root(&app).unwrap();
         std::fs::write(root.join("app.log"), "one line\n").unwrap();
         let source = LogSource { id: String::from("app"), name: String::from("App"), kind: SourceKind::File, path: String::from("app.log"), index: true, ..Default::default() };
-        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         // A run of the source as it was read before, still going
         let state = app.state::<LogIndexState>();
         *state.root.lock().unwrap() = root.to_string_lossy().to_string();
@@ -1781,7 +2089,7 @@ mod tests {
         let mail = |day: u32, to: &str| format!("\"Information\",\"s\",\"12/{day:02}/26\",\"09:00:00\",,\"Mail: 'Hi' From:'site@example.com' To:'{to}' was successfully sent\"\n");
         std::fs::write(logs.join("mailsent.log"), format!("{header}{}{}", mail(1, "pat@example.com"), mail(2, "sam@example.com"))).unwrap();
         let source = LogSource { id: String::from("mail"), name: String::from("Mail"), kind: SourceKind::Folder, path: String::from("logs"), format: String::from("coldfusion"), index: true, ..Default::default() };
-        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         logs_index(&app, 0).unwrap();
         let everything = Query { bucket: String::from("day"), group: String::from("to"), ..Default::default() };
         let got = answer_until(&app, &everything, |g| g["total"] == 2);
@@ -1820,7 +2128,7 @@ mod tests {
         let got = answer_until(&app, &everything, |g| g["total"] == 4);
         assert_eq!(got["total"], 4, "{got}");
         // Not indexed any more: its index stops
-        logs::save_log_settings(&app, LogSettings::default()).unwrap();
+        logs::save_log_settings(&app, LogSettings::default(), &crate::services::whole_files::Base::unchecked()).unwrap();
         assert_eq!(logs_index(&app, 0).unwrap(), json!([]));
         assert_eq!(logs_query(&app, Query::default()).unwrap()["total"], 0);
     }
@@ -1835,7 +2143,7 @@ mod tests {
         let root = dir.path().join("repo");
         std::fs::write(dir.path().join("secret.txt"), "the key\n").unwrap();
         let source = LogSource { id: String::from("current"), name: String::from("Current"), kind: SourceKind::File, path: String::from("current.log"), index: true, ..Default::default() };
-        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         let secret = Query { search: String::from("key"), ..Default::default() };
         let index = || app.state::<LogIndexState>().sources.lock().unwrap().get("current").cloned().unwrap();
         // Untrusted, while the file isn't there yet: kept inside, so the link that then appears isn't read
@@ -1852,6 +2160,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&trusted, &index()), "started again");
         assert!(trusted.stop.load(Ordering::Relaxed));
         assert_eq!(logs_query(&app, secret).unwrap()["total"], 0, "untrusted again");
+        stop_all(&app);
     }
 
     #[test]
@@ -1861,12 +2170,13 @@ mod tests {
         let log = dir.path().join("repo/exception.log");
         std::fs::write(&log, "\"Severity\",\"ThreadID\",\"Date\",\"Time\",\"Application\",\"Message\"\n\"Error\",\"t\",\"12/07/26\",\"10:00:00\",\"shop\",\"Boom\"\njava.lang.Exception\n\tat Shop.run\n").unwrap();
         let source = LogSource { id: String::from("ex"), name: String::from("Exceptions"), path: String::from("exception.log"), format: String::from("coldfusion"), index: true, ..Default::default() };
-        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         logs_index(&app, 0).unwrap();
         let got = answer_until(&app, &Query::default(), |g| g["total"] == 1);
         assert_eq!(got["total"], 1, "the header is no entry");
         assert_eq!(field(&got["entries"][0], "message"), Some("Boom\njava.lang.Exception\n\tat Shop.run"));
         assert_eq!(field(&got["entries"][0], "level"), Some("error"));
+        stop_all(&app);
     }
 
     /// A plugin's log is indexed from its recent lines, then from the cursor it gave, kept so a restart reads on.
@@ -1897,7 +2207,7 @@ mod tests {
         )
         .unwrap();
         let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Plugin, plugin: String::from("cloud"), path: String::from("web-prod"), index: true, ..Default::default() };
-        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         logs::tests::trust(&app);
         logs_index(&app, 0).unwrap();
         let got = answer_until(&app, &Query::default(), |g| g["total"] == 2);
@@ -1908,6 +2218,33 @@ mod tests {
             assert!(started.elapsed() < std::time::Duration::from_secs(60), "asked from the cursor");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        stop_all(&app);
+    }
+
+    /// What ssh last said, kept to say why it ended, is cut at its longest: a server's error output with no line end
+    /// is never kept whole.
+    #[test]
+    fn what_ssh_last_said_is_kept_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let played = crate::os::play(&app);
+        played.program("ssh", |mut call| {
+            let _ = call.stderr.write_all(&vec![b'x'; 200_000]);
+            1
+        });
+        let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("web1"), path: String::from("/var/log/app.log"), index: true, ..Default::default() };
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+        logs::tests::trust(&app);
+        logs_index(&app, 0).unwrap();
+        let index = app.state::<LogIndexState>().sources.lock().unwrap().get("web").cloned().unwrap();
+        let started = Instant::now();
+        while !index.status.lock().unwrap().starts_with("ssh ended") {
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", index.status.lock().unwrap().len());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = index.status.lock().unwrap().clone();
+        assert!(status.starts_with("ssh ended: xxx") && status.len() < 64 * 1024, "{} long", status.len());
+        index.stop.store(true, Ordering::Relaxed);
     }
 
     #[test]
@@ -1921,7 +2258,7 @@ mod tests {
             0
         });
         let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("web1"), path: String::from("/var/log/app.log"), index: true, ..Default::default() };
-        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        logs::save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         // (Untrusted, a server isn't read on opening the project)
         assert_eq!(logs_index(&app, 0).unwrap()[0]["status"], logs::OUTSIDE_UNTRUSTED, "untrusted");
         assert!(played.calls_of("ssh").is_empty());
@@ -1950,6 +2287,7 @@ mod tests {
         let wanted = format!("tail -c +{} -F -- '/var/log/app.log'", sent.len() + 1);
         let again = played.calls_of("ssh");
         assert_eq!(again.last().unwrap().args.last().unwrap(), &wanted);
+        stop_all(&app);
     }
 
     #[test]

@@ -21,7 +21,8 @@ pub fn named_files(root: &Path, text: &str) -> BTreeSet<String> {
         if path.is_empty() || path.contains("://") || path.starts_with("..") {
             continue;
         }
-        if crate::common::safe_relative_path(&path).is_ok() && root.join(&path).is_file() {
+        // (A file of the project's once links are followed, not one a link in it leads to elsewhere)
+        if crate::common::safe_relative_path(&path).is_ok() && root.join(&path).is_file() && crate::common::ensure_inside_root(root, &root.join(&path)).is_ok() {
             out.insert(path);
         }
     }
@@ -64,14 +65,11 @@ pub fn stale_pages(root: &Path) -> Vec<Value> {
     let Ok(repo) = git2::Repository::discover(root) else { return Vec::new() };
     let Some(workdir) = repo.workdir().map(Path::to_path_buf) else { return Vec::new() };
     let in_repo = |path: &str| root.join(path).strip_prefix(&workdir).map(|p| p.to_string_lossy().replace('\\', "/")).ok();
-    let pages: Vec<(String, String, String, BTreeSet<String>)> = std::fs::read_dir(root.join(".taskproxy/pages"))
+    // (Only pages inside the project: a repository can bring its pages folder, or a page, as a link to anywhere)
+    let pages: Vec<(String, String, String, BTreeSet<String>)> = super::page_format::page_files(root)
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
-        .filter_map(|e| {
-            let text = std::fs::read_to_string(e.path()).ok()?;
-            let id = e.path().file_stem()?.to_string_lossy().to_string();
+        .filter_map(|(id, path)| {
+            let text = std::fs::read_to_string(path).ok()?;
             let title = super::page_format::parse(&text).title;
             Some((id.clone(), title, format!(".taskproxy/pages/{id}.md"), named_files(root, &text)))
         })
@@ -112,6 +110,8 @@ pub fn changes_since_page(root: &Path, id: &str) -> Result<String, String> {
         return Err(String::from("That isn't one of the project's pages."));
     }
     let file = format!(".taskproxy/pages/{id}.md");
+    // (Inside the project once links are followed, as `page_format::page_files` lists them)
+    crate::common::ensure_inside_root(root, &root.join(&file)).map_err(|_| String::from("That isn't one of the project's pages."))?;
     let text = std::fs::read_to_string(root.join(&file)).map_err(|_| String::from("That isn't one of the project's pages."))?;
     let named = named_files(root, &text);
     let repo = git2::Repository::discover(root).map_err(|_| String::from("The project isn't in a git repository."))?;
@@ -246,6 +246,31 @@ mod tests {
         assert!(diff.contains("-Deploy-Site -Slot blue") && diff.contains("+Deploy-Site -Slot green"), "{diff}");
         assert!(!diff.contains("other.txt"), "only the files it names");
         assert!(changes_since_page(root, "../secret").is_err());
+    }
+
+    /// Pages through a link out of the project are never read for staleness or their changes, and a file a page names
+    /// through a link out of it isn't one of its files (a repository can point its pages folder, or a path, anywhere).
+    #[cfg(unix)]
+    #[test]
+    fn pages_and_files_through_links_out_of_the_project_are_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("notes")).unwrap();
+        std::fs::write(outside.join("p1.md"), "---\ntitle: \"Away\"\n---\n\nRun `scripts/deploy.ps1`.\n").unwrap();
+        std::fs::write(outside.join("notes/private.txt"), "x").unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/deploy.ps1"), "v1").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".taskproxy/pages")).unwrap();
+        std::os::unix::fs::symlink(outside.join("notes"), root.join("notes")).unwrap();
+        commit(&repo, "Start", 1_000);
+        std::fs::write(root.join("scripts/deploy.ps1"), "v2").unwrap();
+        commit(&repo, "Change the script", 2_000);
+        assert!(stale_pages(&root).is_empty(), "{:?}", stale_pages(&root));
+        assert_eq!(changes_since_page(&root, "p1").unwrap_err(), "That isn't one of the project's pages.");
+        assert!(named_files(&root, "See `notes/private.txt` and `scripts/deploy.ps1`.").into_iter().eq([String::from("scripts/deploy.ps1")]));
     }
 
     /// A page whose named files are all gone has no changes to show, never the diff of every other file.

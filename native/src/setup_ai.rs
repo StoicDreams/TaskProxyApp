@@ -2,7 +2,8 @@
 //! manifests, CI workflows, scripts and README, secrets masked), then shows what it proposes in a dialog: each new or
 //! changed requirement checked, with its kind, name, versions, why and from which file, and what a changed one
 //! changes; those listed now that AI didn't find, unchecked, to remove. Apply saves the checked ones with
-//! `setup_save` and checks again; Cancel leaves everything as it was. Nothing is saved without the dialog.
+//! `setup_save` and checks again; Cancel leaves everything as it was. Nothing is saved without the dialog. The same
+//! dialog shows what **Detect Requirements** found in the project's files without AI (`setup_detect`).
 
 use super::{Incoming, SetupPage};
 use crate::layout::DialogForm;
@@ -15,6 +16,8 @@ pub const BUILD: &str = "build";
 pub const UPDATING: &str = "AI is reading the project's files for its requirements…";
 /// The dialog's title.
 pub const TITLE: &str = "Update Setup with AI";
+/// Its title for what was found in the project's files.
+pub const DETECTED_TITLE: &str = "Detected Requirements";
 
 /// What AI proposed, and which of it is chosen.
 pub struct Proposing {
@@ -25,13 +28,25 @@ pub struct Proposing {
     pub take: Vec<bool>,
     /// For each of `proposal.not_found`: chosen to remove (none start chosen).
     pub remove: Vec<bool>,
+    /// Found in the project's files without AI (Detect Requirements), rather than proposed by AI.
+    pub from_files: bool,
 }
 
 impl Proposing {
     pub fn of(project: String, proposal: Proposal) -> Proposing {
         let take = proposal.items.iter().map(|i| i.status != Status::Unchanged).collect();
         let remove = vec![false; proposal.not_found.len()];
-        Proposing { project, proposal, take, remove }
+        Proposing { project, proposal, take, remove, from_files: false }
+    }
+
+    /// What Detect Requirements found in the project's files, chosen as AI's proposals are.
+    pub fn found(project: String, proposal: Proposal) -> Proposing {
+        Proposing { from_files: true, ..Proposing::of(project, proposal) }
+    }
+
+    /// How many requirements it adds or changes.
+    pub fn offered(proposal: &Proposal) -> usize {
+        proposal.items.iter().filter(|i| i.status != Status::Unchanged).count()
     }
 
     /// Whether anything chosen would change the requirements.
@@ -92,15 +107,20 @@ impl SetupPage {
         let Some(mut p) = self.proposing.take() else { return };
         let mut open = true;
         let offered: Vec<usize> = (0..p.proposal.items.len()).filter(|i| p.proposal.items[*i].status != Status::Unchanged).collect();
+        let title = if p.from_files { DETECTED_TITLE } else { TITLE };
         let hint = if offered.is_empty() && p.proposal.not_found.is_empty() {
-            Some("AI found nothing to add or change: every requirement it found is listed already.")
+            Some(if p.from_files { "Nothing to add or change: every requirement the project's files show is listed already." } else { "AI found nothing to add or change: every requirement it found is listed already." })
         } else if !p.changes_anything() {
             Some("Check what to apply.")
         } else {
             None
         };
-        let answer = DialogForm::new(TITLE, &[crate::widgets::Action::icon("Apply", "check", "success").enabled(p.changes_anything())]).width(760.0).hint(hint).show(ui, &mut open, |ui| {
-            ui.wrapped_label("What AI found the project needs, from its files. Check what to apply: nothing is saved until you choose Apply.");
+        let answer = DialogForm::new(title, &[crate::widgets::Action::icon("Apply", "check", "success").enabled(p.changes_anything())]).width(760.0).hint(hint).show(ui, &mut open, |ui| {
+            ui.wrapped_label(if p.from_files {
+                "What the project's files show it needs, read on this computer (nothing is sent anywhere). Check what to apply: nothing is saved until you choose Apply."
+            } else {
+                "What AI found the project needs, from its files. Check what to apply: nothing is saved until you choose Apply."
+            });
             if !offered.is_empty() {
                 crate::layout::section(ui, "New and changed", None, |_| {});
             }
@@ -133,7 +153,8 @@ impl SetupPage {
                 });
             }
             if !p.proposal.not_found.is_empty() {
-                crate::layout::section(ui, "Listed now, not found by AI", Some("Kept unless you check them: AI may have missed what they're for."), |_| {});
+                let (heading, why) = if p.from_files { ("Listed now, no longer found in the files", "Kept unless you check them: they may be needed for what the files don't show.") } else { ("Listed now, not found by AI", "Kept unless you check them: AI may have missed what they're for.") };
+                crate::layout::section(ui, heading, Some(why), |_| {});
                 for (i, gone) in p.proposal.not_found.iter().enumerate() {
                     ui.push_id(("not found", i), |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -164,6 +185,7 @@ pub fn kind_text(kind: &str) -> &'static str {
         "variable" => "Variable",
         "file" => "File",
         "port" => "Port",
+        "module" => "PowerShell module",
         _ => "Tool",
     }
 }

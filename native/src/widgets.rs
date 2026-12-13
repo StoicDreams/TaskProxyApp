@@ -609,10 +609,13 @@ pub fn select_pill(ui: &mut Ui, text: &str, theme_name: Option<&str>) -> Respons
 }
 
 /// Text that's a link: in the text's own colour (white or black for the page, never a decorative colour: Erik's
-/// standard, as the web app's `.plugin-link { color: inherit }`), underlined, and a link to a screen reader.
+/// standard, as the web app's `.plugin-link { color: inherit }`), underlined, and a link to a screen reader. Longer
+/// than the room left on its row, it ends with "…", its whole text the tooltip (a plugin's long link ran past its
+/// alert).
 pub fn link(ui: &mut Ui, text: &str) -> Response {
     let theme = ui.theme().clone();
-    let galley = ui.layout_text(text, theme.text_size, None);
+    let most = ui.available_width();
+    let (galley, cut) = if most.is_finite() { ui.layout_text_fitted(text, theme.text_size, most.max(0.0)) } else { (ui.layout_text(text, theme.text_size, None), false) };
     let rect = ui.allocate(vec2(galley.size.x, galley.size.y));
     let id = ui.next_id();
     let r = ui.interact(rect, id, Sense::CLICK);
@@ -622,6 +625,9 @@ pub fn link(ui: &mut Ui, text: &str) -> Response {
         ui.set_cursor_icon(CursorIcon::PointingHand);
     }
     ui.access(&r, Role::Link, text);
+    if cut {
+        ui.tooltip(&r, text);
+    }
     r
 }
 
@@ -696,6 +702,34 @@ pub fn alert(ui: &mut Ui, text: &str, variant: &str, closable: bool) -> bool {
     ui.access(&br, Role::Button, "Close");
     ui.tooltip(&br, "Close");
     br.clicked()
+}
+
+/// An alert (`alert`) and a button beside it, outside it, in one row, as a web page puts them in one flex row: the
+/// alert takes the room the button leaves (Running… then Stop), so no row is spent on the button alone; the button
+/// goes under it only where the room is too narrow for both. Returns the button's response.
+pub fn alert_with(ui: &mut Ui, text: &str, variant: &str, action: &Action) -> Response {
+    let gap = ui.theme().item_spacing.x;
+    let need = action.width(ui);
+    let width = ui.available_width();
+    // (Too narrow to share a line: the alert, then the button under it at the right, as `action_row` places it)
+    if width < need + gap + 160.0 {
+        alert(ui, text, variant, false);
+        return action_row(ui, |_| {}, std::slice::from_ref(action)).1.remove(0);
+    }
+    let top = ui.cursor();
+    let used = {
+        let mut child = ui.child_ui(Rect::from_min_max(top, vec2(top.x + width - need - gap, top.y + 1e5)), fabric_ui::Direction::Vertical);
+        alert(&mut child, text, variant, false);
+        child.used_rect()
+    };
+    let h = button_height(ui);
+    let y = (used.center().y - h / 2.0).max(top.y);
+    let response = {
+        let mut child = ui.child_ui(Rect::from_min_max(vec2(top.x + width - need, y), vec2(top.x + width + 1.0, y + h)), fabric_ui::Direction::Horizontal { wrap: false });
+        action.ui(&mut child)
+    };
+    ui.allocate(vec2(width, used.height().max(y + h - top.y)));
+    response
 }
 
 /// A row of a file tree, as the web Files draws one.
@@ -833,9 +867,14 @@ pub fn git_marker_specs(status: &serde_json::Value, ci: &serde_json::Value) -> V
 
 /// Draws a git status's icons (`git_marker_specs`) at the end of `row`, each in its colour; returns how wide they are.
 pub fn git_markers(ui: &mut Ui, status: &serde_json::Value, ci: &serde_json::Value, row: Rect) -> f32 {
-    let specs = git_marker_specs(status, ci);
     // (Web UI's icons are 3ch tall, about 1.65 of the text's size, within the row)
     let side = (ui.theme().text_size * 1.65).min(row.height());
+    git_markers_sized(ui, status, ci, row, side)
+}
+
+/// `git_markers` with each icon `side` pixels square, as a project's tile has them: as tall as its badge row.
+pub fn git_markers_sized(ui: &mut Ui, status: &serde_json::Value, ci: &serde_json::Value, row: Rect, side: f32) -> f32 {
+    let specs = git_marker_specs(status, ci);
     // (A count's bubble sits over its icon's top right corner: the gap leaves it room, so it never covers the next)
     let gap = (side * 0.45).max(4.0);
     let mut x = row.max.x - 4.0 - side * 0.3;
@@ -1104,10 +1143,12 @@ pub fn command_run(ui: &mut Ui, code: &str) -> bool {
         c.frame(t.text.alpha(0.1), PADDING * 0.5, |ui| {
             let g = ui.layout_text_in(code, t.code_font, size, Some(ui.available_width()));
             let at = ui.allocate(g.size);
-            ui.paint_galley(at.min, &g, t.text);
             let id = ui.next_id();
             let r = ui.interact(at, id, Sense::HOVER);
-            ui.access(&r, Role::Label, code);
+            // (Selected and copied as other text is: a step's command, to run elsewhere)
+            let selected = ui.select_painted(&r, at.min, &g, code);
+            ui.paint_galley(at.min, &g, t.text);
+            ui.access(&r, Role::Label, code).text_selection = selected;
         })
     };
     if beside {
@@ -1270,6 +1311,7 @@ mod tests {
             weak_sized(ui, "Weak", 14.0);
             code_chip(ui, "chip");
             fitted_label(ui, "Fitted", false, false);
+            command_run(ui, "cargo build");
         });
         let mut drag_over = |name: &str| {
             let r = harness.get(Role::Label, name).rect;
@@ -1283,6 +1325,7 @@ mod tests {
         assert_eq!(drag_over("Weak").as_deref(), Some("Weak"));
         assert_eq!(drag_over("chip").as_deref(), Some("chip"));
         assert_eq!(drag_over("Fitted").as_deref(), Some("Fitted"));
+        assert_eq!(drag_over("cargo build").as_deref(), Some("cargo build"), "a step's command");
         assert_eq!(drag_over("Term its value").as_deref(), Some("Term\nits value"));
     }
 
@@ -1564,6 +1607,19 @@ mod tests {
         assert!(second.min.x >= first.max.x - 0.5 && second.min.y < first.max.y && second.max.y > first.min.y, "tiles beside each other, not a list's rows: {first:?} {second:?}");
         harness.click(Role::ListBoxOption, "Global Level").step();
         assert_eq!(chosen.get(), 1);
+    }
+
+    /// A link longer than the room it has ends with "…", its whole text its tooltip, and stays a link by its whole
+    /// text.
+    #[test]
+    fn a_link_too_long_for_its_room_ends_with_an_ellipsis_and_says_it_whole() {
+        let text = "Open the pull request for the branch that fixes the build on every platform";
+        let mut harness = Harness::new(move |ui| {
+            link(ui, text);
+        });
+        harness.set_size(fabric_ui::vec2(160.0, 100.0)).step();
+        let node = harness.get(Role::Link, text);
+        assert_eq!(node.description.as_deref(), Some(text), "its whole text as its tooltip");
     }
 
     #[test]

@@ -27,6 +27,9 @@ pub const SETTINGS_FILE: &str = ".taskproxy/logs/sources.json";
 pub const MOST_LINES: usize = 20_000;
 /// The longest line kept, in bytes; longer ones are cut.
 const MOST_LINE: usize = 16 * 1024;
+/// The most a source's kept lines may hold, in bytes: the oldest are let go past it (20,000 lines of the longest kept
+/// would be 320 MB for each source).
+const MOST_KEPT: usize = 32 * 1024 * 1024;
 /// How much of a file is read when it's first followed.
 const FIRST_READ: u64 = 64 * 1024;
 /// How often a file is looked at for more.
@@ -108,11 +111,23 @@ pub struct Line {
 #[derive(Default)]
 struct Follower {
     lines: Mutex<VecDeque<Line>>,
+    /// The bytes `lines` hold.
+    kept: std::sync::atomic::AtomicUsize,
     next: Mutex<u64>,
     /// How it's going: following, or why it can't.
     status: Mutex<String>,
     asked: Mutex<Option<Instant>>,
     stop: std::sync::atomic::AtomicBool,
+    /// Nobody asked for its lines in `UNASKED`, so it stopped; set once and for good, so an ask arriving after can't
+    /// make it look followed with nothing following (its lines stopped for good once the Logs page was left for a
+    /// minute). `logs_lines` follows it again from where it stopped.
+    lapsed: std::sync::atomic::AtomicBool,
+    /// Its thread has ended.
+    ended: std::sync::atomic::AtomicBool,
+    /// The local file it was reading and how far, when its thread ended.
+    resume: Mutex<Option<(PathBuf, u64)>>,
+    /// Where a plugin's log has been read to, as the plugin says it.
+    cursor: Mutex<String>,
     /// The untrusted project's folder it was started to read only inside (`kept_within`), or None when trusted.
     within: Option<PathBuf>,
 }
@@ -134,10 +149,14 @@ impl Follower {
             *next
         };
         let at = chrono::Utc::now().timestamp_millis();
+        use std::sync::atomic::Ordering::Relaxed;
         let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        self.kept.fetch_add(text.len(), Relaxed);
         lines.push_back(Line { seq, text, at, note });
-        while lines.len() > MOST_LINES {
-            lines.pop_front();
+        while lines.len() > MOST_LINES || (lines.len() > 1 && self.kept.load(Relaxed) > MOST_KEPT) {
+            if let Some(gone) = lines.pop_front() {
+                self.kept.fetch_sub(gone.text.len(), Relaxed);
+            }
         }
     }
 
@@ -146,8 +165,21 @@ impl Follower {
     }
 
     fn stopped(&self) -> bool {
-        self.stop.load(std::sync::atomic::Ordering::Relaxed)
-            || self.asked.lock().ok().and_then(|a| *a).is_some_and(|at| at.elapsed() > UNASKED)
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.stop.load(Relaxed) || self.lapsed.load(Relaxed) {
+            return true;
+        }
+        let unasked = self.asked.lock().ok().and_then(|a| *a).is_some_and(|at| at.elapsed() > UNASKED);
+        if unasked {
+            self.lapsed.store(true, Relaxed);
+        }
+        unasked
+    }
+
+    /// Whether it stopped only because nobody asked, and its thread has ended: it can be followed again.
+    fn can_resume(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.lapsed.load(Relaxed) && self.ended.load(Relaxed) && !self.stop.load(Relaxed)
     }
 }
 
@@ -179,6 +211,25 @@ impl LineBuffer {
     fn clear(&mut self) {
         self.partial.clear();
         self.cutting = false;
+    }
+}
+
+/// Each line `reader` gives as text (its line end left off) until it ends: one longer than `MOST_LINE` given cut
+/// there and the rest of it let go, so a program writing no line ends (a server's error output) never fills memory.
+pub(crate) fn each_line(reader: impl Read, mut each: impl FnMut(String)) {
+    let mut reader = std::io::BufReader::new(reader);
+    let mut lines = LineBuffer::default();
+    loop {
+        let got = match reader.fill_buf() {
+            Ok([]) | Err(_) => break,
+            Ok(got) => got,
+        };
+        lines.feed(got, |line| each(String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string()));
+        let used = got.len();
+        reader.consume(used);
+    }
+    if !lines.partial.is_empty() {
+        each(String::from_utf8_lossy(&lines.partial).trim_end_matches(['\r', '\n']).to_string());
     }
 }
 
@@ -225,18 +276,20 @@ pub(crate) fn fill(text: &str, values: &[(String, Value)]) -> String {
 
 /// The open project's log settings (none saved: empty).
 pub fn log_settings(app: &AppCtx) -> Result<LogSettings, String> {
-    let file = root(app)?.join(SETTINGS_FILE);
-    match std::fs::read_to_string(&file) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{SETTINGS_FILE} can't be read: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(LogSettings::default()),
-        Err(err) => Err(format!("{SETTINGS_FILE} can't be read: {err}")),
-    }
+    log_settings_read(app).map(|read| read.value)
 }
 
-/// Saves the open project's log settings: each source named and with somewhere to read, ids unique.
+/// The open project's log settings with the hash of the file they were read from, which a save is sent with.
+pub fn log_settings_read(app: &AppCtx) -> Result<super::whole_files::Read<LogSettings>, String> {
+    let (value, hash) = super::whole_files::read_json(&root(app)?, SETTINGS_FILE)?;
+    Ok(super::whole_files::Read { value, hash })
+}
+
+/// Saves the open project's log settings: each source named and with somewhere to read, ids unique, unless the file
+/// changed since `base` was read (`whole_files`). The new hash.
 /// From a browser, a source reading outside the project must be one already saved, unchanged: a browser reads only
 /// the project's files, and could otherwise point a source at any file of this computer's, or any server.
-pub fn save_log_settings_from(app: &AppCtx, settings: LogSettings, browser: bool) -> Result<(), String> {
+pub fn save_log_settings_from(app: &AppCtx, settings: LogSettings, base: &super::whole_files::Base, browser: bool) -> Result<String, String> {
     if browser {
         let root = root(app)?;
         let home = crate::os::of(app).home();
@@ -245,10 +298,10 @@ pub fn save_log_settings_from(app: &AppCtx, settings: LogSettings, browser: bool
             return Err(format!("{} reads from outside the project: it can only be set up on the computer itself.", source.name));
         }
     }
-    save_log_settings(app, settings)
+    save_log_settings(app, settings, base)
 }
 
-pub fn save_log_settings(app: &AppCtx, settings: LogSettings) -> Result<(), String> {
+pub fn save_log_settings(app: &AppCtx, settings: LogSettings, base: &super::whole_files::Base) -> Result<String, String> {
     let mut ids = std::collections::HashSet::new();
     for source in &settings.sources {
         if source.id.trim().is_empty() || !ids.insert(source.id.clone()) {
@@ -256,9 +309,7 @@ pub fn save_log_settings(app: &AppCtx, settings: LogSettings) -> Result<(), Stri
         }
         check_source(source)?;
     }
-    let root = root(app)?;
-    let text = serde_json::to_string_pretty(&settings).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_in_project(&root, &root.join(SETTINGS_FILE), text.as_bytes()).map_err(|err| format!("{SETTINGS_FILE} can't be saved: {err}"))
+    super::whole_files::save_json(&root(app)?, SETTINGS_FILE, &settings, base)
 }
 
 /// One source as saving checks it: named, with somewhere to read, its plugin, server and user name as they must be.
@@ -289,6 +340,13 @@ pub(crate) fn valid_host(host: &str) -> bool {
 /// Starts following `source` of the open project, unless it's followed already as the project's trust says now: one
 /// followed before the project's trust changed starts again (an untrusted project's reads only inside it).
 pub fn logs_follow(app: &AppCtx, source: String) -> Result<(), String> {
+    follow_from(app, source, None)
+}
+
+/// `logs_follow`, or with `lapsed` following on from a source that stopped for want of asking: its lines and their
+/// numbers kept, a local file read on from where it stopped, a server's from now (its last lines aren't read again,
+/// or what's watched in them would alert again).
+fn follow_from(app: &AppCtx, source: String, lapsed: Option<&Arc<Follower>>) -> Result<(), String> {
     let root = root(app)?;
     let settings = log_settings(app)?;
     let source = settings.sources.into_iter().find(|s| s.id == source).ok_or_else(|| String::from("That log source isn't in this project's sources."))?;
@@ -296,6 +354,8 @@ pub fn logs_follow(app: &AppCtx, source: String) -> Result<(), String> {
     let key = (root.to_string_lossy().to_string(), source.id.clone());
     let state = app.state::<LogsState>();
     let mut followed = state.0.lock().map_err(|_| String::from("The logs are busy."))?;
+    // (Sources of projects no longer open, their threads ended, are let go with their lines)
+    followed.retain(|(of, _), follower| *of == key.0 || !follower.ended.load(std::sync::atomic::Ordering::Relaxed));
     if within.is_some() && reaches_outside(&root, crate::os::of(app).home().as_deref(), &source) {
         // (Followed while the project was trusted: it stops now)
         if let Some(follower) = followed.remove(&key) {
@@ -315,29 +375,54 @@ pub fn logs_follow(app: &AppCtx, source: String) -> Result<(), String> {
     // (2026-12-09: made before the follower is kept, as a source written straight into the file can name a bad host:
     // kept first, it stayed "Starting…" with nothing following, and every later ask said it was followed)
     let ssh = match source.kind {
-        SourceKind::Ssh => Some(ssh_spec(app, &source, &format!("tail -n 500 -F -- {}", quoted(source.path.trim())))?),
+        SourceKind::Ssh => Some(ssh_spec(app, &source, &format!("tail -n {} -F -- {}", if lapsed.is_some() { 0 } else { 500 }, quoted(source.path.trim())))?),
         _ => None,
     };
     let follower = Arc::new(Follower { within: within.clone(), ..Default::default() });
     *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     follower.set_status("Starting…");
+    let mut from = None;
+    if let Some(old) = lapsed {
+        use std::sync::atomic::Ordering::Relaxed;
+        let lines = std::mem::take(&mut *old.lines.lock().unwrap_or_else(|e| e.into_inner()));
+        follower.kept.store(lines.iter().map(|l| l.text.len()).sum(), Relaxed);
+        *follower.lines.lock().unwrap_or_else(|e| e.into_inner()) = lines;
+        *follower.next.lock().unwrap_or_else(|e| e.into_inner()) = *old.next.lock().unwrap_or_else(|e| e.into_inner());
+        // (Read on from where it stopped only as trusted as it was: kept inside now, the file is looked at again)
+        if old.within == within {
+            from = old.resume.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        *follower.cursor.lock().unwrap_or_else(|e| e.into_inner()) = old.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if source.kind == SourceKind::Ssh {
+            follower.push("Following again: lines written while nobody was reading aren't shown.", true);
+        }
+    }
     followed.insert(key, follower.clone());
     drop(followed);
     match source.kind {
         SourceKind::File | SourceKind::Folder => {
             let home = crate::os::of(app).home();
             // (A thread of its own, never the runtime's: closing the app never waits for a log to stop)
-            spawn_named("log", move || follow_local(&follower, &root, home.as_deref(), &source, within.as_deref()));
+            spawn_named("log", move || {
+                follow_local(&follower, &root, home.as_deref(), &source, within.as_deref(), from);
+                follower.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
         }
         SourceKind::Plugin => {
             let app = app.clone();
-            spawn_named("log-plugin", move || follow_plugin(&follower, &app, &source));
+            spawn_named("log-plugin", move || {
+                follow_plugin(&follower, &app, &source);
+                follower.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
         }
         SourceKind::Ssh => {
             // (Always made above for a server's source)
             if let Some(spec) = ssh {
                 let os = crate::os::of(app);
-                spawn_named("log-ssh", move || follow_ssh(&follower, os.as_ref(), &spec, &source));
+                spawn_named("log-ssh", move || {
+                    follow_ssh(&follower, os.as_ref(), &spec, &source);
+                    follower.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
             }
         }
     }
@@ -363,10 +448,21 @@ pub fn logs_stop(app: &AppCtx, source: String) -> Result<(), String> {
 pub fn logs_lines(app: &AppCtx, source: String, since: u64) -> Result<Value, String> {
     let root = root(app)?.to_string_lossy().to_string();
     let state = app.state::<LogsState>();
-    let follower = state.0.lock().map_err(|_| String::from("The logs are busy."))?.get(&(root, source)).cloned();
-    let Some(follower) = follower else {
+    let key = (root, source);
+    let follower = state.0.lock().map_err(|_| String::from("The logs are busy."))?.get(&key).cloned();
+    let Some(mut follower) = follower else {
         return Ok(serde_json::json!({ "lines": [], "status": "Not followed.", "following": false, "missed": false }));
     };
+    // One that stopped because nobody asked is followed again now that someone does, as the project's trust says now
+    if follower.can_resume() {
+        match follow_from(app, key.1.clone(), Some(&follower)) {
+            Ok(()) => follower = state.0.lock().map_err(|_| String::from("The logs are busy."))?.get(&key).cloned().unwrap_or(follower),
+            Err(err) => {
+                follower.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                follower.set_status(err);
+            }
+        }
+    }
     *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let lines = follower.lines.lock().unwrap_or_else(|e| e.into_inner());
     let missed = lines.front().is_some_and(|first| first.seq > since.saturating_add(1)) && since > 0;
@@ -444,10 +540,14 @@ pub(crate) fn matching(dir: &Path, pattern: &str) -> Vec<PathBuf> {
 
 /// Follows a file or a folder's newest file of this computer until stopped.
 /// `within`: an untrusted project's folder, which every file read must be in, links followed.
-fn follow_local(f: &Follower, root: &Path, home: Option<&Path>, source: &LogSource, within: Option<&Path>) {
+/// `from`: the file and how far it was read when following it lapsed, to read on from.
+fn follow_local(f: &Follower, root: &Path, home: Option<&Path>, source: &LogSource, within: Option<&Path>, from: Option<(PathBuf, u64)>) {
     let path = local_path(root, home, &source.path);
     // The file followed, how far it's been read, and a line not ended yet
-    let mut current: Option<(PathBuf, u64)> = None;
+    let mut current: Option<(PathBuf, u64)> = from;
+    if let Some((file, _)) = &current {
+        f.set_status(format!("Following {}.", file.display()));
+    }
     let mut partial = LineBuffer::default();
     let mut waiting = None;
     while !f.stopped() {
@@ -498,6 +598,8 @@ fn follow_local(f: &Follower, root: &Path, home: Option<&Path>, source: &LogSour
         }
         std::thread::sleep(EVERY);
     }
+    // (Up to the last whole line given: a line not ended yet is read again)
+    *f.resume.lock().unwrap_or_else(|e| e.into_inner()) = current.map(|(file, offset)| (file, offset.saturating_sub(partial.partial.len() as u64)));
 }
 
 /// Where a file is first read from: its last `FIRST_READ` bytes, from the start of a line.
@@ -556,7 +658,7 @@ pub(crate) const PLUGIN_EVERY: Duration = Duration::from_millis(20);
 
 /// Follows a plugin's log: its recent lines, then what's new every `PLUGIN_EVERY`, until stopped.
 fn follow_plugin(f: &Follower, app: &AppCtx, source: &LogSource) {
-    let mut cursor = String::new();
+    let mut cursor = f.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
     f.set_status(format!("Reading {} through {}.", source.path, source.plugin));
     while !f.stopped() {
         match crate::app::block_on(crate::plugins::commands::log_lines_in(app, &source.plugin, source.path.trim(), &cursor)) {
@@ -565,6 +667,7 @@ fn follow_plugin(f: &Follower, app: &AppCtx, source: &LogSource) {
                     f.push(&line, false);
                 }
                 cursor = next;
+                *f.cursor.lock().unwrap_or_else(|e| e.into_inner()) = cursor.clone();
                 f.set_status(format!("Following {} through {}.", source.path, source.plugin));
             }
             Err(err) => f.set_status(format!("{} couldn't be read: {err}", source.path)),
@@ -590,11 +693,7 @@ fn follow_ssh(f: &Follower, os: &dyn crate::os::Os, spec: &crate::os::Spec, sour
     let out = started.stdout.take();
     std::thread::scope(|scope| {
         if let Some(errors) = errors {
-            scope.spawn(move || {
-                for line in std::io::BufReader::new(errors).lines().map_while(Result::ok) {
-                    f.push(&format!("ssh: {line}"), true);
-                }
-            });
+            scope.spawn(move || each_line(errors, |line| f.push(&format!("ssh: {line}"), true)));
         }
         let reader = out.map(|out| {
             scope.spawn(move || {
@@ -676,6 +775,53 @@ pub(crate) mod tests {
         follower.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// A source nobody asked about for a while stops, and says so however late the next ask comes; that ask follows
+    /// it again from where it stopped: lines keep their numbers, none is given twice, and what was written meanwhile
+    /// arrives. (Once the Logs page was left for a minute, the next ask made the stopped source look followed, and
+    /// no line ever arrived again.)
+    #[test]
+    fn a_source_that_stopped_unasked_is_followed_again_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let log = dir.path().join("repo/app.log");
+        std::fs::write(&log, "first\nsecond\n").unwrap();
+        let source = LogSource { id: String::from("app"), name: String::from("App"), path: String::from("app.log"), ..Default::default() };
+        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+        logs_follow(&app, String::from("app")).unwrap();
+        assert_eq!(lines_until(&app, "app", |l| l.len() >= 2), ["first", "second"]);
+        let key = (root(&app).unwrap().to_string_lossy().to_string(), String::from("app"));
+        let follower = app.state::<LogsState>().0.lock().unwrap().get(&key).cloned().unwrap();
+        // (What a minute unasked does)
+        follower.lapsed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
+        while !follower.ended.load(std::sync::atomic::Ordering::Relaxed) && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(follower.stopped() && follower.can_resume(), "stopped for good, its thread ended");
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"third\n").unwrap();
+        assert_eq!(lines_until(&app, "app", |l| l.len() >= 3), ["first", "second", "third"]);
+        let got = logs_lines(&app, String::from("app"), 2).unwrap();
+        assert_eq!((got["lines"][0]["seq"].clone(), got["lines"][0]["text"].clone(), got["following"].clone(), got["missed"].clone()), (serde_json::json!(3), serde_json::json!("third"), serde_json::json!(true), serde_json::json!(false)));
+        // One stopped on purpose stays stopped
+        logs_stop(&app, String::from("app")).unwrap();
+        assert_eq!(logs_lines(&app, String::from("app"), 0).unwrap()["following"], false);
+    }
+
+    /// What a source keeps is held to `MOST_KEPT` bytes as well as `MOST_LINES` lines: the oldest are let go.
+    #[test]
+    fn a_sources_kept_lines_are_held_to_a_size() {
+        let follower = Follower::default();
+        let long = "x".repeat(MOST_LINE);
+        for _ in 0..(MOST_KEPT / MOST_LINE + 50) {
+            follower.push(&long, false);
+        }
+        let lines = follower.lines.lock().unwrap();
+        let held: usize = lines.iter().map(|l| l.text.len()).sum();
+        assert!(held <= MOST_KEPT, "{held}");
+        assert_eq!(held, follower.kept.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(lines.front().unwrap().seq > 1, "the oldest were let go");
+    }
+
     /// Trusts the open project, as its own sources outside it need.
     pub(crate) fn trust(app: &AppCtx) {
         let root = root(app).unwrap().to_string_lossy().into_owned();
@@ -701,7 +847,7 @@ pub(crate) mod tests {
             source("linked", SourceKind::File, String::from("linked.log")),
             source("in", SourceKind::File, String::from("app.log")),
         ];
-        save_log_settings(&app, LogSettings { sources: sources.clone(), ..Default::default() }).unwrap();
+        save_log_settings(&app, LogSettings { sources: sources.clone(), ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         for id in ["ssh", "abs", "up"] {
             assert_eq!(logs_follow(&app, id.to_string()), Err(String::from(OUTSIDE_UNTRUSTED)), "{id}");
         }
@@ -710,10 +856,10 @@ pub(crate) mod tests {
         logs_follow(&app, String::from("in")).unwrap();
         assert_eq!(lines_until(&app, "in", |l| !l.is_empty()), vec![String::from("fine")]);
         // A browser keeps what's saved, but adds or changes no source outside
-        save_log_settings_from(&app, LogSettings { sources: sources.clone(), ..Default::default() }, true).unwrap();
+        save_log_settings_from(&app, LogSettings { sources: sources.clone(), ..Default::default() }, &crate::services::whole_files::Base::unchecked(), true).unwrap();
         let mut changed = sources.clone();
         changed[1].path = String::from("/etc/shadow");
-        assert!(save_log_settings_from(&app, LogSettings { sources: changed, ..Default::default() }, true).unwrap_err().contains("outside the project"));
+        assert!(save_log_settings_from(&app, LogSettings { sources: changed, ..Default::default() }, &crate::services::whole_files::Base::unchecked(), true).unwrap_err().contains("outside the project"));
         trust(&app);
         logs_follow(&app, String::from("up")).unwrap();
         assert_eq!(lines_until(&app, "up", |l| !l.is_empty()), vec![String::from("the key")]);
@@ -731,7 +877,7 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("secret.txt"), "the key\n").unwrap();
         let source = |id: &str, path: &str| LogSource { id: id.to_string(), name: id.to_string(), kind: SourceKind::File, path: path.to_string(), ..Default::default() };
         let sources = vec![source("current", "current.log"), source("up", "../secret.txt")];
-        save_log_settings(&app, LogSettings { sources, ..Default::default() }).unwrap();
+        save_log_settings(&app, LogSettings { sources, ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         let follower_within = |id: &str| {
             let key = (root.to_string_lossy().to_string(), id.to_string());
             app.state::<LogsState>().0.lock().unwrap().get(&key).map(|f| f.within.clone())
@@ -791,6 +937,29 @@ pub(crate) mod tests {
         assert!(!matches("app-?.log", "app-01.log"));
     }
 
+    /// A server's error output with no line end is given a line at a time, cut at `MOST_LINE`, while ssh still runs:
+    /// it's never gathered whole first (a line with no end grew without limit, and showed nothing).
+    #[test]
+    fn a_servers_error_output_with_no_line_end_is_cut_as_it_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        let played = crate::os::play(&app);
+        played.program("ssh", |mut call| {
+            use std::io::Write;
+            let _ = call.stderr.write_all(&vec![b'x'; MOST_LINE * 4]);
+            let _ = call.stderr.flush();
+            call.wait_until_ended();
+            0
+        });
+        let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("web1"), path: String::from("/var/log/a"), ..Default::default() };
+        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+        trust(&app);
+        logs_follow(&app, String::from("web")).unwrap();
+        let lines = lines_until(&app, "web", |l| !l.is_empty());
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.starts_with("ssh: x") && l.len() <= MOST_LINE + 16), "{:?}", lines.iter().map(String::len).collect::<Vec<_>>());
+        logs_stop(&app, String::from("web")).unwrap();
+    }
+
     /// Lines of `source` after `since`, waited for until `done` says they're all there.
     fn lines_until(app: &AppCtx, source: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
         let started = Instant::now();
@@ -839,7 +1008,7 @@ pub(crate) mod tests {
         let listed = crate::app::block_on(crate::plugins::commands::plugin_log_sources(app.clone())).unwrap();
         assert_eq!(listed, vec![serde_json::json!({ "plugin": "cloud", "pluginName": "Test Plugin", "id": "web-prod", "name": "Web (production)" })]);
         let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Plugin, plugin: String::from("cloud"), path: String::from("web-prod"), ..Default::default() };
-        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         assert_eq!(logs_follow(&app, String::from("web")), Err(String::from(OUTSIDE_UNTRUSTED)), "a service's log waits for trust");
         trust(&app);
         logs_follow(&app, String::from("web")).unwrap();
@@ -875,13 +1044,13 @@ pub(crate) mod tests {
         assert_eq!(log_settings(&app).unwrap(), LogSettings::default(), "none saved yet");
         let source = LogSource { id: String::from("api"), name: String::from("API"), path: String::from("logs/api.log"), ..Default::default() };
         let settings = LogSettings { sources: vec![source.clone()], filters: vec![SavedFilter { name: String::from("Errors"), level: String::from("error"), ..Default::default() }], watches: vec![String::from("Exception")], runbooks: [(String::from("Exception"), String::from("/runbook-page"))].into() };
-        save_log_settings(&app, settings.clone()).unwrap();
+        save_log_settings(&app, settings.clone(), &crate::services::whole_files::Base::unchecked()).unwrap();
         assert!(dir.path().join("repo").join(SETTINGS_FILE).is_file());
         assert_eq!(log_settings(&app).unwrap(), settings);
         let twice = LogSettings { sources: vec![source.clone(), source.clone()], ..Default::default() };
-        assert!(save_log_settings(&app, twice).is_err(), "ids are unique");
+        assert!(save_log_settings(&app, twice, &crate::services::whole_files::Base::unchecked()).is_err(), "ids are unique");
         let bad_host = LogSource { id: String::from("s"), name: String::from("S"), kind: SourceKind::Ssh, host: String::from("-oProxyCommand=x"), path: String::from("/var/log/a"), ..Default::default() };
-        assert!(save_log_settings(&app, LogSettings { sources: vec![bad_host], ..Default::default() }).is_err(), "a host is never an option");
+        assert!(save_log_settings(&app, LogSettings { sources: vec![bad_host], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).is_err(), "a host is never an option");
     }
 
     #[test]
@@ -892,7 +1061,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::write(&log, "first\nsecond\n").unwrap();
         let source = LogSource { id: String::from("app"), name: String::from("App"), path: String::from("logs/app.log"), ..Default::default() };
-        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         logs_follow(&app, String::from("app")).unwrap();
         assert_eq!(lines_until(&app, "app", |l| l.len() >= 2), ["first", "second"]);
         std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"third\npart").unwrap();
@@ -913,7 +1082,7 @@ pub(crate) mod tests {
         std::fs::write(logs.join("a.log"), "in a\n").unwrap();
         std::fs::write(logs.join("notes.txt"), "not a log\n").unwrap();
         let source = LogSource { id: String::from("all"), name: String::from("All"), kind: SourceKind::Folder, path: String::from("logs"), ..Default::default() };
-        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         logs_follow(&app, String::from("all")).unwrap();
         assert_eq!(lines_until(&app, "all", |l| !l.is_empty()), ["in a"]);
         // A newer file: followed from then on
@@ -939,7 +1108,7 @@ pub(crate) mod tests {
             0
         });
         let source = LogSource { id: String::from("web"), name: String::from("Web"), kind: SourceKind::Ssh, host: String::from("web1.example.com"), user: String::from("deploy"), port: Some(2222), path: String::from("/var/log/app's.log"), key: String::from("~/.ssh/deploy"), ..Default::default() };
-        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }).unwrap();
+        save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         trust(&app);
         logs_follow(&app, String::from("web")).unwrap();
         let lines = lines_until(&app, "web", |l| l.len() >= 2);

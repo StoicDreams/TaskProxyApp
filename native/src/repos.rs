@@ -9,7 +9,10 @@
 //! and file included or left out, and go through the commit queue with each project's Run Before Commit script, as
 //! the Git Controller's do. Pull requests open in every chosen project at once through a git hosting plugin that
 //! contributes `pullRequests` (the plugin spec's, `repos_pull_requests`), each row linking to the one opened, or on that
-//! plugin's New pull request page in the row's project.
+//! plugin's New pull request page in the row's project. Search & Replace (`search.rs`) searches the chosen projects'
+//! files at once and replaces in them, then commits and pushes what it replaced.
+
+pub mod search;
 
 use crate::git_model::{self, Change, Inclusion};
 use fabric_ui::widgets::{Column, ListOptions, Selection, TableSort};
@@ -23,7 +26,7 @@ use taskproxy::commands::Args;
 /// Where the choice of projects and the groups are kept, in the app's data.
 pub const KEY: &str = "app-repos";
 /// The tabs, kept per project (`_reposTab`).
-pub const TABS: &[&str] = &["Status", "Pull & Push", "Branch", "Commit", "Pull Requests", "Scripts"];
+pub const TABS: &[&str] = &["Status", "Pull & Push", "Branch", "Commit", "Pull Requests", "Scripts", search::TAB];
 /// The most lines of a diff shown in the review; the rest are in the Git Controller.
 const MOST_DIFF_LINES: usize = 400;
 /// The plugin page that opens a pull request (GitHub's `new-pull`).
@@ -199,7 +202,31 @@ pub struct Reviewed {
     pub script: Result<Value, String>,
     pub include: bool,
     pub changes: Option<Result<Vec<Change>, String>>,
-    pub shown: Option<(String, Option<Result<String, String>>)>,
+    pub shown: Option<(String, Option<Result<DiffText, String>>)>,
+}
+
+/// A diff as the review shows it: its first `MOST_DIFF_LINES` lines, split once when it's read rather than every frame
+/// (2026-12-10: a long diff was split into lines, all of them, each frame it showed), and how many lines more.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiffText {
+    pub lines: Vec<String>,
+    pub more: usize,
+}
+
+impl DiffText {
+    pub fn of(text: &str) -> DiffText {
+        #[cfg(test)]
+        SPLIT.with(|n| n.set(n.get() + 1));
+        let mut lines = text.lines();
+        let shown = lines.by_ref().take(MOST_DIFF_LINES).map(String::from).collect();
+        DiffText { lines: shown, more: lines.count() }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many diffs were split into lines on this thread.
+    static SPLIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The Run Before Commit script a project's commit runs, as its Git Controller would send it, with the values chosen
@@ -280,6 +307,8 @@ enum Incoming {
     Note(String, &'static str),
     /// The branches the chosen projects have (`repos_branches`), for the projects asked about.
     Branches(Vec<String>, Vec<String>),
+    /// The Search & Replace tab's answers.
+    Search(search::SearchIncoming),
 }
 
 pub struct Repos {
@@ -340,6 +369,10 @@ pub struct Repos {
     sort: Option<TableSort>,
     /// A project to open (name and path), then the page to show in it, for the shell.
     pub open: Option<(String, String, String)>,
+    /// A project to open (name and path), then a search result to show in its Files, for the shell.
+    pub open_found: Option<(String, String, crate::search::Go)>,
+    /// The Search & Replace tab.
+    pub search: search::AcrossSearch,
     /// Scripts started, for the shell to show Terminals.
     pub started: bool,
 }
@@ -410,6 +443,8 @@ impl Repos {
             selection: Selection::default(),
             sort: None,
             open: None,
+            open_found: None,
+            search: search::AcrossSearch::default(),
             started: false,
         }
     }
@@ -479,9 +514,11 @@ impl Repos {
         if self.batch.is_some() {
             return;
         }
-        let projects = match args.get("items").and_then(Value::as_array) {
-            Some(items) => items.iter().filter_map(|i| i["project"].as_str().map(String::from)).collect(),
-            None => self.chosen_paths(),
+        // (A replacement's are the projects it has files for)
+        let projects = match (args.get("items").and_then(Value::as_array), args.get("files").and_then(Value::as_object)) {
+            (Some(items), _) => items.iter().filter_map(|i| i["project"].as_str().map(String::from)).collect(),
+            (None, Some(files)) => files.keys().cloned().collect(),
+            (None, None) => self.chosen_paths(),
         };
         if projects.is_empty() {
             self.note = Some((String::from("Choose at least one project first."), "warning"));
@@ -490,7 +527,7 @@ impl Repos {
         let id = uuid::Uuid::new_v4().to_string();
         let asked = (what.to_string(), command.to_string(), args.clone());
         args["batch"] = json!(id);
-        if args.get("items").is_none() {
+        if args.get("items").is_none() && args.get("files").is_none() {
             args["projects"] = json!(projects);
         }
         self.rows = projects.iter().map(|p| (p.clone(), Outcome::Waiting)).collect();
@@ -606,10 +643,14 @@ impl Repos {
                         self.note = Some((err, "danger"));
                     }
                 }
-                let committed = self.batch.as_ref().is_some_and(|(_, w)| w == "Commit");
+                let what = self.batch.as_ref().map(|(_, w)| w.clone()).unwrap_or_default();
                 self.batch = None;
-                if committed {
+                if std::mem::take(&mut self.search.commit_going) {
+                    self.commit_done();
+                } else if what == "Commit" {
                     self.review = None;
+                } else if what == "Replace" {
+                    self.replace_done();
                 }
                 self.refresh();
             }
@@ -667,7 +708,7 @@ impl Repos {
                     && let Some((shown, diff)) = &mut project.shown
                     && *shown == file
                 {
-                    *diff = Some(result.map(|d| d.as_str().unwrap_or_default().to_string()));
+                    *diff = Some(result.map(|d| DiffText::of(d.as_str().unwrap_or_default())));
                 }
             }
             Incoming::Plugins(list) => {
@@ -695,6 +736,7 @@ impl Repos {
                 }
             }
             Incoming::Branches(projects, names) => self.branches = Some((projects, names)),
+            Incoming::Search(item) => self.receive_search(item),
             Incoming::Note(text, variant) => {
                 if !text.is_empty() {
                     self.note = Some((text, variant));
@@ -758,7 +800,7 @@ impl Repos {
             let pressed = crate::layout::screen_header(
                 ui,
                 "Git Across Repos",
-                Some("Pull, check out a branch, commit, push, open pull requests and run scripts in many projects at once, each in the repo its Git Controller has chosen. Four projects run at a time, and a failure in one stops none of the others."),
+                Some("Pull, check out a branch, commit, push, open pull requests, run scripts, and search and replace in many projects at once, each in the repo its Git Controller has chosen. Four projects run at a time, and a failure in one stops none of the others."),
                 &[crate::widgets::Action::icon("Fetch All", "download", "secondary").enabled(idle), crate::widgets::Action::icon("Refresh", "refresh", "success")],
             );
             if pressed[0].clicked() && idle {
@@ -784,7 +826,8 @@ impl Repos {
                 2 => self.branch_tab(ui),
                 3 => self.commit_tab(ui),
                 4 => self.pull_requests_tab(ui),
-                _ => self.scripts_tab(ui),
+                5 => self.scripts_tab(ui),
+                _ => self.search_tab(ui),
             }
             // (What an action said, by its buttons)
             if let Some((text, variant)) = self.note.clone()
@@ -1077,7 +1120,7 @@ impl Repos {
                     if let Some((file, diff)) = &project.shown
                         && *file == change.path
                     {
-                        diff_lines_ui(ui, diff);
+                        diff_lines_ui(ui, diff.as_ref());
                     }
                 }
             });
@@ -1315,8 +1358,8 @@ impl Repos {
     }
 }
 
-/// A diff's lines, added in green and removed in red, as far as `MOST_DIFF_LINES`.
-fn diff_lines_ui(ui: &mut Ui, diff: &Option<Result<String, String>>) {
+/// A diff being read, that couldn't be, or its lines.
+fn diff_lines_ui(ui: &mut Ui, diff: Option<&Result<DiffText, String>>) {
     match diff {
         None => {
             ui.weak("Reading the diff...");
@@ -1324,27 +1367,30 @@ fn diff_lines_ui(ui: &mut Ui, diff: &Option<Result<String, String>>) {
         Some(Err(err)) => {
             crate::widgets::alert(ui, err, "danger", false);
         }
-        Some(Ok(text)) if text.is_empty() => {
-            ui.weak("No lines to show: a binary file, or a folder.");
-        }
-        Some(Ok(text)) => {
-            let added = crate::widgets::color(ui, "success").unwrap_or(ui.theme().text);
-            let removed = crate::widgets::color(ui, "danger").unwrap_or(ui.theme().text);
-            let lines: Vec<&str> = text.lines().collect();
-            crate::widgets::inset(ui, 12.0, 0.0, |ui| {
-                for line in lines.iter().take(MOST_DIFF_LINES) {
-                    match line.chars().next() {
-                        Some('+') => ui.colored_label(added, line),
-                        Some('-') => ui.colored_label(removed, line),
-                        _ => ui.label(line),
-                    };
-                }
-                if lines.len() > MOST_DIFF_LINES {
-                    ui.weak(&format!("{} more lines, in the project's Git Controller.", lines.len() - MOST_DIFF_LINES));
-                }
-            });
-        }
+        Some(Ok(text)) => diff_text_ui(ui, text),
     }
+}
+
+/// A diff's lines, added in green and removed in red, as far as `MOST_DIFF_LINES`.
+fn diff_text_ui(ui: &mut Ui, diff: &DiffText) {
+    if diff.lines.is_empty() {
+        ui.weak("No lines to show: a binary file, or a folder.");
+        return;
+    }
+    let added = crate::widgets::color(ui, "success").unwrap_or(ui.theme().text);
+    let removed = crate::widgets::color(ui, "danger").unwrap_or(ui.theme().text);
+    crate::widgets::inset(ui, 12.0, 0.0, |ui| {
+        for line in &diff.lines {
+            match line.chars().next() {
+                Some('+') => ui.colored_label(added, line),
+                Some('-') => ui.colored_label(removed, line),
+                _ => ui.label(line),
+            };
+        }
+        if diff.more > 0 {
+            ui.weak(&format!("{} more lines, in the project's Git Controller.", diff.more));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1446,7 +1492,29 @@ mod tests {
         repos.receive(Incoming::Diff(2, String::from("/p/a"), String::from("a.txt"), Ok(json!("diff"))));
         let project = &repos.review.as_ref().unwrap()[0];
         assert_eq!(project.changes.as_ref().map(|c| c.as_ref().map(Vec::len)), Some(Ok(1)));
-        assert_eq!(project.shown, Some((String::from("a.txt"), Some(Ok(String::from("diff"))))));
+        assert_eq!(project.shown, Some((String::from("a.txt"), Some(Ok(DiffText::of("diff"))))));
+    }
+
+    /// A diff in the review is split into its lines once, when it's read, not each frame it shows; the first
+    /// `MOST_DIFF_LINES` show, and how many more there are.
+    #[test]
+    fn a_reviews_diff_is_split_once_not_every_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut repos = Repos::new(app, Arc::new(|| {}));
+        repos.review_asked = 1;
+        repos.receive(Incoming::Details(1, Ok(json!([{ "path": "/p/a", "name": "a", "script": null }]))));
+        repos.review.as_mut().unwrap()[0].shown = Some((String::from("a.txt"), None));
+        let diff: String = (0..MOST_DIFF_LINES + 25).map(|n| format!("+line {n}\n")).collect();
+        repos.receive(Incoming::Diff(1, String::from("/p/a"), String::from("a.txt"), Ok(json!(diff))));
+        let shown = repos.review.as_ref().unwrap()[0].shown.clone().and_then(|(_, d)| d).unwrap().unwrap();
+        assert_eq!((shown.lines.len(), shown.more), (MOST_DIFF_LINES, 25));
+        let before = SPLIT.with(|n| n.get());
+        let mut harness = Harness::new(move |ui| diff_lines_ui(ui, Some(&Ok(shown.clone()))));
+        harness.set_size(vec2(800.0, 600.0));
+        harness.steps(5);
+        assert_eq!(SPLIT.with(|n| n.get()), before, "not split again as it's drawn");
+        harness.get_label("25 more lines, in the project's Git Controller.");
     }
 
     fn filled_missing() -> Value {
@@ -1472,6 +1540,8 @@ mod tests {
         })
         .await
         .expect("the services answered");
+        // (Everything else asked for has landed too, so nothing moves between a widget found and its click)
+        crate::ui::settled(harness).await;
     }
 
     /// Two projects cloned from one bare remote: the same branch checked out in each, then a change in each reviewed
@@ -1535,6 +1605,76 @@ mod tests {
         }
         assert!(paths[1].join("scratch.txt").exists());
         assert_eq!(crate::repo_setup::changes(&paths[1]), ["?? scratch.txt"], "the file left out stays uncommitted");
+    }
+
+    /// Two projects cloned from one bare remote, each using an old address: the Search & Replace tab finds it in
+    /// each, grouped by project and file, a line clicked asking to open it in that project's Files; a replacement
+    /// previewed, applied to one project only, then committed and pushed there with one message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_across_projects_replaces_in_the_ones_chosen_then_commits_and_pushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        TEST.init_bare(&remote).unwrap();
+        let seed = dir.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        TEST.init(&seed).unwrap();
+        std::fs::write(seed.join("config.txt"), "api: old.example.com\nname: shared\n").unwrap();
+        TEST.commit_all(&seed, "start").unwrap();
+        TEST.add_remote(&seed, "origin", &remote.to_string_lossy()).unwrap();
+        TEST.push(&seed, &["main"], true).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut paths = Vec::new();
+        for name in ["lib", "app"] {
+            let path = dir.path().join(name);
+            TEST.clone(&remote.to_string_lossy(), &path, None).unwrap();
+            taskproxy::shell_view::testing::remember_project(&app, name, &path.to_string_lossy().replace('\\', "/"));
+            paths.push(path);
+        }
+        let repos = Rc::new(RefCell::new(Repos::new(app.clone(), Arc::new(|| {}))));
+        let drawn = repos.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        harness.set_size(vec2(1200.0, 1400.0));
+        until(&repos, &mut harness, |r| r.status.as_object().is_some_and(|s| s.len() == 2)).await;
+        harness.click(Role::Tab, "Search & Replace").step();
+        repos.borrow_mut().search.text = String::from("old.example.com");
+        harness.step();
+        harness.click(Role::Button, "Search").step();
+        until(&repos, &mut harness, |r| matches!(&r.search.found, Some(Ok(found)) if found.len() == 2)).await;
+        harness.step();
+        harness.get(Role::Label, "2 matches in 2 files in 2 of 2 projects");
+        harness.get(Role::Label, "lib (1)");
+        harness.get(Role::Label, "app (1)");
+        // A line clicked: open it in that project's Files
+        let line = harness.all(Role::ToggleButton).into_iter().find(|n| n.label == "1  api: old.example.com").expect("a result line");
+        harness.click(Role::ToggleButton, &line.label).step();
+        let open = repos.borrow_mut().open_found.take();
+        let (name, path, go) = open.expect("asked to open the result");
+        assert_eq!((name.as_str(), path.as_str()), ("lib", paths[0].to_string_lossy().replace('\\', "/").as_str()));
+        assert!(matches!(go, crate::search::Go::File { ref path, line: 0, ch: 5, .. } if path == "config.txt"), "{go:?}");
+        // Replace, previewed, in lib only
+        repos.borrow_mut().search.with = String::from("new.example.com");
+        harness.step();
+        harness.click(Role::Button, "Preview Replace").step();
+        until(&repos, &mut harness, |r| matches!(&r.search.preview, Some(Ok(p)) if p.len() == 2)).await;
+        harness.step();
+        harness.click(Role::CheckBox, "app (1 in 1 file)").step();
+        harness.click(Role::Link, "Changes").step();
+        harness.get(Role::Label, "+api: new.example.com");
+        harness.click(Role::Button, "Replace in 1 File").step();
+        until(&repos, &mut harness, |r| r.batch.is_none() && r.done_what == "Replace").await;
+        assert!(matches!(repos.borrow().rows.get(&paths[0].to_string_lossy().replace('\\', "/")), Some(Outcome::Done { ok: true, .. })), "{:?}", repos.borrow().rows);
+        assert_eq!(std::fs::read_to_string(paths[0].join("config.txt")).unwrap(), "api: new.example.com\nname: shared\n");
+        assert_eq!(std::fs::read_to_string(paths[1].join("config.txt")).unwrap(), "api: old.example.com\nname: shared\n", "left out");
+        // Committed and pushed with one message
+        repos.borrow_mut().search.message = String::from("Use the new address");
+        harness.step();
+        harness.click(Role::Button, "Commit and Push").step();
+        until(&repos, &mut harness, |r| r.batch.is_none() && r.done_what == "Commit and push").await;
+        assert!(repos.borrow().rows.values().all(|o| matches!(o, Outcome::Done { ok: true, .. })), "{:?}", repos.borrow().rows);
+        assert_eq!(head(&paths[0]), (String::from("main"), String::from("Use the new address")));
+        assert_eq!(crate::repo_setup::subjects(&remote).remove(0), "Use the new address", "pushed");
+        assert_eq!(head(&paths[1]).1, "start", "nothing committed where nothing was replaced");
+        assert!(repos.borrow().search.replaced.is_empty(), "nothing left to commit");
     }
 
     /// A command that deletes data, run across repos where a project's environment is protected, waits for the

@@ -58,9 +58,10 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// A key pair as base64 of each key file's text (the public one as the app holds its update key).
+    /// A key pair as base64 of each key file's text (the public one as the app holds its update key): Ed25519, as the
+    /// release's key is (minisign's new default, SLH-DSA, is one the app's updater doesn't read).
     fn keys(password: &str) -> (String, String) {
-        let pair = minisign::KeyPair::generate_encrypted_keypair(Some(password.to_string())).unwrap();
+        let pair = minisign::KeyPair::generate_encrypted_keypair(minisign::KeyAlgorithm::Ed25519, Some(password.to_string())).unwrap();
         let secret = STANDARD.encode(pair.sk.to_box(None).unwrap().to_string());
         let public = STANDARD.encode(pair.pk.to_box().unwrap().to_string());
         (secret, public)

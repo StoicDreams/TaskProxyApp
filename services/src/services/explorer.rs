@@ -225,6 +225,13 @@ fn visible_children(root: &Path, dir: &Path) -> HashSet<PathBuf> {
         .collect()
 }
 
+const FOLDER_NOT_FOUND: &str = "Folder not found";
+
+/// Whether listing a folder failed because it isn't there (any more), as a folder deleted outside Task Proxy isn't.
+pub fn is_folder_not_found(err: &str) -> bool {
+    err.starts_with(&format!("{CONTEXT}: {FOLDER_NOT_FOUND}: "))
+}
+
 /// The entries of a folder (`""` for the root), folders first, then by name. `.git` is left out.
 pub(crate) fn list_dir(root: &Path, dir: &str) -> Result<Vec<Entry>, String> {
     let relative_dir = if dir.trim_matches(['/', '\\', '.']).is_empty() {
@@ -235,7 +242,8 @@ pub(crate) fn list_dir(root: &Path, dir: &str) -> Result<Vec<Entry>, String> {
     let folder = root.join(&relative_dir);
     ensure_inside_root(root, &folder).map_err(|err| format!("{}: {}", CONTEXT, err))?;
     if !folder.is_dir() {
-        return Err(format!("{}: Folder not found: {}", CONTEXT, dir));
+        // (The name quoted: one of spaces alone read as no name at all)
+        return Err(format!("{CONTEXT}: {FOLDER_NOT_FOUND}: {dir:?}"));
     }
     let visible = visible_children(root, &relative_dir);
     let mut entries = Vec::new();
@@ -281,7 +289,7 @@ pub(crate) fn list_dir(root: &Path, dir: &str) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
-fn hash_of(bytes: &[u8]) -> String {
+pub(crate) fn hash_of(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -331,6 +339,13 @@ pub(crate) fn read_file(root: &Path, path: &str) -> Result<FileContent, String> 
             eol: "lf".into(),
         }),
     }
+}
+
+/// A file of the project's size and last change, checked as `read_bytes` is: whether it changed since it was read.
+pub(crate) fn stamp(root: &Path, path: &str) -> Result<(u64, Option<std::time::SystemTime>), String> {
+    let file = existing_file(root, path)?;
+    let metadata = fs::metadata(&file).map_err(|err| format!("{}: {}", CONTEXT, err))?;
+    Ok((metadata.len(), metadata.modified().ok()))
 }
 
 /// A file of the project whole, as bytes, when it is no larger than `most`: for a native screen's preview of an
@@ -399,6 +414,44 @@ pub(crate) fn create(root: &Path, path: &str, dir: bool) -> Result<(), String> {
         .open(&target)
         .map(|_| ())
         .map_err(error)
+}
+
+/// What converting a PowerShell script to Proxy Terminal did: the `.proxsh` file written, the one already there (not
+/// written, until asked to overwrite), or each problem that stopped it, with its line (nothing written).
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ToProxy {
+    Written(String),
+    Exists(String),
+    Refused(Vec<String>),
+}
+
+/// The `.proxsh` file beside a `.ps1` file (`scripts/build.ps1` is `scripts/build.proxsh`), or None for another file.
+pub(crate) fn proxy_path(path: &str) -> Option<String> {
+    let cut = path.len().checked_sub(4)?;
+    (path.is_char_boundary(cut) && path[cut..].eq_ignore_ascii_case(".ps1") && cut > 0 && !path[..cut].ends_with(['/', '\\']))
+        .then(|| format!("{}.proxsh", &path[..cut]))
+}
+
+/// Translates the project's PowerShell script `path` to Proxy Terminal's language and writes it beside it as
+/// `name.proxsh`: never over one already there unless `overwrite`, and nothing when it can't be translated.
+pub(crate) fn to_proxy(root: &Path, path: &str, overwrite: bool) -> Result<ToProxy, String> {
+    let target = proxy_path(path).ok_or_else(|| format!("{CONTEXT}: {path} isn't a PowerShell script (.ps1)."))?;
+    let file = existing_file(root, path)?;
+    let text = fs::read_to_string(&file).map_err(|err| format!("{CONTEXT}: {err}"))?;
+    let translated = match crate::services::script_shell::to_proxy(&text) {
+        Ok(translated) => translated,
+        Err(problems) => return Ok(ToProxy::Refused(problems)),
+    };
+    let written = root.join(writable(&target)?);
+    ensure_inside_root(root, &written).map_err(|err| format!("{CONTEXT}: {err}"))?;
+    not_in_git(root, &written)?;
+    let _saving = SAVING.lock().map_err(|err| format!("{CONTEXT}: {err}"))?;
+    if fs::symlink_metadata(&written).is_ok() && !overwrite {
+        return Ok(ToProxy::Exists(target));
+    }
+    write_atomic(&written, translated.as_bytes()).map_err(|err| format!("{CONTEXT}: {err}"))?;
+    Ok(ToProxy::Written(target))
 }
 
 /// Renames or moves a file or folder within the project. Refuses a target that is already there, and a folder
@@ -589,6 +642,20 @@ fn root_of(state: &&CurrentProject) -> Result<PathBuf, String> {
     current_project_path(state, CONTEXT)
 }
 
+/// The open project's root for a change a screen made in `project` (its id or root, either slash): refused when
+/// another project is open by then, so a save, new file, rename or delete asked in one project never lands in another
+/// with a file of the same name (2026-12-10: each went to whichever project was open when it ran). None: the open one.
+fn root_for(state: &&CurrentProject, project: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(project) = project {
+        let open = state.lock().map_err(|err| format!("{}: State failure: {}", CONTEXT, err))?;
+        let same = |a: &str, b: &str| a.replace('\\', "/").trim_end_matches('/') == b.replace('\\', "/").trim_end_matches('/');
+        if open.id.is_empty() || !(open.id == project || same(&open.path, project)) {
+            return Err(String::from(crate::shell_view::ANOTHER_PROJECT));
+        }
+    }
+    root_of(state)
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -619,8 +686,9 @@ pub(crate) async fn explorer_save(
     contents: String,
     base_hash: String,
     force: Option<bool>,
+    project: Option<String>,
 ) -> Result<String, String> {
-    let root = root_of(&state)?;
+    let root = root_for(&state, project.as_deref())?;
     blocking(move || save_file(&root, &path, &contents, &base_hash, force.unwrap_or(false))).await
 }
 
@@ -628,22 +696,34 @@ pub(crate) async fn explorer_create(
     state: &CurrentProject,
     path: String,
     dir: bool,
+    project: Option<String>,
 ) -> Result<(), String> {
-    let root = root_of(&state)?;
+    let root = root_for(&state, project.as_deref())?;
     blocking(move || create(&root, &path, dir)).await
+}
+
+pub(crate) async fn explorer_to_proxy(
+    state: &CurrentProject,
+    path: String,
+    overwrite: bool,
+    project: Option<String>,
+) -> Result<ToProxy, String> {
+    let root = root_for(&state, project.as_deref())?;
+    blocking(move || to_proxy(&root, &path, overwrite)).await
 }
 
 pub(crate) async fn explorer_rename(
     state: &CurrentProject,
     from: String,
     to: String,
+    project: Option<String>,
 ) -> Result<(), String> {
-    let root = root_of(&state)?;
+    let root = root_for(&state, project.as_deref())?;
     blocking(move || rename(&root, &from, &to)).await
 }
 
-pub(crate) async fn explorer_delete(app: &AppCtx, path: String) -> Result<(), String> {
-    let root = root_of(&app.state::<CurrentProject>())?;
+pub(crate) async fn explorer_delete(app: &AppCtx, path: String, project: Option<String>) -> Result<(), String> {
+    let root = root_for(&app.state::<CurrentProject>(), project.as_deref())?;
     // The system's trash. Where there is none, deleting fails rather than removing the file for good.
     let os = crate::os::of(app);
     blocking(move || delete(&root, &path, |target| os.trash(target))).await
@@ -868,6 +948,15 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_not_there_is_named_in_quotes_and_said_to_be_gone() {
+        let dir = project(&[("a.txt", "a")]);
+        let err = list_dir(dir.path(), "  ").unwrap_err();
+        assert_eq!(err, "Files: Folder not found: \"  \"");
+        assert!(is_folder_not_found(&err));
+        assert!(!is_folder_not_found("Files: Permission denied"));
+    }
+
+    #[test]
     fn paths_outside_the_project_are_refused() {
         let dir = project(&[("a.txt", "a")]);
         for bad in ["../a.txt", "/etc/passwd", "a/../../b"] {
@@ -919,7 +1008,9 @@ mod tests {
         let dir = project(&[(".git/config", "x"), ("a.txt", "a")]);
         std::os::unix::fs::symlink(dir.path().join(".git"), dir.path().join("meta")).unwrap();
         std::os::unix::fs::symlink(dir.path().join(".git/config"), dir.path().join("cfg")).unwrap();
-        let hash = read_file(dir.path(), "cfg").unwrap().hash;
+        // (Not even read through the link: its hash can't be had)
+        assert!(read_file(dir.path(), "cfg").unwrap_err().contains(".git"));
+        let hash = String::new();
         for err in [
             save_file(dir.path(), "cfg", "y", &hash, true).unwrap_err(),
             create(dir.path(), "meta/hooks/pre-commit", false).unwrap_err(),
@@ -1103,6 +1194,27 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "a");
     }
 
+    /// A `.ps1` file converts to `name.proxsh` beside it; one already there is kept until overwriting is asked for; one
+    /// that can't be translated says why, line by line, and writes nothing; another file is refused.
+    #[test]
+    fn a_script_converts_to_a_proxsh_file_beside_it_asking_before_overwriting() {
+        let dir = project(&[("tools/build.ps1", "$Target = 'debug'\nWrite-Host \"Building $Target\""), ("bad.PS1", "Write-Host 'a'\nGet-AzVM"), ("notes.txt", "x")]);
+        assert_eq!(to_proxy(dir.path(), "tools/build.ps1", false).unwrap(), ToProxy::Written("tools/build.proxsh".into()));
+        let written = fs::read_to_string(dir.path().join("tools/build.proxsh")).unwrap();
+        assert!(written.contains("let target = \"debug\""), "{written}");
+        assert!(proxsh::translate::marks_powershell(&written), "it runs with PowerShell's behaviors, as its .ps1 did: {written}");
+        fs::write(dir.path().join("tools/build.proxsh"), "mine").unwrap();
+        assert_eq!(to_proxy(dir.path(), "tools/build.ps1", false).unwrap(), ToProxy::Exists("tools/build.proxsh".into()));
+        assert_eq!(fs::read_to_string(dir.path().join("tools/build.proxsh")).unwrap(), "mine");
+        assert_eq!(to_proxy(dir.path(), "tools/build.ps1", true).unwrap(), ToProxy::Written("tools/build.proxsh".into()));
+        assert_eq!(fs::read_to_string(dir.path().join("tools/build.proxsh")).unwrap(), written);
+        assert_eq!(to_proxy(dir.path(), "bad.PS1", false).unwrap(), ToProxy::Refused(vec!["Line 2: the cmdlet Get-AzVM isn't translated".into()]));
+        assert!(!dir.path().join("bad.proxsh").exists());
+        assert!(to_proxy(dir.path(), "notes.txt", false).unwrap_err().contains("isn't a PowerShell script"));
+        assert!(to_proxy(dir.path(), "../outside.ps1", false).is_err());
+        assert_eq!(proxy_path(".ps1"), None);
+    }
+
     #[test]
     fn renaming_moves_within_the_project_and_refuses_what_would_lose_work() {
         let dir = project(&[("a.txt", "a"), ("b.txt", "b"), ("src/x.rs", "x")]);
@@ -1142,6 +1254,46 @@ mod tests {
         assert!(dir.path().join("a.txt").is_file());
     }
 
+    /// A save, new file, rename or delete asked in project A that runs once B is open is refused, and B's file of the
+    /// same name left as it was (2026-12-10: each ran against whichever project was open by then).
+    #[tokio::test]
+    async fn a_file_action_asked_in_one_project_never_lands_in_another() {
+        let one = project(&[("a.txt", "one")]);
+        let two = project(&[("a.txt", "two")]);
+        let data = TempDir::new().unwrap();
+        let (app, _) = crate::app::tests::test_app(data.path());
+        {
+            let mut open = app.state::<CurrentProject>().lock().unwrap();
+            open.id = String::from("two-id");
+            open.path = two.path().to_string_lossy().into_owned();
+        }
+        let call = |name: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move { crate::commands::from_window(&app, "taskproxy", name, crate::commands::Args::new(args).unwrap()).await }
+        };
+        let a = one.path().to_string_lossy().into_owned();
+        let base = hash_of(b"two");
+        let asked = [
+            ("explorer_save", serde_json::json!({ "path": "a.txt", "contents": "mine", "baseHash": base, "project": "one-id" })),
+            ("explorer_save", serde_json::json!({ "path": "a.txt", "contents": "mine", "baseHash": base, "project": a })),
+            ("explorer_create", serde_json::json!({ "path": "b.txt", "dir": false, "project": "one-id" })),
+            ("explorer_rename", serde_json::json!({ "from": "a.txt", "to": "c.txt", "project": "one-id" })),
+            ("explorer_delete", serde_json::json!({ "path": "a.txt", "project": "one-id" })),
+        ];
+        for (name, args) in asked {
+            let refused = call(name, args).await.unwrap_err();
+            assert_eq!(refused, crate::shell_view::ANOTHER_PROJECT, "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(two.path().join("a.txt")).unwrap(), "two");
+        assert!(!two.path().join("b.txt").exists() && !two.path().join("c.txt").exists());
+        // Asked in the project open, by its id or its root, it's done
+        let b = two.path().to_string_lossy().replace('\\', "/");
+        call("explorer_save", serde_json::json!({ "path": "a.txt", "contents": "mine", "baseHash": base, "project": b })).await.unwrap();
+        call("explorer_create", serde_json::json!({ "path": "b.txt", "dir": false, "project": "two-id" })).await.unwrap();
+        assert_eq!(std::fs::read_to_string(two.path().join("a.txt")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(one.path().join("a.txt")).unwrap(), "one");
+    }
+
     #[tokio::test]
     async fn deleting_moves_it_to_the_computers_trash_and_never_removes_it_for_good() {
         let dir = project(&[("a.txt", "a"), ("b.txt", "b")]);
@@ -1149,11 +1301,11 @@ mod tests {
         let (app, _) = crate::app::tests::test_app(data.path());
         app.state::<CurrentProject>().lock().unwrap().path = dir.path().to_string_lossy().into_owned();
         let played = crate::os::play(&app);
-        explorer_delete(&app, String::from("a.txt")).await.unwrap();
+        explorer_delete(&app, String::from("a.txt"), None).await.unwrap();
         assert_eq!(played.trashed(), vec![dir.path().join("a.txt")]);
         assert!(!dir.path().join("a.txt").exists());
         played.without_trash();
-        let err = explorer_delete(&app, String::from("b.txt")).await.unwrap_err();
+        let err = explorer_delete(&app, String::from("b.txt"), None).await.unwrap_err();
         assert!(err.contains("trash"), "{err}");
         assert!(dir.path().join("b.txt").is_file(), "kept where there's no trash");
     }

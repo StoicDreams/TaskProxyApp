@@ -38,6 +38,13 @@ pub struct Editing {
     pub tickets_everyone: bool,
     /// Why the last save failed, shown above the dialog's buttons.
     pub error: Option<String>,
+    /// The hash of the agent's file as listed when the dialog opened, which its save is sent with (`whole_files`;
+    /// none for a new one, whose file is never written over).
+    pub base: String,
+    /// Its save was refused as its file changed since (`save_conflict`): the dialog offers Reload and Save Anyway.
+    pub conflict: bool,
+    /// Reload asked: its question is open.
+    pub asking_reload: bool,
 }
 
 /// The pipeline choices, as kept and as shown.
@@ -76,6 +83,9 @@ impl Editing {
             },
             tickets_everyone: when["ticketsEveryone"] == true,
             error: None,
+            base: String::from(crate::save_conflict::NO_FILE),
+            conflict: false,
+            asking_reload: false,
         }
     }
 
@@ -176,13 +186,21 @@ impl AgentsPage {
         let app = self.app.clone();
         let ready = !e.name.trim().is_empty() && !e.instructions.trim().is_empty() && !saving;
         let hint = if e.name.trim().is_empty() || e.instructions.trim().is_empty() { Some("Give it a name and its instructions to save it.") } else { None };
-        let error = e.error.clone();
+        // (A save refused as the agent's file changed since it was read: said here, with Reload and Save Anyway)
+        let conflict = e.conflict;
+        let file = format!(".taskproxy/agents/{}.json", e.id.clone().unwrap_or_default());
+        let error = if conflict { Some(crate::save_conflict::conflict_text(&file)) } else { e.error.clone() };
         let title = if e.id.is_some() { "Edit Agent" } else { "New Agent" };
-        let answer = crate::layout::DialogForm::new(title, &[crate::widgets::Action::icon("Save Agent", "check", "success").enabled(ready)])
+        let actions = if conflict {
+            vec![crate::widgets::Action::icon("Reload", "refresh", "secondary"), crate::widgets::Action::icon("Save Anyway", "save", "danger").enabled(ready)]
+        } else {
+            vec![crate::widgets::Action::icon("Save Agent", "check", "success").enabled(ready)]
+        };
+        let answer = crate::layout::DialogForm::new(title, &actions)
             .width(760.0)
             .danger(e.id.is_some().then(|| crate::widgets::Action::icon("Delete Agent", "trash", "danger")))
             .hint(hint)
-            .alert(error.as_deref().map(|err| (err, "danger")))
+            .alert(error.as_deref().map(|err| (err, if conflict { "warning" } else { "danger" })))
             .show(ui, &mut open, |ui| {
                 crate::widgets::text_field(ui, "Name", &mut e.name, "Nightly check", false);
                 ui.add_space(crate::layout::ROW_GAP);
@@ -303,13 +321,31 @@ impl AgentsPage {
             self.paths = None;
             return;
         }
+        // Reload, asked first: the dialog closes and the agents are listed again, this change lost
+        if conflict && answer.pressed == Some(0) {
+            e.asking_reload = true;
+        }
+        if e.asking_reload {
+            let mut asked = true;
+            match ui.confirm_dialog(&mut asked, "Reload", &format!("Read {file} again? Your change here is lost."), "Discard My Change", "Cancel") {
+                Some(true) => {
+                    (self.editing, self.paths) = (None, None);
+                    self.read();
+                    return;
+                }
+                Some(false) => e.asking_reload = false,
+                None if !asked => e.asking_reload = false,
+                None => {}
+            }
+        }
         // (Once: a second press while saving would make a second agent)
-        if answer.pressed == Some(0) && !saving {
+        let anyway = conflict && answer.pressed == Some(1);
+        if (anyway || (!conflict && answer.pressed == Some(0))) && !saving {
             let (agent, id) = (e.agent(), e.id.clone());
             self.saving = true;
-            e.error = None;
-            self.call("agents_save", json!({ "agent": agent, "id": id }), |r| match r {
-                Ok(id) => Incoming::Saved(id.as_str().unwrap_or_default().to_string()),
+            (e.error, e.conflict) = (None, false);
+            self.call("agents_save", json!({ "agent": agent, "id": id, "base": e.base, "force": anyway }), |r| match r {
+                Ok(saved) => Incoming::Saved(saved["id"].as_str().unwrap_or_default().to_string()),
                 Err(err) => Incoming::SaveFailed(err),
             });
         }

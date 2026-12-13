@@ -43,6 +43,17 @@ impl Registry {
             .unwrap_or_default()
     }
 
+    /// The list to change: as `list`, but a file that is there and can't be read is an error, never an empty list,
+    /// which saving would put in its place, forgetting every plugin installed (and that one of them is signed).
+    fn list_to_change(&self) -> Result<Vec<InstalledPlugin>, String> {
+        let unread = |err: String| format!("The plugin list could not be read, so it was left as it is: {}", err);
+        match fs::read_to_string(self.dir.join(REGISTRY_FILE)) {
+            Ok(text) => serde_json::from_str(&text).map_err(|err| unread(err.to_string())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(unread(err.to_string())),
+        }
+    }
+
     fn save(&self, list: &[InstalledPlugin]) -> Result<(), String> {
         let json = serde_json::to_string_pretty(list).map_err(|err| err.to_string())?;
         write_atomic(&self.dir.join(REGISTRY_FILE), json.as_bytes())
@@ -63,7 +74,8 @@ impl Registry {
         let manifest = PluginManifest::parse(manifest_json)?;
         // (A plugin not signed never takes a signed one's place: it would be handed its sign-ins, saved data and the
         // projects set up for it, under hosts of its own choosing)
-        if !signed && self.list().iter().any(|installed| installed.id == manifest.id && installed.signed) {
+        let mut list = self.list_to_change()?;
+        if !signed && list.iter().any(|installed| installed.id == manifest.id && installed.signed) {
             return Err(format!("A signed plugin with the id {} is installed. Remove it first: its sign-ins and saved data go with it.", manifest.id));
         }
         if wasm.len() > WASM_MAX_BYTES {
@@ -74,7 +86,6 @@ impl Registry {
         write_atomic(&target.join(WASM_FILE), wasm).map_err(|err| err.to_string())?;
         write_atomic(&target.join(MANIFEST_FILE), manifest_json.as_bytes())
             .map_err(|err| err.to_string())?;
-        let mut list = self.list();
         let enabled = list
             .iter()
             .find(|installed| installed.id == manifest.id)
@@ -118,7 +129,7 @@ impl Registry {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let mut list = self.list();
+        let mut list = self.list_to_change()?;
         list.retain(|installed| installed.id != id);
         self.save(&list)?;
         if super::manifest::is_slug(id) {
@@ -128,7 +139,7 @@ impl Registry {
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
-        let mut list = self.list();
+        let mut list = self.list_to_change()?;
         let installed = list
             .iter_mut()
             .find(|installed| installed.id == id)
@@ -245,6 +256,28 @@ mod tests {
         registry.remove("test").unwrap();
         assert!(registry.list().is_empty());
         assert!(!dir.path().join("plugins/test").exists());
+    }
+
+    /// A plugin list that can't be read is never written over: installing, removing and turning a plugin on or off
+    /// refuse, and the file stays as it was (an install once saved a list of only the new plugin over it, and a
+    /// folder's plugin passed for no signed one being installed).
+    #[test]
+    fn a_plugin_list_that_cant_be_read_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        registry.install(TEST_MANIFEST, TEST_WASM, true).unwrap();
+        let damaged = "[{ \"id\": \"test\", \"version\": \"2.1.0\", \"enabled\": true, \"signed\": tr";
+        fs::write(dir.path().join(REGISTRY_FILE), damaged).unwrap();
+        for refused in [
+            registry.install(&with_version("2.2.0"), TEST_WASM, false).map(|_| ()),
+            registry.remove("test"),
+            registry.set_enabled("test", false),
+        ] {
+            assert!(refused.unwrap_err().contains("could not be read"));
+        }
+        assert_eq!(fs::read_to_string(dir.path().join(REGISTRY_FILE)).unwrap(), damaged);
+        assert!(dir.path().join("test/2.1.0/plugin.wasm").exists(), "its files stay");
+        assert!(!dir.path().join("test/2.2.0").exists(), "nothing of the refused one was written");
     }
 
     /// A folder's plugin never replaces a signed one of the same id, and installs only the plugin.json looked at.

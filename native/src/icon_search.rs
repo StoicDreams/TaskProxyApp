@@ -145,13 +145,15 @@ const TILE_ICON: f32 = 32.0;
 pub struct IconSearch {
     app: Option<AppCtx>,
     inbox: Arc<Mutex<Vec<Result<Listing, String>>>>,
-    emoji_inbox: Arc<Mutex<Option<(String, Listing)>>>,
+    /// The emojis found, each with the search it was asked for.
+    emoji_inbox: Arc<Mutex<Vec<(String, Listing)>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     list: Option<Result<Vec<(String, String)>, String>>,
     asked: bool,
     pub query: String,
     pub emojis: bool,
-    emoji_found: Option<(String, Vec<(String, String)>)>,
+    /// The emojis the last search asked for found (none kept for an older one).
+    emoji_found: Option<(String, Found)>,
     emoji_asked: String,
     /// The pages of what's found, as Web UI's pagination with three page numbers, looping.
     pub pages: fabric_ui::Pagination,
@@ -235,8 +237,12 @@ impl IconSearch {
             self.list = Some(list);
             self.icons_found = None;
         }
-        if let Some(found) = self.emoji_inbox.lock().ok().and_then(|mut i| i.take()) {
-            self.emoji_found = Some(found);
+        // (Only the answer for the search asked last: an older one landing after it was shown in its place, found
+        // nothing for the search typed, and that search was never asked again)
+        for (query, list) in self.emoji_inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default() {
+            if query == self.emoji_asked {
+                self.emoji_found = Some((query, std::rc::Rc::new(list)));
+            }
         }
         if !self.asked
             && let Some(app) = self.app.clone()
@@ -277,7 +283,7 @@ impl IconSearch {
                 })
                 .collect();
             if let Ok(mut i) = inbox.lock() {
-                *i = Some((query, list));
+                i.push((query, list));
             }
             wake();
         });
@@ -291,7 +297,7 @@ impl IconSearch {
                 return std::rc::Rc::default();
             }
             self.ask_emojis();
-            return std::rc::Rc::new(self.emoji_found.as_ref().filter(|(q, _)| *q == self.query).map(|(_, l)| l.clone()).unwrap_or_default());
+            return self.emoji_found.as_ref().filter(|(q, _)| *q == self.query).map(|(_, l)| l.clone()).unwrap_or_default();
         }
         // (Searched again only when the search changes: the list has thousands of icons, and this runs every frame)
         if let Some((query, found)) = &self.icons_found
@@ -477,7 +483,7 @@ impl IconSearch {
                 self.copy(code.clone());
             }
             let tokens = self.highlights.tokens("code.html", &code);
-            crate::code_block::lines(ui, &code, tokens, true);
+            crate::code_block::lines(ui, &code, tokens);
         }
     }
 
@@ -668,6 +674,23 @@ mod tests {
         assert_eq!(h.state().copied.as_deref(), Some(r#"<webui-icon icon="icon-0|fill"></webui-icon>"#));
         h.click(Role::Button, "Copy piped value").step();
         assert_eq!(h.state().copied.as_deref(), Some("icon-0|fill"));
+    }
+
+    /// An older search's emojis landing after the newest's are let go: they were shown in its place, found nothing for
+    /// what was typed, and it was never asked again.
+    #[test]
+    fn an_older_searchs_emojis_landing_late_are_let_go() {
+        let search = IconSearch { emojis: true, query: String::from("cat"), emoji_asked: String::from("cat"), ..IconSearch::default() };
+        let inbox = search.emoji_inbox.clone();
+        let mut h = fabric_ui::Harness::new_state(|ui, s: &mut IconSearch| s.ui(ui), search);
+        h.set_size(vec2(900.0, 3000.0)).step();
+        inbox.lock().unwrap().push((String::from("cat"), vec![(String::from("emoji-cat"), String::from("cat face"))]));
+        h.steps(2);
+        h.get(Role::Button, "cat face");
+        inbox.lock().unwrap().push((String::from("ca"), vec![(String::from("emoji-cake"), String::from("cake"))]));
+        h.steps(2);
+        assert!(h.query(Role::Button, "cat face").is_some(), "the newest search's still shown");
+        assert!(h.query(Role::Button, "cake").is_none());
     }
 
     /// The icons are searched once for each search typed, not again every frame the page draws.

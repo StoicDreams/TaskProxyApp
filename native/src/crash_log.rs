@@ -4,7 +4,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// The log's file name in the data folder.
 pub const FILE: &str = "crash.log";
@@ -48,8 +48,15 @@ pub fn entry(thread: &str, what: &str, trace: &str) -> String {
     )
 }
 
+/// Held while the log is read and written again, so threads crashing at once each add their entry: one panic often
+/// brings others (a lock it held, poisoned), and each read the log, added its own and wrote it whole, so the last
+/// written dropped the others' entries, the first panic's (the cause) among them.
+static WRITING: Mutex<()> = Mutex::new(());
+
 /// Adds `entry` to the log at `path`, keeping its newest `kept` bytes, from an entry's start.
 pub fn append(path: &Path, entry: &str, kept: usize) -> std::io::Result<()> {
+    // (A thread that panicked holding it held it only to write: what it guards is the file, not data left half-made)
+    let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut text = std::fs::read_to_string(path).unwrap_or_default();
     text.push_str(entry);
     if text.len() > kept {
@@ -122,6 +129,35 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "== one\nfirst\n== two\nsecond\n");
         append(&path, "== three\nthird\n", 30).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "== two\nsecond\n== three\nthird\n");
+    }
+
+    /// Threads crashing at once each add their entry: each read the log and wrote it whole with its own added, so the
+    /// last one written dropped the others'.
+    #[test]
+    fn threads_crashing_at_once_each_keep_their_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        const THREADS: usize = 16;
+        for round in 0..20 {
+            std::fs::write(&path, "").unwrap();
+            let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let threads: Vec<_> = (0..THREADS)
+                .map(|n| {
+                    let (path, start) = (path.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        append(&path, &format!("== thread {n}\n"), 1 << 20).unwrap();
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for n in 0..THREADS {
+                assert!(text.contains(&format!("== thread {n}\n")), "round {round}: thread {n}'s entry in {text:?}");
+            }
+        }
     }
 
     /// Keeping the newest bytes never cuts a character in two, wherever the cut falls.

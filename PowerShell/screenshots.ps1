@@ -30,14 +30,17 @@ if ($PSBoundParameters.ContainsKey('Only') -and [string]::IsNullOrWhiteSpace($On
 
 $root = Split-Path $PSScriptRoot -Parent
 
-Push-Location $root
+# (Paths as they are: a folder named with [ ] is never read as a wildcard)
+# (Back with Set-Location -LiteralPath: Pop-Location reads [ ] in a folder's name as a wildcard, 2026-12-10)
+$startedIn = (Get-Location).ProviderPath
+Set-Location -LiteralPath $root
 try {
     if ($OutputPath) {
         $out = [System.IO.Path]::GetFullPath($OutputPath, (Get-Location).Path)
     }
     else {
         $out = [System.IO.Path]::GetFullPath((Join-Path $root '../../Websites/TaskProxy/webapp/root_files'))
-        if (-not (Test-Path $out)) {
+        if (-not (Test-Path -LiteralPath $out)) {
             throw "The TaskProxy website checkout was not found at $out. Clone it there, or pass -OutputPath."
         }
     }
@@ -56,5 +59,5 @@ try {
     Write-Host "Videos updated in $out. Commit them in the website's repo." -ForegroundColor Green
 }
 finally {
-    Pop-Location
+    Set-Location -LiteralPath $startedIn
 }

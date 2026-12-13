@@ -48,7 +48,8 @@ pub struct Change {
 /// One `git status` style line (`XY path`, a rename `XY old -> new`) read into a change, included.
 pub fn parse_change(line: &str) -> Option<Change> {
     let status = line.get(..2)?;
-    let mut path = line.get(3..)?.trim().to_string();
+    // (As written: a name may start or end with spaces, 2026-12-10: "  /tmp/x" was read as /tmp/x and refused)
+    let mut path = line.get(3..)?.to_string();
     if status.contains('R')
         && let Some((_, to)) = path.split_once(" -> ")
     {
@@ -169,6 +170,8 @@ fn diff_lines(diff: &str) -> (BTreeMap<usize, String>, BTreeMap<usize, String>) 
     let (mut old_line, mut new_line) = (0usize, 0usize);
     let mut in_hunk = false;
     for line in diff.split('\n') {
+        // (A file with Windows line ends has its diff's lines end with `\r`, which its text read as lines doesn't)
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(header) = line.strip_prefix("@@ -") {
             // @@ -1,5 +1,6 @@
             let mut parts = header.split(' ');
@@ -231,6 +234,7 @@ pub fn sides(kind: ChangeKind, diff: &str, text: Option<&str>) -> Sides {
                 file
             } else {
                 diff.split('\n')
+                    .map(|line| line.strip_suffix('\r').unwrap_or(line))
                     .skip_while(|line| !line.starts_with("@@"))
                     .filter(|line| !line.starts_with("@@") && !line.starts_with('\\'))
                     .filter_map(|line| line.strip_prefix('-').or_else(|| line.strip_prefix(' ')))
@@ -838,6 +842,10 @@ mod tests {
             ("new/name.rs", "name.rs")
         );
         assert_eq!(parse_change(" M"), None);
+        // (2026-12-10: the spaces a name starts with were trimmed, so "  /tmp/x" became /tmp/x)
+        let spaced = parse_change("??   /tmp/x").unwrap();
+        assert_eq!((spaced.path.as_str(), spaced.folder.as_str(), spaced.name.as_str()), ("  /tmp/x", "  /tmp", "x"));
+        assert_eq!(parse_change(" M ends with a space ").unwrap().path, "ends with a space ");
     }
 
     #[test]
@@ -922,6 +930,17 @@ mod tests {
         );
         toggle_all(&mut changes, &[0]);
         assert_eq!(changes[0].include, Inclusion::Include);
+    }
+
+    /// A file with Windows line ends: its removed lines are shown as its other lines are, without the `\r` its diff's
+    /// lines end with (2026-12-10: the old side's removed lines ended with it, and those of a deleted file all did).
+    #[test]
+    fn a_windows_files_removed_lines_have_no_line_end_left_on_them() {
+        let diff = "diff --git a/f b/f\r\n--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\r\n-b\r\n+B\r\n c\r\n";
+        let s = sides(ChangeKind::Modify, diff, Some("a\r\nB\r\nc"));
+        assert_eq!(s.old.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        let gone = sides(ChangeKind::Delete, "--- a/f\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\r\n-y\r\n", None);
+        assert_eq!(gone.old.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), vec!["x", "y"]);
     }
 
     /// A help directive whose word runs into a character of several bytes (`.EXAMPLE—`) is read, not a panic.

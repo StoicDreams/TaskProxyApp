@@ -19,6 +19,8 @@ const MEMORY_PAGES: u32 = 1024;
 pub(crate) const HTTP_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// The largest file a plugin may write to the project.
 const FILE_MAX_BYTES: usize = 1024 * 1024;
+/// The largest file a plugin may read from its folder in the project: as much as an HTTP answer may be.
+const FILE_READ_MAX_BYTES: u64 = HTTP_MAX_BYTES as u64;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -274,6 +276,10 @@ impl CallContext {
                     return Ok(Value::Null);
                 }
                 ensure_inside_root(self.project_root.as_deref().unwrap_or(Path::new("")), &file)?;
+                // (A repository can bring a file of any size there, and the whole of it would be held here)
+                if fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0) > FILE_READ_MAX_BYTES {
+                    return Err(format!("{} is larger than 10 MB.", path));
+                }
                 fs::read_to_string(&file)
                     .map(Value::String)
                     .map_err(|err| format!("Could not read {}: {}", path, err))
@@ -447,10 +453,12 @@ pub(crate) fn send_following(http: &dyn HttpSend, request: HttpRequest) -> Resul
         if !next.username().is_empty() || next.password().is_some() {
             return Err(String::from("The server sent the request on to an address with a user name or password."));
         }
-        if !public_address(&next) {
+        // (The host and port the plugin asked itself are ones it may reach, wherever they are: a server the user named
+        // can be on their own network, and its redirects to itself, as `/logs` to `/logs/`, are followed as any are)
+        let same_host = next.host_str() == first.host_str() && next.port_or_known_default() == first.port_or_known_default();
+        if !same_host && !public_address(&next) {
             return Err(format!("The server sent the request on to {}, which is this computer or its network.", next.host_str().unwrap_or_default()));
         }
-        let same_host = next.host_str() == first.host_str() && next.port_or_known_default() == first.port_or_known_default();
         let hop = HttpRequest {
             method: String::from("GET"),
             url: next.to_string(),
@@ -1287,6 +1295,43 @@ pub(crate) mod tests {
         for public in ["https://blobs.other.net/a", "https://8.8.8.8/", "https://[2606:4700::1111]/"] {
             assert!(public_address(&reqwest::Url::parse(public).unwrap()), "{public}");
         }
+    }
+
+    /// A server the user named on their own network sends a request on to itself, and it's followed there with the
+    /// plugin's headers; sent on to another address of that network, it's refused as before.
+    #[test]
+    fn a_redirect_to_the_host_the_plugin_asked_is_followed_on_the_users_own_network() {
+        let http = Redirects(
+            HashMap::from([
+                ("https://git.corp.internal:8443/logs", "/logs/"),
+                ("https://git.corp.internal:8443/elsewhere", "https://wiki.corp.internal:8443/x"),
+                ("https://git.corp.internal:8443/port", "https://git.corp.internal/x"),
+            ]),
+            Mutex::new(Vec::new()),
+        );
+        let answered = send_following(&http, get("https://git.corp.internal:8443/logs", true)).unwrap();
+        assert_eq!((answered.status, answered.body.as_str()), (200, "at https://git.corp.internal:8443/logs/"));
+        let sent = std::mem::take(&mut *http.1.lock().unwrap());
+        assert!(!sent[1].headers.is_empty(), "its own host keeps the headers");
+        for other in ["https://git.corp.internal:8443/elsewhere", "https://git.corp.internal:8443/port"] {
+            let err = send_following(&http, get(other, true)).unwrap_err();
+            assert!(err.contains("this computer or its network"), "{other}: {err}");
+        }
+    }
+
+    /// A file a repository brought into the plugin's folder is read only up to the most a plugin is handed at once.
+    #[test]
+    fn a_plugins_file_larger_than_it_may_read_is_refused() {
+        let setup = setup();
+        let root = setup.context.project_root.clone().unwrap();
+        let folder = root.join(plugin_project_folder(&setup.context.manifest.id));
+        fs::create_dir_all(&folder).unwrap();
+        // (Sparse: its length without its bytes)
+        fs::File::create(folder.join("huge.json")).unwrap().set_len(FILE_READ_MAX_BYTES + 1).unwrap();
+        fs::write(folder.join("small.json"), "[]").unwrap();
+        let read = |path: &str| answer(&setup.context, json!({ "op": "projectFileRead", "path": path }));
+        assert_eq!(read("huge.json")["error"], "huge.json is larger than 10 MB.");
+        assert_eq!(read("small.json")["ok"], "[]");
     }
 
     #[test]

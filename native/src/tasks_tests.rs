@@ -34,6 +34,7 @@ fn until(h: &mut Harness<'_>, page: &Rc<RefCell<TasksPage>>, what: &str, done: &
         h.step();
         std::thread::sleep(Duration::from_millis(5));
     }
+    crate::ui::settle(h);
 }
 
 /// A problem to make solutions and tasks under: each needs one.
@@ -622,6 +623,8 @@ fn an_items_read_from_before_its_save_is_left() {
     page.asks = 1;
     let read = page.asks;
     let item = |title: &str, version: &str| json!({ "id": "t1", "kind": "task", "version": version, "title": title, "questions": [{ "name": "title" }] });
+    // (Shown before its save, as an item saved is: one not shown is asked for, whose own answer could land here)
+    page.item = Some(Ok(item("Before", "v1")));
     page.saved("t1", None, &item("After", "v2"));
     page.inbox.lock().unwrap().push(Incoming::Item(read, String::from("t1"), Ok(item("Before", "v1"))));
     page.receive();
@@ -714,6 +717,91 @@ fn a_delete_asked_about_in_another_project_is_not_asked_here() {
     page.confirm_delete = Some(String::from("cache-it"));
     page.load();
     assert!(page.confirm_delete.is_none());
+}
+
+/// A page with item `a` chosen, read, and its Summary typed into and not saved.
+fn editing_a(app: AppCtx) -> TasksPage {
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    let item = json!({ "id": "a", "kind": "solution", "name": "A", "version": "1", "questions": [{ "name": "Summary", "question": "What?" }], "fields": [] });
+    page.chosen = Some(String::from("a"));
+    page.item = Some(Ok(item.clone()));
+    let mut draft = Draft::of(&item);
+    draft.fields.insert(String::from("Summary"), String::from("Typed, not saved"));
+    page.draft = Some(draft);
+    page
+}
+
+/// Another item (or scope) chosen while the one chosen has changes not saved asks first, instead of dropping them
+/// (2026-12-10: they were dropped without a word); Keep Editing keeps them, Discard Changes goes on.
+#[test]
+fn choosing_another_item_with_changes_not_saved_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = editing_a(app);
+    page.pick(Some(String::from("b")));
+    assert_eq!(page.chosen.as_deref(), Some("a"), "not before it's answered");
+    assert_eq!(page.leave, Some(Leave::Item(Some(String::from("b")))));
+    page.answer_leave(false);
+    assert_eq!((page.chosen.as_deref(), page.leave.clone()), (Some("a"), None));
+    assert!(page.draft.as_ref().is_some_and(Draft::changed), "Keep Editing keeps them");
+    page.pick(Some(String::from("b")));
+    page.answer_leave(true);
+    assert_eq!(page.chosen.as_deref(), Some("b"));
+    assert!(page.draft.is_none());
+}
+
+/// Switching scope reads the new scope's lists instead of showing the old scope's until they come (its items could
+/// be dragged and linked as if they were the new scope's).
+#[test]
+fn another_scope_shows_none_of_the_scope_befores_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = TasksPage::new(app, Arc::new(|| {}));
+    page.list = Some(Ok(json!({ "items": [{ "id": "project-item" }] })));
+    page.stories = Some(Ok(json!([{ "id": "project-story" }])));
+    page.set_scope(1);
+    assert_eq!(page.scope, 1);
+    assert!(page.list.is_none() && page.stories.is_none(), "{:?}", page.list);
+    // An item made in the scope left, answered now, isn't chosen here
+    page.inbox.lock().unwrap().push(Incoming::Changed(Some((0, String::from("made-there"))), Ok(json!({})), "Added."));
+    page.receive();
+    assert_eq!(page.chosen, None);
+}
+
+/// Keep Mine after a rename (or a new type) met a file changed on disk sends the rename again from the file's version,
+/// never the item's fields as read before it changed (2026-12-10: the rename was lost and the file's newer fields
+/// were written over); a fields edit sends the fields as typed now.
+#[test]
+fn keep_mine_sends_again_the_edit_that_met_the_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut page = editing_a(app);
+    let renamed = json!({ "id": "a", "name": "A renamed", "kind": "solution" });
+    page.inbox.lock().unwrap().push(Incoming::Saved(String::from("a"), None, Ok(json!({ "conflict": { "mine": {}, "theirs": {}, "theirsVersion": "7", "sent": renamed } }))));
+    page.receive();
+    let conflict = page.conflict.clone().expect("the conflict shown");
+    let (args, fields) = page.kept_mine(&conflict).unwrap();
+    assert_eq!((args["item"].clone(), args["base"].clone(), fields), (renamed, json!("7"), None));
+    let typed = json!({ "conflict": { "theirsVersion": "8", "sent": { "id": "a", "fields": [] } } });
+    let (args, fields) = page.kept_mine(&typed["conflict"]).unwrap();
+    assert_eq!((args["item"]["fields"][0]["value"].clone(), args["base"].clone()), (json!("Typed, not saved"), json!("8")));
+    assert!(fields.is_some());
+}
+
+/// A story previewed for one item, answered once Publish Story was opened on another, isn't shown above that one's
+/// Publish; nor is a preview of pages asked by an Import dialog closed since.
+#[test]
+fn a_preview_asked_by_another_dialog_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+    let mut publish = dialogs::Dialog::publish("b");
+    publish.receive(dialogs::Reply::Preview(String::from("a"), Ok(json!({ "story": { "name": "A's" } }))));
+    assert!(matches!(&publish, dialogs::Dialog::Publish { preview: None, .. }), "another item's story");
+    publish.receive(dialogs::Reply::Preview(String::from("b"), Ok(json!({ "story": { "name": "B's" } }))));
+    assert!(matches!(&publish, dialogs::Dialog::Publish { preview: Some(Ok(_)), .. }));
+    let mut import = dialogs::Dialog::import(&app);
+    import.receive(dialogs::Reply::Import([None, None, None], Ok(json!({ "items": [] }))));
+    assert!(matches!(&import, dialogs::Dialog::Import(i) if i.preview.is_none()), "not asked by this dialog");
 }
 
 /// The screen says how work moves through it (problems, then solutions, then the worker's own tasks) until folded.

@@ -22,6 +22,14 @@ fn hidden_global(key: &str) -> bool {
         || key == "app-home-source"
 }
 
+/// The short label of a project variable's Environment variable checkbox (its name and tooltip say the rest).
+const ENV_LABEL: &str = "Env";
+/// A row's name column: as wide as a share of the room, within these.
+const KEY_MIN: f32 = 60.0;
+const KEY_MAX: f32 = 220.0;
+/// The narrowest a row's value is before its buttons go under it.
+const VALUE_MIN: f32 = 120.0;
+
 /// Tokens, never copied into an environment.
 const PAT_KEYS: [&str; 2] = ["git_pat", "github_pat"];
 
@@ -90,6 +98,48 @@ pub struct Variables {
     pub sync: crate::sync::SyncView,
     /// Manage's `.env` files and comparison.
     pub env_files: env_files::EnvFiles,
+    /// Changes sent and not yet landed, read in place of the data they change (2026-12-10: a change made before the
+    /// one before it landed was built from the data without it, and its whole `_environments` or definitions put the
+    /// earlier change back).
+    chosen: crate::settings::Chosen,
+    /// The open project's variables passed to its programs as environment variables (`get_env_variables`), by the
+    /// project's id, as changed here until each change lands.
+    env_marked: Arc<Mutex<EnvMarked>>,
+    /// Why marking a variable didn't save, shown by its row: the variable and why.
+    pub env_note: Option<(String, String)>,
+}
+
+/// The names marked as environment variables, for the project `for_project`, and the changes sent and not yet landed.
+#[derive(Default)]
+struct EnvMarked {
+    for_project: String,
+    names: Vec<String>,
+    asked: bool,
+    sending: usize,
+    failed: Option<(String, String)>,
+}
+
+/// What `Chosen` calls the definitions of variables, beside the values' own keys.
+const DEFINITIONS: &str = "\u{0}variables";
+
+/// How a project's value (or its definitions, `DEFINITIONS`) is named in `chosen`.
+fn project_key(id: &str, key: &str) -> String {
+    format!("{id}\u{0}{key}")
+}
+
+/// How app data's value (or the global definitions) is named in `chosen`.
+fn app_key(key: &str) -> String {
+    format!("\u{0}app\u{0}{key}")
+}
+
+/// A patch's changes (`set`, `remove`, and `fields.variables` as `DEFINITIONS`), each named by `name`.
+fn patch_changes(patch: &Value, name: impl Fn(&str) -> String) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = patch["set"].as_object().into_iter().flatten().map(|(k, v)| (name(k), v.clone())).collect();
+    out.extend(patch["remove"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|k| (name(k), Value::Null)));
+    if let Some(definitions) = patch["fields"].get("variables") {
+        out.push((name(DEFINITIONS), definitions.clone()));
+    }
+    out
 }
 
 impl Variables {
@@ -111,6 +161,9 @@ impl Variables {
             adding: false,
             confirm_env_delete: None,
             env_files: env_files::EnvFiles::default(),
+            chosen: crate::settings::Chosen::default(),
+            env_marked: Arc::default(),
+            env_note: None,
             new_env: String::new(),
             renames: Map::new(),
             note: None,
@@ -119,11 +172,17 @@ impl Variables {
     }
 
     fn call(&self, name: &str, args: Value, done: Option<String>) {
-        let (app, inbox, wake, name) = (
+        self.send(name, args, done, None);
+    }
+
+    /// Runs command `name`, saying `done` when it worked; `send` is the changes it carries, shown until it lands.
+    fn send(&self, name: &str, args: Value, done: Option<String>, send: Option<u64>) {
+        let (app, inbox, wake, name, chosen) = (
             self.app.clone(),
             self.inbox.clone(),
             self.wake.clone(),
             name.to_string(),
+            self.chosen.clone(),
         );
         let ordered = name.starts_with("patch_");
         crate::ui::spawn_command(app.turns(), ordered, async move {
@@ -133,6 +192,9 @@ impl Variables {
                 }
                 Err(err) => Err(err),
             };
+            if let Some(send) = send {
+                chosen.landed(send, result.as_ref().map(|_| ()).map_err(Clone::clone));
+            }
             if let Ok(mut inbox) = inbox.lock() {
                 inbox.push(result.map(|_| done.unwrap_or_default()));
             }
@@ -141,28 +203,125 @@ impl Variables {
     }
 
     fn patch_app(&self, patch: Value, done: Option<String>) {
-        self.call(
+        let send = self.chosen.sent(patch_changes(&patch, app_key));
+        self.send(
             "patch_app_data",
             json!({ "patch": patch, "screen": "native-variables" }),
             done,
+            Some(send),
         );
     }
 
     fn patch_project(&self, patch: Value, done: Option<String>) {
-        let Some((id, _)) = taskproxy::shell_view::project_variables(&self.app) else {
+        let Some((id, _)) = self.project_definitions() else {
             return;
         };
-        self.call(
+        let send = self.chosen.sent(patch_changes(&patch, |key| project_key(&id, key)));
+        self.send(
             "patch_project_data",
             json!({ "id": id, "patch": patch, "screen": "native-variables" }),
             done,
+            Some(send),
         );
     }
 
+    /// The open project's value `key`: as changed here until the change lands, then as kept.
     fn data(&self, key: &str) -> Value {
-        taskproxy::shell_view::project_value(&self.app, key)
-            .map(|(_, v)| v)
-            .unwrap_or(Value::Null)
+        let Some((id, kept)) = taskproxy::shell_view::project_value(&self.app, key) else {
+            return Value::Null;
+        };
+        self.chosen.get(&project_key(&id, key)).unwrap_or(kept)
+    }
+
+    /// The open project's variables passed to its programs as environment variables: as marked here until the change
+    /// lands, then as Project.json keeps them (asked for once per project, off the window's thread).
+    pub fn marked_names(&mut self) -> Vec<String> {
+        let Some((id, _)) = self.project_definitions() else {
+            return Vec::new();
+        };
+        let ask = {
+            let Ok(mut marked) = self.env_marked.lock() else { return Vec::new() };
+            if let Some(failed) = marked.failed.take() {
+                self.env_note = Some(failed);
+            }
+            if marked.for_project != id {
+                *marked = EnvMarked { for_project: id.clone(), ..EnvMarked::default() };
+            }
+            let ask = !marked.asked;
+            marked.asked = true;
+            if !ask {
+                return marked.names.clone();
+            }
+            ask
+        };
+        if ask {
+            self.env_call("get_env_variables", json!({}), &id, None);
+        }
+        Vec::new()
+    }
+
+    /// Marks (`on`) or unmarks the open project's variable `key` to be passed to its programs, shown at once.
+    pub fn mark_env(&mut self, key: &str, on: bool) {
+        let Some((id, _)) = self.project_definitions() else {
+            return;
+        };
+        if let Ok(mut marked) = self.env_marked.lock() {
+            marked.names.retain(|name| name != key);
+            if on {
+                marked.names.push(key.to_string());
+            }
+            marked.sending += 1;
+        }
+        self.env_note = None;
+        self.env_call("set_env_variable", json!({ "name": key, "on": on }), &id, Some(key.to_string()));
+    }
+
+    /// Runs `name`, whose answer is the project's marked names, kept once the last change sent has landed (`key`: the
+    /// variable a change was for, to say why it failed by its row).
+    fn env_call(&self, name: &str, args: Value, project: &str, key: Option<String>) {
+        let (app, marked, wake, name, project) = (self.app.clone(), self.env_marked.clone(), self.wake.clone(), name.to_string(), project.to_string());
+        crate::ui::spawn_command(app.turns(), true, async move {
+            let result = match Args::new(args) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, &name, args).await,
+                Err(err) => Err(err),
+            };
+            if let Ok(mut marked) = marked.lock()
+                && marked.for_project == project
+            {
+                if key.is_some() {
+                    marked.sending = marked.sending.saturating_sub(1);
+                }
+                match result {
+                    Ok(names) if marked.sending == 0 => marked.names = serde_json::from_value(names).unwrap_or_default(),
+                    Ok(_) => {}
+                    Err(err) => {
+                        // (Read again, so what's shown is what's kept)
+                        marked.asked = false;
+                        if let Some(key) = key {
+                            marked.failed = Some((key, err));
+                        }
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    /// The open project's id and its variables' definitions, as changed here until the change lands.
+    fn project_definitions(&self) -> Option<(String, Vec<String>)> {
+        let (id, kept) = taskproxy::shell_view::project_variables(&self.app)?;
+        let chosen = self.chosen.get(&project_key(&id, DEFINITIONS)).and_then(|v| serde_json::from_value(v).ok());
+        Some((id, chosen.unwrap_or(kept)))
+    }
+
+    /// The global variables' definitions, as changed here until the change lands.
+    fn global_definitions(&self) -> Vec<String> {
+        self.chosen.get(&app_key(DEFINITIONS)).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| taskproxy::shell_view::app_variables(&self.app))
+    }
+
+    /// App data's value `key`, as changed here until the change lands.
+    fn global_value(&self, key: &str) -> Value {
+        self.chosen.or(&app_key(key), || taskproxy::shell_view::app_value(&self.app, key))
     }
 
     /// The project's environments, at least one, and the one chosen.
@@ -191,7 +350,7 @@ impl Variables {
 
     /// Each project variable's key and value: the environment's, else the project's, else its default.
     pub fn project_rows(&self) -> Vec<(String, String)> {
-        let Some((_, definitions)) = taskproxy::shell_view::project_variables(&self.app) else {
+        let Some((_, definitions)) = self.project_definitions() else {
             return Vec::new();
         };
         let (environments, active) = self.environments();
@@ -221,12 +380,12 @@ impl Variables {
 
     /// Each global variable's key and value, the app's own left out.
     pub fn global_rows(&self) -> Vec<(String, String)> {
-        sorted(taskproxy::shell_view::app_variables(&self.app))
+        sorted(self.global_definitions())
             .iter()
             .filter(|d| !hidden_global(key_of(d)))
             .map(|d| {
                 let key = key_of(d).to_string();
-                let value = taskproxy::shell_view::app_value(&self.app, &key)
+                let value = self.global_value(&key)
                     .as_str()
                     .filter(|v| !v.is_empty())
                     .map(String::from)
@@ -242,7 +401,7 @@ impl Variables {
         match scope {
             Scope::Global => {
                 let mut patch = json!({ "set": { key: value } });
-                let mut definitions = taskproxy::shell_view::app_variables(&self.app);
+                let mut definitions = self.global_definitions();
                 if !definitions.iter().any(|d| key_of(d) == key) {
                     definitions.push(format!("{key}|secret|"));
                     patch["fields"] = json!({ "variables": sorted(definitions) });
@@ -280,7 +439,7 @@ impl Variables {
         match scope {
             Scope::Project => {
                 let Some((_, mut definitions)) =
-                    taskproxy::shell_view::project_variables(&self.app)
+                    self.project_definitions()
                 else {
                     return;
                 };
@@ -299,7 +458,7 @@ impl Variables {
                 self.new_project_key.clear();
             }
             Scope::Global => {
-                let mut definitions = taskproxy::shell_view::app_variables(&self.app);
+                let mut definitions = self.global_definitions();
                 if definitions.iter().any(|d| key_of(d) == key) {
                     self.note = Some((
                         String::from("Global variable already exists"),
@@ -321,7 +480,7 @@ impl Variables {
     /// A page variable's value copied to the project's or the global variables.
     pub fn copy_to(&mut self, to: Scope, key: &str, value: &str) {
         if to == Scope::Project {
-            let Some((_, mut definitions)) = taskproxy::shell_view::project_variables(&self.app)
+            let Some((_, mut definitions)) = self.project_definitions()
             else {
                 return;
             };
@@ -338,7 +497,7 @@ impl Variables {
                 Variant::Success,
             ));
         } else {
-            let mut definitions = taskproxy::shell_view::app_variables(&self.app);
+            let mut definitions = self.global_definitions();
             let mut patch = json!({ "set": { key: value } });
             if !definitions.iter().any(|d| key_of(d) == key) {
                 definitions.push(format!("{key}|text|"));
@@ -356,7 +515,7 @@ impl Variables {
     pub fn delete(&mut self, scope: Scope, key: &str) {
         match scope {
             Scope::Project => {
-                let Some((_, definitions)) = taskproxy::shell_view::project_variables(&self.app)
+                let Some((_, definitions)) = self.project_definitions()
                 else {
                     return;
                 };
@@ -376,7 +535,7 @@ impl Variables {
                 );
             }
             Scope::Global => {
-                let definitions: Vec<String> = taskproxy::shell_view::app_variables(&self.app)
+                let definitions: Vec<String> = self.global_definitions()
                     .into_iter()
                     .filter(|d| key_of(d) != key)
                     .collect();
@@ -403,7 +562,7 @@ impl Variables {
     /// The patch making `name` the environment chosen among `environments`: the project's values now kept in
     /// `leaving` (none when it's gone), and `name`'s loaded, all at once.
     fn switch_patch(&self, mut environments: Vec<Value>, leaving: Option<&str>, name: &str) -> Option<Value> {
-        let (_, definitions) = taskproxy::shell_view::project_variables(&self.app)?;
+        let (_, definitions) = self.project_definitions()?;
         let keys: Vec<String> = definitions
             .iter()
             .map(|d| key_of(d).to_string())
@@ -531,6 +690,8 @@ impl Variables {
 
     /// The tool, filling `ui`'s region.
     pub fn ui(&mut self, ui: &mut Ui) {
+        // (A change that didn't land says so through its answer, below)
+        let _ = self.chosen.take_failed();
         let results = self
             .inbox
             .lock()
@@ -545,7 +706,7 @@ impl Variables {
         }
         // The tab last shown in this project, read back when the project opens (before the header, whose Add
         // Variable is for the scope shown)
-        let project = taskproxy::shell_view::project_variables(&self.app).map(|(id, _)| id).unwrap_or_default();
+        let project = self.project_definitions().map(|(id, _)| id).unwrap_or_default();
         if project != self.scope_for {
             self.scope_for = project;
             if let Some(at) = SCOPE_NAMES.iter().position(|n| self.data(SCOPE_KEY) == *n) {
@@ -554,7 +715,7 @@ impl Variables {
         }
         let can_add = match self.scope {
             Scope::Page => false,
-            Scope::Project => taskproxy::shell_view::project_variables(&self.app).is_some(),
+            Scope::Project => self.project_definitions().is_some(),
             Scope::Global => true,
         };
         let actions: Vec<crate::widgets::Action> = if can_add { vec![crate::widgets::Action::icon("Add Variable", "plus", "success")] } else { Vec::new() };
@@ -564,7 +725,7 @@ impl Variables {
         }
         // Which scopes are used, as toggle chips under the header
         let scopes = [("app-env-page-enabled", "Page"), ("app-env-project-enabled", "Project"), ("app-env-global-enabled", "Global")];
-        let on: Vec<bool> = scopes.iter().map(|(key, _)| taskproxy::shell_view::app_value(&self.app, key).as_bool().unwrap_or(true)).collect();
+        let on: Vec<bool> = scopes.iter().map(|(key, _)| self.global_value(key).as_bool().unwrap_or(true)).collect();
         let access: Vec<String> = scopes.iter().map(|(_, label)| format!("Use {label} variables")).collect();
         let chips: Vec<crate::layout::Chip> = scopes.iter().zip(&on).zip(&access).map(|(((_, label), on), access)| crate::layout::Chip::new(label, *on).named(access)).collect();
         let (clicked, ()) = crate::layout::chip_toggles(ui, Some("Enabled"), &chips, |_| {});
@@ -586,7 +747,7 @@ impl Variables {
                 self.rows_ui(ui, Scope::Page, &rows);
             }
             Scope::Project => {
-                if taskproxy::shell_view::project_variables(&self.app).is_none() {
+                if self.project_definitions().is_none() {
                     ui.weak("Open a project to see its variables.");
                     return;
                 }
@@ -659,8 +820,8 @@ impl Variables {
     /// The keys a scope is offered to add with a click: those the open page uses and the other scope has, not yet
     /// defined here.
     pub fn suggested(&self, scope: Scope) -> Vec<String> {
-        let project: Vec<String> = taskproxy::shell_view::project_variables(&self.app).map(|(_, d)| d.iter().map(|d| key_of(d).to_string()).collect()).unwrap_or_default();
-        let global: Vec<String> = taskproxy::shell_view::app_variables(&self.app).iter().map(|d| key_of(d).to_string()).filter(|k| !hidden_global(k)).collect();
+        let project: Vec<String> = self.project_definitions().map(|(_, d)| d.iter().map(|d| key_of(d).to_string()).collect()).unwrap_or_default();
+        let global: Vec<String> = self.global_definitions().iter().map(|d| key_of(d).to_string()).filter(|k| !hidden_global(k)).collect();
         let page: Vec<String> = self.page.iter().map(|(k, _)| k.clone()).collect();
         let (here, elsewhere): (&[String], Vec<String>) = match scope {
             Scope::Global => (&global, page.into_iter().chain(project.iter().cloned()).collect()),
@@ -843,33 +1004,48 @@ impl Variables {
             return;
         }
         let mut copy = None;
-        // The help below the list, as the web Variables has it
-        let row_h = ui.theme().row_height + 6.0 + ui.theme().item_spacing.y;
-        let list_h = (rows.len() as f32 * row_h + 4.0).min((ui.available_height() * 0.45).max(row_h * 3.0));
+        // Every row has the same columns, so names and values line up: the name, its value taking what's left, then
+        // what can be done with it. The buttons keep their size; when the value would be squeezed below
+        // `VALUE_MIN`, the buttons go under it (2026-12-11: with the buttons' spacing left out of the sums, the last
+        // button was past the pane's edge, and each row sized its name by its own buttons).
+        let theme = ui.theme().clone();
+        let icon = 28.0;
+        let gap = theme.item_spacing.x;
+        // (The Environment variable checkbox, the project's rows only: its box and short label)
+        let env_w = if scope == Scope::Project { theme.row_height * 0.72 + gap + ui.layout_text(ENV_LABEL, theme.text_size, None).size.x + gap } else { 0.0 };
+        let buttons = |v: &Self, key: &str| -> f32 {
+            let syncs = scope != Scope::Page && v.sync.variable(scope == Scope::Project, key).is_some();
+            (match scope {
+                Scope::Page => 3.0,
+                Scope::Project => 4.0,
+                Scope::Global => 3.0,
+            }) + if syncs { 1.0 } else { 0.0 }
+        };
+        let most = rows.iter().map(|(key, _)| buttons(self, key)).fold(0.0, f32::max);
+        let actions_w = most * (icon + gap) + env_w;
+        let line_h = theme.row_height + 6.0;
+        // (Measured inside the list, past its scroll bar)
+        let room = (ui.available_width() - theme.scrollbar_width.max(0.0) - 2.0).max(1.0);
+        let key_w = ((room - actions_w) * 0.35).clamp(KEY_MIN, KEY_MAX).min(room * 0.5);
+        let wraps = room - key_w - 4.0 - actions_w - 4.0 < VALUE_MIN;
+        let row_h = if wraps { line_h * 2.0 + 2.0 } else { line_h };
+        let marked = self.marked_names();
+        let list_h = (rows.len() as f32 * (row_h + theme.item_spacing.y) + 4.0).min((ui.available_height() * 0.45).max((row_h + theme.item_spacing.y) * 3.0));
         ui.scroll_area(("variables", scope as u8), list_h, |ui| {
             for (key, value) in rows {
-                // The key, its value, then what can be done with it, as the web one's row
-                let row_h = ui.theme().row_height + 6.0;
-                let row = ui.allocate(fabric_ui::vec2(ui.available_width(), row_h));
-                // (A synced scope's rows have the Sync switch too)
+                let width = ui.available_width();
+                let row = ui.allocate(fabric_ui::vec2(width, row_h));
                 let syncs = scope != Scope::Page && self.sync.variable(scope == Scope::Project, key).is_some();
-                let icons = match scope {
-                    Scope::Page => 3,
-                    Scope::Project => 4,
-                    Scope::Global => 3,
-                } as f32
-                    + if syncs { 1.0 } else { 0.0 };
-                let icon = 28.0;
-                let key_w = ((row.width() - icons * (icon + 4.0)) * 0.42).max(60.0);
-                let value_w = (row.width() - icons * (icon + 4.0) - key_w - 8.0).max(60.0);
-                let key_rect = fabric_ui::Rect::from_min_size(row.min, fabric_ui::vec2(key_w, row_h));
+                let key_rect = fabric_ui::Rect::from_min_size(row.min, fabric_ui::vec2(key_w, line_h));
                 {
                     let bg = ui.theme().header_bg;
                     ui.paint_rect(key_rect, bg, ui.theme().radius);
+                    // (A long name ends with "…", whole in its tooltip)
                     let mut k = ui.child_ui(key_rect.expand(-3.0), fabric_ui::Direction::Vertical);
-                    k.label(key);
+                    crate::widgets::fitted_label(&mut k, key, false, false);
                 }
-                let value_rect = fabric_ui::Rect::from_min_size(fabric_ui::vec2(key_rect.max.x + 4.0, row.min.y + 3.0), fabric_ui::vec2(value_w, row_h - 6.0));
+                let value_end = if wraps { row.max.x } else { (row.max.x - actions_w - 4.0).max(key_rect.max.x + 4.0 + 1.0) };
+                let value_rect = fabric_ui::Rect::from_min_max(fabric_ui::vec2(key_rect.max.x + 4.0, row.min.y + 3.0), fabric_ui::vec2(value_end, row.min.y + line_h - 3.0));
                 {
                     let mut v = ui.child_ui(value_rect, fabric_ui::Direction::Vertical);
                     let editing = self
@@ -892,13 +1068,23 @@ impl Variables {
                         }
                     }
                 }
-                let actions = fabric_ui::Rect::from_min_max(fabric_ui::vec2(value_rect.max.x + 4.0, row.min.y + (row_h - icon) / 2.0), row.max);
+                // (Under the value when it wraps, to the row's end)
+                let top = if wraps { row.min.y + line_h + 2.0 } else { row.min.y };
+                let left = if wraps { (row.max.x - actions_w).max(row.min.x) } else { value_rect.max.x + 4.0 };
+                let actions = fabric_ui::Rect::from_min_max(fabric_ui::vec2(left, top + (line_h - icon) / 2.0), fabric_ui::vec2(row.max.x, top + line_h));
                 let mut a = ui.child_ui(actions, fabric_ui::Direction::Horizontal { wrap: false });
+                if scope == Scope::Project {
+                    let mut on = marked.iter().any(|name| name == key);
+                    let r = a.checkbox(&mut on, ENV_LABEL);
+                    a.access(&r, fabric_ui::Role::CheckBox, &format!("Environment variable {key}"));
+                    a.tooltip(&r, &format!("Pass {key} to the programs Task Proxy runs for this project (scripts, Terminals, tests, language servers) as an environment variable named {key}, with its value for the environment chosen."));
+                    if r.changed() {
+                        self.mark_env(key, on);
+                    }
+                }
                 let button = |a: &mut Ui, name: &str, label: &str, tip: &str, theme: &str| {
                     let spec = format!("circle_{name}|backing|theme:{theme}");
-                    let clicked = crate::icons::button_tip(a, &spec, icon, label, tip).clicked();
-                    a.add_space(4.0);
-                    clicked
+                    crate::icons::button_tip(a, &spec, icon, label, tip).clicked()
                 };
                 if scope == Scope::Page && button(&mut a, "folder", &format!("Copy {key} to Project"), "Copy Value to Project Scope", "info") {
                     self.copy_to(Scope::Project, key, value);
@@ -906,8 +1092,8 @@ impl Variables {
                 if scope != Scope::Global && button(&mut a, "globe", &format!("Copy {key} to Global"), "Copy Value to Global Scope", "info") {
                     self.copy_to(Scope::Global, key, value);
                 }
-                if syncs && self.sync.row_button(&mut a, scope == Scope::Project, key, icon) {
-                    a.add_space(4.0);
+                if syncs {
+                    self.sync.row_button(&mut a, scope == Scope::Project, key, icon);
                 }
                 if scope != Scope::Page && button(&mut a, "eraser", &format!("Clear {key}"), "Clear Value", "warning") {
                     self.ask = Some(Ask::Clear(scope, key.clone()));
@@ -918,6 +1104,13 @@ impl Variables {
                 // (Delete last of the row's buttons, never the most prominent, asking first)
                 if scope != Scope::Page && button(&mut a, "trash", &format!("Delete {key}"), "Delete Variable", "secondary") {
                     self.ask = Some(Ask::Delete(scope, key.clone()));
+                }
+                // (Why marking it didn't save, by its checkbox)
+                if scope == Scope::Project
+                    && let Some((_, why)) = self.env_note.clone().filter(|(k, _)| k == key)
+                    && crate::widgets::alert(ui, &why, "danger", true)
+                {
+                    self.env_note = None;
                 }
             }
         });
@@ -965,7 +1158,6 @@ const SCOPES: [Scope; 3] = [Scope::Page, Scope::Project, Scope::Global];
 const SCOPE_NAMES: [&str; 3] = ["page", "project", "global"];
 const SCOPE_KEY: &str = "_varScope";
 
-/// The new variable's Key field, leaving the Add button after it its room on the row.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,14 +1229,53 @@ mod tests {
         .expect("the services answered");
     }
 
+    /// Waits for the work this test started to end, however long it takes.
+    async fn landed() {
+        let work = taskproxy::app::settle::here();
+        while work.going() > 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Changes made before the ones before them landed are all kept, and shown as made meanwhile (2026-12-10: each
+    /// was made from the data without the one before, so its whole definitions and `_environments` put that one back).
+    /// The app's saves wait until the test lets them go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_made_before_the_last_landed_are_all_kept() {
+        let (app, _dir) = project().await;
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        let mut v = Variables::new(app.clone(), Arc::new(|| {}));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        v.add(Scope::Project, "first");
+        v.add(Scope::Project, "second");
+        v.set(Scope::Project, "first", "1");
+        v.set(Scope::Project, "second", "2");
+        v.set(Scope::Global, "one", "a");
+        v.set(Scope::Global, "two", "b");
+        let rows = vec![(String::from("first"), String::from("1")), (String::from("second"), String::from("2"))];
+        assert_eq!(v.project_rows(), rows, "shown as made before they land");
+        drop(release);
+        landed().await;
+        assert_eq!(v.project_rows(), rows);
+        let (_, definitions) = taskproxy::shell_view::project_variables(&app).unwrap();
+        assert_eq!(definitions, vec!["first|text|", "second|text|"]);
+        let env = v.environments().0[0]["variables"].clone();
+        assert_eq!(env, json!({ "first": "1", "second": "2" }), "each environment value kept");
+        assert_eq!(taskproxy::shell_view::app_variables(&app), vec!["one|secret|", "two|secret|"]);
+    }
+
     /// A project's .env file is read into an environment: its names defined (secrets by their names) and their values
     /// set there, and now when it's the active one.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dotenv_file_is_imported_into_an_environment() {
         let (app, dir) = project().await;
         let mut v = Variables::new(app.clone(), Arc::new(|| {}));
-        v.import_env(".env", "API_URL=https://dev.example.com\nAPI_TOKEN=\"t 1\"\n", "dev");
-        until(&mut v, |v| v.project_rows().len() == 2).await;
+        v.import_env(".env", env_files::parse_env("API_URL=https://dev.example.com\nAPI_TOKEN=\"t 1\"\n"), "dev");
+        // (Shown at once, as made; saved once it lands)
+        landed().await;
         assert_eq!(v.project_rows(), vec![(String::from("API_TOKEN"), String::from("t 1")), (String::from("API_URL"), String::from("https://dev.example.com"))]);
         let (_, definitions) = taskproxy::shell_view::project_variables(&app).unwrap();
         assert!(definitions.contains(&String::from("API_TOKEN|secret|")) && definitions.contains(&String::from("API_URL|text|")), "{definitions:?}");
@@ -1083,6 +1314,106 @@ mod tests {
         assert!(shown.lock().unwrap().ask.is_none());
         assert!(harness.query(fabric_ui::Role::Dialog, "Delete Variable?").is_none());
         assert!(harness.query(fabric_ui::Role::Button, "Delete token").is_some(), "kept");
+    }
+
+    /// In a narrow pane every row fits its room (2026-12-11, Erik's screenshot: the row's last button, Delete, was past
+    /// the pane's edge, and a row with fewer buttons had a wider name): each row's buttons, Delete last, are inside the
+    /// list and can be clicked, and every row's value starts where the others' do, a long name cut to fit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_narrow_panes_rows_fit_their_room() {
+        let (app, _dir) = project().await;
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Variables::new(app.clone(), Arc::new(|| {}))));
+        let long = "a_rather_long_variable_name_that_needs_more_room";
+        {
+            let mut v = shown.lock().unwrap();
+            v.add(Scope::Project, "a");
+            v.add(Scope::Project, long);
+        }
+        landed().await;
+        let drawn = shown.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let mut v = drawn.lock().unwrap();
+            v.scope = Scope::Project;
+            v.scope_for = taskproxy::shell_view::project_variables(&v.app).map(|(id, _)| id).unwrap_or_default();
+            v.ui(ui)
+        });
+        let width = 380.0;
+        harness.set_size(fabric_ui::vec2(width, 700.0)).step();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while {
+                harness.step();
+                harness.query(fabric_ui::Role::Button, &format!("Delete {long}")).is_none()
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the rows");
+        // (Narrow enough for the buttons to go under the values, then wide enough for one line)
+        for width in [width, 700.0] {
+            harness.set_size(fabric_ui::vec2(width, 700.0)).steps(2);
+            // (The list's room: as wide as the header, whose Add Variable is at its end)
+            let room = harness.get(fabric_ui::Role::Button, "Add Variable").rect.max.x;
+            for key in ["a", long] {
+                let delete = harness.get(fabric_ui::Role::Button, &format!("Delete {key}"));
+                assert!(delete.rect.max.x <= room + 0.5, "{width}: Delete {key} at {:?}, the room ends at {room}", delete.rect);
+                let env = harness.get(fabric_ui::Role::CheckBox, &format!("Environment variable {key}"));
+                assert!(env.rect.max.x <= room + 0.5, "{width}: its checkbox at {:?}", env.rect);
+            }
+            let starts: Vec<f32> = ["a", long].iter().map(|key| harness.get(fabric_ui::Role::TextInput, &format!("Value of {key}")).rect.min.x).collect();
+            assert!((starts[0] - starts[1]).abs() < 0.5, "{width}: values start together: {starts:?}");
+        }
+        harness.click(fabric_ui::Role::Button, &format!("Delete {long}")).steps(2);
+        assert!(harness.query(fabric_ui::Role::Dialog, "Delete Variable?").is_some(), "Delete clicked");
+    }
+
+    /// A project variable's Environment variable checkbox keeps its name in the project's Project.json (beside its
+    /// other settings, never its value), and unticking it takes the name out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ticking_environment_variable_keeps_the_name_in_project_json() {
+        let (app, dir) = project().await;
+        taskproxy::commands::from_window(&app, "taskproxy", "get_app_data", Args::default()).await.unwrap();
+        let settings = dir.path().join("repo/.taskproxy/Project.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{ "icon": "logo.png" }"#).unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Variables::new(app.clone(), Arc::new(|| {}))));
+        {
+            let mut v = shown.lock().unwrap();
+            v.add(Scope::Project, "GH_PAT");
+            v.set(Scope::Project, "GH_PAT", "ghp_secret");
+        }
+        landed().await;
+        let drawn = shown.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            let mut v = drawn.lock().unwrap();
+            v.scope = Scope::Project;
+            v.scope_for = taskproxy::shell_view::project_variables(&v.app).map(|(id, _)| id).unwrap_or_default();
+            v.ui(ui)
+        });
+        harness.set_size(fabric_ui::vec2(900.0, 700.0)).step();
+        let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        for (on, want) in [(true, json!({ "icon": "logo.png", "environmentVariables": ["GH_PAT"] })), (false, json!({ "icon": "logo.png" }))] {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                // (Its state read from the project first)
+                while {
+                    harness.step();
+                    landed().await;
+                    harness.query(fabric_ui::Role::CheckBox, "Environment variable GH_PAT").is_none()
+                } {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the checkbox");
+            crate::ui::settle(&mut harness);
+            harness.click(fabric_ui::Role::CheckBox, "Environment variable GH_PAT");
+            crate::ui::settle(&mut harness);
+            assert_eq!(read(), want, "ticked: {on}");
+            let shown_on = harness.get(fabric_ui::Role::CheckBox, "Environment variable GH_PAT").toggled;
+            assert_eq!(shown_on, Some(on.into()), "shown as kept");
+        }
+        assert!(!std::fs::read_to_string(&settings).unwrap().contains("ghp_secret"), "never its value");
     }
 
     /// A global variable's row has its Sync switch, which switches it on.
@@ -1220,6 +1551,8 @@ mod tests {
             v.global_rows() == vec![(String::from("token"), String::from("abc"))]
         })
         .await;
+        // (Shown as made at once: what's kept once it lands)
+        landed().await;
         assert_eq!(
             taskproxy::shell_view::app_variables(&app),
             vec!["token|secret|"]

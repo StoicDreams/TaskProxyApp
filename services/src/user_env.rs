@@ -352,7 +352,7 @@ fn expand_percent(value: &str, vars: &[(String, String)]) -> String {
 
 #[cfg(windows)]
 mod registry {
-    use super::RegistryVar;
+    use super::{EnumStep, RegistryVar, enum_step};
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
@@ -415,8 +415,15 @@ mod registry {
                     )
                 };
             }
-            if result != ERROR_SUCCESS {
-                break;
+            match enum_step(result) {
+                EnumStep::Read => {}
+                EnumStep::End => break,
+                // (One value that couldn't be read, such as one that grew between the two reads: the rest are still
+                // read, where every value after it, PATH perhaps, was dropped)
+                EnumStep::Skip => {
+                    index += 1;
+                    continue;
+                }
             }
             index += 1;
             if kind != REG_SZ && kind != REG_EXPAND_SZ {
@@ -441,6 +448,26 @@ mod registry {
     }
 }
 
+/// What reading a registry key's values does after one answer (`RegEnumValueW`'s): reads that value, stops at the end
+/// (`ERROR_NO_MORE_ITEMS`) or at a key it can't read, else skips the value it couldn't read.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+enum EnumStep {
+    Read,
+    Skip,
+    End,
+}
+
+#[cfg(any(windows, test))]
+fn enum_step(code: u32) -> EnumStep {
+    // (ERROR_SUCCESS, ERROR_MORE_DATA and ERROR_NO_MORE_ITEMS)
+    match code {
+        0 => EnumStep::Read,
+        234 => EnumStep::Skip,
+        _ => EnumStep::End,
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
 fn read_session_env(_base: &[(String, String)]) -> Option<Vec<(String, String)>> {
     None
@@ -454,6 +481,16 @@ mod tests {
         list.iter()
             .map(|(n, v)| (n.to_string(), v.to_string()))
             .collect()
+    }
+
+    /// A registry value that couldn't be read (it grew between the two reads) is passed over, and the values after it
+    /// still read: every value after it was dropped, PATH among them perhaps.
+    #[test]
+    fn a_registry_value_that_cant_be_read_is_skipped_not_the_rest() {
+        assert_eq!(enum_step(0), EnumStep::Read);
+        assert_eq!(enum_step(234), EnumStep::Skip);
+        assert_eq!(enum_step(259), EnumStep::End);
+        assert_eq!(enum_step(5), EnumStep::End, "access denied: the key can't be read");
     }
 
     #[test]

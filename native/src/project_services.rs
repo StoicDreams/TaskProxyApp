@@ -20,10 +20,13 @@ enum Incoming {
     Status(u64, String, Result<Value, String>, Option<ServicesFile>),
     Changed,
     Note(String, &'static str),
-    /// The services saved.
-    Saved,
-    /// Starting refused until asked: the services it was for, and the protected environment.
-    Protected(Option<Vec<String>>, String),
+    /// Starting or stopping refused as the project isn't trusted: what to send again once it is, and why.
+    Refused((bool, Option<Vec<String>>, bool), String),
+    /// The services saved, or why not.
+    Saved(Result<String, String>),
+    /// Starting refused until asked: the project it was asked in, the services it was for, and the protected
+    /// environment.
+    Protected(Option<String>, Option<Vec<String>>, String),
 }
 
 /// The project's own services file, as read with its services (never on the window's thread).
@@ -70,6 +73,8 @@ pub struct ServicesPage {
     /// The project's services file, as read with `status`.
     file: Option<ServicesFile>,
     pub note: Option<(String, &'static str)>,
+    /// The question asked when the project isn't trusted to run its services.
+    trust: crate::trust::TrustAsk<(bool, Option<Vec<String>>, bool)>,
     /// A service's terminal to show in Terminals, for the shell.
     pub show: Option<String>,
     pub open_file: Option<String>,
@@ -90,6 +95,11 @@ pub struct ServicesPage {
     /// order, and an older one landing last showed what was before). Not only the last asked's: under a stream of
     /// changes each read was asked again before it answered, and none was ever shown (2026-12-09).
     taken: u64,
+    /// The services being saved, not yet answered.
+    saving: bool,
+    /// The services file's saves, against the copy read (`save_conflict`): a save refused as the file changed since
+    /// is kept, and shown (in the dialog while it's open), until Reload or Save Anyway.
+    saves: crate::save_conflict::Saves<Services>,
 }
 
 /// Where a project keeps, on this computer, that its services start when it opens.
@@ -116,7 +126,7 @@ impl ServicesPage {
             })
         };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        ServicesPage { listener, guide, app, wake, inbox, project: None, status: None, file: None, note: None, show: None, open_file: None, watched: None, started_on_open: None, confirm: crate::protect::Confirm::default(), editing: None, script: None, confirm_delete: None, asked: 0, taken: 0 }
+        ServicesPage { listener, guide, app, wake, inbox, project: None, status: None, file: None, note: None, trust: crate::trust::TrustAsk::default(), show: None, open_file: None, watched: None, started_on_open: None, confirm: crate::protect::Confirm::default(), editing: None, script: None, confirm_delete: None, asked: 0, taken: 0, saving: false, saves: crate::save_conflict::Saves::default() }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -153,8 +163,13 @@ impl ServicesPage {
         self.file = None;
         self.editing = None;
         self.script = None;
-        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
+        // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it. So is a
+        // start waiting on its protected environment's question: Yes here started this project's services, confirmed,
+        // without asking about this project's environment)
         self.confirm_delete = None;
+        self.confirm = crate::protect::Confirm::default();
+        self.saves.reset();
+        self.saving = false;
         self.read();
     }
 
@@ -166,17 +181,46 @@ impl ServicesPage {
                 Incoming::Status(number, project, result, file) => {
                     if number > self.taken && self.project.as_deref() == Some(project.as_str()) {
                         self.taken = number;
+                        if let Ok(status) = &result
+                            && self.saves.conflict.is_none()
+                        {
+                            self.saves.read(status["hash"].as_str().unwrap_or(crate::save_conflict::NO_FILE));
+                        }
                         self.status = Some(result);
                         self.file = file;
                     }
                 }
                 Incoming::Changed => again = true,
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
+                Incoming::Refused(again, err) => {
+                    if !self.trust.ask_if_refused(&self.app, &err, again) {
+                        self.note = Some((err, "danger"));
+                    }
+                }
                 Incoming::Note(..) => {}
-                Incoming::Protected(ids, env) => self.confirm.ask(ids, env, false),
-                Incoming::Saved => {
-                    self.note = Some((String::from("Services saved."), "success"));
-                    again = true;
+                // (Asked in another project: its question isn't this one's)
+                Incoming::Protected(project, ids, env) => {
+                    if project == self.project {
+                        self.confirm.ask(ids, env, false);
+                    }
+                }
+                // (The dialog closes once its save lands; one that failed stays open, saying why, with what was chosen)
+                Incoming::Saved(result) => {
+                    self.saving = false;
+                    match self.saves.answered(result) {
+                        crate::save_conflict::Answered::Saved(Some(next)) => self.send_save(next),
+                        crate::save_conflict::Answered::Saved(None) => {
+                            (self.editing, self.script) = (None, None);
+                            self.note = Some((String::from("Services saved."), "success"));
+                            again = true;
+                        }
+                        // (Said in the dialog while it's open, with Reload and Save Anyway; else by the page's note)
+                        crate::save_conflict::Answered::Conflict => self.note = None,
+                        crate::save_conflict::Answered::Failed(err) => match self.editing.as_mut() {
+                            Some(e) => e.error = Some(format!("The service couldn't be saved: {err}")),
+                            None => self.note = Some((format!("The services couldn't be saved: {err}"), "danger")),
+                        },
+                    }
                 }
             }
         }
@@ -223,12 +267,13 @@ impl ServicesPage {
 
     fn send(&mut self, start: bool, ids: Option<Vec<String>>, confirmed: bool) {
         let name = if start { "project_services_start" } else { "project_services_stop" };
-        let asked = ids.clone();
+        let (asked, project) = (ids.clone(), self.project.clone());
+        let again = (start, ids.clone(), confirmed);
         self.call(name, json!({ "ids": ids, "confirmed": confirmed }), move |r| match r {
             Ok(_) => Incoming::Changed,
             Err(err) => match crate::protect::refused_env(&err) {
-                Some(env) => Incoming::Protected(asked, env),
-                None => Incoming::Note(err, "danger"),
+                Some(env) => Incoming::Protected(project, asked, env),
+                None => Incoming::Refused(again, err),
             },
         });
     }
@@ -248,6 +293,10 @@ impl ServicesPage {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load();
         self.receive();
+        let wake = self.wake.clone();
+        if let Some((start, ids, confirmed)) = self.trust.ui(ui, &self.app, &wake) {
+            self.send(start, ids, confirmed);
+        }
         if let Some(ids) = self.confirm.ui(ui, "start the services") {
             self.send(true, ids, true);
         }
@@ -281,6 +330,7 @@ impl ServicesPage {
         {
             self.note = None;
         }
+        self.conflict_ui(ui);
         // The AI Guide's proposal, and the list read again once what was chosen is saved
         if self.guide.ui(ui) {
             self.read();
@@ -346,7 +396,7 @@ impl ServicesPage {
             self.act(true, None);
         }
         let mut act: Option<(&str, usize)> = None;
-        ui.scroll_area("services", f32::INFINITY, |ui| {
+        crate::layout::page_scroll_area(ui, "services", |ui| {
             for (at, s) in services.iter().enumerate() {
                 let id = s["id"].as_str().unwrap_or_default().to_string();
                 let name = s["name"].as_str().unwrap_or_default().to_string();
@@ -429,6 +479,107 @@ mod tests {
         assert!(page.confirm_delete.is_none());
     }
 
+    /// A start waiting on one project's protected environment was asked again in the next project opened, and its Yes
+    /// started that project's services, confirmed, never asking about its own environment; a refusal answered for the
+    /// project before (its services started on opening, say) raised the question in the next too.
+    #[test]
+    fn a_start_question_from_another_project_is_not_asked_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = ServicesPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/before"));
+        page.confirm.ask(None, String::from("prod"), false);
+        page.load();
+        assert!(page.confirm.pending.is_none(), "asked in the project before");
+        page.inbox.lock().unwrap().push(Incoming::Protected(Some(String::from("/projects/before")), None, String::from("prod")));
+        page.receive();
+        assert!(page.confirm.pending.is_none(), "refused in the project before");
+        page.inbox.lock().unwrap().push(Incoming::Protected(None, None, String::from("prod")));
+        page.receive();
+        assert!(page.confirm.pending.is_some(), "refused here: asked");
+    }
+
+    /// A service saved after the services file changed on disk (a pull) is refused, its dialog staying open with the
+    /// conflict and the file left as it is; Reload (asked first) closes it and reads the file, and Save Anyway writes
+    /// the dialog's service over the file.
+    #[tokio::test]
+    async fn a_service_saved_over_a_file_changed_since_is_a_conflict_in_its_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join(SERVICES_FILE), r#"{ "services": [{ "id": "db", "name": "Database", "run": "docker compose up db" }], "compose": false }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(ServicesPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1400.0)).step();
+        crate::ui::settled(&mut h).await;
+        let theirs = r#"{ "services": [{ "id": "db", "name": "Database", "run": "docker compose up db" }, { "id": "api", "name": "API", "run": "dotnet run" }], "compose": false }"#;
+        let add = |page: &std::rc::Rc<std::cell::RefCell<ServicesPage>>| page.borrow_mut().open_editor(None, &Service { name: String::from("Web"), run: String::from("npm run dev"), ..Default::default() });
+        std::fs::write(root.join(SERVICES_FILE), theirs).unwrap();
+        add(&page);
+        crate::ui::settled(&mut h).await;
+        h.pass_time(1.0);
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Save Service");
+        crate::ui::settled(&mut h).await;
+        h.get(Role::Button, "Save Anyway");
+        h.get(Role::Dialog, "Add Service");
+        assert_eq!(std::fs::read_to_string(root.join(SERVICES_FILE)).unwrap(), theirs, "nothing written over it");
+        h.click(Role::Button, "Reload");
+        crate::ui::settled(&mut h).await;
+        h.pass_time(1.0);
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Discard My Change");
+        crate::ui::settled(&mut h).await;
+        assert!(page.borrow().editing.is_none(), "the dialog closed");
+        let listed = |page: &std::rc::Rc<std::cell::RefCell<ServicesPage>>| page.borrow().status.clone().and_then(Result::ok).map(|s| s["services"].as_array().map_or(0, Vec::len)).unwrap_or(0);
+        assert_eq!(listed(&page), 2, "the file's services shown");
+        std::fs::write(root.join(SERVICES_FILE), r#"{ "services": [], "compose": false }"#).unwrap();
+        add(&page);
+        crate::ui::settled(&mut h).await;
+        h.pass_time(1.0);
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Save Service");
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Save Anyway");
+        crate::ui::settled(&mut h).await;
+        let saved: Services = serde_json::from_str(&std::fs::read_to_string(root.join(SERVICES_FILE)).unwrap()).unwrap();
+        assert_eq!(saved.services.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Database", "API", "Web"]);
+        assert!(page.borrow().editing.is_none(), "the dialog closed once saved");
+    }
+
+    /// A service whose save failed lost what was chosen in its dialog: the dialog closed as Save was pressed, and only
+    /// the page said the save failed. It stays open, saying why.
+    #[tokio::test]
+    async fn a_service_save_that_fails_keeps_its_dialog_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        // (A teammate's service waiting for one that's gone: the services refuse to save the list holding it)
+        std::fs::write(root.join(SERVICES_FILE), r#"{ "services": [{ "id": "db", "name": "Database", "run": "docker compose up db", "after": ["gone"] }] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(ServicesPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1400.0)).step();
+        crate::ui::settled(&mut h).await;
+        page.borrow_mut().open_editor(None, &Service { name: String::from("Web"), run: String::from("npm run dev"), ..Default::default() });
+        crate::ui::settled(&mut h).await;
+        h.pass_time(1.0);
+        crate::ui::settled(&mut h).await;
+        h.click(Role::Button, "Save Service");
+        crate::ui::settled(&mut h).await;
+        let error = page.borrow().editing.as_ref().and_then(|e| e.error.clone());
+        assert!(error.as_deref().is_some_and(|e| e.starts_with("The service couldn't be saved")), "{error:?}");
+        assert_eq!(page.borrow().editing.as_ref().map(|e| e.service.name.clone()), Some(String::from("Web")), "what was chosen kept");
+        h.get(Role::Dialog, "Add Service");
+    }
+
     /// Read again for each change heard, the answers can land in any order: only the last read's is shown (2026-12-09:
     /// an older answer landing last showed a service "Starting" after it was "Healthy").
     /// Answers keep being shown while reads keep being asked, as a stream of changes asks them (2026-12-09: only the
@@ -495,12 +646,12 @@ mod tests {
         let started = Instant::now();
         while !running().await {
             assert!(started.elapsed() < Duration::from_secs(60), "started on opening");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
         call("project_services_stop", json!({})).await;
         while running().await {
             assert!(started.elapsed() < Duration::from_secs(60));
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     }
 
@@ -561,16 +712,15 @@ mod tests {
         let started = Instant::now();
         while h.query(Role::Button, "Open services.json").is_none() {
             assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
-            h.step();
-            std::thread::sleep(Duration::from_millis(5));
+            crate::ui::settle(&mut h);
         }
         h.steps(3);
         assert_eq!(FILE_LOOKS.with(std::cell::Cell::get), 0);
         assert_eq!(page.borrow().file, Some(ServicesFile { compose: Some(false) }), "read with the services");
     }
 
-    /// The page lists the project's services, starts one with its button (in a trusted project), shows it healthy,
-    /// and stops it.
+    /// The page lists the project's services, starts one with its button, shows it healthy, and stops it. Not trusted
+    /// yet, Start asks to trust the project and starts once it is (2026-12-12: only a note said to trust it).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_service_is_started_shown_healthy_and_stopped() {
         let dir = tempfile::tempdir().unwrap();
@@ -580,8 +730,6 @@ mod tests {
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path.clone() } })).unwrap()).await.unwrap();
-        let trust = json!({ "patch": { "set": { "app-trusted-projects": [path] } }, "screen": "test" });
-        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", Args::new(trust).unwrap()).await.unwrap();
         let ran = crate::testing::play_pwsh(&app, |_, call| {
             call.wait_until_ended();
             0
@@ -594,13 +742,20 @@ mod tests {
             let started = Instant::now();
             while !done(h) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                // (Frames, not settling: a service's run is work that goes on until it's stopped)
                 h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::yield_now();
             }
         };
         until(&mut h, "listed", &|h| h.query(Role::Button, "Start Web").is_some());
+        // (Nothing runs yet: what else was asked for lands before the click)
+        crate::ui::settle(&mut h);
         h.click(Role::Button, "Start Web").step();
+        until(&mut h, "asked to trust", &|h| h.query(Role::Button, "Trust Project").is_some());
+        crate::ui::settle(&mut h);
+        h.click(Role::Button, "Trust Project").step();
         until(&mut h, "healthy", &|h| h.tree().dump().contains("1 of 1 healthy"));
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
         assert!(ran.lock().unwrap().iter().any(|r| r.script.contains("npm run dev")));
         h.click(Role::Button, "Stop Web").step();
         until(&mut h, "stopped", &|h| h.query(Role::Button, "Start Web").is_some());
@@ -612,7 +767,7 @@ mod tests {
                 break;
             }
             assert!(started.elapsed() < Duration::from_secs(60), "{runs}");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     }
 
@@ -642,13 +797,17 @@ mod tests {
             let started = Instant::now();
             while !done(h) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                // (Frames, not settling: a service's run is work that goes on until it's stopped)
                 h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::yield_now();
             }
         };
         until(&mut h, "listed", &|h| h.query(Role::Button, "Start Web").is_some());
+        // (Nothing runs yet: what else was asked for lands before the click)
+        crate::ui::settle(&mut h);
         h.click(Role::Button, "Start Web").step();
         until(&mut h, "asked", &|h| h.query(Role::AlertDialog, "Use prod?").is_some());
+        crate::ui::settle(&mut h);
         assert!(ran.lock().unwrap().is_empty(), "not started before it's confirmed");
         h.steps(2);
         h.click(Role::Button, "Yes, in prod").step();
@@ -662,7 +821,7 @@ mod tests {
                 break;
             }
             assert!(started.elapsed() < Duration::from_secs(60), "{runs}");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     }
 
@@ -688,9 +847,9 @@ mod tests {
             let started = Instant::now();
             while !done(h) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "read", &|h| h.query(Role::Button, "Edit Database").is_some());
         h.click(Role::Button, "Add Service").step();

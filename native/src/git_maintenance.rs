@@ -43,6 +43,10 @@ pub struct Maintenance {
     pub rewritten: bool,
 }
 
+/// What Force Push asks, saying what's lost: origin's commits that this copy's branches don't have (2026-12-10: it
+/// said only that what's there is replaced).
+pub const FORCE_PUSH_ASKED: &str = "Send every local branch and tag over origin's, replacing what's there? Commits on origin that your local branches don't have, such as others' pushed since you last pulled, are lost from it. Everyone else must then clone it afresh.";
+
 /// A size as people read it.
 pub fn size(bytes: u64) -> String {
     match bytes {
@@ -213,7 +217,7 @@ impl Maintenance {
             Asking::Remove => ("Remove from History", format!("Take {} out of every commit of every local branch and tag? Their files stay on disk, untracked. This rewrites history.", chosen.join(", ")), "Remove"),
             Asking::Squash => ("Start History Again", String::from("Make the branch checked out one commit holding its files now? Its history before is let go once compacted. This rewrites history."), "Start Again"),
             Asking::Compact => ("Compact Repository", String::from("Let go of everything no branch or tag refers to any more? What was rewritten can't be put back after this."), "Compact"),
-            Asking::Push => ("Force Push", String::from("Send every local branch and tag over origin's, replacing what's there? Everyone else must then clone it afresh."), "Force Push"),
+            Asking::Push => ("Force Push", String::from(FORCE_PUSH_ASKED), "Force Push"),
         };
         if let Some(yes) = ui.confirm_dialog(&mut open, title, &text, act, "Cancel") {
             if yes {
@@ -296,6 +300,22 @@ mod tests {
         assert_eq!(t.files.as_ref().map(|(r, f)| (r.as_str(), f.as_ref().map(Vec::len))), Some(("second", Ok(1))), "the second's list isn't read again");
     }
 
+    /// Force Push asks first, saying origin's commits this copy doesn't have are lost.
+    #[test]
+    fn force_push_asks_first_saying_what_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let tab = std::rc::Rc::new(std::cell::RefCell::new(Maintenance::default()));
+        tab.borrow_mut().files = Some((String::new(), Ok(Vec::new())));
+        let (drawn, drawn_app) = (tab.clone(), app.clone());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui, &drawn_app, &wake, ""));
+        h.set_size(fabric_ui::vec2(1200.0, 1200.0)).step();
+        h.click(Role::Button, "Force Push").steps(2);
+        h.get(Role::AlertDialog, "Force Push");
+        assert!(h.tree().dump().contains("are lost from it"), "{}", h.tree().dump());
+    }
+
     /// The tab lists what takes the room, and a file ticked and removed (asked first) is in no commit after.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_large_file_is_listed_and_removed_from_history_once_asked() {
@@ -324,6 +344,7 @@ mod tests {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         let label = "assets/video.bin  78.1 KB in 1 version, the largest 78.1 KB";
         until(&mut h, "listed", &|h| h.query(Role::CheckBox, label).is_some());

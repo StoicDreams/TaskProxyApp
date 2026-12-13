@@ -158,6 +158,8 @@ pub struct Processes {
     due: bool,
     open: bool,
     settings_read: bool,
+    /// A choice was made here, so the choices kept are no longer read over it.
+    settings_chosen: bool,
     last_read: Option<Instant>,
     /// How many lists have been read, and the rows last worked out from one (with the settings, search and second
     /// they were for): worked out again only when one of those changes, not every frame.
@@ -340,6 +342,7 @@ impl Processes {
             due: true,
             open: false,
             settings_read: false,
+            settings_chosen: false,
             confirm_stop: None,
             confirm_delete_filter: false,
             last_read: None,
@@ -376,7 +379,9 @@ impl Processes {
     }
 
     /// Keeps the choices in app data, letting go of where the Task Manager kept them.
-    fn save_settings(&self) {
+    fn save_settings(&mut self) {
+        // (The choices kept, read after this, would put back what was just chosen)
+        self.settings_chosen = true;
         let patch = json!({ "set": { SETTINGS_KEY: self.settings.write() }, "remove": [OLD_SETTINGS_KEY] });
         self.call(
             "patch_app_data",
@@ -450,17 +455,17 @@ impl Processes {
                     memory_total: list["memoryTotal"].as_u64().unwrap_or(0),
                     memory_used: list["memoryUsed"].as_u64().unwrap_or(0),
                 };
-                self.schedule();
             }
+            // (Not over a choice made here meanwhile: 2026-12-10, a pace or Tree chosen before the kept ones were read
+            // was put back as they were)
             Incoming::Settings(value) => {
-                if !value.is_null() {
+                if !value.is_null() && !self.settings_chosen {
                     self.settings = Settings::read(&value);
                 }
             }
             Incoming::ListFailed(err) => {
                 self.reading = false;
                 self.last_read = Some(Instant::now());
-                self.schedule();
                 self.note = Some(err);
             }
             Incoming::Failed(err) => self.note = Some(err),
@@ -473,20 +478,18 @@ impl Processes {
         }
     }
 
-    /// Asks for a frame when the next read is due, while the panel stays open.
-    fn schedule(&self) {
+    /// Asks for a frame when the next read is due, while the panel is drawn (2026-12-10: a timer spawned after each
+    /// read asked for one more read, and each read asked for by a change made, a stop or Refresh started another
+    /// chain of them, so the list came to be read many times a pace, and timers ran on after the panel closed).
+    fn schedule(&self, ui: &mut Ui) {
         let pace = self.pace_ms();
-        if pace == 0 || !self.open {
+        if pace == 0 || self.reading {
             return;
         }
-        let (inbox, wake) = (self.inbox.clone(), self.wake.clone());
-        taskproxy::app::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(pace)).await;
-            if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Due);
-            }
-            wake();
-        });
+        if let Some(last) = self.last_read {
+            let left = Duration::from_millis(pace).saturating_sub(last.elapsed());
+            ui.ctx().request_repaint_after(left.as_secs_f64().max(0.02));
+        }
     }
 
     /// The panel closed: the backend lets go of what it read.
@@ -529,6 +532,7 @@ impl Processes {
             self.receive(item);
         }
         self.tick();
+        self.schedule(ui);
         let now = now_secs();
         // The header: Refresh at the right
         let pressed = crate::layout::screen_header(ui, "Processes", None, &[crate::widgets::Action::icon("Refresh", "refresh", "")]);
@@ -1157,6 +1161,38 @@ mod tests {
         assert_eq!(age(125), "2m");
         assert_eq!(age(3 * 3600 + 120), "3h 2m");
         assert_eq!(age(2 * 86400 + 3600), "2d 1h");
+    }
+
+    /// The next read is a frame asked for when it's due, not a timer spawned after each read: each read asked for by a
+    /// change, a stop or Refresh started another chain of timers, so the list was read again and again.
+    #[test]
+    fn the_next_read_is_a_frame_asked_for_not_a_timer_after_each_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut manager = Processes::new(app, wake.clone());
+        (manager.open, manager.settings_read, manager.settings.pace) = (true, true, 1000);
+        for _ in 0..3 {
+            manager.reading = true;
+            manager.receive(Incoming::List(list()));
+        }
+        assert_eq!(Arc::strong_count(&wake), 2, "no timer holds a waker: only the manager's and this one");
+        // (Read just now, so not due yet)
+        manager.due = false;
+        let mut panel = Harness::new(move |ui| manager.ui(ui));
+        panel.set_size(fabric_ui::vec2(900.0, 1200.0));
+        let asked = panel.step().repaint_after;
+        assert!(asked.is_some_and(|after| after <= 1.0), "a frame asked for when the next read is due: {asked:?}");
+    }
+
+    /// A choice made before the kept ones are read isn't put back by them.
+    #[test]
+    fn the_choices_kept_dont_land_over_one_made_meanwhile() {
+        let (mut manager, _dir) = manager();
+        manager.settings.tree = false;
+        manager.save_settings();
+        manager.receive(Incoming::Settings(json!({ "filter": "orphan", "tree": true })));
+        assert!(!manager.settings.tree && manager.settings.filter == "terminal", "{:?}", manager.settings);
     }
 
     #[test]

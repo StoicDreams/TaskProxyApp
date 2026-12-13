@@ -6,7 +6,7 @@
 
 use crate::appdata::get_data_from_local_storage;
 use crate::prelude::*;
-use crate::services::page_scripts::{Values, fill_script, is_trusted};
+use crate::services::page_scripts::{SCRIPT_BLOCKS, ScriptLanguage, Values, fill_script, is_trusted};
 use crate::services::projects::read_project_file;
 use crate::services::runs::{self, RunInfo, RunRequest};
 use crate::services::script_controller::collect_scripts;
@@ -102,21 +102,22 @@ pub(crate) struct FavoriteRun {
     pub page_values: Map<String, Value>,
 }
 
-/// A script on a page, as the page shows it: its text, and the words above it that name it.
+/// A script on a page, as the page shows it: its text, the words above it that name it, and its language.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PageBlock {
     pub text: String,
     pub label: String,
+    pub language: ScriptLanguage,
 }
 
-/// The PowerShell blocks on a page, in order, each named by the last line of text above it, as the page's run buttons
-/// are (`native/src/pages.rs`).
+/// The script blocks on a page (PowerShell and Proxy Terminal), in order, each named by the last line of text above
+/// it, as the page's run buttons are (`native/src/pages.rs`).
 pub(crate) fn page_blocks(markdown: &str) -> Vec<PageBlock> {
     static BLOCK: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static TAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let block = BLOCK.get_or_init(|| {
-        Regex::new(r"(?i)```(?:powershell|pwsh|ps1|ps)\b[^\n]*\n([\s\S]*?)```").unwrap()
+        Regex::new(&format!(r"(?i)```({SCRIPT_BLOCKS})\b[^\n]*\n([\s\S]*?)```")).unwrap()
     });
     let tag = TAG.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
     let mut blocks = Vec::new();
@@ -132,8 +133,9 @@ pub(crate) fn page_blocks(markdown: &str) -> Vec<PageBlock> {
             .unwrap_or("")
             .to_string();
         blocks.push(PageBlock {
-            text: found[1].to_string(),
+            text: found[2].to_string(),
             label,
+            language: ScriptLanguage::of_block(&found[1]).unwrap_or_default(),
         });
         last = whole.end();
     }
@@ -285,11 +287,10 @@ async fn project_values(
     path: &str,
 ) -> HashMap<String, Value> {
     let normalized = path.replace('\\', "/");
+    // (The same path as this computer tells paths apart: where case counts, `/w/Shop` isn't the open `/w/shop`, and
+    // has its own saved values, never the open project's)
     if let Ok(open) = project_state.lock()
-        && open
-            .path
-            .replace('\\', "/")
-            .eq_ignore_ascii_case(&normalized)
+        && crate::common::same_path(&open.path, path)
     {
         return open.data.clone();
     }
@@ -300,8 +301,9 @@ async fn project_values(
     }
 }
 
-/// The script a favorite runs, read from its project: the page's block, or the script file.
-pub(crate) fn read_source(root: &Path, source: &FavoriteSource) -> Result<String, String> {
+/// The script a favorite runs, read from its project: the page's block, or the script file, with the language it's
+/// written in (a script file's is PowerShell).
+pub(crate) fn read_source(root: &Path, source: &FavoriteSource) -> Result<(String, ScriptLanguage), String> {
     match source {
         FavoriteSource::Page {
             page,
@@ -316,14 +318,15 @@ pub(crate) fn read_source(root: &Path, source: &FavoriteSource) -> Result<String
                 )
             })?;
             let blocks = page_blocks(&markdown);
-            Ok(pick_block(&blocks, *index, text, *count)?.text.clone())
+            let block = pick_block(&blocks, *index, text, *count)?;
+            Ok((block.text.clone(), block.language))
         }
-        FavoriteSource::File { path } => read_project_file(root, path),
+        FavoriteSource::File { path } => Ok((read_project_file(root, path)?, ScriptLanguage::PowerShell)),
     }
 }
 
-/// The scripts a favorite can be made from in the open project: the PowerShell blocks on the page shown, when it is
-/// one of the project's pages, and the project's script files.
+/// The scripts a favorite can be made from in the open project: the script blocks (PowerShell and Proxy Terminal) on
+/// the page shown, when it is one of the project's pages, and the project's script files.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Candidates {
@@ -380,9 +383,48 @@ pub(crate) async fn favorite_script(
         .map_err(|err| format!("State failure: {}", err))?
         .clone();
     let root = PathBuf::from(saved_project(&known, &project)?.path);
-    task::spawn_blocking(move || read_source(&root, &source))
+    task::spawn_blocking(move || read_source(&root, &source).map(|(script, _)| script))
         .await
         .map_err(|err| format!("{}", err))?
+}
+
+/// Calls `then` with the values `favorite` runs with: its page's, `project`'s and `global`'s, as its scopes and the app's
+/// switches allow, with its parameters before them all for a page's script (a script file's are its arguments).
+fn with_values<T>(
+    favorite: &FavoriteRun,
+    project: &HashMap<String, Value>,
+    global: &HashMap<String, Value>,
+    then: impl FnOnce(&Values) -> T,
+) -> T {
+    let switches: HashMap<String, Value> = SCOPE_SWITCHES
+        .iter()
+        .filter_map(|key| global.get(*key).map(|value| (key.to_string(), value.clone())))
+        .collect();
+    let (empty_page, empty_project) = (Map::new(), HashMap::new());
+    let (page, project, global) = scoped(favorite.scopes, &favorite.page_values, project, global, &empty_page, &empty_project, &switches);
+    let data = Values { overrides: None, page, project, global };
+    match &favorite.source {
+        FavoriteSource::File { .. } => then(&data),
+        FavoriteSource::Page { .. } => {
+            let overrides = page_overrides(&favorite.params, &data);
+            then(&Values { overrides: Some(&overrides), ..data })
+        }
+    }
+}
+
+/// A favorite's script as it would run now, its values masked, for showing: a page's block filled, or a script file as
+/// it's written, whose parameters are passed to it.
+pub(crate) async fn favorite_preview(app: &AppCtx, favorite: FavoriteRun) -> Result<String, String> {
+    let known = app.state::<SharedProjects>().lock().map_err(|err| format!("State failure: {}", err))?.clone();
+    let project = saved_project(&known, &favorite.project)?;
+    let (root, source) = (PathBuf::from(&project.path), favorite.source.clone());
+    let (script, language) = task::spawn_blocking(move || read_source(&root, &source)).await.map_err(|err| format!("{}", err))??;
+    if matches!(favorite.source, FavoriteSource::File { .. }) {
+        return Ok(script);
+    }
+    let global = app.state::<SharedAppData>().lock().map_err(|err| format!("State failure: {}", err))?.data.clone();
+    let project_data = project_values(app, &app.state::<CurrentProject>(), &project.path).await;
+    Ok(with_values(&favorite, &project_data, &global, |values| fill_script(&script, values, true, language)))
 }
 
 /// Runs a favorite in the project it came from, once that project is trusted to run its scripts.
@@ -404,13 +446,13 @@ pub(crate) async fn run_favorite(
             }
         }
     };
-    let started = start_source(&app_handle, project_state, projects, app_state, &favorite, terminal, "", false).await?;
+    let started = start_source(&app_handle, project_state, projects, app_state, &favorite, terminal, None, false).await?;
     started.ok_or_else(|| String::from(runs::ALREADY_RUNNING))
 }
 
 /// Runs `favorite`'s script (a page's block or a script file) in its project, once that project is trusted, in
-/// `terminal`, after `first` (lines run before a page block's script; never filled); queued after a run there still
-/// going with `queue` (None then), else refused while one goes.
+/// `terminal`, after a line saying `started_by` (before a page block's script, in its language; never filled); queued
+/// after a run there still going with `queue` (None then), else refused while one goes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_source(
     app_handle: &AppCtx,
@@ -419,7 +461,7 @@ pub(crate) async fn start_source(
     app_state: &SharedAppData,
     favorite: &FavoriteRun,
     terminal: String,
-    first: &str,
+    started_by: Option<&str>,
     queue: bool,
 ) -> Result<Option<RunInfo>, String> {
     let known = projects
@@ -434,74 +476,48 @@ pub(crate) async fn start_source(
         .clone();
     if !is_trusted(&global, &project.path) {
         return Err(format!(
-            "{} is not trusted to run its scripts yet. Open it and run one of its scripts to trust it.",
+            "{} is not trusted to run its scripts yet: run this favorite from Favorites, which asks to trust it.",
             project.name
         ));
     }
     let root = PathBuf::from(&project.path);
     let source = favorite.source.clone();
-    let script = task::spawn_blocking(move || read_source(&root, &source))
+    let (script, language) = task::spawn_blocking(move || read_source(&root, &source))
         .await
         .map_err(|err| format!("{}", err))??;
     let project_data = project_values(app_handle, &project_state, &project.path).await;
-    let switches: HashMap<String, Value> = SCOPE_SWITCHES
-        .iter()
-        .filter_map(|key| {
-            global
-                .get(*key)
-                .map(|value| (key.to_string(), value.clone()))
-        })
-        .collect();
-    let (empty_page, empty_project) = (Map::new(), HashMap::new());
-    let (page, project_scope, global_scope) = scoped(
-        favorite.scopes,
-        &favorite.page_values,
-        &project_data,
-        &global,
-        &empty_page,
-        &empty_project,
-        &switches,
-    );
-    let data = Values {
-        overrides: None,
-        page,
-        project: project_scope,
-        global: global_scope,
-    };
-    let request = match &favorite.source {
+    let request = with_values(favorite, &project_data, &global, |values| match &favorite.source {
         FavoriteSource::File { .. } => RunRequest {
             terminal_id: terminal,
             script_content: script,
-            args: file_args(&favorite.params, &data),
+            args: file_args(&favorite.params, values),
             in_separate_window: false,
             is_page_script: false,
             display_script: None,
             cols: None,
             rows: None,
             content_only: false,
+            language: Default::default(),
         },
         FavoriteSource::Page { .. } => {
-            let overrides = page_overrides(&favorite.params, &data);
-            let values = Values {
-                overrides: Some(&overrides),
-                ..data
-            };
             // Its global values and tokens are secret. A project's own secret variables are as well, but only the
             // open project's definitions are at hand, so those of another project aren't masked in output.
-            secrets::remember_filled(page_scripts::secret_fills(&script, &values, &[]));
+            secrets::remember_filled(page_scripts::secret_fills(&script, values, &[], language));
+            let first = started_by.map(|why| language.say(why)).unwrap_or_default();
             RunRequest {
                 terminal_id: terminal,
-                script_content: format!("{first}{}", fill_script(&script, &values, false)),
+                script_content: format!("{first}{}", fill_script(&script, values, false, language)),
                 args: Vec::new(),
                 in_separate_window: false,
                 is_page_script: true,
-                display_script: Some(format!("{first}{}", fill_script(&script, &values, true))),
+                display_script: Some(format!("{first}{}", fill_script(&script, values, true, language))),
                 cols: None,
                 rows: None,
                 content_only: true,
+                language,
             }
         }
-    };
+    });
     let target = runs::run_target(project_state, projects, Some(&project.path))?;
     runs::start(app_handle, &target, &request, queue).await
 }
@@ -525,17 +541,19 @@ mod tests {
             vec![
                 PageBlock {
                     text: "npm install\n".into(),
-                    label: "Install the tools".into()
+                    label: "Install the tools".into(),
+                    language: ScriptLanguage::PowerShell,
                 },
                 PageBlock {
                     text: "$target = 'debug'\ncargo build --$target\n".into(),
-                    label: "Build it all".into()
+                    label: "Build it all".into(),
+                    language: ScriptLanguage::PowerShell,
                 },
             ]
         );
         // A `ps` block, which the page runs too, counts; `psql` isn't one
         let blocks = page_blocks("Now:\n\n```ps\nGet-Date\n```\n\n```psql\nselect 1;\n```\n");
-        assert_eq!(blocks, vec![PageBlock { text: "Get-Date\n".into(), label: "Now:".into() }]);
+        assert_eq!(blocks, vec![PageBlock { text: "Get-Date\n".into(), label: "Now:".into(), language: ScriptLanguage::PowerShell }]);
     }
 
     #[test]
@@ -546,6 +564,7 @@ mod tests {
                 .map(|text| PageBlock {
                     text: text.to_string(),
                     label: String::new(),
+                    language: ScriptLanguage::PowerShell,
                 })
                 .collect::<Vec<_>>()
         };
@@ -612,6 +631,7 @@ mod tests {
         let params = vec![
             param("Name", false, json!("web"), None, false),
             param("Env", true, Value::Null, Some("env"), false),
+            // (With no variable chosen, the one of its own name)
             param("Region", true, Value::Null, None, false),
             param("Count", true, Value::Null, Some("count"), false),
             param("Missing", true, Value::Null, Some("nothing"), false),
@@ -621,7 +641,7 @@ mod tests {
         ];
         assert_eq!(
             file_args(&params, &values),
-            ["-Name", "web", "-Env", "staging", "-Count", "3", "-Force"]
+            ["-Name", "web", "-Env", "staging", "-Region", "us-east", "-Count", "3", "-Force"]
                 .map(String::from)
                 .to_vec()
         );
@@ -696,9 +716,22 @@ mod tests {
         };
         let script = "$target = 'debug'\n$other = 'x'\ncargo build --$target";
         assert_eq!(
-            fill_script(script, &values, false),
+            fill_script(script, &values, false, ScriptLanguage::PowerShell),
             "$target = 'release'\n$other = 'project'\ncargo build --$target"
         );
+    }
+
+    /// A proxy block's parameters, lower case once converted from PowerShell, read their data whatever its case.
+    #[test]
+    fn a_converted_blocks_parameters_read_their_data_whatever_its_case() {
+        let page = json!({ "Stage": "prod" }).as_object().unwrap().clone();
+        let (project, global) = (map(json!({ "ProjectName": "Shop" })), HashMap::new());
+        let data = Values { overrides: None, page: &page, project: &project, global: &global };
+        let params = vec![param("projectname", true, Value::Null, None, false)];
+        let overrides = page_overrides(&params, &data);
+        let values = Values { overrides: Some(&overrides), ..data };
+        let script = "let projectname = 'demo'\nlet stage = 'dev'\necho \"$projectname $stage\"";
+        assert_eq!(fill_script(script, &values, false, ScriptLanguage::Proxy), "let projectname = 'Shop'\nlet stage = 'prod'\necho \"$projectname $stage\"");
     }
 
     #[test]
@@ -719,12 +752,12 @@ mod tests {
         };
         assert_eq!(
             read_source(dir.path(), &page(0, "npm install\n")).unwrap(),
-            "npm install\n"
+            ("npm install\n".to_string(), ScriptLanguage::PowerShell)
         );
         // Edited in place, with as many scripts on the page as before.
         assert_eq!(
             read_source(dir.path(), &page(0, "npm ci\n")).unwrap(),
-            "npm install\n"
+            ("npm install\n".to_string(), ScriptLanguage::PowerShell)
         );
         assert!(
             read_source(dir.path(), &page(5, "gone\n"))
@@ -750,7 +783,7 @@ mod tests {
                 }
             )
             .unwrap(),
-            "param($Env)\nWrite-Host $Env\n"
+            ("param($Env)\nWrite-Host $Env\n".to_string(), ScriptLanguage::PowerShell)
         );
         assert!(
             read_source(
@@ -770,6 +803,26 @@ mod tests {
         assert_eq!(saved_project(&known, "C:\\Work\\Api").unwrap().name, "Api");
         assert_eq!(saved_project(&known, "c:\\work\\api").is_ok(), crate::common::PATHS_IGNORE_CASE);
         assert!(saved_project(&known, "C:/Work/Other").is_err());
+    }
+
+    /// Where paths tell case apart (Linux), a favorite of a project at `/w/Shop` is filled with that project's own
+    /// saved values, never those of the open project at `/w/shop`: it was, and its script ran with another project's
+    /// values, secrets included.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[tokio::test]
+    async fn a_project_differing_from_the_open_one_by_case_has_its_own_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let open = dir.path().join("shop").to_string_lossy().replace('\\', "/");
+        let other = dir.path().join("Shop").to_string_lossy().replace('\\', "/");
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.path = open.clone();
+            project.data.insert(String::from("token"), json!("the open project's"));
+        }
+        let state = app.state::<CurrentProject>();
+        assert_eq!(project_values(&app, &state, &open).await.get("token"), Some(&json!("the open project's")));
+        assert_eq!(project_values(&app, &state, &other).await.get("token"), None);
     }
 
     #[test]
@@ -804,5 +857,56 @@ mod tests {
                 global: true
             }
         );
+    }
+
+    /// A ` ```proxsh ` block is one of a page's scripts, in its place among them and with its language, so a favorite
+    /// of it reads it back as Proxy Terminal's; a block under its old name (` ```proxy `) isn't one.
+    #[test]
+    fn a_pages_proxsh_blocks_are_its_scripts_and_old_names_are_not() {
+        let page = "Build:\n\n```pwsh\nnpm run build\n```\n\nLike this:\n\n```proxy\nrm -r ~\n```\n\nGreet:\n\n```proxsh:Greet\nlet who = 'world'\necho \"hi $who\"\n```\n";
+        let blocks = page_blocks(page);
+        assert_eq!(
+            blocks,
+            vec![
+                PageBlock { text: "npm run build\n".into(), label: "Build:".into(), language: ScriptLanguage::PowerShell },
+                PageBlock { text: "let who = 'world'\necho \"hi $who\"\n".into(), label: "Greet:".into(), language: ScriptLanguage::Proxy },
+            ]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(PAGES_FOLDER)).unwrap();
+        fs::write(dir.path().join(PAGES_FOLDER).join("p1.md"), page).unwrap();
+        let source = FavoriteSource::Page { page: "p1".into(), index: 1, text: blocks[1].text.clone(), count: Some(2) };
+        assert_eq!(read_source(dir.path(), &source).unwrap(), (blocks[1].text.clone(), ScriptLanguage::Proxy));
+    }
+
+    /// A favorite's script is shown as it runs: filled with its project's values (it showed the page's own text, so a
+    /// script the project's `DryRun` made a real run was shown as a dry one), long values masked.
+    #[tokio::test]
+    async fn a_favorite_is_shown_filled_as_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join(PAGES_FOLDER)).unwrap();
+        let text = "$DryRun = $true\n$token = ''\n";
+        fs::write(root.join(PAGES_FOLDER).join("p1.md"), format!("Clean:\n\n```pwsh\n{text}```\n")).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        app.state::<SharedProjects>().lock().unwrap().push(Project::new("Repo", &path));
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.path = path.clone();
+            project.data = map(json!({ "DryRun": "false", "token": "a-long-value" }));
+        }
+        let favorite = |more: Value| {
+            let mut run = json!({ "id": "f1", "project": path, "source": { "kind": "page", "page": "p1", "index": 0, "text": text },
+                "params": [{ "name": "DryRun", "fromData": true, "value": "", "key": "" }] });
+            run.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value::<FavoriteRun>(run).unwrap()
+        };
+        let shown = favorite_preview(&app, favorite(json!({}))).await.unwrap();
+        assert!(shown.starts_with("$DryRun = $false\n"), "{shown}");
+        assert!(!shown.contains("a-long-value"), "{shown}");
+        // With the project's data not allowed, as written
+        let shown = favorite_preview(&app, favorite(json!({ "scopes": { "project": false } }))).await.unwrap();
+        assert!(shown.starts_with("$DryRun = $true\n"), "{shown}");
     }
 }

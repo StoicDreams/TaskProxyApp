@@ -224,13 +224,15 @@ pub fn services_list(app: &AppCtx) -> Result<Services, String> {
 
 /// A project's services: those its file lists, then its Docker Compose file's (unless it says `"compose": false`).
 fn read(root: &Path) -> Result<Services, String> {
-    let mut list: Services = match std::fs::read_to_string(root.join(SERVICES_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{SERVICES_FILE} can't be read: {err}"))?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Services::default(),
-        Err(err) => return Err(format!("{SERVICES_FILE} can't be read: {err}")),
-    };
+    read_based(root).map(|(services, _)| services)
+}
+
+/// `read`, with the hash of the project's services file as read (its Compose file's aren't saved here), which a save
+/// is sent with.
+fn read_based(root: &Path) -> Result<(Services, String), String> {
+    let (mut list, hash): (Services, String) = super::whole_files::read_json(root, SERVICES_FILE)?;
     if list.compose != Some(false)
-        && let Some(text) = COMPOSE_FILES.iter().find_map(|f| std::fs::read_to_string(root.join(f)).ok())
+        && let Some(text) = COMPOSE_FILES.iter().find_map(|f| crate::common::read_project_text(root, f).ok())
     {
         for s in compose_services(&text) {
             if !list.services.iter().any(|l| l.id == s.id) {
@@ -238,12 +240,12 @@ fn read(root: &Path) -> Result<Services, String> {
             }
         }
     }
-    Ok(list)
+    Ok((list, hash))
 }
 
 /// Saves the open project's services: each named, with an id of its own and what it runs, after services there are,
-/// none waiting on itself round a circle.
-pub fn services_save(app: &AppCtx, mut services: Services) -> Result<(), String> {
+/// none waiting on itself round a circle, unless the file changed since `base` was read (`whole_files`). The new hash.
+pub fn services_save(app: &AppCtx, mut services: Services, base: &super::whole_files::Base) -> Result<String, String> {
     // (The Compose file's are its, never written here; those listed may be after them)
     services.services.retain(|s| !s.from_compose);
     let ids: Vec<&str> = services.services.iter().map(|s| s.id.as_str()).collect();
@@ -261,9 +263,7 @@ pub fn services_save(app: &AppCtx, mut services: Services) -> Result<(), String>
     if let Some(circle) = services.services.iter().find(|s| waits_on_itself(&services, &s.id)) {
         return Err(format!("{} waits for itself, through the services it's after.", circle.name));
     }
-    let root = super::logs::root(app)?;
-    let text = serde_json::to_string_pretty(&services).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_in_project(&root, &root.join(SERVICES_FILE), text.as_bytes()).map_err(|err| format!("{SERVICES_FILE} can't be saved: {err}"))
+    super::whole_files::save_json(&super::logs::root(app)?, SERVICES_FILE, &services, base)
 }
 
 /// Whether service `id` is after itself, through those it's after.
@@ -309,9 +309,10 @@ fn set(app: &AppCtx, key: &(String, String), generation: u64, state_now: &'stati
     }
 }
 
-/// The open project's services with their states: `{services, states: {id: {state, note, terminal}}}`.
+/// The open project's services with their states: `{services, states: {id: {state, note, terminal}}, hash}` (`hash`:
+/// the services file's as read, which a save is sent with).
 pub fn services_status(app: &AppCtx) -> Result<Value, String> {
-    let list = services_list(app)?;
+    let (list, hash) = read_based(&super::logs::root(app)?)?;
     let root = super::logs::root(app)?.to_string_lossy().to_string();
     let all = state(app).0.lock().map_err(|e| e.to_string())?;
     let states: serde_json::Map<String, Value> = list
@@ -323,7 +324,7 @@ pub fn services_status(app: &AppCtx) -> Result<Value, String> {
             (s.id.clone(), json!({ "state": state_now, "note": live.map(|l| l.note.clone()).unwrap_or_default(), "terminal": terminal_of(s) }))
         })
         .collect();
-    Ok(json!({ "services": list.services, "states": states }))
+    Ok(json!({ "services": list.services, "states": states, "hash": hash }))
 }
 
 /// What holds `port` on this computer, when something does: a process's name and id, or that it's taken.
@@ -453,6 +454,7 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
             cols: None,
             rows: None,
             content_only: true,
+            language: Default::default(),
         };
         // Stopped while the port was looked up: a stop then found no run to end, so nothing starts now (2026-12-09:
         // it started anyway, a process left running that no one wanted)
@@ -587,7 +589,7 @@ pub fn guide_context(root: &Path, files: &[String], secrets: &[String]) -> Strin
     }
     let scripts = super::ai_guide::scripts_in(files);
     text.push_str(&format!("### The project's PowerShell scripts\n\n{}\n\n", if scripts.is_empty() { String::from("None.") } else { scripts.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n") }));
-    let listed = listed_in_file(root).map(|l| l.services).unwrap_or_default();
+    let listed = listed_in_file(root).map(|(l, _)| l.services).unwrap_or_default();
     let listed: Vec<String> = listed.iter().map(|s| format!("- {} ({}): {}", s.name, s.id, s.run)).collect();
     text.push_str(&format!("### The services listed now in {SERVICES_FILE}\n\n{}\n", if listed.is_empty() { String::from("None.") } else { listed.join("\n") }));
     cut(&text, super::ai_guide::MOST_CONTEXT)
@@ -661,12 +663,8 @@ pub fn guide_answer(answer: &str, scripts: &[String], known: &[String]) -> Optio
 }
 
 /// The services the project's file lists (never the compose file's).
-fn listed_in_file(root: &Path) -> Result<Services, String> {
-    match std::fs::read_to_string(root.join(SERVICES_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{SERVICES_FILE} can't be read: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Services::default()),
-        Err(err) => Err(format!("{SERVICES_FILE} can't be read: {err}")),
-    }
+fn listed_in_file(root: &Path) -> Result<(Services, String), String> {
+    super::whole_files::read_json(root, SERVICES_FILE)
 }
 
 /// The AI Guide's Suggest the Project's Services: the project's signs of what it runs (secrets masked) sent to AI, and
@@ -674,7 +672,7 @@ fn listed_in_file(root: &Path) -> Result<Services, String> {
 /// the window saves what's chosen with `project_services_save`.
 pub async fn services_guide(app: AppCtx) -> Result<super::ai_guide::Proposal, String> {
     let root = super::ai_guide::ready(&app)?;
-    let current = listed_in_file(&root)?;
+    let (current, hash) = listed_in_file(&root)?;
     let secrets = super::secrets::known_values_now(&app);
     let gather_root = root.clone();
     let (context, scripts, compose) = crate::app::spawn_blocking(move || {
@@ -691,7 +689,8 @@ pub async fn services_guide(app: AppCtx) -> Result<super::ai_guide::Proposal, St
     Ok(super::ai_guide::compare(whole, "services", suggested, super::ai_guide::same_named, |s| {
         let port = s["port"].as_u64().map(|p| format!(", port {p}")).unwrap_or_default();
         format!("Runs {}{port}", s["run"].as_str().unwrap_or_default())
-    }))
+    })
+    .based(hash))
 }
 
 #[cfg(test)]
@@ -718,6 +717,23 @@ mod tests {
         let api = compose_services(text).into_iter().find(|s| s.id == "compose-api").unwrap();
         assert_eq!(api.after, vec!["compose-db", "compose-cache"]);
         assert_eq!(api.port, Some(8080), "the keys after it are read as ever");
+    }
+
+    /// A Compose file that's a link out of the project isn't read: a repository can bring one to anywhere, and what's
+    /// read is shown and sent to AI (2026-12-10: it was read wherever it led).
+    #[cfg(unix)]
+    #[test]
+    fn a_compose_file_linked_out_of_the_project_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, outside) = (dir.path().join("repo"), dir.path().join("outside.yaml"));
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(&outside, "services:\n  secret:\n    image: x\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("compose.yaml")).unwrap();
+        assert!(read(&root).unwrap().services.is_empty());
+        // (The common reader refuses it too, and reads the project's own)
+        assert!(crate::common::read_project_text(&root, "compose.yaml").is_err());
+        std::fs::write(root.join("docker-compose.yml"), "services:\n  db:\n    image: postgres\n").unwrap();
+        assert_eq!(read(&root).unwrap().services.len(), 1);
     }
 
     #[test]
@@ -780,12 +796,12 @@ mod tests {
     async fn bad_services_are_refused_and_good_ones_saved() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _, root) = project(dir.path()).await;
-        let bad = |services: Vec<Service>| services_save(&app, Services { services, ..Default::default() }).unwrap_err();
+        let bad = |services: Vec<Service>| services_save(&app, Services { services, ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap_err();
         assert!(bad(vec![service("a", &["nope"])]).contains("isn't one of the services"));
         assert!(bad(vec![service("a", &["b"]), service("b", &["a"])]).contains("waits for itself"));
         assert!(bad(vec![service("a", &[]), service("a", &[])]).contains("id of its own"));
         let good = Services { services: vec![service("db", &[]), service("api", &["db"])], ..Default::default() };
-        services_save(&app, good.clone()).unwrap();
+        services_save(&app, good.clone(), &crate::services::whole_files::Base::unchecked()).unwrap();
         assert_eq!(services_list(&app).unwrap(), good);
         assert!(std::fs::read_to_string(Path::new(&root).join(SERVICES_FILE)).unwrap().contains("\"after\""));
     }
@@ -804,7 +820,7 @@ mod tests {
         let db_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = db_port.local_addr().unwrap().port();
         let db = Service { health: Health { port: Some(port), ..Default::default() }, ..service("db", &[]) };
-        services_save(&app, Services { services: vec![db, service("api", &["db"])], ..Default::default() }).unwrap();
+        services_save(&app, Services { services: vec![db, service("api", &["db"])], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         assert!(services_start(app.clone(), None).await.unwrap_err().starts_with("Trust "));
         app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([root]));
         services_start(app.clone(), None).await.unwrap();
@@ -830,7 +846,7 @@ mod tests {
             0
         });
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        services_save(&app, Services { services: vec![Service { port: Some(free), ..service("api", &[]) }], ..Default::default() }).unwrap();
+        services_save(&app, Services { services: vec![Service { port: Some(free), ..service("api", &[]) }], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         let (looking, looked) = std::sync::mpsc::channel::<()>();
         let (go_on, stopped) = std::sync::mpsc::channel::<()>();
         *state(&app).1.lock().unwrap() = Some(Box::new(move || {
@@ -852,7 +868,7 @@ mod tests {
     async fn a_replaced_watcher_never_writes_over_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _, root) = project(dir.path()).await;
-        services_save(&app, Services { services: vec![service("api", &[])], ..Default::default() }).unwrap();
+        services_save(&app, Services { services: vec![service("api", &[])], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         let key = (root.clone(), String::from("api"));
         state(&app).0.lock().unwrap().entry(key.clone()).or_default().generation = 1;
         services_stop(app.clone(), None, None).await.unwrap();
@@ -880,7 +896,7 @@ mod tests {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = Service { port: Some(held.local_addr().unwrap().port()), ..service("web", &[]) };
         let worker = Service { restart: true, ..service("worker", &[]) };
-        services_save(&app, Services { services: vec![taken, worker], ..Default::default() }).unwrap();
+        services_save(&app, Services { services: vec![taken, worker], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
         services_start(app.clone(), Some(vec![String::from("web")])).await.unwrap();
         let status = || services_status(&app).unwrap();
         until("the port said", || status()["states"]["web"]["note"].as_str().unwrap_or_default().starts_with("Port ")).await;

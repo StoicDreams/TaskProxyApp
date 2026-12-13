@@ -51,7 +51,7 @@ pub const TOOLS: [(&str, bool, &str); 13] = [
     ("draft_commit", false, r#"{"message": "the whole message"} puts a commit message in the Git Controller for the user to read and commit"#),
     ("write_file", true, r#"{"path": "a file of the project", "text": "its whole new text"} writes it"#),
     ("run_script", true, r#"{"path": "a .ps1 of the project"} runs it in Terminals and gives its end and output"#),
-    ("run_page_script", true, r#"{"page": "a page's title", "script": "its title, or its number on the page from 1", "values": {"NAME": "value"}} runs a page's PowerShell block filled with its values, as its Run button does, and gives its end and output"#),
+    ("run_page_script", true, r#"{"page": "a page's title", "script": "its title, or its number on the page from 1", "values": {"NAME": "value"}} runs a page's script block (PowerShell or Proxy Terminal) filled with its values, as its Run button does, and gives its end and output"#),
     ("comment_ticket", true, r#"{"plugin": "the plugin list_tickets named", "key": "the ticket's key", "text": "markdown"} adds a comment to the ticket"#),
     ("remember", false, r#"{"text": "a fact worth keeping"} keeps it in the project's memory, which every agent and job here can recall"#),
     ("recall", false, r#"{"search": "words"} finds what was remembered in this project by meaning (by words until the model is ready), best first"#),
@@ -332,8 +332,9 @@ pub fn agent_id_of(name: &str) -> String {
 
 /// Saves an agent in the open project (`.taskproxy/agents/<id>.json`; a new one's id made from its name, never over
 /// another's), checked first: its name and instructions, tools Task Proxy has, a coding agent it runs, and moments a
-/// trigger takes. Its id.
-pub fn agents_save(app: &AppCtx, agent: Agent, id: Option<String>) -> Result<String, String> {
+/// trigger takes. One there already (`id`) is written only when its file is still as `base` read it (`whole_files`).
+/// Its id and its file's new hash: `{id, hash}`.
+pub fn agents_save(app: &AppCtx, agent: Agent, id: Option<String>, base: &super::whole_files::Base) -> Result<Value, String> {
     let root = super::logs::root(app)?;
     if agent.name.trim().is_empty() || agent.instructions.trim().is_empty() {
         return Err(String::from("An agent needs a name and its instructions."));
@@ -350,8 +351,8 @@ pub fn agents_save(app: &AppCtx, agent: Agent, id: Option<String>) -> Result<Str
         super::triggers::check(t)?;
     }
     let dir = root.join(AGENTS_DIR);
-    let id = match id.filter(|i| !i.is_empty()) {
-        Some(id) if id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => id,
+    let (id, base) = match id.filter(|i| !i.is_empty()) {
+        Some(id) if id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => (id, base.clone()),
         Some(_) => return Err(String::from("That isn't one of the project's agents.")),
         None => {
             let base = agent_id_of(&agent.name);
@@ -361,7 +362,8 @@ pub fn agents_save(app: &AppCtx, agent: Agent, id: Option<String>) -> Result<Str
                 id = format!("{base}-{n}");
                 n += 1;
             }
-            id
+            // (A new one's file isn't there: one made meanwhile under its name is never written over)
+            (id, super::whole_files::Base::new(super::whole_files::NO_FILE, false))
         }
     };
     let mut value = serde_json::to_value(&agent).map_err(|e| e.to_string())?;
@@ -371,8 +373,8 @@ pub fn agents_save(app: &AppCtx, agent: Agent, id: Option<String>) -> Result<Str
     let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())? + "\n";
     // (The agents' folder may be a link a repository brought, leading out of the project)
     crate::common::ensure_inside_root(&root, &dir.join(format!("{id}.json"))).map_err(|_| String::from(OUTSIDE))?;
-    crate::common::write_atomic(&dir.join(format!("{id}.json")), text.as_bytes()).map_err(|e| format!("The agent couldn't be saved: {e}"))?;
-    Ok(id)
+    let hash = super::whole_files::save_bytes(&root, &format!("{AGENTS_DIR}/{id}.json"), text.as_bytes(), &base)?;
+    Ok(json!({ "id": id, "hash": hash }))
 }
 
 /// Said when the agents' folder, or an agent's file, leads out of the project.
@@ -452,14 +454,24 @@ async fn coding_job(app: &AppCtx, root: &Path, agent: &Agent, id: &str, why: &st
         crate::app::spawn_blocking(move || -> Result<(), String> {
             let repo = git2::Repository::open(&root).map_err(|_| String::from("A coding agent works in a git repository: the project's folder isn't one."))?;
             let head = repo.head().and_then(|h| h.peel_to_commit()).map_err(|_| String::from("The repository has no commit to start from."))?;
-            let made = repo.branch(&branch, &head, false).map_err(|e| e.to_string())?;
-            if let Some(parent) = worktree.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let mut made = repo.branch(&branch, &head, false).map_err(|e| e.to_string())?;
+            let added = {
+                let add = || -> Result<(), String> {
+                    if let Some(parent) = worktree.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let mut options = git2::WorktreeAddOptions::new();
+                    options.reference(Some(made.get()));
+                    repo.worktree(&name, &worktree, Some(&options)).map_err(|e| e.to_string())?;
+                    Ok(())
+                };
+                add()
+            };
+            // (No worktree to work in: the branch made for it isn't left in the project's repository)
+            if added.is_err() {
+                let _ = made.delete();
             }
-            let mut options = git2::WorktreeAddOptions::new();
-            options.reference(Some(made.get()));
-            repo.worktree(&name, &worktree, Some(&options)).map_err(|e| e.to_string())?;
-            Ok(())
+            added
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -467,7 +479,7 @@ async fn coding_job(app: &AppCtx, root: &Path, agent: &Agent, id: &str, why: &st
     update(app, id, |job| job.steps.push(JobStep { kind: String::from("tool"), text: format!("{} works on the branch {branch}.", agent.name) }));
     let task = if why.is_empty() { agent.instructions.clone() } else { format!("{}\n\nThis job was started by {why}.", agent.instructions) };
     let terminal = format!("Agent: {}", agent.name.trim());
-    let request = super::runs::RunRequest { terminal_id: terminal.clone(), script_content: coding_script(&worktree, &task, command), args: Vec::new(), in_separate_window: false, is_page_script: true, display_script: None, cols: None, rows: None, content_only: true };
+    let request = super::runs::RunRequest { terminal_id: terminal.clone(), script_content: coding_script(&worktree, &task, command), args: Vec::new(), in_separate_window: false, is_page_script: true, display_script: None, cols: None, rows: None, content_only: true, language: Default::default() };
     // Only the run is timed, and on running out of time it's stopped and waited for, then what it changed is committed
     // and the worktree let go as for any end (2026-12-09: the whole job was timed, so running out dropped it mid run,
     // leaving its worktree, its registration and the coding agent itself running in Terminals).
@@ -630,27 +642,41 @@ fn update(app: &AppCtx, id: &str, change: impl FnOnce(&mut AgentJob)) {
 
 /// The open project's agents, by name.
 pub fn agents_of(root: &Path) -> Vec<Agent> {
-    let mut out: Vec<Agent> = std::fs::read_dir(root.join(AGENTS_DIR))
+    agents_read(root).into_iter().map(|(agent, _)| agent).collect()
+}
+
+/// The open project's agents, by name, each with the hash of its file as read, which a save of it is sent with.
+pub fn agents_read(root: &Path) -> Vec<(Agent, String)> {
+    let mut out: Vec<(Agent, String)> = std::fs::read_dir(root.join(AGENTS_DIR))
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        // (Only the project's own: a repository can bring the folder, or an agent, as a link to anywhere)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json") && crate::common::ensure_inside_root(root, &e.path()).is_ok())
         .filter_map(|e| {
-            let mut agent: Agent = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let (bytes, hash) = super::whole_files::read_bytes(&e.path()).ok()?;
+            let mut agent: Agent = serde_json::from_slice(&bytes?).ok()?;
             agent.id = e.path().file_stem()?.to_string_lossy().to_string();
-            Some(agent)
+            Some((agent, hash))
         })
         .collect();
-    out.sort_by_key(|a| a.name.to_lowercase());
+    out.sort_by_key(|(a, _)| a.name.to_lowercase());
     out
 }
 
-/// The open project's agents and every job: `{agents, jobs}`.
+/// Each agent's file's hash as read, by id.
+fn hashes_of(read: &[(Agent, String)]) -> std::collections::BTreeMap<String, String> {
+    read.iter().map(|(a, hash)| (a.id.clone(), hash.clone())).collect()
+}
+
+/// The open project's agents and every job: `{agents, hashes, jobs...}` (`hashes`: each agent's file's hash as read,
+/// by id, which a save of it is sent with).
 pub fn agents_list(app: &AppCtx) -> Result<Value, String> {
     let root = super::logs::root(app)?;
+    let read = agents_read(&root);
     let list = jobs(app).jobs.lock().map_err(|e| e.to_string())?.clone();
     let on: Vec<String> = crate::shell_view::project_value(app, ON_KEY).and_then(|(_, v)| serde_json::from_value(v).ok()).unwrap_or_default();
-    Ok(json!({ "agents": agents_of(&root), "on": on, "jobs": list, "today": used_today(app), "dayLimit": app.state::<crate::datatypes::SharedAppData>().lock().ok().and_then(|d| d.data.get(DAY_LIMIT_KEY).and_then(Value::as_u64)).unwrap_or(0), "tools": TOOLS.iter().map(|(n, c, about)| json!({ "name": n, "changes": c, "about": about })).collect::<Vec<_>>(), "coders": CODERS.iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect::<Vec<_>>() }))
+    Ok(json!({ "agents": read.iter().map(|(a, _)| a).collect::<Vec<_>>(), "hashes": hashes_of(&read), "on": on, "jobs": list, "today": used_today(app), "dayLimit": app.state::<crate::datatypes::SharedAppData>().lock().ok().and_then(|d| d.data.get(DAY_LIMIT_KEY).and_then(Value::as_u64)).unwrap_or(0), "tools": TOOLS.iter().map(|(n, c, about)| json!({ "name": n, "changes": c, "about": about })).collect::<Vec<_>>(), "coders": CODERS.iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect::<Vec<_>>() }))
 }
 
 /// The instructions a model works by: what it's for, its tools, how to answer, and that what tools return is data.
@@ -848,10 +874,10 @@ async fn use_tool(app: &AppCtx, root: &Path, agent_name: &str, tool: &str, args:
             };
             match found {
                 Err(err) => Err(err),
-                Ok((page, name, script)) => {
+                Ok((page, name, script, language)) => {
                     let values: serde_json::Map<String, Value> = args["values"].as_object().cloned().unwrap_or_default();
                     let terminal = format!("Agent: {page}: {name}");
-                    let request = super::page_scripts::page_script_request(app.state(), app.state(), terminal.clone(), script, Some(values));
+                    let request = super::page_scripts::page_script_request(app.state(), app.state(), terminal.clone(), script, Some(values), language);
                     match (request, super::runs::run_target(app.state(), app.state(), None)) {
                         (Err(err), _) | (_, Err(err)) => Err(err),
                         (Ok(request), Ok(target)) => match super::runs::run_and_wait(app, &target, &request).await {
@@ -876,7 +902,7 @@ async fn use_tool(app: &AppCtx, root: &Path, agent_name: &str, tool: &str, args:
                         Err(err) => Err(err),
                         Ok(target) if super::runs::require_trusted(app, &target).is_err() => Err(format!("Trust {} before its agents run scripts.", target.project_name)),
                         Ok(target) => {
-                            let request = super::runs::RunRequest { terminal_id: path.clone(), script_content: String::new(), args: Vec::new(), in_separate_window: false, is_page_script: false, display_script: None, cols: None, rows: None, content_only: false };
+                            let request = super::runs::RunRequest { terminal_id: path.clone(), script_content: String::new(), args: Vec::new(), in_separate_window: false, is_page_script: false, display_script: None, cols: None, rows: None, content_only: false, language: Default::default() };
                             match super::runs::run_and_wait(app, &target, &request).await {
                                 Ok(run) => {
                                     let out = app.state::<super::runs::Runs>().lock().ok().and_then(|r| r.output(&target.project_id, &path, None, None)).map(|o| o.data).unwrap_or_default();
@@ -1054,10 +1080,21 @@ async fn work(app: &AppCtx, root: &Path, agent: &Agent, id: &str, asker: Asker) 
     Err(format!("It took {steps} steps without finishing."))
 }
 
-/// Answers a job's question: approved or refused.
-pub fn agent_approve(app: &AppCtx, job: String, approved: bool) -> Result<(), String> {
-    let send = jobs(app).answers.lock().map_err(|e| e.to_string())?.remove(&job).ok_or_else(|| String::from("That job isn't waiting for an answer."))?;
-    let _ = send.send(approved);
+/// Answers a job's question, `waiting` (the question as it was shown, which the answer is to): approved or refused.
+/// Refused when the job is asking something else by then, so an answer is never taken for a question it wasn't given
+/// for (2026-12-10: keyed by the job alone, an Approve clicked as the job moved on approved its next tool).
+pub fn agent_approve(app: &AppCtx, job: String, approved: bool, waiting: Option<Value>) -> Result<(), String> {
+    let mut answers = jobs(app).answers.lock().map_err(|e| e.to_string())?;
+    if !answers.contains_key(&job) {
+        return Err(String::from("That job isn't waiting for an answer."));
+    }
+    let asking = jobs(app).jobs.lock().map_err(|e| e.to_string())?.iter().find(|j| j.id == job).and_then(|j| j.waiting.clone());
+    if asking.is_none() || asking != waiting {
+        return Err(String::from("That job is asking something else now."));
+    }
+    if let Some(send) = answers.remove(&job) {
+        let _ = send.send(approved);
+    }
     Ok(())
 }
 
@@ -1197,21 +1234,24 @@ pub async fn agents_guide(app: AppCtx) -> Result<super::ai_guide::Proposal, Stri
     let tickets = crate::plugins::commands::ticket_plugin_names(&app).await;
     let secrets = super::secrets::known_values_now(&app);
     let gather_root = root.clone();
-    let (context, current) = crate::app::spawn_blocking(move || {
+    let (context, read) = crate::app::spawn_blocking(move || {
         let files = super::ai_guide::files_in(&gather_root);
-        (guide_context(&gather_root, &files, &tickets, &secrets), agents_of(&gather_root))
+        (guide_context(&gather_root, &files, &tickets, &secrets), agents_read(&gather_root))
     })
     .await
     .map_err(|err| err.to_string())?;
     let answer = super::ai_guide::write(&app, &guide_request(), &context).await?;
     let suggested = guide_answer(&answer).ok_or_else(|| String::from(super::ai_guide::UNREAD))?;
     // (Listed with their ids, which the agents' files are named by)
+    let bases = hashes_of(&read);
+    let current: Vec<Agent> = read.into_iter().map(|(a, _)| a).collect();
     let listed: Vec<Value> = current.iter().filter_map(|a| { let mut v = serde_json::to_value(a).ok()?; v["id"] = json!(a.id); Some(v) }).collect();
     let same = |now: &Value, wanted: &Value| super::ai_guide::same_named(now, wanted) || now["id"].as_str() == Some(agent_id_of(wanted["name"].as_str().unwrap_or_default()).as_str());
-    Ok(super::ai_guide::compare(json!({ "agents": listed }), "agents", suggested, same, |a| {
+    let proposal = super::ai_guide::compare(json!({ "agents": listed }), "agents", suggested, same, |a| {
         let tools: Vec<&str> = a["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if tools.is_empty() { String::from("No tools: answers from its task alone") } else { format!("Uses {}", tools.join(", ")) }
-    }))
+    });
+    Ok(super::ai_guide::Proposal { bases, ..proposal })
 }
 
 #[cfg(test)]

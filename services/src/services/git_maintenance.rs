@@ -15,7 +15,7 @@
 //! `.git/taskproxy-rewrite.log`, so a branch can be put back (`git branch -f name <commit>`) until it's compacted.
 
 use crate::app::AppCtx;
-use git2::{ObjectType, Oid, Repository, Signature, Sort};
+use git2::{ObjectType, Oid, Repository, Sort};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -80,7 +80,7 @@ pub fn big_files(repo: &Repository) -> Result<Vec<Value>, String> {
 }
 
 /// Refuses while the repository has changes not committed: rewriting would leave them muddled.
-fn require_clean(repo: &Repository) -> Result<(), String> {
+pub(crate) fn require_clean(repo: &Repository) -> Result<(), String> {
     let mut options = git2::StatusOptions::new();
     options.include_untracked(false).include_ignored(false);
     let statuses = repo.statuses(Some(&mut options)).map_err(|e| e.to_string())?;
@@ -93,7 +93,7 @@ fn require_clean(repo: &Repository) -> Result<(), String> {
 /// Notes what each local branch and tag points at in `.git/taskproxy-rewrite.log`, before a rewrite, which is refused
 /// when the note can't be written (2026-12-09: a failed write was dropped, and history was rewritten with no record to
 /// put a branch back from). Added to the end, so an earlier note is never lost to a read that failed.
-fn note_before(repo: &Repository, what: &str) -> Result<(), String> {
+pub(crate) fn note_before(repo: &Repository, what: &str) -> Result<(), String> {
     let mut lines = vec![format!("{} {what}", chrono::Utc::now().to_rfc3339())];
     if let Ok(refs) = repo.references() {
         for r in refs.flatten() {
@@ -155,9 +155,7 @@ pub fn remove_from_history(repo: &Repository, paths: &[String]) -> Result<usize,
             Some(t) => repo.find_tree(t).map_err(|e| e.to_string())?,
             None => tree,
         };
-        let parents: Vec<git2::Commit> = parents.iter().map(|p| repo.find_commit(*p)).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-        let parents: Vec<&git2::Commit> = parents.iter().collect();
-        let new = repo.commit(None, &commit.author(), &commit.committer(), commit.message_raw().unwrap_or_default(), &tree, &parents).map_err(|e| e.to_string())?;
+        let new = recommit(repo, &commit, tree.id(), &parents)?;
         moved.insert(oid, new);
         changed += 1;
     }
@@ -172,27 +170,88 @@ pub fn remove_from_history(repo: &Repository, paths: &[String]) -> Result<usize,
     Ok(changed)
 }
 
+/// `commit` made again with `tree` and `parents`, everything else as it was, byte for byte: its author and committer,
+/// its message whatever its encoding, and its other headers (the `encoding` one among them). Only its signature is
+/// left out, which the change makes untrue. Written as an object, not through `Repository::commit`, which takes its
+/// message as UTF-8: a message in another encoding was rewritten as an empty one.
+pub(crate) fn recommit(repo: &Repository, commit: &git2::Commit, tree: Oid, parents: &[Oid]) -> Result<Oid, String> {
+    let mut raw: Vec<u8> = Vec::new();
+    // (A header's value runs on over the lines after it that start with a space)
+    let mut left_out = false;
+    for line in commit.raw_header_bytes().split(|byte| *byte == b'\n') {
+        if line.first() == Some(&b' ') {
+            if !left_out {
+                raw.extend_from_slice(line);
+                raw.push(b'\n');
+            }
+            continue;
+        }
+        left_out = false;
+        if line.starts_with(b"tree ") {
+            raw.extend_from_slice(format!("tree {tree}\n").as_bytes());
+            for parent in parents {
+                raw.extend_from_slice(format!("parent {parent}\n").as_bytes());
+            }
+        } else if line.starts_with(b"gpgsig") {
+            left_out = true;
+        } else if !line.is_empty() && !line.starts_with(b"parent ") {
+            raw.extend_from_slice(line);
+            raw.push(b'\n');
+        }
+    }
+    raw.push(b'\n');
+    raw.extend_from_slice(commit.message_raw_bytes());
+    repo.odb().and_then(|odb| odb.write(ObjectType::Commit, &raw)).map_err(|e| e.to_string())
+}
+
 /// Points every local branch and tag at the commit its commit became (annotated tags made again, as they were).
-fn move_refs(repo: &Repository, moved: &HashMap<Oid, Oid>) -> Result<(), String> {
+pub(crate) fn move_refs(repo: &Repository, moved: &HashMap<Oid, Oid>) -> Result<(), String> {
     let refs: Vec<(String, Oid)> = repo.references().map_err(|e| e.to_string())?.flatten().filter_map(|r| Some((r.name().ok()?.to_string(), r.target()?))).collect();
     for (name, target) in refs {
         if name.starts_with("refs/heads/") {
             if let Some(new) = moved.get(&target) {
                 repo.reference(&name, *new, true, "Task Proxy: history rewritten").map_err(|e| e.to_string())?;
             }
-        } else if let Some(tag_name) = name.strip_prefix("refs/tags/") {
+        } else if name.starts_with("refs/tags/") {
             if let Some(new) = moved.get(&target) {
                 repo.reference(&name, *new, true, "Task Proxy: history rewritten").map_err(|e| e.to_string())?;
             } else if let Ok(tag) = repo.find_tag(target)
                 && let Some(new) = moved.get(&tag.target_id())
             {
-                let object = repo.find_object(*new, None).map_err(|e| e.to_string())?;
-                let tagger = tag.tagger().unwrap_or_else(|| Signature::now("Task Proxy", "taskproxy@localhost").expect("a signature"));
-                repo.tag(tag_name, &object, &tagger, tag.message().ok().flatten().unwrap_or_default(), true).map_err(|e| e.to_string())?;
+                let retagged = retag(repo, &tag, *new)?;
+                repo.reference(&name, retagged, true, "Task Proxy: history rewritten").map_err(|e| e.to_string())?;
             }
         }
     }
     Ok(())
+}
+
+/// Annotated tag `tag` made again pointing at commit `target`, everything else as it was, byte for byte: its name,
+/// tagger and message whatever its encoding. Only a signature at its message's end is left out, which the change makes
+/// untrue. Written as an object, not through `Repository::tag`, which takes its message as UTF-8: a message in another
+/// encoding was made again as an empty one.
+fn retag(repo: &Repository, tag: &git2::Tag, target: Oid) -> Result<Oid, String> {
+    let mut raw: Vec<u8> = format!("object {target}\ntype commit\ntag ").into_bytes();
+    raw.extend_from_slice(tag.name_bytes());
+    raw.push(b'\n');
+    if let Some(tagger) = tag.tagger() {
+        let when = tagger.when();
+        let offset = when.offset_minutes().unsigned_abs();
+        raw.extend_from_slice(b"tagger ");
+        raw.extend_from_slice(tagger.name_bytes());
+        raw.extend_from_slice(b" <");
+        raw.extend_from_slice(tagger.email_bytes());
+        raw.extend_from_slice(format!("> {} {}{:02}{:02}\n", when.seconds(), when.sign(), offset / 60, offset % 60).as_bytes());
+    }
+    raw.push(b'\n');
+    let mut message = tag.message_bytes().unwrap_or_default();
+    for mark in [&b"-----BEGIN PGP SIGNATURE-----"[..], b"-----BEGIN SSH SIGNATURE-----", b"-----BEGIN SIGNED MESSAGE-----"] {
+        if let Some(at) = message.windows(mark.len()).position(|w| w == mark).filter(|at| *at == 0 || message[at - 1] == b'\n') {
+            message = &message[..at];
+        }
+    }
+    raw.extend_from_slice(message);
+    repo.odb().and_then(|odb| odb.write(ObjectType::Tag, &raw)).map_err(|e| e.to_string())
 }
 
 /// Makes the branch checked out one commit holding its files now, `message` its message (the latest commit's author).
@@ -255,6 +314,12 @@ impl Drop for Working {
     }
 }
 
+/// Holds the repository at `path` for one maintenance action (a rewrite from elsewhere, such as the Secrets tab's),
+/// refused while another runs in it; let go when dropped.
+pub(crate) fn hold(path: &Path) -> Result<impl Send + 'static, String> {
+    Working::take(path)
+}
+
 fn repo_path(app: &AppCtx, repo: &str) -> Result<std::path::PathBuf, String> {
     crate::services::git_controller::repo_path_of(app, repo)
 }
@@ -292,13 +357,14 @@ pub(crate) async fn git_compact(app: AppCtx, repo: String) -> Result<String, Str
     let path = repo_path(&app, &repo)?;
     let held = Working::take(&path)?;
     let os = crate::os::of(&app);
+    let vars = super::project_env::for_open_project(&app);
     let (before, after) = tokio::task::spawn_blocking(move || -> Result<(u64, u64), String> {
         let _held = held;
         let git_dir = Repository::open(&path).map_err(|e| e.to_string())?.path().to_path_buf();
         let before = folder_size(&git_dir);
         let dir = path;
         for args in [vec!["reflog", "expire", "--expire=now", "--all"], vec!["gc", "--prune=now", "--quiet"]] {
-            let spec = crate::os::Spec::new("git").args(args.iter().map(|a| a.to_string())).cwd(&dir).start_env(crate::os::StartEnv::User);
+            let spec = crate::os::Spec::new("git").args(args.iter().map(|a| a.to_string())).cwd(&dir).start_env(crate::os::StartEnv::User).project_vars(&vars);
             let out = os.run(&spec, Some(std::time::Duration::from_secs(30 * 60))).map_err(|err| format!("git couldn't be started ({err}): compacting needs git installed."))?;
             if !out.success() {
                 return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
@@ -341,6 +407,7 @@ pub(crate) async fn git_force_push(app: AppCtx, repo: String) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git2::Signature;
 
     #[test]
     fn a_second_maintenance_action_in_one_repository_is_refused_until_the_first_ends() {
@@ -418,6 +485,48 @@ mod tests {
         let tag = repo.find_reference("refs/tags/v2.0.0").unwrap().peel_to_tag().unwrap();
         assert_eq!(tag.target_id(), repo.head().unwrap().target().unwrap());
         assert!(std::fs::read_to_string(dir.path().join(".git/taskproxy-rewrite.log")).unwrap().contains("refs/heads/"), "what it was is noted");
+    }
+
+    /// A commit rewritten keeps its message byte for byte, whatever its encoding, and its encoding header; only its
+    /// signature goes (a message that isn't UTF-8 was rewritten as an empty one).
+    #[test]
+    fn a_rewritten_commit_keeps_a_message_that_isnt_utf8_and_its_encoding() {
+        let (_dir, repo) = repo();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let mut raw = format!("tree {}\nparent {}\nauthor Pat <pat@example.com> 2000 +0000\ncommitter Pat <pat@example.com> 2000 +0000\nencoding ISO-8859-1\ngpgsig -----BEGIN-----\n line two\n -----END-----\n\n", head.tree_id(), head.id()).into_bytes();
+        raw.extend_from_slice(b"Caf\xE9 opened\n");
+        let latin = repo.odb().unwrap().write(ObjectType::Commit, &raw).unwrap();
+        let branch = repo.head().unwrap().name().unwrap().to_string();
+        repo.reference(&branch, latin, true, "test").unwrap();
+        assert_eq!(remove_from_history(&repo, &[String::from("assets/video.bin")]).unwrap(), 4);
+        let now = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_ne!(now.id(), latin);
+        assert_eq!(now.message_raw_bytes(), b"Caf\xE9 opened\n");
+        assert_eq!(now.message_encoding().ok().flatten(), Some("ISO-8859-1"));
+        assert_eq!(now.author().name_bytes(), b"Pat");
+        assert_eq!(now.time().seconds(), 2000);
+        assert!(!String::from_utf8_lossy(now.raw_header_bytes()).contains("gpgsig"), "the signature it no longer matches is left out");
+        assert_eq!(now.parent_count(), 1);
+        assert_eq!(now.parent(0).unwrap().message().ok(), Some("Drop the video"));
+    }
+
+    /// An annotated tag moved with its commit keeps its message byte for byte, whatever its encoding, and its tagger;
+    /// only the signature at its end goes (a message that isn't UTF-8 was made again as an empty one).
+    #[test]
+    fn a_moved_tag_keeps_a_message_that_isnt_utf8_and_its_tagger() {
+        let (_dir, repo) = repo();
+        let head = repo.head().unwrap().target().unwrap();
+        let mut raw = format!("object {head}\ntype commit\ntag v2.0.0\ntagger Ren\u{e9} <ren@example.com> 3000 -0130\n\n").into_bytes();
+        raw.extend_from_slice(b"Caf\xE9 release\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n");
+        let tag = repo.odb().unwrap().write(ObjectType::Tag, &raw).unwrap();
+        repo.reference("refs/tags/v2.0.0", tag, true, "test").unwrap();
+        remove_from_history(&repo, &[String::from("assets/video.bin")]).unwrap();
+        let moved = repo.find_reference("refs/tags/v2.0.0").unwrap().peel_to_tag().unwrap();
+        assert_eq!(moved.target_id(), repo.head().unwrap().target().unwrap(), "moved with its commit");
+        assert_eq!(moved.message_bytes(), Some(&b"Caf\xE9 release\n"[..]));
+        assert_eq!(moved.name_bytes(), b"v2.0.0");
+        let tagger = moved.tagger().unwrap();
+        assert_eq!((tagger.name().ok(), tagger.email().ok(), tagger.when().seconds(), tagger.when().offset_minutes()), (Some("Ren\u{e9}"), Some("ren@example.com"), 3000, -90));
     }
 
     /// History isn't rewritten when the note of what it was can't be written.

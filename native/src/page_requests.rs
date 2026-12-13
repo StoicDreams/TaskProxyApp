@@ -166,18 +166,7 @@ impl Pages {
         }
         let key = format!("{}#{index}", self.loaded.as_ref().map(|l| l.id.as_str()).unwrap_or_default());
         let preview_key = format!("\u{1}request\u{1}{code}");
-        let shown = match self.previews.get(&preview_key) {
-            Some(masked) => masked.clone(),
-            None => {
-                if self.asked_previews.insert(preview_key.clone()) {
-                    let request = code.to_string();
-                    self.call("page_request_preview", json!({ "request": request, "pageValues": self.request_values() }), move |result| {
-                        result.ok().and_then(|v| v.as_str().map(String::from)).map(|masked| Incoming::Preview { script: preview_key, masked })
-                    });
-                }
-                code.to_string()
-            }
-        };
+        let shown = self.preview_of(preview_key, "page_request_preview", |pages| json!({ "request": code, "pageValues": pages.request_values() })).unwrap_or_else(|| code.to_string());
         let theme = ui.theme().clone();
         let busy = self.requests.sent.get(&key).is_some_and(|s| s.busy);
         let mut send = false;
@@ -200,7 +189,7 @@ impl Pages {
                 }
             });
         }
-        crate::code_block::lines(ui, &shown, self.highlights.tokens(&crate::code_block::block_path("http"), &shown), false);
+        crate::code_block::lines(ui, &shown, self.highlights.tokens(&crate::code_block::block_path("http"), &shown));
         if send {
             self.send_request(code, &key, false);
         }
@@ -240,7 +229,13 @@ impl Pages {
             self.requests.to_free.push(old);
         }
         let (request, answer_key, project) = (code.to_string(), key.to_string(), self.open_project_id());
-        self.call("page_request", json!({ "request": request, "pageValues": self.request_values(), "confirmed": confirmed }), move |result| Some(Incoming::Answered { key: answer_key, project, result }));
+        let retry = super::PageRetry::Request { code: code.to_string(), key: key.to_string(), confirmed };
+        self.call("page_request", json!({ "request": request, "pageValues": self.request_values(), "confirmed": confirmed }), move |result| {
+            Some(match result {
+                Err(err) if crate::trust::is_refusal(&err) => Incoming::Refused(retry, err),
+                result => Incoming::Answered { key: answer_key, project, result },
+            })
+        });
     }
 
     /// An answer: its status, time and size; its headers, folded; and its body, with Copy.
@@ -310,7 +305,7 @@ impl Pages {
             }
             let language = if kind == "json" { "json" } else { "" };
             let tokens = self.highlights.tokens(&crate::code_block::block_path(language), body);
-            crate::code_block::lines(ui, body, tokens, true);
+            crate::code_block::lines(ui, body, tokens);
         });
     }
 

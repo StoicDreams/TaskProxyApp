@@ -1,4 +1,4 @@
-# Task Proxy's item store: Features, Problems, Solutions, Tasks and Stories kept as one markdown file each, read into
+# Task Proxy's item store: Problems, Solutions, Tasks and Stories kept as one markdown file each, read into
 # memory with an index of kinds, tags and links. It knows nothing of the app: the app gives it a folder (a project's
 # .taskproxy/data/) or a backend of its own (the computer's items, encrypted). See README.md and the Task Items Format
 # page for the file format.

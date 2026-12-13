@@ -539,16 +539,21 @@ pub(crate) async fn load(app: &AppCtx) {
     opened(app);
 }
 
+/// Saves what's kept as it is now, once every save of it begun before has been written, so an older copy never lands
+/// after a newer one (which brought back a computer just removed from sync at the next start).
 async fn save(app: &AppCtx) -> Result<(), String> {
-    let json = {
-        let mut store = lock(&state(app).store)?;
-        if !store.loaded {
-            return Err(String::from("Synced variables weren't read, so nothing was changed. Restart Task Proxy to try again."));
-        }
-        store.own_id();
-        serde_json::to_string(&*store).map_err(|err| err.to_string())?
-    };
-    save_json_to_local_storage("Synced variables", app, json, FILE).await.map(|_| ())
+    crate::appdata::in_save_order(app, FILE, async {
+        let json = {
+            let mut store = lock(&state(app).store)?;
+            if !store.loaded {
+                return Err(String::from("Synced variables weren't read, so nothing was changed. Restart Task Proxy to try again."));
+            }
+            store.own_id();
+            serde_json::to_string(&*store).map_err(|err| err.to_string())?
+        };
+        save_json_to_local_storage("Synced variables", app, json, FILE).await.map(|_| ())
+    })
+    .await
 }
 
 fn changed_event(app: &AppCtx) {
@@ -578,7 +583,7 @@ fn outgoing(app: &AppCtx) -> Result<Exchange, String> {
 fn take_in(app: &AppCtx, key: &str, incoming: &Exchange) -> Result<bool, String> {
     let mut store = lock(&state(app).store)?;
     let SyncStore { computers, removed, entries, projects, .. } = &mut *store;
-    let mut changed = sync::apply_removals(computers, removed, &incoming.removed);
+    let mut changed = sync::apply_removals(computers, removed, &incoming.removed, now());
     changed |= !sync::merge_all(entries, &incoming.entries).is_empty();
     for (id, name) in &incoming.projects {
         projects.entry(id.clone()).or_insert_with(|| name.clone());
@@ -720,14 +725,21 @@ pub(crate) async fn edit<T>(app: &AppCtx, patch: &DataPatch, apply: impl Future<
     result
 }
 
-/// The computer's task items changed here: compared with what's kept right away (so an exchange arriving after can't
-/// take the change back), and what changed passed on.
-pub(crate) async fn tasks_edited(app: &AppCtx) {
+/// Held while the values are compared or changed: nothing from another computer is applied meanwhile.
+pub(crate) type Working<'a> = tokio::sync::MutexGuard<'a, ()>;
+
+/// Waits for any comparison going on, and holds off the next until let go.
+pub(crate) async fn hold(app: &AppCtx) -> Working<'_> {
+    state(app).working.lock().await
+}
+
+/// The computer's task items changed here, `working` held since before they did (so an exchange can't take the change
+/// back): compared with what's kept, and what changed passed on.
+pub(crate) async fn tasks_edited(app: &AppCtx, working: Working<'_>) {
     let on = lock(&state(app).store).is_ok_and(|store| store.loaded && store.settings.get(TASKS).is_some_and(|scope| !scope.is_empty()));
     if !on {
         return;
     }
-    let working = state(app).working.lock().await;
     let changed = reconcile_held(app, Mode::Edited).await;
     drop(working);
     finish(app, changed);
@@ -1000,8 +1012,11 @@ pub(crate) async fn sync_computer(app: AppCtx, key: String, on: bool) -> Result<
             };
             if !store.approved(&key) {
                 // (After any removal known, even one dated ahead by another computer's clock, so it isn't removed
-                // again by that removal)
-                let removed = store.removed.iter().filter(|removal| removal.key == key).map(|removal| removal.at + 1).max();
+                // again by that removal; one dated further ahead than any clock could be, kept before such were left
+                // out, is dropped, as it could never be overtaken)
+                let at = now();
+                store.removed.retain(|removal| sync::dated_possibly(removal, at));
+                let removed = store.removed.iter().filter(|removal| removal.key == key).map(|removal| removal.at.saturating_add(1)).max();
                 let added = removed.unwrap_or(0).max(now());
                 store.computers.push(Computer { key, name, added, last_synced: None });
             }

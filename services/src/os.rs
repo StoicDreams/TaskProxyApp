@@ -16,6 +16,7 @@ mod real;
 #[cfg(any(test, feature = "test-support"))]
 pub use played::{Call, Called, Played};
 pub use real::ThisComputer;
+pub(crate) use real::{kept_redirects, this_program};
 
 use crate::app::{AppCtx, BoxFuture};
 use crate::services::performance::ScriptPerformance;
@@ -430,6 +431,8 @@ pub trait Os: Send + Sync + 'static {
     fn host_env(&self) -> Vec<(String, Option<String>)>;
     /// The computer's network name.
     fn host_name(&self) -> Option<String>;
+    /// Task Proxy's own program, which runs Proxy Terminal when started with `--proxy-terminal`.
+    fn own_program(&self) -> Option<String>;
     /// What Linux this is (`/etc/os-release`), for install steps by distribution; None elsewhere.
     fn os_release(&self) -> Option<String>;
 
@@ -513,7 +516,7 @@ pub trait Os: Send + Sync + 'static {
             let into = kept.clone();
             std::thread::spawn(move || {
                 if let Some(mut pipe) = pipe {
-                    read_pipe(&mut pipe, &into);
+                    read_pipe(&mut pipe, &into, MOST_OUTPUT);
                 }
                 drop(done);
             });
@@ -579,16 +582,23 @@ pub trait Os: Send + Sync + 'static {
 /// How long a run that ended in time may still take for what's in its pipes, past its limit.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
+/// The most of a program's output (and of its errors) `Os::run` keeps: what it's run for is a version, a list or a
+/// report, and a program that never stops printing would otherwise fill memory until its time is up, or for good when
+/// something it started keeps its pipe.
+const MOST_OUTPUT: usize = 256 * 1024 * 1024;
+
 /// Reads `pipe` to its end into `into` as it arrives, reading again when a signal interrupts a read (as
-/// `read_to_end` did; 2026-12-09: the readers stopped at an interrupted read, losing the rest of the output).
-fn read_pipe(pipe: &mut dyn Read, into: &std::sync::Mutex<Vec<u8>>) {
+/// `read_to_end` did; 2026-12-09: the readers stopped at an interrupted read, losing the rest of the output). At most
+/// `most` bytes are kept: the rest is still read, so the program never waits on a full pipe, and dropped.
+fn read_pipe(pipe: &mut dyn Read, into: &std::sync::Mutex<Vec<u8>>, most: usize) {
     let mut chunk = [0u8; 8192];
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
                 if let Ok(mut kept) = into.lock() {
-                    kept.extend_from_slice(&chunk[..read]);
+                    let room = most.saturating_sub(kept.len()).min(read);
+                    kept.extend_from_slice(&chunk[..room]);
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -824,8 +834,28 @@ mod tests {
         }
         let mut pipe = Interrupted(vec![Ok(b"rest\n"), Err(io::ErrorKind::Interrupted.into()), Ok(b"first\n")]);
         let kept = std::sync::Mutex::new(Vec::new());
-        read_pipe(&mut pipe, &kept);
+        read_pipe(&mut pipe, &kept, usize::MAX);
         assert_eq!(kept.into_inner().unwrap(), b"first\nrest\n");
+    }
+
+    /// A program that never stops printing is read to its end (so it never waits on a full pipe), and only so much of
+    /// what it printed is kept: all of it was, until memory ran out.
+    #[test]
+    fn output_past_the_most_kept_is_read_and_dropped() {
+        struct Endless(usize);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let count = self.0.min(buf.len());
+                buf[..count].fill(b'x');
+                self.0 -= count;
+                Ok(count)
+            }
+        }
+        let mut pipe = Endless(1_000_000);
+        let kept = std::sync::Mutex::new(Vec::new());
+        read_pipe(&mut pipe, &kept, 10_000);
+        assert_eq!(kept.into_inner().unwrap().len(), 10_000);
+        assert_eq!(pipe.0, 0, "read to its end");
     }
 
     /// A program that ended in time gets a grace past its limit for what's still coming through its pipes.

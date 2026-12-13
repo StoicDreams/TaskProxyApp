@@ -63,9 +63,10 @@ pub async fn open_in_tool(app: &AppCtx, tool_id: String, file: Option<String>, l
         crate::common::safe_relative_path(path).map_err(|_| format!("{path} isn't a path inside the project."))?;
     }
     let os = crate::os::of(app);
+    let vars = super::project_env::for_project(app, &root).await;
     crate::app::spawn_blocking(move || {
         let program = super::languages::find_program(os.as_ref(), command, &paths).ok_or_else(|| format!("{name} isn't installed on this computer (Task Proxy looked for {command})."))?;
-        let spec = Spec::new(program.to_string_lossy()).args(args_for(&tool_id, &root, file.as_deref(), line, repo.as_deref())).cwd(&root).own_group();
+        let spec = Spec::new(program.to_string_lossy()).args(args_for(&tool_id, &root, file.as_deref(), line, repo.as_deref())).cwd(&root).project_vars(&vars).own_group();
         start(os.as_ref(), &spec).map_err(|err| format!("{name} couldn't be started: {err}"))
     })
     .await

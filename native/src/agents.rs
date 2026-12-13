@@ -19,8 +19,12 @@ enum Incoming {
     Listed(String, u64, Result<Value, String>),
     /// A change to On Here saved (which one, `AgentsPage::on_asked`), or why not.
     OnSaved(u64, Result<(), String>),
+    /// The day's limit saved (which change, `AgentsPage::limit_set`), or why not.
+    LimitSaved(u64, Result<(), String>),
     Changed,
-    Note(String, &'static str),
+    /// An action refused as the project isn't trusted: the command and its arguments, to send again once it is, and
+    /// why.
+    Refused((String, Value), String),
     /// The models in Settings' AI, for the form.
     Models(Vec<crate::ai::AiModel>),
     /// The form's agent saved (its id), or why not.
@@ -64,6 +68,9 @@ pub struct AgentsPage {
     project: Option<String>,
     pub listed: Option<Result<Value, String>>,
     pub note: Option<(String, &'static str)>,
+    /// The question asked to trust the project: from an agent's action (to send again once trusted), or the page's
+    /// Trust Project (nothing more).
+    trust: crate::trust::TrustAsk<Option<(String, Value)>>,
     pub open_file: Option<String>,
     /// The agent being made or changed, its models once read, and whether it's being saved.
     pub editing: Option<edit::Editing>,
@@ -80,12 +87,16 @@ pub struct AgentsPage {
     /// listing read after that change's save arrives (2026-12-09: each change was built from the last listing, so
     /// turning A on, then B before A's save was listed, saved only B and turned A off again).
     on_set: Option<(u64, Vec<String>)>,
-    /// How many changes to On Here were made here, numbering each.
+    /// How many changes to On Here (and to the day's limit) were made here, numbering each.
     on_asked: u64,
     /// How many listings were asked for, numbering each, and the first read that comes after the latest change to
     /// On Here was saved (which lets `on_set` go).
     reads: u64,
     on_read_after: Option<u64>,
+    /// The day's limit as chosen here, and which change it was (numbered with On Here's): shown until a listing read
+    /// after its save arrives (it flicked back to the limit before until then), and the first such read.
+    limit_set: Option<(u64, u64)>,
+    limit_read_after: Option<u64>,
 }
 
 impl Drop for AgentsPage {
@@ -109,7 +120,7 @@ impl AgentsPage {
             })
         };
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        AgentsPage { listener, guide, app, wake, inbox, project: None, listed: None, note: None, open_file: None, editing: None, models: None, saving: false, deleting: None, jobs_of: String::new(), log_searches: None, paths: None, on_set: None, on_asked: 0, reads: 0, on_read_after: None }
+        AgentsPage { listener, guide, app, wake, inbox, project: None, listed: None, note: None, trust: crate::trust::TrustAsk::default(), open_file: None, editing: None, models: None, saving: false, deleting: None, jobs_of: String::new(), log_searches: None, paths: None, on_set: None, on_asked: 0, reads: 0, on_read_after: None, limit_set: None, limit_read_after: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -155,6 +166,9 @@ impl AgentsPage {
                         if self.on_read_after.is_some_and(|after| read >= after) {
                             (self.on_set, self.on_read_after) = (None, None);
                         }
+                        if self.limit_read_after.is_some_and(|after| read >= after) {
+                            (self.limit_set, self.limit_read_after) = (None, None);
+                        }
                     }
                 }
                 // Only the latest change's save lets what's listed show again, once listed after it. One that failed
@@ -173,9 +187,30 @@ impl AgentsPage {
                         again = true;
                     }
                 },
+                // (A limit not kept shows the one that is, saying why)
+                Incoming::LimitSaved(asked, result) => {
+                    let latest = self.limit_set.is_some_and(|(at, _)| at == asked);
+                    match result {
+                        Ok(()) if latest => {
+                            self.limit_read_after = Some(self.reads + 1);
+                            again = true;
+                        }
+                        Ok(()) => {}
+                        Err(err) => {
+                            if latest {
+                                self.limit_set = None;
+                            }
+                            self.note = Some((format!("The day's limit couldn't be kept: {err}"), "danger"));
+                            again = true;
+                        }
+                    }
+                }
                 Incoming::Changed => again = true,
-                Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
-                Incoming::Note(..) => {}
+                Incoming::Refused(again, err) => {
+                    if !self.trust.ask_if_refused(&self.app, &err, Some(again)) {
+                        self.note = Some((err, "danger"));
+                    }
+                }
                 Incoming::Models(models) => self.models = Some(models),
                 Incoming::LogSearches(searches) => self.log_searches = Some(searches),
                 Incoming::Saved(id) => {
@@ -186,8 +221,10 @@ impl AgentsPage {
                 }
                 Incoming::SaveFailed(err) => {
                     self.saving = false;
-                    // (Said in the dialog, by Save Agent, while it's open)
+                    // (Said in the dialog, by Save Agent, while it's open: a refusal as its file changed since, with
+                    // Reload and Save Anyway)
                     match self.editing.as_mut() {
+                        Some(e) if crate::save_conflict::is_conflict(&err) => e.conflict = true,
                         Some(e) => e.error = Some(format!("The agent couldn't be saved: {err}")),
                         None => self.note = Some((err, "danger")),
                     }
@@ -205,9 +242,10 @@ impl AgentsPage {
     }
 
     fn act(&mut self, name: &str, args: Value) {
+        let again = (name.to_string(), args.clone());
         self.call(name, args, |r| match r {
             Ok(_) => Incoming::Changed,
-            Err(err) => Incoming::Note(err, "danger"),
+            Err(err) => Incoming::Refused(again, err),
         });
     }
 
@@ -256,6 +294,13 @@ impl AgentsPage {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.watch();
+        let wake = self.wake.clone();
+        match self.trust.ui(ui, &self.app, &wake) {
+            Some(Some((name, args))) => self.act(&name, args),
+            // (Trusted from the page's own button: its agents run here from now on)
+            Some(None) => self.read(),
+            None => {}
+        }
         let listed = match &self.listed {
             Some(Ok(listed)) if self.project.is_some() => Some(listed.clone()),
             _ => None,
@@ -292,11 +337,13 @@ impl AgentsPage {
         };
         self.editor_ui(ui, &listed);
         self.delete_ui(ui);
-        if !taskproxy::shell_view::open_project_trusted(&self.app) {
-            crate::widgets::alert(ui, "Agents run only in a trusted project: run one of its scripts to trust it.", "warning", false);
+        if !taskproxy::shell_view::open_project_trusted(&self.app)
+            && crate::widgets::alert_with(ui, "Agents run only in a trusted project.", "warning", &crate::widgets::Action::new("Trust Project…", "warning")).clicked()
+        {
+            self.trust.ask(None);
         }
         self.limit_ui(ui, &listed);
-        ui.scroll_area("agents-page", f32::INFINITY, |ui| {
+        crate::layout::page_scroll_area(ui, "agents-page", |ui| {
             self.agents_ui(ui, &listed);
             self.jobs_ui(ui, &listed);
         });
@@ -305,7 +352,8 @@ impl AgentsPage {
     /// Every agent's tokens today, and the day's limit, chosen from limits as people think of them (about four
     /// characters a token) and kept at once.
     fn limit_ui(&mut self, ui: &mut Ui, listed: &Value) {
-        let kept = listed["dayLimit"].as_u64().unwrap_or(0);
+        // (As chosen here while that's being saved)
+        let kept = self.limit_set.map_or_else(|| listed["dayLimit"].as_u64().unwrap_or(0), |(_, limit)| limit);
         // (One set elsewhere stays offered)
         let mut offered: Vec<u64> = DAY_LIMITS.to_vec();
         if kept != 0 && !offered.contains(&kept) {
@@ -326,6 +374,9 @@ impl AgentsPage {
         if changed {
             let wanted = offered[at];
             let set = if wanted == 0 { json!({ "remove": [DAY_LIMIT_KEY] }) } else { json!({ "set": { DAY_LIMIT_KEY: wanted } }) };
+            self.on_asked += 1;
+            let asked = self.on_asked;
+            (self.limit_set, self.limit_read_after) = (Some((asked, wanted)), None);
             let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
             taskproxy::app::spawn_ordered(app.turns(), async move {
                 let result = match Args::new(json!({ "patch": set, "screen": "native-agents" })) {
@@ -333,11 +384,7 @@ impl AgentsPage {
                     Err(err) => Err(err),
                 };
                 if let Ok(mut inbox) = inbox.lock() {
-                    // (Read again either way: a limit that wasn't kept shows the one that is)
-                    if let Err(err) = result {
-                        inbox.push(Incoming::Note(format!("The day's limit couldn't be kept: {err}"), "danger"));
-                    }
-                    inbox.push(Incoming::Changed);
+                    inbox.push(Incoming::LimitSaved(asked, result));
                 }
                 wake();
             });
@@ -406,7 +453,11 @@ impl AgentsPage {
         }
         match act {
             Some(("run", id)) => self.act("agent_run", json!({ "id": id })),
-            Some(("edit", id)) => self.editing = agents.iter().find(|a| a["id"] == id.as_str()).map(edit::Editing::of),
+            Some(("edit", id)) => {
+                // (With its file's hash as listed, which its save is sent with)
+                let base = listed["hashes"][id.as_str()].as_str().unwrap_or(crate::save_conflict::NO_FILE).to_string();
+                self.editing = agents.iter().find(|a| a["id"] == id.as_str()).map(|a| edit::Editing { base, ..edit::Editing::of(a) });
+            }
             Some((on_off, id)) => self.set_on(&id, on_off == "on", &on),
             None => {}
         }
@@ -476,11 +527,14 @@ impl AgentsPage {
                         crate::widgets::alert(ui, &format!("It wants to use {tool}{place}:\n{args}"), "warning", false);
                         let approve = crate::widgets::Action::icon("Approve", "check", "primary");
                         let (refuse, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Refuse", "secondary").clicked(), &[approve]);
+                        // (With the question shown, so an answer is only ever to the question it was given for, never
+                        // to one the job asked since)
+                        let shown = Value::Object(waiting.clone());
                         if refuse {
-                            self.act("agent_approve", json!({ "job": id, "approved": false }));
+                            self.act("agent_approve", json!({ "job": id, "approved": false, "waiting": shown }));
                         }
                         if pressed[0].clicked() {
-                            self.act("agent_approve", json!({ "job": id, "approved": true }));
+                            self.act("agent_approve", json!({ "job": id, "approved": true, "waiting": shown }));
                         }
                     }
                     ui.collapsing(&format!("Steps ({})", job["steps"].as_array().map_or(0, Vec::len)), false, |ui| {
@@ -525,9 +579,11 @@ mod tests {
         assert!(page.editing.is_none() && page.deleting.is_none());
     }
 
-    /// The project's agents are listed with Run; running one in an untrusted project says why it can't.
+    /// The project's agents are listed with Run; running one in an untrusted project asks to trust it, with Cancel
+    /// leaving it untrusted, and the page's Trust Project trusts it (2026-12-12: it only said to run one of its
+    /// scripts to trust it).
     #[tokio::test(flavor = "multi_thread")]
-    async fn agents_are_listed_and_an_untrusted_projects_refused() {
+    async fn agents_are_listed_and_an_untrusted_project_asks_to_be_trusted() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".taskproxy/agents")).unwrap();
@@ -536,7 +592,7 @@ mod tests {
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let path = root.to_string_lossy().replace('\\', "/");
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
-        let page = std::rc::Rc::new(std::cell::RefCell::new(AgentsPage::new(app, Arc::new(|| {}))));
+        let page = std::rc::Rc::new(std::cell::RefCell::new(AgentsPage::new(app.clone(), Arc::new(|| {}))));
         let drawn = page.clone();
         let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         h.set_size(vec2(1000.0, 800.0)).step();
@@ -544,16 +600,26 @@ mod tests {
             let started = Instant::now();
             while !done(h, &page.borrow()) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
+            // (What's asked for since has landed too, so nothing moves between a widget found and its click)
+            crate::ui::settle(h);
         };
         until(&mut h, "listed", &|h, _| h.query(Role::Button, "Run Summary").is_some());
         h.get_label("git_log");
         h.get_label("Codex, on a branch of its own");
+        h.get_label("Agents run only in a trusted project.");
         h.click(Role::Button, "Run Summary").step();
-        until(&mut h, "refused", &|_, p| p.note.as_ref().is_some_and(|n| n.0.starts_with("Trust ")));
+        until(&mut h, "asked", &|h, _| h.query(Role::Button, "Trust Project").is_some());
         assert_eq!(page.borrow().waiting(), 0);
+        h.click(Role::Button, "Cancel").step();
+        until(&mut h, "cancelled", &|h, _| h.query(Role::Button, "Trust Project").is_none());
+        assert!(!taskproxy::shell_view::open_project_trusted(&app));
+        h.click(Role::Button, "Trust Project…").step();
+        until(&mut h, "asked from the page", &|h, _| h.query(Role::Button, "Trust Project").is_some());
+        h.click(Role::Button, "Trust Project").step();
+        until(&mut h, "trusted", &|h, _| h.query(Role::Label, "Agents run only in a trusted project.").is_none());
+        assert!(taskproxy::shell_view::open_project_trusted(&app));
         // The day's limit for every agent, kept where the services read it
         h.click(Role::ComboBox, "Day's limit").steps(2);
         h.click(Role::ListBoxOption, "50,000 tokens").step();
@@ -583,9 +649,10 @@ mod tests {
             let started = Instant::now();
             while !done(h, &page.borrow()) {
                 assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
+                crate::ui::settle(h);
             }
+            // (What's asked for since has landed too, so nothing moves between a widget found and its click)
+            crate::ui::settle(h);
         };
         until(&mut h, "listed", &|h, _| h.query(Role::Button, "Run Morning").is_some());
         h.get_label("When the project opens");
@@ -630,6 +697,59 @@ mod tests {
         assert!(os.trashed().iter().any(|p| p.ends_with("nightly-check.json")));
     }
 
+    /// An agent saved after its file changed on disk (a pull) is refused, its dialog staying open with the conflict
+    /// and the file left as it is; Reload (asked first) closes it and lists the agents again, and Save Anyway writes
+    /// the dialog's agent over the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_saved_over_its_file_changed_since_is_a_conflict_in_its_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let file = root.join(".taskproxy/agents/morning.json");
+        std::fs::create_dir_all(root.join(".taskproxy/agents")).unwrap();
+        std::fs::write(&file, r#"{ "name": "Morning", "instructions": "Sum up.", "tools": [] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(AgentsPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1200.0, 1800.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>, &AgentsPage) -> bool| {
+            let started = Instant::now();
+            while !done(h, &page.borrow()) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                crate::ui::settle(h);
+            }
+            // (What's asked for since has landed too, so nothing moves between a widget found and its click)
+            crate::ui::settle(h);
+        };
+        let edit = |h: &mut Harness<'_>| {
+            h.click(Role::Button, "Edit Morning").step();
+            h.pass_time(1.0).steps(2);
+            h.focus(Role::MultilineTextInput, "Instructions");
+            h.type_text("Mine.");
+            h.step();
+            h.click(Role::Button, "Save Agent").step();
+        };
+        until(&mut h, "listed", &|h, _| h.query(Role::Button, "Edit Morning").is_some());
+        let theirs = r#"{ "name": "Morning", "instructions": "Theirs.", "tools": [] }"#;
+        std::fs::write(&file, theirs).unwrap();
+        edit(&mut h);
+        until(&mut h, "the conflict", &|h, _| h.query(Role::Button, "Save Anyway").is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs, "nothing written over it");
+        h.click(Role::Button, "Reload").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Discard My Change").step();
+        until(&mut h, "listed again", &|_, p| p.editing.is_none() && p.listed.as_ref().and_then(|l| l.as_ref().ok()).is_some_and(|l| l["agents"][0]["instructions"] == "Theirs."));
+        std::fs::write(&file, r#"{ "name": "Morning", "instructions": "Again.", "tools": [] }"#).unwrap();
+        edit(&mut h);
+        until(&mut h, "the conflict again", &|h, _| h.query(Role::Button, "Save Anyway").is_some());
+        h.click(Role::Button, "Save Anyway").step();
+        until(&mut h, "saved anyway", &|_, p| p.editing.is_none());
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["instructions"], "Mine.", "the dialog's agent written over theirs");
+    }
+
     /// Turning two agents On Here, the second before the first's save has been listed, keeps both on, and the first's
     /// switch doesn't flick back meanwhile (2026-12-09: the second change was built from the listing read before the
     /// first, so it saved only the second and turned the first off). On one thread, so no save lands until the test
@@ -661,6 +781,32 @@ mod tests {
         for name in ["Morning", "Evening"] {
             assert_eq!(h.get(Role::Switch, &format!("{name} on here")).toggled, Some(fabric_ui::Toggled::True));
         }
+    }
+
+    /// The day's limit chosen flicked back to the limit before until the list was read again after its save. On one
+    /// thread, so no save lands until the test waits.
+    #[tokio::test]
+    async fn the_days_limit_chosen_shows_until_its_save_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/agents")).unwrap();
+        std::fs::write(root.join(".taskproxy/agents/morning.json"), r#"{ "name": "Morning", "instructions": "Sum up.", "tools": [] }"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        let page = std::rc::Rc::new(std::cell::RefCell::new(AgentsPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1000.0, 1200.0)).step();
+        crate::ui::settled(&mut h).await;
+        h.click(Role::ComboBox, "Day's limit").steps(2);
+        h.click(Role::ListBoxOption, "50,000 tokens").step();
+        h.step();
+        assert_eq!(h.get(Role::ComboBox, "Day's limit").value.as_deref(), Some("50,000 tokens"), "shown while its save is on its way");
+        crate::ui::settled(&mut h).await;
+        assert_eq!(page.borrow().listed.as_ref().and_then(|l| l.as_ref().ok()).map(|l| l["dayLimit"].clone()), Some(json!(50_000)));
+        assert!(page.borrow().limit_set.is_none(), "what's listed shows again");
+        assert_eq!(h.get(Role::ComboBox, "Day's limit").value.as_deref(), Some("50,000 tokens"));
     }
 
     /// A change to On Here that isn't kept says why and shows what is (2026-12-09: the save's result was dropped, so

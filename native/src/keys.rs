@@ -123,13 +123,57 @@ pub fn kept(app: &AppCtx) -> HashMap<String, Vec<String>> {
     bindings_in(&value).unwrap_or_default()
 }
 
-/// Gives the context's keymap Task Proxy's actions (once) and the bindings kept, when they change.
+/// Keymap saves sent and not landed yet, by app (`AppCtx::turns`, each app's own): while any are, `apply` leaves the
+/// bindings set here as they are, so an earlier save landing can't put back what it held over a newer change (Alt+F
+/// set, then Alt+R: the first save landing undid Alt+R, and a change made then saved the keymap without it).
+static SAVING: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, usize>>> = std::sync::LazyLock::new(Default::default);
+
+fn app_id(app: &AppCtx) -> usize {
+    std::sync::Arc::as_ptr(&app.turns()) as usize
+}
+
+/// One keymap save of an app's on its way, counted until it lands (or is dropped unsent).
+struct Saving(usize);
+
+impl Saving {
+    fn begin(app: &AppCtx) -> Saving {
+        let id = app_id(app);
+        if let Ok(mut saving) = SAVING.lock() {
+            *saving.entry(id).or_default() += 1;
+        }
+        Saving(id)
+    }
+
+    /// Whether any of `app`'s keymap saves are on their way.
+    fn any(app: &AppCtx) -> bool {
+        SAVING.lock().is_ok_and(|saving| saving.get(&app_id(app)).is_some_and(|n| *n > 0))
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        if let Ok(mut saving) = SAVING.lock()
+            && let Some(n) = saving.get_mut(&self.0)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                saving.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Gives the context's keymap Task Proxy's actions (once) and the bindings kept, when they change (not while a
+/// change made here is still being saved: it shows as made until its save lands).
 pub fn apply(ui: &mut Ui, app: &AppCtx) {
     use std::hash::{Hash, Hasher};
     if ui.ctx().keymap.is_empty() {
         for action in actions() {
             ui.ctx().keymap.register(action);
         }
+    }
+    if Saving::any(app) {
+        return;
     }
     let value = taskproxy::shell_view::app_value(app, KEY);
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -266,7 +310,9 @@ impl KeymapTab {
     fn save(app: &AppCtx, custom: HashMap<String, Vec<String>>) {
         let args = json!({ "patch": { "set": { KEY: { "bindings": custom } } }, "screen": "native-keymap" });
         let app = app.clone();
+        let saving = Saving::begin(&app);
         taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _saving = saving;
             if let Ok(args) = taskproxy::commands::Args::new(args) {
                 let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
             }
@@ -342,8 +388,8 @@ impl KeymapTab {
             _ => None,
         })?;
         ui.ctx().consume_key(key);
-        // (Escape alone cancels)
-        if key == Key::Escape && input.modifiers == fabric_ui::Modifiers::NONE && recording.chords.is_empty() {
+        // (Escape alone cancels, a chord's second key too: it was taken as the chord's end, binding "Ctrl+K Escape")
+        if key == Key::Escape && input.modifiers == fabric_ui::Modifiers::NONE {
             self.recording = None;
             return None;
         }
@@ -354,7 +400,12 @@ impl KeymapTab {
     /// Saves `binding` for the recording's action, or says what else has it first.
     fn finish(&mut self, ui: &mut Ui, app: &AppCtx, recording: Recording, binding: Binding) {
         let scope = ui.ctx().keymap.action(&recording.id).map(|a| a.scope.clone()).unwrap_or_default();
-        let others = ui.ctx().keymap.conflicts(&recording.id, &scope, &binding);
+        let mut others = ui.ctx().keymap.conflicts(&recording.id, &scope, &binding);
+        // (Keys two actions share by default are meant to: Save's Ctrl+S and the code editor's Save File, whose own
+        // comes first in the editor. Pressing an action's own default again isn't a clash with them)
+        let keymap = &ui.ctx().keymap;
+        let own_default = keymap.action(&recording.id).is_some_and(|a| a.defaults.contains(&binding));
+        others.retain(|o| !(own_default && keymap.action(o).is_some_and(|a| a.defaults.contains(&binding))));
         if !others.is_empty() {
             self.conflict = Some(Conflict { recording, binding, others });
             return;
@@ -753,6 +804,87 @@ mod tests {
         assert!(fabric_ui::keymap::scopes_meet("everywhere", "files"));
     }
 
+    /// The modifiers a window gives for the shortcut key held: off macOS, Ctrl is both the command key and Control.
+    fn ctrl_held() -> Modifiers {
+        Modifiers { command: true, ctrl: !cfg!(target_os = "macos"), ..Modifiers::NONE }
+    }
+
+    /// Ctrl+S pressed on the Keymap tab is recorded as the "Ctrl+S" written in the defaults (Control held with it says
+    /// nothing more off macOS): pressed for another action it's Save's, asked first; pressed for Save it's Save's own
+    /// default again, nothing kept in its place.
+    #[test]
+    fn ctrl_s_pressed_is_saves_default_and_conflicts_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let tab = std::rc::Rc::new(std::cell::RefCell::new(KeymapTab::default()));
+        let drawn = tab.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui, &app));
+        h.set_size(fabric_ui::vec2(1200.0, 4000.0)).step();
+        let ctrl_s = if cfg!(target_os = "macos") { "Cmd+S" } else { "Ctrl+S" };
+        // For Open or Close Tools: Save has it
+        h.click(Role::Button, "Add a key to Open or Close Tools").step();
+        h.shortcut(ctrl_held(), Key::S).step();
+        h.click(Role::Button, "Done").steps(2);
+        let conflict = tab.borrow().conflict.clone().expect("asked first");
+        assert_eq!(conflict.binding, Binding::parse("Ctrl+S").unwrap());
+        assert!(conflict.others.iter().any(|o| o == "save"), "{:?}", conflict.others);
+        h.get(Role::AlertDialog, "Key Already Used");
+        h.click(Role::Button, "Cancel").steps(2);
+        assert!(h.ctx().keymap.bindings("tools.toggle").is_empty(), "cancelled: nothing set");
+        // For Save itself: its own default, nothing kept in its place
+        h.click(Role::Button, ctrl_s).step();
+        h.shortcut(ctrl_held(), Key::S).step();
+        h.click(Role::Button, "Done").steps(2);
+        assert!(tab.borrow().conflict.is_none());
+        assert_eq!(h.ctx().keymap.bindings("save"), vec![Binding::parse("Ctrl+S").unwrap()]);
+        assert!(!h.ctx().keymap.custom().contains_key("save"), "the default, not a binding set in its place");
+    }
+
+    /// Escape stops setting a binding, after a chord's first key too (it was taken as the chord's second key).
+    #[test]
+    fn escape_stops_setting_a_binding_after_a_chords_first_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let tab = std::rc::Rc::new(std::cell::RefCell::new(KeymapTab::default()));
+        let drawn = tab.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui, &app));
+        h.set_size(fabric_ui::vec2(1200.0, 4000.0)).step();
+        h.click(Role::Button, "Add a key to Open or Close Tools").step();
+        h.shortcut(Modifiers::COMMAND, Key::K).step();
+        assert_eq!(tab.borrow().recording.as_ref().map(|r| r.chords.len()), Some(1));
+        h.press(Key::Escape).steps(2);
+        assert!(tab.borrow().recording.is_none(), "stopped");
+        assert!(tab.borrow().conflict.is_none());
+        assert!(h.ctx().keymap.bindings("tools.toggle").is_empty(), "nothing set");
+    }
+
+    /// A keymap save landing while a newer change is still on its way doesn't put back what it held: the bindings set
+    /// here show as set until every save has landed.
+    #[test]
+    fn a_save_landing_never_undoes_a_newer_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut ctx = fabric_ui::Context::new();
+        ctx.fonts.set_system_fonts(false);
+        let frame = |ctx: &mut fabric_ui::Context| ctx.run(fabric_ui::UiInput::default(), fabric_ui::Rect::from_min_size(fabric_ui::vec2(0.0, 0.0), fabric_ui::vec2(100.0, 100.0)), |ui| apply(ui, &app));
+        frame(&mut ctx);
+        // Find set to Alt+F, then Replace to Alt+R: the second save still on its way when the first lands
+        ctx.keymap.set("files.find", vec![Binding::parse("Alt+F").unwrap()]);
+        ctx.keymap.set("files.replace", vec![Binding::parse("Alt+R").unwrap()]);
+        let on_its_way = Saving::begin(&app);
+        let args = taskproxy::commands::Args::new(json!({ "patch": { "set": { KEY: { "bindings": { "files.find": ["Alt+F"] } } } }, "screen": "test" })).unwrap();
+        taskproxy::app::block_on(taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", args)).unwrap();
+        frame(&mut ctx);
+        assert_eq!(ctx.keymap.bindings("files.replace"), vec![Binding::parse("Alt+R").unwrap()], "the newer change stays");
+        // Once it lands, the keymap is as kept
+        let args = taskproxy::commands::Args::new(json!({ "patch": { "set": { KEY: { "bindings": { "files.find": ["Alt+F"], "files.replace": ["Alt+R"] } } } }, "screen": "test" })).unwrap();
+        taskproxy::app::block_on(taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", args)).unwrap();
+        drop(on_its_way);
+        frame(&mut ctx);
+        assert_eq!(ctx.keymap.bindings("files.replace"), vec![Binding::parse("Alt+R").unwrap()]);
+        assert_eq!(ctx.keymap.bindings("files.find"), vec![Binding::parse("Alt+F").unwrap()]);
+    }
+
     /// The shortcuts are a table: the action, where it works and its keys, sorted by a column when its header is clicked.
     #[test]
     fn the_shortcuts_are_a_table_sorted_by_a_column() {
@@ -789,7 +921,8 @@ mod tests {
             drawn.borrow_mut().ui(&mut c, &app);
         });
         h.set_size(fabric_ui::vec2(1400.0, 12_000.0)).step();
-        h.step();
+        // (Whether the keymap is synced has been read: its switch, above the table, moves it down)
+        crate::ui::settle(&mut h);
         let table = h.get(Role::Table, "Keyboard shortcuts").rect;
         let rows = h.all(Role::Row);
         let last = rows.iter().map(|r| r.rect.max.y).fold(f32::MIN, f32::max);

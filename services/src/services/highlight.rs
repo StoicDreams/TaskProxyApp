@@ -1,14 +1,16 @@
-//! Highlighting for the File Explorer's editor (`native/src/files.rs`), with syntect and bat's syntaxes (two-face).
+//! Highlighting for the File Explorer's editor (`native/src/files.rs`) and page code blocks, with Fabric Highlighter and
+//! the syntaxes Fabric Syntax bundles (bat's, and our PowerShell and Proxy Terminal syntaxes), compiled into the app.
 //!
 //! The window opens a document with its text, then sends each edit as the lines it replaced, so a keystroke never
-//! sends the whole file. It asks for the tokens of the lines in view. Parsing a line needs the state at the end of
-//! the line before, so the state at every `EVERY`th line is kept, and an edit drops only the ones after it.
-//! Tokens name one of a few classes (`CLASSES`), which the window colors from the theme, never colors themselves.
+//! sends the whole file. It asks for the tokens of the lines in view. Highlighting a line needs where it stood at the
+//! end of the line before, so a highlighter is kept every `EVERY` lines or so (at a line no `fail` can rewind past),
+//! and an edit drops only the ones after it. Tokens name one of a few classes (Fabric Highlighter's `CLASSES`), which
+//! the window colors from the theme, never colors themselves.
 use crate::prelude::*;
-use std::sync::LazyLock;
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxDefinition, SyntaxSet};
+use fabric_highlight::classes::Classifier;
+use fabric_highlight::{HighlightedLine, Highlighter, SyntaxInfo, SyntaxSet};
 
-/// How many lines apart the kept parse states are.
+/// How many lines apart the kept highlighters are, at least.
 const EVERY: usize = 200;
 /// Lines longer than this, such as minified code, are left plain: parsing them is slow, and nobody reads them.
 const LONG_LINE: usize = 10_000;
@@ -22,20 +24,17 @@ const MOST_BYTES: usize = 64 * 1024 * 1024;
 const DOC_BYTES: usize = TEXT_MAX_BYTES as usize;
 /// The most lines in a document.
 const DOC_LINES: usize = 1_000_000;
+/// The most lines a `fail` rewinds, as Sublime Text's (and Fabric Highlighter's).
+const MOST_REWOUND_LINES: usize = 128;
 
-static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(syntaxes);
-
-/// bat's syntaxes, plus our own PowerShell, which bat's set leaves out with the pure-Rust regex.
-fn syntaxes() -> SyntaxSet {
-    let mut builder = two_face::syntax::extra_newlines().into_builder();
-    let powershell = include_str!("../../resources/syntaxes/PowerShell.sublime-syntax");
-    match SyntaxDefinition::load_from_str(powershell, true, Some("PowerShell")) {
-        Ok(syntax) => builder.add(syntax),
-        Err(err) => eprintln!("PowerShell highlighting couldn't load: {err}"),
-    }
-    builder.build()
+/// Every bundled syntax.
+fn syntaxes() -> &'static SyntaxSet {
+    fabric_syntax::all()
 }
-static DOCS: LazyLock<Mutex<Docs>> = LazyLock::new(|| Mutex::new(Docs::default()));
+/// The documents open in one app, by owner and id: one of the app's states, so two apps (or two tests' apps) never
+/// share them, nor an owner's name.
+#[derive(Clone, Default)]
+pub(crate) struct HighlightDocs(Arc<Mutex<Docs>>);
 
 /// Who a document belongs to: one desktop window, or one browser using this computer through Remote Connections.
 /// Each sees, replaces, closes and pushes out only its own documents.
@@ -122,123 +121,36 @@ struct Doc {
     lines: Vec<String>,
     /// The size of the text, kept as edits come, for the limits.
     bytes: usize,
-    /// The parse state at the start of line `i * EVERY`.
-    states: Vec<(ParseState, ScopeStack)>,
+    syntax: &'static SyntaxInfo,
+    /// Highlighters at the start of lines, the first at line 0, then each at least `EVERY` lines after the one
+    /// before, at a line no later `fail` can rewind past.
+    states: Vec<(usize, Highlighter)>,
     /// Scopes already sorted into a class.
-    classes: HashMap<Scope, &'static str>,
-}
-
-/// The classes a token can have, which `css/app.css` colors. Anything else is drawn as plain text.
-#[cfg(test)]
-const CLASSES: &[&str] = &[
-    "comment", "string", "keyword", "number", "function", "type", "constant", "variable",
-    "operator", "tag", "attr", "punct", "heading",
-];
-
-/// The class for one scope, from the start of its name. Particular names come before the general ones they start
-/// with.
-fn class_of(scope: &str) -> &'static str {
-    const RULES: &[(&str, &str)] = &[
-        ("comment", "comment"),
-        ("string", "string"),
-        ("constant.numeric", "number"),
-        ("constant.character.escape", "string"),
-        ("constant", "constant"),
-        ("keyword.operator", "operator"),
-        ("keyword", "keyword"),
-        ("storage.type", "type"),
-        ("storage", "keyword"),
-        ("entity.name.function", "function"),
-        ("support.function", "function"),
-        ("variable.function", "function"),
-        ("entity.name.tag", "tag"),
-        ("entity.other.attribute-name", "attr"),
-        ("entity.name", "type"),
-        ("entity.other.inherited-class", "type"),
-        ("support.type", "type"),
-        ("support.class", "type"),
-        ("variable.language", "constant"),
-        ("variable", "variable"),
-        ("markup.heading", "heading"),
-        ("punctuation", "punct"),
-    ];
-    RULES
-        .iter()
-        .find(|(prefix, _)| scope == *prefix || scope.starts_with(&format!("{}.", prefix)))
-        .map(|(_, class)| *class)
-        .unwrap_or("")
+    classes: Classifier,
 }
 
 /// The lines Go to Symbol reads from the highlighting, and the most symbols it gives.
 const SYMBOL_LINES: usize = 50_000;
 const MOST_SYMBOLS: usize = 2_000;
 
-/// The kind of symbol a scope names, for scopes that name what is defined.
-fn symbol_kind(scope: &str) -> Option<&'static str> {
-    let rest = scope.strip_prefix("entity.name.")?;
-    const KINDS: [(&str, &str); 12] = [
-        ("function", "function"),
-        ("method", "method"),
-        ("class", "class"),
-        ("struct", "struct"),
-        ("enum", "enum"),
-        ("trait", "interface"),
-        ("interface", "interface"),
-        ("type", "class"),
-        ("impl", "class"),
-        ("namespace", "namespace"),
-        ("module", "module"),
-        ("section", "string"),
-    ];
-    KINDS
-        .iter()
-        .find(|(prefix, _)| rest == *prefix || rest.starts_with(&format!("{}.", prefix)))
-        .map(|(_, kind)| *kind)
-}
-
 impl Doc {
     fn new(syntax: &str, text: &str) -> Self {
-        let syntax = SYNTAXES
-            .find_syntax_by_name(syntax)
-            .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+        let syntax = syntaxes().find_by_name(syntax).unwrap_or_else(|| syntaxes().plain_text());
         let lines = split_lines(text);
         Doc {
             bytes: lines.iter().map(|line| line.len() + 1).sum(),
             lines,
-            states: vec![(ParseState::new(syntax), ScopeStack::new())],
-            classes: HashMap::new(),
+            syntax,
+            states: vec![(0, Highlighter::new(syntax))],
+            classes: Classifier::default(),
         }
     }
 
-    fn class(&mut self, stack: &ScopeStack) -> &'static str {
-        let mut top = "";
-        for scope in stack.as_slice().iter().rev() {
-            let class = *self
-                .classes
-                .entry(*scope)
-                .or_insert_with(|| class_of(&scope.build_string()));
-            // Everything in a comment is the comment. A string's punctuation is the string, while what it
-            // interpolates, such as a variable, keeps its own class.
-            if class == "comment" {
-                return class;
-            }
-            if class == "string" {
-                return if top.is_empty() || top == "punct" {
-                    class
-                } else {
-                    top
-                };
-            }
-            if top.is_empty() {
-                top = class;
-            }
-        }
-        top
-    }
-
-    /// Replaces lines `from..to` with `lines`, and forgets the parse states after the first changed line. Refuses an
-    /// edit that would make the document larger than its limits, leaving it as it was.
-    fn edit(&mut self, from: usize, to: usize, lines: Vec<String>) -> Result<(), String> {
+    /// Replaces lines `from..to` with `lines`, and forgets the highlighters after the first changed line. Refuses an
+    /// edit that would make the document larger than its limits, leaving it as it was. The first line whose
+    /// highlighting the edit may change: `from`, or a line before it a `fail` on the lines edited can redo (a
+    /// Markdown heading's text, when the `===` under it is typed).
+    fn edit(&mut self, from: usize, to: usize, lines: Vec<String>) -> Result<usize, String> {
         let from = from.min(self.lines.len());
         let to = to.clamp(from, self.lines.len());
         let lines: Vec<String> = lines
@@ -256,134 +168,130 @@ impl Doc {
             bytes = 1;
         }
         self.bytes = bytes;
-        self.states.truncate(from / EVERY + 1);
-        Ok(())
+        self.states.retain(|(line, _)| *line <= from);
+        // (Where highlighting stands at the edit: the lines its branch points hold are those a fail can redo)
+        let (start, mut highlighter) = self.states.last().cloned().unwrap_or_else(|| (0, Highlighter::new(self.syntax)));
+        for index in start..from.min(self.lines.len()) {
+            self.highlight(&mut highlighter, index);
+        }
+        Ok(from.saturating_sub(highlighter.held_lines()))
+    }
+
+    /// Highlights line `index` with `highlighter` (a line too long to highlight as an empty one). The lines whose
+    /// highlighting is new, by number: this one, and any before it a `fail` redid.
+    fn highlight(&self, highlighter: &mut Highlighter, index: usize) -> Vec<(usize, HighlightedLine)> {
+        let line = &self.lines[index];
+        let text = if line.len() > LONG_LINE { "" } else { line.as_str() };
+        let done = highlighter.line(&format!("{}\n", text), syntaxes());
+        let first = index + 1 - done.len();
+        (first..).zip(done).collect()
     }
 
     /// The tokens of lines `from..to`: each line's runs of `(length in UTF-16 code units, class)`.
     fn tokens(&mut self, from: usize, to: usize) -> Vec<Vec<(usize, &'static str)>> {
-        let to = to.min(self.lines.len()).min(from + MOST_LINES);
+        let to = to.min(self.lines.len()).min(from.saturating_add(MOST_LINES));
         if from >= to {
             return Vec::new();
         }
-        let start = (from / EVERY).min(self.states.len() - 1);
-        let (mut state, mut stack) = self.states[start].clone();
-        let mut result = Vec::with_capacity(to - from);
-        for index in start * EVERY..to {
-            if index % EVERY == 0 && index / EVERY == self.states.len() {
-                self.states.push((state.clone(), stack.clone()));
+        let kept = self.states.iter().rposition(|(line, _)| *line <= from).unwrap_or(0);
+        let (start, mut highlighter) = self.states[kept].clone();
+        let mut result: Vec<Vec<(usize, &'static str)>> = vec![Vec::new(); to - from];
+        // (Past `to` while a branch point is held: a `fail` in the lines after can still redo those asked for, so
+        // they're highlighted until none is, or the most lines a fail rewinds)
+        let mut index = start;
+        while index < to || (!highlighter.settled() && index < self.lines.len() && index < to + MOST_REWOUND_LINES) {
+            let last = self.states.last().map_or(0, |(line, _)| *line);
+            if index >= last + EVERY && highlighter.settled() {
+                self.states.push((index, highlighter.clone()));
             }
-            let line = self.lines[index].clone();
-            let runs = if line.len() > LONG_LINE {
-                vec![(utf16_len(&line), "")]
-            } else {
-                self.parse(&line, &mut state, &mut stack)
-            };
-            if index >= from {
-                result.push(runs);
+            for (number, done) in self.highlight(&mut highlighter, index) {
+                if (from..to).contains(&number) {
+                    result[number - from] = self.runs(number, &done);
+                }
             }
+            index += 1;
         }
         result
+    }
+
+    /// Line `number`'s runs of `(length in UTF-16 code units, class)`, from its highlighting.
+    fn runs(&mut self, number: usize, done: &HighlightedLine) -> Vec<(usize, &'static str)> {
+        let line = &self.lines[number];
+        if line.len() > LONG_LINE {
+            return vec![(utf16_len(line), "")];
+        }
+        let mut at = 0;
+        self.classes
+            .runs(line, &done.stack, &done.ops, syntaxes().scopes())
+            .into_iter()
+            .map(|(length, class)| {
+                let run = (utf16_len(&line[at..at + length]), class);
+                at += length;
+                run
+            })
+            .collect()
     }
 
     /// What the file defines, from its syntax's `entity.name.*` scopes, for Go to Symbol where no language server
     /// is: `{name, kind, line, ch, endLine, endCh, depth}` as services/lsp.rs gives them, at most 2,000.
     fn symbols(&self) -> Vec<Value> {
-        let Some((first, _)) = self.states.first().cloned() else {
-            return Vec::new();
-        };
-        let mut state = first;
-        let mut stack = ScopeStack::new();
-        let mut found = Vec::new();
-        let mut kinds: HashMap<Scope, Option<&'static str>> = HashMap::new();
-        let mut kind_of = |stack: &ScopeStack| {
-            stack.as_slice().iter().rev().find_map(|scope| {
-                *kinds
-                    .entry(*scope)
-                    .or_insert_with(|| symbol_kind(&scope.build_string()))
-            })
-        };
-        for (index, line) in self.lines.iter().enumerate().take(SYMBOL_LINES) {
-            if line.len() > LONG_LINE {
-                continue;
+        let mut highlighter = Highlighter::new(self.syntax);
+        let mut classes = Classifier::default();
+        // Each line's symbols (a line a `fail` redoes has them found again)
+        let mut found: Vec<Vec<Value>> = Vec::new();
+        for index in 0..self.lines.len().min(SYMBOL_LINES) {
+            for (number, done) in self.highlight(&mut highlighter, index) {
+                found.truncate(number);
+                let symbols = self.line_symbols(number, &done, &mut classes);
+                found.push(symbols);
             }
-            let Ok(ops) = state.parse_line(&format!("{}\n", line), &SYNTAXES) else {
-                continue;
-            };
-            let mut at = 0;
-            let mut name: Option<(usize, usize, &'static str)> = None;
-            let close = |name: &mut Option<(usize, usize, &'static str)>,
-                         found: &mut Vec<Value>| {
-                if let Some((start, end, kind)) = name.take() {
-                    let text = line[start..end].trim();
-                    if !text.is_empty() && found.len() < MOST_SYMBOLS {
-                        let ch = utf16_len(&line[..start]) + utf16_len(&line[start..end])
-                            - utf16_len(line[start..end].trim_start());
-                        found.push(serde_json::json!({
-                            "name": text, "kind": kind, "detail": "", "depth": 0,
-                            "line": index, "ch": ch, "endLine": index, "endCh": ch + utf16_len(text),
-                        }));
-                    }
-                }
-            };
-            for (position, op) in ops {
-                let position = position.min(line.len());
-                if position > at {
-                    match kind_of(&stack) {
-                        Some(kind) => match &mut name {
-                            Some((_, end, _)) if *end == at => *end = position,
-                            _ => {
-                                close(&mut name, &mut found);
-                                name = Some((at, position, kind));
-                            }
-                        },
-                        None => close(&mut name, &mut found),
-                    }
-                    at = position;
-                }
-                let _ = stack.apply(&op);
-            }
-            close(&mut name, &mut found);
         }
-        found
+        found.into_iter().flatten().take(MOST_SYMBOLS).collect()
     }
 
-    fn parse(
-        &mut self,
-        line: &str,
-        state: &mut ParseState,
-        stack: &mut ScopeStack,
-    ) -> Vec<(usize, &'static str)> {
-        let with_newline = format!("{}\n", line);
-        let Ok(ops) = state.parse_line(&with_newline, &SYNTAXES) else {
-            return vec![(utf16_len(line), "")];
-        };
-        let mut runs: Vec<(usize, &'static str)> = Vec::new();
-        let push = |runs: &mut Vec<(usize, &'static str)>, text: &str, class: &'static str| {
-            let length = utf16_len(text);
-            if length == 0 {
-                return;
-            }
-            match runs.last_mut() {
-                Some(last) if last.1 == class => last.0 += length,
-                _ => runs.push((length, class)),
-            }
-        };
+    /// The symbols line `number` defines.
+    fn line_symbols(&self, number: usize, done: &HighlightedLine, classes: &mut Classifier) -> Vec<Value> {
+        let line = &self.lines[number];
+        let mut found = Vec::new();
+        if line.len() > LONG_LINE {
+            return found;
+        }
+        let scopes = syntaxes().scopes();
+        let mut stack = done.stack.clone();
         let mut at = 0;
-        for (position, op) in ops {
-            let position = position.min(line.len());
+        let mut name: Option<(usize, usize, &'static str)> = None;
+        let close = |name: &mut Option<(usize, usize, &'static str)>, found: &mut Vec<Value>| {
+            if let Some((start, end, kind)) = name.take() {
+                let text = line[start..end].trim();
+                if !text.is_empty() {
+                    let ch = utf16_len(&line[..start]) + utf16_len(&line[start..end])
+                        - utf16_len(line[start..end].trim_start());
+                    found.push(serde_json::json!({
+                        "name": text, "kind": kind, "detail": "", "depth": 0,
+                        "line": number, "ch": ch, "endLine": number, "endCh": ch + utf16_len(text),
+                    }));
+                }
+            }
+        };
+        for (position, op) in &done.ops {
+            let position = (*position).min(line.len());
             if position > at {
-                let class = self.class(stack);
-                push(&mut runs, &line[at..position], class);
+                match classes.symbol(stack.as_slice(), scopes) {
+                    Some(kind) => match &mut name {
+                        Some((_, end, _)) if *end == at => *end = position,
+                        _ => {
+                            close(&mut name, &mut found);
+                            name = Some((at, position, kind));
+                        }
+                    },
+                    None => close(&mut name, &mut found),
+                }
                 at = position;
             }
-            let _ = stack.apply(&op);
+            stack.apply(op);
         }
-        if at < line.len() {
-            let class = self.class(stack);
-            push(&mut runs, &line[at..], class);
-        }
-        runs
+        close(&mut name, &mut found);
+        found
     }
 }
 
@@ -405,14 +313,21 @@ pub(crate) fn syntax_for(path: &str, text: &str) -> String {
         .rsplit_once('.')
         .map(|(_, extension)| extension)
         .unwrap_or("");
+    // (Node's module extensions, which the bundled syntaxes don't list, are their language's)
+    let lower = extension.to_lowercase();
+    let extension = match lower.as_str() {
+        "mjs" | "cjs" => "js",
+        "mts" | "cts" => "ts",
+        _ => lower.as_str(),
+    };
     let first_line = text.lines().next().unwrap_or("");
     [extension, name, &name.to_lowercase()]
         .iter()
         .filter(|candidate| !candidate.is_empty())
-        .find_map(|candidate| SYNTAXES.find_syntax_by_extension(candidate))
-        .or_else(|| SYNTAXES.find_syntax_by_first_line(first_line))
+        .find_map(|candidate| syntaxes().find_by_extension(candidate))
+        .or_else(|| syntaxes().find_by_first_line(first_line))
         .map(|syntax| syntax.name.clone())
-        .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text().name.clone())
+        .unwrap_or_else(|| syntaxes().plain_text().name.clone())
 }
 
 /// The tokens of all of `text` (each line's runs: its length in UTF-16 units and class), highlighted as a file
@@ -427,8 +342,9 @@ pub fn highlight_text(path: &str, text: &str) -> Vec<Vec<(usize, &'static str)>>
     doc.tokens(0, count)
 }
 
-fn with_docs<T>(work: impl FnOnce(&mut Docs) -> T) -> Result<T, String> {
-    let mut docs = DOCS
+fn with_docs<T>(docs: &HighlightDocs, work: impl FnOnce(&mut Docs) -> T) -> Result<T, String> {
+    let mut docs = docs
+        .0
         .lock()
         .map_err(|err| format!("Highlighting: {}", err))?;
     Ok(work(&mut docs))
@@ -439,11 +355,12 @@ const NOT_OPEN: &str = "Highlighting: The document isn't open.";
 /// Runs `work` on `key`'s document under its own lock, off the async threads. The shared list is only held long
 /// enough to find the document, mark it used, and note its size.
 async fn with_doc<T: Send + 'static>(
+    docs: HighlightDocs,
     key: DocKey,
     work: impl FnOnce(&mut Doc) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     task::spawn_blocking(move || {
-        let doc = with_docs(|docs| {
+        let doc = with_docs(&docs, |docs| {
             docs.touch(&key);
             docs.open.get(&key).map(|entry| entry.doc.clone())
         })?
@@ -453,7 +370,7 @@ async fn with_doc<T: Send + 'static>(
             let result = work(&mut doc);
             (result, doc.bytes)
         };
-        with_docs(|docs| match docs.open.get_mut(&key) {
+        with_docs(&docs, |docs| match docs.open.get_mut(&key) {
             // Still the same document, not one opened again under its id meanwhile.
             Some(entry) if Arc::ptr_eq(&entry.doc, &doc) => {
                 if result.is_err() {
@@ -472,6 +389,7 @@ async fn with_doc<T: Send + 'static>(
 
 /// Opens `owner`'s document `doc_id`, replacing one of theirs with that id. Returns the name of the syntax chosen.
 pub(crate) async fn open(
+    docs: HighlightDocs,
     owner: String,
     doc_id: String,
     path: String,
@@ -484,7 +402,7 @@ pub(crate) async fn open(
     task::spawn_blocking(move || {
         let syntax = syntax_for(&path, &text);
         let doc = Doc::new(&syntax, &text);
-        with_docs(|docs| docs.insert((owner, doc_id), doc))?;
+        with_docs(&docs, |docs| docs.insert((owner, doc_id), doc))?;
         Ok(syntax)
     })
     .await
@@ -493,15 +411,17 @@ pub(crate) async fn open(
 
 /// Replaces lines `from_line..to_line` of `owner`'s document with `lines`. An edit too large for it closes it, so
 /// its text is drawn plain from then on rather than highlighted from text that no longer matches. The window sends
-/// its edits one at a time, each once the last is done, so they arrive in the order they were made.
+/// its edits one at a time, each once the last is done, so they arrive in the order they were made. The first line
+/// whose highlighting the edit may change, which can be before `from_line`: the window asks for those lines again.
 pub(crate) async fn edit(
+    docs: HighlightDocs,
     owner: String,
     doc_id: String,
     from_line: usize,
     to_line: usize,
     lines: Vec<String>,
-) -> Result<(), String> {
-    with_doc((owner, doc_id), move |doc| {
+) -> Result<usize, String> {
+    with_doc(docs, (owner, doc_id), move |doc| {
         doc.edit(from_line, to_line, lines)
     })
     .await
@@ -509,21 +429,22 @@ pub(crate) async fn edit(
 
 /// The tokens of lines `from..to` of `owner`'s document.
 pub(crate) async fn lines(
+    docs: HighlightDocs,
     owner: String,
     doc_id: String,
     from: usize,
     to: usize,
 ) -> Result<Vec<Vec<(usize, &'static str)>>, String> {
-    with_doc((owner, doc_id), move |doc| Ok(doc.tokens(from, to))).await
+    with_doc(docs, (owner, doc_id), move |doc| Ok(doc.tokens(from, to))).await
 }
 
 /// What `owner`'s document defines, from its highlighting.
-pub(crate) async fn symbols(owner: String, doc_id: String) -> Result<Vec<Value>, String> {
-    with_doc((owner, doc_id), move |doc| Ok(doc.symbols())).await
+pub(crate) async fn symbols(docs: HighlightDocs, owner: String, doc_id: String) -> Result<Vec<Value>, String> {
+    with_doc(docs, (owner, doc_id), move |doc| Ok(doc.symbols())).await
 }
 
-pub(crate) async fn close(owner: String, doc_id: String) -> Result<(), String> {
-    task::spawn_blocking(move || with_docs(|docs| docs.remove(&(owner, doc_id))))
+pub(crate) async fn close(docs: HighlightDocs, owner: String, doc_id: String) -> Result<(), String> {
+    task::spawn_blocking(move || with_docs(&docs, |docs| docs.remove(&(owner, doc_id))))
         .await
         .map_err(|err| err.to_string())?
 }
@@ -531,6 +452,17 @@ pub(crate) async fn close(owner: String, doc_id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabric_highlight::classes::{CLASSES, class_of};
+
+    /// Lines asked for from past any document's end are none, whatever number is sent (the largest overflowed the
+    /// sum that limits a request, which ended the request's thread with the document's lock held).
+    #[test]
+    fn lines_asked_for_from_the_largest_number_are_none() {
+        let mut doc = Doc::new("Rust", "fn main() {}\nlet a = 1;");
+        assert!(doc.tokens(usize::MAX, usize::MAX).is_empty());
+        assert!(doc.tokens(usize::MAX - 5, usize::MAX).is_empty());
+        assert_eq!(doc.tokens(0, usize::MAX).len(), 2);
+    }
 
     fn tokens(path: &str, text: &str) -> Vec<Vec<(usize, &'static str)>> {
         highlight_text(path, text)
@@ -550,6 +482,13 @@ mod tests {
         }
         assert_eq!(at, units.len(), "the runs cover the line");
         result
+    }
+
+    #[test]
+    fn javascript_and_typescript_modules_are_highlighted_as_their_language() {
+        for (path, syntax) in [("vitest.config.mjs", "JavaScript"), ("a.cjs", "JavaScript"), ("A.MJS", "JavaScript"), ("a.mts", "TypeScript"), ("a.cts", "TypeScript")] {
+            assert_eq!(syntax_for(path, ""), syntax, "{path}");
+        }
     }
 
     #[test]
@@ -599,6 +538,27 @@ mod tests {
             runs.iter().map(|run| run.0).sum::<usize>(),
             text.encode_utf16().count()
         );
+    }
+
+    #[test]
+    fn proxy_terminal_gets_its_classes() {
+        let script = "# note\nlet script = \"PowerShell/$name.ps1\"\ncargo run --release -- translate $script | lines\nif $x eqi \"a\" { exit 1 }";
+        let lines: Vec<&str> = script.split('\n').collect();
+        let runs = tokens("block.proxsh", script);
+        assert_eq!(classed(lines[0], &runs[0]), vec![("# note".to_string(), "comment")]);
+        let set = classed(lines[1], &runs[1]);
+        for expected in [("let", "keyword"), ("$name", "variable")] {
+            assert!(set.contains(&(expected.0.into(), expected.1)), "{expected:?} in {set:?}");
+        }
+        let run = classed(lines[2], &runs[2]);
+        for expected in [("cargo", "function"), ("--release", "variable"), ("$script", "variable"), ("lines", "function")] {
+            assert!(run.contains(&(expected.0.into(), expected.1)), "{expected:?} in {run:?}");
+        }
+        let condition = classed(lines[3], &runs[3]);
+        for expected in [("if", "keyword"), ("eqi", "operator"), ("1", "number")] {
+            assert!(condition.contains(&(expected.0.into(), expected.1)), "{expected:?} in {condition:?}");
+        }
+        assert_eq!(syntax_for("Publish.proxsh", ""), "Proxy Terminal");
     }
 
     #[test]
@@ -704,6 +664,28 @@ mod tests {
         assert_eq!(found.iter().filter(|item| item.0 == "total").count(), 1);
     }
 
+    /// An edit a `fail` reaches back from says which lines before it changed, and they're highlighted as changed:
+    /// typing `===` under a line makes that line a Markdown heading (2026-12-12: the editor kept the line plain).
+    #[test]
+    fn an_edit_says_which_lines_before_it_a_fail_redid() {
+        let mut doc = Doc::new("Markdown", "Title\n\nmore");
+        let before = doc.tokens(0, 3);
+        assert_eq!(doc.edit(1, 2, vec!["===".into()]).unwrap(), 0, "the title's line can change");
+        let after = doc.tokens(0, 3);
+        assert_ne!(after[0], before[0]);
+        assert_eq!(after[0], vec![(5, "heading")]);
+        assert_eq!(doc.edit(2, 3, vec!["text".into()]).unwrap(), 2, "a line after the heading changes none before it");
+    }
+
+    /// Lines asked for are highlighted as the lines after them make them, though those aren't asked for: a line
+    /// with `===` under it is a heading when only it is asked for (2026-12-12: highlighting stopped at the last line
+    /// asked for, before the `fail` under it).
+    #[test]
+    fn lines_asked_for_are_highlighted_as_the_lines_after_them_make_them() {
+        let mut doc = Doc::new("Markdown", "# Repo\n\nWords.\n===\n");
+        assert_eq!(doc.tokens(2, 3), vec![vec![(6, "heading")]]);
+    }
+
     #[test]
     fn unknown_files_are_plain() {
         let runs = tokens("notes.unknown", "just words");
@@ -745,9 +727,9 @@ mod tests {
 
     #[tokio::test]
     async fn each_window_and_browser_sees_only_its_own_documents() {
+        let docs = HighlightDocs::default();
         let (desk, phone) = (window_owner("test-own-a"), browser_owner("test-own-b"));
-        open(
-            desk.clone(),
+        open(docs.clone(), desk.clone(),
             "doc".into(),
             "a.rs".into(),
             "fn a() {}".into(),
@@ -755,23 +737,22 @@ mod tests {
         .await
         .unwrap();
         // Another owner using the same id opens its own document, and can't change or close the first.
-        open(phone.clone(), "doc".into(), "b.txt".into(), "plain".into())
+        open(docs.clone(), phone.clone(), "doc".into(), "b.txt".into(), "plain".into())
             .await
             .unwrap();
-        edit(phone.clone(), "doc".into(), 0, 1, vec!["changed".into()])
+        edit(docs.clone(), phone.clone(), "doc".into(), 0, 1, vec!["changed".into()])
             .await
             .unwrap();
-        close(phone.clone(), "doc".into()).await.unwrap();
-        assert!(lines(phone.clone(), "doc".into(), 0, 1).await.is_err());
-        let mine = lines(desk.clone(), "doc".into(), 0, 1).await.unwrap();
+        close(docs.clone(), phone.clone(), "doc".into()).await.unwrap();
+        assert!(lines(docs.clone(), phone.clone(), "doc".into(), 0, 1).await.is_err());
+        let mine = lines(docs.clone(), desk.clone(), "doc".into(), 0, 1).await.unwrap();
         assert_eq!(
             mine[0].iter().map(|run| run.0).sum::<usize>(),
             "fn a() {}".len()
         );
         // Opening many documents only pushes out the opener's own.
         for at in 0..MOST_DOCS + 5 {
-            open(
-                phone.clone(),
+            open(docs.clone(), phone.clone(),
                 format!("flood{at}"),
                 "x.txt".into(),
                 "x".into(),
@@ -779,22 +760,36 @@ mod tests {
             .await
             .unwrap();
         }
-        assert!(lines(desk.clone(), "doc".into(), 0, 1).await.is_ok());
-        assert!(lines(phone.clone(), "flood0".into(), 0, 1).await.is_err());
+        assert!(lines(docs.clone(), desk.clone(), "doc".into(), 0, 1).await.is_ok());
+        assert!(lines(docs.clone(), phone.clone(), "flood0".into(), 0, 1).await.is_err());
         assert!(
-            lines(phone.clone(), format!("flood{}", MOST_DOCS + 4), 0, 1)
+            lines(docs.clone(), phone.clone(), format!("flood{}", MOST_DOCS + 4), 0, 1)
                 .await
                 .is_ok()
         );
         // Asking about a document that isn't open doesn't count it as open.
-        let _ = lines(phone.clone(), "never".into(), 0, 1).await;
+        let _ = lines(docs.clone(), phone.clone(), "never".into(), 0, 1).await;
         assert!(
-            with_docs(|docs| docs.order.iter().all(|key| docs.open.contains_key(key))).unwrap()
+            with_docs(&docs, |docs| docs.order.iter().all(|key| docs.open.contains_key(key))).unwrap()
         );
         for at in 0..MOST_DOCS + 5 {
-            close(phone.clone(), format!("flood{at}")).await.unwrap();
+            close(docs.clone(), phone.clone(), format!("flood{at}")).await.unwrap();
         }
-        close(desk, "doc".into()).await.unwrap();
+        close(docs.clone(), desk, "doc".into()).await.unwrap();
+    }
+
+    /// Two apps' documents are their own, even under the same owner and id: one app opening, changing or closing its
+    /// document never touches the other's (every app's were kept together, for the whole process).
+    #[tokio::test]
+    async fn two_apps_never_share_their_documents() {
+        let (one, two) = (HighlightDocs::default(), HighlightDocs::default());
+        let owner = window_owner("main");
+        open(one.clone(), owner.clone(), "doc".into(), "a.rs".into(), "fn a() {}".into()).await.unwrap();
+        assert!(lines(two.clone(), owner.clone(), "doc".into(), 0, 1).await.is_err(), "not open in the other app");
+        open(two.clone(), owner.clone(), "doc".into(), "b.txt".into(), "plain text here".into()).await.unwrap();
+        close(two.clone(), owner.clone(), "doc".into()).await.unwrap();
+        let mine = lines(one.clone(), owner.clone(), "doc".into(), 0, 1).await.unwrap();
+        assert_eq!(mine[0].iter().map(|run| run.0).sum::<usize>(), "fn a() {}".len(), "the first app's is its own and still open");
     }
 
     #[test]
@@ -811,17 +806,16 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn one_document_parsing_never_holds_up_another() {
+        let docs = HighlightDocs::default();
         let owner = window_owner("test-locks");
-        open(
-            owner.clone(),
+        open(docs.clone(), owner.clone(),
             "busy".into(),
             "a.rs".into(),
             "fn a() {}".into(),
         )
         .await
         .unwrap();
-        open(
-            owner.clone(),
+        open(docs.clone(), owner.clone(),
             "free".into(),
             "b.rs".into(),
             "fn b() {}".into(),
@@ -829,7 +823,7 @@ mod tests {
         .await
         .unwrap();
         // Hold the first document's own lock, as a long parse would.
-        let busy = with_docs(|docs| {
+        let busy = with_docs(&docs, |docs| {
             docs.open
                 .get(&(owner.clone(), "busy".to_string()))
                 .unwrap()
@@ -840,34 +834,35 @@ mod tests {
         let held = busy.lock().unwrap();
         let free = tokio::time::timeout(
             Duration::from_secs(60),
-            lines(owner.clone(), "free".into(), 0, 1),
+            lines(docs.clone(), owner.clone(), "free".into(), 0, 1),
         )
         .await;
         drop(held);
         assert!(free.expect("the other document waited").is_ok());
-        close(owner.clone(), "busy".into()).await.unwrap();
-        close(owner, "free".into()).await.unwrap();
+        close(docs.clone(), owner.clone(), "busy".into()).await.unwrap();
+        close(docs.clone(), owner, "free".into()).await.unwrap();
     }
 
     #[tokio::test]
     async fn documents_too_large_are_refused_on_open_and_edit() {
+        let docs = HighlightDocs::default();
         let owner = window_owner("test-size");
         let big = "x".repeat(DOC_BYTES + 1);
         assert!(
-            open(owner.clone(), "big".into(), "a.txt".into(), big.clone())
+            open(docs.clone(), owner.clone(), "big".into(), "a.txt".into(), big.clone())
                 .await
                 .is_err()
         );
-        open(owner.clone(), "small".into(), "a.txt".into(), "x".into())
+        open(docs.clone(), owner.clone(), "small".into(), "a.txt".into(), "x".into())
             .await
             .unwrap();
         assert!(
-            edit(owner.clone(), "small".into(), 0, 1, vec![big])
+            edit(docs.clone(), owner.clone(), "small".into(), 0, 1, vec![big])
                 .await
                 .is_err()
         );
         // Refused, it is closed, so it is drawn plain rather than from text that no longer matches.
-        assert!(lines(owner, "small".into(), 0, 1).await.is_err());
+        assert!(lines(docs.clone(), owner, "small".into(), 0, 1).await.is_err());
     }
 
     #[test]

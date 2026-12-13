@@ -1,5 +1,5 @@
 //! This computer, as the app asks it (`Os`). Its own checks start real programs and read the real system, so they're
-//! in the end-to-end tests (`e2e/`), never this crate's.
+//! in the end-to-end tests (`e2e/`), never this crate's; only what's worked out here without the system is tested here.
 
 use super::*;
 use std::process::Stdio;
@@ -90,6 +90,10 @@ impl Os for ThisComputer {
 
     fn host_name(&self) -> Option<String> {
         sysinfo::System::host_name().ok()
+    }
+
+    fn own_program(&self) -> Option<String> {
+        std::env::current_exe().ok().map(|path| running_program(path, std::process::id()).to_string_lossy().into_owned())
     }
 
     fn os_release(&self) -> Option<String> {
@@ -212,13 +216,20 @@ impl Os for ThisComputer {
 
     fn watch_files(&self, folder: &Path) -> Option<Box<dyn super::FileWatch>> {
         use notify::Watcher;
-        let (send, events) = std::sync::mpsc::channel();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = send.send(event);
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let into = pending.clone();
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let paths = match event {
+                Ok(event) if !event.need_rescan() => Some(event.paths),
+                _ => None,
+            };
+            if let Ok(mut pending) = into.lock() {
+                pending.add(paths);
+            }
         })
         .ok()?;
         watcher.watch(folder, notify::RecursiveMode::Recursive).ok()?;
-        Some(Box::new(SystemWatch { _watcher: watcher, events }))
+        Some(Box::new(SystemWatch { _watcher: watcher, pending }))
     }
 
     fn keep_awake(&self) -> Result<AwakeHold, String> {
@@ -262,23 +273,61 @@ impl Os for ThisComputer {
     }
 }
 
-static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| client(false));
-static HTTPS_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| client(true));
+static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| client(false, false));
+static HTTPS_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| client(true, false));
+/// The clients for requests carrying headers of their own (a page request's secrets, a token), which follow a redirect
+/// only to the same place (`follows`).
+static KEPT_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| client(false, true));
+static KEPT_HTTPS_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| client(true, true));
 
-fn client(https_only: bool) -> Option<reqwest::Client> {
+fn client(https_only: bool, kept: bool) -> Option<reqwest::Client> {
     crate::common::use_tls();
-    reqwest::Client::builder()
-        .user_agent("TaskProxy")
-        .https_only(https_only)
-        .build()
-        .ok()
+    let builder = reqwest::Client::builder().user_agent("TaskProxy").https_only(https_only);
+    let builder = if kept { builder.redirect(kept_redirects()) } else { builder };
+    builder.build().ok()
+}
+
+/// Redirects followed only where `follows` says (at most 10), else the redirect is the answer: for any client whose
+/// requests carry headers that may be secret (a token, an AI provider's key), which reqwest sends on to wherever a
+/// redirect names but for Authorization and Cookie.
+pub(crate) fn kept_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let from = attempt.previous().last().cloned();
+        match from {
+            Some(from) if attempt.previous().len() < 10 && follows(&from, attempt.url()) => attempt.follow(),
+            _ => attempt.stop(),
+        }
+    })
+}
+
+/// Why an address couldn't be read, naming only its host: its path and query (a webhook's key, a token) never, and
+/// reqwest's own words without the address it puts in them.
+fn unreached(url: &str, err: reqwest::Error) -> String {
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| String::from("the address"));
+    format!("Could not reach {host}: {}", err.without_url())
+}
+
+/// Whether a header says only what's wanted back (`Accept`), never anything secret, so a request carrying only such
+/// headers follows redirects anywhere, as a download does.
+fn harmless_header(name: &str) -> bool {
+    ["accept", "accept-language", "accept-encoding", "user-agent", "content-type"].iter().any(|h| name.trim().eq_ignore_ascii_case(h))
+}
+
+/// Whether a request carrying headers of its own follows a redirect from `from` to `to`: only to the same scheme, host
+/// and port. Elsewhere (another host, or from https to http) its headers, which reqwest sends on but for
+/// Authorization and Cookie, would reach whoever the redirect names.
+pub(crate) fn follows(from: &url::Url, to: &url::Url) -> bool {
+    from.scheme() == to.scheme() && from.host_str() == to.host_str() && from.port_or_known_default() == to.port_or_known_default()
 }
 
 async fn http_get(request: HttpGet) -> Result<HttpAnswer, String> {
-    let client = if request.https_only {
-        HTTPS_CLIENT.as_ref()
-    } else {
-        CLIENT.as_ref()
+    // (With headers of its own that may be secret, such as a token, a redirect elsewhere isn't followed)
+    let plain = request.headers.iter().all(|(name, _)| harmless_header(name));
+    let client = match (request.https_only, plain) {
+        (true, true) => HTTPS_CLIENT.as_ref(),
+        (false, true) => CLIENT.as_ref(),
+        (true, false) => KEPT_HTTPS_CLIENT.as_ref(),
+        (false, false) => KEPT_CLIENT.as_ref(),
     }
     .ok_or_else(|| String::from("HTTP is not available."))?;
     let mut asked = client.get(&request.url).timeout(request.timeout);
@@ -288,10 +337,10 @@ async fn http_get(request: HttpGet) -> Result<HttpAnswer, String> {
     let mut response = asked
         .send()
         .await
-        .map_err(|err| format!("Could not reach {}: {}", request.url, err))?;
+        .map_err(|err| unreached(&request.url, err))?;
     let status = response.status().as_u16();
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(|err| unreached(&request.url, err))? {
         if body.len() + chunk.len() > request.most {
             return Err(format!(
                 "The download is larger than {} KB.",
@@ -308,13 +357,15 @@ async fn http_send(request: HttpSend) -> Result<HttpReply, String> {
     let routed = match (request.via, url::Url::parse(&request.url).ok().and_then(|u| u.host_str().map(String::from))) {
         (Some(via), Some(host)) => {
             crate::common::use_tls();
-            Some(reqwest::Client::builder().user_agent("TaskProxy").resolve(&host, via).build().map_err(|err| err.to_string())?)
+            Some(reqwest::Client::builder().user_agent("TaskProxy").resolve(&host, via).redirect(kept_redirects()).build().map_err(|err| err.to_string())?)
         }
         _ => None,
     };
+    // (A request as written carries its own headers, secrets among them: a redirect elsewhere is the answer, never
+    // followed with them)
     let client = match &routed {
         Some(client) => client,
-        None => CLIENT.as_ref().ok_or_else(|| String::from("HTTP is not available."))?,
+        None => KEPT_CLIENT.as_ref().ok_or_else(|| String::from("HTTP is not available."))?,
     };
     let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| format!("{} isn't an HTTP method.", request.method))?;
     let mut asked = client.request(method, &request.url).timeout(request.timeout);
@@ -324,11 +375,11 @@ async fn http_send(request: HttpSend) -> Result<HttpReply, String> {
     if !request.body.is_empty() {
         asked = asked.body(request.body.clone());
     }
-    let mut response = asked.send().await.map_err(|err| format!("Could not reach {}: {}", request.url, err))?;
+    let mut response = asked.send().await.map_err(|err| unreached(&request.url, err))?;
     let status = response.status().as_u16();
     let headers = response.headers().iter().map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).to_string())).collect();
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(|err| unreached(&request.url, err))? {
         if body.len() + chunk.len() > request.most {
             return Err(format!("The answer is larger than {} KB.", request.most / 1024));
         }
@@ -671,21 +722,152 @@ impl PtyProcess for PtyChild {
     }
 }
 
+/// The most changed paths kept between two looks at a watched folder: past it, everything is looked at again.
+const MOST_CHANGES: usize = 20_000;
+
+/// What a watched folder's events said since it was last asked: the paths changed, or that there's too much to say.
+/// Kept to `MOST_CHANGES` paths, since nothing may ask for a long while (triggers paused, a project's triggers file
+/// unreadable, tests running) while a build changes files by the million: every event was kept until asked for.
+#[derive(Default)]
+struct Pending {
+    paths: Vec<PathBuf>,
+    rescan: bool,
+}
+
+impl Pending {
+    /// Adds an event's paths, or with None that the system couldn't say what changed.
+    fn add(&mut self, paths: Option<Vec<PathBuf>>) {
+        match paths {
+            Some(paths) if !self.rescan && self.paths.len() + paths.len() <= MOST_CHANGES => self.paths.extend(paths),
+            _ => {
+                self.rescan = true;
+                self.paths = Vec::new();
+            }
+        }
+    }
+
+    fn take(&mut self) -> super::FileChanges {
+        let paths = std::mem::take(&mut self.paths);
+        if std::mem::take(&mut self.rescan) { super::FileChanges::Rescan } else { super::FileChanges::Paths(paths) }
+    }
+}
+
 /// A folder watched through the system's file events (notify's watcher for this system).
 struct SystemWatch {
     _watcher: notify::RecommendedWatcher,
-    events: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    pending: Arc<Mutex<Pending>>,
 }
 
 impl super::FileWatch for SystemWatch {
     fn take(&mut self) -> super::FileChanges {
-        let mut paths = Vec::new();
-        for event in self.events.try_iter() {
-            match event {
-                Ok(event) if !event.need_rescan() => paths.extend(event.paths),
-                _ => return super::FileChanges::Rescan,
-            }
+        match self.pending.lock() {
+            Ok(mut pending) => pending.take(),
+            Err(_) => super::FileChanges::Rescan,
         }
-        super::FileChanges::Paths(paths)
+    }
+}
+
+/// The file of this program, to start it again. On Linux, once the file is replaced while it runs (rebuilt, or updated
+/// by a package manager), the system names it `<path> (deleted)`, which can't be started (scripts failed with
+/// "taskproxy-native (deleted): No such file or directory"): the program now at its path is started instead.
+pub(crate) fn this_program() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(live_program)
+}
+
+/// This program as it runs now (process `pid`), to run scripts with. On Linux, a program whose file was removed or
+/// replaced is still there under `/proc`: the file at its path may not be (a build folder cleaned, a build not
+/// finished), and every script failed with "taskproxy-native: No such file or directory".
+fn running_program(path: PathBuf, pid: u32) -> PathBuf {
+    if live_program(path.clone()) == path { path } else { PathBuf::from(format!("/proc/{pid}/exe")) }
+}
+
+fn live_program(path: PathBuf) -> PathBuf {
+    if cfg!(target_os = "linux")
+        && !path.exists()
+        && let Some(replaced) = path.to_str().and_then(|text| text.strip_suffix(" (deleted)"))
+    {
+        return PathBuf::from(replaced);
+    }
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os::FileChanges;
+
+    /// A program replaced while it runs is started from its path, not from the name Linux gives the removed file.
+    #[test]
+    fn a_program_replaced_while_it_runs_is_started_from_its_path() {
+        let gone = PathBuf::from("/no/such/folder/taskproxy-native (deleted)");
+        let expected = if cfg!(target_os = "linux") { PathBuf::from("/no/such/folder/taskproxy-native") } else { gone.clone() };
+        assert_eq!(live_program(gone), expected);
+        // (A file truly named so, still there, is left as it is)
+        let here = std::env::temp_dir().join(format!("live-program-{} (deleted)", std::process::id()));
+        std::fs::write(&here, b"").unwrap();
+        assert_eq!(live_program(here.clone()), here);
+        let _ = std::fs::remove_file(&here);
+        assert_eq!(live_program(PathBuf::from("/usr/bin/taskproxy")), PathBuf::from("/usr/bin/taskproxy"));
+    }
+
+    /// A program whose file is gone (its build folder cleaned while it ran) still runs scripts, from its running copy:
+    /// each failed with "No such file or directory".
+    #[test]
+    fn a_program_whose_file_is_gone_runs_scripts_from_its_running_copy() {
+        let gone = PathBuf::from("/no/such/folder/taskproxy-native (deleted)");
+        let expected = if cfg!(target_os = "linux") { PathBuf::from("/proc/42/exe") } else { gone.clone() };
+        assert_eq!(running_program(gone, 42), expected);
+        assert_eq!(running_program(PathBuf::from("/usr/bin/taskproxy"), 42), PathBuf::from("/usr/bin/taskproxy"));
+    }
+
+    /// A request carrying headers of its own follows a redirect only to the same scheme, host and port: one to another
+    /// host, or from https to http, was followed with its headers (a page request's secret `X-Api-Key` sent on).
+    #[test]
+    fn a_redirect_is_followed_only_to_the_same_place() {
+        let url = |u: &str| url::Url::parse(u).unwrap();
+        let from = url("https://api.example.com/v1/items");
+        assert!(follows(&from, &url("https://api.example.com/v2/items?page=2")));
+        assert!(follows(&from, &url("https://api.example.com:443/v2")));
+        assert!(!follows(&from, &url("https://other.example.net/v1/items")));
+        assert!(!follows(&from, &url("http://api.example.com/v1/items")));
+        assert!(!follows(&from, &url("https://api.example.com:8443/v1/items")));
+        // (A request with only `Accept` follows redirects anywhere, as a download does; one with a token doesn't)
+        assert!(harmless_header("Accept") && !harmless_header("Authorization") && !harmless_header("X-Api-Key"));
+    }
+
+    /// Why an address couldn't be reached names its host, never its path or query, which can hold a secret (a
+    /// webhook's key, a token): the whole address was in the error, twice with reqwest's own words.
+    #[tokio::test]
+    async fn an_address_that_cant_be_reached_is_said_without_its_secrets() {
+        // (Loopback's port 1, where nothing listens: refused at once)
+        let url = format!("http://127.0.0.1:1/hooks/{}?token={}", "path-secret-1234", "query-secret-5678");
+        let get = HttpGet { url: url.clone(), headers: Vec::new(), most: 1024, https_only: false, timeout: Duration::from_secs(30) };
+        let send = HttpSend { method: String::from("POST"), url, headers: Vec::new(), body: Vec::new(), most: 1024, timeout: Duration::from_secs(30), via: None };
+        for err in [http_get(get).await.unwrap_err(), http_send(send).await.unwrap_err()] {
+            assert!(err.starts_with("Could not reach 127.0.0.1"), "{err}");
+            assert!(!err.contains("secret") && !err.contains("/hooks"), "{err}");
+        }
+    }
+
+    /// Events nobody asks about for a long while are kept only so far: past that, what's kept is let go, and the
+    /// next look is told to look at everything again (every event was kept until memory ran out).
+    #[test]
+    fn changes_nobody_asks_about_are_kept_only_so_far() {
+        let mut pending = Pending::default();
+        pending.add(Some(vec![PathBuf::from("a"), PathBuf::from("b")]));
+        assert_eq!(pending.take(), FileChanges::Paths(vec![PathBuf::from("a"), PathBuf::from("b")]));
+        assert_eq!(pending.take(), FileChanges::Paths(Vec::new()));
+        for n in 0..3 * MOST_CHANGES {
+            pending.add(Some(vec![PathBuf::from(n.to_string())]));
+            assert!(pending.paths.len() <= MOST_CHANGES);
+        }
+        assert_eq!(pending.take(), FileChanges::Rescan);
+        // Asked: it starts afresh
+        pending.add(Some(vec![PathBuf::from("c")]));
+        assert_eq!(pending.take(), FileChanges::Paths(vec![PathBuf::from("c")]));
+        // The system couldn't say what changed
+        pending.add(None);
+        pending.add(Some(vec![PathBuf::from("d")]));
+        assert_eq!(pending.take(), FileChanges::Rescan);
     }
 }

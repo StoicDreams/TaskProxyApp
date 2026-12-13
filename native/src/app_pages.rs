@@ -233,8 +233,17 @@ fn chosen_tab(app: &AppCtx, key: &str, tabs: &[PageTab]) -> usize {
         .min(tabs.len().saturating_sub(1))
 }
 
-/// Keeps `name` as the tab chosen at `key`, at once for this run, and in the app's data with every other kept.
+/// Tab sets whose tab chosen last couldn't be kept in the app's data, and why: said under their tabs until another is
+/// chosen there or it's dismissed.
+static NOT_KEPT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Keeps `name` as the tab chosen at `key`, at once for this run, and in the app's data with every other kept (one
+/// that couldn't be says why under its tabs, as a page's do: the failure was dropped, and help opened on another tab
+/// next time, 2026-12-10).
 fn keep_tab(app: &AppCtx, key: &str, name: &str) {
+    if let Ok(mut not_kept) = NOT_KEPT.lock() {
+        not_kept.remove(key);
+    }
     CHOSEN.with(|c| c.borrow_mut().insert(key.to_string(), name.to_string()));
     let mut kept = taskproxy::shell_view::app_value(app, TABS_KEY);
     if !kept.is_object() {
@@ -247,12 +256,30 @@ fn keep_tab(app: &AppCtx, key: &str, name: &str) {
         }
     });
     let args = json!({ "patch": { "set": { TABS_KEY: kept } }, "screen": "native-docs" });
-    let app = app.clone();
+    let (app, key) = (app.clone(), key.to_string());
     taskproxy::app::spawn_ordered(app.turns(), async move {
-        if let Ok(args) = taskproxy::commands::Args::new(args) {
-            let _ = taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await;
+        let kept = match taskproxy::commands::Args::new(args) {
+            Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await.map(|_| ()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = kept {
+            if let Ok(mut not_kept) = NOT_KEPT.lock() {
+                not_kept.insert(key, err);
+            }
+            app.host().emit(crate::ui::REDRAW, &Value::Null, None);
         }
     });
+}
+
+/// Why the tab chosen at `key` couldn't be kept, under its tabs until dismissed or another is chosen.
+fn not_kept_ui(ui: &mut Ui, key: &str) {
+    let said = NOT_KEPT.lock().ok().and_then(|n| n.get(key).cloned());
+    if let Some(err) = said
+        && crate::widgets::alert(ui, &format!("The tab shown couldn't be kept for next time: {err}"), "warning", true)
+        && let Ok(mut not_kept) = NOT_KEPT.lock()
+    {
+        not_kept.remove(key);
+    }
 }
 
 /// A tab set: the tab chosen (`chosen_tab`), across the top or down the side, then what it holds.
@@ -279,10 +306,14 @@ fn tabs_ui(ui: &mut Ui, app: &AppCtx, path: &str, key: &str, side: bool, tabs: &
                 }
             });
             let w = ui.available_width();
-            ui.vertical_sized(w, |ui| clicked = parts_ui(ui, app, path, &tabs[shown].parts, &mut sets, control));
+            ui.vertical_sized(w, |ui| {
+                not_kept_ui(ui, key);
+                clicked = parts_ui(ui, app, path, &tabs[shown].parts, &mut sets, control);
+            });
         });
     } else {
         ui.tabs(&mut chosen, &names);
+        not_kept_ui(ui, key);
         clicked = parts_ui(ui, app, path, &tabs[shown].parts, &mut sets, control);
     }
     *tab_sets += count(tabs);
@@ -385,7 +416,8 @@ mod tests {
         h.click(Role::Tab, "Scripts & Variables").steps(2);
         let tree = h.tree().dump();
         assert!(h.query(Role::Button, "Copy code").is_some(), "{tree}");
-        assert!(!tree.contains("Run script"), "no Run in help: {tree}");
+        // (Its text names "Run scripts on")
+        assert!(h.all(Role::Button).iter().all(|b| !b.label.starts_with("Run script")), "no Run in help: {tree}");
         assert!(!tree.contains("{key:"), "keys filled: {tree}");
         assert!(tree.contains("Variables in a script"), "a titled block shows its title: {tree}");
     }
@@ -444,5 +476,23 @@ mod tests {
         h.step();
         assert!(h.state().iter().any(|n| n == "security-key-setter"), "{:?}", h.state());
         assert!(!h.tree().dump().contains("taskproxy-app"), "the block itself never shows");
+    }
+
+    /// A tab chosen that couldn't be kept in the app's data says why under its tabs, until dismissed (2026-12-10: the
+    /// failure was dropped, and the page opened on another tab next time).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tab_not_kept_says_why_under_its_tabs() {
+        let (app, _dir) = app();
+        // (A remote browser's screen that's gone: what it asks to keep is refused)
+        let gone = app.for_browser("gone");
+        let page = read_text("---\ntitle: Tabs\n---\n\n<!-- tabs -->\n<!-- tab: First -->\nIn the first.\n<!-- tab: Second -->\nIn the second.\n<!-- /tabs -->\n");
+        let mut h = Harness::new(move |ui| {
+            draw(ui, &gone, "test/not-kept.md", &page, &mut |_, _| {});
+        });
+        h.step();
+        h.click(Role::Tab, "Second");
+        crate::ui::settle(&mut h);
+        h.get_label("In the second.");
+        assert!(h.tree().dump().contains("The tab shown couldn't be kept for next time:"), "{}", h.tree().dump());
     }
 }

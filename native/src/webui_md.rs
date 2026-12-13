@@ -324,7 +324,7 @@ pub fn code_ui(ui: &mut Ui, language: &str, title: &str, code: &str) {
     HIGHLIGHTS.with(|h| {
         let mut h = h.borrow_mut();
         let h = h.get_or_insert_with(|| crate::code_block::Highlights::new(Arc::new(wake_all)));
-        crate::code_block::lines(ui, code, h.tokens(&path, code), false);
+        crate::code_block::lines(ui, code, h.tokens(&path, code));
     });
 }
 
@@ -369,8 +369,10 @@ fn parse_in(text: &str, depth: usize) -> Vec<Block> {
     // (Tags are found in `text` with its code's `<` hidden, so an element written as an example, in a code block or a
     // `code` span, is shown, never read: 2026-12-07, the page guide's `<webui-tabs>` in a code span broke its tabs)
     let masked = mask_code(text);
-    let fenced: Vec<(usize, usize)> = Vec::new();
     let mut out = Vec::new();
+    // (Where each element's tag, and `<app-`, is next, kept while it's ahead: looking for each again from every
+    // element read scanned the rest of the text each time, minutes for a page of thousands of elements, 2026-12-10)
+    let mut ahead: Vec<Option<Option<usize>>> = vec![None; ELEMENTS.len() + 1];
     let mut rest = 0;
     let mut markdown = String::new();
     let flush = |markdown: &mut String, out: &mut Vec<Block>| {
@@ -382,14 +384,21 @@ fn parse_in(text: &str, depth: usize) -> Vec<Block> {
     };
     while rest < text.len() {
         // The next of the elements read on their own, not in fenced code (an example of one is code, 2026-12-07)
-        let next = ELEMENTS
+        for (k, next) in ahead.iter_mut().enumerate() {
+            if next.is_none_or(|at| at.is_some_and(|at| at < rest)) {
+                let pattern = ELEMENTS.get(k).map_or_else(|| String::from("<app-"), |name| format!("<{name}"));
+                *next = Some(find_from(&masked, rest, &pattern));
+            }
+        }
+        let next = ahead
             .iter()
-            .filter_map(|name| find_outside(&masked, rest, &format!("<{name}"), &fenced).map(|i| (i, name.to_string())))
-            .chain(find_outside(&masked, rest, "<app-", &fenced).map(|at| {
-                let name: String = text[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-                (at, name)
-            }))
-            .min_by_key(|(i, _)| *i);
+            .enumerate()
+            .filter_map(|(k, at)| at.flatten().map(|at| (at, k)))
+            .min()
+            .map(|(at, k)| match ELEMENTS.get(k) {
+                Some(name) => (at, name.to_string()),
+                None => (at, text[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect()),
+            });
         let Some((start, name)) = next else {
             markdown.push_str(&text[rest..]);
             break;
@@ -483,12 +492,17 @@ pub(crate) fn mask_code(text: &str) -> String {
             }
         }
     }
-    // `code` spans: a run of backticks to the next run as long, on lines outside fenced code
+    // `code` spans: a run of backticks to the next run as long, on lines outside fenced code (the fences in order, as
+    // the lines are: each line was checked against every fence, 2026-12-10)
     let mut at = 0;
+    let mut fence = 0;
     for line in text.split_inclusive('\n') {
         let start = at;
         at += line.len();
-        if fenced.iter().any(|(a, b)| (*a..*b).contains(&start)) {
+        while fenced.get(fence).is_some_and(|(_, b)| *b <= start) {
+            fence += 1;
+        }
+        if fenced.get(fence).is_some_and(|(a, b)| (*a..*b).contains(&start)) {
             continue;
         }
         let b = line.as_bytes();
@@ -529,16 +543,18 @@ pub(crate) fn mask_code(text: &str) -> String {
     String::from_utf8(bytes).unwrap_or_else(|_| text.to_string())
 }
 
-/// Where `pat` is next in `text` from byte `from`, outside the `fenced` ranges.
-fn find_outside(text: &str, from: usize, pat: &str, fenced: &[(usize, usize)]) -> Option<usize> {
-    let mut at = from;
-    loop {
-        let found = text[at..].find(pat)? + at;
-        match fenced.iter().find(|(a, b)| (*a..*b).contains(&found)) {
-            Some((_, end)) => at = *end,
-            None => return Some(found),
-        }
-    }
+/// Where `pat` is next in `text` from byte `from`.
+fn find_from(text: &str, from: usize, pat: &str) -> Option<usize> {
+    let found = text.get(from..)?.find(pat).map(|i| i + from);
+    #[cfg(test)]
+    SCANNED.with(|n| n.set(n.get() + found.map_or(text.len(), |at| at + pat.len()) - from));
+    found
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many bytes `find_from` was given to look through on this thread, for tests that check reading is linear.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A `<webui-tabs>`'s tabs: each `<webui-button slot="tabs">`'s text, and the `<webui-content slot="content">` after it.
@@ -555,8 +571,10 @@ fn tabs(inner: &str, masked: &str, depth: usize) -> Vec<(String, Vec<Block>)> {
         }
         let name = inner[tag_end + 1..name_end].trim().to_string();
         let mut content = Vec::new();
-        if let Some(c) = masked[at..].find("<webui-content").map(|i| i + at)
-            && masked[at..c].find("<webui-button").is_none()
+        // (Its content is looked for only up to the next tab's button: looked for to the end from each button, tabs
+        // with no content scanned the rest of the text for each)
+        let until = find_from(masked, at, "<webui-button").unwrap_or(masked.len());
+        if let Some(c) = find_from(&masked[..until], at, "<webui-content")
             && let Some(c_tag_end) = masked[c..].find('>').map(|i| i + c)
             && let Some((c_end, c_after)) = closing(masked, "webui-content", c)
             && c_end > c_tag_end
@@ -827,10 +845,11 @@ mod tests {
     }
 
     /// No heading has the theme's heading mark beside it, a page's own `##` included (2026-12-05: Erik asked for it
-    /// gone; it showed beside the Variables help's "Variable Management"): each starts where its text does.
+    /// gone; it showed beside the Variables help's "Variable Management"): the theme every area draws with, made from
+    /// one that has a mark, has none, so no heading draws one.
     #[test]
     fn no_heading_has_the_themes_heading_mark() {
-        crate::look::use_mark(crate::look::mark_of("graphite"));
+        assert!(crate::look::mark_of("graphite").is_some(), "a theme with a heading mark");
         let blocks = parse("## Own
 Own text
 
@@ -840,16 +859,19 @@ Own text
 ## Inner
 Inner text
 </webui-page-segment>");
+        let drawn_with = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = drawn_with.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| {
             ui.ctx().theme = crate::look::theme_of("graphite", &serde_json::Value::Null);
+            seen.set(Some(ui.theme().mark.is_none()));
             markdown_ui(ui, "## Elsewhere\nElsewhere text");
             self::ui(ui, "page.md", &blocks);
         });
         harness.step();
-        for (heading, text) in [("Own", "Own text"), ("Third", "Own text"), ("Inner", "Inner text"), ("Elsewhere", "Elsewhere text")] {
-            let (h, p) = (harness.get(fabric_ui::Role::Heading, heading).rect, harness.get(fabric_ui::Role::Paragraph, text).rect);
-            assert!((h.min.x - p.min.x).abs() < 0.01, "{heading} has no mark: it starts where its text does");
+        for heading in ["Own", "Third", "Inner", "Elsewhere"] {
+            harness.get(fabric_ui::Role::Heading, heading);
         }
+        assert_eq!(drawn_with.get(), Some(true), "drawn with no heading mark");
     }
 
     /// Web UI's markdown in a page: each line a paragraph of its own (it makes a `<p>` of each), a quote's lines in a
@@ -1003,5 +1025,20 @@ Inner text
         assert_eq!(Arc::strong_count(&wake), 1, "only the screen's own");
         let held = LOADER.lock().unwrap().wakes.iter().filter(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &wake))).count();
         assert_eq!(held, 1, "still woken while its screen lives");
+    }
+
+    /// A page of thousands of elements is read looking through its text a few times, not once for each element: each
+    /// element read looked for every other kind from there to the end, and a long page held the window for minutes
+    /// (2026-12-10).
+    #[test]
+    fn a_page_of_many_elements_is_read_in_a_few_passes() {
+        let count = 2000;
+        let text = format!("{}<webui-tabs>{}</webui-tabs>", "<webui-alert>Careful.</webui-alert>\n".repeat(count), "<webui-button slot=\"tabs\">Tab</webui-button>\n".repeat(count));
+        let before = SCANNED.with(|n| n.get());
+        let blocks = parse(&text);
+        let scanned = SCANNED.with(|n| n.get()) - before;
+        assert_eq!(blocks.len(), count + 1);
+        assert!(matches!(&blocks[count], Block::Tabs { tabs, .. } if tabs.len() == count));
+        assert!(scanned <= text.len() * (ELEMENTS.len() + 2), "looked through {scanned} bytes of {}", text.len());
     }
 }

@@ -16,7 +16,7 @@ pub(crate) async fn run(os: Arc<dyn crate::os::Os>, target: Target, ask: Ask) ->
         "sqlserver" => sql_server(os, &target, &ask).await,
         "mysql" => mysql(os, &target, &ask).await,
         "sqlite" => {
-            let deadline = std::time::Duration::from_secs(super::MOST_TIMEOUT.as_secs());
+            let deadline = ask.timeout;
             tokio::task::spawn_blocking(move || sqlite(&target, &ask, deadline)).await.map_err(|err| err.to_string())?
         }
         "surrealdb" => surreal(os, &target, &ask).await,
@@ -34,7 +34,7 @@ pub(crate) async fn schema(os: Arc<dyn crate::os::Os>, target: Target) -> Result
         "surrealdb" => return surreal_schema(os, &target).await,
         other => return Err(format!("{other} isn't a kind of database Task Proxy reaches.")),
     };
-    let sets = run(os, target, Ask { sql: sql.to_string(), params: Vec::new(), read_only: true, rows: super::MOST_ROWS }).await?;
+    let sets = run(os, target, Ask { sql: sql.to_string(), params: Vec::new(), read_only: true, rows: super::MOST_ROWS, timeout: super::TIMEOUT }).await?;
     let text = |v: &Value| v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
     let rows = sets.into_iter().flat_map(|s| s.rows).filter(|r| r.len() >= 3).map(|r| (text(&r[0]), text(&r[1]), text(&r[2]))).collect();
     Ok(super::tables_of(rows))
@@ -74,16 +74,19 @@ fn float(f: f64) -> Value {
 }
 
 /// The certificates TLS trusts: the system's, or with `trust_cert` any.
-fn tls_config(trust_cert: bool) -> rustls::ClientConfig {
-    crate::common::use_tls();
+fn tls_config(trust_cert: bool) -> Result<rustls::ClientConfig, String> {
+    // (The app's own crypto, named: not whichever provider the process has installed, 2026-12-11)
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| format!("TLS couldn't be set up: {err}"))?;
     if trust_cert {
-        return rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(AnyCert)).with_no_client_auth();
+        return Ok(builder.dangerous().with_custom_certificate_verifier(Arc::new(AnyCert)).with_no_client_auth());
     }
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
     }
-    rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
 /// A certificate verifier taking any certificate, for a connection set to trust its server's own: the signatures are
@@ -195,34 +198,51 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
         "require" => tokio_postgres::config::SslMode::Require,
         _ => tokio_postgres::config::SslMode::Prefer,
     });
-    let client = if target.tls == "disable" {
+    let (client, connection) = if target.tls == "disable" {
         let (client, connection) = config.connect_raw(stream, tokio_postgres::NoTls).await.map_err(|err| format!("PostgreSQL refused: {err}"))?;
-        tokio::spawn(connection);
-        client
+        (client, tokio::spawn(connection))
     } else {
-        let mut make = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(target.trust_cert));
+        let mut make = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(target.trust_cert)?);
         // (Making the connector can't fail: a host name that isn't one fails when connecting)
         let Ok(tls) = tokio_postgres::tls::MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(&mut make, &target.host);
         let (client, connection) = config.connect_raw(stream, tls).await.map_err(|err| format!("PostgreSQL refused: {err}"))?;
-        tokio::spawn(connection);
-        client
+        (client, tokio::spawn(connection))
     };
+    // (Ended however this ends, the connection with it: the server rolls back what it was given)
+    struct Ends(tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _connection = Ends(connection);
     let error = |err: tokio_postgres::Error| match err.as_db_error() {
         Some(db) => db.message().to_string(),
         None => err.to_string(),
     };
     client.batch_execute(if ask.read_only { "BEGIN READ ONLY" } else { "BEGIN" }).await.map_err(error)?;
+    // Rows read as they come, never all of them first (a table of millions was held whole to keep its first
+    // thousand). A read stops once it has a row more than it keeps: what's left isn't read, and leaving rolls it back.
+    let mut stopped = false;
     let ran: Result<Vec<ResultSet>, String> = async {
+        use futures_util::TryStreamExt;
         let mut sets = Vec::new();
         if ask.params.is_empty() {
             // (Several statements, each value as text)
             let mut kept: Option<Keeper> = None;
-            for message in client.simple_query(&ask.sql).await.map_err(error)? {
+            let messages = client.simple_query_raw(&ask.sql).await.map_err(error)?;
+            let mut messages = std::pin::pin!(messages);
+            while let Some(message) = messages.try_next().await.map_err(error)? {
                 match message {
                     tokio_postgres::SimpleQueryMessage::RowDescription(columns) => kept = Some(Keeper::new(columns.iter().map(|c| c.name().to_string()).collect(), ask.rows)),
                     tokio_postgres::SimpleQueryMessage::Row(row) => {
                         let keeper = kept.get_or_insert_with(|| Keeper::new(row.columns().iter().map(|c| c.name().to_string()).collect(), ask.rows));
                         keeper.push(|| (0..row.len()).map(|i| row.get(i).map_or(Value::Null, |v| json!(v))).collect());
+                        if ask.read_only && keeper.set.truncated {
+                            stopped = true;
+                            sets.extend(kept.take().map(|k| k.set));
+                            break;
+                        }
                     }
                     tokio_postgres::SimpleQueryMessage::CommandComplete(n) => match kept.take() {
                         Some(keeper) => sets.push(keeper.set),
@@ -241,8 +261,14 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
                 sets.push(ResultSet { affected: Some(n), ..ResultSet::default() });
             } else {
                 let mut keeper = Keeper::new(columns, ask.rows);
-                for row in client.query(&statement, &refs).await.map_err(error)? {
+                let rows = client.query_raw(&statement, refs.iter().copied()).await.map_err(error)?;
+                let mut rows = std::pin::pin!(rows);
+                while let Some(row) = rows.try_next().await.map_err(error)? {
                     keeper.push(|| (0..row.len()).map(|i| pg_value(&row, i)).collect());
+                    if ask.read_only && keeper.set.truncated {
+                        stopped = true;
+                        break;
+                    }
                 }
                 sets.push(keeper.set);
             }
@@ -250,6 +276,9 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
         Ok(sets)
     }
     .await;
+    if stopped {
+        return ran;
+    }
     let end = if ran.is_ok() && !ask.read_only { "COMMIT" } else { "ROLLBACK" };
     let ended = client.batch_execute(end).await.map_err(error);
     let sets = ran?;
@@ -434,8 +463,9 @@ fn sqlite_value(v: rusqlite::types::ValueRef<'_>) -> Value {
     }
 }
 
-/// Runs `ask` on a SQLite file, opened read only for a read, interrupted after `most` (the query's own time limit is
-/// kept by the caller; this stops the work it leaves behind).
+/// Runs `ask` on a SQLite file, opened read only for a read, interrupted after `most`, its time limit: a query still
+/// going then is rolled back and said to be stopped, never committed after its asker was told it stopped (a change
+/// over its limit used to go on for up to ten minutes, then commit).
 pub(crate) fn sqlite(target: &Target, ask: &Ask, most: std::time::Duration) -> Result<Vec<ResultSet>, String> {
     use rusqlite::OpenFlags as F;
     if !target.file.is_file() {
@@ -445,8 +475,11 @@ pub(crate) fn sqlite(target: &Target, ask: &Ask, most: std::time::Duration) -> R
     let conn = rusqlite::Connection::open_with_flags(&target.file, flags).map_err(|err| format!("SQLite can't open it: {err}"))?;
     let interrupt = conn.get_interrupt_handle();
     let (done, finished) = std::sync::mpsc::channel::<()>();
+    let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let was_late = late.clone();
     std::thread::spawn(move || {
         if finished.recv_timeout(most) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            was_late.store(true, std::sync::atomic::Ordering::SeqCst);
             interrupt.interrupt();
         }
     });
@@ -481,6 +514,7 @@ pub(crate) fn sqlite(target: &Target, ask: &Ask, most: std::time::Duration) -> R
         Ok(sets)
     })()
     .map_err(|err| err.to_string());
+    let ran = if late.load(std::sync::atomic::Ordering::SeqCst) { Err(format!("The query took longer than {} s, and was stopped.", most.as_secs())) } else { ran };
     let end = if ran.is_ok() && !ask.read_only { "COMMIT" } else { "ROLLBACK" };
     let ended = conn.execute_batch(end).map_err(|e| e.to_string());
     let _ = done.send(());
@@ -583,4 +617,17 @@ async fn surreal_schema(os: Arc<dyn crate::os::Os>, target: &Target) -> Result<V
         }
     }
     Ok(super::tables_of(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TLS for a connection trusting its server's own certificate is set up with the app's crypto, whichever provider
+    /// the process installed (none, in a test).
+    #[test]
+    fn tls_trusting_the_servers_certificate_is_set_up_with_the_apps_crypto() {
+        let config = tls_config(true).expect("TLS sets up");
+        assert!(config.crypto_provider().cipher_suites.iter().any(|s| s.version() == &rustls::version::TLS13));
+    }
 }

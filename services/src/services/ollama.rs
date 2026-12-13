@@ -1020,7 +1020,12 @@ pub(crate) mod tests {
         let (base, sent) = fake_ollama(vec![("POST /api/pull", stream)], 1).await;
         let (app, host, _dir) = app_at(&base);
         ollama_pull(app.clone(), "llama3.2:3b".into()).unwrap();
-        let ended = || host.events.lock().unwrap().iter().filter(|e| e.0 == "ollama-pull").map(|e| e.1.clone()).find(|p| p["done"] == true || p["error"].is_string());
+        // (Its end is said after it's forgotten, with `ollama-changed`: the progress saying done comes before that, so
+        // the pull was still listed when the test went on from it)
+        let ended = || {
+            let events = host.events.lock().unwrap();
+            events.iter().any(|e| e.0 == "ollama-changed").then(|| events.iter().rev().find(|e| e.0 == "ollama-pull").map(|e| e.1.clone())).flatten()
+        };
         let end = within_a_minute("the pull ended", ended).await;
         assert_eq!(end["done"], true, "{end}");
         assert!(sent.await.unwrap()[0].contains(r#""model":"llama3.2:3b""#));
@@ -1076,20 +1081,21 @@ pub(crate) mod tests {
         drop(listener);
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_tests_ollama_is_never_the_computers_and_one_installed_but_not_running_says_its_version() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = crate::app::tests::test_app(dir.path());
         assert_eq!(app.state::<OllamaState>().base(), PLAYED_BASE);
         let played = crate::os::play(&app);
-        played.program("/usr/local/bin/ollama", |mut call| {
+        // (Found as its program, `.exe` on Windows)
+        let program = if cfg!(windows) { "/usr/local/bin/ollama.exe" } else { "/usr/local/bin/ollama" };
+        played.program(program, |mut call| {
             call.print("Warning: could not connect to a running Ollama instance\nWarning: client version is 2.12.3\n");
             0
         });
         let status = ollama_status(app).await.unwrap();
         assert!(!status.running);
-        assert_eq!(status.installed.as_deref(), Some("/usr/local/bin/ollama"));
+        assert_eq!(status.installed.as_deref().map(|p| p.replace('\\', "/")).as_deref(), Some(program));
         assert_eq!(status.version.as_deref(), Some("2.12.3"));
         assert_eq!(played.calls()[0].args, ["--version"]);
     }

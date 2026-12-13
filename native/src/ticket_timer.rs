@@ -244,6 +244,35 @@ impl Timer {
     }
 }
 
+/// The most minutes one entry logs: a month's.
+pub const MOST_MINUTES: u64 = 31 * 24 * 60;
+
+/// Minutes typed, when they're a whole number from 1 to `MOST_MINUTES` (more was multiplied into seconds past what a
+/// number holds, and panicked).
+pub fn minutes_of(typed: &str) -> Option<u64> {
+    typed.trim().parse::<u64>().ok().filter(|m| (1..=MOST_MINUTES).contains(m))
+}
+
+/// What the minutes' hint says when they aren't ones `minutes_of` takes.
+const MINUTES_HINT: &str = "The minutes are a whole number from 1 to 44640 (a month).";
+
+/// Whether `a` and `b` are the same timer (the same ticket's, started at the same time), however paused or timed.
+fn same_timer(a: &Timer, b: &Timer) -> bool {
+    a.plugin == b.plugin && a.key == b.key && a.started == b.started
+}
+
+/// The patch keeping the time of the timer stopped (`stopped`) with the entries (`list`, as kept then) as `entry`,
+/// and taking the timer away only while it's still that one (`now`): one started on another ticket meanwhile stays
+/// (it was taken away with the one kept, and its time lost).
+fn kept_for_later(mut list: Vec<Entry>, entry: Entry, now: Option<&Timer>, stopped: &Timer) -> Value {
+    list.push(entry);
+    let mut patch = json!({ "set": { ENTRIES_KEY: list } });
+    if now.is_some_and(|t| same_timer(t, stopped)) {
+        patch["remove"] = json!([KEY]);
+    }
+    patch
+}
+
 /// How long without input counts as away.
 pub const AWAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -272,7 +301,8 @@ fn timer_patch(timer: Option<&Timer>) -> Value {
     }
 }
 
-/// Keeps the timer (None: none).
+/// Keeps the timer (None: none), as a test starts with it.
+#[cfg(test)]
 fn keep(app: &AppCtx, timer: Option<&Timer>) {
     let patch = timer_patch(timer);
     change(app, move |_| Some(patch));
@@ -323,8 +353,9 @@ pub type IdleTime = Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>;
 
 /// The header's timer, and logging its time when stopped.
 pub struct TimerView {
-    /// Stopping: the minutes and comment to log.
+    /// Stopping: the minutes and comment to log, and the timer stopped (its dialog is that timer's alone).
     pub stopping: Option<(String, String)>,
+    stopped: Option<Timer>,
     answer: Arc<Mutex<Option<Result<Value, String>>>>,
     pub logging: bool,
     /// What logging said, for the shell's alerts.
@@ -337,8 +368,8 @@ pub struct TimerView {
     pub sending: bool,
     /// The entries being sent, in order, for their answers.
     sending_list: Vec<Entry>,
-    /// The last logged with Log Time, waiting for its answer: what's remembered once it's sent.
-    logging_one: Option<Logged>,
+    /// The last logged with Log Time, waiting for its answer: what's remembered once it's sent, and its timer.
+    logging_one: Option<(Logged, Timer)>,
     /// Reads the branch checked out (the open project's, through git; a test's stand-in).
     pub branch: BranchNow,
     /// The branch last seen, when it was last asked for, and its answer once read.
@@ -356,7 +387,7 @@ pub struct TimerView {
 
 impl Default for TimerView {
     fn default() -> Self {
-        TimerView { stopping: None, answer: Arc::default(), logging: false, said: None, idle: Arc::new(crate::screen_saver::system_idle), reviewing: None, sent: Arc::default(), sending: false, sending_list: Vec::new(), logging_one: None, branch: Arc::new(taskproxy::shell_view::checked_out_branch), branch_seen: None, branch_asked: None, branch_read: Arc::default(), dialog_note: None, confirm_discard: false, review_removed: Vec::new() }
+        TimerView { stopping: None, stopped: None, answer: Arc::default(), logging: false, said: None, idle: Arc::new(crate::screen_saver::system_idle), reviewing: None, sent: Arc::default(), sending: false, sending_list: Vec::new(), logging_one: None, branch: Arc::new(taskproxy::shell_view::checked_out_branch), branch_seen: None, branch_asked: None, branch_read: Arc::default(), dialog_note: None, confirm_discard: false, review_removed: Vec::new() }
     }
 }
 
@@ -377,13 +408,14 @@ impl TimerView {
             self.logging = false;
             match answer {
                 Ok(_) => {
-                    // (The timer logged goes; one started meanwhile on another ticket stays)
+                    // (The timer logged goes; one started meanwhile, on another ticket or again on this one, stays)
                     let logged = self.logging_one.take();
-                    let key = logged.as_ref().map(|l| l.key.clone()).unwrap_or_default();
+                    let key = logged.as_ref().map(|(l, _)| l.key.clone()).unwrap_or_default();
                     self.said = Some((format!("Time logged to {key}."), String::from("success")));
                     self.stopping = None;
-                    change(app, move |app| kept(app).is_some_and(|t| t.key == key).then(|| timer_patch(None)));
-                    if let Some(logged) = logged {
+                    self.stopped = None;
+                    if let Some((logged, timer)) = logged {
+                        change(app, move |app| kept(app).is_some_and(|t| same_timer(&t, &timer)).then(|| timer_patch(None)));
                         remember(app, vec![logged]);
                     }
                 }
@@ -394,6 +426,7 @@ impl TimerView {
         }
         self.entries_ui(ui, app);
         self.follow_branch(ui, app);
+        self.drop_stale_stop(kept(app).as_ref());
         let Some(mut timer) = kept(app) else { return };
         let now = now_ms();
         // Away: paused from when input stopped; back: asked about the time away
@@ -432,11 +465,30 @@ impl TimerView {
         if crate::icons::button(ui, "stop", 30.0, "Stop the ticket's timer").clicked() {
             let minutes = (timer.elapsed(now) / 60_000).max(1);
             self.stopping = Some((minutes.to_string(), String::new()));
+            self.stopped = Some(timer.clone());
         }
         if running {
             ui.ctx().request_repaint_after(1.0);
         }
         self.stop_ui(ui, app, &timer);
+    }
+
+    /// Closes the Log Time dialog once the timer kept (`now`) is no longer the one stopped: started on another ticket
+    /// meanwhile (the branch checked out, a plugin's page), or gone. Its minutes were the old timer's, and Log Time
+    /// logged them to the new one's ticket (2026-12-10). Said in the alerts.
+    fn drop_stale_stop(&mut self, now: Option<&Timer>) {
+        if self.stopping.is_none() || self.logging {
+            return;
+        }
+        let Some(stopped) = self.stopped.as_ref() else { return };
+        if now.is_some_and(|t| same_timer(t, stopped)) {
+            return;
+        }
+        self.said = Some((format!("{}'s timer changed while it was being stopped: nothing was logged from that dialog.", stopped.key), String::from("info")));
+        self.stopping = None;
+        self.stopped = None;
+        self.confirm_discard = false;
+        self.dialog_note = None;
     }
 
     /// Frames asked for while logging or sending waits for its answer, which comes off the window's thread with
@@ -490,8 +542,11 @@ impl TimerView {
             if let Some(yes) = ui.confirm_dialog(&mut open, "Discard Time", &question, "Discard", "Cancel") {
                 if yes {
                     self.stopping = None;
+                    self.stopped = None;
                     self.dialog_note = None;
-                    keep(app, None);
+                    // (That timer alone: one started on another ticket meanwhile stays)
+                    let stopped = timer.clone();
+                    change(app, move |app| kept(app).is_some_and(|t| same_timer(&t, &stopped)).then(|| timer_patch(None)));
                 }
                 self.confirm_discard = false;
             } else if !open {
@@ -501,7 +556,8 @@ impl TimerView {
         }
         let mut open = true;
         let mut action = None;
-        let valid = minutes.trim().parse::<u64>().is_ok_and(|m| m >= 1);
+        let typed = minutes_of(&minutes);
+        let valid = typed.is_some();
         let log = crate::widgets::Action::icon("Log Time", "check", "success").enabled(valid && !self.logging);
         let later = crate::widgets::Action::icon("Keep for Later", "clock", "secondary").enabled(valid);
         let title = format!("Log Time to {}", timer.key);
@@ -510,7 +566,7 @@ impl TimerView {
             .width(560.0)
             .cancel("Keep Timing")
             .danger(Some(crate::widgets::Action::icon("Discard", "trash", "danger")))
-            .hint((!valid).then_some("The minutes are a whole number, 1 or more."))
+            .hint((!valid).then_some(MINUTES_HINT))
             .alert(note.as_ref().map(|(t, v)| (t.as_str(), v.as_str())))
             .show(ui, &mut open, |ui| {
                 ui.wrapped_label(&timer.title);
@@ -541,23 +597,21 @@ impl TimerView {
         match action {
             _ if !open => self.stopping = None,
             Some(0) => self.stopping = None,
-            Some(3) => {
+            Some(3) if valid => {
                 // Kept with the day's entries, to review and send together
-                let seconds = minutes.trim().parse::<u64>().unwrap_or(1) * 60;
+                let seconds = typed.unwrap_or(1) * 60;
                 let entry = Entry { plugin: timer.plugin.clone(), key: timer.key.clone(), title: timer.title.clone(), seconds, started: timer.started, comment: comment.trim().to_string() };
-                change(app, move |app| {
-                    let mut list = entries(app);
-                    list.push(entry);
-                    Some(json!({ "set": { ENTRIES_KEY: list }, "remove": [KEY] }))
-                });
+                let stopped = timer.clone();
+                change(app, move |app| Some(kept_for_later(entries(app), entry, kept(app).as_ref(), &stopped)));
                 self.stopping = None;
+                self.stopped = None;
                 self.said = Some((format!("{}'s time is kept with the day's entries.", timer.key), String::from("info")));
             }
-            Some(2) => {
+            Some(2) if valid && !self.logging => {
                 self.logging = true;
                 self.dialog_note = None;
-                let seconds = minutes.trim().parse::<u64>().unwrap_or(1) * 60;
-                self.logging_one = Some(Logged { key: timer.key.clone(), seconds, day: day_of(timer.started) });
+                let seconds = typed.unwrap_or(1) * 60;
+                self.logging_one = Some((Logged { key: timer.key.clone(), seconds, day: day_of(timer.started) }, timer.clone()));
                 let args = json!({ "plugin": timer.plugin, "key": timer.key, "seconds": seconds, "started": timer.started, "comment": comment.trim() });
                 self.await_answers(ui);
                 let (app, answer) = (app.clone(), self.answer.clone());
@@ -624,14 +678,14 @@ impl TimerView {
         let mut open = true;
         let log: Vec<Logged> = kept_list(app, LOG_KEY);
         let week = week_of(crate::clock::now().date_naive());
-        let valid = !reviewing.is_empty() && reviewing.iter().all(|(_, m, _)| m.trim().parse::<u64>().is_ok_and(|m| m >= 1));
+        let valid = !reviewing.is_empty() && reviewing.iter().all(|(_, m, _)| minutes_of(m).is_some());
         let label = format!("Send {} Entries", reviewing.len());
         let note = self.dialog_note.clone();
         let review_removed = &mut self.review_removed;
         let hint = if reviewing.is_empty() {
             Some("No entries are left to send.")
         } else if !valid {
-            Some("Each entry's minutes are a whole number, 1 or more.")
+            Some("Each entry's minutes are a whole number from 1 to 44640 (a month).")
         } else {
             None
         };
@@ -683,7 +737,7 @@ impl TimerView {
             self.dialog_note = None;
         }
         // (Edits kept once closed or sent, each into its own entry as kept then: entries kept meanwhile stay)
-        let left: Vec<Entry> = reviewing.iter().map(|(e, m, c)| Entry { seconds: m.trim().parse::<u64>().unwrap_or(e.seconds / 60) * 60, comment: c.clone(), ..e.clone() }).collect();
+        let left: Vec<Entry> = reviewing.iter().map(|(e, m, c)| Entry { seconds: minutes_of(m).unwrap_or(e.seconds / 60) * 60, comment: c.clone(), ..e.clone() }).collect();
         let edited = !self.review_removed.is_empty() || reviewing.iter().zip(&left).any(|((e, _, _), l)| e != l);
         if (!open || send) && edited {
             let (edits, removed) = (left.clone(), std::mem::take(&mut self.review_removed));
@@ -836,6 +890,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "shown", &|_| kept(&app).is_some());
         // Away for the last 20 minutes: paused from then, the 10 minutes before kept
@@ -878,6 +933,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "shown", &|h| h.tree().dump().contains("PROJ-1 0:00:"));
         h.click(Role::Button, "Stop the ticket's timer").steps(2);
@@ -925,6 +981,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "the branch seen", &|| view.borrow().branch_seen.is_some());
         assert_eq!(kept(&app).map(|t| t.key), Some(String::from("PROJ-1")));
@@ -1037,6 +1094,44 @@ mod tests {
         assert_eq!(view.borrow().dialog_note.as_ref().map(|n| n.0.as_str()), Some("The ticket's time couldn't be saved: Still full."));
     }
 
+    /// Minutes typed past what a number of seconds holds never overflow (they panicked): they aren't taken, and Send
+    /// waits for minutes that are.
+    #[test]
+    fn minutes_typed_past_a_month_are_refused_never_overflowing() {
+        assert_eq!((minutes_of(" 25 "), minutes_of("0"), minutes_of("x")), (Some(25), None, None));
+        assert_eq!((minutes_of(&MOST_MINUTES.to_string()), minutes_of(&(MOST_MINUTES + 1).to_string())), (Some(MOST_MINUTES), None));
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let entry = Entry { plugin: String::from("tracker"), key: String::from("PROJ-1"), title: String::from("One"), seconds: 60, started: 1, comment: String::new() };
+        let mut view = TimerView { idle: Arc::new(|| None), ..TimerView::default() };
+        view.reviewing = Some(vec![(entry, String::from("999999999999999999"), String::new())]);
+        let mut h = Harness::new(move |ui| ui.horizontal(|ui| view.header_ui(ui, &app)));
+        h.set_size(vec2(1000.0, 1200.0)).step();
+        h.step();
+        assert!(h.get(Role::Button, "Send 1 Entries").disabled);
+    }
+
+    /// The Log Time dialog is the stopped timer's alone: once another takes its place (the branch checked out moved
+    /// it, a plugin's page started one), it closes and says so, instead of logging the old one's minutes to the new
+    /// one's ticket; Keep for Later takes away only the timer it kept, never one started since.
+    #[test]
+    fn stopping_a_timer_replaced_meanwhile_logs_nothing_to_the_new_one() {
+        let timer = |key: &str, started: u64| Timer { plugin: String::from("tracker"), key: key.to_string(), title: String::new(), started, running_since: Some(started), ..Default::default() };
+        let (one, two) = (timer("PROJ-1", 1), timer("PROJ-2", 2));
+        let mut view = TimerView { idle: Arc::new(|| None), ..TimerView::default() };
+        view.stopping = Some((String::from("30"), String::new()));
+        view.stopped = Some(one.clone());
+        view.drop_stale_stop(Some(&one.toggled(5)));
+        assert!(view.stopping.is_some(), "paused or going on, it's the same timer");
+        view.drop_stale_stop(Some(&two));
+        assert!(view.stopping.is_none() && view.said.as_ref().is_some_and(|(s, _)| s.starts_with("PROJ-1's timer changed")), "{:?}", view.said);
+        let entry = Entry { key: String::from("PROJ-1"), seconds: 1800, ..Entry::default() };
+        let patch = kept_for_later(Vec::new(), entry.clone(), Some(&two), &one);
+        assert!(patch.get("remove").is_none(), "the new timer stays: {patch}");
+        assert_eq!(patch["set"][ENTRIES_KEY], json!([entry]));
+        assert_eq!(kept_for_later(Vec::new(), entry, Some(&one), &one)["remove"], json!([KEY]));
+    }
+
     /// Time kept for later waits in the day's entries; reviewed, edited and sent together, it's logged through the
     /// plugin, leaves the list, and counts in the week's table.
     #[tokio::test(flavor = "multi_thread")]
@@ -1063,6 +1158,7 @@ mod tests {
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            crate::ui::settle(h);
         };
         until(&mut h, "shown", &|h| h.tree().dump().contains("PROJ-1 0:00:"));
         h.click(Role::Button, "Stop the ticket's timer").steps(2);

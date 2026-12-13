@@ -106,7 +106,7 @@ fn writing_lines(text: &str) -> Vec<String> {
 
 /// The project's saved servers (none: none).
 fn servers_of(root: &Path) -> Vec<Server> {
-    std::fs::read_to_string(root.join(SERVERS_FILE)).ok().and_then(|t| serde_json::from_str::<crate::services::servers::Servers>(&t).ok()).map(|s| s.servers).unwrap_or_default()
+    crate::common::read_project_text(root, SERVERS_FILE).ok().and_then(|t| serde_json::from_str::<crate::services::servers::Servers>(&t).ok()).map(|s| s.servers).unwrap_or_default()
 }
 
 /// The ids of the formats a source can be read with: the project's own, then the built-in ones.
@@ -125,7 +125,7 @@ pub fn guide_context(root: &Path, files: &[String], secrets: &[String]) -> Strin
     for config in configs {
         let name = config.rsplit('/').next().unwrap_or(config).to_lowercase();
         if is_env_file(&name) {
-            let names = std::fs::read_to_string(root.join(config)).map(|t| env_names(&t)).unwrap_or_default();
+            let names = crate::common::read_project_text(root, config).map(|t| env_names(&t)).unwrap_or_default();
             if !names.is_empty() {
                 text.push_str(&format!("\n### {config}'s variables about logs (values not sent)\n\n{}\n", names.iter().map(|n| format!("- {n}")).collect::<Vec<_>>().join("\n")));
             }
@@ -147,7 +147,7 @@ pub fn guide_context(root: &Path, files: &[String], secrets: &[String]) -> Strin
         if servers.is_empty() { String::from("None.") } else { servers.iter().map(|s| format!("- {} (id {}): {}{}", s.name, s.id, if s.user.is_empty() { String::new() } else { format!("{}@", s.user) }, s.host)).collect::<Vec<_>>().join("\n") }
     ));
     text.push_str(&format!("\n### Log formats a source can be read with\n\n{}\n", format_ids(root).iter().map(|(id, name)| format!("- {id}: {name}")).collect::<Vec<_>>().join("\n")));
-    let listed: Vec<String> = std::fs::read_to_string(root.join(SETTINGS_FILE))
+    let listed: Vec<String> = crate::common::read_project_text(root, SETTINGS_FILE)
         .ok()
         .and_then(|t| serde_json::from_str::<LogSettings>(&t).ok())
         .unwrap_or_default()
@@ -273,7 +273,7 @@ pub fn summary_of(s: &Value) -> String {
 /// saves what's chosen with `logs_save_settings`.
 pub async fn logs_guide(app: AppCtx) -> Result<ai_guide::Proposal, String> {
     let root = ai_guide::ready(&app)?;
-    let current = super::log_settings(&app)?;
+    let super::super::whole_files::Read { value: current, hash } = super::log_settings_read(&app)?;
     let secrets = crate::services::secrets::known_values_now(&app);
     let gather_root = root.clone();
     let (context, servers, formats) = crate::app::spawn_blocking(move || {
@@ -286,7 +286,7 @@ pub async fn logs_guide(app: AppCtx) -> Result<ai_guide::Proposal, String> {
     let answer = ai_guide::write(&app, &guide_request(), &context).await?;
     let suggested = guide_answer(&answer, &servers, &formats).ok_or_else(|| String::from(ai_guide::UNREAD))?;
     let whole = serde_json::to_value(&current).map_err(|err| err.to_string())?;
-    Ok(ai_guide::compare(whole, "sources", suggested, same_source, summary_of))
+    Ok(ai_guide::compare(whole, "sources", suggested, same_source, summary_of).based(hash))
 }
 
 #[cfg(test)]

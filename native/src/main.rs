@@ -39,6 +39,7 @@ mod icon_search;
 mod icons;
 mod idle;
 mod languages;
+mod theme_packages;
 mod local_models;
 mod logs;
 mod look;
@@ -52,6 +53,7 @@ mod pages;
 mod panes;
 mod parts;
 mod run_on;
+mod save_conflict;
 mod saver_art;
 mod screen_saver;
 mod peer_screen;
@@ -90,7 +92,12 @@ mod repo_setup;
 #[cfg(test)]
 mod testing;
 mod terminals;
+mod tests_page;
+mod trust;
 mod ticket_timer;
+#[cfg(test)]
+#[allow(dead_code)]
+mod mac_runtime;
 mod search;
 mod tray;
 mod ui;
@@ -132,6 +139,11 @@ fn windows_app_id() {
 fn windows_app_id() {}
 
 fn main() {
+    // Started to run a PowerShell script with Proxy Terminal (where PowerShell isn't installed): only that, before
+    // any of the app (its single copy, data folder or window)
+    if let Some(code) = taskproxy::run_proxy_terminal(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     #[cfg(feature = "snapshot")]
     {
         let args: Vec<String> = std::env::args().collect();
@@ -158,10 +170,11 @@ fn main() {
         unsafe { std::env::remove_var(single::REPLACES) };
     }
     let claim = |dir: &std::path::Path| if replacing { single::claim_replacing(dir, std::time::Duration::from_secs(60)) } else { single::claim(dir) };
-    let listener = match dir.as_deref().map(claim) {
+    // (The lock is held until the process ends)
+    let (listener, _instance_lock) = match dir.as_deref().map(claim) {
         Ok(single::Claim::Other) => return,
-        Ok(single::Claim::First(listener)) => listener,
-        Err(_) => None,
+        Ok(single::Claim::First { listener, lock }) => (listener, lock),
+        Err(_) => (None, None),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

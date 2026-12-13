@@ -74,7 +74,14 @@ impl Backend for DirBackend {
     }
 
     fn read(&self, name: &str) -> io::Result<Option<String>> {
-        match std::fs::read_to_string(self.path(name)?) {
+        let path = self.path(name)?;
+        // (Only a file of the folder's own, as `list` names only those: a link there, which a repository can bring,
+        // is no item, or what it leads to anywhere on the computer would be read as one)
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_file() => return Ok(None),
+            _ => {}
+        }
+        match std::fs::read_to_string(path) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -234,6 +241,25 @@ pub(crate) mod tests {
             assert!(files.write(name, "x").is_err(), "{name}");
             assert!(files.read(name).is_err(), "{name}");
         }
+    }
+
+    /// A link in the folder is no file of it: what it leads to is never read as an item, and a save takes the link's
+    /// place, leaving what it led to as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_folder_is_never_read_or_written_through() {
+        let temp = TempDir::new();
+        let outside = temp.0.join("outside.md");
+        std::fs::write(&outside, "---\nid: \"a\"\ntype: \"task\"\nname: \"Private\"\n---\n").unwrap();
+        let data = temp.0.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::os::unix::fs::symlink(&outside, data.join("task-a.md")).unwrap();
+        let mut files = DirBackend::new(&data);
+        assert_eq!(files.list().unwrap(), Vec::<String>::new());
+        assert_eq!(files.read("task-a.md").unwrap(), None);
+        files.write("task-a.md", "mine").unwrap();
+        assert_eq!(files.read("task-a.md").unwrap().as_deref(), Some("mine"));
+        assert!(std::fs::read_to_string(&outside).unwrap().contains("Private"), "what the link led to is as it was");
     }
 
     #[test]

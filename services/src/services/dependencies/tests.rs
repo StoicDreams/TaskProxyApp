@@ -155,10 +155,88 @@ fn sources_are_read_from_each_registry() {
 #[test]
 fn an_update_runs_on_its_branch_then_the_tests() {
     assert_eq!(update_branch("@scope/pkg", "2.3.0"), "deps/scope-pkg-2.3.0");
-    let script = update_script("web", "npm install lodash@4.17.21", "npm", Some("deps/lodash-4.17.21"), true);
+    let script = update_script(&[(String::from("web"), String::from("npm install lodash@4.17.21"))], "npm", Some("deps/lodash-4.17.21"), true);
     let lines: Vec<&str> = script.lines().collect();
     assert_eq!(lines[0], "git -C 'web' switch -c 'deps/lodash-4.17.21'");
     assert_eq!(lines[3], "npm install lodash@4.17.21");
     assert!(script.ends_with("npm test\nexit $LASTEXITCODE"), "{script}");
-    assert_eq!(update_script(".", "cargo update -p serde --precise 2.0.1", "cargo", None, false), "Set-Location -LiteralPath '.'\ncargo update -p serde --precise 2.0.1\nexit $LASTEXITCODE");
+    assert_eq!(update_script(&[(String::from("."), String::from("cargo update -p serde --precise 2.0.1"))], "cargo", None, false), "Set-Location -LiteralPath '.'\ncargo update -p serde --precise 2.0.1\nexit $LASTEXITCODE");
+}
+
+/// Central package management sets a repository's NuGet versions in `Directory.Packages.props`, its projects naming
+/// none: its packages are listed from there (none were before), and an update sets the version in that file.
+#[test]
+fn central_package_managements_versions_are_listed_and_updated_where_they_are_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let props = "<Project>\n  <ItemGroup>\n    <PackageVersion Include=\"Microsoft.AspNetCore.Components\" Version=\"10.0.15\" />\n    <PackageVersion Version=\"1.0.24\" Include=\"Opyn.Core.Shared\" />\n  </ItemGroup>\n</Project>\n";
+    std::fs::write(dir.path().join(NUGET_PROPS), props).unwrap();
+    std::fs::create_dir_all(dir.path().join("src/App")).unwrap();
+    std::fs::write(dir.path().join("src/App/App.csproj"), "<Project><ItemGroup><PackageReference Include=\"Microsoft.AspNetCore.Components\" /></ItemGroup></Project>").unwrap();
+    let found = find(dir.path());
+    let listed: Vec<(&str, &str, &str)> = found.iter().map(|d| (d.file.as_str(), d.name.as_str(), d.current.as_str())).collect();
+    assert_eq!(listed, [(NUGET_PROPS, "Microsoft.AspNetCore.Components", "10.0.15"), (NUGET_PROPS, "Opyn.Core.Shared", "1.0.24")]);
+    // The update replaces its version in the file, as PowerShell's -replace does with the same pattern
+    let command = update_command(&found[0], "10.0.16").unwrap();
+    assert!(command.starts_with("(Get-Content -LiteralPath 'Directory.Packages.props' -Raw) -replace '"), "{command}");
+    let pattern = command.split(" -replace '").nth(1).unwrap().split("', '").next().unwrap().replace("''", "'");
+    let updated = regex::Regex::new(&pattern).unwrap().replace_all(props, "${1}10.0.16");
+    assert!(updated.contains("Include=\"Microsoft.AspNetCore.Components\" Version=\"10.0.16\"") && updated.contains("Version=\"1.0.24\" Include=\"Opyn.Core.Shared\""), "{updated}");
+    assert_eq!(read_nuget_props(NUGET_PROPS, &updated)[0].current, "10.0.16");
+}
+
+/// A project holding several repositories finds only the dependencies of those worked in, each named from the
+/// project's root, so its updates run in the right folder.
+#[test]
+fn only_the_repositories_worked_in_have_their_dependencies_found() {
+    let dir = tempfile::tempdir().unwrap();
+    for repo in ["opyn-ui", "opyn-developer"] {
+        std::fs::create_dir_all(dir.path().join(repo).join("web")).unwrap();
+        std::fs::write(dir.path().join(repo).join("web/package.json"), format!(r#"{{ "dependencies": {{ "{repo}-lib": "^1.0.0" }} }}"#)).unwrap();
+    }
+    let found = find_in(dir.path(), &[String::from("opyn-ui")]);
+    assert_eq!(found.iter().map(|d| (d.file.as_str(), d.name.as_str())).collect::<Vec<_>>(), [("opyn-ui/web/package.json", "opyn-ui-lib")]);
+    // (The root's own, a project that is one repository, as it was)
+    assert_eq!(find_in(&dir.path().join("opyn-ui"), &[String::new()]).iter().map(|d| d.file.as_str()).collect::<Vec<_>>(), ["web/package.json"]);
+}
+
+/// A crate several members of one workspace name moves in all of them at once, then is locked once: moved in one alone
+/// (rusqlite in native/Cargo.toml), the other still asked for the old one and the workspace didn't build, 2026-12-11.
+/// A crate in another workspace, or another package of the same name, is left as it is.
+#[test]
+fn a_crate_named_by_several_members_of_a_workspace_moves_in_all_of_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"services\", \"native\"]\n");
+    write("services/Cargo.toml", "[package]\nname = \"s\"\n\n[dependencies]\nrusqlite = { version = \"0.43.0\", features = [\"bundled\"] }\n");
+    write("native/Cargo.toml", "[package]\nname = \"n\"\n\n[dev-dependencies]\nrusqlite = \"0.43.0\"\n");
+    write("other/Cargo.toml", "[package]\nname = \"o\"\n\n[dependencies]\nrusqlite = \"0.43.0\"\n");
+    let all = find(root);
+    let native = all.iter().find(|d| d.file == "native/Cargo.toml" && d.name == "rusqlite").expect("native's rusqlite").clone();
+    assert_eq!(lock_folder(root, "native/Cargo.toml", "cargo"), "");
+    assert_eq!(lock_folder(root, "other/Cargo.toml", "cargo"), "", "other is under the workspace's folder too");
+    let steps = update_steps(root, &all, &native, "0.44.0").unwrap();
+    let mut folders: Vec<&str> = steps.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!((folders[0], folders[3]), ("native", "."), "its own first, locked last: {steps:#?}");
+    folders[1..3].sort_unstable();
+    assert_eq!(folders, vec!["native", "other", "services", "."], "{steps:#?}");
+    assert!(steps[..3].iter().all(|(_, c)| c.contains("-replace") && c.contains("rusqlite")), "{steps:#?}");
+    assert_eq!(steps[3].1, "cargo update -p rusqlite --precise 0.44.0");
+    // (The requirement set as it was written, each form)
+    for (folder, command) in &steps[..3] {
+        let pattern = command.split(" -replace '").nth(1).unwrap().split("', '").next().unwrap().replace("''", "'");
+        let to = command.split("', '").nth(1).unwrap().split("' |").next().unwrap().replace("''", "'");
+        let text = std::fs::read_to_string(root.join(folder).join("Cargo.toml")).unwrap();
+        let moved = regex::Regex::new(&pattern).unwrap().replace_all(&text, to.as_str()).to_string();
+        assert!(moved.contains("rusqlite = { version = \"0.44.0\", features") || moved.contains("rusqlite = \"0.44.0\""), "{folder}: {moved}");
+    }
+    // (One member alone in its own lock: its own command, as before)
+    write("solo/Cargo.toml", "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1.0\"\n");
+    let all = find(root);
+    let serde = all.iter().find(|d| d.name == "serde").unwrap().clone();
+    assert_eq!(update_steps(root, &all, &serde, "2.0.0").unwrap(), vec![(String::from("solo"), String::from("cargo add serde@2.0.0"))]);
 }

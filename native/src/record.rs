@@ -387,6 +387,16 @@ impl<'a> Recorder<'a> {
     }
 
     /// Moves to the widget and clicks it, then waits `after` milliseconds.
+    /// Opens the Tools drawer, clicking Tools only while it's closed: Tools closes the drawer when it's open, as it
+    /// is when the demo project kept a tool shown (2026-12-11: every loop that opened a tool found it closed).
+    pub fn open_tools(&mut self, after: u64) -> Result<(), String> {
+        self.frame(UiInput::default())?;
+        if self.harness.query(Role::ToggleButton, "Theme").is_some() {
+            return self.wait(after);
+        }
+        self.click(Role::Button, "Tools", after)
+    }
+
     pub fn click(&mut self, role: Role, label: &str, after: u64) -> Result<(), String> {
         self.move_to(role, label)?;
         self.click_here()?;
@@ -480,15 +490,19 @@ impl<'a> Recorder<'a> {
         // A moment before it starts, and the result held at the end (the poster)
         let result = self.wait(held.0).and_then(|_| action(self)).and_then(|_| self.wait(held.1));
         let encoded = self.encoder.take().is_some_and(fabric_recorder::Encoder::finish);
-        if let Err(err) = result.and_then(|_| if encoded { Ok(()) } else { Err(String::from("ffmpeg didn't finish the video")) }) {
+        // (The poster under another name too, so a loop and its poster are replaced together or not at all: one
+        // written after the video took its place could fail, leaving the new video with the old poster)
+        let poster = folder.join(format!("{name}.part.webp"));
+        let whole = result
+            .and_then(|_| if encoded { Ok(()) } else { Err(String::from("ffmpeg didn't finish the video: it stopped early or couldn't write the file.")) })
+            .and_then(|_| if fabric_recorder::poster(&self.last_frame, [W, H], 1280, &poster) { Ok(()) } else { Err(String::from("The poster wasn't written.")) })
+            .and_then(|_| std::fs::rename(&video, folder.join(format!("{name}.mp4"))).map_err(|err| format!("The video couldn't take its place: {err}")))
+            .and_then(|_| std::fs::rename(&poster, folder.join(format!("{name}.webp"))).map_err(|err| format!("The poster couldn't take its place: {err}")));
+        if whole.is_err() {
             let _ = std::fs::remove_file(&video);
-            return Err(err);
+            let _ = std::fs::remove_file(&poster);
         }
-        std::fs::rename(&video, folder.join(format!("{name}.mp4"))).map_err(|err| err.to_string())?;
-        if !fabric_recorder::poster(&self.last_frame, [W, H], 1280, &folder.join(format!("{name}.webp"))) {
-            return Err(String::from("The poster wasn't written."));
-        }
-        Ok(())
+        whole
     }
 }
 
@@ -539,7 +553,7 @@ pub fn demo(runtime: &tokio::runtime::Runtime) -> Result<Demo, String> {
     // (A key of its own, so nothing here reads or writes the OS keychain)
     taskproxy::shell_view::testing::use_throwaway_key();
     let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(data.clone()), crate::host::NativeHost::default());
-    // PowerShell on the played computer, or Terminals says PowerShell Not Found in place of every played run
+    // PowerShell on the played computer, or Terminals shows its note that scripts run with Proxy Terminal over every played run
     // (2026-12-09: every terminal loop showed it). Runs are played by the loops themselves, so a real one does nothing.
     taskproxy::os::play(&app).pwsh(|_| 0);
     // Icons from the app's own kept copies, so a loop needn't wait for the CDN
@@ -586,6 +600,21 @@ fn onboarding(r: &mut Recorder) -> Result<(), String> {
 }
 
 /// A route of the app, once it has settled.
+/// Git Across Repos on every project of the team's, each naming the API's old address in `config/api.json`.
+fn search_across_setup(r: &mut Recorder) -> Result<(), String> {
+    let app = r.app.clone();
+    let root = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
+    let others = crate::demo::make_others(std::path::Path::new(&root))?;
+    for (name, path) in &others {
+        taskproxy::shell_view::testing::remember_project(&app, name, path);
+    }
+    let paths: Vec<String> = others.into_iter().map(|(_, path)| path).collect();
+    crate::demo::share_old_api(&paths)?;
+    route(r, "/repos")?;
+    r.find(Role::Heading, "Git Across Repos")?;
+    r.settle(Duration::from_secs(8))
+}
+
 fn route(r: &mut Recorder, path: &str) -> Result<(), String> {
     r.shell.borrow_mut().go(path);
     r.settle(Duration::from_secs(8))
@@ -608,9 +637,10 @@ const CTRL: fabric_ui::Modifiers = fabric_ui::Modifiers::COMMAND;
 /// AI set up as the demo has it (`demo::ai_settings`), the project trusted (a command provider runs in it), then
 /// `then`.
 fn with_ai(r: &mut Recorder, then: impl FnOnce(&mut Recorder) -> Result<(), String>) -> Result<(), String> {
-    let answers = std::env::temp_dir().join(format!("task-proxy-ai-answers-{}", std::process::id()));
-    let (providers, app_data) = crate::demo::ai_settings(&answers.to_string_lossy());
     let app = r.app.clone();
+    // (A folder of the demo's own data, which the played PowerShell never reads: the command only names it)
+    let answers = app.data_dir()?.join("ai-answers");
+    let (providers, app_data) = crate::demo::ai_settings(&answers.to_string_lossy());
     crate::demo::play_ai(&app);
     let path = taskproxy::shell_view::open_project_path(&app).unwrap_or_default();
     let call = |name: &str, args: serde_json::Value| taskproxy::app::block_on(async { taskproxy::commands::from_window(&app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args)?).await });
@@ -652,6 +682,26 @@ fn studio_screen() -> String {
 
 fn call(app: &AppCtx, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
     taskproxy::app::block_on(async { taskproxy::commands::from_window(app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args)?).await })
+}
+
+/// The theme packages in TaskProxyPlugins' `themes/`, each with its website page and loop.
+const THEME_PACKAGES: [&str; 7] = ["arcade", "developer", "art", "seasons", "workspace", "gems", "biomes"];
+
+/// The onboarding page, with theme package `id` installed.
+fn theme_package(r: &mut Recorder, id: &str) -> Result<(), String> {
+    crate::demo::install_theme_package(&r.app, id)?;
+    onboarding(r)
+}
+
+/// Opens the Theme tool and chooses each theme, by its category's tab.
+fn choose_themes(r: &mut Recorder, themes: &[(&str, &str)]) -> Result<(), String> {
+    r.open_tools(900)?;
+    r.click(Role::ToggleButton, "Theme", 1200)?;
+    for (category, theme) in themes {
+        r.click(Role::Tab, category, 700)?;
+        r.click(Role::ToggleButton, theme, 1600)?;
+    }
+    Ok(())
 }
 
 /// Home with no projects: the demo project taken off the list and closed, as before the first is added.
@@ -778,7 +828,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.type_text("ghp_example_token_for_this_demo", 35)
     }),
     ("theme", onboarding, |r| {
-        r.click(Role::Button, "Tools", 900)?;
+        r.open_tools(900)?;
         r.click(Role::ToggleButton, "Theme", 1600)?;
         for (category, theme) in [("Ocean", "Seafoam"), ("Space", "Nebula"), ("Organic", "Forest")] {
             r.click(Role::Tab, category, 700)?;
@@ -786,6 +836,27 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         }
         Ok(())
     }),
+    // Theme packages: each package's themes chosen in the Theme tool (themes/<package>), and the Themes tab
+    ("theme-packages", |r| {
+        for id in THEME_PACKAGES {
+            crate::demo::install_theme_package(&r.app, id)?;
+        }
+        onboarding(r)
+    }, |r| {
+        r.open_tools(900)?;
+        r.click(Role::ToggleButton, "Plugins", 900)?;
+        r.click(Role::Tab, "Themes", 1400)?;
+        r.click(Role::ToggleButton, "Synthwave", 1600)?;
+        r.scroll_into_view(Role::ToggleButton, "Solarized Dark")?;
+        r.click(Role::ToggleButton, "Solarized Dark", 1600)
+    }),
+    ("themes/arcade", |r| theme_package(r, "arcade"), |r| choose_themes(r, &[("Arcade", "Vector"), ("Arcade", "High Score"), ("Retro", "CRT Phosphor"), ("Retro", "Handheld")])),
+    ("themes/developer", |r| theme_package(r, "developer"), |r| choose_themes(r, &[("Developer", "Solarized Dark"), ("Developer", "Nord"), ("Developer", "Catppuccin Latte"), ("Developer", "Dracula")])),
+    ("themes/art", |r| theme_package(r, "art"), |r| choose_themes(r, &[("Art", "Bauhaus"), ("Art", "Synthwave"), ("Art", "Ukiyo-e")])),
+    ("themes/seasons", |r| theme_package(r, "seasons"), |r| choose_themes(r, &[("Seasons", "Spring Bloom"), ("Seasons", "Halloween"), ("Seasons", "Winter Frost")])),
+    ("themes/workspace", |r| theme_package(r, "workspace"), |r| choose_themes(r, &[("Classic", "Chalkboard"), ("Classic", "Notebook"), ("Classic", "Graph Paper")])),
+    ("themes/gems", |r| theme_package(r, "gems"), |r| choose_themes(r, &[("Gems & Metals", "Sapphire"), ("Gems & Metals", "Gold"), ("Gems & Metals", "Emerald")])),
+    ("themes/biomes", |r| theme_package(r, "biomes"), |r| choose_themes(r, &[("Organic", "Rainforest"), ("Earth", "Desert"), ("Ocean", "Coral Atoll")])),
     ("page-onboarding", onboarding, |r| {
         r.move_to(Role::Button, "Run script: Installs the packages the storefront needs. Run it again whenever package.json changes.")?;
         r.wait(900)?;
@@ -795,6 +866,16 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("page-script-confirm", onboarding, |r| {
         r.click(Role::Button, RUN, 1100)?;
         r.move_to(Role::Button, "Trust Project & Run")
+    }),
+    ("page-convert-proxy", onboarding, |r| {
+        // The environment script's PWSH label clicked: its Proxy Terminal version beside it, then Save Proxy, leaving
+        // the page to be saved
+        let label = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Convert to Proxy Terminal").nth(1).ok_or("No second PowerShell block to convert")?;
+        r.move_to_point(label.rect.center())?;
+        r.click_here()?;
+        r.wait(1400)?;
+        r.click(Role::Button, "Save Proxy", 1200)?;
+        r.wait(600)
     }),
     ("page-edit-segment", |r| route(r, &format!("/{}", crate::demo::RELEASE)), |r| {
         let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment to edit")?;
@@ -820,7 +901,8 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }),
     ("page-picture", |r| route(r, &format!("/{}", crate::demo::RELEASE)), |r| {
         // A screenshot dropped onto a segment from the file manager: kept in .taskproxy/media and shown in the page
-        let shot = std::env::temp_dir().join(format!("task-proxy-record-{}", std::process::id())).join("Release Board.png");
+        // (from the demo's own data folder, gone with it: it was left in the system's temporary folder)
+        let shot = r.app.data_dir()?.join("dropped").join("Release Board.png");
         std::fs::create_dir_all(shot.parent().ok_or("No folder for the picture")?).map_err(|err| err.to_string())?;
         std::fs::write(&shot, crate::shell::LOGO).map_err(|err| err.to_string())?;
         let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment to edit")?;
@@ -892,7 +974,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.press(fabric_ui::Key::Escape, fabric_ui::Modifiers::NONE, 1500)
     }),
     ("variables-project", onboarding, |r| {
-        r.click(Role::Button, "Tools", 900)?;
+        r.open_tools(900)?;
         r.click(Role::ToggleButton, "Variables", 1400)?;
         r.click(Role::Tab, "Project", 600)?;
         r.click(Role::ComboBox, "Environment:", 500)?;
@@ -901,7 +983,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::ListBoxOption, "dev", 800)
     }),
     ("variables-global", onboarding, |r| {
-        r.click(Role::Button, "Tools", 900)?;
+        r.open_tools(900)?;
         r.click(Role::ToggleButton, "Variables", 1400)?;
         r.click(Role::Tab, "Global", 1500)
     }),
@@ -909,7 +991,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         // (Another computer approved for sync, played: nothing reaches it or the network)
         taskproxy::shell_view::testing::play_sync_computer(&r.app, "Studio PC")?;
         onboarding(r)?;
-        r.click(Role::Button, "Tools", 600)?;
+        r.open_tools(600)?;
         r.click(Role::ToggleButton, "Variables", 900)?;
         r.click(Role::Tab, "Global", 900)
     }, |r| {
@@ -1014,7 +1096,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.wait(600)
     }),
     ("accessibility", onboarding, |r| {
-        r.click(Role::Button, "Tools", 900)?;
+        r.open_tools(900)?;
         r.click(Role::ToggleButton, "Accessibility", 1200)?;
         r.drag_slider("Text size", 0.25, 0.625)?;
         r.wait(1200)?;
@@ -1245,7 +1327,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         taskproxy::shell_view::testing::play_myfi(Some("Sam Rivera"));
         taskproxy::shell_view::testing::play_computer_name(&r.app, "Sam's Workstation")?;
         route(r, "/")?;
-        r.click(Role::Button, "Tools", 600)?;
+        r.open_tools(600)?;
         r.click(Role::ToggleButton, "Account", 900)
     }, |r| {
         r.click(Role::Button, "Turn On", 1200)?;
@@ -1273,7 +1355,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
             _ => Ok(serde_json::Value::Null),
         })?;
         route(r, "/")?;
-        r.click(Role::Button, "Tools", 600)?;
+        r.open_tools(600)?;
         r.click(Role::ToggleButton, "Account", 900)?;
         r.click(Role::Button, "Turn On", 900)
     }, |r| {
@@ -1287,7 +1369,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         taskproxy::shell_view::testing::play_myfi(None);
         onboarding(r)
     }, |r| {
-        r.click(Role::Button, "Tools", 900)?;
+        r.open_tools(900)?;
         r.click(Role::ToggleButton, "Account", 1200)?;
         r.click(Role::Button, "Sign in to Stoic Dreams", 800)?;
         r.move_to(Role::Button, "K7Q-42M")?;
@@ -1401,7 +1483,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         call(&app, "plugin_save_settings", serde_json::json!({ "id": "jira", "values": { "jira_site": "https://atlas-team.atlassian.net", "jira_email": "sam@atlas.test", "jira_api_token": "demo-token-not-a-secret" } }))?;
         route(r, "/plugin/jira/issues")
     }, |r| {
-        r.click(Role::Button, "Tools", 900)?;
+        r.open_tools(900)?;
         r.click(Role::ToggleButton, "Plugins", 1400)?;
         r.type_into(Role::TextInput, "Email", "", 0)?;
         r.press(fabric_ui::Key::A, CTRL, 100)?;
@@ -1506,7 +1588,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to_point(found.center())
     }),
     ("tools-drawer", onboarding, |r| {
-        r.click(Role::Button, "Tools", 1000)?;
+        r.open_tools(1000)?;
         for tool in ["Terminals", "Processes", "Variables", "Theme"] {
             r.click(Role::ToggleButton, tool, 1500)?;
         }
@@ -1565,6 +1647,21 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         // (Committed and synced for real, with the demo's remote beside it; the ticket's note is the played plugin's)
         r.find_starting(Role::Label, "Commit and Sync successful")?;
         r.wait(1800)
+    }),
+    ("search-across-repos", search_across_setup, |r| {
+        r.wait(900)?;
+        r.click(Role::Tab, crate::repos::search::TAB, 700)?;
+        r.type_into(Role::TextInput, "Find", crate::demo::OLD_API, 45)?;
+        r.click(Role::Button, "Search", 2400)?;
+        r.type_into(Role::TextInput, "Replace with", "api.acme.test", 45)?;
+        r.click(Role::Button, "Preview Replace", 1600)?;
+        r.click(Role::Link, "Changes", 1800)?;
+        let replace = r.find_starting(Role::Button, "Replace in ")?;
+        r.move_to_point(replace.center())?;
+        r.click_here()?;
+        r.wait(1600)?;
+        r.type_into(Role::MultilineTextInput, "Commit message", "Feature: Use the API's new address", 40)?;
+        r.click(Role::Button, "Commit", 2400)
     }),
     ("search-everywhere", onboarding, |r| {
         r.click(Role::Button, "Search", 700)?;
@@ -1638,6 +1735,64 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.find_starting(Role::Label, "3 of 3 ready")?;
         r.wait(1200)
     }),
+    // Setup's requirements found from the project's own files (no AI), applied as checked, a configure step's script,
+    // then the whole setup written as one script in the project
+    ("setup-detect", |r| {
+        write_in_project(r, "package.json", r#"{ "name": "shop", "engines": { "node": ">=22" }, "packageManager": "pnpm@9.15.0", "scripts": { "build": "trunk build" } }"#)?;
+        write_in_project(r, ".env.example", "API_URL=http://localhost:5173\nAPI_TOKEN=\n")?;
+        write_in_project(r, taskproxy::services::setup_checks::SETUP_FILE, r#"{ "requirements": [{ "tool": "node", "min": "20" }, { "tool": "git" }] }"#)?;
+        crate::demo::play_setup(&r.app);
+        // (Checked again: the page checked the project as the app opened, before its files were written)
+        r.shell.borrow_mut().setup.check();
+        route(r, "/setup")?;
+        r.find(Role::Button, crate::setup::DETECT)?;
+        r.wait(6000)
+    }, |r| {
+        r.click(Role::Button, crate::setup::DETECT, 1200)?;
+        r.find(Role::Dialog, crate::setup::DETECTED_TITLE)?;
+        r.wait(2400)?;
+        r.click(Role::Button, "Apply", 1400)?;
+        r.find_starting(Role::Label, "Requirements saved")?;
+        r.move_to(Role::Button, "Run Create .env from .env.example")?;
+        r.wait(1600)?;
+        r.click(Role::Button, crate::setup::WRITE_SCRIPT, 900)?;
+        r.find_starting(Role::Label, "Wrote PowerShell/Setup.ps1")?;
+        r.wait(1800)
+    }),
+    ("tests", |r| {
+        // (Vitest found by its config; PowerShell played, so nothing runs)
+        write_in_project(r, "vitest.config.js", crate::demo::VITEST_CONFIG)?;
+        crate::demo::play_tests(&r.app, true);
+        trust(r)?;
+        route(r, "/tests")?;
+        r.find(Role::Button, crate::tests_page::FIND).map(|_| ())
+    }, |r| {
+        r.click(Role::Button, crate::tests_page::FIND, 1200)?;
+        r.find(Role::TreeItem, "tests/checkout.test.js")?;
+        r.click(Role::TreeItem, "tests/checkout.test.js", 900)?;
+        r.click(Role::Button, crate::tests_page::RUN_ALL, 2600)?;
+        r.click(Role::TreeItem, crate::demo::FAILING_TEST, 1400)?;
+        r.find(Role::Link, "tests/checkout.test.js:9")?;
+        r.click(Role::Link, "tests/checkout.test.js:9", 1800)
+    }),
+    ("tests-coverage", |r| {
+        // (Vitest and its coverage package found; PowerShell played, so nothing runs)
+        write_in_project(r, "vitest.config.js", crate::demo::VITEST_CONFIG)?;
+        write_in_project(r, "package.json", crate::demo::VITEST_PACKAGE_JSON)?;
+        crate::demo::play_tests(&r.app, true);
+        trust(r)?;
+        route(r, "/tests")?;
+        r.click(Role::Button, crate::tests_page::FIND, 0)?;
+        r.find(Role::TreeItem, "tests/checkout.test.js")?;
+        r.click(Role::Tab, "Coverage", 0)?;
+        r.find(Role::Button, crate::demo::RUN_WITH_COVERAGE).map(|_| ())
+    }, |r| {
+        r.click(Role::Button, crate::demo::RUN_WITH_COVERAGE, 2600)?;
+        r.find_starting(Role::Row, "src/discounts.js")?;
+        r.move_to(Role::CheckBox, crate::tests_page::SHOW_IN_FILES)?;
+        r.wait(900)?;
+        r.click_starting(Role::Row, "src/cart.js", 2400)
+    }),
     ("dependencies", |r| {
         write_in_project(r, "package.json", crate::demo::PACKAGE_JSON)?;
         route(r, "/dependencies")
@@ -1677,8 +1832,13 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.find(Role::Button, "package-lock.json")?;
         r.wait(600)?;
         r.click(Role::Button, "package-lock.json", 900)?;
+        // (On here already: a trigger made here starts on, so the dialog's On here is shown, and the switch it set,
+        // never clicked, which turned it off)
+        r.move_to(Role::CheckBox, "On here: it runs on this computer")?;
+        r.wait(700)?;
         r.click(Role::Button, "Save Trigger", 1400)?;
-        r.click(Role::Switch, "Run Install packages on this computer", 1500)
+        r.move_to(Role::Switch, "Run Install packages on this computer")?;
+        r.wait(1500)
     }),
     ("servers", |r| {
         trust(r)?;
@@ -1831,7 +1991,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         route(r, "/parts")?;
         r.find(Role::Button, "Add Part").map(|_| ())
     }), |r| {
-        r.click(Role::Button, "Tools", 700)?;
+        r.open_tools(700)?;
         r.click(Role::ToggleButton, "AI Guide", 1400)?;
         r.click(Role::Button, "Suggest the project's parts", 300)?;
         // (Tools closed while AI answers, so the dialog and the list show whole)
@@ -2052,6 +2212,40 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to(Role::Button, "Remove")?;
         r.wait(600)
     }),
+    ("git-secrets", |r| {
+        // A made-up token in a deploy script, put together here so this file holds nothing shaped like a key
+        let token = format!("{}{}_{}", "gh", "p", "DemoOnly0Storefront1Deploy2Token3abc");
+        write_in_project(r, "scripts/deploy.ps1", &format!("$token = '{token}'\nInvoke-RestMethod -Uri $api -Headers @{{ Authorization = \"Bearer $token\" }}\n"))?;
+        git_page(r)
+    }, |r| {
+        r.click(Role::Tab, "Secrets", 900)?;
+        r.click(Role::Button, "Check Now", 0)?;
+        r.find(Role::Label, "scripts/deploy.ps1:1  a GitHub token")?;
+        r.wait(1500)?;
+        r.click(Role::Button, "Use a Variable", 900)?;
+        r.find(Role::Label, "$token = '$env:TOKEN'")?;
+        r.wait(1200)?;
+        // (Stopped before Replace: the file is left as it was)
+        r.move_to(Role::Button, "Replace")?;
+        r.wait(900)
+    }),
+    ("git-release", |r| {
+        // The storefront's first pages released as v2.3.0, so the draft is of the discounts since
+        let root = taskproxy::shell_view::open_project_path(&r.app).unwrap_or_default();
+        let repo = git2::Repository::open(&root).map_err(|err| err.to_string())?;
+        let first = repo.revparse_single("main").and_then(|o| o.peel_to_commit()).map_err(|err| err.to_string())?;
+        repo.tag_lightweight("v2.3.0", first.as_object(), false).map_err(|err| err.to_string())?;
+        git_page(r)
+    }, |r| {
+        r.click(Role::Tab, "Release", 900)?;
+        r.find(Role::TextInput, "Version")?;
+        r.wait(2200)?;
+        r.click(Role::CheckBox, "A section of CHANGELOG.md, above the releases before", 700)?;
+        r.click(Role::CheckBox, "The tag v2.4.0 on the commit checked out, the notes its message", 700)?;
+        // (Stopped before Save Release: nothing is written)
+        r.move_to(Role::Button, "Save Release")?;
+        r.wait(900)
+    }),
 ];
 
 /// The narrated videos, by the name of the file each writes:
@@ -2084,7 +2278,7 @@ pub const VIDEOS: &[(&str, Loop, Loop)] = &[
         r.move_to_point(run.center() + vec2(0.0, 40.0))?;
         r.caption("This script uses the apiBaseUrl variable", 2200)?;
         r.caption("Open the Variables tab of Tools to choose an environment", 0)?;
-        r.click(Role::Button, "Tools", 900)?;
+        r.open_tools(900)?;
         r.click(Role::ToggleButton, "Variables", 1500)?;
         r.click(Role::Tab, "Project", 600)?;
         r.click(Role::ComboBox, "Environment:", 500)?;
@@ -2246,8 +2440,6 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    // (The AI loops' answers, written for them)
-    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("task-proxy-ai-answers-{}", std::process::id())));
     i32::from(failed > 0)
 }
 
@@ -2305,6 +2497,59 @@ mod tests {
         harness.click(Role::Button, DEPENDENCY_NOTICE).steps(3);
         let all = harness.tree().dump();
         assert!(all.contains("Command injection in lodash's template"), "{all}");
+    }
+
+    /// The Tests loop's demo: Vitest's played list finds the storefront's tests, and its played run fails the discount
+    /// test, whose line the loop opens in Files.
+    #[test]
+    fn the_tests_loops_demo_lists_and_runs_the_storefronts_tests() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let demo = demo(&runtime).unwrap();
+        let _entered = runtime.enter();
+        let root = taskproxy::shell_view::open_project_path(&demo.app).unwrap();
+        std::fs::write(std::path::Path::new(&root).join("vitest.config.js"), crate::demo::VITEST_CONFIG).unwrap();
+        crate::demo::play_tests(&demo.app, false);
+        let call = |name: &str, args: serde_json::Value| runtime.block_on(taskproxy::commands::from_window(&demo.app, crate::host::WINDOW, name, taskproxy::commands::Args::new(args).unwrap()));
+        call("patch_app_data", serde_json::json!({ "patch": { "set": { "app-trusted-projects": [root] } }, "screen": "test" })).unwrap();
+        std::fs::write(std::path::Path::new(&root).join("package.json"), crate::demo::VITEST_PACKAGE_JSON).unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(demo.app.clone(), Arc::new(|| {}))));
+        shell.borrow_mut().go("/tests");
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().screen_ui(ui));
+        harness.set_size(vec2(1000.0, 1400.0));
+        let until = |h: &mut Harness, what: &str, done: &dyn Fn(&Harness) -> bool| {
+            let started = std::time::Instant::now();
+            while !done(h) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                crate::ui::settle(h);
+            }
+            crate::ui::settle(h);
+        };
+        until(&mut harness, "shown", &|h| h.query(Role::Button, crate::tests_page::FIND).is_some());
+        harness.click(Role::Button, crate::tests_page::FIND);
+        until(&mut harness, "found", &|h| h.query(Role::TreeItem, "tests/checkout.test.js").is_some());
+        harness.click(Role::TreeItem, "tests/checkout.test.js");
+        crate::ui::settle(&mut harness);
+        harness.click(Role::Button, crate::tests_page::RUN_ALL);
+        until(&mut harness, "ran", &|h| h.tree().dump().contains("1 passed, 1 failed, 0 skipped."));
+        harness.click(Role::TreeItem, crate::demo::FAILING_TEST);
+        until(&mut harness, "its failure", &|h| h.query(Role::Link, "tests/checkout.test.js:9").is_some());
+        // The coverage loop's: Vitest's run with coverage lists the storefront's files, and one opens in Files
+        harness.click(Role::Tab, "Coverage");
+        until(&mut harness, "ready", &|h| h.query(Role::Button, crate::demo::RUN_WITH_COVERAGE).is_some_and(|b| !b.disabled));
+        harness.click(Role::Button, crate::demo::RUN_WITH_COVERAGE);
+        let row = |h: &Harness, start: &str| h.all(Role::Row).into_iter().find(|r| r.label.starts_with(start));
+        until(&mut harness, "covered", &|h| row(h, "src/discounts.js").is_some() && row(h, "src/cart.js").is_some());
+        assert!(row(&harness, "src/cart.js").unwrap().label.contains("Vitest 4 1 0 100.0%"), "{}", harness.tree().dump());
+        let at = row(&harness, "src/cart.js").unwrap().rect.center();
+        harness.click_at(at);
+        crate::ui::settle(&mut harness);
+        assert_eq!(shell.borrow().native_page, Some(crate::shell::NativePage::Files));
+        // Its lines coloured: covered, and the discount's line partly
+        let tones = |shell: &Shell| shell.files.tabs.iter().find(|t| t.path == "src/cart.js").and_then(|t| t.editor.as_ref()).map(|e| e.line_tones().iter().map(|(l, t)| (*l, *t)).collect::<Vec<_>>()).unwrap_or_default();
+        until(&mut harness, "coloured", &|_| !tones(&shell.borrow()).is_empty());
+        use fabric_ui::widgets::LineTone::{Success, Warning};
+        assert_eq!(tones(&shell.borrow()), vec![(0, Success), (1, Success), (2, Success), (3, Success), (5, Warning)]);
     }
 
     /// The demo's played computer has PowerShell, so Terminals shows a played run's terminal rather than PowerShell

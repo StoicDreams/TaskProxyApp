@@ -77,8 +77,68 @@ pub fn normalize(typed: &str) -> Option<String> {
     if t.contains("://") {
         return None;
     }
+    // (A scheme with no slashes, `javascript:` or `data:`, isn't a host and its port: 2026-12-10, it was made
+    // `https://javascript:alert(1)`)
+    if !t.starts_with('[')
+        && let Some((_, rest)) = t.split_once(':')
+        && !rest.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
     let local = t.starts_with("localhost") || t.starts_with("127.") || t.starts_with("[::1]");
     Some(format!("{}://{t}", if local { "http" } else { "https" }))
+}
+
+/// A website's height in a page: points, or a share of the window's height (`vh`, as on the web).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Height {
+    Px(f32),
+    Vh(f32),
+}
+
+/// A website's height when its block gives none.
+pub const DEFAULT_HEIGHT: Height = Height::Px(480.0);
+
+impl Height {
+    /// `600px`, `80vh`, or (when `bare_is_px`, as a `taskproxy-website` block's `height:` setting) `600`.
+    pub fn parse(text: &str, bare_is_px: bool) -> Option<Height> {
+        let t = text.trim().to_ascii_lowercase();
+        let number = |n: &str| n.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        if let Some(n) = t.strip_suffix("vh") {
+            number(n).map(Height::Vh)
+        } else if let Some(n) = t.strip_suffix("px") {
+            number(n).map(Height::Px)
+        } else if bare_is_px {
+            number(&t).map(Height::Px)
+        } else {
+            None
+        }
+    }
+
+    /// In points, in a window `window` tall: at least 160 points (room for a page to show something), at most 2000
+    /// points or the whole window.
+    pub fn points(self, window: f32) -> f32 {
+        let wanted = match self {
+            Height::Px(px) => px,
+            Height::Vh(share) => window * share.min(100.0) / 100.0,
+        };
+        wanted.clamp(160.0, 2000.0)
+    }
+}
+
+/// A `web:` block's title, after the language's colon: `<url>`, or `<url>:<height>` with the height ending in `px` or
+/// `vh` (`https://example.com:80vh`). A last part with no unit is the address's port (`http://localhost:3000`). The
+/// address is made whole as one typed (`example.com` is https); None when it isn't a web page's.
+pub fn web_block(title: &str) -> Option<(String, Height)> {
+    let title = title.trim();
+    let (url, height) = match title.rsplit_once(':') {
+        Some((url, last)) => match Height::parse(last, false) {
+            Some(height) => (url.trim(), height),
+            None => (title, DEFAULT_HEIGHT),
+        },
+        None => (title, DEFAULT_HEIGHT),
+    };
+    Some((normalize(url).filter(|u| allowed(u) && u != "about:blank")?, height))
 }
 
 /// A `taskproxy-website` block's settings: `key: value` lines.
@@ -175,14 +235,18 @@ impl Sites {
         let state = self.states.entry(key.to_string()).or_insert_with(|| SiteState { address: start.to_string(), url: start.to_string(), ..SiteState::default() }).clone();
         let mut command = None;
         ui.horizontal(|ui| {
-            if crate::icons::button(ui, "arrow-left", 26.0, "Back").clicked() {
+            if crate::icons::button(ui, "arrow|rotate:180", 26.0, "Back").clicked() {
                 command = Some(Command::Back);
             }
-            if crate::icons::button(ui, "arrow-right", 26.0, "Forward").clicked() {
+            if crate::icons::button(ui, "arrow", 26.0, "Forward").clicked() {
                 command = Some(Command::Forward);
             }
             if crate::icons::button(ui, if state.loading { "hourglass" } else { "refresh" }, 26.0, "Reload").clicked() {
                 command = Some(Command::Reload);
+            }
+            // (Back to the block's own address, for when a link took it somewhere with no way back)
+            if crate::icons::button_tip(ui, "house", 26.0, "Reset", &format!("Reset: back to {start}")).clicked() {
+                command = Some(Command::Load(start.to_string()));
             }
             let mut address = state.address.clone();
             let field = ui.text_edit(&mut address, "Address");
@@ -194,7 +258,7 @@ impl Sites {
             {
                 command = Some(Command::Load(url));
             }
-            if crate::icons::button(ui, "arrow-up-right-from-square", 26.0, "Open in the browser").clicked() && allowed(&state.url) {
+            if crate::icons::button(ui, "arrow-corner-from-square", 26.0, "Open in the browser").clicked() && allowed(&state.url) {
                 self.open.push(state.url.clone());
             }
         });
@@ -545,9 +609,57 @@ mod tests {
         assert_eq!(normalize("localhost:3000/x").as_deref(), Some("http://localhost:3000/x"));
         assert_eq!(normalize("file:///etc"), None);
         assert_eq!(normalize("two words"), None);
+        assert_eq!(normalize("javascript:alert(1)"), None);
+        assert_eq!(normalize("data:text/html,hi"), None);
+        assert_eq!(normalize("[::1]:8080").as_deref(), Some("http://[::1]:8080"));
         let settings = block_settings("url: http://localhost:3000\nheight: 600\nnot a setting");
         assert_eq!(settings.get("url").map(String::as_str), Some("http://localhost:3000"));
         assert_eq!(settings.get("height").map(String::as_str), Some("600"));
+    }
+
+    /// A `web:` block's title is its address, then a height in px or vh after the last colon; a last part with no unit
+    /// is the address's port, and an address that isn't a web page's gives nothing.
+    #[test]
+    fn a_web_blocks_title_gives_its_address_and_height() {
+        assert_eq!(web_block("https://google.com:80vh"), Some((String::from("https://google.com"), Height::Vh(80.0))));
+        assert_eq!(web_block("http://localhost:3000/admin:600px"), Some((String::from("http://localhost:3000/admin"), Height::Px(600.0))));
+        assert_eq!(web_block("http://localhost:3000"), Some((String::from("http://localhost:3000"), DEFAULT_HEIGHT)));
+        assert_eq!(web_block(" example.com/docs "), Some((String::from("https://example.com/docs"), DEFAULT_HEIGHT)));
+        assert_eq!(web_block("localhost:5173:40VH"), Some((String::from("http://localhost:5173"), Height::Vh(40.0))));
+        assert_eq!(web_block(""), None);
+        assert_eq!(web_block("file:///etc/passwd:80vh"), None);
+        assert_eq!(web_block("javascript:alert(1)"), None);
+        assert_eq!(web_block("about:blank"), None);
+        assert_eq!(Height::parse("600", true), Some(Height::Px(600.0)));
+        assert_eq!(Height::parse("600", false), None);
+        assert_eq!(Height::parse("-5vh", false), None);
+    }
+
+    /// vh is a share of the window's height; every height is kept between room to show something and the window.
+    #[test]
+    fn a_height_in_vh_is_a_share_of_the_window() {
+        assert_eq!(Height::Vh(50.0).points(900.0), 450.0);
+        assert_eq!(Height::Vh(500.0).points(900.0), 900.0);
+        assert_eq!(Height::Vh(1.0).points(900.0), 160.0);
+        assert_eq!(Height::Px(600.0).points(900.0), 600.0);
+        assert_eq!(Height::Px(9000.0).points(900.0), 2000.0);
+    }
+
+    /// Reset loads the block's own address, wherever the site has gone since.
+    #[test]
+    fn reset_goes_back_to_the_blocks_own_address() {
+        let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
+        let drawn = sites.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, "docs", "https://example.com/docs", 200.0, "repo/default");
+        });
+        harness.set_size(vec2(600.0, 400.0)).step();
+        sites.borrow().events.lock().unwrap().push((String::from("docs"), SiteEvent::Loaded(String::from("https://elsewhere.example.org/"))));
+        harness.step();
+        sites.borrow_mut().take();
+        harness.click(fabric_ui::Role::Button, "Reset").step();
+        assert_eq!(sites.borrow_mut().take().1, vec![(String::from("docs"), Command::Load(String::from("https://example.com/docs")))]);
+        assert_eq!(sites.borrow().states["docs"].address, "https://example.com/docs");
     }
 
     #[test]

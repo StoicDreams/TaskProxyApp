@@ -13,10 +13,18 @@ pub(crate) fn get_repo_path(state: &&CurrentProject, repo: &str) -> Result<PathB
     if project_state.path.is_empty() {
         return Err(String::from("Project not loaded."));
     }
-    let mut path = PathBuf::from(&project_state.path);
-    if !repo.is_empty() {
-        path.push(safe_relative_path(repo)?);
+    repo_in(PathBuf::from(&project_state.path), repo)
+}
+
+/// The folder of repo `repo` (from the project's folder; "" is its own) in the project at `root`: inside it once
+/// links are followed. A repository can bring a link to a folder anywhere, and a repo named through one would be
+/// committed to, reset and cleaned out there, outside the project.
+fn repo_in(root: PathBuf, repo: &str) -> Result<PathBuf, String> {
+    if repo.is_empty() {
+        return Ok(root);
     }
+    let path = root.join(safe_relative_path(repo)?);
+    ensure_inside_root(&root, &path).map_err(|_| format!("{repo} isn't a folder inside the project."))?;
     Ok(path)
 }
 
@@ -68,11 +76,7 @@ fn get_project_repo_path(
         .lock()
         .map_err(|err| format!("State failure: {}", err))?
         .clone();
-    let mut path = project_root(&current, &known, project)?;
-    if !repo.is_empty() {
-        path.push(safe_relative_path(repo)?);
-    }
-    Ok(path)
+    repo_in(project_root(&current, &known, project)?, repo)
 }
 
 const PAT_KEYS: [&str; 2] = ["git_pat", "github_pat"];
@@ -746,6 +750,9 @@ pub(crate) struct GitBranchDetail {
     pub name: String,
     pub is_current: bool,
     pub updated_date: String,
+    /// A remote's branch (`refs/remotes/...`), whatever the remote is named: a screen can't tell from the name (a
+    /// local branch can be named `origin/x`, a remote `upstream`).
+    pub is_remote: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1545,7 +1552,7 @@ fn list_branches(repository: &Repository) -> Result<GitBranchInfo, String> {
     let head = repository.head().ok();
     let head_name = head.as_ref().and_then(|h| h.name().ok());
     let iterator = repository.branches(None).map_err(|e| e.to_string())?;
-    for (branch, _branch_type) in iterator.flatten() {
+    for (branch, branch_type) in iterator.flatten() {
         // A symbolic reference such as origin/HEAD is an alias, not a branch.
         if branch.get().kind() == Some(git2::ReferenceType::Symbolic) {
             continue;
@@ -1566,6 +1573,7 @@ fn list_branches(repository: &Repository) -> Result<GitBranchInfo, String> {
                 name: name.to_string(),
                 is_current,
                 updated_date,
+                is_remote: branch_type == git2::BranchType::Remote,
             });
         }
     }
@@ -2131,7 +2139,7 @@ fn list_gitignores(git_path: &Path) -> Vec<String> {
 }
 
 /// A .gitignore file's text, or nothing when it does not exist yet, so one can be written for a new folder.
-fn read_gitignore(git_path: &Path, file: &str) -> Result<String, String> {
+pub(crate) fn read_gitignore(git_path: &Path, file: &str) -> Result<String, String> {
     let target = gitignore_path(git_path, file)?;
     match fs::metadata(&target) {
         Ok(meta) if meta.len() > GITIGNORE_LIMIT as u64 => {
@@ -2145,7 +2153,7 @@ fn read_gitignore(git_path: &Path, file: &str) -> Result<String, String> {
     }
 }
 
-fn save_gitignore(git_path: &Path, file: &str, contents: &str) -> Result<String, String> {
+pub(crate) fn save_gitignore(git_path: &Path, file: &str, contents: &str) -> Result<String, String> {
     let target = gitignore_path(git_path, file)?;
     if contents.len() > GITIGNORE_LIMIT {
         return Err(format!("{} is too large to save here.", file));
@@ -2163,7 +2171,7 @@ pub(crate) struct IgnoreCheck {
     pub tracked: bool,
 }
 
-fn check_ignored(git_path: &Path, path: &str) -> Result<IgnoreCheck, String> {
+pub(crate) fn check_ignored(git_path: &Path, path: &str) -> Result<IgnoreCheck, String> {
     let relative = safe_relative_path(path)?;
     if targets_git_dir(&relative) {
         return Err(format!("{} is inside a .git folder.", path));
@@ -2275,6 +2283,29 @@ mod tests {
         }
         assert_eq!(read_saved_project_values(&first, path).await.unwrap().get("a"), Some(&serde_json::json!("one")));
         assert_eq!(read_saved_project_values(&second, path).await.unwrap().get("a"), Some(&serde_json::json!("two")));
+    }
+
+    /// A repo is a folder inside its project: one named through a link that leads out of it is refused, for the open
+    /// project and for another saved one.
+    #[cfg(unix)]
+    #[test]
+    fn a_repo_named_through_a_link_out_of_the_project_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir_all(root.join("libs/api")).unwrap();
+        Repository::init(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let path = root.to_string_lossy().replace('\\', "/");
+        app.state::<CurrentProject>().lock().unwrap().path = path.clone();
+        assert_eq!(repo_path_of(&app, ""), Ok(PathBuf::from(&path)));
+        assert_eq!(repo_path_of(&app, "libs/api"), Ok(root.join("libs/api")));
+        let err = repo_path_of(&app, "linked").unwrap_err();
+        assert!(err.contains("isn't a folder inside the project"), "{err}");
+        let (state, projects) = (app.state::<CurrentProject>(), app.state::<SharedProjects>());
+        assert!(get_project_repo_path(&state, &projects, Some(&path), "linked").is_err());
+        assert!(get_project_repo_path(&state, &projects, Some(&path), "libs/api").is_ok());
     }
 
     #[test]
@@ -3343,6 +3374,26 @@ mod tests {
         assert!(!names.contains(&"origin/HEAD"));
         assert_eq!(info.branches.iter().filter(|b| b.is_current).count(), 1);
         assert!(info.branches.iter().all(|b| b.updated_date.len() == 10));
+    }
+
+    /// Each branch says whether it's a remote's, by what it is rather than its name: a remote not named origin is
+    /// remote, a local branch named `origin/...` is local (2026-12-10: the Git Controller guessed from `origin/`, so a
+    /// remote named otherwise was described as local, and its Delete deleted the branch from the remote).
+    #[test]
+    fn branches_say_whether_they_are_a_remotes_by_their_kind_not_their_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_upstream, local) = upstream_and_clone(dir.path());
+        let main = head_branch(&local);
+        let head = local.head().unwrap().peel_to_commit().unwrap();
+        local.reference("refs/remotes/upstream/topic", head.id(), false, "test").unwrap();
+        local.branch("origin/local-name", &head, false).unwrap();
+        let info = list_branches(&local).unwrap();
+        let remote = |name: &str| info.branches.iter().find(|b| b.name == name).map(|b| b.is_remote);
+        assert_eq!(remote("upstream/topic"), Some(true));
+        assert_eq!(remote(&format!("origin/{main}")), Some(true));
+        assert_eq!(remote("origin/local-name"), Some(false));
+        assert_eq!(remote(&main), Some(false));
+        assert!(serde_json::to_value(&info.branches[0]).unwrap()["isRemote"].is_boolean());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! keeps them), named and shown in this project or every one, or removing it when it already is one (its star filled);
 //! Trigger opens the Triggers page's own Add Trigger dialog (`triggers_edit.rs`) with the block as what it runs, or Edit
 //! Trigger on the block's trigger when it has one (its bolt filled). Both find the block on the page as saved
-//! (`favorite_candidates`): its place among the page's PowerShell blocks and its text, which a favorite and a trigger
+//! (`favorite_candidates`): its place among the page's script blocks and its text, which a favorite and a trigger
 //! keep to find it again after the page changes.
 
 use fabric_ui::Ui;
@@ -31,7 +31,7 @@ pub struct Asked {
     pub project: String,
 }
 
-/// The block found on the page as saved: its place among the page's PowerShell blocks, how many there are, and the
+/// The block found on the page as saved: its place among the page's script blocks, how many there are, and the
 /// page's blocks as `favorite_candidates` lists them.
 #[derive(Clone, Debug)]
 pub struct Located {
@@ -75,7 +75,7 @@ pub struct BlockActions {
 }
 
 /// Where `code` (the block as the page shows it, its title or the words above it `name`) is among a saved page's
-/// PowerShell blocks (`blocks`, as `favorite_candidates` lists them): the only one with its text, else the one with
+/// script blocks (`blocks`, as `favorite_candidates` lists them): the only one with its text, else the one with
 /// its text named as it is, else the first with its text; None when the saved page doesn't have it (not saved yet).
 pub fn locate(blocks: &[Value], code: &str, name: &str) -> Option<usize> {
     let same: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| same_script(b["text"].as_str().unwrap_or_default(), code)).map(|(at, _)| at).collect();
@@ -193,8 +193,23 @@ impl BlockActions {
         self.favorite = Some(FavoriteForm { existing: existing.and_then(|f| f["id"].as_str().map(String::from)), asked, found, name, every, removing: false });
     }
 
-    fn save_favorites(&mut self, list: Vec<Value>) {
-        self.call("patch_app_data", json!({ "patch": { "set": { crate::favorites::KEY: list } }, "screen": "native-pages" }), Incoming::Saved);
+    /// Changes this computer's favorites as `change` says, on the list as it is in the change's turn, once the changes
+    /// sent before it have landed (built on the list as the dialog saw it, a second change sent before the first had
+    /// landed dropped the first, 2026-12-10).
+    fn change_favorites(&mut self, change: impl FnOnce(&mut Vec<Value>) + Send + 'static) {
+        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let mut list = favorites_now(&app);
+            change(&mut list);
+            let result = match Args::new(json!({ "patch": { "set": { crate::favorites::KEY: list } }, "screen": "native-pages" })) {
+                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", args).await,
+                Err(err) => Err(err),
+            };
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push(Incoming::Saved(result));
+            }
+            wake();
+        });
     }
 
     /// The dialogs open, each frame.
@@ -224,8 +239,7 @@ impl BlockActions {
             });
             if answer.pressed == Some(0) {
                 let id = form.existing.clone().unwrap_or_default();
-                let list: Vec<Value> = favorites_now(&self.app).into_iter().filter(|f| f["id"] != id.as_str()).collect();
-                self.save_favorites(list);
+                self.change_favorites(move |list| list.retain(|f| f["id"] != id.as_str()));
                 self.note = Some((format!("Removed {} from your favorites.", form.name.trim()), "success"));
                 return;
             }
@@ -262,20 +276,23 @@ impl BlockActions {
         if answer.pressed == Some(0) && named {
             let name = form.name.trim().to_string();
             let projects = if form.every { json!([]) } else { json!([form.asked.project]) };
-            let mut list = favorites_now(&self.app);
-            match form.existing.as_ref().and_then(|id| list.iter_mut().find(|f| f["id"] == id.as_str())) {
-                Some(favorite) => {
-                    favorite["name"] = json!(name);
-                    favorite["projects"] = projects;
+            let made = form.existing.is_none().then(|| {
+                let id = format!("fav-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
+                let mut favorite = crate::favorites::page_favorite(&id, &name, &form.asked.project, &form.asked.page, form.found.at, &form.found.blocks);
+                favorite["projects"] = projects.clone();
+                favorite
+            });
+            let (existing, named) = (form.existing.clone(), name.clone());
+            self.change_favorites(move |list| match (existing, made) {
+                (Some(id), _) => {
+                    if let Some(favorite) = list.iter_mut().find(|f| f["id"] == id.as_str()) {
+                        favorite["name"] = json!(named);
+                        favorite["projects"] = projects;
+                    }
                 }
-                None => {
-                    let id = format!("fav-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
-                    let mut favorite = crate::favorites::page_favorite(&id, &name, &form.asked.project, &form.asked.page, form.found.at, &form.found.blocks);
-                    favorite["projects"] = projects;
-                    list.push(favorite);
-                }
-            }
-            self.save_favorites(list);
+                (None, Some(favorite)) => list.push(favorite),
+                (None, None) => {}
+            });
             self.note = Some((format!("{name} is one of your favorite scripts."), "success"));
             return;
         }
@@ -319,5 +336,29 @@ mod tests {
         let found = Located { at: 2, blocks: blocks.clone() };
         let script = page_script("dev", &found, "Fallback");
         assert_eq!((script.page.as_str(), script.index, script.text.as_str(), script.count, script.label.as_str()), ("dev", 2, "Write-Host hi\n", Some(3), "Greet again"));
+    }
+
+    /// Two favorites added before either's save lands are both kept: each is added to the list as it is in its turn
+    /// (2026-12-10: each was built on the list as its dialog saw it, so the second dropped the first).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_favorites_saved_before_either_lands_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut actions = BlockActions::new(app.clone(), Arc::new(|| {}));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        actions.change_favorites(|list| list.push(json!({ "id": "a" })));
+        actions.change_favorites(|list| list.push(json!({ "id": "b" })));
+        release.send(()).unwrap();
+        let ids = || favorites_now(&app).iter().filter_map(|f| f["id"].as_str().map(String::from)).collect::<Vec<_>>();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while ids() != ["a", "b"] {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both kept: {:?}", ids()));
     }
 }

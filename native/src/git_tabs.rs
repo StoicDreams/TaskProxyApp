@@ -14,10 +14,19 @@ pub(crate) enum Incoming {
         repo: String,
         result: Result<Value, String>,
     },
-    /// A branch couldn't be deleted: its name and why (an unmerged one is asked about again).
+    /// A branch couldn't be deleted: its repo, its name and why (an unmerged one is asked about again).
     NotDeleted {
+        repo: String,
         branch: String,
         err: String,
+    },
+    /// A .gitignore was saved, or wasn't: its repo and file, the text sent, and the text saved before it.
+    IgnoreSaved {
+        repo: String,
+        file: String,
+        text: String,
+        before: Option<String>,
+        result: Result<String, String>,
     },
     Ignores {
         repo: String,
@@ -133,6 +142,12 @@ pub fn pat_host(text: &str) -> String {
         .to_string()
 }
 
+/// Whether a branch the Branches tab lists is a remote's (`origin/main`), which Delete removes from the remote for
+/// everyone: as the services say, else by the name, a remote's being `origin/…`.
+pub fn is_remote(branch: &Value, name: &str) -> bool {
+    branch["isRemote"].as_bool().unwrap_or_else(|| name.starts_with("origin/"))
+}
+
 /// What checking whether a path is ignored says.
 pub fn checked_text(path: &str, answer: &Value) -> String {
     let (ignored, tracked) = (
@@ -157,6 +172,9 @@ impl Git {
         self.tabs.branches = None;
         self.tabs.ignore_file = None;
         self.tabs.ignore_saved = None;
+        // (This repo's Run Before Commit at once: until the scripts were listed, a commit here ran the last repo's)
+        let chosen = self.data("_gitBeforeCommit")["scripts"][self.repo.clone().unwrap_or_default().as_str()].as_str().map(String::from);
+        self.choose_script(chosen);
         self.load_branches();
         self.load_ignores();
         self.load_scripts();
@@ -176,7 +194,9 @@ impl Git {
         [
             Tab::Commit,
             Tab::Review,
+            Tab::Secrets,
             Tab::Branches,
+            Tab::Release,
             Tab::Ignore,
             Tab::Auth,
             Tab::Queue,
@@ -259,8 +279,10 @@ impl Git {
                     self.tabs.branches = Some(result);
                 }
             }
-            Incoming::NotDeleted { branch, err } => {
-                if err.contains("isn't merged") {
+            Incoming::NotDeleted { repo, branch, err } => {
+                // (Asked to delete it anyway only in its own repo: another chosen meanwhile, Delete Anyway would have
+                // deleted a branch of that name there, unmerged, unasked; 2026-12-10)
+                if err.contains("isn't merged") && Some(&repo) == self.repo.as_ref() {
                     self.confirm = Some(Confirm::DeleteUnmerged(branch, err));
                 } else {
                     self.note = Some((err, Variant::Error));
@@ -312,6 +334,18 @@ impl Git {
                         }
                     }
                 }
+            }
+            Incoming::IgnoreSaved { repo, file, text, before, result } => {
+                // (Not saved: it's shown unsaved again, so its changes aren't taken as kept; 2026-12-10: it showed as
+                // saved whatever the save said)
+                if result.is_err()
+                    && Some(&repo) == self.repo.as_ref()
+                    && self.tabs.ignore_file.as_deref() == Some(file.as_str())
+                    && self.tabs.ignore_saved.as_deref() == Some(text.as_str())
+                {
+                    self.tabs.ignore_saved = before;
+                }
+                self.receive_tab(Incoming::Said { tab: Tab::Ignore, result, reload: Reload::Changes });
             }
             Incoming::Checked { path, result } => {
                 self.tabs.checked = Some(match result {
@@ -464,12 +498,12 @@ impl Git {
                 "",
                 "Merge",
             ),
-            Confirm::DeleteBranch(branch) if branch.starts_with("origin/") => (
+            Confirm::DeleteBranch(branch, true) => (
                 format!("Delete {branch} from the remote?"),
                 "This removes the branch for everyone using this remote.",
                 "Delete",
             ),
-            Confirm::DeleteBranch(branch) => (format!("Delete the branch {branch}?"), "", "Delete"),
+            Confirm::DeleteBranch(branch, false) => (format!("Delete the branch {branch}?"), "", "Delete"),
             Confirm::DeleteUnmerged(_, err) => (
                 format!("Delete Unmerged Branch? {err}"),
                 "Its commits can only be found again through Git's reflog, and only for a while.",
@@ -498,7 +532,7 @@ impl Git {
                 json!({ "branch": branch }),
                 Reload::Branches,
             ),
-            Confirm::DeleteBranch(branch) => self.delete_branch(&branch, false),
+            Confirm::DeleteBranch(branch, _) => self.delete_branch(&branch, false),
             Confirm::DeleteUnmerged(branch, _) => self.delete_branch(&branch, true),
             Confirm::NewBranch(base) => {
                 let name = self.branch_name.trim().to_string();
@@ -523,7 +557,7 @@ impl Git {
         let Some(repo) = self.repo.clone() else {
             return;
         };
-        let b = branch.to_string();
+        let (b, r) = (branch.to_string(), repo.clone());
         self.call(
             "git_delete_branch",
             json!({ "repo": repo, "branch": branch, "force": force }),
@@ -532,7 +566,7 @@ impl Git {
                     result: Ok(message.as_str().unwrap_or_default().to_string()),
                     reload: Reload::Branches,
                 },
-                Err(err) => Outer::Tab(Incoming::NotDeleted { branch: b, err }),
+                Err(err) => Outer::Tab(Incoming::NotDeleted { repo: r, branch: b, err }),
             },
         );
     }
@@ -571,11 +605,15 @@ impl Git {
         }
         self.said_ui(ui, Tab::Branches);
         // As the web Branches tab: a bordered table, Branch and Updated sortable, each row's actions at its right
-        let mut rows: Vec<(String, String, bool)> = branches["branches"]
+        let mut rows: Vec<(String, String, bool, bool)> = branches["branches"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|b| (b["name"].as_str().unwrap_or_default().to_string(), b["updatedDate"].as_str().unwrap_or_default().to_string(), b["isCurrent"].as_bool().unwrap_or(false)))
+            .map(|b| {
+                let name = b["name"].as_str().unwrap_or_default().to_string();
+                let remote = is_remote(b, &name);
+                (name, b["updatedDate"].as_str().unwrap_or_default().to_string(), b["isCurrent"].as_bool().unwrap_or(false), remote)
+            })
             .collect();
         if let Some(sort) = &self.tabs.branch_sort {
             rows.sort_by(|a, b| {
@@ -606,7 +644,7 @@ impl Git {
             &mut sort,
             &mut selection,
             |ui, cell| {
-                let Some((name, updated, current)) = rows.get(cell.row) else { return };
+                let Some((name, updated, current, remote)) = rows.get(cell.row) else { return };
                 match cell.column {
                     0 => {
                         ui.horizontal(|ui| {
@@ -648,7 +686,7 @@ impl Git {
                                     let r = crate::widgets::button(ui, "Delete", "danger");
                                     ui.access(&r, fabric_ui::Role::Button, &format!("Delete {name}"));
                                     if r.clicked() {
-                                        chosen = Some(Confirm::DeleteBranch(name.clone()));
+                                        chosen = Some(Confirm::DeleteBranch(name.clone(), *remote));
                                     }
                                 }
                             });
@@ -789,14 +827,18 @@ impl Git {
         if save[0].clicked()
             && let (Some(file), Some(repo)) = (self.tabs.ignore_file.clone(), self.repo.clone())
         {
-            self.tabs.ignore_saved = Some(self.tabs.ignore_text.clone());
+            let text = self.tabs.ignore_text.clone();
+            let before = self.tabs.ignore_saved.replace(text.clone());
+            let (r, f) = (repo.clone(), file.clone());
             self.call(
                 "git_save_gitignore",
-                json!({ "repo": repo, "file": file, "contents": self.tabs.ignore_text }),
-                |result| Outer::Tab(Incoming::Said {
-                    tab: Tab::Ignore,
+                json!({ "repo": repo, "file": file, "contents": text }),
+                move |result| Outer::Tab(Incoming::IgnoreSaved {
+                    repo: r,
+                    file: f,
+                    text,
+                    before,
                     result: result.map(|m| m.as_str().unwrap_or_default().to_string()),
-                    reload: Reload::Changes,
                 }),
             );
             self.load_ignores();
@@ -1223,10 +1265,12 @@ impl Git {
         let id = uuid::Uuid::new_v4().to_string();
         let file = format!(".taskproxy/pages/{id}.md");
         let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        taskproxy::app::spawn(async move {
+        // (In turn as it's asked, its file and its link together, as a page made from the navigation is)
+        let turns = app.turns();
+        let saving = crate::page_manage::in_turn(turns, async move {
             let contents = taskproxy::services::page_format::write(&page);
             // (Only into the project it was asked in: one opened meanwhile never gets it)
-            let saved = match (crate::page_manage::require_open(&app, &project.id), taskproxy::commands::Args::new(json!({ "filePath": file, "contents": contents }))) {
+            let saved = match (crate::page_manage::require_open(&app, &project.id), taskproxy::commands::Args::new(json!({ "filePath": file, "contents": contents, "base": taskproxy::services::whole_files::NO_FILE }))) {
                 (Err(_), _) => Err(String::from("another project was opened first.")),
                 (Ok(()), Ok(args)) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "save_page_file", args).await.map(|_| ()),
                 (Ok(()), Err(err)) => Err(err),
@@ -1235,15 +1279,22 @@ impl Git {
                 Err(err) => (format!("The review couldn't be saved: {err}"), Variant::Error),
                 Ok(()) => match taskproxy::shell_view::open_project(&app).filter(|open| open.id == project.id) {
                     None => (format!("The review was saved as {file}, but another project was opened before it was added to the navigation."), Variant::Warning),
-                    Some(open) => {
-                        let nav = git_model::with_review(&open.navigation, &page.title, &id);
-                        match crate::page_manage::save_navigation_in(&app, &project.id, crate::page_manage::Navigation::Links(nav)).await {
+                    Some(_) => {
+                        // (Onto the navigation as it is in the save's turn: one made from it as read here undid a change
+                        // still on its way)
+                        let (title, linked) = (page.title.clone(), id.clone());
+                        let change = Box::new(move |nav: &mut Vec<taskproxy::shell_view::NavLink>| *nav = git_model::with_review(nav, &title, &linked));
+                        match crate::page_manage::save_navigation_now(&app, &project.id, crate::page_manage::Navigation::Edit(change)).await {
                             Ok(_) => (format!("Saved the review as {}, under {}.", page.title, git_model::REVIEWS_FOLDER), Variant::Success),
                             Err(err) => (format!("The review couldn't be added to the navigation: {err} The page itself was saved as {file}."), Variant::Error),
                         }
                     }
                 },
             };
+            Ok::<_, String>(said)
+        });
+        taskproxy::app::spawn(async move {
+            let said = saving.await.unwrap_or_else(|err| (err, Variant::Error));
             if let Ok(mut inbox) = inbox.lock() {
                 inbox.push(Outer::Tab(Incoming::ReviewSaved(said.0, said.1)));
             }
@@ -1605,6 +1656,60 @@ mod tests {
         // Typing in it doesn't make it saveable
         git.tabs.ignore_text = String::from("target/");
         assert!(!git.tabs.ignore_saved.as_ref().is_some_and(|saved| *saved != git.tabs.ignore_text));
+    }
+
+    fn screen() -> (Git, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        (Git::new(app, std::sync::Arc::new(|| {})), dir)
+    }
+
+    /// A branch that couldn't be deleted unmerged, its answer coming after another repo was chosen, isn't asked about
+    /// there: Delete Anyway would have force deleted a branch of that name in the repo shown now (2026-12-10).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unmerged_branch_is_asked_about_only_in_its_own_repo() {
+        let (mut git, _dir) = screen();
+        git.repo = Some(String::from("libs/core"));
+        let err = String::from("feature has 2 commits that no other branch has, so it isn't merged.");
+        git.receive_tab(Incoming::NotDeleted { repo: String::new(), branch: String::from("feature"), err: err.clone() });
+        assert_eq!(git.confirm, None, "not asked in another repo");
+        assert_eq!(git.note.as_ref().map(|(n, _)| n.as_str()), Some(err.as_str()), "said");
+        git.receive_tab(Incoming::NotDeleted { repo: String::from("libs/core"), branch: String::from("feature"), err: err.clone() });
+        assert_eq!(git.confirm, Some(Confirm::DeleteUnmerged(String::from("feature"), err)));
+    }
+
+    /// A .gitignore whose save failed shows unsaved again, its changes not taken as kept (2026-12-10: it showed saved
+    /// whatever the save said).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gitignore_whose_save_failed_shows_unsaved() {
+        let (mut git, _dir) = screen();
+        git.repo = Some(String::new());
+        git.tabs.ignore_file = Some(String::from(".gitignore"));
+        git.tabs.ignore_text = String::from("target/\n");
+        git.tabs.ignore_saved = Some(String::from("target/\n"));
+        git.receive_tab(Incoming::IgnoreSaved {
+            repo: String::new(),
+            file: String::from(".gitignore"),
+            text: String::from("target/\n"),
+            before: Some(String::new()),
+            result: Err(String::from("The disk is full.")),
+        });
+        assert_eq!(git.tabs.ignore_saved.as_deref(), Some(""), "the text saved before");
+        assert!(matches!(&git.tabs.said, Some((Tab::Ignore, text, Variant::Error)) if text == "The disk is full."));
+    }
+
+    /// A remote's branch is asked about as deleted from the remote for everyone, whatever the remote's name, when the
+    /// services say it's a remote's; by its name (`origin/…`) otherwise.
+    #[test]
+    fn a_remote_branch_is_asked_about_as_deleted_from_the_remote() {
+        let (git, _dir) = screen();
+        let (question, warning, _) = git.confirm_text(&Confirm::DeleteBranch(String::from("upstream/main"), true)).unwrap();
+        assert!(question.contains("from the remote") && warning.contains("everyone"), "{question} {warning}");
+        let (question, _, _) = git.confirm_text(&Confirm::DeleteBranch(String::from("release/2"), false)).unwrap();
+        assert_eq!(question, "Delete the branch release/2?");
+        assert!(is_remote(&json!({ "isRemote": true }), "upstream/main"));
+        assert!(!is_remote(&json!({ "isRemote": false }), "origin/local-name"));
+        assert!(is_remote(&json!({}), "origin/main") && !is_remote(&json!({}), "release/2"));
     }
 
     #[test]

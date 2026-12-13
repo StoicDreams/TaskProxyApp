@@ -7,6 +7,7 @@ use super::{Files, Incoming};
 use fabric_ui::images::DecodedImage;
 use fabric_ui::widgets::{Icon, RichText};
 use fabric_ui::{TextureId, Ui, vec2};
+use std::sync::{Arc, Mutex};
 
 /// The largest image file read to preview.
 pub const MOST_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
@@ -91,10 +92,47 @@ impl Drawing {
     /// The picture it shows, when one is uploaded (freed when the drawing goes).
     pub fn texture(&self) -> Option<fabric_ui::TextureId> {
         match &self.made {
-            Made::Picture(Ok(picture)) => picture.texture,
+            Made::Picture(Svg::Ready(Ok(picture))) => picture.texture,
             _ => None,
         }
     }
+}
+
+/// An SVG's picture: drawn off the window's thread (a large or hostile file takes a while at `SVG_PREVIEW_PX`), then
+/// ready, or why it can't be.
+enum Svg {
+    Drawing(Arc<Mutex<Option<Result<Picture, String>>>>),
+    Ready(Result<Picture, String>),
+}
+
+impl Svg {
+    /// Starts drawing `text` off the window's thread.
+    fn start(text: &str) -> Svg {
+        let slot: Arc<Mutex<Option<Result<Picture, String>>>> = Arc::default();
+        let (given, text) = (slot.clone(), text.to_string());
+        drop(taskproxy::app::spawn_blocking(move || {
+            let made = unpanicked(|| svg_picture(&text));
+            if let Ok(mut slot) = given.lock() {
+                *slot = Some(made);
+            }
+        }));
+        Svg::Drawing(slot)
+    }
+
+    /// Ready once its drawing has come.
+    fn poll(&mut self) {
+        if let Svg::Drawing(slot) = self
+            && let Some(made) = slot.lock().ok().and_then(|mut slot| slot.take())
+        {
+            *self = Svg::Ready(made);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// SVG pictures drawn on this thread (a test's window thread draws none).
+    static RASTERIZED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An SVG drawn in full colour, as a browser draws it: the pixels until they're uploaded, then the texture.
@@ -109,6 +147,8 @@ const SVG_PREVIEW_PX: f32 = 1024.0;
 
 /// `text`, an SVG, drawn in full colour at its own shape, `SVG_PREVIEW_PX` across its longer side.
 fn svg_picture(text: &str) -> Result<Picture, String> {
+    #[cfg(test)]
+    RASTERIZED_HERE.with(|n| n.set(n.get() + 1));
     let (w, h) = fabric_ui::svg::size(text).map_err(|err| format!("{err:?}"))?;
     let scale = SVG_PREVIEW_PX / w.max(h).max(1.0);
     let size = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
@@ -119,7 +159,7 @@ fn svg_picture(text: &str) -> Result<Picture, String> {
 enum Made {
     Rich(RichText),
     Icon(Result<Icon, String>),
-    Picture(Result<Picture, String>),
+    Picture(Svg),
     /// The HTML, shared with the web view's request each frame rather than copied.
     Html(std::sync::Arc<str>),
 }
@@ -127,21 +167,16 @@ enum Made {
 /// Where a link in a markdown file at `from` leads: a web address as it is, or a file of the project from the
 /// file's folder (without its `#part`). None for a link out of the project or to nowhere.
 pub fn link_target(from: &str, url: &str) -> Option<Result<String, String>> {
-    // (A link to a file of the project, as Fabric UI resolved it from the file's place)
-    if let Some(path) = url
-        .strip_prefix(FILE_SCHEME)
-        .and_then(|rest| rest.strip_prefix(":///"))
-    {
-        let path = path.split(['#', '?']).next().unwrap_or_default();
-        return (!path.is_empty()).then(|| Err(path.to_string()));
-    }
-    if ["https://", "http://", "mailto:"]
-        .iter()
-        .any(|scheme| url.starts_with(scheme))
-    {
-        return Some(Ok(url.to_string()));
-    }
-    let path = url.split(['#', '?']).next().unwrap_or("");
+    // (A link to a file of the project, as Fabric UI resolved it from the file's place, or as the file wrote it on
+    // the scheme itself: read from the project's top like any other, so `..` can't climb out of it, 2026-12-10)
+    let url = match url.strip_prefix(FILE_SCHEME).and_then(|rest| rest.strip_prefix(":///")) {
+        Some(path) => format!("/{path}"),
+        None if ["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) => {
+            return Some(Ok(url.to_string()));
+        }
+        None => url.to_string(),
+    };
+    let path = url.split(['#', '?']).next().unwrap_or("").replace('\\', "/");
     if path.is_empty() || path.contains(':') {
         return None;
     }
@@ -220,7 +255,7 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
                 Made::Rich(fabric_ui::widgets::markdown_with(text, &links).selectable(true))
             }
             // (In full colour, gradients and filters included, as a browser shows it)
-            Drawn::Svg => Made::Picture(svg_picture(text)),
+            Drawn::Svg => Made::Picture(Svg::start(text)),
             Drawn::WebUiIcon => Made::Icon(Icon::from_webui(text).map_err(|err| err.to_string())),
             Drawn::Html => Made::Html(std::sync::Arc::from(text)),
         };
@@ -228,10 +263,13 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
     }
     let name = path.rsplit('/').next().unwrap_or_default().to_string();
     let mut clicked = None;
-    if let Some(Drawing { made: Made::Picture(Ok(picture)), .. }) = drawing.as_mut()
-        && let Some(pixels) = picture.pixels.take()
-    {
-        picture.texture = ui.ctx().load_image(pixels.width, pixels.height, pixels.rgba);
+    if let Some(Drawing { made: Made::Picture(svg), .. }) = drawing.as_mut() {
+        svg.poll();
+        if let Svg::Ready(Ok(picture)) = svg
+            && let Some(pixels) = picture.pixels.take()
+        {
+            picture.texture = ui.ctx().load_image(pixels.width, pixels.height, pixels.rgba);
+        }
     }
     match drawing.as_ref().map(|d| &d.made) {
         // HTML in the isolated web view, as tall as the room there is
@@ -248,13 +286,18 @@ pub fn draw_text(ui: &mut Ui, sites: &mut crate::site_view::Sites, key: &str, pa
             let size = ui.available_width().min(ui.available_height()).clamp(16.0, 512.0);
             ui.icon_labeled(icon, size, &name);
         }
-        Some(Made::Picture(Ok(Picture { texture: Some(texture), size: (w, h), .. }))) => {
+        Some(Made::Picture(Svg::Ready(Ok(Picture { texture: Some(texture), size: (w, h), .. })))) => {
             let room = ui.available_width().min(ui.available_height()).clamp(16.0, 512.0);
             let scale = room / (*w).max(*h).max(1) as f32;
             ui.image_labeled(*texture, fabric_ui::vec2(*w as f32 * scale, *h as f32 * scale), &name);
         }
-        Some(Made::Picture(Ok(_))) => {}
-        Some(Made::Icon(Err(err))) | Some(Made::Picture(Err(err))) => {
+        Some(Made::Picture(Svg::Ready(Ok(_)))) => {}
+        // (Looked at again a moment later: the drawing wakes nothing)
+        Some(Made::Picture(Svg::Drawing(_))) => {
+            ui.weak("Drawing…");
+            ui.ctx().request_repaint_after(0.05);
+        }
+        Some(Made::Icon(Err(err))) | Some(Made::Picture(Svg::Ready(Err(err)))) => {
             ui.wrapped_label(&format!("This can't be drawn: {err}"));
         }
         None => {}
@@ -320,7 +363,7 @@ impl Files {
     /// A markdown file, an SVG or a Web UI icon drawn from its text as it is in the editor.
     pub(super) fn drawn_ui(&mut self, ui: &mut Ui, at: usize, kind: Drawn) {
         let tab = &mut self.tabs[at];
-        let Some(text) = tab.editor.as_ref().map(|editor| editor.text()) else {
+        let Some(text) = tab.text_now() else {
             return;
         };
         let path = tab.path.clone();
@@ -343,13 +386,10 @@ impl Files {
 
     /// Reads and decodes an image file for its tab.
     pub(super) fn read_image(&self, path: &str) {
-        let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
+        let (app, answers, path) = (self.app.clone(), self.answers(), path.to_string());
         taskproxy::app::spawn_blocking(move || {
             let result = read_image(&app, &path);
-            if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Decoded { path, result });
-            }
-            wake();
+            answers.push(Incoming::Decoded { path, result });
         });
     }
 
@@ -406,6 +446,19 @@ mod tests {
         );
     }
 
+    /// A link a file writes on the project's own scheme is read from the project's top like any other: `..` can't
+    /// climb out of the project, nor a drive or a backslash lead elsewhere (2026-12-10: it was taken as written).
+    #[test]
+    fn a_link_on_the_projects_scheme_stays_in_the_project() {
+        let to = |url: &str| link_target("docs/README.md", url);
+        assert_eq!(to("taskproxy-file:///../../etc/passwd"), None);
+        assert_eq!(to("taskproxy-file:///docs/../../outside.md"), None);
+        assert_eq!(to("taskproxy-file:///docs/./a/../b.md?x"), Some(Err("docs/b.md".into())));
+        assert_eq!(to("taskproxy-file:///C:/Windows/win.ini"), None);
+        assert_eq!(to("..\\..\\outside.md"), None);
+        assert_eq!(to("taskproxy-file:///"), None);
+    }
+
     /// An SVG file's preview is its picture in full colour, at its own shape, as a browser shows it: a red square
     /// on a wide blue one comes out red and blue, twice as wide as tall (not one colour, square).
     #[test]
@@ -420,14 +473,17 @@ mod tests {
         };
         assert_eq!(at(200, 200), [255, 0, 0]);
         assert_eq!(at(800, 400), [0, 0, 255]);
-        // Drawn in Preview as an image named by the file
+        // Drawn in Preview as an image named by the file, its picture drawn off the window's thread (2026-12-10: a
+        // large or hostile SVG drawn at 1024 pixels held the window)
         let mut sites = crate::site_view::Sites::default();
         let mut drawing = None;
+        let before = RASTERIZED_HERE.with(|n| n.get());
         let mut harness = fabric_ui::Harness::new(move |ui| {
             draw_text(ui, &mut sites, "k", "art/logo.svg", Drawn::Svg, svg, &mut drawing);
         });
-        harness.step();
-        assert!(harness.query(fabric_ui::Role::Image, "logo.svg").is_some());
+        crate::ui::settle(&mut harness);
+        assert!(harness.query(fabric_ui::Role::Image, "logo.svg").is_some(), "{}", harness.tree().dump());
+        assert_eq!(RASTERIZED_HERE.with(|n| n.get()), before, "drawn on the window's thread");
     }
 
     #[test]

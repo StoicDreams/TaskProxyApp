@@ -24,7 +24,10 @@ fn page_text(root: &Path, route: Option<&str>) -> Result<String, String> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(format!("{route} isn't one of the project's pages."));
     }
-    std::fs::read_to_string(root.join(".taskproxy/pages").join(format!("{id}.md"))).map_err(|err| format!("The page {route} can't be read: {err}"))
+    let file = root.join(".taskproxy/pages").join(format!("{id}.md"));
+    // (`.taskproxy`, its pages folder or the page itself may be a link a repository brought, leading out of the project)
+    crate::common::ensure_inside_root(root, &file).map_err(|_| format!("The page {route} leads outside the project, so it isn't read."))?;
+    std::fs::read_to_string(file).map_err(|err| format!("The page {route} can't be read: {err}"))
 }
 
 /// The first `most` characters of `text`, on one line.
@@ -131,6 +134,6 @@ pub async fn tasks_import(app: &AppCtx, items: Vec<ImportItem>, from_browser: bo
         Ok(saved)
     })?;
     let ids: Vec<String> = saved.iter().filter_map(|i| i["id"].as_str().map(String::from)).collect();
-    super::after(app, Scope::Project, &ids, &[]).await;
+    super::after(app, Scope::Project, &ids, &[], None).await;
     Ok(json!({ "saved": saved }))
 }

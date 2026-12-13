@@ -22,6 +22,17 @@ BeforeAll {
 AfterAll { Remove-TestTemps }
 
 Describe 'RunNative.ps1' {
+    It 'runs a program in a folder whose name has [ ] in it' {
+        # (The folder was read as a wildcard, which no folder matched, so nothing started)
+        $dir = Join-Path (New-TempFolder 'run-native-') 'App [old]'
+        [void][System.IO.Directory]::CreateDirectory($dir)
+        $pwsh = (Get-Process -Id $PID).Path
+        $said = Join-Path $dir 'ran.txt'
+        $result = Invoke-Program $pwsh @('-NoProfile', '-Command', "[System.IO.File]::WriteAllText('ran.txt', (Get-Location).ProviderPath)") $dir
+        $result | Should -Be 'ok'
+        [System.IO.File]::ReadAllText($said) | Should -BeExactly $dir
+    }
+
     # (2026-12-09: a stuck build stopped every rust-lld and ld.lld on the computer, other projects' builds included)
     It "a stuck build is stopped with what it started, leaving another build's linker running" {
         $dir = New-TempFolder 'run-native-'

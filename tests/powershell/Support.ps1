@@ -9,6 +9,10 @@ $TestTemps = [System.Collections.Generic.List[string]]::new()
 # Publish's, are left out, so a script never behaves differently on CI, in a full run, or beside other tests.
 $RunSettings = @('CI', 'GITHUB_ACTIONS', 'PW_NO_CACHE', 'PW_WORKERS', 'PW_NICE', 'PW_TEST_CACHE_ROOT', 'LIVE_CDN_CACHE', 'WEBUI_CDN_ROOT', 'TASKPROXY_CDN')
 
+<# Output with PowerShell's error lines that wrap (`     | …` after the first) joined to the line before, so a message is
+matched whole however wide the terminal running the tests is (2026-12-11: one split across two lines in a narrow
+one). #>
+function Join-Wrapped([string]$Text) { $Text -replace '\r?\n[ \t]*(?:\x1b\[[0-9;]*m)*\|[ \t]*(?:\x1b\[[0-9;]*m)*(?=\S)', ' ' }
 <# Runs a program to its end, with the environment above plus these values, and gives its exit code and output. #>
 function Invoke-Program([string]$File, [string[]]$Arguments = @(), [string]$WorkingDirectory, [hashtable]$Environment = @{}) {
     $info = [System.Diagnostics.ProcessStartInfo]::new($File)
@@ -30,7 +34,7 @@ function Invoke-Program([string]$File, [string[]]$Arguments = @(), [string]$Work
         throw "$File $($Arguments -join ' ') was still running after 3 minutes."
     }
     $process.WaitForExit()
-    [pscustomobject]@{ Code = $process.ExitCode; Output = $output.Result + $errors.Result }
+    [pscustomobject]@{ Code = $process.ExitCode; Output = (Join-Wrapped ($output.Result + $errors.Result)) }
 }
 
 function Invoke-Script([string]$WorkingDirectory, [string]$Script, [string[]]$Arguments = @(), [hashtable]$Environment = @{}) {
@@ -60,7 +64,7 @@ function Write-File([string]$Dir, [string]$Path, [string]$Text) {
 function Read-File([string]$Dir, [string]$Path) { [System.IO.File]::ReadAllText((Join-Path $Dir $Path)) }
 
 function Read-Lines([string]$Path) {
-    if (-not (Test-Path $Path)) { return , @() }
+    if (-not (Test-Path -LiteralPath $Path)) { return , @() }
     , @(([System.IO.File]::ReadAllText($Path)).Trim() -split '\r?\n')
 }
 

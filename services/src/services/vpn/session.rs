@@ -27,6 +27,9 @@ const PUSH_AGAIN: Duration = Duration::from_secs(5);
 /// Pings and the silence that ends a session, unless the server pushes its own.
 const PING_EVERY: Duration = Duration::from_secs(10);
 const PING_RESTART: Duration = Duration::from_secs(120);
+/// The most of a message the server hasn't ended yet that is kept (OpenVPN's own messages are at most 2,048 bytes):
+/// a server sending text with no end is ended, not kept in memory for as long as it sends.
+const MOST_MESSAGE: usize = 16 * 1024;
 /// The longest wait a pushed or configured number of seconds is taken as: the server and the profile can say any
 /// number, and a time that far past now can't be held (adding it panicked).
 const MOST_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
@@ -324,6 +327,14 @@ impl Client {
                 Err(err) => return self.end(err),
             }
         }
+        // (Text messages follow the server's answer: before it's whole, its zero bytes aren't messages' ends, and
+        // taking them as such ate the start of an answer that came in two parts)
+        if self.keys[at].server.is_none() {
+            if self.keys[at].plain.len() > MOST_MESSAGE {
+                self.end(String::from("The VPN server sent a message too long to be one of OpenVPN's, so the session ended."));
+            }
+            return;
+        }
         // Text messages
         while let Some((message, used)) = messages::take_message(&self.keys[at].plain) {
             self.keys[at].plain.drain(..used);
@@ -331,6 +342,9 @@ impl Client {
             if self.ended {
                 return;
             }
+        }
+        if self.keys[at].plain.len() > MOST_MESSAGE {
+            self.end(String::from("The VPN server sent a message too long to be one of OpenVPN's, so the session ended."));
         }
     }
 
@@ -737,6 +751,39 @@ mod tests {
         assert!(client.next_timeout().is_some());
         client.tick(now + Duration::from_secs(1));
         assert!(!client.is_ended());
+    }
+
+    /// A server sending text that never ends is ended, not kept in memory for as long as it sends; a long message
+    /// that does end is read.
+    #[test]
+    fn a_message_with_no_end_ends_the_session() {
+        let (mut client, mut server, now, _) = connected(false);
+        server.say(&format!("INFO,{}", "x".repeat(MOST_MESSAGE / 2)), now);
+        pump(&mut client, &mut server, now);
+        assert!(client.take_events().is_empty() && client.is_connected(), "a long message that ends is only read");
+        server.say(&"x".repeat(MOST_MESSAGE * 64), now);
+        pump(&mut client, &mut server, now);
+        let events = client.take_events();
+        assert!(matches!(&events[..], [Event::Ended(why)] if why.contains("too long")), "{events:?}");
+        // (A packet's records may add up to what TLS holds unread, two records' worth, past the limit before it's seen)
+        assert!(client.keys.iter().all(|k| k.plain.len() < MOST_MESSAGE * 4), "kept {:?}", client.keys.iter().map(|k| k.plain.len()).collect::<Vec<_>>());
+    }
+
+    /// The server's key method 2 answer arriving in two parts is read whole once it's all there: its zero bytes are
+    /// never taken for text messages' ends before then.
+    #[test]
+    fn an_answer_in_two_parts_is_read_whole() {
+        let pki = pki("server");
+        let now = Instant::now();
+        let mut server = Server::new(setup(&pki, false));
+        server.split_hello = true;
+        let mut client = Client::new(settings(&pki, "right", 0), now).unwrap();
+        pump(&mut client, &mut server, now);
+        let events = client.take_events();
+        assert!(matches!(events.as_slice(), [Event::Connected(_)]), "{events:?}");
+        client.send_ip(b"after a split answer", now);
+        pump(&mut client, &mut server, now);
+        assert_eq!(server.ip.pop_front().as_deref(), Some(&b"after a split answer"[..]));
     }
 
     #[test]

@@ -160,10 +160,12 @@ pub(crate) enum Incoming {
     /// An item read, for the ask it answers, and its id.
     Item(u64, String, Result<Value, String>),
     Stories(u64, Result<Value, String>),
-    /// A save of the item `id`, with the fields it sent (none for a name or type), and its answer.
+    /// A save of the item `id`, with the fields it sent (none for a name or type), and its answer (a conflict's with
+    /// the item sent as its `sent`, to send again with Keep Mine).
     Saved(String, Option<BTreeMap<String, String>>, Result<Value, String>),
-    /// A change made (new, tag, move, link, delete, publish, import): the item to choose after, and what to say.
-    Changed(Option<String>, Result<Value, String>, &'static str),
+    /// A change made (new, tag, move, link, delete, publish, import): the item to choose after (with the scope it's
+    /// in), and what to say.
+    Changed(Option<(usize, String)>, Result<Value, String>, &'static str),
     Sync(Result<Value, String>),
     Dialog(dialogs::Reply),
     /// A choice kept in the project's data (nothing to do).
@@ -173,6 +175,14 @@ pub(crate) enum Incoming {
 /// A row dragged to reorder, by item id.
 #[derive(Clone, Debug)]
 struct Moving(String);
+
+/// What's asked about before the changes to the item chosen are let go: another item chosen (None: none), or another
+/// scope.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Leave {
+    Item(Option<String>),
+    Scope(usize),
+}
 
 pub struct TasksPage {
     /// The event listener `new` added, removed when this is dropped (each remote screen makes its own).
@@ -221,6 +231,8 @@ pub struct TasksPage {
     pub note: Option<(String, &'static str)>,
     pub dialog: Option<dialogs::Dialog>,
     confirm_delete: Option<String>,
+    /// Another item or scope asked for while the item chosen has changes that aren't saved: asked first.
+    pub leave: Option<Leave>,
     saving: bool,
     /// The pane to bring forward while the list and the item can't both show: the item once one is chosen.
     reveal: Option<fabric_ui::widgets::SplitPane>,
@@ -283,6 +295,7 @@ impl TasksPage {
             note: None,
             dialog: None,
             confirm_delete: None,
+            leave: None,
             saving: false,
             reveal: None,
             story_reveal: None,
@@ -341,6 +354,7 @@ impl TasksPage {
         self.dialog = None;
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's with its id)
         self.confirm_delete = None;
+        self.leave = None;
         self.reveal = Some(fabric_ui::widgets::SplitPane::First);
         // What was chosen last time in this project
         let kept = |key: &str| taskproxy::shell_view::project_value(&self.app, key).map(|(_, v)| v);
@@ -429,6 +443,55 @@ impl TasksPage {
         }
     }
 
+    /// Whether the item chosen has changes that aren't saved.
+    pub fn unsaved(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| self.chosen.as_deref() == Some(d.id.as_str()) && d.changed())
+    }
+
+    /// Chooses an item as the person asked (a row, a link): with changes to the one chosen not saved, asked first
+    /// (they were dropped without a word).
+    pub fn pick(&mut self, id: Option<String>) {
+        if self.chosen == id {
+            return;
+        }
+        if self.unsaved() {
+            self.leave = Some(Leave::Item(id));
+        } else {
+            self.choose(id);
+        }
+    }
+
+    /// Shows another scope (kept for the project), its lists read anew: what the scope before showed is no list of
+    /// this one's (2026-12-10: its items showed, dragged and offered New Item's links until the answer came).
+    fn set_scope(&mut self, scope: usize) {
+        if scope == self.scope {
+            return;
+        }
+        self.keep(SCOPE_KEY, json!(SCOPES[scope.min(SCOPES.len() - 1)].1));
+        self.scope = scope;
+        self.asked = None;
+        self.stories_asked = None;
+        self.sync = None;
+        self.list = None;
+        self.all = None;
+        self.stories = None;
+        self.story_chosen = None;
+        self.choose(None);
+    }
+
+    /// The answer to Unsaved Changes: Discard Changes goes on to what was asked for; Keep Editing stays.
+    pub fn answer_leave(&mut self, discard: bool) {
+        let Some(leave) = self.leave.take() else { return };
+        if !discard {
+            return;
+        }
+        self.draft = None;
+        match leave {
+            Leave::Item(id) => self.choose(id),
+            Leave::Scope(scope) => self.set_scope(scope),
+        }
+    }
+
     fn receive(&mut self) {
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
         for item in items {
@@ -491,9 +554,14 @@ impl TasksPage {
                     Ok(_) => {
                         self.asked = None;
                         self.stories_asked = None;
-                        if let Some(id) = choose {
-                            self.chosen = None;
-                            self.choose(Some(id));
+                        // (An item made in a scope left since isn't one of this scope's to choose)
+                        if let Some((_, id)) = choose.filter(|(scope, _)| *scope == self.scope) {
+                            if self.unsaved() {
+                                self.leave = Some(Leave::Item(Some(id)));
+                            } else {
+                                self.chosen = None;
+                                self.choose(Some(id));
+                            }
                         } else if let Some(id) = self.chosen.clone() {
                             self.ask_item(&id);
                         }
@@ -556,18 +624,16 @@ impl TasksPage {
             ui,
             |ui| {
                 let names: Vec<&str> = SCOPES.iter().map(|(n, _)| *n).collect();
-                if ui.segmented(&mut scope, &names).changed() {
-                    self.keep(SCOPE_KEY, json!(SCOPES[scope].1));
-                }
+                ui.segmented(&mut scope, &names);
             },
             &[],
         );
         if scope != self.scope {
-            self.scope = scope;
-            self.asked = None;
-            self.stories_asked = None;
-            self.sync = None;
-            self.choose(None);
+            if self.unsaved() {
+                self.leave = Some(Leave::Scope(scope));
+            } else {
+                self.set_scope(scope);
+            }
         }
         if !self.every_project() {
             let mut tab = self.tab;
@@ -585,7 +651,7 @@ impl TasksPage {
         if self.every_project() {
             // (Every project's items run long: scrolled under the header)
             let me = &mut *self;
-            ui.scroll_area("tasks-every-project", f32::INFINITY, |ui| me.every_project_ui(ui));
+            crate::layout::page_scroll_area(ui, "tasks-every-project", |ui| me.every_project_ui(ui));
             return;
         }
         self.dashboard_ui(ui);
@@ -839,7 +905,7 @@ impl TasksPage {
             }
         }
         if let Some(id) = chosen {
-            self.choose(Some(id));
+            self.pick(Some(id));
         }
         if let Some((id, above, below)) = moved {
             self.move_item(&id, above, below);
@@ -899,11 +965,12 @@ impl TasksPage {
         }
         if pressed.get(1).is_some_and(|p| p.clicked()) {
             self.dialog = Some(dialogs::Dialog::publish(&id));
-            self.call("tasks_story_preview", json!({ "scope": self.scope_name(), "id": id.clone() }), |r| Incoming::Dialog(dialogs::Reply::Preview(r)));
+            let of = id.clone();
+            self.call("tasks_story_preview", json!({ "scope": self.scope_name(), "id": id.clone() }), move |r| Incoming::Dialog(dialogs::Reply::Preview(of, r)));
         }
         // A task's place: its problem and solution, and the solution's other tasks a click away
         if let Some(go) = task_context_ui(ui, &item) {
-            self.choose(Some(go));
+            self.pick(Some(go));
         }
         // Status, quick tags and links, a click away, side by side, each in a box of its own (one under another when
         // narrow)
@@ -967,13 +1034,20 @@ impl TasksPage {
             };
             if shown.trim().is_empty() {
                 ui.weak("Nothing written yet: choose a tab above to write it.");
+            } else if self.scope == 0 {
+                // (With the pictures and videos dropped into its fields, from the project's .taskproxy/files)
+                crate::page_media::markdown_ui(ui, &self.app, &shown);
             } else {
                 crate::webui_md::markdown_ui(ui, &shown);
             }
         } else if let (Some((field, question)), Some(mut d)) = (questions.get(tab - 1).cloned(), draft.clone()) {
             ui.wrapped_label(&question);
             let text = d.fields.entry(field.clone()).or_default();
-            crate::layout::markdown_editor(ui, &self.app, ("task-field", field.as_str()), text, crate::layout::MarkdownEditor::new(&question, 12).theme("info"));
+            // (Files dropped in go into the project with the item, in a folder named by it: not for this computer's
+            // own items, which no project holds)
+            let options = crate::layout::MarkdownEditor::new(&question, 12).theme("info");
+            let options = if self.scope == 0 { options.files(&d.id) } else { options };
+            crate::layout::markdown_editor(ui, &self.app, ("task-field", field.as_str()), text, options);
             self.draft = Some(d);
         }
         if let Some(d) = self.draft.clone().filter(|d| d.id == id && d.changed()) {
@@ -988,7 +1062,7 @@ impl TasksPage {
         }
         // What's left before its story, after everything else
         if let Some(go) = story_ui(ui, &item) {
-            self.choose(Some(go));
+            self.pick(Some(go));
         }
     }
 
@@ -1036,10 +1110,44 @@ impl TasksPage {
 
     /// Saves the draft from `base`.
     pub fn save(&mut self, draft: &Draft, base: Option<String>) {
+        let (args, sent) = self.draft_request(draft, base);
+        self.send_save(draft.id.clone(), args, Some(sent));
+    }
+
+    /// `tasks_save`'s arguments saving the draft's fields from `base`, and the fields sent.
+    fn draft_request(&self, draft: &Draft, base: Option<String>) -> (Value, BTreeMap<String, String>) {
         let fields: Vec<Value> = draft.fields.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
+        (json!({ "scope": self.scope_name(), "item": { "id": draft.id, "fields": fields }, "base": base }), draft.fields.clone())
+    }
+
+    /// Sends a save of item `id` (`tasks_save`'s `args`, with the fields it sends, none for a name or type). A
+    /// conflict's answer carries the item sent, so Keep Mine sends what was saved, whichever edit it was.
+    pub(crate) fn send_save(&mut self, id: String, args: Value, sent: Option<BTreeMap<String, String>>) {
         self.saving = true;
-        let (id, sent) = (draft.id.clone(), draft.fields.clone());
-        self.call("tasks_save", json!({ "scope": self.scope_name(), "item": { "id": draft.id, "fields": fields }, "base": base }), move |r| Incoming::Saved(id, Some(sent), r));
+        let item = args["item"].clone();
+        self.call("tasks_save", args, move |r| {
+            let r = r.map(|mut answer| {
+                if answer["conflict"].is_object() {
+                    answer["conflict"]["sent"] = item;
+                }
+                answer
+            });
+            Incoming::Saved(id, sent, r)
+        });
+    }
+
+    /// What Keep Mine sends over the file changed on disk (from its version, `theirsVersion`): a name or type edit as
+    /// it was sent (2026-12-10: the item's fields were sent instead, as read before the file changed, so the edit was
+    /// lost and the file's newer fields written over); a fields edit as it is now, with what's typed since.
+    pub fn kept_mine(&self, conflict: &Value) -> Option<(Value, Option<BTreeMap<String, String>>)> {
+        let base = conflict["theirsVersion"].as_str().map(String::from);
+        let sent = &conflict["sent"];
+        if sent.is_object() && sent.get("fields").is_none() {
+            return Some((json!({ "scope": self.scope_name(), "item": sent, "base": base }), None));
+        }
+        let draft = self.draft.as_ref()?;
+        let (args, fields) = self.draft_request(draft, base);
+        Some((args, Some(fields)))
     }
 
     /// The items it links to (chips, each removable), the items linked to it, and adding a link by choosing an item.
@@ -1062,7 +1170,7 @@ impl TasksPage {
             }
         }
         if go.is_some() {
-            self.choose(go);
+            self.pick(go);
         }
     }
 
@@ -1193,6 +1301,15 @@ impl TasksPage {
                 self.confirm_delete = None;
             }
         }
+        if self.leave.is_some() {
+            let mut open = true;
+            let name = self.item.as_ref().and_then(|i| i.as_ref().ok()).and_then(|i| i["name"].as_str()).unwrap_or("This item").to_string();
+            if let Some(discard) = ui.confirm_dialog(&mut open, "Unsaved Changes", &format!("{name} has changes that aren't saved. Discard them?"), "Discard Changes", "Keep Editing") {
+                self.answer_leave(discard);
+            } else if !open {
+                self.answer_leave(false);
+            }
+        }
         self.conflict_ui(ui);
         let Some(mut dialog) = self.dialog.take() else { return };
         if dialog.ui(ui, self) {
@@ -1226,9 +1343,8 @@ impl TasksPage {
             mine = pressed[0].clicked();
         });
         if mine {
-            if let Some(d) = self.draft.clone() {
-                let base = conflict["theirsVersion"].as_str().map(String::from);
-                self.save(&d, base);
+            if let (Some(id), Some((args, sent))) = (self.chosen.clone(), self.kept_mine(&conflict)) {
+                self.send_save(id, args, sent);
             }
             self.conflict = None;
         } else if theirs || !open {

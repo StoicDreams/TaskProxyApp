@@ -16,29 +16,16 @@ const MOST_BODY_VALUES: usize = 2_000;
 const SNIFF: usize = 4096;
 
 /// A YAML document as JSON.
-fn yaml_to_json(yaml: &yaml_rust::Yaml) -> Value {
-    use yaml_rust::Yaml;
-    match yaml {
-        Yaml::Real(r) => r.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(Value::Null, Value::Number),
-        Yaml::Integer(i) => json!(i),
-        Yaml::String(s) => json!(s),
-        Yaml::Boolean(b) => json!(b),
-        Yaml::Array(list) => Value::Array(list.iter().map(yaml_to_json).collect()),
-        Yaml::Hash(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    let key = match k {
-                        Yaml::String(s) => s.clone(),
-                        Yaml::Integer(i) => i.to_string(),
-                        Yaml::Boolean(b) => b.to_string(),
-                        Yaml::Real(r) => r.clone(),
-                        _ => String::new(),
-                    };
-                    (key, yaml_to_json(v))
-                })
-                .collect(),
-        ),
-        _ => Value::Null,
+fn yaml_to_json(yaml: &fabric_yaml::Yaml) -> Value {
+    use fabric_yaml::Value as Yaml;
+    match &yaml.value {
+        Yaml::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        Yaml::Int(i) => json!(i),
+        Yaml::Str(s) => json!(s),
+        Yaml::Bool(b) => json!(b),
+        Yaml::Seq(list) => Value::Array(list.iter().map(yaml_to_json).collect()),
+        Yaml::Map(map) => Value::Object(map.iter().map(|(k, v)| (k.to_text().unwrap_or_default(), yaml_to_json(v))).collect()),
+        Yaml::Null => Value::Null,
     }
 }
 
@@ -46,54 +33,28 @@ fn yaml_to_json(yaml: &yaml_rust::Yaml) -> Value {
 /// whole value, so a few lines of aliases of aliases could otherwise ask for more memory than the computer has.
 const MOST_YAML_NODES: u64 = 2_000_000;
 
-/// How many values a YAML document comes to, its aliases counted as the size of what they copy.
-#[derive(Default)]
-struct YamlSize {
-    total: u64,
-    /// Each anchor's size, and the collections open now (their anchor and the total when they started).
-    anchors: std::collections::HashMap<usize, u64>,
-    open: Vec<(usize, u64)>,
-}
-
-impl yaml_rust::parser::EventReceiver for YamlSize {
-    fn on_event(&mut self, event: yaml_rust::parser::Event) {
-        use yaml_rust::parser::Event;
-        match event {
-            Event::Scalar(_, _, anchor, _) => {
-                self.total = self.total.saturating_add(1);
-                if anchor > 0 {
-                    self.anchors.insert(anchor, 1);
-                }
-            }
-            Event::SequenceStart(anchor) | Event::MappingStart(anchor) => {
-                self.open.push((anchor, self.total));
-                self.total = self.total.saturating_add(1);
-            }
-            Event::SequenceEnd | Event::MappingEnd => {
-                if let Some((anchor, start)) = self.open.pop()
-                    && anchor > 0
-                {
-                    self.anchors.insert(anchor, self.total - start);
-                }
-            }
-            Event::Alias(anchor) => self.total = self.total.saturating_add(self.anchors.get(&anchor).copied().unwrap_or(1)),
-            _ => {}
-        }
-    }
-}
+/// How deep a YAML document's lists and maps may be inside each other (no API's description comes near it).
+const MOST_YAML_DEPTH: usize = 200;
 
 /// A spec's text read as JSON, or as YAML.
 pub fn read(text: &str) -> Result<Value, String> {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         return Ok(value);
     }
-    let mut count = YamlSize::default();
-    yaml_rust::parser::Parser::new(text.chars()).load(&mut count, false).map_err(|err| format!("It isn't JSON or YAML: {err}"))?;
-    if count.total > MOST_YAML_NODES {
-        return Err(String::from("Its YAML repeats itself through aliases into more than a reader can hold."));
+    let options = fabric_yaml::Options { most_nodes: MOST_YAML_NODES, most_depth: MOST_YAML_DEPTH };
+    let doc = fabric_yaml::load_with(text, options).map_err(|err| {
+        if err.message.contains("aliases are copied in") {
+            String::from("Its YAML repeats itself through aliases into more than a reader can hold.")
+        } else if err.message.contains("nested deeper") {
+            String::from("Its YAML holds lists inside lists deeper than a reader can follow.")
+        } else {
+            format!("It isn't JSON or YAML: {err}")
+        }
+    })?;
+    if doc.is_null() {
+        return Err(String::from("It's empty."));
     }
-    let docs = yaml_rust::YamlLoader::load_from_str(text).map_err(|err| format!("It isn't JSON or YAML: {err}"))?;
-    docs.first().map(yaml_to_json).ok_or_else(|| String::from("It's empty."))
+    Ok(yaml_to_json(&doc))
 }
 
 /// Whether the start of a file looks like an OpenAPI or Swagger spec.
@@ -203,8 +164,9 @@ fn prose(text: &str) -> String {
     text.replace("<!--", "&lt;!--")
         .lines()
         .map(|line| {
-            let start = line.len() - line.trim_start().len();
-            let rest = &line[start..];
+            // (A fence may open inside a quote or a list item too: `> ```powershell`, `- ```powershell`, `1. ~~~`)
+            let rest = line.trim_start_matches(|c: char| c.is_whitespace() || c.is_ascii_digit() || matches!(c, '>' | '-' | '*' | '+' | '.' | ')'));
+            let start = line.len() - rest.len();
             if rest.starts_with("```") || rest.starts_with("~~~") { format!("{}\\{rest}", &line[..start]) } else { line.to_string() }
         })
         .collect::<Vec<_>>()
@@ -383,6 +345,28 @@ components:
         assert!(!page.lines().any(|l| l.trim_start().starts_with("```powershell")), "{page}");
         assert_eq!(page.matches("<!-- segment -->").count(), 1, "only the one between the title and the operation: {page}");
         assert!(page.contains("\\```powershell"), "the description's fence shows as text: {page}");
+    }
+
+    /// A description's fence inside a quote or a list item shows as text too.
+    #[test]
+    fn a_fence_in_a_quote_or_list_of_a_description_shows_as_text() {
+        let said = prose("Do this:\n> ```powershell\n> Remove-Item ~\n> ```\n- ~~~powershell\n1. ```sh\n  * > ```\nplain - text");
+        let opens = |line: &str| {
+            let rest = line.trim_start_matches(|c: char| c.is_whitespace() || c.is_ascii_digit() || matches!(c, '>' | '-' | '*' | '+' | '.' | ')'));
+            rest.starts_with("```") || rest.starts_with("~~~")
+        };
+        assert!(!said.lines().any(opens), "{said}");
+        assert!(said.contains("> \\```powershell") && said.contains("- \\~~~powershell") && said.contains("1. \\```sh") && said.ends_with("plain - text"), "{said}");
+    }
+
+    /// YAML with lists inside lists without end is refused, never followed until the stack runs out.
+    #[test]
+    fn yaml_nested_without_end_is_refused() {
+        let deep = format!("openapi: 3.0.0\nx:\n  {}x\n", "- ".repeat(100_000));
+        assert!(read(&deep).unwrap_err().contains("deeper"));
+        let flow = format!("openapi: 3.0.0\nx: {}", "[".repeat(100_000));
+        assert!(read(&flow).is_err());
+        assert_eq!(read("openapi: 3.0.0\nx:\n  - - - a\n").unwrap()["x"][0][0][0], "a");
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub const PAGE_ROWS: usize = 100;
 pub enum Incoming {
     /// A block run: its key, and its answer or why not.
     Ran(String, Result<Value, String>),
+    /// A block's query or tables refused as the project isn't trusted: what to do again once it is, and why.
+    Refused(super::PageRetry, String),
     /// A connection's tables, by its name as the block named it.
     Tables(String, Result<Value, String>),
     /// A block's rows exported: its key, and where they were saved or why not.
@@ -80,6 +82,8 @@ pub struct Queries {
     /// changes (2026-12-09: it was judged for every kind of database every frame, and a SQL Server block's
     /// `WHERE path = 'C:\'` was called a change, as MySQL reads it, and asked to be confirmed).
     changes: HashMap<String, (String, Option<String>, bool)>,
+    /// What was refused as the project isn't trusted, for the page to ask about.
+    refused: Vec<(super::PageRetry, String)>,
 }
 
 /// Rows as CSV: the columns, then each row, values quoted where they need to be.
@@ -103,16 +107,32 @@ pub fn csv(columns: &[Value], rows: &[Value]) -> String {
 
 /// The rows' order sorted by `column` (numbers as numbers, nulls last), up or down.
 pub fn sorted(rows: &[Value], column: usize, down: bool) -> Vec<usize> {
+    /// A cell as it sorts: worked out once for each row, not for each comparison (50,000 rows were copied and lower
+    /// cased about a million times on the window's thread).
+    enum Key {
+        /// Its value, and its text (as text sorts it beside text).
+        Number(Option<f64>, String),
+        Text(String),
+        Null,
+    }
+    let keys: Vec<Key> = rows
+        .iter()
+        .map(|row| match row.get(column) {
+            None | Some(Value::Null) => Key::Null,
+            Some(Value::Number(n)) => Key::Number(n.as_f64(), n.to_string()),
+            Some(other) => Key::Text(other.to_string().to_lowercase()),
+        })
+        .collect();
     let mut order: Vec<usize> = (0..rows.len()).collect();
-    let key = |i: usize| rows[i].get(column).cloned().unwrap_or(Value::Null);
     order.sort_by(|a, b| {
-        let (x, y) = (key(*a), key(*b));
-        let ord = match (&x, &y) {
-            (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-            (Value::Null, _) => return std::cmp::Ordering::Greater,
-            (_, Value::Null) => return std::cmp::Ordering::Less,
-            (Value::Number(p), Value::Number(q)) => p.as_f64().partial_cmp(&q.as_f64()).unwrap_or(std::cmp::Ordering::Equal),
-            _ => x.to_string().to_lowercase().cmp(&y.to_string().to_lowercase()),
+        let ord = match (&keys[*a], &keys[*b]) {
+            (Key::Null, Key::Null) => std::cmp::Ordering::Equal,
+            (Key::Null, _) => return std::cmp::Ordering::Greater,
+            (_, Key::Null) => return std::cmp::Ordering::Less,
+            (Key::Number(p, _), Key::Number(q, _)) => p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal),
+            (Key::Number(_, x), Key::Text(y)) => x.cmp(y),
+            (Key::Text(x), Key::Number(_, y)) => x.cmp(y),
+            (Key::Text(x), Key::Text(y)) => x.cmp(y),
         };
         if down { ord.reverse() } else { ord }
     });
@@ -162,6 +182,7 @@ impl Queries {
                 Incoming::Tables(connection, result) => {
                     self.tables.insert(connection, Some(result));
                 }
+                Incoming::Refused(retry, err) => self.refused.push((retry, err)),
                 Incoming::Exported(key, note) => self.shown.entry(key).or_default().exported = Some(note),
                 Incoming::Connections(listed, result) => {
                     if self.connections.as_ref().is_some_and(|(asked, _)| *asked == listed) {
@@ -171,6 +192,12 @@ impl Queries {
                 }
             }
         }
+    }
+
+    /// What was refused since last asked, as the project isn't trusted.
+    pub(super) fn take_refused(&mut self) -> Vec<(super::PageRetry, String)> {
+        self.receive();
+        std::mem::take(&mut self.refused)
     }
 
     /// The kind of database a block's connection is, once the project's connections are read (asked for once for each
@@ -224,7 +251,7 @@ impl Pages {
 
     /// Runs a query block: a change (`judged` one by the block's connection) asks first (`changes`), and in a protected
     /// environment its name typed.
-    fn run_query(&mut self, key: &str, code: &str, changes: bool, judged: bool) {
+    pub(super) fn run_query(&mut self, key: &str, code: &str, changes: bool, judged: bool) {
         if !changes && judged {
             self.queries.asking = Some(Asking { key: key.to_string(), code: code.to_string(), protected: self.protected_now(), typed: String::new() });
             return;
@@ -233,7 +260,21 @@ impl Pages {
         let page = self.loaded.as_ref().map(|l| l.id.clone());
         let args = json!({ "query": code, "page": page, "pageValues": self.query_values(), "changes": changes, "confirmed": changes });
         let answer_key = key.to_string();
-        self.queries.call(&self.app, &self.wake, "db_query", args, move |r| Incoming::Ran(answer_key, r));
+        let retry = super::PageRetry::Query { key: key.to_string(), code: code.to_string(), changes };
+        self.queries.call(&self.app, &self.wake, "db_query", args, move |r| match r {
+            Err(err) if crate::trust::is_refusal(&err) => Incoming::Refused(retry, err),
+            r => Incoming::Ran(answer_key, r),
+        });
+    }
+
+    /// Reads a connection's tables (asked to trust the project first, when it isn't).
+    pub(super) fn ask_tables(&mut self, connection: &str) {
+        self.queries.tables.insert(connection.to_string(), None);
+        let (named, retry) = (connection.to_string(), super::PageRetry::Tables(connection.to_string()));
+        self.queries.call(&self.app, &self.wake, "db_schema", json!({ "connection": connection }), move |r| match r {
+            Err(err) if crate::trust::is_refusal(&err) => Incoming::Refused(retry, err),
+            r => Incoming::Tables(named, r),
+        });
     }
 
     /// A query block: its bar (Run, Tables, Write with AI), the query, and its results.
@@ -270,16 +311,14 @@ impl Pages {
         if let Err(err) = &block {
             crate::widgets::alert(ui, err, "danger", false);
         }
-        crate::code_block::lines(ui, &sql, self.highlights.tokens(&crate::code_block::block_path("sql"), &sql), false);
+        crate::code_block::lines(ui, &sql, self.highlights.tokens(&crate::code_block::block_path("sql"), &sql));
         if run {
             self.run_query(&key, code, false, block.is_ok() && changing);
         }
         if tables && !self.queries.tables_open.remove(&key) {
             self.queries.tables_open.insert(key.clone());
             if !self.queries.tables.contains_key(&connection) {
-                self.queries.tables.insert(connection.clone(), None);
-                let named = connection.clone();
-                self.queries.call(&self.app, &self.wake, "db_schema", json!({ "connection": connection }), move |r| Incoming::Tables(named, r));
+                self.ask_tables(&connection);
             }
         }
         if self.queries.tables_open.contains(&key) {

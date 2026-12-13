@@ -218,7 +218,9 @@ impl Editing {
             });
         }
         ui.label("Description");
-        crate::layout::markdown_editor(ui, app, "part-description", &mut self.part.description, crate::layout::MarkdownEditor::new("What it is, what it's for", 4));
+        // (Files dropped in go into the project, in a folder named by the part)
+        let context = format!("part-{}", if self.part.id.is_empty() { "new" } else { self.part.id.as_str() });
+        crate::layout::markdown_editor(ui, app, "part-description", &mut self.part.description, crate::layout::MarkdownEditor::new("What it is, what it's for", 4).files(&context));
     }
 
     fn code_ui(&mut self, ui: &mut Ui) {

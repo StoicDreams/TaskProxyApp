@@ -161,6 +161,10 @@ pub struct PeerScreen {
     sent: Option<([f32; 2], f32)>,
     /// Shift+Escape gave the keys back here while its screen still has focus.
     released: bool,
+    /// Its screen has focus here, as of the last frame drawn: only then are the links it opens opened here and the
+    /// text it copies copied here, as someone working on it asked. Otherwise that computer could open pages and
+    /// fill this one's clipboard whenever it liked.
+    focused: Arc<AtomicBool>,
     /// Makes what draws frames, on the drawing thread (the GPU, or a test's).
     pub painter: fn() -> Box<dyn Painter>,
 }
@@ -187,6 +191,7 @@ impl PeerScreen {
             last_pointer: None,
             sent: None,
             released: false,
+            focused: Arc::new(AtomicBool::new(false)),
             painter: || Box::new(Offscreen::default()),
         }
     }
@@ -220,6 +225,7 @@ impl PeerScreen {
         self.sent = None;
         self.last_pointer = None;
         self.released = false;
+        self.focused = Arc::new(AtomicBool::new(false));
         // (Its last frame goes with it: kept, it showed under the next computer's name until that one's first frame)
         self.let_go_of_frame();
     }
@@ -234,7 +240,7 @@ impl PeerScreen {
     /// Opens the screen on the other computer `size` points big, and starts asking for its frames.
     fn start(&mut self, size: [f32; 2], ppp: f32) {
         self.sent = Some((size, ppp));
-        let (app, peer, shared, stop, wake, painter) = (self.app.clone(), self.desktop_id.clone(), self.shared.clone(), self.stop.clone(), self.wake.clone(), self.painter);
+        let (app, peer, shared, stop, wake, painter, focused) = (self.app.clone(), self.desktop_id.clone(), self.shared.clone(), self.stop.clone(), self.wake.clone(), self.painter, self.focused.clone());
         let (sender, mut receiver) = unbounded_channel::<Value>();
         self.input = Some(sender);
         let note = {
@@ -290,6 +296,16 @@ impl PeerScreen {
                 };
                 since = answer["seq"].as_u64().unwrap_or(since);
                 for ask_of in answer["asks"].as_array().into_iter().flatten() {
+                    // (Only for someone working on its screen here: see `focused`)
+                    if !focused.load(Ordering::SeqCst) {
+                        if ask_of["openUrl"].is_string() {
+                            asked(String::from("The other computer asked to open a link here while its screen wasn't in use, so it wasn't opened."));
+                        }
+                        if ask_of["copyText"].is_string() {
+                            asked(String::from("The other computer asked to copy text here while its screen wasn't in use, so it wasn't copied."));
+                        }
+                        continue;
+                    }
                     // (Said when it can't be done: 2026-12-09, a link that didn't open or text not copied said nothing)
                     if let Some(url) = ask_of["openUrl"].as_str().filter(|url| opens(url))
                         && let Err(err) = taskproxy::app::block_on(taskproxy::commands::from_window(&app, crate::host::WINDOW, "open_url", Args::new(json!({ "url": url })).unwrap_or_default()))
@@ -373,7 +389,8 @@ impl PeerScreen {
         {
             s.asked = None;
         }
-        let room = vec2(ui.available_width().max(200.0), ui.available_height().max(200.0));
+        // (The rest of the page: in the shell's page scroll area the height left goes on far past the pane)
+        let room = vec2(ui.available_width().max(200.0), crate::layout::rest_of_page(ui, 200.0).max(200.0));
         let ppp = ui.ctx().pixels_per_point();
         let size = [room.x.floor(), room.y.floor()];
         match self.sent {
@@ -398,10 +415,11 @@ impl PeerScreen {
         if self.texture.is_none() && note.is_none() {
             ui.weak("Opening its screen…");
         }
-        let room = vec2(room.x, ui.available_height().max(200.0));
+        let room = vec2(room.x, crate::layout::rest_of_page(ui, 200.0).max(200.0));
         let rect = ui.allocate(room);
         let id = ui.next_id();
         let r = ui.interact(rect, id, fabric_ui::Sense::FOCUS);
+        self.focused.store(r.has_focus, Ordering::SeqCst);
         ui.access(&r, fabric_ui::Role::Image, &format!("{}'s screen", self.name));
         let shown = match self.texture {
             Some((texture, points)) => {
@@ -531,26 +549,47 @@ mod tests {
     }
 
     async fn opened() -> Opened {
-        opened_asking(json!([])).await
+        opened_with(None).await.0
     }
 
-    /// `opened`, its first frame's answer bringing `asks` (what the other computer asks this one to do).
-    async fn opened_asking(asks: Value) -> Opened {
+    /// `opened`, its second frame's answer bringing `asks` (what the other computer asks this one to do) once the
+    /// sender returned is sent to (or dropped), so the test can give its screen focus first, or not.
+    async fn opened_asking(asks: Value) -> (Opened, std::sync::mpsc::Sender<()>) {
+        let (opened, go) = opened_with(Some(asks)).await;
+        (opened, go.expect("asks to send"))
+    }
+
+    async fn opened_with(asks: Option<Value>) -> (Opened, Option<std::sync::mpsc::Sender<()>>) {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         taskproxy::shell_view::testing::use_throwaway_key();
         let (frame, sent) = (frame_bytes(), Arc::new(Mutex::new(Vec::<(String, Value)>::new())));
-        // Its first frame, then nothing new until the test ends (the far side holds a frame request open)
+        // Its first frame, then (with asks) an answer bringing them once let go, then nothing new until the test ends
+        // (the far side holds a frame request open)
         let (hold, held) = std::sync::mpsc::channel::<()>();
         let held = Mutex::new(held);
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
         let kept = sent.clone();
-        let opened = Mutex::new(false);
+        let asked_for = Mutex::new(0);
+        let with_asks = asks.is_some();
         taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", move |cmd, args| {
             kept.lock().unwrap().push((cmd.to_string(), args.clone()));
-            match cmd {
-                "remote_screen_open" => Ok(json!({ "id": 4, "frames": fabric_ui::remote::VERSION })),
-                "remote_screen_frame" if !std::mem::replace(&mut *opened.lock().unwrap(), true) => Ok(json!({ "seq": 1, "frame": frame, "asks": asks })),
-                "remote_screen_frame" => {
+            let n = if cmd == "remote_screen_frame" {
+                let mut n = asked_for.lock().unwrap();
+                *n += 1;
+                *n
+            } else {
+                0
+            };
+            match (cmd, &asks) {
+                ("remote_screen_open", _) => Ok(json!({ "id": 4, "frames": fabric_ui::remote::VERSION })),
+                ("remote_screen_frame", _) if n == 1 => Ok(json!({ "seq": 1, "frame": frame, "asks": [] })),
+                ("remote_screen_frame", Some(asks)) if n == 2 => {
+                    let _ = gate.lock().unwrap().recv();
+                    Ok(json!({ "seq": 2, "frame": null, "asks": asks }))
+                }
+                ("remote_screen_frame", _) => {
                     let _ = held.lock().unwrap().recv();
                     Err(String::from("Closed."))
                 }
@@ -570,7 +609,7 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(900.0, 700.0)).step();
         until(&mut harness, || screen.borrow().frames() > 0).await;
-        Opened { _dir: dir, screen, harness, sent, hold }
+        (Opened { _dir: dir, screen, harness, sent, hold }, with_asks.then_some(go))
     }
 
     /// The events sent in `remote_screen_input`, in order.
@@ -585,11 +624,12 @@ mod tests {
         loop {
             harness.step();
             if done() {
-                return;
+                break;
             }
             assert!(std::time::Instant::now() < deadline, "never happened");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        crate::ui::settled(harness).await;
     }
 
     /// Frames that can never be drawn end the asking after a few in a row, the note saying why, rather than asking for
@@ -633,7 +673,11 @@ mod tests {
     /// brought it is drawn, until closed (2026-12-09: the answer was dropped without a word).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_link_the_other_computer_opened_that_cant_open_here_says_why() {
-        let Opened { _dir, screen, mut harness, sent: _, hold } = opened_asking(json!([{ "openUrl": "http://" }])).await;
+        let (Opened { _dir, screen, mut harness, sent: _, hold }, go) = opened_asking(json!([{ "openUrl": "http://" }])).await;
+        // (Opened from someone working on its screen here)
+        let at = harness.get(fabric_ui::Role::Image, "Studio's screen").rect.center();
+        harness.click_at(at).step();
+        go.send(()).unwrap();
         until(&mut harness, || screen.borrow().shared.lock().unwrap().asked.is_some()).await;
         assert_eq!(screen.borrow().frames(), 1, "the frame was drawn");
         harness.step();
@@ -641,6 +685,23 @@ mod tests {
         assert!(said.contains("couldn't be opened here") && said.contains("isn't a web address"), "{said}");
         harness.click(fabric_ui::Role::Button, "Close").step();
         assert!(screen.borrow().shared.lock().unwrap().asked.is_none(), "closed");
+        screen.borrow_mut().close();
+        drop(hold);
+    }
+
+    /// A link opened or text copied on the other computer's screen while nobody works on it here (its screen without
+    /// focus) is neither opened nor copied here, and that's said: before, that computer could open pages and fill
+    /// this one's clipboard whenever it liked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn links_and_copies_the_other_computer_asks_for_unasked_are_refused() {
+        let (Opened { _dir, screen, mut harness, sent: _, hold }, go) = opened_asking(json!([{ "openUrl": "http://" }, { "copyText": "pasted later" }])).await;
+        assert_eq!(harness.focused().map(|n| n.label), None, "nobody works on its screen here");
+        go.send(()).unwrap();
+        until(&mut harness, || screen.borrow().shared.lock().unwrap().asked.is_some()).await;
+        let said = screen.borrow().shared.lock().unwrap().asked.clone().unwrap();
+        assert!(said.contains("while its screen wasn't in use"), "{said}");
+        // (The copy, after the link)
+        until(&mut harness, || screen.borrow().shared.lock().unwrap().asked.as_deref().is_some_and(|said| said.contains("so it wasn't copied"))).await;
         screen.borrow_mut().close();
         drop(hold);
     }

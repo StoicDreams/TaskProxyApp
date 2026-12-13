@@ -25,7 +25,7 @@ const MOST_FILES: usize = 60;
 const MOST_SCRIPTS: usize = 80;
 const SCRIPT_LINES: usize = 40;
 /// How deep in the project files are looked for.
-const DEPTH: usize = 4;
+pub(crate) const DEPTH: usize = 4;
 /// The most characters of a reason or a source kept.
 const MOST_REASON: usize = 240;
 
@@ -37,7 +37,7 @@ pub const UNTRUSTED: &str = "Trust the project first: building its requirements 
 pub const UNREAD: &str = "AI's answer couldn't be read as requirements. Try again, or choose another model for Setup in Settings, AI.";
 
 /// Folders never looked in: dependencies, builds and environments.
-const SKIPPED: &[&str] = &[".git", "node_modules", "target", "bin", "obj", "dist", "build", "out", "vendor", ".venv", "venv", "__pycache__", ".idea", ".vs", "packages"];
+pub(crate) const SKIPPED: &[&str] = &[".git", "node_modules", "target", "bin", "obj", "dist", "build", "out", "vendor", ".venv", "venv", "__pycache__", ".idea", ".vs", "packages"];
 
 /// What a file found is, in the order they're sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -159,9 +159,14 @@ static PROGRAM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[
 /// word of each command (after `&`, a pipe, `;`, `&&`, `||` or an assignment), leaving out PowerShell's own commands,
 /// keywords, variables and comments.
 pub fn programs_in(script: &str) -> Vec<String> {
+    programs_in_lines(script, SCRIPT_LINES, 12)
+}
+
+/// `programs_in` over a script's first `lines` lines, up to `most` programs.
+pub fn programs_in_lines(script: &str, lines: usize, most: usize) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut in_comment = false;
-    for line in script.lines().take(SCRIPT_LINES) {
+    for line in script.lines().take(lines) {
         let mut line = line.trim();
         if in_comment {
             match line.find("#>") {
@@ -208,7 +213,7 @@ pub fn programs_in(script: &str) -> Vec<String> {
                 continue;
             }
             found.push(lower);
-            if found.len() >= 12 {
+            if found.len() >= most {
                 return found;
             }
         }
@@ -247,7 +252,8 @@ pub fn gather(root: &Path, secrets: &[String]) -> Gathered {
         if std::fs::metadata(&file).map(|m| m.len()).unwrap_or(u64::MAX) > 1_048_576 {
             return None;
         }
-        std::fs::read_to_string(file).ok()
+        // (Only the project's own: a link out of it isn't read, as this goes to AI)
+        crate::common::read_project_text(root, path).ok()
     };
     let mut signals = Vec::new();
     let mut counted: BTreeMap<Sort, usize> = BTreeMap::new();
@@ -345,7 +351,7 @@ static VERSION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\
 
 /// A version as setup.json keeps it (`22`, `8.0`, `1.75.0`), from what AI wrote (`>=22`, `^1.75`, `v20.11.1`): empty
 /// when it isn't one.
-fn version(text: &str) -> String {
+pub(crate) fn version(text: &str) -> String {
     let text = text.trim().trim_start_matches(['>', '<', '=', '^', '~', 'v', 'V', ' ']);
     let text = text.split([' ', ',']).next().unwrap_or_default().trim_end_matches(".x").trim_end_matches(".*");
     if VERSION.is_match(text) { text.to_string() } else { String::new() }
@@ -482,6 +488,8 @@ pub fn key_of(r: &Requirement) -> String {
         format!("file:{}", r.file.replace('\\', "/").trim_start_matches("./").to_lowercase())
     } else if let Some(port) = r.port {
         format!("port:{port}")
+    } else if !r.module.is_empty() {
+        format!("module:{}", r.module.to_lowercase())
     } else if let Some(id) = known_id(&r.tool).or_else(|| known_id(&r.command)) {
         format!("tool:{id}")
     } else {
@@ -506,6 +514,18 @@ pub fn merge(now: &Requirement, suggested: &Requirement) -> (Requirement, Vec<St
         if !merged.scripts.iter().any(|s| s.eq_ignore_ascii_case(script)) {
             changes.push(format!("needed by {script}"));
             merged.scripts.push(script.clone());
+        }
+    }
+    if !suggested.channel.is_empty() && suggested.channel != merged.channel {
+        changes.push(if merged.channel.is_empty() { format!("toolchain {}", suggested.channel) } else { format!("toolchain from {} to {}", merged.channel, suggested.channel) });
+        merged.channel = suggested.channel.clone();
+    }
+    for (what, kept, wanted) in [("target", &mut merged.targets, &suggested.targets), ("component", &mut merged.components, &suggested.components), ("workload", &mut merged.workloads, &suggested.workloads)] {
+        for name in wanted {
+            if !kept.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+                changes.push(format!("{what} {name}"));
+                kept.push(name.clone());
+            }
         }
     }
     for (system, page) in &suggested.install {

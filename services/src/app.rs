@@ -154,12 +154,12 @@ impl AppCtx {
         })
     }
 
-    /// The shared state of type `T`, or None when the app has none.
     /// This app's turns for `spawn_ordered`: its data patches land in the order sent, apart from every other app's.
     pub fn turns(&self) -> Arc<OrderedTurns> {
         self.try_state::<Arc<OrderedTurns>>().cloned().unwrap_or_else(|| UNMANAGED_TURNS.clone())
     }
 
+    /// The shared state of type `T`, or None when the app has none.
     pub fn try_state<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.0
             .shared
@@ -278,11 +278,16 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::services::terminal_controller::TerminalManager::default())
         .manage(crate::services::runs::Runs::default())
         .manage(crate::services::commit_queue::CommitQueue::default())
+        .manage(crate::services::across_repos::Batches::default())
+        .manage(crate::services::lsp::LspState::default())
+        .manage(crate::services::highlight::HighlightDocs::default())
+        .manage(crate::services::projects::ProjectFileBaselines::default())
         .manage(crate::services::shared_data::DataRevs::default())
         .manage(crate::services::task_manager::TaskManagerState::default())
         .manage(crate::services::logs::LogsState::default())
         .manage(crate::services::project_services::ServicesState::default())
         .manage(crate::services::triggers::TriggersState::default())
+        .manage(crate::services::test_runner::TestsState::default())
         .manage(crate::services::agents::AgentJobs::default())
         .manage(crate::services::log_reports::LogIndexState::default())
         .manage(crate::services::tasks::TasksState::default())
@@ -587,6 +592,8 @@ pub(crate) mod tests {
         pub events: Arc<Mutex<Vec<SentEvent>>>,
         /// The file its open dialog answers with (None: cancelled).
         pub picked: Arc<Mutex<Option<PathBuf>>>,
+        /// The file its save dialog answers with (None: cancelled).
+        pub save_to: Arc<Mutex<Option<PathBuf>>>,
     }
 
     impl Host for TestHost {
@@ -612,7 +619,8 @@ pub(crate) mod tests {
             _name: String,
             _filter: (String, Vec<String>),
         ) -> BoxFuture<'_, Option<PathBuf>> {
-            Box::pin(async { None })
+            let chosen = self.save_to.lock().unwrap().clone();
+            Box::pin(async move { chosen })
         }
         fn pick_file(&self, _title: String, _filter: (String, Vec<String>)) -> BoxFuture<'_, Option<PathBuf>> {
             let picked = self.picked.lock().unwrap().clone();
@@ -639,21 +647,28 @@ pub(crate) mod tests {
         (app, host)
     }
 
-    /// Work given to `spawn_ordered` finishes in the order it was given, however long each takes.
+    /// Work given to `spawn_ordered` finishes in the order it was given, however long each takes: the first here
+    /// can't end until the others were given, and they still wait for it.
     #[test]
     fn ordered_work_finishes_in_the_order_given() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = test_app(dir.path());
         let done = Arc::new(Mutex::new(Vec::new()));
         let (tell, finished) = std::sync::mpsc::channel();
-        for (i, wait) in [(0, 30u64), (1, 0), (2, 10)] {
-            let (done, tell) = (done.clone(), tell.clone());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let mut held = Some(held);
+        for i in 0..3 {
+            let (done, tell, held) = (done.clone(), tell.clone(), held.take());
             spawn_ordered(app.turns(), async move {
-                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                if let Some(held) = held {
+                    let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+                }
                 done.lock().unwrap().push(i);
                 let _ = tell.send(());
             });
         }
+        assert!(done.lock().unwrap().is_empty(), "nothing ends before the first does");
+        drop(release);
         for _ in 0..3 {
             finished.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         }

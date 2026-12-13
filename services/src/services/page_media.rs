@@ -9,6 +9,9 @@ use crate::prelude::*;
 
 /// Where a project's page media is kept, from its root.
 pub const MEDIA_DIR: &str = ".taskproxy/media";
+/// Where files dropped into the project's other markdown fields (a task's, a part's, a runbook's notes) are kept, from
+/// its root, each field's in a folder of its own (`context_dir`).
+pub const FILES_DIR: &str = ".taskproxy/files";
 /// The largest file put into a page.
 pub const MOST_MEDIA_BYTES: u64 = 1024 * 1024 * 1024;
 /// The longest name kept, in characters, before its extension.
@@ -75,25 +78,46 @@ pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// The markdown a page gets for the file at `path` (from the project's root, in `MEDIA_DIR`): an image or video as
-/// `![name](../media/file)`, anything else as a link, each from the page's own file in `.taskproxy/pages`.
+/// The markdown a page gets for the file at `path` (from the project's root, in `.taskproxy`'s `MEDIA_DIR` or
+/// `FILES_DIR`): an image or video as `![name](../media/file)`, anything else as a link, each from a file in a folder
+/// of `.taskproxy` (the page's own in `.taskproxy/pages`, a task's in `.taskproxy/data`), as Pages reads them.
 pub fn markdown_for(path: &str) -> String {
     let file = path.rsplit('/').next().unwrap_or(path);
     let name = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    let from_page = format!("../media/{file}");
+    let in_taskproxy = path.strip_prefix(".taskproxy/").unwrap_or(path);
+    let from_page = format!("../{in_taskproxy}");
     match kind_of(path) {
         MediaKind::Image | MediaKind::Video => format!("![{name}]({from_page})"),
         MediaKind::Other => format!("[{file}]({from_page})"),
     }
 }
 
+/// The folder in `FILES_DIR` for the files dropped into one markdown field, `context` (a task's id, say) made a safe
+/// name: one folder deep, never `..` or a path of its own.
+pub fn context_dir(context: &str) -> String {
+    format!("{FILES_DIR}/{}", safe_name(&context.replace('.', "-")))
+}
+
 /// Writes `bytes` into the project at `root` as a free name made from `name`, in `MEDIA_DIR`; the path written, from
 /// the root. Never replaces a file: one made there meanwhile gets the next free name.
 pub(crate) fn save_media(root: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
+    save_in(root, MEDIA_DIR, name, bytes)
+}
+
+/// `save_media` into `into`, a folder of the project (from its root, made when it isn't there): never outside it
+/// once links are followed, nor in `.git`.
+pub(crate) fn save_in(root: &Path, into: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() as u64 > MOST_MEDIA_BYTES {
         return Err(format!("{name} is too large to put into a page."));
     }
-    let dir = root.join(MEDIA_DIR);
+    save_reading(root, into, name, &mut &bytes[..])
+}
+
+/// `save_in` from `source`, read as it's written, never more than `MOST_MEDIA_BYTES`. The bytes go to a name of their
+/// own beside the file and take its name only once whole: a write that failed partway left half a file under it,
+/// which a page could show and a commit take. Until then its name is held by an empty file, so no other save takes it.
+fn save_reading(root: &Path, into: &str, name: &str, source: &mut dyn io::Read) -> Result<String, String> {
+    let dir = root.join(into);
     ensure_inside_root(root, &dir)?;
     crate::services::explorer::not_in_git(root, &dir)?;
     fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
@@ -103,10 +127,25 @@ pub(crate) fn save_media(root: &Path, name: &str, bytes: &[u8]) -> Result<String
     for _ in 0..32 {
         let free = free_name(&safe, |n| fs::symlink_metadata(dir.join(n)).is_ok());
         match fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&free)) {
-            Ok(mut file) => {
-                use std::io::Write;
-                file.write_all(bytes).map_err(|err| err.to_string())?;
-                return Ok(format!("{MEDIA_DIR}/{free}"));
+            Ok(_held) => {
+                let target = dir.join(&free);
+                let part = dir.join(format!(".{free}.{}.part", Uuid::now_v7().simple()));
+                let written = (|| -> io::Result<()> {
+                    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+                    let copied = io::copy(&mut io::Read::take(&mut *source, MOST_MEDIA_BYTES + 1), &mut file)?;
+                    if copied > MOST_MEDIA_BYTES {
+                        return Err(io::Error::other("too large to put into a page"));
+                    }
+                    file.sync_all()?;
+                    drop(file);
+                    fs::rename(&part, &target)
+                })();
+                if let Err(err) = written {
+                    let _ = fs::remove_file(&part);
+                    let _ = fs::remove_file(&target);
+                    return Err(format!("{name}: {err}"));
+                }
+                return Ok(format!("{into}/{free}"));
             }
             // (Made there since it was found free: the next)
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -119,6 +158,11 @@ pub(crate) fn save_media(root: &Path, name: &str, bytes: &[u8]) -> Result<String
 /// Copies the file at `source` (anywhere on this computer: dragged in from a file manager) into the project's media;
 /// the path written. Folders and files too large are refused.
 pub(crate) fn copy_media(root: &Path, source: &Path) -> Result<String, String> {
+    copy_into(root, MEDIA_DIR, source)
+}
+
+/// `copy_media` into `into`, a folder of the project (`save_in`).
+pub(crate) fn copy_into(root: &Path, into: &str, source: &Path) -> Result<String, String> {
     let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let meta = fs::metadata(source).map_err(|err| format!("{name}: {err}"))?;
     if !meta.is_file() {
@@ -127,8 +171,9 @@ pub(crate) fn copy_media(root: &Path, source: &Path) -> Result<String, String> {
     if meta.len() > MOST_MEDIA_BYTES {
         return Err(format!("{name} is too large to put into a page."));
     }
-    let bytes = fs::read(source).map_err(|err| format!("{name}: {err}"))?;
-    save_media(root, &name, &bytes)
+    // (Copied as it's read, never held whole: a file can be up to `MOST_MEDIA_BYTES`)
+    let mut file = fs::File::open(source).map_err(|err| format!("{name}: {err}"))?;
+    save_reading(root, into, &name, &mut file)
 }
 
 /// A file put into a page: where it is now, and the markdown for it.
@@ -137,10 +182,12 @@ fn placed(path: String) -> Value {
 }
 
 /// Copies files dragged in (absolute paths on this computer) into the open project's media, for the page they were
-/// dropped on: each one's path and markdown, in order.
-pub(crate) async fn page_media_import(state: &CurrentProject, files: Vec<String>) -> Result<Vec<Value>, String> {
+/// dropped on, or with `context` (a markdown field's: a task's id) into that field's folder of `FILES_DIR`: each
+/// one's path and markdown, in order.
+pub(crate) async fn page_media_import(state: &CurrentProject, files: Vec<String>, context: Option<String>) -> Result<Vec<Value>, String> {
     let root = current_project_path(&state, "Page media")?;
-    task::spawn_blocking(move || files.iter().map(|file| copy_media(&root, Path::new(file)).map(placed)).collect())
+    let into = context.as_deref().map_or_else(|| MEDIA_DIR.to_string(), context_dir);
+    task::spawn_blocking(move || files.iter().map(|file| copy_into(&root, &into, Path::new(file)).map(placed)).collect())
         .await
         .map_err(|err| err.to_string())?
 }
@@ -226,6 +273,66 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, root.join(MEDIA_DIR)).unwrap();
         assert!(save_media(&root, "a.png", b"x").is_err());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// A file whose copy fails partway leaves nothing behind, under its name or any other (half a file was left under
+    /// its name, for a page to show and a commit to take); the next save takes that name, whole.
+    #[test]
+    fn a_copy_that_fails_partway_leaves_no_file() {
+        struct Breaks(usize);
+        impl io::Read for Breaks {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::other("the source went away"));
+                }
+                let n = buf.len().min(self.0).min(4);
+                buf[..n].fill(b'x');
+                self.0 -= n;
+                Ok(n)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let err = save_reading(dir.path(), MEDIA_DIR, "clip.webm", &mut Breaks(10)).unwrap_err();
+        assert!(err.contains("went away"), "{err}");
+        assert_eq!(fs::read_dir(dir.path().join(MEDIA_DIR)).unwrap().count(), 0, "nothing left in the media folder");
+        assert_eq!(save_in(dir.path(), MEDIA_DIR, "clip.webm", b"whole").unwrap(), ".taskproxy/media/clip.webm");
+        assert_eq!(fs::read(dir.path().join(".taskproxy/media/clip.webm")).unwrap(), b"whole");
+        assert_eq!(fs::read_dir(dir.path().join(MEDIA_DIR)).unwrap().count(), 1);
+    }
+
+    /// Files dropped into another markdown field go into its own folder of `.taskproxy/files`, named by its context
+    /// made safe (one folder deep, never `..`), with markdown from a file in a folder of `.taskproxy`; never out of
+    /// the project through a link.
+    #[test]
+    fn a_fields_files_go_into_its_own_folder_of_the_projects_files() {
+        assert_eq!(context_dir("gvga68p7nq"), ".taskproxy/files/gvga68p7nq");
+        assert_eq!(context_dir("../../etc"), ".taskproxy/files/etc");
+        assert_eq!(context_dir("part.notes"), ".taskproxy/files/part-notes");
+        assert_eq!(context_dir(""), ".taskproxy/files/file");
+        assert_eq!(markdown_for(".taskproxy/files/task-1/shot.png"), "![shot](../files/task-1/shot.png)");
+        assert_eq!(markdown_for(".taskproxy/files/task-1/notes.pdf"), "[notes.pdf](../files/task-1/notes.pdf)");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let outside = dir.path().join("clip.webm");
+        fs::write(&outside, b"video").unwrap();
+        let into = context_dir("task-1");
+        assert_eq!(copy_into(&root, &into, &outside).unwrap(), ".taskproxy/files/task-1/clip.webm");
+        assert_eq!(copy_into(&root, &into, &outside).unwrap(), ".taskproxy/files/task-1/clip-2.webm", "never replacing one");
+        assert_eq!(fs::read(root.join(".taskproxy/files/task-1/clip.webm")).unwrap(), b"video");
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join(".taskproxy/files/linked")).unwrap();
+            assert!(copy_into(&root, &context_dir("linked"), &outside).is_err());
+            // (The whole files folder a link out: no field's folder is made there)
+            let other = dir.path().join("other");
+            fs::create_dir_all(other.join(".taskproxy")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, other.join(FILES_DIR)).unwrap();
+            assert!(copy_into(&other, &context_dir("new"), &outside).is_err());
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing written out of the project");
+        }
     }
 
     #[tokio::test]

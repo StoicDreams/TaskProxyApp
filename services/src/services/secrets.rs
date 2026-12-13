@@ -41,7 +41,7 @@ pub(crate) fn is_app_key(key: &str) -> bool {
 }
 
 /// The keys defined as secret in variable definitions, `key|type|default`.
-fn secret_definitions(definitions: &[String]) -> HashSet<String> {
+pub(crate) fn secret_definitions(definitions: &[String]) -> HashSet<String> {
     definitions
         .iter()
         .filter_map(|definition| {
@@ -257,6 +257,15 @@ pub(crate) fn known_values_now(app: &AppCtx) -> Vec<String> {
     longest_first(values)
 }
 
+/// The secret values known for a saved project that may not be the open one: those `known_values_now` gives, and the
+/// project's own (`data`, its values, its secret variables by `definitions`, its environments'), the longest first.
+pub(crate) fn known_values_for(app: &AppCtx, data: &HashMap<String, Value>, definitions: &[String]) -> Vec<String> {
+    let mut values = known_values_now(app);
+    let global_definitions = app.state::<SharedAppData>().lock().map(|d| d.variables.clone()).unwrap_or_default();
+    values.extend(secret_values(&HashMap::new(), &global_definitions, data, definitions));
+    longest_first(values)
+}
+
 /// A change to app or project data as a remote device is sent it. `project_definitions` and
 /// `global_definitions` are those in force after the change.
 pub(crate) fn redact_patch(
@@ -319,17 +328,21 @@ pub(crate) fn restore_markers(incoming: &Value, current: Option<&Value>) -> Opti
                 .collect(),
         )),
         Value::Array(items) => {
-            // Environments are matched by name, since a device can add or reorder them.
+            // Environments are matched by name, since a device can add or reorder them. One whose name is new is the
+            // one at its place renamed, when that one's name is gone from what's sent (renamed on a remote screen,
+            // its secret values were lost).
             let current_items = current.and_then(Value::as_array);
+            let sent_names: Vec<&Value> = items.iter().filter_map(|item| item.get("name")).collect();
             Some(Value::Array(
                 items
                     .iter()
                     .enumerate()
                     .filter_map(|(index, item)| {
                         let real = current_items.and_then(|current| match item.get("name") {
-                            Some(name) => {
-                                current.iter().find(|other| other.get("name") == Some(name))
-                            }
+                            Some(name) => current
+                                .iter()
+                                .find(|other| other.get("name") == Some(name))
+                                .or_else(|| current.get(index).filter(|at| at.get("name").is_some_and(|was| !sent_names.contains(&was)))),
                             None => current.get(index),
                         });
                         restore_markers(item, real)
@@ -536,6 +549,22 @@ mod tests {
             restore_markers(&json!({ "a": marker(), "b": 1 }), None),
             Some(json!({ "b": 1 }))
         );
+    }
+
+    /// An environment renamed (from a remote screen) keeps its secret values: its markers are found under its old
+    /// name, at its place, when that name is gone from what's sent. One added beside the others finds none.
+    #[test]
+    fn a_renamed_environment_keeps_its_secret_values() {
+        let current = json!([{ "name": "dev", "variables": { "k": "DEV" } }, { "name": "prod", "variables": { "k": "PROD" } }]);
+        let incoming = json!([{ "name": "staging", "variables": { "k": marker() } }, { "name": "prod", "variables": { "k": marker() } }]);
+        let restored = restore_markers(&incoming, Some(&current)).unwrap();
+        assert_eq!((restored[0]["name"].as_str(), restored[0]["variables"]["k"].as_str()), (Some("staging"), Some("DEV")));
+        assert_eq!(restored[1]["variables"]["k"], json!("PROD"));
+        // (Added first, with the others still there: nothing of another's is taken)
+        let added = json!([{ "name": "test", "variables": { "k": marker() } }, { "name": "dev", "variables": { "k": marker() } }, { "name": "prod", "variables": { "k": marker() } }]);
+        let restored = restore_markers(&added, Some(&current)).unwrap();
+        assert_eq!(restored[0]["variables"].get("k"), None);
+        assert_eq!((restored[1]["variables"]["k"].as_str(), restored[2]["variables"]["k"].as_str()), (Some("DEV"), Some("PROD")));
     }
 
     #[test]

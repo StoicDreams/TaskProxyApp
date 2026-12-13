@@ -42,16 +42,18 @@ pub struct Servers {
 
 /// The open project's servers (none listed: none).
 pub fn servers_list(app: &AppCtx) -> Result<Servers, String> {
-    let root = super::logs::root(app)?;
-    match std::fs::read_to_string(root.join(SERVERS_FILE)) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| format!("{SERVERS_FILE} can't be read: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Servers::default()),
-        Err(err) => Err(format!("{SERVERS_FILE} can't be read: {err}")),
-    }
+    servers_read(app).map(|read| read.value)
 }
 
-/// Saves the open project's servers: each named, with an id of its own, a host ssh takes, and named commands.
-pub fn servers_save(app: &AppCtx, servers: Servers) -> Result<(), String> {
+/// The open project's servers with the hash of the file they were read from, which a save is sent with.
+pub fn servers_read(app: &AppCtx) -> Result<super::whole_files::Read<Servers>, String> {
+    let (value, hash) = super::whole_files::read_json(&super::logs::root(app)?, SERVERS_FILE)?;
+    Ok(super::whole_files::Read { value, hash })
+}
+
+/// Saves the open project's servers: each named, with an id of its own, a host ssh takes, and named commands, unless
+/// the file changed since `base` was read (`whole_files`). The new hash.
+pub fn servers_save(app: &AppCtx, servers: Servers, base: &super::whole_files::Base) -> Result<String, String> {
     let mut ids = std::collections::HashSet::new();
     for server in &servers.servers {
         if server.id.trim().is_empty() || !ids.insert(server.id.clone()) {
@@ -76,9 +78,7 @@ pub fn servers_save(app: &AppCtx, servers: Servers) -> Result<(), String> {
             return Err(format!("{} has two commands named {}: each needs a name of its own.", server.name, twice.name.trim()));
         }
     }
-    let root = super::logs::root(app)?;
-    let text = serde_json::to_string_pretty(&servers).map_err(|err| err.to_string())? + "\n";
-    crate::common::write_in_project(&root, &root.join(SERVERS_FILE), text.as_bytes()).map_err(|err| format!("{SERVERS_FILE} can't be saved: {err}"))
+    super::whole_files::save_json(&super::logs::root(app)?, SERVERS_FILE, &servers, base)
 }
 
 /// `text` as a PowerShell string that stays as written: single quotes, a quote in it doubled.
@@ -142,6 +142,7 @@ pub(crate) async fn server_run(app: AppCtx, server: String, action: String) -> R
         cols: None,
         rows: None,
         content_only: true,
+        language: Default::default(),
     };
     super::runs::start_now(&app, &target, &request).await
 }
@@ -187,17 +188,17 @@ mod tests {
         let app = project(dir.path()).await;
         assert_eq!(servers_list(&app).unwrap(), Servers::default());
         let servers = Servers { servers: vec![server()] };
-        servers_save(&app, servers.clone()).unwrap();
+        servers_save(&app, servers.clone(), &crate::services::whole_files::Base::unchecked()).unwrap();
         assert!(dir.path().join("repo").join(SERVERS_FILE).is_file());
         assert_eq!(servers_list(&app).unwrap(), servers);
-        let bad = |s: Server| servers_save(&app, Servers { servers: vec![s] }).unwrap_err();
+        let bad = |s: Server| servers_save(&app, Servers { servers: vec![s] }, &crate::services::whole_files::Base::unchecked()).unwrap_err();
         assert!(bad(Server { host: String::from("-oProxyCommand=x"), ..server() }).contains("needs a server"));
         assert!(bad(Server { user: String::from("-l root"), ..server() }).contains("user name"));
         assert!(bad(Server { name: String::new(), ..server() }).contains("needs a name"));
         let empty = Server { actions: vec![ServerAction { name: String::from("Restart"), command: String::new() }], ..server() };
         assert_eq!(bad(empty), "Each of Web 1's commands needs a name and what it runs (Restart).");
         assert!(bad(Server { actions: vec![ServerAction { name: String::new(), command: String::from("ls") }], ..server() }).ends_with("what it runs."));
-        let twice = servers_save(&app, Servers { servers: vec![server(), server()] }).unwrap_err();
+        let twice = servers_save(&app, Servers { servers: vec![server(), server()] }, &crate::services::whole_files::Base::unchecked()).unwrap_err();
         assert!(twice.contains("id of its own"));
     }
 
@@ -212,7 +213,7 @@ mod tests {
             ServerAction { name: String::from("Clear "), command: String::from("rm -rf /var/data") },
         ];
         let both = Server { actions: actions.clone(), ..server() };
-        assert_eq!(servers_save(&app, Servers { servers: vec![both.clone()] }).unwrap_err(), "Web 1 has two commands named Clear: each needs a name of its own.");
+        assert_eq!(servers_save(&app, Servers { servers: vec![both.clone()] }, &crate::services::whole_files::Base::unchecked()).unwrap_err(), "Web 1 has two commands named Clear: each needs a name of its own.");
         assert!(!dir.path().join("repo").join(SERVERS_FILE).exists(), "nothing saved");
         let written = Server { actions: vec![actions[0].clone(), actions[0].clone()], ..server() };
         std::fs::create_dir_all(dir.path().join("repo/.taskproxy")).unwrap();
@@ -226,7 +227,7 @@ mod tests {
     async fn only_a_trusted_projects_saved_commands_run() {
         let dir = tempfile::tempdir().unwrap();
         let app = project(dir.path()).await;
-        servers_save(&app, Servers { servers: vec![server()] }).unwrap();
+        servers_save(&app, Servers { servers: vec![server()] }, &crate::services::whole_files::Base::unchecked()).unwrap();
         app.state::<SharedAppData>().lock().unwrap().is_saved = true;
         assert!(server_run(app.clone(), String::from("web1"), String::from("Reboot")).await.unwrap_err().contains("no saved command Reboot"));
         assert!(server_run(app.clone(), String::from("other"), String::from("Disk")).await.unwrap_err().contains("isn't saved"));

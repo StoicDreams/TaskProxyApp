@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use taskproxy::services::tasks::items::Kind;
 
-/// An answer for the dialog open.
+/// An answer for the dialog open: the story previewed for an item (by its id), or the preview of the pages chosen.
 pub enum Reply {
-    Preview(Result<Value, String>),
-    Import(Result<Value, String>),
+    Preview(String, Result<Value, String>),
+    Import([Option<String>; 3], Result<Value, String>),
 }
 
 /// What the person sees from Import Pages: the pages chosen, then the preview to check.
@@ -90,10 +90,16 @@ impl Dialog {
     }
 
     pub fn receive(&mut self, reply: Reply) {
+        // (Only for the dialog that asked: a preview asked by one closed since isn't this one's, 2026-12-10: another
+        // item's story showed above Publish)
         match (self, reply) {
-            (Dialog::Publish { preview, .. }, Reply::Preview(r)) => *preview = Some(r),
-            (Dialog::Import(import), Reply::Import(r)) => {
+            (Dialog::Publish { id, preview }, Reply::Preview(of, r)) if *id == of => *preview = Some(r),
+            (Dialog::Import(import), Reply::Import(pages, r)) if import.asking => {
                 import.asking = false;
+                // (Pages chosen again while it was read: Preview asks for those)
+                if import.chosen != pages {
+                    return;
+                }
                 if let Ok(answer) = &r {
                     let items = answer["items"].as_array().cloned().unwrap_or_default();
                     import.checked = vec![true; items.len()];
@@ -215,8 +221,9 @@ fn new_item_ui(ui: &mut Ui, page: &mut TasksPage, kind: &mut usize, name: &mut S
         if needs_choice && let Some((tag, _)) = at.checked_sub(1).and_then(|i| targets.get(i)) {
             filter.tags.push(tag.clone());
         }
-        page.call("tasks_new", json!({ "scope": page.scope_name(), "kind": kind.name(), "name": name.trim(), "filter": filter }), |r| {
-            let id = r.as_ref().ok().and_then(|v| v["id"].as_str()).map(String::from);
+        let scope = page.scope;
+        page.call("tasks_new", json!({ "scope": page.scope_name(), "kind": kind.name(), "name": name.trim(), "filter": filter }), move |r| {
+            let id = r.as_ref().ok().and_then(|v| v["id"].as_str()).map(|id| (scope, id.to_string()));
             Incoming::Changed(id, r, "Added.")
         });
         return false;
@@ -245,8 +252,8 @@ fn edit_ui(ui: &mut Ui, page: &mut TasksPage, id: &str, base: &Option<String>, n
     }
     if answer.pressed == Some(0) {
         let kind = LISTED[(*kind).min(LISTED.len() - 1)];
-        let saved = id.to_string();
-        page.call("tasks_save", json!({ "scope": page.scope_name(), "item": { "id": id, "name": name.trim(), "kind": kind.name() }, "base": base }), move |r| Incoming::Saved(saved, None, r));
+        let args = json!({ "scope": page.scope_name(), "item": { "id": id, "name": name.trim(), "kind": kind.name() }, "base": base });
+        page.send_save(id.to_string(), args, None);
         return false;
     }
     answer.stays_open()
@@ -481,8 +488,9 @@ fn import_ui(ui: &mut Ui, page: &mut TasksPage, import: &mut Import) -> bool {
     });
     if ask {
         import.asking = true;
-        let [feature_ideas, tasks, review] = import.chosen.clone();
-        page.call("tasks_import_preview", json!({ "pages": { "featureIdeas": feature_ideas, "tasks": tasks, "review": review } }), |r| Incoming::Dialog(Reply::Import(r)));
+        let pages = import.chosen.clone();
+        let [feature_ideas, tasks, review] = pages.clone();
+        page.call("tasks_import_preview", json!({ "pages": { "featureIdeas": feature_ideas, "tasks": tasks, "review": review } }), move |r| Incoming::Dialog(Reply::Import(pages, r)));
     }
     if save && let Some(Ok(preview)) = &import.preview {
         let items = import_items(preview, &import.checked, &import.problem_for);

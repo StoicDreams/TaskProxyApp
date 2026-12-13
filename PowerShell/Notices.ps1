@@ -5,7 +5,8 @@ wrote, which every bundle ships beside the app.
 
 .DESCRIPTION
 The Rust crates are read from `cargo metadata`: every crate the app (native/) depends on to run (not those only for building or testing), on every platform, with the licence
-files each crate ships. A crate that ships none gets the standard text of each licence it names, from
+files each crate ships, and the licence files of others' work a crate bundles, which a NOTICES.md at its top or one
+folder down names in a table of `| what | its licence file |` (fabric_syntax's syntaxes/NOTICES.md: bat's syntaxes). A crate that ships none gets the standard text of each licence it names, from
 tools/notices/licenses. Each text is written once, at the end, and referred to by number, since many crates share one.
 
 Publish.ps1 runs this, and CI's tests run it with -Check, which fails when the file isn't what this would write (after
@@ -26,7 +27,7 @@ $standard = Join-Path $root 'tools/notices/licenses'
 # What ships: its manifest, and the package it starts from
 $shipping = @(
     @{ Manifest = 'native/Cargo.toml'; Package = 'taskproxy-native' }
-) | Where-Object { Test-Path (Join-Path $root $_.Manifest) }
+) | Where-Object { Test-Path -LiteralPath (Join-Path $root $_.Manifest) }
 # Task Proxy's own crates, which aren't others' work
 $own = @('taskproxy', 'taskproxy-native', 'taskproxy-items')
 
@@ -65,14 +66,15 @@ $packages = @{}
 $shipped = [System.Collections.Generic.HashSet[string]]::new()
 foreach ($s in $shipping) {
     $manifest = Join-Path $root $s.Manifest
-    # Locked where the project's Cargo.lock is kept (one for the workspace, the native app's included), so a check reads
-    # what the lock holds
+    # A check is locked, so it reads what the project's Cargo.lock holds (one for the workspace, the native app's included)
     $cargoArgs = @('metadata', '--format-version', '1', '--manifest-path', $manifest)
-    if (Test-Path (Join-Path $root 'Cargo.lock')) { $cargoArgs += '--locked' }
-    # From the project's folder, where cargo finds its .cargo/config.toml (a local patch, such as the Fabric checkouts)
-    Push-Location $root
+    if ($Check -and (Test-Path -LiteralPath (Join-Path $root 'Cargo.lock'))) { $cargoArgs += '--locked' }
+    # From outside the project, where cargo doesn't find its .cargo/config.toml (local patches, such as the Fabric
+    # checkouts): the bundles ship the crates on crates.io, which can hold other files than the checkouts (2026-12-13)
+    # (Back to the folder as it is: one named with [ ] is never read as a wildcard)
+    $startedIn = (Get-Location).ProviderPath; Set-Location -LiteralPath ([System.IO.Path]::GetTempPath())
     try { $metadata = cargo @cargoArgs }
-    finally { Pop-Location }
+    finally { Set-Location -LiteralPath $startedIn }
     if ($LASTEXITCODE) { throw "cargo metadata for $($s.Manifest) failed with exit code $LASTEXITCODE." }
     $metadata = $metadata | ConvertFrom-Json -Depth 100 -AsHashtable
     foreach ($p in $metadata.packages) { $packages[$p.id] = $p }
@@ -113,6 +115,18 @@ foreach ($id in ($shipped | Where-Object { $packages[$_].name -notin $own } | So
     foreach ($f in $files) {
         $text = Get-Text $f.FullName
         if ($text) { $c.Texts["[$(Get-Number $text)] $($f.Name)"] = $true }
+    }
+    # Others' work the crate bundles, each under its own licence, named in a NOTICES.md table
+    foreach ($notices in @(Get-ChildItem -LiteralPath $dir -File -Filter 'NOTICES.md' -Depth 1 -Recurse | Sort-Object FullName -Culture '')) {
+        $folder = Split-Path $notices.FullName -Parent
+        foreach ($line in Get-Content -LiteralPath $notices.FullName) {
+            if ($line -notmatch '^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$') { continue }
+            $file = Join-Path $folder $Matches[2]
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+            $text = Get-Text $file
+            $relative = [System.IO.Path]::GetRelativePath($dir, $file).Replace('\', '/')
+            if ($text) { $c.Texts["[$(Get-Number $text)] $relative"] = $true }
+        }
     }
     if (-not $files.Count) {
         $found = $false

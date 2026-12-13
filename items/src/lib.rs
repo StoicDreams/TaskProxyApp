@@ -1,4 +1,4 @@
-//! Task Proxy's items: Features, Problems, Solutions, Tasks and Stories, each a markdown file with front matter.
+//! Task Proxy's items: Problems, Solutions, Tasks and Stories, each a markdown file with front matter.
 //!
 //! - [`Item`] is one item and its file format ([`Item::to_markdown`], [`Item::parse`]).
 //! - [`Store`] reads every item of a [`Backend`] into memory, answers the dashboard's queries, and writes only the file

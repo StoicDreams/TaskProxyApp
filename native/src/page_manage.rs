@@ -22,7 +22,13 @@ const PAGE_ICON: &str = "file";
 pub enum Navigation {
     Links(Vec<NavLink>),
     Value(Value),
+    /// A change to the navigation as it is in the save's turn, once the saves sent before it have landed (made on
+    /// the navigation as it was asked, a second quick change undid the first, 2026-12-10).
+    Edit(NavChange),
 }
+
+/// A change made to the navigation as it is in its save's turn (`Navigation::Edit`).
+pub type NavChange = Box<dyn FnOnce(&mut Vec<NavLink>) + Send>;
 
 /// What's said when another project was opened before a change made in one could be saved.
 pub const ANOTHER_OPENED: &str = taskproxy::shell_view::ANOTHER_PROJECT;
@@ -38,27 +44,39 @@ pub fn require_open(app: &AppCtx, project: &str) -> Result<(), String> {
 }
 
 /// Saves `navigation` as project `project`'s, in turn with the data patches sent before it (so two quick saves land
-/// in the order made: `taskproxy::app::spawn_ordered`), and only while that project is the one open.
-pub async fn save_navigation_in(app: &AppCtx, project: &str, navigation: Navigation) -> Result<String, String> {
+/// in the order made: `taskproxy::app::spawn_ordered`), and only while that project is the one open. Its turn is taken
+/// when it's called, not when it's first awaited.
+pub fn save_navigation_in(app: &AppCtx, project: &str, navigation: Navigation) -> impl std::future::Future<Output = Result<String, String>> + Send + 'static {
     let (app, project) = (app.clone(), project.to_string());
-    in_turn(app.turns(), async move {
-        require_open(&app, &project)?;
-        match navigation {
-            Navigation::Links(nav) => taskproxy::shell_view::save_navigation(&app, &project, &nav).await,
-            Navigation::Value(nav) => taskproxy::shell_view::save_navigation_value(&app, &project, nav).await,
+    let turns = app.turns();
+    in_turn(turns, async move { save_navigation_now(&app, &project, navigation).await })
+}
+
+/// Saves `navigation` as project `project`'s now, only while that project is the one open: for work already in its
+/// turn (`in_turn`), which `save_navigation_in` would wait on for good.
+pub async fn save_navigation_now(app: &AppCtx, project: &str, navigation: Navigation) -> Result<String, String> {
+    require_open(app, project)?;
+    match navigation {
+        Navigation::Links(nav) => taskproxy::shell_view::save_navigation(app, project, &nav).await,
+        Navigation::Value(nav) => taskproxy::shell_view::save_navigation_value(app, project, nav).await,
+        Navigation::Edit(change) => {
+            let mut nav = taskproxy::shell_view::open_project(app).map(|o| o.navigation).unwrap_or_default();
+            change(&mut nav);
+            taskproxy::shell_view::save_navigation(app, project, &nav).await
         }
-    })
-    .await
+    }
 }
 
 /// Runs `work` in turn with the data patches sent before it (`taskproxy::app::spawn_ordered`), and gives its answer.
-/// Never awaited from work that is itself in turn, which would wait for itself.
-pub async fn in_turn<T: Send + 'static>(turns: std::sync::Arc<taskproxy::app::OrderedTurns>, work: impl std::future::Future<Output = Result<T, String>> + Send + 'static) -> Result<T, String> {
+/// The turn is taken when this is called, not when its answer is first awaited (taken then, two asked in order from
+/// tasks of their own could take theirs either way round, 2026-12-10). Never awaited from work that is itself in turn,
+/// which would wait for itself.
+pub fn in_turn<T: Send + 'static>(turns: std::sync::Arc<taskproxy::app::OrderedTurns>, work: impl std::future::Future<Output = Result<T, String>> + Send + 'static) -> impl std::future::Future<Output = Result<T, String>> + Send + 'static {
     let (said, heard) = tokio::sync::oneshot::channel();
     taskproxy::app::spawn_ordered(turns, async move {
         let _ = said.send(work.await);
     });
-    heard.await.unwrap_or_else(|_| Err(String::from("The app is closing.")))
+    async move { heard.await.unwrap_or_else(|_| Err(String::from("The app is closing."))) }
 }
 
 /// Where the first link to `url` is in the navigation.
@@ -136,6 +154,13 @@ pub fn remove_url(nav: &mut Vec<NavLink>, url: &str) -> usize {
 /// A page's file, from its route (`/id`).
 pub fn page_file(url: &str) -> String {
     format!(".taskproxy/pages/{}.md", url.trim_start_matches('/'))
+}
+
+/// A page's file from a link's route, only when the route is a page's (`/` and a page id): a link is the project's
+/// navigation's, and one such as `/../../README` named another of the project's files, which Rename rewrote as a page
+/// and Delete Page sent to the trash (2026-12-10).
+pub fn page_file_of(url: &str) -> Option<String> {
+    crate::shell::is_page_path(url).then(|| page_file(url))
 }
 
 /// What's renamed: a page (by its route) or a folder (by its place).
@@ -225,17 +250,25 @@ impl PageManage {
 
     /// Moves the item at `at` up or down its list, and saves the navigation.
     pub fn shift(&mut self, at: &[usize], up: bool) {
-        let mut nav = self.nav();
-        if shift(&mut nav, at, up).is_some() {
-            self.save_nav(nav, None);
+        if shift(&mut self.nav(), at, up).is_some() {
+            let at = at.to_vec();
+            self.save_nav(
+                Box::new(move |nav| {
+                    shift(nav, &at, up);
+                }),
+                None,
+            );
         }
     }
 
-    /// Saves `nav` as the open project's navigation, then sends `then` (or says it couldn't).
-    fn save_nav(&self, nav: Vec<NavLink>, then: Option<Done>) {
-        let (app, inbox, wake, project) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), self.project());
+    /// Changes the open project's navigation as `change` says, then sends `then` (or says it couldn't).
+    fn save_nav(&self, change: NavChange, then: Option<Done>) {
+        let (inbox, wake) = (self.inbox.clone(), self.wake.clone());
+        // (Its turn taken now, as it's asked: taken from a task of its own, two quick moves could take theirs either
+        // way round, and the second was made first, 2026-12-10)
+        let saving = save_navigation_in(&self.app, &self.project(), Navigation::Edit(change));
         taskproxy::app::spawn(async move {
-            let done = match save_navigation_in(&app, &project, Navigation::Links(nav)).await {
+            let done = match saving.await {
                 Ok(_) => then,
                 Err(err) => Some(Done::Note(err, "danger")),
             };
@@ -260,43 +293,62 @@ impl PageManage {
     /// Makes a page named `name`: its file (the title in its front matter), then its link, then goes to it.
     fn create(&self, name: &str, after: Option<At>, into: Option<At>) {
         let url = format!("/{}", taskproxy::shell_view::new_page_id());
-        let mut nav = self.nav();
-        insert(&mut nav, NavLink { name: name.to_string(), icon: String::from(PAGE_ICON), url: Some(url.clone()), children: Vec::new() }, after.as_deref(), into.as_deref());
+        let link = NavLink { name: name.to_string(), icon: String::from(PAGE_ICON), url: Some(url.clone()), children: Vec::new() };
         let text = page_format::write(&Page { title: name.to_string(), ..Page::default() });
         let (app, project) = (self.app.clone(), self.project());
-        self.run(async move {
+        // (In turn as it's asked, its file and its link together, as a move is: taken once its file was written, two
+        // quick pages could be linked either way round)
+        let turns = app.turns();
+        self.run(in_turn(turns, async move {
             require_open(&app, &project)?;
-            command(&app, "save_page_file", json!({ "filePath": page_file(&url), "contents": text })).await?;
-            save_navigation_in(&app, &project, Navigation::Links(nav)).await?;
+            // (A new file: never over one there)
+            command(&app, "save_page_file", json!({ "filePath": page_file(&url), "contents": text, "base": taskproxy::services::whole_files::NO_FILE })).await?;
+            let change = Box::new(move |nav: &mut Vec<NavLink>| {
+                insert(nav, link, after.as_deref(), into.as_deref());
+            });
+            save_navigation_now(&app, &project, Navigation::Edit(change)).await?;
             Ok(Done::Created(url))
-        });
+        }));
     }
 
     /// Renames a page's links and its title (in its file, when it has one), or a folder.
     fn rename(&self, target: Target, name: &str) {
-        let mut nav = self.nav();
         match target {
             Target::Folder(at) => {
-                if let Some(folder) = list_at(&mut nav, &at[..at.len().saturating_sub(1)]).and_then(|list| list.get_mut(*at.last().unwrap_or(&usize::MAX))) {
-                    folder.name = name.to_string();
-                }
-                self.save_nav(nav, Some(Done::Note(format!("Renamed the folder {name}."), "success")));
+                let named = name.to_string();
+                let change = Box::new(move |nav: &mut Vec<NavLink>| {
+                    if let Some(folder) = list_at(nav, &at[..at.len().saturating_sub(1)]).and_then(|list| list.get_mut(*at.last().unwrap_or(&usize::MAX))) {
+                        folder.name = named;
+                    }
+                });
+                self.save_nav(change, Some(Done::Note(format!("Renamed the folder {name}."), "success")));
             }
             Target::Page(url) => {
-                rename_url(&mut nav, &url, name);
                 let (app, name, project) = (self.app.clone(), name.to_string(), self.project());
+                let (named, linked) = (name.clone(), url.clone());
+                let change = Box::new(move |nav: &mut Vec<NavLink>| {
+                    rename_url(nav, &linked, &named);
+                });
+                // (In turn as it's asked, as a move is)
+                let saving = save_navigation_in(&app, &project, Navigation::Edit(change));
                 self.run(async move {
-                    save_navigation_in(&app, &project, Navigation::Links(nav)).await?;
-                    let file = page_file(&url);
-                    // (A page added to the navigation has no file until it's saved: its title waits for it)
+                    saving.await?;
+                    // (A page added to the navigation has no file until it's saved: its title waits for it; a link
+                    // that isn't a page's has none)
+                    let Some(file) = page_file_of(&url) else {
+                        return Ok(Done::Note(format!("Renamed the link {name}."), "success"));
+                    };
                     let Ok(text) = command(&app, "get_project_file", json!({ "filePath": file })).await else {
                         return Ok(Done::Note(format!("Renamed the page {name}."), "success"));
                     };
-                    let mut page = page_format::parse(text.as_str().unwrap_or_default());
+                    let read = text.as_str().unwrap_or_default();
+                    // (Saved over the file only as it was read here: changed meanwhile, its change is kept)
+                    let base = taskproxy::services::whole_files::hash_of(read.as_bytes());
+                    let mut page = page_format::parse(read);
                     page.title = name.clone();
                     let text = page_format::write(&page);
                     require_open(&app, &project)?;
-                    command(&app, "save_page_file", json!({ "filePath": file, "contents": text })).await?;
+                    command(&app, "save_page_file", json!({ "filePath": file, "contents": text, "base": base })).await?;
                     Ok(Done::Renamed { id: url.trim_start_matches('/').to_string(), title: name, text })
                 });
             }
@@ -306,27 +358,33 @@ impl PageManage {
     /// Deletes a page: its file to the system's trash (when it has one), its links out of the navigation, and its
     /// unsaved changes.
     fn delete(&self, url: &str) {
-        let mut nav = self.nav();
-        remove_url(&mut nav, url);
         let (app, url, project) = (self.app.clone(), url.to_string(), self.project());
-        self.run(async move {
+        // (In turn as it's asked, as a move is)
+        let turns = app.turns();
+        self.run(in_turn(turns, async move {
             require_open(&app, &project)?;
-            let file = page_file(&url);
-            if command(&app, "get_project_file", json!({ "filePath": file })).await.is_ok() {
-                command(&app, "explorer_delete", json!({ "path": file })).await?;
+            if let Some(file) = page_file_of(&url)
+                && command(&app, "get_project_file", json!({ "filePath": file })).await.is_ok()
+            {
+                command(&app, "explorer_delete", json!({ "path": file, "project": project })).await?;
             }
-            save_navigation_in(&app, &project, Navigation::Links(nav)).await?;
-            let id = url.trim_start_matches('/');
+            let gone = url.clone();
+            save_navigation_now(&app, &project, Navigation::Edit(Box::new(move |nav| {
+                remove_url(nav, &gone);
+            })))
+            .await?;
+            // (Its draft let go from the drafts as they are in its turn: read before it, a draft another page sent
+            // meanwhile was dropped)
+            let id = url.trim_start_matches('/').to_string();
             if let Some((open, mut drafts)) = taskproxy::shell_view::project_value(&app, "_pageDrafts")
                 && open == project
-                && drafts.as_object_mut().is_some_and(|d| d.remove(id).is_some())
+                && drafts.as_object_mut().is_some_and(|d| d.remove(&id).is_some())
             {
                 let patch = json!({ "id": project, "patch": { "set": { "_pageDrafts": drafts } }, "screen": "native-page-manage" });
-                let app = app.clone();
-                in_turn(app.turns(), async move { command(&app, "patch_project_data", patch).await }).await?;
+                command(&app, "patch_project_data", patch).await?;
             }
             Ok(Done::Deleted(url))
-        });
+        }));
     }
 
     fn take_done(&mut self) {
@@ -440,6 +498,7 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("not done: {:?}", manage.borrow().notes));
+        crate::ui::settled(h).await;
     }
 
     fn names(nav: &[NavLink]) -> String {
@@ -563,5 +622,90 @@ mod tests {
         wait(&mut h, &manage, |m| m.deleted.is_some()).await;
         assert_eq!(nav(), "Getting Started,Docs[]");
         assert!(file.exists(), "another page's file stays");
+    }
+
+    /// Two moves made before either's save lands both count: each is made on the navigation as it is in its turn
+    /// (2026-12-10: each was made on the navigation as it was when asked, so Move Up twice moved once).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_moves_made_before_either_lands_both_count() {
+        taskproxy::shell_view::testing::use_throwaway_key();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join(".taskproxy/Navigation.json"), r#"[{"name":"A","icon":"star","url":"/a"},{"name":"B","icon":"star","url":"/b"},{"name":"C","icon":"star","url":"/c"}]"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        command(&app, "get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await.unwrap();
+        let nav = || taskproxy::shell_view::open_project(&app).map(|o| names(&o.navigation)).unwrap_or_default();
+        let mut manage = PageManage::new(app.clone(), Arc::new(|| {}));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        manage.shift(&[2], true);
+        manage.shift(&[1], true);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while nav() != "C,A,B" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both moves made: {}", nav()));
+    }
+
+    /// A page made takes its turn as it's asked, so a change to the navigation asked after it lands after it (2026-12-10:
+    /// its turn was taken once its file was written, so a change asked after it could land first).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_made_takes_its_turn_as_its_asked() {
+        taskproxy::shell_view::testing::use_throwaway_key();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join(".taskproxy/Navigation.json"), r#"[{"name":"Home","icon":"star","url":"/home"}]"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        command(&app, "get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await.unwrap();
+        let manage = std::rc::Rc::new(std::cell::RefCell::new(PageManage::new(app.clone(), Arc::new(|| {}))));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        taskproxy::app::spawn_ordered(app.turns(), async move {
+            let _ = tokio::task::spawn_blocking(move || held.recv()).await;
+        });
+        manage.borrow().create("First", None, None);
+        let project = manage.borrow().project();
+        let after = save_navigation_in(&app, &project, Navigation::Edit(Box::new(|nav| nav.push(link("After", Some("/after"), vec![])))));
+        release.send(()).unwrap();
+        after.await.unwrap();
+        let drawn = manage.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        wait(&mut h, &manage, |m| m.follow.is_some()).await;
+        let nav = taskproxy::shell_view::open_project(&app).map(|o| names(&o.navigation)).unwrap_or_default();
+        assert_eq!(nav, "Home,First,After");
+    }
+
+    /// Rename and Delete Page touch a link's file only when its route is a page's: a link to `/../../README` named
+    /// the project's README, which Rename rewrote as a page and Delete Page sent to the trash (2026-12-10).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_that_isnt_a_pages_never_touches_another_file() {
+        taskproxy::shell_view::testing::use_throwaway_key();
+        let id = "0b1f2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        assert_eq!(page_file_of(&format!("/{id}")), Some(format!(".taskproxy/pages/{id}.md")));
+        assert_eq!(page_file_of("/../../README"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy/pages")).unwrap();
+        std::fs::write(root.join("README.md"), "# Read Me\n\nThe project's own words.\n").unwrap();
+        std::fs::write(root.join(".taskproxy/Navigation.json"), r#"[{"name":"Sneaky","icon":"star","url":"/../../README"}]"#).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        command(&app, "get_project_data", json!({ "project": { "name": "Repo", "path": path } })).await.unwrap();
+        let manage = std::rc::Rc::new(std::cell::RefCell::new(PageManage::new(app.clone(), Arc::new(|| {}))));
+        manage.borrow().rename(Target::Page(String::from("/../../README")), "Renamed");
+        let drawn = manage.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        wait(&mut h, &manage, |m| !m.notes.is_empty()).await;
+        assert_eq!(std::fs::read_to_string(root.join("README.md")).unwrap(), "# Read Me\n\nThe project's own words.\n", "the README left as it was");
+        let nav = taskproxy::shell_view::open_project(&app).map(|o| names(&o.navigation)).unwrap_or_default();
+        assert_eq!(nav, "Renamed", "the link itself renamed");
     }
 }

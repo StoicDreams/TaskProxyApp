@@ -43,6 +43,10 @@ pub fn close_on_signals(ui: std::sync::Arc<dyn UiSender>) {
     });
 }
 
+/// What screens drawn without a wake of their own tell the services' host when something they read in the
+/// background has come (`page_media::markdown_ui`'s pictures): the native host draws the window again on any event.
+pub const REDRAW: &str = "native-redraw";
+
 /// Sends messages to the window's thread, from any thread.
 pub trait UiSender: Send + Sync {
     fn send(&self, message: UiMessage);
@@ -68,7 +72,7 @@ where
 /// or none (`#[test]`); a single-threaded one runs its work only while the test awaits, so it uses `settled`. The limit
 /// only ends a test whose work never ends, which is a bug: work meant to go on for good isn't started from a test.
 #[cfg(test)]
-pub fn settle(harness: &mut fabric_ui::Harness<'_>) {
+pub fn settle<S>(harness: &mut fabric_ui::Harness<'_, S>) {
     let work = taskproxy::app::settle::here();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
@@ -84,7 +88,7 @@ pub fn settle(harness: &mut fabric_ui::Harness<'_>) {
 
 /// `settle`, letting the test's own runtime run its work between frames.
 #[cfg(test)]
-pub async fn settled(harness: &mut fabric_ui::Harness<'_>) {
+pub async fn settled<S>(harness: &mut fabric_ui::Harness<'_, S>) {
     let work = taskproxy::app::settle::here();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {

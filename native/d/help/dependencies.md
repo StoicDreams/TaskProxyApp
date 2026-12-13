@@ -7,7 +7,8 @@ subtitle: ""
 <!-- tab: Dependencies -->
 
 - **Opening it**: Click **Dependencies** among the project's screens at the bottom of the navigation.
-- **Checking**: **Check Dependencies**, at the header's right (**Check Again** once checked), lists every dependency the project's `package.json`, `Cargo.toml`, `.csproj` and `requirements.txt` files name (in any folder, git-ignored ones left out), with the version used (from the lock file where there is one), the newest that fits its range, and the newest of all. It asks each registry (npm, crates.io, NuGet, PyPI) and osv.dev about the packages named, from this computer.
+- **Repos**: A project whose folder holds several repositories (and isn't one itself) shows each beside **Repos**, to tick the ones whose dependencies are checked, shown and updated: the same choice as the Tests page's, kept with the project (all of them until you choose). Ticking a repository checks again; unticking one only hides its dependencies.
+- **Checking**: **Check Dependencies**, at the header's right (**Check Again** once checked), lists every dependency the project's `package.json`, `Cargo.toml`, `.csproj`, `Directory.Packages.props` (NuGet's central package management, whose projects name packages without versions; an update sets the version there) and `requirements.txt` files name (in any folder, git-ignored ones left out), with the version used (from the lock file where there is one), the newest that fits its range, and the newest of all. It asks each registry (npm, crates.io, NuGet, PyPI) and osv.dev about the packages named, from this computer.
 - **Once a day**: **Check Once a Day**, in the first box under the header (for this project, on this computer) checks again a day after the last check, whichever screen is open. When something is vulnerable, the alerts say how many, and the count is added to the Tools button's.
 - **Vulnerable**: A version with a security notice shows the notice's id in red; hover over it for what it says and the version that fixes it.
 - **Other notices**: An advisory that isn't a vulnerability, such as a crate no longer maintained, shows its id in amber, and isn't counted as vulnerable, shown under **Vulnerable** or raised as an alert.
@@ -19,6 +20,6 @@ subtitle: ""
 - **Run the Tests After**: Runs the project's tests once the update ends (`npm test`, `cargo test`, `dotnet test` or `python -m pytest`). Both choices are kept for the project.
 - **Running**: **Update**, at the dialog's right, runs the package manager (`npm install`, `cargo update`/`cargo add`, `dotnet add package`, `pip install`) in Terminals, in the folder of the file naming it. The row's **Last Update** then shows **Updating…**, then **Updated**, **Updated, tests passed**, or that it failed, with its exit code. Once updated, the row shows the version it's at now and offers no update it has already had (a newer one is still offered), and a vulnerability that version fixes is gone.
 - **Update … in Range**, at the header's right beside Check Again, updates every one that can, without asking about each.
-- **Trusted projects**: Updates run only in a trusted project. In a protected environment you're asked first. Run the project's tests after, if you didn't choose to, and **Check Again**.
+- **Trusted projects**: Updates run only in a trusted project. Where it isn't yet, you're asked to trust it, and what you asked for goes ahead once you do. In a protected environment you're asked first. Run the project's tests after, if you didn't choose to, and **Check Again**.
 
 <!-- /tabs -->

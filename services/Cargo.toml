@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy"
-version = "0.4.11"
+version = "0.4.12"
 description = "Stoic Dreams Task Proxy"
 authors = [
     "Erik Gassler <erik@stoicdreams.com>",
@@ -23,14 +23,18 @@ test-support = []
 e2e = []
 
 [dependencies]
-# The Tasks page's items (Features, Problems, Solutions, Tasks, Stories), one markdown file each
+# Proxy Terminal, which runs PowerShell scripts and page blocks (translated) where PowerShell isn't installed. The
+# git-ignored .cargo/config.toml points it at the checkout beside this repository, as it does the Fabric crates.
+proxsh = "0.1"
+# The Tasks page's items (Problems, Solutions, Tasks, Stories), one markdown file each
 taskproxy-items = { path = "../items" }
 serde = { version = "1.0", features = ["derive"] }
 regex = "1.13"
 serde_json = "1.0"
 semver = "1"
 toml = "1"
-yaml-rust = "0.4"
+# OpenAPI files written in YAML
+fabric_yaml = "0.1"
 url = "2"
 postcard = "1.1"
 keyring = { version = "4.2", features = [
@@ -68,7 +72,7 @@ tokio-postgres-rustls = "0.14.0"
 tiberius = { version = "0.13.0", default-features = false, features = ["tds73", "rustls", "chrono"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 # (Steps through a SQLite batch's statements)
 fallible-iterator = "0.3"
 rustls-native-certs = "0.8"
@@ -99,10 +103,10 @@ str0m = { version = "0.26.0", default-features = false, features = ["openssl", "
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 # Reads the images copied, in more formats than arboard's own PNG.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-# The File Explorer's editor: highlighting from Sublime Text syntaxes, with bat's set of them (two-face), which adds
-# PowerShell, TypeScript, TOML and others. Pure-Rust regex, so no C library is built.
-syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "yaml-load"] }
-two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+# The File Explorer's editor and page code blocks: highlighting from Sublime Text syntaxes, by our own engine, with bat's
+# set of them and our PowerShell and Proxy Terminal syntaxes compiled into the app.
+fabric_highlight = { version = "0.1", features = ["classes"] }
+fabric_syntax = "0.1"
 # The File Explorer deletes to the system's trash.
 trash = "5.4"
 notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }

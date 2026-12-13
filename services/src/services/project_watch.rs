@@ -15,7 +15,8 @@ pub(crate) const CHANGED: &str = "project-files-changed";
 /// Each file under `.taskproxy/`, by its path from the project's root with forward slashes, and its size and time.
 pub(crate) type Snapshot = BTreeMap<String, (u64, Option<SystemTime>)>;
 
-/// What `.taskproxy/` holds in the project at `root`. Empty when it has none.
+/// What `.taskproxy/` holds in the project at `root`. Empty when it has none, or when it's a link leading out of the
+/// project: a repository can bring it as one to any folder, which was then walked whole every second.
 pub(crate) fn snapshot(root: &Path) -> Snapshot {
     fn visit(dir: &Path, root: &Path, out: &mut Snapshot) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -37,7 +38,10 @@ pub(crate) fn snapshot(root: &Path) -> Snapshot {
         }
     }
     let mut out = Snapshot::new();
-    visit(&root.join(".taskproxy"), root, &mut out);
+    let folder = root.join(".taskproxy");
+    if crate::common::ensure_inside_root(root, &folder).is_ok() {
+        visit(&folder, root, &mut out);
+    }
     out
 }
 
@@ -68,32 +72,38 @@ pub(crate) async fn watch(app: AppCtx) {
     let mut last: Option<(String, Snapshot)> = None;
     loop {
         sleep(EVERY).await;
-        let Some(root) = open_root(&app) else {
-            last = None;
-            continue;
-        };
-        let scanned = {
-            let root = root.clone();
-            task::spawn_blocking(move || snapshot(Path::new(&root))).await
-        };
-        let Ok(now) = scanned else {
-            continue;
-        };
-        // A project just opened has nothing to compare with yet.
-        if let Some((was_root, before)) = &last
-            && *was_root == root
-        {
-            let files = changes(before, &now);
-            if !files.is_empty() {
-                crate::events::send(
-                    &app,
-                    CHANGED,
-                    serde_json::json!({ "root": root.replace('\\', "/"), "files": files }),
-                );
-            }
-        }
-        last = Some((root, now));
+        look(&app, &mut last).await;
     }
+}
+
+/// One look at the open project's `.taskproxy/` folder: what changed since `last`, the look before (none for a
+/// project just opened), is sent, and this look kept in its place.
+async fn look(app: &AppCtx, last: &mut Option<(String, Snapshot)>) {
+    let Some(root) = open_root(app) else {
+        *last = None;
+        return;
+    };
+    let scanned = {
+        let root = root.clone();
+        task::spawn_blocking(move || snapshot(Path::new(&root))).await
+    };
+    let Ok(now) = scanned else {
+        return;
+    };
+    // A project just opened has nothing to compare with yet.
+    if let Some((was_root, before)) = last.as_ref()
+        && *was_root == root
+    {
+        let files = changes(before, &now);
+        if !files.is_empty() {
+            crate::events::send(
+                app,
+                CHANGED,
+                serde_json::json!({ "root": root.replace('\\', "/"), "files": files }),
+            );
+        }
+    }
+    *last = Some((root, now));
 }
 
 #[cfg(test)]
@@ -134,6 +144,21 @@ mod tests {
         assert!(snapshot(dir.path()).is_empty());
     }
 
+    /// A `.taskproxy` that's a link out of the project is never walked (a repository could point it at any folder,
+    /// walked whole every second).
+    #[cfg(unix)]
+    #[test]
+    fn a_taskproxy_folder_linked_out_of_the_project_isnt_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(outside.join("deep/file.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".taskproxy")).unwrap();
+        assert!(snapshot(&root).is_empty());
+    }
+
     #[test]
     fn a_change_of_the_same_size_is_seen_by_its_time() {
         let mut before = Snapshot::new();
@@ -164,22 +189,14 @@ mod tests {
                 let _ = heard.send(payload.clone());
             }
         });
-        tokio::spawn(watch(app.clone()));
-        // The first look finds what is there, and a file written after it is a change: written again until one is
-        // heard (one written before the first look isn't), within one limit that only ends a test that would hang.
-        let page = root.join(".taskproxy/pages/p.md");
-        let payload = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                fs::write(&page, format!("{:?}", SystemTime::now())).unwrap();
-                tokio::select! {
-                    heard = hear.recv() => break heard,
-                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
-                }
-            }
-        })
-        .await
-        .expect("a change to the open project's pages was never sent")
-        .unwrap();
+        // The first look finds what is there and sends nothing; a file written after it is a change, which the next
+        // look sends (looked at directly: waiting on the watch's clock made the test depend on time)
+        let mut last = None;
+        look(&app, &mut last).await;
+        assert!(hear.try_recv().is_err(), "nothing sent for the first look");
+        fs::write(root.join(".taskproxy/pages/p.md"), "page").unwrap();
+        look(&app, &mut last).await;
+        let payload = hear.try_recv().expect("a change to the open project's pages was sent");
         assert_eq!(
             payload["files"],
             serde_json::json!([".taskproxy/pages/p.md"])

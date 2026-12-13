@@ -24,6 +24,8 @@ pub(crate) const BROWSER_EVENTS: &[&str] = &[
     crate::services::project_watch::CHANGED,
     // (Which items changed, by id: no text)
     crate::services::tasks::CHANGED,
+    // (The project and what ran, or why it couldn't: no values)
+    crate::services::test_runner::CHANGED,
 ];
 
 /// A native listener: called with each event's name and payload, on the thread that sent it.

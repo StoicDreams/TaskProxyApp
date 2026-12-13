@@ -1,13 +1,12 @@
-//! The AI Guide (the header's button beside Search, `ai.guide`): help from AI wherever you are, in a floating panel over
-//! the page that grows open, is moved by its header and sized by its corner, and keeps its place (`PANEL_KEY` in app
-//! data), as Search's does. It shows:
+//! The AI Guide (Tools' AI Guide tab, `ai.guide`): help from AI wherever you are, beside the page as the other tools
+//! are. It shows:
 //!
 //! - **On this page**: the guided actions of the screen shown (Setup's, Services', Parts', Triggers', Runbooks',
 //!   Agents' and Logs'), each a card with what it does and its button; the shell asks the screen for them (`guide_actions`) and
 //!   runs the one chosen (`guide_run`). Other screens have none.
 //! - **Ask**: a question sent to AI with where it's asked (`ai_guide_ask`: the screen and its help, the project, the
 //!   project page shown, and the conversation so far, secrets masked), its answer drawn as markdown, links to the app's
-//!   screens followed. The conversation is kept per screen while the panel is open.
+//!   screens followed. The conversation is kept per screen until another project is opened.
 //! - When AI isn't set up (no models, or the AI Guide off in Use AI For): what's missing, and **Open AI Settings**.
 //!
 //! The guided actions that propose a screen's list (Services, Parts, Triggers, Agents, Logs) share `Review`: it asks the
@@ -138,6 +137,10 @@ struct Open {
     project: String,
     proposal: Proposal,
     take: Vec<bool>,
+    /// Its save was refused as the screen's file changed since it was proposed (`save_conflict`): the dialog offers
+    /// Reload (asked first: the proposal dropped, the screen reading its file again) and Save Anyway.
+    conflict: bool,
+    asking_reload: bool,
 }
 
 /// A guided action's proposal reviewed before saving: asked, shown in a dialog, and saved as chosen.
@@ -151,11 +154,13 @@ pub struct Review {
     pub note: Option<(String, &'static str)>,
     open: Option<Open>,
     saving: bool,
+    /// Reload chosen in a conflict: the screen reads its file again (`ui` says so).
+    reload: bool,
 }
 
 impl Review {
     pub fn new(app: AppCtx, wake: Wake) -> Review {
-        Review { app, wake, inbox: Arc::default(), asking: None, note: None, open: None, saving: false }
+        Review { app, wake, inbox: Arc::default(), asking: None, note: None, open: None, saving: false, reload: false }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Reply + Send + 'static) {
@@ -188,18 +193,31 @@ impl Review {
         self.call(guided.command, json!({}), move |r| Reply::Proposed(guided, project, r));
     }
 
-    /// Saves what's chosen of the proposal.
-    fn save(&mut self, open: &Open) {
+    /// Saves what's chosen of the proposal, into the project it was asked for only: another opened before a save goes
+    /// in gets nothing (2026-12-10: the save went to whichever project was open when it ran).
+    /// Each is saved against the file as it was proposed from (`Proposal::base`, an agent's `bases`), so one changed
+    /// since is never written over unasked; `force` (Save Anyway) writes over it.
+    fn save(&mut self, open: &Open, force: bool) {
         self.saving = true;
         let guided = open.guided;
-        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
+        let (app, inbox, wake, project) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), open.project.clone());
         let calls: Vec<(&'static str, Value)> = match guided.saves {
-            Saves::Whole(command, arg) => vec![(command, json!({ arg: taskproxy::services::ai_guide::applied(&open.proposal, &open.take) }))],
-            Saves::Each(command, arg) => taskproxy::services::ai_guide::each_applied(&open.proposal, &open.take).into_iter().map(|(item, id)| (command, json!({ arg: item, "id": id }))).collect(),
+            Saves::Whole(command, arg) => vec![(command, json!({ arg: taskproxy::services::ai_guide::applied(&open.proposal, &open.take), "base": open.proposal.base, "force": force }))],
+            Saves::Each(command, arg) => taskproxy::services::ai_guide::each_applied(&open.proposal, &open.take)
+                .into_iter()
+                .map(|(item, id)| {
+                    let base = id.as_ref().and_then(|id| open.proposal.bases.get(id)).cloned().unwrap_or_else(|| String::from(crate::save_conflict::NO_FILE));
+                    (command, json!({ arg: item, "id": id, "base": base, "force": force }))
+                })
+                .collect(),
         };
         crate::ui::spawn_command(app.turns(), false, async move {
             let mut result = Ok(());
             for (command, args) in calls {
+                if taskproxy::shell_view::open_project_path(&app).as_deref() != Some(project.as_str()) {
+                    result = Err(String::from("another project was opened first, so it wasn't saved there"));
+                    break;
+                }
                 let done = match Args::new(args) {
                     Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, command, args).await.map(|_| ()),
                     Err(err) => Err(err),
@@ -217,7 +235,8 @@ impl Review {
     }
 
     /// While asking, a line saying so; what the last ask or save said; and the dialog while there's a proposal.
-    /// Whether what was chosen was saved this frame (the screen reads its list again).
+    /// Whether what was chosen was saved this frame, or Reload was chosen in a conflict (the screen reads its list
+    /// again).
     pub fn ui(&mut self, ui: &mut Ui) -> bool {
         let project = taskproxy::shell_view::open_project_path(&self.app);
         let mut saved = false;
@@ -231,7 +250,7 @@ impl Review {
                     match result.and_then(|v| serde_json::from_value::<Proposal>(v).map_err(|err| err.to_string())) {
                         Ok(proposal) => {
                             let take = proposal.items.iter().map(|i| i.status != Status::Unchanged).collect();
-                            self.open = Some(Open { guided, project: asked_for, proposal, take });
+                            self.open = Some(Open { guided, project: asked_for, proposal, take, conflict: false, asking_reload: false });
                         }
                         Err(err) => self.note = Some((format!("{} didn't work: {err}", guided.label), "danger")),
                     }
@@ -243,6 +262,13 @@ impl Review {
                             self.open = None;
                             self.note = Some((String::from(guided.saved), "success"));
                             saved = true;
+                        }
+                        // (Said in the dialog, with Reload and Save Anyway)
+                        Err(err) if crate::save_conflict::is_conflict(&err) => {
+                            if let Some(open) = self.open.as_mut() {
+                                open.conflict = true;
+                            }
+                            self.note = None;
                         }
                         Err(err) => self.note = Some((format!("It couldn't be saved: {err}"), "danger")),
                     }
@@ -259,7 +285,7 @@ impl Review {
             self.note = None;
         }
         self.dialog_ui(ui, project.as_deref());
-        saved
+        saved || std::mem::take(&mut self.reload)
     }
 
     fn dialog_ui(&mut self, ui: &mut Ui, project: Option<&str>) {
@@ -276,10 +302,15 @@ impl Review {
         } else {
             None
         };
-        let note = self.note.clone();
-        let apply = crate::widgets::Action::icon(if self.saving { "Applying…" } else { "Apply" }, "check", "success").enabled(changes && !self.saving);
+        // (A save refused as the screen's file changed since it was proposed: said here, with Reload and Save Anyway)
+        let note = if open.conflict { Some((crate::save_conflict::conflict_text("The file this was proposed from"), "warning")) } else { self.note.clone() };
+        let actions = if open.conflict {
+            vec![crate::widgets::Action::icon("Reload", "refresh", "secondary"), crate::widgets::Action::icon("Save Anyway", "save", "danger").enabled(changes && !self.saving)]
+        } else {
+            vec![crate::widgets::Action::icon(if self.saving { "Applying…" } else { "Apply" }, "check", "success").enabled(changes && !self.saving)]
+        };
         let mut shown = true;
-        let answer = DialogForm::new(open.guided.title, &[apply]).width(760.0).hint(hint).alert(note.as_ref().map(|(t, v)| (t.as_str(), *v))).show(ui, &mut shown, |ui| {
+        let answer = DialogForm::new(open.guided.title, &actions).width(760.0).hint(hint).alert(note.as_ref().map(|(t, v)| (t.as_str(), *v))).show(ui, &mut shown, |ui| {
             ui.wrapped_label(open.guided.intro);
             if !offered.is_empty() {
                 crate::layout::section(ui, "New and changed", None, |_| {});
@@ -316,8 +347,27 @@ impl Review {
         if answer.alert_closed {
             self.note = None;
         }
-        if answer.pressed == Some(0) && changes && !self.saving {
-            self.save(&open);
+        // Reload, asked first: the proposal is dropped and the screen reads its file again
+        if open.conflict && answer.pressed == Some(0) {
+            open.asking_reload = true;
+        }
+        if open.asking_reload {
+            let mut asked = true;
+            match ui.confirm_dialog(&mut asked, "Reload", "Read the file again? What's checked here is lost.", "Discard My Change", "Cancel") {
+                Some(true) => {
+                    self.saving = false;
+                    self.reload = true;
+                    return;
+                }
+                Some(false) => open.asking_reload = false,
+                None if !asked => open.asking_reload = false,
+                None => {}
+            }
+        }
+        let anyway = open.conflict && answer.pressed == Some(1);
+        if (anyway || (!open.conflict && answer.pressed == Some(0))) && changes && !self.saving {
+            open.conflict = false;
+            self.save(&open, anyway);
         }
         if shown && answer.stays_open() {
             self.open = Some(open);
@@ -606,6 +656,7 @@ pub(crate) mod tests {
             h.step();
             std::thread::sleep(Duration::from_millis(5));
         }
+        crate::ui::settle(h);
     }
 
     /// A guided action's flow on a screen drawn by `draw`: run, its proposal in the dialog with what's new checked,
@@ -699,6 +750,77 @@ pub(crate) mod tests {
         }
         let prompt = sent.lock().unwrap().clone();
         assert!(prompt.contains("Developer: How do I start them all?") && prompt.contains("You: Open [Setup](/setup)"), "{prompt}");
+    }
+
+    /// A proposal applied after the screen's file changed on disk since it was proposed (a pull) is refused, its
+    /// dialog showing the conflict and the file left as it is; Reload (asked first) drops it and has the screen read
+    /// its file again, and Save Anyway writes what's chosen over the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proposal_applied_over_a_file_changed_since_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let (app, _) = played(dir.path(), &root, "").await;
+        let file = root.join(taskproxy::services::parts::PARTS_FILE);
+        let proposed = |file: &std::path::Path| {
+            let base = taskproxy::services::whole_files::hash_of(&std::fs::read(file).unwrap());
+            let proposal = Proposal { whole: json!({ "parts": [] }), key: String::from("parts"), items: vec![taskproxy::services::ai_guide::Proposed { status: Status::New, item: json!({ "id": "web", "name": "Web" }), name: String::from("Web"), ..Default::default() }], base, ..Default::default() };
+            let project = root.to_string_lossy().replace('\\', "/");
+            Open { guided: &PARTS, project, proposal, take: vec![true], conflict: false, asking_reload: false }
+        };
+        std::fs::write(&file, r#"{ "parts": [] }"#).unwrap();
+        let review = std::rc::Rc::new(std::cell::RefCell::new(Review::new(app.clone(), Arc::new(|| {}))));
+        review.borrow_mut().open = Some(proposed(&file));
+        let reloaded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (drawn, told) = (review.clone(), reloaded.clone());
+        let mut h = Harness::new(move |ui| {
+            if drawn.borrow_mut().ui(ui) {
+                told.set(true);
+            }
+        });
+        h.set_size(vec2(900.0, 800.0)).step();
+        // A pull adds a part meanwhile
+        let theirs = r#"{ "parts": [{ "id": "api", "name": "API" }] }"#;
+        std::fs::write(&file, theirs).unwrap();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Apply").step();
+        until(&mut h, "the conflict", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs, "nothing written over it");
+        h.click(Role::Button, "Reload").step();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Discard My Change").step();
+        h.step();
+        assert!(reloaded.get() && review.borrow().open.is_none(), "dropped, and the screen told to read its file again");
+        // Proposed again, and changed again: Save Anyway writes what's chosen over it
+        review.borrow_mut().open = Some(proposed(&file));
+        std::fs::write(&file, r#"{ "parts": [] }"#).unwrap();
+        h.pass_time(1.0).steps(2);
+        h.click(Role::Button, "Apply").step();
+        until(&mut h, "the conflict again", &|h| h.query(Role::Button, "Save Anyway").is_some());
+        h.click(Role::Button, "Save Anyway").step();
+        until(&mut h, "saved anyway", &|_| std::fs::read_to_string(&file).is_ok_and(|t| t.contains("Web")));
+    }
+
+    /// A proposal applied once another project is open saves nothing there, and says why (2026-12-10: it was saved
+    /// into whichever project was open when Apply ran).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proposal_applied_once_another_project_is_open_isnt_saved_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let (app, _) = played(dir.path(), &root, "").await;
+        let mut review = Review::new(app.clone(), Arc::new(|| {}));
+        let proposal = Proposal { whole: json!({ "services": [] }), key: String::from("services"), items: vec![taskproxy::services::ai_guide::Proposed { status: Status::New, item: json!({ "name": "web", "command": "npm start" }), name: String::from("web"), ..Default::default() }], ..Default::default() };
+        let open = Open { guided: &SERVICES, project: String::from("/elsewhere/first"), proposal, take: vec![true], conflict: false, asking_reload: false };
+        review.save(&open, false);
+        let shown = std::rc::Rc::new(std::cell::RefCell::new(review));
+        let drawn = shown.clone();
+        let mut h = Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui);
+        });
+        h.set_size(vec2(900.0, 600.0)).step();
+        crate::ui::settled(&mut h).await;
+        let note = shown.borrow().note.clone().map(|(n, _)| n).unwrap_or_default();
+        assert!(note.contains("another project was opened"), "{note}");
+        assert!(!root.join(".taskproxy").read_dir().unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("services")), "nothing written into the project open now");
     }
 
     /// With the AI Guide off, the panel says so and offers Settings' AI tab; a guided action asks nothing and says it.

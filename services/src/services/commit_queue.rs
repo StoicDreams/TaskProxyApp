@@ -69,6 +69,23 @@ pub(crate) struct TicketRef {
 /// A commit's web address from its repository's remote (`git@github.com:o/r.git`, `https://gitlab.com/o/r`, Azure
 /// DevOps' `/_git/` addresses), where the service's address for a commit is known.
 pub(crate) fn commit_url(remote: &str, sha: &str) -> Option<String> {
+    let web = web_address(remote)?;
+    let web = web.as_str();
+    if web.contains("dev.azure.com") || web.contains("visualstudio.com") {
+        Some(format!("{web}/commit/{sha}"))
+    } else if web.contains("gitlab") {
+        Some(format!("{web}/-/commit/{sha}"))
+    } else if web.contains("bitbucket.org") {
+        Some(format!("{web}/commits/{sha}"))
+    } else if web.contains("github") {
+        Some(format!("{web}/commit/{sha}"))
+    } else {
+        None
+    }
+}
+
+/// A repository's web address from its remote, without a user name, token, `.git` or an ssh port.
+pub(crate) fn web_address(remote: &str) -> Option<String> {
     let remote = remote.trim();
     let web = match url::Url::parse(remote) {
         Ok(url) if url.has_host() => {
@@ -91,18 +108,7 @@ pub(crate) fn commit_url(remote: &str, sha: &str) -> Option<String> {
             format!("https://{host}/{}", path.trim_start_matches('/'))
         }
     };
-    let web = web.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/');
-    if web.contains("dev.azure.com") || web.contains("visualstudio.com") {
-        Some(format!("{web}/commit/{sha}"))
-    } else if web.contains("gitlab") {
-        Some(format!("{web}/-/commit/{sha}"))
-    } else if web.contains("bitbucket.org") {
-        Some(format!("{web}/commits/{sha}"))
-    } else if web.contains("github") {
-        Some(format!("{web}/commit/{sha}"))
-    } else {
-        None
-    }
+    Some(web.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/').to_string())
 }
 
 /// The repo's branch, HEAD's commit and its `origin`'s web address for it, after a push.
@@ -180,6 +186,10 @@ pub(crate) struct CommitJob {
     /// Its commit has begun (`begin_commit`): cancelling can no longer stop it.
     #[serde(skip_serializing)]
     pub begun: bool,
+    /// The possible secrets that stopped it (`secret_scan`), masked: each dealt with on the Secrets tab before it's
+    /// made again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<crate::services::secret_scan::Finding>,
 }
 
 /// The jobs every screen shows: those running, then those queued in order, and those that ended, the latest first.
@@ -276,6 +286,12 @@ impl CommitStore {
             if note.is_some() {
                 job.note = note;
             }
+        }
+    }
+
+    pub fn set_findings(&mut self, id: &str, findings: Vec<crate::services::secret_scan::Finding>) {
+        if let Some(job) = self.job_mut(id) {
+            job.findings = findings;
         }
     }
 
@@ -395,13 +411,11 @@ fn note(text: impl Into<String>, theme: &str) -> JobNote {
     }
 }
 
-/// The file a `git status` style line names, using the new name of a renamed file.
-fn change_name(line: &str) -> Option<String> {
-    if line.len() < 3 {
-        return None;
-    }
-    let status = &line[..2];
-    let name = line[3..].trim();
+/// The file a `git status` style line names, using the new name of a renamed file. The name is taken as written:
+/// a file's name may start or end with spaces (2026-12-10: "  /tmp/x" was read as /tmp/x and refused).
+pub(crate) fn change_name(line: &str) -> Option<String> {
+    let status = line.get(..2)?;
+    let name = line.get(3..)?;
     let name = match name.split_once(" -> ") {
         Some((_, renamed)) if status.contains('R') => renamed,
         _ => name,
@@ -540,6 +554,7 @@ async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
             cols: None,
             rows: None,
             content_only: false,
+            language: Default::default(),
         };
         // (Cancel asked as it became the script's step stopped no script yet)
         if cancelled(app, &job.id) {
@@ -579,6 +594,16 @@ async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
             outcome("Failed", "No files are left to commit.", "warning"),
             false,
         );
+    }
+    // Nothing that looks like a secret is committed: each is dealt with first (the Secrets tab)
+    match crate::services::secret_scan::check_commit(app, &job.project_path, &job.repo, &files).await {
+        Ok(findings) if !findings.is_empty() => {
+            let text = crate::services::secret_scan::stopped_text(&findings);
+            update(app, |store| store.set_findings(&job.id, findings));
+            return (outcome("Secrets found", &text, "danger"), false);
+        }
+        Ok(_) => {}
+        Err(err) => return (outcome("Failed", &format!("{err} Nothing was committed."), "danger"), false),
     }
     if !app.state::<CommitQueue>().lock().is_ok_and(|mut store| store.begin_commit(&job.id)) {
         return (cancelled_outcome(), false);
@@ -683,14 +708,19 @@ async fn clear_committed_message(app: &AppCtx, job: &CommitJob) {
     if !matches!(open, Ok(false)) {
         return;
     }
-    // (A file that can't be read is left alone, never written over)
-    let Ok(values) = git_controller::read_saved_project_values(app, &job.project_path).await else { return };
-    let Some(cleared) = without_committed(values.get(KEY), &job.repo, &job.message) else { return };
-    let mut values = (*values).clone();
-    values.insert(String::from(KEY), cleared);
-    let Ok(text) = serde_json::to_string(&values) else { return };
-    let file = format!("{}.enc", crate::services::projects::project_id(&job.project_path));
-    let _ = crate::appdata::save_json_to_local_storage("Project secrets", app, text, &file).await;
+    // Read and written in turn with every other save of that project's values: read while an older save was still
+    // writing, the older copy landed after this one and put the message back (or this one put older values back)
+    let id = crate::services::projects::project_id(&job.project_path);
+    crate::appdata::in_project_save_order(app, &id, async {
+        // (A file that can't be read is left alone, never written over)
+        let Ok(values) = git_controller::read_saved_project_values(app, &job.project_path).await else { return };
+        let Some(cleared) = without_committed(values.get(KEY), &job.repo, &job.message) else { return };
+        let mut values = (*values).clone();
+        values.insert(String::from(KEY), cleared);
+        let Ok(text) = serde_json::to_string(&values) else { return };
+        let _ = crate::appdata::save_json_to_local_storage("Project secrets", app, text, &format!("{id}.enc")).await;
+    })
+    .await;
 }
 
 /// Runs queued jobs one at a time, until the queue is empty.
@@ -799,6 +829,7 @@ pub(crate) fn commit_enqueue(
         ended_at: None,
         cancelled: false,
         begun: false,
+        findings: Vec::new(),
     };
     commits.lock()?.add(job.clone(), queue)?;
     emit_jobs(&app_handle);
@@ -888,6 +919,39 @@ mod tests {
         assert_eq!(open, Some(serde_json::json!({})));
     }
 
+    /// Clearing a commit's message from a project not open waits for a save of that project's values begun before and
+    /// still writing, then reads them: read at once, it wrote the values from before that save, or the older save
+    /// landed after it and put the message back.
+    #[tokio::test]
+    async fn a_commits_message_is_cleared_after_an_older_save_of_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        let id = crate::services::projects::project_id("/work/shop");
+        let file: &'static str = Box::leak(format!("{id}.enc").into_boxed_str());
+        let values = |api: &str| serde_json::json!({ "_gitCommitMessages": { "": "Fix the cart" }, "apiUrl": api }).to_string();
+        crate::appdata::save_json_to_local_storage("Project secrets", &app, values("old"), file).await.unwrap();
+        {
+            let mut open = app.state::<CurrentProject>().lock().unwrap();
+            open.id = String::from("other");
+            open.path = String::from("/work/blog");
+        }
+        let older = {
+            let (app, newer) = (app.clone(), values("new"));
+            async move {
+                crate::appdata::save_json_to_local_storage("Project secrets", &app, newer, file).await.unwrap();
+            }
+        };
+        let clear = {
+            let app = app.clone();
+            let job = CommitJob { message: String::from("Fix the cart"), ..job("j1", "/work/shop", "") };
+            async move { clear_committed_message(&app, &job).await }
+        };
+        crate::appdata::tests::lands_after_an_older_save(&app, file, older, clear).await;
+        let saved = git_controller::read_saved_project_values(&app, "/work/shop").await.unwrap();
+        assert_eq!(saved.get("_gitCommitMessages"), Some(&serde_json::json!({})), "the message stays cleared");
+        assert_eq!(saved.get("apiUrl"), Some(&serde_json::json!("new")), "the older save's change is kept");
+    }
+
     #[test]
     fn only_the_git_controllers_call_of_the_script_is_a_script_call() {
         let call = |line: &str| {
@@ -960,6 +1024,7 @@ mod tests {
             ended_at: None,
             cancelled: false,
             begun: false,
+            findings: Vec::new(),
         }
     }
 
@@ -1129,6 +1194,8 @@ mod tests {
         assert_eq!(change_name(" M a -> b.txt").as_deref(), Some("a -> b.txt"));
         assert_eq!(change_name("?? folder/").as_deref(), Some("folder/"));
         assert_eq!(change_name("M"), None);
+        // (2026-12-10: the spaces a name starts or ends with were trimmed)
+        assert_eq!(change_name("??   /tmp/x ").as_deref(), Some("  /tmp/x "));
     }
 
     #[test]

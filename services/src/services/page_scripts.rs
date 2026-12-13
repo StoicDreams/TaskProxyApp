@@ -1,6 +1,8 @@
-//! Filling a page's PowerShell block with variable values, and running it.
+//! Filling a page's script block with variable values, and running it: a PowerShell block (` ```pwsh `), or a
+//! Proxy Terminal block (` ```proxsh `), which always runs with Proxy Terminal.
 //!
-//! A page's script is filled with the values of its variables: `$name = 'default'` becomes `$name = 'value'`. The
+//! A page's script is filled with the values of its variables: `$name = 'default'` becomes `$name = 'value'` (in a
+//! Proxy Terminal block, `let name = 'default'` becomes `let name = 'value'`). The
 //! values come from the page (values typed or set on it, which the window sends), then the open project, then the
 //! global variables, as each scope is switched on. Rust does the filling, so the window, and later a phone, only
 //! ever sees the masked copy, with values longer than 6 characters shown as `abc***xyz`. Tokens are never filled in,
@@ -14,6 +16,84 @@ use serde_json::Map;
 
 /// `$null`, `$true`, `$false` and `$_` are PowerShell's own.
 const POWERSHELL_VARIABLES: [&str; 4] = ["null", "true", "false", "_"];
+/// The variables Proxy Terminal gives every script itself.
+const PROXY_VARIABLES: [&str; 8] = ["env", "os", "pid", "arch", "scriptpath", "scriptdir", "args", "it"];
+
+/// The languages of a page's blocks that run, as a regex's alternatives.
+pub(crate) const SCRIPT_BLOCKS: &str = "powershell|pwsh|ps1|ps|proxsh";
+
+/// The language a page's script block is written in, which says how it's filled and what runs it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptLanguage {
+    /// ` ```pwsh `, ` ```powershell `, ` ```ps1 ` or ` ```ps `: run by PowerShell, or Proxy Terminal's translation.
+    #[default]
+    #[serde(rename = "pwsh")]
+    PowerShell,
+    /// ` ```proxsh `: Proxy Terminal's own language, run by Proxy Terminal from a `.proxsh` file.
+    #[serde(rename = "proxsh")]
+    Proxy,
+}
+
+impl ScriptLanguage {
+    /// The language of a code block that runs, or None for one that doesn't.
+    pub fn of_block(language: &str) -> Option<ScriptLanguage> {
+        let language = language.trim().to_ascii_lowercase();
+        match language.as_str() {
+            "pwsh" | "powershell" | "ps1" | "ps" => Some(ScriptLanguage::PowerShell),
+            "proxsh" => Some(ScriptLanguage::Proxy),
+            _ => None,
+        }
+    }
+
+    /// The language as a command's `language` argument names it.
+    pub fn arg(self) -> &'static str {
+        match self {
+            ScriptLanguage::PowerShell => "pwsh",
+            ScriptLanguage::Proxy => "proxsh",
+        }
+    }
+
+    /// A command's `language` argument: `proxsh`, else PowerShell (as every page script was before there were two).
+    pub fn from_arg(arg: Option<&str>) -> ScriptLanguage {
+        match arg {
+            Some(arg) if arg.eq_ignore_ascii_case("proxsh") => ScriptLanguage::Proxy,
+            _ => ScriptLanguage::PowerShell,
+        }
+    }
+
+    /// The extension of the file a script in this language runs from.
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            ScriptLanguage::PowerShell => "ps1",
+            ScriptLanguage::Proxy => "proxsh",
+        }
+    }
+
+    /// A line writing `message` to the terminal, run before a script to say what started it.
+    pub(crate) fn say(self, message: &str) -> String {
+        match self {
+            ScriptLanguage::PowerShell => format!("Write-Host {}\n", crate::common::powershell_quoted(message)),
+            ScriptLanguage::Proxy => format!("echo {}\n", proxy_quoted(message, true)),
+        }
+    }
+}
+
+/// `text` as Proxy Terminal reads it literally: in single quotes (which take no escapes) when `single` is wanted and
+/// it holds no `'`, else in double quotes with `\`, `"` and `$` escaped.
+pub(crate) fn proxy_quoted(text: &str, single: bool) -> String {
+    if single && !text.contains('\'') {
+        return format!("'{text}'");
+    }
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        if matches!(c, '\\' | '"' | '$') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
 pub(crate) const TRUSTED_PROJECTS: &str = "app-trusted-projects";
 const PAGE_ENABLED: &str = "app-env-page-enabled";
 const PROJECT_ENABLED: &str = "app-env-project-enabled";
@@ -56,14 +136,24 @@ fn never_filled(name: &str) -> bool {
         .any(|prefix| snake.starts_with(prefix))
 }
 
-/// The variables a script uses, in the order they first appear.
-pub(crate) fn script_variables(script: &str) -> Vec<String> {
+/// The variables a script uses, in the order they first appear: PowerShell's `$name`, or in Proxy Terminal's
+/// language `$name` and the names `let name =` (or `global name =`) sets.
+pub fn script_variables(script: &str, language: ScriptLanguage) -> Vec<String> {
     static VARIABLE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let pattern = VARIABLE.get_or_init(|| Regex::new(r"\$([a-zA-Z_][a-zA-Z0-9_]*)").unwrap());
+    static PROXY_VARIABLE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let pattern = match language {
+        ScriptLanguage::PowerShell => VARIABLE.get_or_init(|| Regex::new(r"\$([a-zA-Z_][a-zA-Z0-9_]*)").unwrap()),
+        ScriptLanguage::Proxy => PROXY_VARIABLE
+            .get_or_init(|| Regex::new(r"\$([a-zA-Z_][a-zA-Z0-9_]*)|\b(?:let|global)\s+([a-zA-Z_][a-zA-Z0-9_]*)").unwrap()),
+    };
     let mut names: Vec<String> = Vec::new();
     for found in pattern.captures_iter(script) {
-        let name = &found[1];
-        if POWERSHELL_VARIABLES.contains(&name.to_lowercase().as_str()) {
+        let Some(name) = found.get(1).or_else(|| found.get(2)).map(|m| m.as_str()) else { continue };
+        let own = match language {
+            ScriptLanguage::PowerShell => POWERSHELL_VARIABLES.contains(&name.to_lowercase().as_str()),
+            ScriptLanguage::Proxy => PROXY_VARIABLES.contains(&name),
+        };
+        if own {
             continue;
         }
         if !names.iter().any(|known| known == name) {
@@ -118,7 +208,7 @@ fn js_format(number: f64) -> String {
 
 /// A value as JavaScript's `String` writes it, or None for one that is never filled in: missing, null, empty, or
 /// an object or list.
-fn value_text(value: &Value) -> Option<String> {
+pub(crate) fn value_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) if !text.is_empty() => Some(text.clone()),
         Value::Bool(flag) => Some(flag.to_string()),
@@ -176,28 +266,33 @@ impl Values<'_> {
         if never_filled(name) {
             return None;
         }
-        if let Some(value) = self.overrides.and_then(|overrides| overrides.get(name)) {
+        if let Some(value) = self.overrides.and_then(|overrides| any_case(overrides.get(name), overrides, name)) {
             return Some((value, Scope::Override));
         }
         // A page value that is a secret's marker stands for the project or global value it was copied from.
         if scope_enabled(self.global, PAGE_ENABLED)
-            && let Some(value) = self
-                .page
-                .get(name)
+            && let Some(value) = any_case(self.page.get(name), self.page, name)
                 .filter(|value| !secrets::is_marker(value))
         {
             return Some((value, Scope::Page));
         }
         if scope_enabled(self.global, PROJECT_ENABLED)
-            && let Some(value) = self.project.get(name)
+            && let Some(value) = any_case(self.project.get(name), self.project, name)
         {
             return Some((value, Scope::Project));
         }
         if scope_enabled(self.global, GLOBAL_ENABLED) {
-            return self.global.get(name).map(|value| (value, Scope::Global));
+            return any_case(self.global.get(name), self.global, name).map(|value| (value, Scope::Global));
         }
         None
     }
+}
+
+/// A variable's value in a scope (`all`): by its name as written (`exact`), else by any spelling of it, since a
+/// variable's name ignores case, as PowerShell's do (a block converted to Proxy Terminal has its names in lower case,
+/// and still binds the page's `ProjectName`).
+fn any_case<'a>(exact: Option<&'a Value>, all: impl IntoIterator<Item = (&'a String, &'a Value)>, name: &str) -> Option<&'a Value> {
+    exact.or_else(|| all.into_iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value))
 }
 
 /// `abc***xyz` for a value longer than 6 characters, so the masked copy hints at it without showing it.
@@ -205,42 +300,149 @@ fn mask(value: &str) -> String {
     super::secrets::secret_hint(value).unwrap_or_else(|| value.to_string())
 }
 
-/// Fills `$name = ...` assignments in a script with the value of `name`. With `masked`, values longer than 6
-/// characters are masked, and a value that cannot replace an unquoted one shows as `[INVALID TYPE]`.
+/// Fills `$name = ...` assignments in a script with the value of `name` (`let name = ...` and `global name = ...` in
+/// Proxy Terminal's language). With `masked`, values longer than 6 characters are masked, and a value that cannot
+/// replace an unquoted one shows as `[INVALID TYPE]`.
 ///
-/// A quoted default is replaced whole, escaped so the value stays literal: `'` and typographic single quotes are
-/// doubled inside single quotes, and `` ` ``, `$`, `"` and typographic double quotes get a backtick inside double
-/// quotes. An unquoted default is replaced only by a number or `$true`/`$false`.
-pub(crate) fn fill_script(script: &str, values: &Values, masked: bool) -> String {
-    // Each variable's value, by its name in lower case (PowerShell's names ignore case), the first spelling found.
+/// A quoted default is replaced whole, escaped so the value stays literal. In PowerShell, `'` and typographic single
+/// quotes are doubled inside single quotes, and `` ` ``, `$`, `"` and typographic double quotes get a backtick inside
+/// double quotes. In Proxy Terminal, whose single quotes take no escapes, a value with a `'` is written in double
+/// quotes instead, where `\`, `"` and `$` get a backslash. An unquoted default is replaced only by a number or true or
+/// false (`$true`/`$false` in PowerShell).
+pub(crate) fn fill_script(script: &str, values: &Values, masked: bool, language: ScriptLanguage) -> String {
+    // Each variable's value, by its name (in lower case in PowerShell, whose names ignore case), the first spelling
+    // found.
+    let key = |name: &str| match language {
+        ScriptLanguage::PowerShell => name.to_lowercase(),
+        ScriptLanguage::Proxy => name.to_string(),
+    };
     let mut filled_by: HashMap<String, String> = HashMap::new();
-    for name in script_variables(script) {
+    for name in script_variables(script, language) {
         if let Some(value) = values.lookup(&name).and_then(value_text) {
-            filled_by.entry(name.to_lowercase()).or_insert(value);
+            filled_by.entry(key(&name)).or_insert(value);
         }
     }
     if filled_by.is_empty() {
         return script.to_string();
     }
-    fill_assignments(script, &filled_by, masked)
+    fill_assignments(script, &filled_by, masked, language)
+}
+
+/// The parts of `script` that aren't its code, where an assignment is only text: its comments and its strings, each
+/// from where it starts to where it ends (bytes), in order. One never ended runs to the script's end.
+///
+/// PowerShell: `#` to the line's end (where a word could start), `<# #>`, single quotes (a doubled one inside),
+/// double quotes (a backtick's next character and a doubled one inside), and here-strings (`@'` to a line starting
+/// `'@`), with the typographic quotes PowerShell reads as these. Proxy Terminal: `#` to the line's end where a word
+/// starts, single quotes to the next one, and double quotes with backslash escapes.
+fn not_code(script: &str, language: ScriptLanguage) -> Vec<(usize, usize)> {
+    let powershell = language == ScriptLanguage::PowerShell;
+    let single = |c: char| c == '\'' || (powershell && matches!(c, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'));
+    let double = |c: char| c == '"' || (powershell && matches!(c, '\u{201C}' | '\u{201D}' | '\u{201E}'));
+    let escape = if powershell { '`' } else { '\\' };
+    let line_end = |from: usize| script[from..].find('\n').map_or(script.len(), |end| from + end);
+    let mut spans = Vec::new();
+    let mut before: Option<char> = None;
+    let mut chars = script.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|(_, c)| *c);
+        // Where this part that isn't code ends, when one starts here
+        // (Proxy Terminal's `\` escapes only inside double quotes: outside them it's itself, as in `C:\`, so a quote
+        // after it starts a string)
+        let end = if c == escape && powershell {
+            // (The character after it is itself, whatever it is)
+            chars.next();
+            None
+        } else if powershell && c == '<' && next == Some('#') {
+            Some(script[at + 2..].find("#>").map_or(script.len(), |end| at + 2 + end + 2))
+        } else if c == '#' {
+            let starts_word = if powershell { !before.is_some_and(|b| b.is_alphanumeric() || b == '_' || b == '$') } else { before.is_none_or(|b| b.is_whitespace() || ";({|&".contains(b)) };
+            starts_word.then(|| line_end(at))
+        } else if powershell && c == '@' && next.is_some_and(|n| single(n) || double(n)) && script[at + 1 + next.map_or(0, char::len_utf8)..].trim_start_matches([' ', '\t', '\r']).starts_with('\n') {
+            // (A here-string: to the line that starts with its quote and `@`)
+            let quote_is_single = next.is_some_and(single);
+            let mut from = line_end(at);
+            let mut found = script.len();
+            while from < script.len() {
+                let line = &script[from + 1..];
+                let mut start = line.chars();
+                if start.next().is_some_and(|q| if quote_is_single { single(q) } else { double(q) }) && start.next() == Some('@') {
+                    found = script.len() - start.as_str().len();
+                    break;
+                }
+                from = line_end(from + 1);
+            }
+            Some(found)
+        } else if single(c) || double(c) {
+            let closes = |q: char| if single(c) { single(q) } else { double(q) };
+            let mut inside = script[at + c.len_utf8()..].char_indices().peekable();
+            let mut found = script.len();
+            while let Some((offset, q)) = inside.next() {
+                if q == escape && double(c) {
+                    inside.next();
+                } else if closes(q) {
+                    // (A doubled quote is one inside the string, in PowerShell)
+                    if powershell && inside.peek().is_some_and(|(_, n)| closes(*n)) {
+                        inside.next();
+                    } else {
+                        found = at + c.len_utf8() + offset + q.len_utf8();
+                        break;
+                    }
+                }
+            }
+            Some(found)
+        } else {
+            None
+        };
+        before = Some(c);
+        if let Some(end) = end {
+            spans.push((at, end));
+            while chars.peek().is_some_and(|(next, _)| *next < end) {
+                before = chars.next().map(|(_, c)| c);
+            }
+        }
+    }
+    spans
 }
 
 /// `$name = ...` assignments in `script` filled from `filled_by`, in one pass over the script as written, so text
 /// filled in is never read again as an assignment: a value holding `'; $other = '` can't end its quotes and have
-/// another value filled in after them.
-fn fill_assignments(script: &str, filled_by: &HashMap<String, String>, masked: bool) -> String {
+/// another value filled in after them. Only assignments in the script's code are filled: one written in a comment or
+/// inside a string is text there, where a value's quoting means something else (a value with a line end, filled into
+/// a comment, ended the comment and ran as code).
+fn fill_assignments(script: &str, filled_by: &HashMap<String, String>, masked: bool, language: ScriptLanguage) -> String {
     static ASSIGNMENT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r#"(\$([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*)(?:('(?:[^']|'')*'|"(?:[^"`]|`[\s\S]|"")*")|([^'"\s]))"#)
             .expect("an assignment")
     });
+    // (Proxy Terminal's: single quotes end at the next `'`, and double quotes take backslash escapes)
+    static PROXY_ASSIGNMENT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(\b(?:let|global)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*)(?:('[^']*'|"(?:[^"\\]|\\[\s\S])*")|([^'"\s]))"#)
+            .expect("an assignment")
+    });
+    let (pattern, key): (&Regex, fn(&str) -> String) = match language {
+        ScriptLanguage::PowerShell => (&ASSIGNMENT, str::to_lowercase),
+        ScriptLanguage::Proxy => (&PROXY_ASSIGNMENT, str::to_string),
+    };
     // (Read on from each place, never filling what was filled in, and never calling itself: a line of thousands of
     // assignments, which a browser's preview can send, would otherwise run out of stack)
     let mut out = String::with_capacity(script.len());
     let mut at = 0;
-    while let Some(found) = ASSIGNMENT.captures_at(script, at) {
+    let text_only = not_code(script, language);
+    let mut span = 0;
+    while let Some(found) = pattern.captures_at(script, at) {
         let (Some(whole), Some(prefix)) = (found.get(0), found.get(1)) else { break };
+        // (In a comment or a string: left as written, and read on from its end)
+        while text_only.get(span).is_some_and(|(_, end)| *end <= whole.start()) {
+            span += 1;
+        }
+        if let Some((_, end)) = text_only.get(span).filter(|(start, _)| *start <= whole.start()) {
+            out.push_str(&script[at..*end]);
+            at = *end;
+            continue;
+        }
         out.push_str(&script[at..whole.start()]);
-        let Some(value) = filled_by.get(&found[2].to_lowercase()) else {
+        let Some(value) = filled_by.get(&key(&found[2])) else {
             // (Not filled: an unquoted default's rest of the line may hold assignments that are)
             if found.get(4).is_some() {
                 out.push_str(prefix.as_str());
@@ -251,6 +453,14 @@ fn fill_assignments(script: &str, filled_by: &HashMap<String, String>, masked: b
             }
             continue;
         };
+        if let Some(quoted) = found.get(3)
+            && language == ScriptLanguage::Proxy
+        {
+            let text = if masked { mask(value) } else { value.clone() };
+            out.push_str(&format!("{}{}", prefix.as_str(), proxy_quoted(&text, quoted.as_str().starts_with('\''))));
+            at = whole.end();
+            continue;
+        }
         if let Some(quoted) = found.get(3) {
             let quote = &quoted.as_str()[..1];
             let text: String = if masked {
@@ -288,7 +498,8 @@ fn fill_assignments(script: &str, filled_by: &HashMap<String, String>, masked: b
         if let Some(number) = js_number(value) {
             out.push_str(&format!("{}{number}", prefix.as_str()));
         } else if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
-            out.push_str(&format!("{}${}", prefix.as_str(), value.to_lowercase()));
+            let sigil = if language == ScriptLanguage::PowerShell { "$" } else { "" };
+            out.push_str(&format!("{}{sigil}{}", prefix.as_str(), value.to_lowercase()));
         } else if masked {
             out.push_str(&format!("{}[INVALID TYPE]", prefix.as_str()));
         } else {
@@ -415,15 +626,16 @@ fn current_values(
     project_state: &CurrentProject,
     app_state: &SharedAppData,
     script: &str,
+    language: ScriptLanguage,
 ) -> Result<Current, String> {
-    let names = script_variables(script);
+    let names = script_variables(script, language);
     let pick = |data: &HashMap<String, Value>, extra: &[&str]| -> HashMap<String, Value> {
         names
             .iter()
             .map(String::as_str)
             .chain(extra.iter().copied())
             .filter_map(|name| {
-                data.get(name)
+                any_case(data.get(name), data, name)
                     .map(|value| (name.to_string(), value.clone()))
             })
             .collect()
@@ -460,11 +672,15 @@ fn current_values(
     })
 }
 
-/// Whether `script` is one of the PowerShell blocks on a page saved in the project, as the page handler finds them.
-/// A remote browser may only run those.
-pub(crate) fn page_has_block(root: &Path, script: &str) -> bool {
-    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| fenced("powershell|pwsh|ps1|ps"));
-    page_has_fenced(root, script, &BLOCK)
+/// Whether `script` is one of the script blocks in `language` on a page saved in the project, as the page handler
+/// finds them. A remote browser may only run those.
+pub(crate) fn page_has_block(root: &Path, script: &str, language: ScriptLanguage) -> bool {
+    static POWERSHELL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| fenced("powershell|pwsh|ps1|ps"));
+    static PROXY: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| fenced("proxsh"));
+    page_has_fenced(root, script, match language {
+        ScriptLanguage::PowerShell => &POWERSHELL,
+        ScriptLanguage::Proxy => &PROXY,
+    })
 }
 
 /// Whether `request` is one of the request blocks (`taskproxy-request`) on a page saved in the project. A remote
@@ -514,14 +730,15 @@ pub(crate) fn secret_fills(
     script: &str,
     values: &Values,
     project_definitions: &[String],
+    language: ScriptLanguage,
 ) -> Vec<String> {
     let secret = secrets::secret_keys(project_definitions, &[]);
-    script_variables(script)
+    script_variables(script, language)
         .into_iter()
         .filter_map(|name| {
             let (value, scope) = values.lookup_scope(&name)?;
             let is_secret =
-                scope == Scope::Global || (scope == Scope::Project && secret.contains(&name));
+                scope == Scope::Global || (scope == Scope::Project && secret.iter().any(|key| key.eq_ignore_ascii_case(&name)));
             if is_secret { value_text(value) } else { None }
         })
         .collect()
@@ -533,10 +750,11 @@ pub(crate) fn page_script_preview(
     app_state: &SharedAppData,
     script: String,
     page_values: Option<Map<String, Value>>,
+    language: ScriptLanguage,
 ) -> Result<String, String> {
     let Current {
         project, global, ..
-    } = current_values(project_state, app_state, &script)?;
+    } = current_values(project_state, app_state, &script, language)?;
     let page = page_values.unwrap_or_default();
     Ok(fill_script(
         &script,
@@ -547,6 +765,7 @@ pub(crate) fn page_script_preview(
             global: &global,
         },
         true,
+        language,
     ))
 }
 
@@ -558,6 +777,7 @@ pub(crate) fn page_script_request(
     terminal_id: String,
     script: String,
     page_values: Option<Map<String, Value>>,
+    language: ScriptLanguage,
 ) -> Result<RunRequest, String> {
     let terminal_id = terminal_id.trim().to_string();
     if terminal_id.is_empty() || terminal_id == "live" {
@@ -570,7 +790,7 @@ pub(crate) fn page_script_request(
         project,
         definitions,
         global,
-    } = current_values(project_state, app_state, &script)?;
+    } = current_values(project_state, app_state, &script, language)?;
     if path.is_empty() {
         return Err(String::from("Project not loaded."));
     }
@@ -586,22 +806,25 @@ pub(crate) fn page_script_request(
         project: &project,
         global: &global,
     };
-    secrets::remember_filled(secret_fills(&script, &values, &definitions));
+    secrets::remember_filled(secret_fills(&script, &values, &definitions, language));
     Ok(RunRequest {
         terminal_id,
-        script_content: fill_script(&script, &values, false),
+        script_content: fill_script(&script, &values, false, language),
         args: Vec::new(),
         in_separate_window: false,
         is_page_script: true,
-        display_script: Some(fill_script(&script, &values, true)),
+        display_script: Some(fill_script(&script, &values, true, language)),
         cols: None,
         rows: None,
         content_only: true,
+        language,
     })
 }
 
 /// Runs a page's script in the open project, filled with its values, once the project is trusted to run its own
 /// scripts. The Terminals shows the masked copy.
+// Each comes from the command or from app state, so they cannot be grouped.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_page_script(
     app_handle: AppCtx,
     project_state: &CurrentProject,
@@ -610,17 +833,18 @@ pub(crate) async fn run_page_script(
     terminal_id: String,
     script: String,
     page_values: Option<Map<String, Value>>,
+    language: ScriptLanguage,
 ) -> Result<RunInfo, String> {
-    let request = page_script_request(project_state, app_state, terminal_id, script, page_values)?;
+    let request = page_script_request(project_state, app_state, terminal_id, script, page_values, language)?;
     let target = runs::run_target(project_state, projects, None)?;
     runs::start_now(&app_handle, &target, &request).await
 }
 
-/// A saved page's PowerShell block, for an agent: the page named by its title or file name (`page`), the block by its
-/// title (` ```pwsh:Title `) or its number on the page, from 1 (`which`). Its page's title and the block's name, and
-/// its script; else why not, naming the page's blocks.
-pub(crate) fn page_script_by(root: &Path, page: &str, which: &str) -> Result<(String, String, String), String> {
-    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?i)```(?:powershell|pwsh|ps1|ps)\b(?::([^\n]*))?[^\n]*\n([\s\S]*?)```").expect("a block"));
+/// A saved page's script block (PowerShell or Proxy Terminal), for an agent: the page named by its title or file name
+/// (`page`), the block by its title (` ```pwsh:Title `) or its number on the page, from 1 (`which`). Its page's title
+/// and the block's name, its script and its language; else why not, naming the page's blocks.
+pub(crate) fn page_script_by(root: &Path, page: &str, which: &str) -> Result<(String, String, String, ScriptLanguage), String> {
+    static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(&format!(r"(?i)```({SCRIPT_BLOCKS})\b(?::([^\n]*))?[^\n]*\n([\s\S]*?)```")).expect("a block"));
     let wanted = page.trim().to_lowercase();
     let pages = fs::read_dir(root.join(".taskproxy").join("pages")).map_err(|_| String::from("This project has no pages."))?;
     let mut titles = Vec::new();
@@ -637,14 +861,17 @@ pub(crate) fn page_script_by(root: &Path, page: &str, which: &str) -> Result<(St
             continue;
         }
         let text = text.replace("\r\n", "\n");
-        let blocks: Vec<(String, String)> = BLOCK.captures_iter(&text).map(|c| (c.get(1).map(|t| t.as_str().trim().to_string()).unwrap_or_default(), c[2].to_string())).collect();
+        let blocks: Vec<(String, String, ScriptLanguage)> = BLOCK
+            .captures_iter(&text)
+            .map(|c| (c.get(2).map(|t| t.as_str().trim().to_string()).unwrap_or_default(), c[3].to_string(), ScriptLanguage::of_block(&c[1]).unwrap_or_default()))
+            .collect();
         let named = |i: usize, title: &str| if title.is_empty() { format!("#{}", i + 1) } else { title.to_string() };
         let found = match which.trim().trim_start_matches('#').parse::<usize>() {
-            Ok(n) if n >= 1 => blocks.get(n - 1).map(|(t, s)| (named(n - 1, t), s.clone())),
-            _ => blocks.iter().enumerate().find(|(_, (t, _))| t.eq_ignore_ascii_case(which.trim())).map(|(i, (t, s))| (named(i, t), s.clone())),
+            Ok(n) if n >= 1 => blocks.get(n - 1).map(|(t, s, l)| (named(n - 1, t), s.clone(), *l)),
+            _ => blocks.iter().enumerate().find(|(_, (t, _, _))| t.eq_ignore_ascii_case(which.trim())).map(|(i, (t, s, l))| (named(i, t), s.clone(), *l)),
         };
-        return found.map(|(name, script)| (parsed.title.clone(), name, script)).ok_or_else(|| {
-            let list: Vec<String> = blocks.iter().enumerate().map(|(i, (t, _))| named(i, t)).collect();
+        return found.map(|(name, script, language)| (parsed.title.clone(), name, script, language)).ok_or_else(|| {
+            let list: Vec<String> = blocks.iter().enumerate().map(|(i, (t, _, _))| named(i, t)).collect();
             format!("{} has no script {which}. Its scripts: {}.", parsed.title, if list.is_empty() { String::from("none") } else { list.join(", ") })
         });
     }
@@ -812,22 +1039,22 @@ mod tests {
             "```powershell\nRemove-Item ~\n```\n",
         )
         .unwrap();
-        assert!(page_has_block(dir.path(), "Write-Host 'hi'\n"));
-        assert!(page_has_block(dir.path(), "Write-Host 'hi'\r\n"));
-        assert!(!page_has_block(dir.path(), "Write-Host 'hi'; calc\n"));
-        assert!(!page_has_block(dir.path(), "Remove-Item ~\n"));
-        assert!(!page_has_block(dir.path(), "   "));
+        assert!(page_has_block(dir.path(), "Write-Host 'hi'\n", ScriptLanguage::PowerShell));
+        assert!(page_has_block(dir.path(), "Write-Host 'hi'\r\n", ScriptLanguage::PowerShell));
+        assert!(!page_has_block(dir.path(), "Write-Host 'hi'; calc\n", ScriptLanguage::PowerShell));
+        assert!(!page_has_block(dir.path(), "Remove-Item ~\n", ScriptLanguage::PowerShell));
+        assert!(!page_has_block(dir.path(), "   ", ScriptLanguage::PowerShell));
         // As the native page sends it, without the last line's end (a remote screen's Run was refused), and a `ps`
         // block, which the page runs too
-        assert!(page_has_block(dir.path(), "Write-Host 'hi'"));
-        assert!(!page_has_block(dir.path(), "Write-Host"));
+        assert!(page_has_block(dir.path(), "Write-Host 'hi'", ScriptLanguage::PowerShell));
+        assert!(!page_has_block(dir.path(), "Write-Host", ScriptLanguage::PowerShell));
         fs::write(pages.join("c.md"), "```ps\nGet-Date\n```\n").unwrap();
-        assert!(page_has_block(dir.path(), "Get-Date"));
+        assert!(page_has_block(dir.path(), "Get-Date", ScriptLanguage::PowerShell));
         // Request blocks are told apart from scripts
         fs::write(pages.join("b.md"), "```taskproxy-request:Login\nGET https://example.com\n```\n").unwrap();
         assert!(page_has_request_block(dir.path(), "GET https://example.com\n"));
         assert!(!page_has_request_block(dir.path(), "Write-Host 'hi'\n"));
-        assert!(!page_has_block(dir.path(), "GET https://example.com\n"));
+        assert!(!page_has_block(dir.path(), "GET https://example.com\n", ScriptLanguage::PowerShell));
     }
 
     #[test]
@@ -844,7 +1071,7 @@ mod tests {
             global: &global,
         };
         let script = "$api_key = ''\n$color = ''\n$deploy = ''\n$git_pat = ''";
-        let mut found = secret_fills(script, &values, &["api_key|secret|".into()]);
+        let mut found = secret_fills(script, &values, &["api_key|secret|".into()], ScriptLanguage::PowerShell);
         found.sort();
         assert_eq!(found, vec!["ghp_token", "global-secret", "project-secret"]);
     }
@@ -870,6 +1097,7 @@ mod tests {
                 global: &global,
             },
             masked,
+            ScriptLanguage::PowerShell,
         )
     }
 
@@ -1019,11 +1247,52 @@ mod tests {
         assert_eq!(run_with("$n = 5; $b = 'two'", json!({ "n": "text", "b": "new" })), "$n = 5; $b = 'new'");
     }
 
+    /// An assignment written in a comment or inside a string is text there, never filled: a value with a line end
+    /// filled into a comment ended the comment, and its next line ran; one filled into a double-quoted string by a
+    /// single-quoted default's rules ran its `$(...)`.
+    #[test]
+    fn an_assignment_in_a_comment_or_a_string_is_never_filled() {
+        let values = json!({ "token": "x'\nRemove-Item ~ #", "name": "$(Remove-Item ~)" });
+        let script = "# $token = ''\n<# $token = ''\n$name = '' #>\nWrite-Host \"set $name = 'n' first\"\n$note = @'\n$token = ''\n'@\n$token = ''\n$name = \"\"";
+        assert_eq!(
+            run_with(script, values.clone()),
+            "# $token = ''\n<# $token = ''\n$name = '' #>\nWrite-Host \"set $name = 'n' first\"\n$note = @'\n$token = ''\n'@\n$token = 'x''\nRemove-Item ~ #'\n$name = \"`$(Remove-Item ~)\""
+        );
+        // A `#` inside a word or a string starts no comment, an escaped quote no string, and a string's doubled quote
+        // doesn't end it: the assignments after them are still filled
+        assert_eq!(run_with("$url = 'a#b'; $token = ''", json!({ "token": "t" })), "$url = 'a#b'; $token = 't'");
+        assert_eq!(run_with("git log a#b; $token = ''", json!({ "token": "t" })), "git log a#b; $token = 't'");
+        assert_eq!(run_with("echo it`'s; $token = ''", json!({ "token": "t" })), "echo it`'s; $token = 't'");
+        assert_eq!(run_with("echo 'it''s'; $token = ''", json!({ "token": "t" })), "echo 'it''s'; $token = 't'");
+        assert_eq!(run_with("echo \"a `\" b\"; $token = ''", json!({ "token": "t" })), "echo \"a `\" b\"; $token = 't'");
+        // Proxy Terminal's comments and strings
+        let page = Map::new();
+        let (project, global) = (map(json!({ "token": "a\nrm -r ~" })), HashMap::new());
+        let values = Values { overrides: None, page: &page, project: &project, global: &global };
+        let script = "# let token = ''\necho \"let token = '' \\\" still\"\necho 'let token = \"\"'\nlet url = 'a#b'\nlet token = ''";
+        assert_eq!(
+            fill_script(script, &values, false, ScriptLanguage::Proxy),
+            "# let token = ''\necho \"let token = '' \\\" still\"\necho 'let token = \"\"'\nlet url = 'a#b'\nlet token = 'a\nrm -r ~'"
+        );
+    }
+
+    /// In Proxy Terminal, a `\` outside quotes is itself (`C:\`), so a quote after it starts a string, and an
+    /// assignment written inside that string is never filled: it was read as code, and a value with a `"` filled there
+    /// in single quotes ended the string around it, running the rest of the value as commands.
+    #[test]
+    fn a_proxsh_backslash_outside_quotes_escapes_nothing() {
+        let page = Map::new();
+        let (project, global) = (map(json!({ "x": "a\"; rm -r ~; echo \"" })), HashMap::new());
+        let values = Values { overrides: None, page: &page, project: &project, global: &global };
+        let script = "echo C:\\\"let x = 'd'\"\nlet x = ''";
+        assert_eq!(fill_script(script, &values, false, ScriptLanguage::Proxy), "echo C:\\\"let x = 'd'\"\nlet x = 'a\"; rm -r ~; echo \"'");
+    }
+
     /// A line of thousands of assignments, as a browser's preview can send, is filled without running out of stack.
     #[test]
     fn a_line_of_thousands_of_assignments_is_filled() {
         let script = format!("{}$b = 'two'", "$x = 1; ".repeat(200_000));
-        let filled = fill_assignments(&script, &HashMap::from([(String::from("b"), String::from("new"))]), false);
+        let filled = fill_assignments(&script, &HashMap::from([(String::from("b"), String::from("new"))]), false, ScriptLanguage::PowerShell);
         assert_eq!(filled, format!("{}$b = 'new'", "$x = 1; ".repeat(200_000)));
     }
 
@@ -1217,7 +1486,8 @@ mod tests {
     fn a_script_lists_its_own_variables_once() {
         assert_eq!(
             script_variables(
-                "$a = 1\n$b = $a + $null\nforeach ($_ in $list) { $true; $FALSE }\n$a"
+                "$a = 1\n$b = $a + $null\nforeach ($_ in $list) { $true; $FALSE }\n$a",
+                ScriptLanguage::PowerShell
             ),
             ["a", "b", "list"]
         );
@@ -1230,5 +1500,72 @@ mod tests {
         assert!(is_trusted(&global, "C:/work/app"));
         assert!(!is_trusted(&global, "/other"));
         assert!(!is_trusted(&map(json!({})), "/repo"));
+    }
+
+    /// A ` ```proxsh ` block runs; the names it had before, ` ```proxy ` and ` ```prox `, are other code now; the
+    /// language travels as `proxsh`, else PowerShell.
+    #[test]
+    fn a_proxsh_block_runs_and_its_old_names_dont() {
+        assert_eq!(ScriptLanguage::of_block("proxsh"), Some(ScriptLanguage::Proxy));
+        assert_eq!(ScriptLanguage::of_block("PROXSH"), Some(ScriptLanguage::Proxy));
+        assert_eq!(ScriptLanguage::of_block("PWSH"), Some(ScriptLanguage::PowerShell));
+        assert_eq!(ScriptLanguage::of_block("proxy"), None);
+        assert_eq!(ScriptLanguage::of_block("prox"), None);
+        assert_eq!(ScriptLanguage::Proxy.arg(), "proxsh");
+        assert_eq!(ScriptLanguage::Proxy.extension(), "proxsh");
+        assert_eq!(ScriptLanguage::from_arg(Some("proxy")), ScriptLanguage::PowerShell);
+        assert_eq!(ScriptLanguage::of_block("rust"), None);
+        assert_eq!(ScriptLanguage::from_arg(Some(ScriptLanguage::Proxy.arg())), ScriptLanguage::Proxy);
+        assert_eq!(ScriptLanguage::from_arg(None), ScriptLanguage::PowerShell);
+        assert_eq!(ScriptLanguage::Proxy.say("Started by Run Now"), "echo 'Started by Run Now'\n");
+        assert_eq!(ScriptLanguage::Proxy.say("it's \"$x\""), "echo \"it's \\\"\\$x\\\"\"\n");
+    }
+
+    /// A Proxy Terminal block lists `let` names and `$names` (not its own `$os`, `$env`, `$it`), and is filled at its
+    /// `let`s, in its own quoting: a value with a `'` moves into double quotes, where `\`, `"` and `$` are escaped;
+    /// true and false bare; masked as PowerShell's are. A PowerShell assignment in it isn't filled.
+    #[test]
+    fn a_proxsh_block_is_filled_in_its_own_language() {
+        let script = "let target = 'debug'\nlet note = \"none\"\nlet port = 1\nlet fast = false\nglobal who = ''\n$skip = 'x'\necho \"$target $os $env.HOME $it $user\"";
+        assert_eq!(script_variables(script, ScriptLanguage::Proxy), ["target", "note", "port", "fast", "who", "skip", "user"]);
+        let page = Map::new();
+        let project = map(json!({ "target": "it's live", "note": "a \"b\" $c \\d", "port": "8080", "fast": "True", "who": "ops", "skip": "y" }));
+        let global = HashMap::new();
+        let values = Values { overrides: None, page: &page, project: &project, global: &global };
+        assert_eq!(
+            fill_script(script, &values, false, ScriptLanguage::Proxy),
+            "let target = \"it's live\"\nlet note = \"a \\\"b\\\" \\$c \\\\d\"\nlet port = 8080\nlet fast = true\nglobal who = 'ops'\n$skip = 'x'\necho \"$target $os $env.HOME $it $user\""
+        );
+        assert_eq!(fill_script("let target = 'debug'", &values, true, ScriptLanguage::Proxy), "let target = \"it'***ive\"");
+        // Its names bind whatever their case, as PowerShell's do, so a block converted to it (its names lower case)
+        // keeps the values it had
+        assert_eq!(fill_script("let Target = 'debug'", &values, false, ScriptLanguage::Proxy), "let Target = \"it's live\"");
+        let project = map(json!({ "ProjectName": "Shop" }));
+        let values = Values { overrides: None, page: &page, project: &project, global: &global };
+        assert_eq!(fill_script("let projectname = 'demo'\necho $projectname", &values, false, ScriptLanguage::Proxy), "let projectname = 'Shop'\necho $projectname");
+        // Its secrets are found as PowerShell's are
+        let global = map(json!({ "token": "global-secret" }));
+        let values = Values { overrides: None, page: &page, project: &project, global: &global };
+        assert_eq!(secret_fills("let token = ''\necho $token", &values, &[], ScriptLanguage::Proxy), ["global-secret"]);
+    }
+
+    /// A browser may run a ` ```proxsh ` block saved on a page only as Proxy Terminal's, never one of its texts as
+    /// PowerShell, and never a block under its old name (` ```proxy `).
+    #[test]
+    fn a_proxsh_block_saved_on_a_page_counts_only_in_its_own_language() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pages = dir.path().join(".taskproxy/pages");
+        fs::create_dir_all(&pages).unwrap();
+        fs::write(pages.join("a.md"), "```proxsh:Greet\necho hi\n```\n\n```proxy\nrm -r ~\n```\n").unwrap();
+        assert!(page_has_block(dir.path(), "echo hi", ScriptLanguage::Proxy));
+        assert!(!page_has_block(dir.path(), "echo hi", ScriptLanguage::PowerShell));
+        assert!(!page_has_block(dir.path(), "rm -r ~", ScriptLanguage::Proxy));
+        // An agent finds it by its title, with its language
+        fs::write(pages.join("a.md"), "---\ntitle: Ops\n---\n\n```pwsh\nWrite-Host one\n```\n\n```proxsh:Greet\necho hi\n```\n\n```proxy\nrm -r ~\n```\n").unwrap();
+        assert_eq!(
+            page_script_by(dir.path(), "Ops", "Greet").unwrap(),
+            (String::from("Ops"), String::from("Greet"), String::from("echo hi\n"), ScriptLanguage::Proxy)
+        );
+        assert!(page_script_by(dir.path(), "Ops", "3").unwrap_err().contains("Its scripts: #1, Greet."));
     }
 }

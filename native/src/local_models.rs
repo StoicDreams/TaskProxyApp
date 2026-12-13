@@ -108,7 +108,8 @@ enum Incoming {
     Models(Result<Value, String>),
     Loaded(Result<Value, String>),
     Catalog(Result<Value, String>),
-    Pulls(Vec<Value>),
+    /// The pulls going, as asked for when `ends` pulls had ended.
+    Pulls(u64, Vec<Value>),
     Pull(Value),
     Changed,
     HasProvider(bool),
@@ -147,6 +148,13 @@ pub struct LocalModels {
     pub started: Option<String>,
     /// Open AI Settings was chosen, for Settings to show its AI tab.
     pub open_ai: bool,
+    /// How many pulls have ended here, and when each model's last did (by that count): the pulls going, asked for
+    /// before one ended, don't bring it back (2026-12-10: a pull done while they were asked for showed as going for
+    /// good).
+    ends: u64,
+    ended: HashMap<String, u64>,
+    /// How long a model stays loaded, as chosen until its save lands.
+    chosen: crate::settings::Chosen,
 }
 
 impl Drop for LocalModels {
@@ -194,6 +202,9 @@ impl LocalModels {
             notes: HashMap::new(),
             started: None,
             open_ai: false,
+            ends: 0,
+            ended: HashMap::new(),
+            chosen: crate::settings::Chosen::default(),
         }
     }
 
@@ -222,7 +233,8 @@ impl LocalModels {
         if self.catalog.is_none() {
             self.call("ollama_catalog", json!({}), |r| Some(Incoming::Catalog(r)));
         }
-        self.call("ollama_pulls", json!({}), |r| Some(Incoming::Pulls(r.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default())));
+        let ends = self.ends;
+        self.call("ollama_pulls", json!({}), move |r| Some(Incoming::Pulls(ends, r.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default())));
         self.call("ai_settings", json!({}), |r| r.ok().map(|v| Incoming::HasProvider(has_ollama(&v))));
     }
 
@@ -248,15 +260,21 @@ impl LocalModels {
             Incoming::Loaded(r) => self.loaded = Some(r),
             Incoming::Catalog(r) => self.catalog = Some(r),
             Incoming::HasProvider(has) => self.has_provider = Some(has),
-            Incoming::Pulls(list) => {
+            Incoming::Pulls(asked, list) => {
                 for pull in list {
-                    if let Some(model) = pull["model"].as_str() {
+                    if let Some(model) = pull["model"].as_str()
+                        && self.ended.get(model).is_none_or(|ended| *ended <= asked)
+                    {
                         self.pulls.insert(model.to_string(), pull.clone());
                     }
                 }
             }
             Incoming::Pull(progress) => {
                 let Some(model) = progress["model"].as_str().map(String::from) else { return };
+                if progress["error"].is_string() || progress["cancelled"] == true || progress["done"] == true {
+                    self.ends += 1;
+                    self.ended.insert(model.clone(), self.ends);
+                }
                 if let Some(error) = progress["error"].as_str() {
                     self.pulls.remove(&model);
                     self.notes.insert("pull", (format!("{model} wasn't pulled. {error}"), "danger"));
@@ -406,19 +424,22 @@ impl LocalModels {
     fn keep_alive_ui(&mut self, ui: &mut Ui, status: &Value) {
         crate::layout::section_header(ui, "Keep a Model Loaded", &[]);
         ui.wrapped_label("How long a model stays in memory after its last request. Longer answers sooner the next time; shorter frees the memory for other programs. Task Proxy's own requests always ask for this, and Ollama started from here uses it for every program's.");
-        let kept = taskproxy::shell_view::app_value(&self.app, KEEP_ALIVE_KEY);
+        let kept = self.chosen.or(KEEP_ALIVE_KEY, || taskproxy::shell_view::app_value(&self.app, KEEP_ALIVE_KEY));
         let kept = kept.as_str().or(status["keepAlive"].as_str()).unwrap_or(DEFAULT_KEEP_ALIVE).to_string();
         let mut at = KEEP_ALIVE.iter().position(|(v, _)| *v == kept).unwrap_or(1);
         let labels: Vec<&str> = KEEP_ALIVE.iter().map(|(_, l)| *l).collect();
         if crate::widgets::select(ui, "Keep a model loaded for", &mut at, &labels).changed() {
             let value = KEEP_ALIVE[at].0;
-            self.call("patch_app_data", json!({ "patch": { "set": { KEEP_ALIVE_KEY: value } }, "screen": "native-local-models" }), |r| r.err().map(|err| Incoming::Note("keep", format!("The choice couldn't be kept: {err}"), "danger")));
+            self.chosen.save_app(&self.app, &self.wake, "native-local-models", KEEP_ALIVE_KEY, json!(value));
             self.call("ollama_keep_alive", json!({ "value": value }), move |r| {
                 Some(match r {
                     Ok(_) => Incoming::Note("keep", String::from("Saved, and applied to the models loaded now."), "success"),
                     Err(err) => Incoming::Note("keep", err, "danger"),
                 })
             });
+        }
+        if let Some(err) = self.chosen.take_failed_for(KEEP_ALIVE_KEY) {
+            self.notes.insert("keep", (format!("The choice couldn't be kept: {err}"), "danger"));
         }
         self.note_ui(ui, "keep");
     }
@@ -889,6 +910,22 @@ mod tests {
         screen.borrow_mut().receive(Incoming::Pull(json!({ "model": "gemma3:4b", "error": "pull model manifest: file does not exist" })));
         harness.step();
         harness.get_label("gemma3:4b wasn't pulled. pull model manifest: file does not exist");
+    }
+
+    /// A pull that ended while the pulls going were asked for isn't brought back by their answer (2026-12-10: it
+    /// showed as going for good, its Cancel saying there was nothing to cancel).
+    #[test]
+    fn a_pull_ended_since_the_pulls_were_asked_for_stays_ended() {
+        let (app, _dir) = app();
+        let screen = screen(&app);
+        let mut s = screen.borrow_mut();
+        let asked = s.ends;
+        s.receive(Incoming::Pull(json!({ "model": "llama3.2:3b", "done": true })));
+        s.receive(Incoming::Pulls(asked, vec![json!({ "model": "llama3.2:3b", "phase": "Downloading", "completed": 1, "total": 2 })]));
+        assert!(!s.pulls.contains_key("llama3.2:3b"), "ended, as said after it was asked");
+        let asked = s.ends;
+        s.receive(Incoming::Pulls(asked, vec![json!({ "model": "llama3.2:3b", "phase": "Downloading" })]));
+        assert!(s.pulls.contains_key("llama3.2:3b"), "pulled again since, it's going");
     }
 
     /// The catalog says what this computer has and whether each model fits it, with Pull, or Pull Again once pulled.

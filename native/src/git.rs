@@ -20,6 +20,10 @@ mod tabs;
 mod maintenance;
 #[path = "git_tickets.rs"]
 mod tickets;
+#[path = "git_secrets.rs"]
+pub mod secrets;
+#[path = "git_release.rs"]
+pub mod release;
 
 /// How long typing in the message pauses before it's kept in the project's data, as the web one waits.
 const MESSAGE_DELAY: Duration = Duration::from_millis(500);
@@ -53,7 +57,9 @@ pub struct Stats {
 pub enum Tab {
     Commit,
     Review,
+    Secrets,
     Branches,
+    Release,
     Ignore,
     Auth,
     Queue,
@@ -66,7 +72,9 @@ impl Tab {
         match self {
             Tab::Commit => "tab-commit",
             Tab::Review => "tab-review",
+            Tab::Secrets => "tab-secrets",
             Tab::Branches => "tab-branches",
+            Tab::Release => "tab-release",
             Tab::Ignore => "tab-ignore",
             Tab::Auth => "tab-remote",
             Tab::Queue => "tab-queue",
@@ -78,7 +86,9 @@ impl Tab {
         [
             Tab::Commit,
             Tab::Review,
+            Tab::Secrets,
             Tab::Branches,
+            Tab::Release,
             Tab::Ignore,
             Tab::Auth,
             Tab::Queue,
@@ -97,7 +107,8 @@ pub enum Confirm {
     RevertFile(String),
     DeleteFile(String),
     Merge(String),
-    DeleteBranch(String),
+    /// A branch, and whether it's a remote's (deleted from the remote for everyone).
+    DeleteBranch(String, bool),
     /// The branch couldn't be deleted unmerged: the error, to delete it anyway.
     DeleteUnmerged(String, String),
     NewBranch(String),
@@ -107,22 +118,29 @@ pub enum Confirm {
 pub(super) enum Incoming {
     Repos(Result<Vec<String>, String>),
     RepoStatus(Value),
+    /// Each of these is for the ask numbered `load`: an answer to an older ask than the newest is let go, since it
+    /// can come after the newer one's (2026-12-10: the changes read before a commit, landing after those read after
+    /// it, showed the files committed as still changed).
     Changes {
         repo: String,
+        load: u64,
         result: Result<Vec<String>, String>,
         excluded: BTreeSet<String>,
     },
     Stats {
         repo: String,
+        load: u64,
         result: Result<Value, String>,
     },
     Remote {
         repo: String,
+        load: u64,
         result: Result<Value, String>,
     },
     Diff {
         repo: String,
         path: String,
+        load: u64,
         sides: Result<Sides, String>,
     },
     /// An action finished: its message, and what to load again.
@@ -162,8 +180,36 @@ pub enum Reload {
     Branches,
 }
 
-/// Two sides lined up, and the rows of them shown (None where rows are left out between).
-type LinedUp = (Vec<git_model::Pair>, Vec<Option<usize>>);
+/// Two sides lined up, the rows of them shown (None where rows are left out between), and what the diff's drawing
+/// needs of them all, worked out once with them rather than every frame (2026-12-10: every frame went through every
+/// row of a long file, making a text of each line's number, to size the gutter).
+struct LinedUp {
+    pairs: Vec<git_model::Pair>,
+    rows: Vec<Option<usize>>,
+    /// Whether any row has an old line, and any a new one (a file only added or only removed shows one side).
+    has_old: bool,
+    has_new: bool,
+    /// The most digits a line's number has.
+    digits: usize,
+}
+
+impl LinedUp {
+    fn new(pairs: Vec<git_model::Pair>, rows: Vec<Option<usize>>) -> LinedUp {
+        #[cfg(test)]
+        MEASURED.with(|n| n.set(n.get() + 1));
+        let has_old = pairs.iter().any(|p| p.old.is_some());
+        let has_new = pairs.iter().any(|p| p.new.is_some());
+        let most = pairs.iter().filter_map(|p| p.new.as_ref().or(p.old.as_ref())).map(|(n, _)| *n).max().unwrap_or(0);
+        let digits = most.checked_ilog10().map_or(1, |d| d as usize + 1);
+        LinedUp { pairs, rows, has_old, has_new, digits }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a diff's rows were measured for drawing on this thread.
+    static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub struct Git {
     /// The diff shows the whole file, not only the changes and the lines round them.
@@ -178,6 +224,10 @@ pub struct Git {
     pub repo: Option<String>,
     /// The Maintenance tab.
     maintenance: maintenance::Maintenance,
+    /// The Secrets tab: what the next commit would take that looks like a secret, and the branch's history.
+    pub secrets: secrets::Secrets,
+    /// The Release tab: a release's notes drafted from its commits.
+    pub release: release::Release,
     /// The tickets chosen for the next commit.
     pub tickets: tickets::Tickets,
     /// Each repo's changes, ahead and behind, and CI, for the repo picker.
@@ -202,6 +252,11 @@ pub struct Git {
     message_changed: Option<Instant>,
     /// How wide the Queue and Sync after commit switches drew last, to place them just left of Commit.
     switches_w: f32,
+    /// The newest ask for the changes, their line counts, the remote's state and the file's sides (`Incoming::Changes`).
+    changes_load: u64,
+    stats_load: u64,
+    remote_load: u64,
+    diff_load: u64,
     pub tab: Tab,
     /// The commit queue's jobs, as `commit_jobs` and `commit-jobs-changed` give them.
     pub jobs: Value,
@@ -557,6 +612,8 @@ impl Git {
             repos: None,
             repo: None,
             maintenance: maintenance::Maintenance::default(),
+            secrets: secrets::Secrets::default(),
+            release: release::Release::default(),
             tickets: tickets::Tickets::default(),
             repo_status: Value::Null,
             changes: Vec::new(),
@@ -572,6 +629,10 @@ impl Git {
             message: String::new(),
             message_changed: None,
             switches_w: 0.0,
+            changes_load: 0,
+            stats_load: 0,
+            remote_load: 0,
+            diff_load: 0,
             tab: Tab::Commit,
             jobs: Value::Null,
             started: None,
@@ -749,9 +810,12 @@ impl Git {
         };
         self.stats = None;
         let (r, ex) = (repo.clone(), excluded);
+        self.changes_load += 1;
+        let load = self.changes_load;
         self.call("get_git_changes", json!({ "path": repo }), move |result| {
             Incoming::Changes {
                 repo: r,
+                load,
                 result: result.map(|list| {
                     list.as_array()
                         .into_iter()
@@ -763,10 +827,12 @@ impl Git {
             }
         });
         let r = repo.clone();
+        self.stats_load += 1;
+        let load = self.stats_load;
         self.call(
             "get_git_change_stats",
             json!({ "repo": repo }),
-            move |result| Incoming::Stats { repo: r, result },
+            move |result| Incoming::Stats { repo: r, load, result },
         );
         self.load_remote();
         // At most once a minute, the remote is fetched quietly, and its state read again after
@@ -789,10 +855,12 @@ impl Git {
             return;
         };
         let r = repo.clone();
+        self.remote_load += 1;
+        let load = self.remote_load;
         self.call(
             "get_git_remote_status",
             json!({ "repo": repo }),
-            move |result| Incoming::Remote { repo: r, result },
+            move |result| Incoming::Remote { repo: r, load, result },
         );
         self.call("get_git_repo_status", json!({}), |result| {
             Incoming::RepoStatus(result.unwrap_or(Value::Null))
@@ -837,10 +905,11 @@ impl Git {
             }
             Incoming::Changes {
                 repo,
+                load,
                 result,
                 excluded,
             } => {
-                if Some(&repo) != self.repo.as_ref() {
+                if Some(&repo) != self.repo.as_ref() || load != self.changes_load {
                     return;
                 }
                 match result {
@@ -880,8 +949,8 @@ impl Git {
                     Err(err) => self.note = Some((err, Variant::Error)),
                 }
             }
-            Incoming::Stats { repo, result } => {
-                if Some(&repo) != self.repo.as_ref() {
+            Incoming::Stats { repo, load, result } => {
+                if Some(&repo) != self.repo.as_ref() || load != self.stats_load {
                     return;
                 }
                 self.stats = Some(result.map(|list| {
@@ -903,13 +972,13 @@ impl Git {
                         .collect()
                 }));
             }
-            Incoming::Remote { repo, result } => {
-                if Some(&repo) == self.repo.as_ref() {
+            Incoming::Remote { repo, load, result } => {
+                if Some(&repo) == self.repo.as_ref() && load == self.remote_load {
                     self.remote = Some(result);
                 }
             }
-            Incoming::Diff { repo, path, sides } => {
-                if Some(&repo) == self.repo.as_ref() && Some(&path) == self.selected.as_ref() {
+            Incoming::Diff { repo, path, load, sides } => {
+                if Some(&repo) == self.repo.as_ref() && Some(&path) == self.selected.as_ref() && load == self.diff_load {
                     self.diff = None;
                     self.previewed = None;
                     self.sides = Some(sides);
@@ -1083,6 +1152,14 @@ impl Git {
                 outcome["text"].as_str().unwrap_or_default().to_string(),
                 variant,
             ));
+            // Stopped for secrets: the Secrets tab shows them, to deal with each
+            if let Some(findings) = job["findings"].as_array().filter(|f| !f.is_empty())
+                && job["repo"].as_str() == self.repo.as_deref()
+            {
+                self.secrets.stopped(job["repo"].as_str().unwrap_or_default(), findings.clone());
+                self.tab = Tab::Secrets;
+                self.set_data(json!({ "_gitTab": self.tab.id() }));
+            }
             if job["committed"].as_bool().unwrap_or(false) {
                 // The message sent is cleared, unless it was changed since
                 let repo = job["repo"].as_str().unwrap_or_default();
@@ -1097,6 +1174,11 @@ impl Git {
                 self.load_changes(self.excluded());
             }
         }
+    }
+
+    /// The files the next commit takes, as the list shows them (a folder's files are the commit's to find).
+    pub fn included(&self) -> Vec<String> {
+        self.changes.iter().filter(|c| c.include == Inclusion::Include).map(|c| c.path.clone()).collect()
     }
 
     /// The files shown left out of this commit.
@@ -1149,6 +1231,8 @@ impl Git {
         self.diff = None;
         self.previewed = None;
         self.sides = None;
+        self.diff_load += 1;
+        let load = self.diff_load;
         // (A file shown again, as after a refresh, keeps its notes while they're read again)
         if !same {
             self.notes.clear();
@@ -1214,7 +1298,7 @@ impl Git {
                 )),
             };
             if let Ok(mut inbox) = inbox.lock() {
-                inbox.push(Incoming::Diff { repo, path, sides });
+                inbox.push(Incoming::Diff { repo, path, load, sides });
             }
             wake();
         });
@@ -1457,6 +1541,13 @@ impl Git {
             self.set_data(json!({ "_gitTab": self.tab.id() }));
             self.tab_opened();
         }
+        // (Under the tabs, the rest of the page: the shell scrolls the page to it in a short window, so the header, the
+        // status and the cards above never leave it no room)
+        crate::layout::fill_rest(ui, crate::layout::PAGE_FILL_LEAST, |ui| self.tab_area_ui(ui));
+    }
+
+    /// The tab chosen, in the room under the tabs.
+    fn tab_area_ui(&mut self, ui: &mut Ui) {
         if self.tab == Tab::Commit {
             self.commit_ui(ui);
             return;
@@ -1479,6 +1570,23 @@ impl Git {
                     if std::mem::take(&mut self.maintenance.rewritten) {
                         self.refresh();
                     }
+                }
+                Tab::Secrets => {
+                    let repo = self.repo.clone().unwrap_or_default();
+                    let (app, wake) = (self.app.clone(), self.wake.clone());
+                    let files = self.included();
+                    self.secrets.ui(child, &app, &wake, &repo, &files);
+                    for file in std::mem::take(&mut self.secrets.leave_out) {
+                        self.set_include(&file, Inclusion::Ignore);
+                    }
+                    if std::mem::take(&mut self.secrets.changed) {
+                        self.load_changes(self.excluded());
+                    }
+                }
+                Tab::Release => {
+                    let repo = self.repo.clone().unwrap_or_default();
+                    let (app, wake) = (self.app.clone(), self.wake.clone());
+                    self.release.ui(child, &app, &wake, &repo);
                 }
                 tab => self.tab_ui(child, tab),
             };
@@ -1532,6 +1640,11 @@ impl Git {
             Tab::Ignore => String::from("Ignore"),
             Tab::Auth => String::from("Auth"),
             Tab::Maintenance => String::from("Maintenance"),
+            Tab::Release => String::from("Release"),
+            Tab::Secrets => match self.secrets.count(self.repo.as_deref().unwrap_or_default()) {
+                0 => String::from("Secrets"),
+                n => format!("Secrets ({n})"),
+            },
             Tab::Queue => match self.jobs["active"].as_array().map_or(0, Vec::len) {
                 0 => String::from("Queue"),
                 n => format!("Queue ({n})"),
@@ -1822,26 +1935,26 @@ impl Git {
         let (question, warning, action) = match &what {
             Confirm::RevertAll => (
                 String::from("Discard all uncommitted changes in this repository?"),
-                "This can't be undone. Every changed tracked file and every new file is reverted or deleted. Files you always leave out of commits, and other repositories inside this one, are kept.",
+                String::from("This can't be undone. Every changed tracked file and every new file is reverted or deleted. Files you always leave out of commits, and other repositories inside this one, are kept."),
                 "Revert All",
             ),
             Confirm::ForcePull => (
                 String::from("Pull and overwrite all local changes?"),
-                "This can't be undone.",
+                force_pull_warning(self.remote.as_ref().and_then(|r| r.as_ref().ok())),
                 "Overwrite",
             ),
             Confirm::RevertFile(file) => (
                 format!("Discard all uncommitted changes in {file}?"),
-                "This can't be undone.",
+                String::from("This can't be undone."),
                 "Revert",
             ),
             Confirm::DeleteFile(file) => (
                 format!("Permanently delete {file}?"),
-                "This can't be undone.",
+                String::from("This can't be undone."),
                 "Delete",
             ),
             other => match self.confirm_text(other) {
-                Some(text) => text,
+                Some((question, warning, action)) => (question, warning.to_string(), action),
                 None => return,
             },
         };
@@ -1853,7 +1966,7 @@ impl Git {
             Confirm::RevertFile(_) => ("Revert File?", "danger"),
             Confirm::DeleteFile(_) => ("Delete File?", "danger"),
             Confirm::Merge(_) => ("Merge Branch?", "warning"),
-            Confirm::DeleteBranch(_) => ("Delete Branch?", "danger"),
+            Confirm::DeleteBranch(..) => ("Delete Branch?", "danger"),
             Confirm::DeleteUnmerged(..) => ("Delete Unmerged Branch?", "danger"),
             Confirm::NewBranch(_) => ("New Branch", "primary"),
             Confirm::DeleteToken => ("Delete Token?", "danger"),
@@ -1866,7 +1979,7 @@ impl Git {
         let answer = crate::layout::DialogForm::new(title, &[crate::widgets::Action::new(action, theme).enabled(ready)]).width(520.0).hint(hint).show(ui, &mut open, |ui| {
             ui.wrapped_label(&question);
             if !warning.is_empty() {
-                crate::widgets::alert(ui, warning, "danger", false);
+                crate::widgets::alert(ui, &warning, "danger", false);
             }
             if naming {
                 crate::widgets::text_field_above(ui, "Branch name", &mut self.branch_name, "feature/my-change", false);
@@ -2254,17 +2367,17 @@ impl Git {
             let Some(Ok(sides)) = &self.sides else { return };
             let pairs = git_model::aligned(sides);
             let rows = git_model::shown_rows(&pairs, full_file, 3);
-            self.diff = Some((full_file, std::rc::Rc::new((pairs, rows))));
+            self.diff = Some((full_file, std::rc::Rc::new(LinedUp::new(pairs, rows))));
         }
         let Some((_, diff)) = self.diff.clone() else { return };
         let found = self.found.as_mut().filter(|f| self.selected.as_deref() == Some(f.path.as_str()));
-        diff_ui(ui, &diff.0, &diff.1, found);
+        diff_ui(ui, &diff, found);
     }
 
     /// Opens search's result in a changed file: the line (from 0, in the file now) its diff is scrolled to, and what
     /// it `found` marked there. Call after `select`.
     pub fn show_found(&mut self, path: &str, line: usize, found: fabric_ui::widgets::Found) {
-        self.found = Some(DiffFound { path: path.to_string(), line, found, revealed: false, marked: 0 });
+        self.found = Some(DiffFound { path: path.to_string(), line, found, revealed: false, revealed_in: None, marked: 0 });
     }
 
     /// Previews a changed file that isn't text, at `full` in the project: an image read and drawn, sound or video played
@@ -2481,8 +2594,25 @@ pub struct DiffFound {
     pub found: fabric_ui::widgets::Found,
     /// Its row was scrolled to.
     revealed: bool,
+    /// Where the diff was when its row was scrolled to: moved or resized since (what's above it loaded after), the row
+    /// is scrolled to again, until the person scrolls, clicks or types (2026-12-13: the line was left just past the pane's
+    /// bottom).
+    revealed_in: Option<Rect>,
     /// How many places on its line were marked when last drawn, for tests.
     pub marked: usize,
+}
+
+/// What Force Pull loses, said before it's done: it moves the branch to its remote's, so besides every uncommitted
+/// change, the commits not pushed (`remote`'s `ahead`) are dropped from it (2026-12-10: it said only that it couldn't be
+/// undone, and nothing of the commits).
+fn force_pull_warning(remote: Option<&Value>) -> String {
+    let commits = match remote.and_then(|r| r["ahead"].as_u64()) {
+        Some(0) => String::from("The branch has no commits that aren't pushed, so none is lost."),
+        Some(1) => String::from("The branch's 1 commit not pushed is dropped from it too, found again only through Git's reflog, and only for a while."),
+        Some(n) => format!("The branch's {n} commits not pushed are dropped from it too, found again only through Git's reflog, and only for a while."),
+        None => String::from("Any commits not pushed are dropped from the branch too, found again only through Git's reflog, and only for a while."),
+    };
+    format!("This can't be undone. Every uncommitted change to a tracked file is discarded, and the branch is moved to the remote's. {commits} Files git doesn't track are kept, unless the remote has a file of the same name.")
 }
 
 /// The sync buttons' labels.
@@ -2503,11 +2633,11 @@ fn gap(ui: &mut Ui) {
     ui.add_space((PAD - spacing).max(0.0));
 }
 
-fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>], mut found: Option<&mut DiffFound>) {
+fn diff_ui(ui: &mut Ui, lined: &LinedUp, mut found: Option<&mut DiffFound>) {
+    let (pairs, rows) = (&lined.pairs, &lined.rows);
     let theme = ui.theme().clone();
     // A search result's line: its row scrolled to once, the text found marked on it (the file as it is now)
     let found_number = found.as_ref().map(|f| f.line + 1);
-    let reveal = found.as_ref().filter(|f| !f.revealed).and_then(|_| rows.iter().position(|r| r.is_some_and(|at| pairs[at].new.as_ref().is_some_and(|(n, _)| Some(*n) == found_number))));
     let marking = found.as_ref().map(|f| f.found.clone());
     let mut marked = 0;
     // (The web compare's colours, which suit every theme)
@@ -2516,9 +2646,7 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>], mut f
     let removed_num = fabric_ui::Color::rgb(1.0, 0x7b as f32 / 255.0, 0x72 as f32 / 255.0);
     let added_num = fabric_ui::Color::rgb(0x7e as f32 / 255.0, 0xe7 as f32 / 255.0, 0x87 as f32 / 255.0);
     let muted = fabric_ui::Color::rgb(0x85 as f32 / 255.0, 0x85 as f32 / 255.0, 0x85 as f32 / 255.0);
-    let has_old = pairs.iter().any(|p| p.old.is_some());
-    let has_new = pairs.iter().any(|p| p.new.is_some());
-    let digits = pairs.iter().filter_map(|p| p.new.as_ref().or(p.old.as_ref())).map(|(n, _)| n.to_string().len()).max().unwrap_or(1);
+    let (has_old, has_new, digits) = (lined.has_old, lined.has_new, lined.digits);
     let code = theme.code_font;
     let char_w = ui.ctx().fonts.layout("0", code, theme.text_size * 0.85, None).size.x.max(1.0);
     let gutter = (char_w * digits as f32).max(45.0) + 16.0;
@@ -2529,6 +2657,12 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>], mut f
     let full = ui.max_rect();
     let full = Rect::from_min_max(vec2(full.min.x, ui.cursor().y.max(full.min.y)), full.max);
     ui.paint_rect(full, shade, 0.0);
+    let input = ui.ctx().input();
+    let left_alone = input.wheel == vec2(0.0, 0.0) && !input.primary.pressed && input.events.is_empty();
+    if let Some(f) = found.as_mut().filter(|f| f.revealed && !left_alone) {
+        f.revealed_in = None;
+    }
+    let reveal = found.as_ref().filter(|f| !f.revealed || f.revealed_in.is_some_and(|was| was != full)).and_then(|_| rows.iter().position(|r| r.is_some_and(|at| pairs[at].new.as_ref().is_some_and(|(n, _)| Some(*n) == found_number))));
     let mut selection = fabric_ui::widgets::Selection::default();
     // (Each side's lines selected apart from the other's, down the rows)
     let regions = [ui.make_id("diff-side-old"), ui.make_id("diff-side-new")];
@@ -2612,7 +2746,10 @@ fn diff_ui(ui: &mut Ui, pairs: &[git_model::Pair], rows: &[Option<usize>], mut f
         },
     );
     if let Some(f) = found.as_mut() {
-        f.revealed |= reveal.is_some();
+        if reveal.is_some() {
+            f.revealed = true;
+            f.revealed_in = Some(full);
+        }
         f.marked = marked;
     }
 }
@@ -2825,6 +2962,71 @@ mod tests {
         assert_eq!(git.borrow().media.video_state(&clip), None, "the first stopped when another file showed");
     }
 
+    /// An answer to an older read of the changes, the line counts, the remote's state or a file's sides, coming after
+    /// the newer one's, is let go (2026-12-10: the changes read before a commit, landing after those read after it,
+    /// showed the files committed as still changed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_answer_never_lands_over_a_newer_one() {
+        let (app, _dir) = project().await;
+        let mut git = Git::new(app, Arc::new(|| {}));
+        git.repo = Some(String::new());
+        (git.changes_load, git.stats_load, git.remote_load) = (2, 2, 2);
+        let changes = |load, line: &str| Incoming::Changes { repo: String::new(), load, result: Ok(vec![line.to_string()]), excluded: BTreeSet::new() };
+        git.receive(changes(2, " M new.rs"));
+        git.receive(changes(1, " M old.rs"));
+        assert_eq!(git.changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["new.rs"]);
+        git.receive(Incoming::Stats { repo: String::new(), load: 2, result: Ok(json!([{ "path": "new.rs", "additions": 2 }])) });
+        git.receive(Incoming::Stats { repo: String::new(), load: 1, result: Ok(json!([{ "path": "old.rs", "additions": 9 }])) });
+        assert!(git.stats.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.contains_key("new.rs"))), "{:?}", git.stats);
+        git.receive(Incoming::Remote { repo: String::new(), load: 2, result: Ok(json!({ "ahead": 0 })) });
+        git.receive(Incoming::Remote { repo: String::new(), load: 1, result: Ok(json!({ "ahead": 3 })) });
+        assert_eq!(git.remote.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["ahead"].clone()), Some(json!(0)));
+        // (Choosing new.rs asked for its sides: an answer to an ask before that is let go)
+        let load = git.diff_load;
+        let diff = |load, said: &str| Incoming::Diff { repo: String::new(), path: String::from("new.rs"), load, sides: Err(said.to_string()) };
+        git.receive(diff(load - 1, "older"));
+        assert_eq!(git.sides, None);
+        git.receive(diff(load, "newer"));
+        assert_eq!(git.sides, Some(Err(String::from("newer"))));
+    }
+
+    /// Force Pull asks first, saying the commits not pushed are dropped as well as the uncommitted changes
+    /// (2026-12-10: it said only that it couldn't be undone).
+    #[test]
+    fn force_pull_says_the_commits_not_pushed_are_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let git = Rc::new(RefCell::new(Git::new(app, Arc::new(|| {}))));
+        git.borrow_mut().remote = Some(Ok(json!({ "hasUpstream": true, "ahead": 2, "behind": 1 })));
+        git.borrow_mut().confirm = Some(Confirm::ForcePull);
+        let drawn = git.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().confirm_ui(ui));
+        harness.set_size(vec2(1000.0, 800.0));
+        harness.pass_time(1.0).steps(2);
+        harness.get(Role::Dialog, "Force Pull?");
+        let dump = harness.tree().dump();
+        assert!(dump.contains("The branch's 2 commits not pushed are dropped from it too"), "{dump}");
+        assert!(dump.contains("Every uncommitted change to a tracked file is discarded"), "{dump}");
+    }
+
+    /// Choosing another repo chooses its own Run Before Commit at once: until the project's scripts were listed, a
+    /// commit there ran the last repo's (2026-12-10).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_repo_chosen_runs_its_own_script_before_commit() {
+        let (app, _dir) = project().await;
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        let args = Args::new(json!({ "id": id, "patch": { "set": { "_gitBeforeCommit": { "scripts": { "": "checks.ps1" }, "values": {} } } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_project_data", args).await.unwrap();
+        let mut git = Git::new(app.clone(), Arc::new(|| {}));
+        git.tabs.script = Some((String::from("libs/build.ps1"), Some(Vec::new())));
+        git.repo = Some(String::new());
+        git.tabs_repo_chosen();
+        assert_eq!(git.tabs.script.as_ref().map(|(path, _)| path.as_str()), Some("checks.ps1"));
+        // (Its parameters still being read: a commit now waits for them, rather than running without it)
+        git.message = String::from("Change");
+        assert_eq!(git.before_commit_script(), None);
+    }
+
     /// A changed file's Preview is made from its sides once, and again only when they're read again (each frame joined
     /// all its lines into one text).
     #[test]
@@ -2847,7 +3049,7 @@ mod tests {
         harness.steps(5);
         assert_eq!(PREVIEW_TEXT_MADE.with(|n| n.get()) - before, 1, "made once for five frames");
         assert!(harness.query(Role::Heading, "Storefront").is_some(), "{}", harness.tree().dump());
-        git.borrow_mut().receive(Incoming::Diff { repo: String::new(), path: String::from("README.md"), sides: Ok(sides("# Checkout")) });
+        git.borrow_mut().receive(Incoming::Diff { repo: String::new(), path: String::from("README.md"), load: 0, sides: Ok(sides("# Checkout")) });
         harness.steps(3);
         assert_eq!(PREVIEW_TEXT_MADE.with(|n| n.get()) - before, 2, "made again for the sides read again");
         assert!(harness.query(Role::Heading, "Checkout").is_some(), "{}", harness.tree().dump());
@@ -2896,10 +3098,13 @@ mod tests {
         until(&git, &mut harness, |g| g.selected.is_some() && matches!(g.sides, Some(Ok(_)))).await;
         harness.step();
         let lined = crate::git_model::ALIGNED.with(|n| n.get());
+        let measured = MEASURED.with(|n| n.get());
         for _ in 0..5 {
             harness.step();
         }
         assert_eq!(crate::git_model::ALIGNED.with(|n| n.get()), lined, "not lined up again while nothing changed");
+        // (Nor its rows gone through again to size the line numbers' gutter: 2026-12-10, each frame did)
+        assert_eq!(MEASURED.with(|n| n.get()), measured, "not measured again while nothing changed");
         harness.click(fabric_ui::Role::CheckBox, "Show Full File").step();
         harness.step();
         assert!(git.borrow().full_file);
@@ -2938,6 +3143,14 @@ mod tests {
         assert_eq!(git.borrow().found.as_ref().map(|f| f.marked), Some(1), "the text found marked on its line");
         let line = harness.get(fabric_ui::Role::Label, "Added: the Rollout is here").rect;
         assert!(line.min.y >= 0.0 && line.max.y <= 800.0, "scrolled to its line: {line:?}");
+        // What's above the diff loading after, or a smaller window, leaves it in sight
+        harness.set_size(vec2(1200.0, 700.0)).steps(5);
+        let line = harness.get(fabric_ui::Role::Label, "Added: the Rollout is here").rect;
+        assert!(line.max.y <= 700.0, "still in sight: {line:?}");
+        // Scrolled away from by hand, it's left
+        harness.scroll_at(line.center(), vec2(0.0, 1.0e6)).steps(3);
+        harness.set_size(vec2(1200.0, 640.0)).steps(5);
+        assert!(harness.query(fabric_ui::Role::Label, "Added: the Rollout is here").is_none(), "not scrolled back to");
     }
 
     /// Plugins' cards about the branch show under the status, as the web one's; an answer to an older load is left.
@@ -3017,6 +3230,7 @@ mod tests {
         })
         .await
         .expect("the services answered");
+        crate::ui::settled(harness).await;
     }
 
     /// Steps until the screen has read all it reads on opening (the repos, the changes, their line counts, the
@@ -3037,6 +3251,7 @@ mod tests {
             harness.step();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        crate::ui::settled(harness).await;
     }
 
     /// Trusting the project to commit keeps a project trusted meanwhile (2026-12-09: the whole trusted list as the

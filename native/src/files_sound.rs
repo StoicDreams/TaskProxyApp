@@ -26,6 +26,21 @@ pub enum Sound {
     Failed(String),
 }
 
+/// Plays `samples` on `player` from where its slider was moved to while it was stopped or had ended (a player's
+/// position moves when sought then, and `play` starts from the start: 2026-12-10, Play went back to the start), else
+/// from their start.
+pub fn play_from_position(player: &fabric_media::fabric_audio::Player, samples: Arc<Vec<f32>>, channels: u16) {
+    let frames = (samples.len() / usize::from(channels.max(1))) as u64;
+    let from = match player.state() {
+        State::Stopped | State::Ended => player.position(),
+        _ => 0,
+    };
+    player.play(samples);
+    if from > 0 && from < frames {
+        player.seek(from);
+    }
+}
+
 /// `seconds` as minutes and seconds, as a player shows them.
 pub fn clock(seconds: f64) -> String {
     let whole = seconds.max(0.0) as u64;
@@ -35,6 +50,8 @@ pub fn clock(seconds: f64) -> String {
 impl Media {
     /// Reads and decodes a sound file for playing.
     fn read_sound(&self, path: &str) {
+        #[cfg(test)]
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (app, inbox, wake, path) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), path.to_string());
         taskproxy::app::spawn_blocking(move || {
             let result = taskproxy::shell_view::project_file_bytes(&app, &path, MOST_SOUND_BYTES).and_then(|bytes| super::preview::unpanicked(|| crate::media_codecs::decode_audio(&bytes)));
@@ -103,7 +120,7 @@ impl Media {
                             };
                         }
                         if let Some(player) = &self.player {
-                            player.play(samples.clone());
+                            play_from_position(player, samples.clone(), format.channels);
                         }
                     }
                 }
@@ -185,6 +202,57 @@ mod tests {
             assert!(h.step().repaint_after.is_some_and(|s| s <= 0.25), "the next frame asked for");
         }
         drop(let_go);
+    }
+
+    /// Play after the slider was moved on a stopped player plays from there, not from the start (2026-12-10: a stopped
+    /// player's position moved with the slider, then Play went back to the start).
+    #[test]
+    fn play_after_moving_a_stopped_players_slider_plays_from_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let media = std::rc::Rc::new(std::cell::RefCell::new(Media::new(app, Arc::new(|| {}))));
+        let format = Format { sample_rate: 8000, channels: 1 };
+        media.borrow_mut().sound = Some((String::from("tone.wav"), Sound::Ready { format, samples: Arc::new(vec![0.1; 16_000]) }));
+        // (An output that holds what it's given, so the player plays on until the test has looked)
+        struct Held(Format, std::sync::mpsc::Receiver<()>);
+        impl fabric_media::fabric_audio::Sink for Held {
+            fn format(&self) -> Format {
+                self.0
+            }
+            fn write(&mut self, _samples: &[f32]) -> Result<(), fabric_media::fabric_audio::AudioError> {
+                let _ = self.1.recv();
+                Ok(())
+            }
+        }
+        let (let_go, held) = std::sync::mpsc::channel();
+        let player = fabric_media::fabric_audio::Player::new(Held(format, held));
+        // The slider moved while stopped
+        player.seek(12_000);
+        media.borrow_mut().player = Some(player);
+        let drawn = media.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, "tone.wav");
+        });
+        h.set_size(fabric_ui::vec2(800.0, 600.0)).step();
+        h.click(fabric_ui::Role::Button, "Play").step();
+        let at = media.borrow().player.as_ref().unwrap().position();
+        assert!(at >= 12_000, "played from {at}");
+        drop(let_go);
+    }
+
+    /// Reads on their way when the player stops (another project opened, its tab closed) never land: a file shown
+    /// next of the same path is read again (2026-12-10: another project's read of the same path could land).
+    #[test]
+    fn a_read_on_its_way_when_stopped_never_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut media = Media::new(app, Arc::new(|| {}));
+        let before = media.inbox.clone();
+        media.stop();
+        before.lock().unwrap().push(Read::Sound { path: String::from("a.wav"), result: Err(String::from("another project's")) });
+        media.sound = Some((String::from("a.wav"), Sound::Reading));
+        media.take_reads();
+        assert!(matches!(media.sound, Some((_, Sound::Reading))));
     }
 
     #[test]

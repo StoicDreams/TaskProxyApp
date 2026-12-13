@@ -54,9 +54,11 @@ impl Layout {
                         vertical = true;
                     } else if option == "single" {
                         single = true;
-                    } else if let Some(n) = option.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
+                    // (Numbers only: `NaN%` read as a share no clamp keeps in range, and the split was laid out at
+                    // NaN, 2026-12-10)
+                    } else if let Some(n) = option.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()).filter(|n| !n.is_nan()) {
                         share = Some((n / 100.0).clamp(0.1, 0.9));
-                    } else if let Some(n) = option.strip_suffix("px").and_then(|n| n.trim().parse::<f32>().ok()) {
+                    } else if let Some(n) = option.strip_suffix("px").and_then(|n| n.trim().parse::<f32>().ok()).filter(|n| !n.is_nan()) {
                         height = Some(n.clamp(80.0, 4000.0));
                     }
                 }
@@ -181,7 +183,7 @@ fn split_ui(ui: &mut Ui, vertical: bool, share: Option<f32>, height: Option<f32>
 }
 
 /// Columns: as many side by side as fit (at most `count`), each at least `MIN_COLUMN` wide, the rest in rows below.
-fn columns_ui(ui: &mut Ui, count: usize, panes: usize, draw: &mut dyn FnMut(&mut Ui, usize)) {
+pub(crate) fn columns_ui(ui: &mut Ui, count: usize, panes: usize, draw: &mut dyn FnMut(&mut Ui, usize)) {
     let width = ui.available_width();
     let fit = (((width + GAP) / (MIN_COLUMN + GAP)).floor() as usize).max(1);
     let across = count.max(1).min(fit).min(panes);
@@ -244,6 +246,8 @@ mod tests {
         assert_eq!(Layout::start("details: Why (open)"), Some(Layout::Details { title: String::from("Why"), open: true }));
         assert_eq!(Layout::start("card: Deploy (icon: rocket)"), Some(Layout::Card { title: String::from("Deploy"), icon: Some(String::from("rocket")) }));
         assert_eq!(Layout::start("segment"), None);
+        // (Only numbers: NaN isn't a share or a height)
+        assert_eq!(Layout::start("split: NaN%, nanpx"), Some(Layout::Split { vertical: false, share: None, height: None, single: false }));
         let split = Layout::start("split").unwrap();
         assert_eq!(split.pane("pane: Script"), Some(String::from("Script")));
         assert_eq!(split.pane("panes"), None);
