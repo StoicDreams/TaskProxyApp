@@ -1279,7 +1279,8 @@ mod tests {
         assert_eq!((results[2].ok, results[2].text.as_str(), results[2].url.as_deref()), (false, "main is the branch it would merge into. (null)", None));
         let sent = sent(&host, RESULT);
         assert_eq!(sent.iter().filter(|e| e["batch"] == "p1").count(), 3);
-        assert_eq!(sent[0]["url"], "https://example.com/pull/12");
+        // (Side by side, so each is sent as it ends, in any order)
+        assert!(sent.iter().any(|e| e["url"] == "https://example.com/pull/12"));
         let refused = repos_pull_requests(app.clone(), String::from("p2"), vec![paths[0].clone()], PullAsk { plugin: String::from("test"), ..ask }).await.unwrap();
         assert_eq!(refused[0].text, "test doesn't open pull requests.");
         assert!(repos_pull_requests(app, String::from("p3"), paths, PullAsk::default()).await.is_err());

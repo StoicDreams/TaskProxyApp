@@ -130,6 +130,13 @@ struct Follower {
     cursor: Mutex<String>,
     /// The untrusted project's folder it was started to read only inside (`kept_within`), or None when trusted.
     within: Option<PathBuf>,
+    /// What it was started to read (`what_it_reads`): the source edited since is followed afresh.
+    reads: LogSource,
+}
+
+/// What a source reads and how it gets there, without what only names or sorts its lines.
+fn what_it_reads(source: &LogSource) -> LogSource {
+    LogSource { name: String::new(), format: String::new(), index: false, ..source.clone() }
 }
 
 impl Follower {
@@ -363,10 +370,18 @@ fn follow_from(app: &AppCtx, source: String, lapsed: Option<&Arc<Follower>>) -> 
         }
         return Err(String::from(OUTSIDE_UNTRUSTED));
     }
+    let reads = what_it_reads(&source);
+    let mut numbered = 0;
+    if let Some(follower) = followed.get(&key) {
+        // (Its lines' numbers go on, so whoever asks for those after the last one had still gets the new ones)
+        numbered = *follower.next.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    let lapsed = lapsed.filter(|old| old.reads == reads);
     if let Some(follower) = followed.get(&key)
         && !follower.stopped()
     {
-        if follower.within == within {
+        // (2026-12-13: a source whose path was edited went on following its old file)
+        if follower.within == within && follower.reads == reads {
             *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             return Ok(());
         }
@@ -378,7 +393,7 @@ fn follow_from(app: &AppCtx, source: String, lapsed: Option<&Arc<Follower>>) -> 
         SourceKind::Ssh => Some(ssh_spec(app, &source, &format!("tail -n {} -F -- {}", if lapsed.is_some() { 0 } else { 500 }, quoted(source.path.trim())))?),
         _ => None,
     };
-    let follower = Arc::new(Follower { within: within.clone(), ..Default::default() });
+    let follower = Arc::new(Follower { within: within.clone(), reads, next: Mutex::new(numbered), ..Default::default() });
     *follower.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     follower.set_status("Starting…");
     let mut from = None;
@@ -805,6 +820,29 @@ pub(crate) mod tests {
         // One stopped on purpose stays stopped
         logs_stop(&app, String::from("app")).unwrap();
         assert_eq!(logs_lines(&app, String::from("app"), 0).unwrap()["following"], false);
+    }
+
+    /// A source edited to read another file is followed there when next asked for, its lines' numbers going on; one
+    /// only renamed goes on as it was. (It went on following its old file.)
+    #[test]
+    fn a_source_edited_to_another_file_is_followed_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = project(dir.path());
+        std::fs::write(dir.path().join("repo/old.log"), "from old\n").unwrap();
+        std::fs::write(dir.path().join("repo/new.log"), "from new\n").unwrap();
+        let save = |name: &str, path: &str| {
+            let source = LogSource { id: String::from("app"), name: name.into(), path: path.into(), ..Default::default() };
+            save_log_settings(&app, LogSettings { sources: vec![source], ..Default::default() }, &crate::services::whole_files::Base::unchecked()).unwrap();
+            logs_follow(&app, String::from("app")).unwrap();
+        };
+        save("App", "old.log");
+        assert_eq!(lines_until(&app, "app", |l| !l.is_empty()), ["from old"]);
+        save("Shop", "old.log");
+        assert_eq!(logs_lines(&app, String::from("app"), 0).unwrap()["lines"][0]["text"], "from old", "renamed, its lines stay");
+        save("Shop", "new.log");
+        assert_eq!(lines_until(&app, "app", |l| !l.is_empty()), ["from new"]);
+        assert_eq!(logs_lines(&app, String::from("app"), 1).unwrap()["lines"][0]["seq"], 2);
+        logs_stop(&app, String::from("app")).unwrap();
     }
 
     /// What a source keeps is held to `MOST_KEPT` bytes as well as `MOST_LINES` lines: the oldest are let go.

@@ -383,7 +383,12 @@ mod tests {
         frames.ask_at(&video, 0.7);
         let (_, failed) = waits_for(&frames, |(_, failed)| failed.is_some());
         assert_eq!(failed.as_deref(), Some("This video's frames couldn't be decoded (a decoder bug)."));
-        assert!(woken.load(std::sync::atomic::Ordering::SeqCst) > 0, "the window was woken to say so");
+        // (Woken just after the reason is there to take)
+        let started = Instant::now();
+        while woken.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the window was never woken to say so");
+            std::thread::yield_now();
+        }
         // Asking again is harmless (the thread has ended)
         frames.ask_at(&video, 0.0);
         assert!(frames.take().1.is_some());

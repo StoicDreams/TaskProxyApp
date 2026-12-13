@@ -93,12 +93,14 @@ impl Proc {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Ends it with `exit`, unless it already ended.
+    /// Ends it with `exit`, unless it already ended. Killed, it has no exit code whichever gets here first: `kill`,
+    /// or the program seeing it was killed and returning.
     fn end(&self, exit: Exit) {
         let mut state = self.lock();
         if !state.alive {
             return;
         }
+        let exit = if state.killed { Exit { code: None } } else { exit };
         state.alive = false;
         state.exit = Some(exit);
         drop(state);
@@ -1200,6 +1202,16 @@ mod tests {
             assert_eq!(exit, None, "ended at its limit");
             assert_eq!(played.is_running(child.unwrap()), !group);
         }
+    }
+
+    /// A killed program that sees it was killed and returns before `kill` has ended it was killed all the same: it
+    /// was kept as ending well, which failed tests of what's killed on a busy computer.
+    #[test]
+    fn a_killed_program_returning_first_has_no_exit_code() {
+        let proc = Proc::new(1, None);
+        proc.lock().killed = true;
+        proc.end(Exit { code: Some(0) });
+        assert_eq!(proc.exit(), Some(Exit { code: None }));
     }
 
     #[tokio::test]

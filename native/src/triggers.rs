@@ -40,7 +40,7 @@ enum Incoming {
     /// The log searches the dialog offers.
     Searches(Vec<String>),
     /// The triggers saved (the file's new hash), or why not.
-    Saved(Result<String, String>),
+    Saved(Option<String>, Result<String, String>),
 }
 
 /// When a trigger runs, as people say it.
@@ -360,7 +360,10 @@ impl TriggersPage {
                     }
                 }
                 // (The dialog closes once its save lands; one that failed stays open, saying why, with what was chosen)
-                Incoming::Saved(result) => {
+                // (One answered once another project opened is that one's no longer: it closed this one's dialog, said
+                // saved, and gave this one's next save the other file's hash)
+                Incoming::Saved(project, _) if project != self.project => {}
+                Incoming::Saved(_, result) => {
                     self.saving = false;
                     match self.saves.answered(result) {
                         crate::save_conflict::Answered::Saved(Some(next)) => self.send(next),
@@ -416,7 +419,8 @@ impl TriggersPage {
     /// Sends a save: the triggers, the hash of the file they were made from, and whether to write over a newer one.
     fn send(&mut self, (triggers, base, force): (Vec<Trigger>, String, bool)) {
         self.saving = true;
-        self.call("triggers_save", json!({ "triggers": Triggers { triggers }, "base": base, "force": force }), |r| Incoming::Saved(r.map(|v| v.as_str().unwrap_or_default().to_string())));
+        let project = self.project.clone();
+        self.call("triggers_save", json!({ "triggers": Triggers { triggers }, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
     }
 
     /// A save refused as the triggers file changed since it was read, by the page's note while no dialog is open:
@@ -825,6 +829,24 @@ mod tests {
             page.receive();
             assert_eq!(page.status, Some(status(shown)), "asked again before it landed");
         }
+    }
+
+    /// A save answered once another project opened is left: it closed that project's dialog, said saved there, and gave
+    /// its next save the other file's hash.
+    #[test]
+    fn a_save_answered_after_another_project_opened_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = TriggersPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/open-now"));
+        page.saves.save(Vec::new());
+        page.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/projects/before")), Ok(String::from("theirs"))));
+        page.receive();
+        assert!(page.note.is_none() && page.saves.saving(), "this project's own save still on its way");
+        page.inbox.lock().unwrap().push(Incoming::Saved(page.project.clone(), Ok(String::from("ours"))));
+        page.receive();
+        assert_eq!(page.saves.base, "ours");
+        assert!(page.note.is_some());
     }
 
     #[test]

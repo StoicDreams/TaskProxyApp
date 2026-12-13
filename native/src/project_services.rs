@@ -23,7 +23,7 @@ enum Incoming {
     /// Starting or stopping refused as the project isn't trusted: what to send again once it is, and why.
     Refused((bool, Option<Vec<String>>, bool), String),
     /// The services saved, or why not.
-    Saved(Result<String, String>),
+    Saved(Option<String>, Result<String, String>),
     /// Starting refused until asked: the project it was asked in, the services it was for, and the protected
     /// environment.
     Protected(Option<String>, Option<Vec<String>>, String),
@@ -205,7 +205,10 @@ impl ServicesPage {
                     }
                 }
                 // (The dialog closes once its save lands; one that failed stays open, saying why, with what was chosen)
-                Incoming::Saved(result) => {
+                // (One answered once another project opened is that one's no longer: it closed this one's dialog, said
+                // saved, and gave this one's next save the other file's hash)
+                Incoming::Saved(project, _) if project != self.project => {}
+                Incoming::Saved(_, result) => {
                     self.saving = false;
                     match self.saves.answered(result) {
                         crate::save_conflict::Answered::Saved(Some(next)) => self.send_save(next),
@@ -598,6 +601,24 @@ mod tests {
             page.receive();
             assert_eq!(page.status, Some(status(shown)), "asked again before it landed");
         }
+    }
+
+    /// A save answered once another project opened is left: it closed that project's dialog, said saved there, and gave
+    /// its next save the other file's hash.
+    #[test]
+    fn a_save_answered_after_another_project_opened_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut page = ServicesPage::new(app, Arc::new(|| {}));
+        page.project = Some(String::from("/projects/open-now"));
+        page.saves.save(Services::default());
+        page.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/projects/before")), Ok(String::from("theirs"))));
+        page.receive();
+        assert!(page.note.is_none() && page.saves.saving(), "this project's own save still on its way");
+        page.inbox.lock().unwrap().push(Incoming::Saved(page.project.clone(), Ok(String::from("ours"))));
+        page.receive();
+        assert_eq!(page.saves.base, "ours");
+        assert!(page.note.is_some());
     }
 
     #[test]

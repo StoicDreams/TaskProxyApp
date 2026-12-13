@@ -1755,7 +1755,8 @@ mod tests {
         })
         .await
         .expect("kept");
-        harness.step();
+        // (Whether there's a key answered first: Delete Key comes with it, and moves Generate Key)
+        crate::ui::settle(&mut harness);
         assert!(harness.get(Role::Button, "Save Key").disabled);
         harness.click(Role::Button, "Generate Key").step();
         assert_eq!(home.borrow().key.split(' ').count(), 5);

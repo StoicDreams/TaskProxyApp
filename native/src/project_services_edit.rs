@@ -137,7 +137,8 @@ impl ServicesPage {
     /// Sends a save: the services, the hash of the file they were made from, and whether to write over a newer one.
     pub(super) fn send_save(&mut self, (own, base, force): (Services, String, bool)) {
         self.saving = true;
-        self.call("project_services_save", json!({ "services": own, "base": base, "force": force }), |r| Incoming::Saved(r.map(|v| v.as_str().unwrap_or_default().to_string())));
+        let project = self.project.clone();
+        self.call("project_services_save", json!({ "services": own, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
     }
 
     /// A save refused as the services file changed since it was read, by the page's note while no dialog is open:

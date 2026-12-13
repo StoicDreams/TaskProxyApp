@@ -27,10 +27,11 @@ enum Incoming {
     Parts(String, Result<(Parts, String), String>),
     /// Saved (the file's new hash), in the project it was saved in.
     Saved(Option<String>, Result<String, String>),
-    Commits(Option<String>, String, Result<Value, String>),
-    Errors(Option<String>, String, Result<Value, String>),
+    /// What was asked about a part (its id), with the number it was asked under (`PartsPage::asks`).
+    Commits(u64, String, Result<Value, String>),
+    Errors(u64, String, Result<Value, String>),
     /// A part's open tickets, from the ticket plugins.
-    Tickets(Option<String>, String, Result<Value, String>),
+    Tickets(u64, String, Result<Value, String>),
     Note(String, &'static str),
     /// A script refused as the project isn't trusted: its path and whether it was confirmed, to run again once it is,
     /// and why.
@@ -69,6 +70,9 @@ pub struct PartsPage {
     pub open_tickets: Option<(String, Result<Value, String>)>,
     errors_at: Option<Instant>,
     asking_errors: bool,
+    /// Which asking about the part shown this is: each project opened, and each save or read of the parts, starts
+    /// another, so an answer about the parts as they were before isn't taken.
+    asks: u64,
     /// The part in the dialog, while one's added or edited.
     pub editing: Option<edit::Editing>,
     /// How many dialogs have opened, to know an answer for one closed since.
@@ -98,7 +102,7 @@ fn id_for(name: &str, parts: &Parts) -> String {
 impl PartsPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PartsPage {
         let guide = crate::ai_guide::Review::new(app.clone(), wake.clone());
-        PartsPage { guide, app, wake, inbox: Arc::default(), project: None, parts: None, saves: crate::save_conflict::Saves::default(), chosen: None, filter: String::new(), commits: None, errors: None, open_tickets: None, errors_at: None, asking_errors: false, editing: None, edit_serial: 0, confirm_delete: None, note: None, trust: crate::trust::TrustAsk::default(), asked: Vec::new(), confirm: crate::protect::Confirm::default(), reveal: None }
+        PartsPage { guide, app, wake, inbox: Arc::default(), project: None, parts: None, saves: crate::save_conflict::Saves::default(), chosen: None, filter: String::new(), commits: None, errors: None, open_tickets: None, errors_at: None, asking_errors: false, asks: 0, editing: None, edit_serial: 0, confirm_delete: None, note: None, trust: crate::trust::TrustAsk::default(), asked: Vec::new(), confirm: crate::protect::Confirm::default(), reveal: None }
     }
 
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
@@ -131,14 +135,18 @@ impl PartsPage {
         self.parts = None;
         self.saves.reset();
         self.chosen = None;
-        self.commits = None;
-        self.errors = None;
-        self.open_tickets = None;
-        self.asking_errors = false;
+        self.ask_again();
         self.editing = None;
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
         self.confirm_delete = None;
         self.read();
+    }
+
+    /// Lets go of what was asked about the part shown, its answers on their way too, so it's asked again.
+    fn ask_again(&mut self) {
+        self.asks += 1;
+        (self.commits, self.errors, self.open_tickets) = (None, None, None);
+        self.asking_errors = false;
     }
 
     /// Reads the open project's parts, with their file's hash.
@@ -167,6 +175,7 @@ impl PartsPage {
                             self.saves.read(hash);
                         }
                         self.parts = Some(result.map(|(parts, _)| parts));
+                        self.ask_again();
                     }
                 }
                 // (A save answered once another project opened is that one's no longer: its parts aren't these)
@@ -175,9 +184,7 @@ impl PartsPage {
                     crate::save_conflict::Answered::Saved(Some(next)) => self.send(next),
                     crate::save_conflict::Answered::Saved(None) => {
                         self.editing = None;
-                        self.commits = None;
-                        self.errors = None;
-                        self.open_tickets = None;
+                        self.ask_again();
                         self.note = Some((String::from("Parts saved."), "success"));
                     }
                     // (Shown by the page, with Reload and Save Anyway: the dialog's change is kept in it)
@@ -202,8 +209,9 @@ impl PartsPage {
                         e.receive(reply);
                     }
                 }
-                // (Each only for the project it was asked in: part ids can be the same in another)
-                Incoming::Commits(project, ..) | Incoming::Tickets(project, ..) | Incoming::Errors(project, ..) if project != self.project => {}
+                // (Each only as last asked: part ids can be the same in another project, and an answer from before a
+                // save, landing after it, kept a part just added saying it isn't in the project's parts)
+                Incoming::Commits(asks, ..) | Incoming::Tickets(asks, ..) | Incoming::Errors(asks, ..) if asks != self.asks => {}
                 Incoming::Commits(_, id, result) => self.commits = Some((id, result)),
                 Incoming::Tickets(_, id, result) => self.open_tickets = Some((id, result)),
                 Incoming::Errors(_, id, result) => {
@@ -247,21 +255,24 @@ impl PartsPage {
         self.call("parts_save", json!({ "parts": parts, "base": base, "force": force }), move |r| Incoming::Saved(project, r.map(|v| v.as_str().unwrap_or_default().to_string())));
     }
 
-    /// Asks for the part's commits once, and its errors every `ERRORS_EVERY`.
+    /// Asks for the part's commits once, and its errors every `ERRORS_EVERY`, once its save has landed: its commits
+    /// are found by the parts file, which doesn't have it (or its change) until then.
     fn ask(&mut self, part: &Part, ui: &mut Ui) {
+        if self.saves.saving() {
+            return;
+        }
+        let asks = self.asks;
         if self.commits.as_ref().is_none_or(|(id, _)| *id != part.id) {
             let id = part.id.clone();
             self.commits = Some((id.clone(), Ok(Value::Null)));
-            let project = self.project.clone();
-            self.call("parts_commits", json!({ "id": id.clone(), "limit": 15 }), move |r| Incoming::Commits(project, id, r));
+            self.call("parts_commits", json!({ "id": id.clone(), "limit": 15 }), move |r| Incoming::Commits(asks, id, r));
         }
         // Its open tickets, once for each part shown
         let search = part.ticket_search.trim().to_string();
         let asked_for = format!("{}|{search}", part.id);
         if !search.is_empty() && self.open_tickets.as_ref().is_none_or(|(id, _)| *id != asked_for) {
             self.open_tickets = Some((asked_for.clone(), Ok(Value::Null)));
-            let project = self.project.clone();
-            self.call("tickets_list", json!({ "search": search, "everyone": true }), move |r| Incoming::Tickets(project, asked_for, r));
+            self.call("tickets_list", json!({ "search": search, "everyone": true }), move |r| Incoming::Tickets(asks, asked_for, r));
         }
         if part.logs.trim().is_empty() {
             return;
@@ -272,8 +283,7 @@ impl PartsPage {
             self.errors_at = Some(Instant::now());
             let id = part.id.clone();
             let query = Query { search: format!("{} level=error", part.logs.trim()), minutes: Some(ERROR_DAYS * 24 * 60), bucket: String::from("day"), limit: Some(5), ..Default::default() };
-            let project = self.project.clone();
-            self.call("logs_query", json!({ "query": query }), move |r| Incoming::Errors(project, id, r));
+            self.call("logs_query", json!({ "query": query }), move |r| Incoming::Errors(asks, id, r));
         }
         ui.ctx().request_repaint_after(ERRORS_EVERY.as_secs_f64());
     }
@@ -935,13 +945,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let mut page = PartsPage::new(app, Arc::new(|| {}));
-        page.project = Some(String::from("/b"));
-        page.inbox.lock().unwrap().push(Incoming::Commits(Some(String::from("/a")), String::from("web"), Ok(json!([{ "short": "abc" }]))));
+        page.project = Some(String::from("/a"));
+        let asked_there = page.asks;
+        // (None is open in the app: opening it leaves /a)
+        page.load();
+        page.inbox.lock().unwrap().push(Incoming::Commits(asked_there, String::from("web"), Ok(json!([{ "short": "abc" }]))));
         page.receive();
         assert!(page.commits.is_none());
-        page.inbox.lock().unwrap().push(Incoming::Commits(Some(String::from("/b")), String::from("web"), Ok(json!([]))));
+        page.inbox.lock().unwrap().push(Incoming::Commits(page.asks, String::from("web"), Ok(json!([]))));
         page.receive();
         assert!(page.commits.is_some());
+    }
+
+    /// A part shows before its save lands, so its commits were asked for while the parts file didn't have it yet. A
+    /// refusal landing after the save's answer was kept: "That part isn't in this project's parts." until another
+    /// part was shown.
+    #[test]
+    fn a_part_just_added_is_asked_about_only_once_its_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let page = std::rc::Rc::new(std::cell::RefCell::new(PartsPage::new(app, Arc::new(|| {}))));
+        let part = Part { id: String::from("web"), name: String::from("Web"), logs: String::from("app=web"), ..Default::default() };
+        let parts = Parts { parts: vec![part.clone()] };
+        page.borrow_mut().parts = Some(Ok(parts.clone()));
+        // (Its save on its way, answered below)
+        page.borrow_mut().saves.save(parts);
+        let asking = page.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| asking.borrow_mut().ask(&part, ui));
+        h.step();
+        assert!(page.borrow().commits.is_none() && !page.borrow().asking_errors, "nothing asked until it's saved");
+        // Saved, with an answer from before it landing after it
+        let before = page.borrow().asks;
+        let refused = || Err(String::from("That part isn't in this project's parts."));
+        page.borrow().inbox.lock().unwrap().extend([Incoming::Saved(None, Ok(String::from("saved"))), Incoming::Commits(before, String::from("web"), refused()), Incoming::Errors(before, String::from("web"), refused())]);
+        page.borrow_mut().receive();
+        assert!(page.borrow().commits.is_none() && page.borrow().errors.is_none(), "the older answers are left");
+        h.step();
+        assert_eq!(page.borrow().commits, Some((String::from("web"), Ok(Value::Null))), "asked once saved");
+        assert!(page.borrow().asking_errors);
     }
 
     /// A part's open tickets are the ticket plugins' answer to its search, everyone's, each opening in the browser.

@@ -284,6 +284,8 @@ pub struct Logs {
     /// asked for before it (from where the list was then) aren't taken into the list started since.
     follows: u64,
     asked_at: Option<Instant>,
+    /// The source chosen waits for the save on its way to be followed: until then the sources file may not have it.
+    follow_once_saved: bool,
     pub filter: Filter,
     selection: Selection,
     pub note: Option<(String, &'static str)>,
@@ -389,6 +391,7 @@ impl Logs {
             asking: false,
             follows: 0,
             asked_at: None,
+            follow_once_saved: false,
             filter: Filter::default(),
             selection: Selection::new(),
             note: None,
@@ -510,6 +513,7 @@ impl Logs {
         self.project = project.clone();
         self.settings = None;
         self.saves.reset();
+        self.follow_once_saved = false;
         self.format_saves.reset();
         self.chosen = None;
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
@@ -568,19 +572,26 @@ impl Logs {
                 | Incoming::OpenFile(project, _)
                 | Incoming::PluginSources(project, _)
                     if project != self.project => {}
-                Incoming::Saved(_, result) => match self.saves.answered(result) {
-                    save_conflict::Answered::Saved(Some(next)) => self.send(next),
-                    save_conflict::Answered::Saved(None) => {
-                        self.editing = None;
-                        self.note = Some((String::from("Log sources saved."), "success"));
+                Incoming::Saved(_, result) => {
+                    match self.saves.answered(result) {
+                        save_conflict::Answered::Saved(Some(next)) => self.send(next),
+                        save_conflict::Answered::Saved(None) => {
+                            self.editing = None;
+                            self.note = Some((String::from("Log sources saved."), "success"));
+                        }
+                        save_conflict::Answered::Conflict => self.note = None,
+                        save_conflict::Answered::Failed(err) => {
+                            self.note = Some((format!("The log sources couldn't be saved: {err}"), "danger"));
+                            // (What the file holds shown again, in place of the change that wasn't saved)
+                            self.read_again();
+                        }
                     }
-                    save_conflict::Answered::Conflict => self.note = None,
-                    save_conflict::Answered::Failed(err) => {
-                        self.note = Some((format!("The log sources couldn't be saved: {err}"), "danger"));
-                        // (What the file holds shown again, in place of the change that wasn't saved)
-                        self.read_again();
+                    if self.follow_once_saved && !self.saves.saving() {
+                        // (Lines read meanwhile were the source's as it was before)
+                        self.clear_lines();
+                        self.follow();
                     }
-                },
+                }
                 Incoming::Failed(err) => self.note = Some((err, "danger")),
                 Incoming::Note(text, variant) if !text.is_empty() => self.note = Some((text, variant)),
                 Incoming::Note(..) => {}
@@ -722,7 +733,13 @@ impl Logs {
         self.follow();
     }
 
+    /// Has the source chosen followed, once a save on its way has landed (2026-12-13: one just added, chosen before
+    /// then, was refused as not in the project's sources, and nothing followed it until another was chosen).
     fn follow(&mut self) {
+        self.follow_once_saved = self.saves.saving();
+        if self.follow_once_saved {
+            return;
+        }
         let Some(id) = self.chosen.clone() else { return };
         self.call("logs_follow", json!({ "source": id }), |r| match r {
             Ok(_) => Incoming::Failed(String::new()),
@@ -750,9 +767,17 @@ impl Logs {
             self.chosen = None;
             self.clear_lines();
         }
+        // (The source shown, edited, is followed again as it is now; renamed or read otherwise, its lines stay)
+        let place = |s: LogSource| LogSource { name: String::new(), format: String::new(), index: false, ..s };
+        let was = self.source().map(place);
         self.settings = Some(Ok(settings.clone()));
+        let moved = self.chosen.is_some() && self.source().map(place) != was;
         if let Some(next) = self.saves.save(settings) {
             self.send(next);
+        }
+        if moved {
+            self.clear_lines();
+            self.follow();
         }
     }
 
@@ -1974,11 +1999,49 @@ mod tests {
         assert!(logs.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches == ["here"])));
         assert!(logs.note.is_none() && logs.formats.is_none() && logs.search.saved.is_none());
         assert!(logs.search.status.is_empty(), "the index of the project open now kept");
-        logs.save(LogSettings { watches: vec![String::from("saved")], ..Default::default() });
+        // (On its way only here: sent, its own answer, with no project open, could land after this one)
+        let saved = LogSettings { watches: vec![String::from("saved")], ..Default::default() };
+        logs.settings = Some(Ok(saved.clone()));
+        logs.saves.save(saved);
         logs.inbox.lock().unwrap().push(Incoming::Saved(Some(String::from("/now")), Ok(String::from("mine"))));
         logs.receive();
         assert!(logs.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.watches == ["saved"])));
         assert_eq!((logs.saves.base.as_str(), logs.note.as_ref().map(|n| n.0.as_str())), ("mine", Some("Log sources saved.")));
+    }
+
+    /// A source chosen while its save is on its way is followed once that has landed: the sources file didn't have it
+    /// yet, so following it was refused, and it stayed not followed until another was chosen.
+    #[test]
+    fn a_source_chosen_before_its_save_lands_is_followed_once_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        logs.saves.save(LogSettings::default());
+        logs.choose("log-1");
+        assert!(logs.follow_once_saved, "waits for the save");
+        logs.inbox.lock().unwrap().push(Incoming::Saved(None, Ok(String::from("saved"))));
+        logs.receive();
+        assert!(!logs.follow_once_saved, "followed once saved");
+        // With no save on its way, at once
+        logs.choose("log-2");
+        assert!(!logs.follow_once_saved);
+    }
+
+    /// The source shown, edited to read another file, starts its lines again and is followed there once saved; only
+    /// renamed, its lines stay.
+    #[test]
+    fn the_source_shown_edited_to_another_file_is_followed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut logs = Logs::new(app, Arc::new(|| {}));
+        let with = |name: &str, path: &str| LogSettings { sources: vec![LogSource { id: String::from("log-1"), name: name.into(), path: path.into(), ..Default::default() }], ..Default::default() };
+        logs.settings = Some(Ok(with("App", "old.log")));
+        logs.chosen = Some(String::from("log-1"));
+        logs.take_lines(&json!({ "lines": [{ "seq": 1, "text": "from old", "at": 0 }] }));
+        logs.save(with("Shop", "old.log"));
+        assert!(!logs.lines.is_empty() && !logs.follow_once_saved, "renamed");
+        logs.save(with("Shop", "new.log"));
+        assert!(logs.lines.is_empty() && logs.follow_once_saved, "followed again once saved");
     }
 
     /// Lines asked for before Clear (or before the source was chosen again) answer from where the list was then: they

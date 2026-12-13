@@ -25,6 +25,13 @@ The Tests screen's failures came only with every suite running at once: tests cl
 
 The scripts' tests also failed when Proxy Terminal ran them, as the Tests screen does: it read an object's own Parent property as a file's folder. That is fixed in Proxy Terminal.
 
+The release's CI run then failed one Parts test, from a bug in the app. It and the same mistake elsewhere are fixed, each with a test:
+
+- A part just added could say it isn't in the project's parts until another part was shown.
+- A log source picked while it was still being saved was never followed.
+- A log source edited to read another file went on showing its old file.
+- A save of triggers or services finishing after another project opened was taken as that project's.
+
 ## To check
 
 1. Run Publish: its Check the app builds with the published crates step passes, then the tests.
@@ -32,3 +39,4 @@ The scripts' tests also failed when Proxy Terminal ran them, as the Tests screen
 3. Delete the target folder while a debug build runs, then run a script with Proxy Terminal: it runs.
 4. In Files, close a tab, or drag an open file to another folder: the tab doesn't come back.
 5. In Tests, run the Pester tests: all pass.
+6. In Logs, edit the source shown to read another file: its lines start again from the new file.
