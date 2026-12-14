@@ -203,6 +203,8 @@ thread_local! {
 
 /// Where the tabs chosen in pages are kept, in the project's data: by page, segment and tabs, the tab's name.
 const PAGE_TABS: &str = "_pageTabs";
+/// The heights websites in the project's pages were sized to, in points, by page and address.
+const SITE_HEIGHTS: &str = "_siteHeights";
 
 /// How far out of sight (points above and below) a page's segments are still drawn.
 const SIGHT_MARGIN: f32 = 400.0;
@@ -647,6 +649,8 @@ enum Incoming {
     Stale(String, Value),
     /// The tab chosen in a tab set (its key) couldn't be kept, and why.
     TabNotKept(String, String),
+    /// A website's height couldn't be kept: the website, and why.
+    HeightNotKept(String, String),
 }
 
 /// What waits for a protected environment's question: a page script (with the project path it trusts first, if
@@ -673,6 +677,11 @@ pub struct Pages {
     tabs_chosen: HashMap<(String, String), String>,
     /// The tab set whose tab chosen last couldn't be kept, and why.
     tab_not_kept: Option<(String, String)>,
+    /// The heights websites were sized to here, by project folder and website (None: back to its block's), shown at
+    /// once while their patch of `_siteHeights` is on its way.
+    site_heights: HashMap<(String, String), Option<f32>>,
+    /// The website whose height couldn't be kept, and why.
+    height_not_kept: Option<(String, String)>,
     /// What hears its project's files change on disk.
     listener: u64,
     inbox: Arc<Mutex<Vec<Incoming>>>,
@@ -846,6 +855,8 @@ impl Pages {
         Pages {
             tabs_chosen: HashMap::new(),
             tab_not_kept: None,
+            site_heights: HashMap::new(),
+            height_not_kept: None,
             ask_trust: None,
             block_trust: crate::trust::TrustAsk::default(),
             confirm_env: crate::protect::Confirm::default(),
@@ -1336,6 +1347,7 @@ impl Pages {
             Incoming::AskEnv(ask, env, deletes) => self.confirm_env.ask(ask, env, deletes),
             Incoming::Note(note, variant) => self.note = Some((note, variant)),
             Incoming::TabNotKept(key, err) => self.tab_not_kept = Some((key, err)),
+            Incoming::HeightNotKept(key, err) => self.height_not_kept = Some((key, err)),
             Incoming::Told { index, who, how, result } => self.told(index, &who, &how, result),
             Incoming::StaleChanges { id, result } => {
                 if self.loaded.as_ref().is_some_and(|l| l.id == id) {
@@ -2647,7 +2659,55 @@ impl Pages {
         }
         let window = ui.ctx().window_rect().map_or(800.0, |r| r.height());
         let data = crate::site_view::data_name(&self.app);
-        self.sites.ui(ui, &format!("{page}#{index}#{url}"), url, height.points(window), &data);
+        // (As tall as it was last sized here, by its page and address, so a block added above it doesn't change it)
+        let sized = format!("{page}#{url}");
+        let here = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        let chosen = match self.site_heights.get(&(here.clone(), sized.clone())) {
+            Some(chosen) => *chosen,
+            None => taskproxy::shell_view::project_value(&self.app, SITE_HEIGHTS).and_then(|(_, v)| v[sized.as_str()].as_f64()).map(|h| h as f32),
+        };
+        let points = crate::site_view::Height::Px(chosen.unwrap_or(0.0)).points(window);
+        let shown = if chosen.is_some() { points } else { height.points(window) };
+        use crate::site_view::Resize;
+        if let Some(resize) = self.sites.ui(ui, &format!("{page}#{index}#{url}"), url, shown, &data) {
+            let to = match resize {
+                Resize::To(to) | Resize::Done(to) => Some(to),
+                Resize::Reset => None,
+            };
+            self.site_heights.insert((here, sized.clone()), to);
+            if !matches!(resize, Resize::To(_)) {
+                self.keep_site_heights(&sized);
+            }
+            ui.request_repaint();
+        }
+        if let Some((_, err)) = self.height_not_kept.clone().filter(|(at, _)| *at == sized)
+            && crate::widgets::alert(ui, &format!("The website's height couldn't be kept: {err}"), "warning", true)
+        {
+            self.height_not_kept = None;
+        }
+    }
+
+    /// Keeps the heights websites were sized to with the open project, `sized` the one just changed.
+    fn keep_site_heights(&mut self, sized: &str) {
+        let here = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        let Some((id, mut kept)) = taskproxy::shell_view::project_value(&self.app, SITE_HEIGHTS) else { return };
+        if !kept.is_object() {
+            kept = json!({});
+        }
+        // (Every one sized here in this project: one whose save hasn't landed yet would be undone by this save)
+        for ((project, site), height) in &self.site_heights {
+            if let Some(heights) = kept.as_object_mut().filter(|_| *project == here) {
+                match height {
+                    Some(height) => heights.insert(site.clone(), json!(height.round())),
+                    None => heights.remove(site),
+                };
+            }
+        }
+        self.height_not_kept = None;
+        let key = sized.to_string();
+        self.call("patch_project_data", json!({ "id": id, "patch": { "set": { SITE_HEIGHTS: kept } }, "screen": "native-pages" }), move |result| {
+            result.err().map(|err| Incoming::HeightNotKept(key, err))
+        });
     }
 
     /// A code block, as the web page draws one: a bar with Copy (and Run for PowerShell) and its language, over the
@@ -4038,6 +4098,29 @@ mod tests {
         assert_eq!(asked[0].content, crate::site_view::Content::Url(String::from("http://localhost:3000/admin")));
         assert!(harness.tree().dump().contains("The team's admin dashboard."), "its text stays with it");
         harness.get(Role::Button, "Reset");
+    }
+
+    /// A website sized by its edge is kept so with the project, shown as tall when the page opens again, until a
+    /// double-click puts it back to its block's height.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_websites_height_is_kept_with_the_project() {
+        let segment = "```web:http://localhost:3000/admin:200px\n```";
+        let (_dir, _root, app, pages, mut harness) = page_in_project(&[segment], &[segment]).await;
+        harness.step();
+        harness.click(Role::Button, "Load Website").step();
+        until(&mut harness, || !pages.borrow().sites.requests.is_empty()).await;
+        let heights = || taskproxy::shell_view::project_value(&app, SITE_HEIGHTS).and_then(|(_, v)| v.as_object().map(|o| o.values().cloned().collect::<Vec<_>>())).unwrap_or_default();
+        harness.drag(Role::Splitter, "Website height", vec2(0.0, 60.0)).step();
+        until(&mut harness, || heights() == vec![json!(260.0)]).await;
+        // Opened again
+        let (again, mut second) = drawn_page(app.clone(), &[segment], &[segment]);
+        until(&mut second, || !again.borrow().sites.requests.is_empty()).await;
+        assert_eq!(again.borrow().sites.requests[0].rect.height(), 260.0);
+        second.double_click(Role::Splitter, "Website height").step();
+        until(&mut second, || heights().is_empty()).await;
+        again.borrow_mut().sites.take();
+        second.step();
+        assert_eq!(again.borrow().sites.requests[0].rect.height(), 200.0);
     }
 
     /// A `web:` block with no address says what it needs, and asks for no web view.

@@ -370,6 +370,17 @@ pub fn run(
         }
     });
 
+    // With nothing focused (what had it has gone, such as a page's website), keys go to the page
+    window.connect_key_press_event({
+        let native_page = native_page.clone();
+        move |window, _| {
+            if window.focused_widget().is_none() {
+                native_page.widget().grab_focus();
+            }
+            glib::Propagation::Proceed
+        }
+    });
+
     window.connect_delete_event({
         let (app, ui, shell) = (app.clone(), ui.clone(), shell.clone());
         let closing = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -610,6 +621,26 @@ fn follow_help(shell: &Rc<RefCell<Shell>>, window: &gtk::Window, main: gtk::Wind
     });
 }
 
+/// Lets a web view show an https site this computer runs itself with the certificate it made for itself, as a
+/// project's development server has (`site_view::own_host`). WebKitGTK has no page offering to go on, as browsers do:
+/// it showed only "Unacceptable TLS certificate". The certificate is taken for that host only, and the page loaded
+/// again; one refused even so isn't tried twice.
+#[cfg(feature = "web-view")]
+fn take_own_certificates(view: &webkit2gtk::WebView) {
+    use webkit2gtk::{WebContextExt, WebViewExt};
+    let taken = RefCell::new(std::collections::HashSet::new());
+    view.connect_load_failed_with_tls_errors(move |view, url, certificate, _| {
+        let (Some(host), Some(context)) = (crate::site_view::own_host(url), view.context()) else { return false };
+        let pem = certificate.certificate_pem().map(String::from);
+        if !taken.borrow_mut().insert((host.clone(), pem)) {
+            return false;
+        }
+        context.allow_tls_certificate_for_host(certificate, &host);
+        view.load_uri(url);
+        true
+    });
+}
+
 /// Makes, places, shows and hides the isolated web views as the native page asked this frame (in `layer`, over the
 /// page), and runs what was asked of them.
 #[cfg(feature = "web-view")]
@@ -630,6 +661,7 @@ fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebCo
             let context = contexts.entry(request.data.clone()).or_insert_with(|| wry::WebContext::new(Some(crate::site_view::data_folder(&data_dir, &request.data))));
             match crate::site_view::builder(context, &request.key, &request.content, frame.events.clone(), wake.clone()).with_bounds(bounds).build_gtk(layer) {
                 Ok(view) => {
+                    take_own_certificates(&view.webview());
                     views.insert(request.key.clone(), (view, request.content.clone()));
                 }
                 Err(err) => eprintln!("A website couldn't be shown: {err}"),

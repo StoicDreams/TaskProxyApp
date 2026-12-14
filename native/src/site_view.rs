@@ -57,12 +57,50 @@ pub struct SiteState {
     pub url: String,
     pub title: String,
     pub loading: bool,
+    /// While its bottom edge is dragged: where the pointer was pressed, and how tall it was then.
+    pub dragged_from: Option<(f32, f32)>,
 }
+
+/// What the user did to a site's height, by the edge under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Resize {
+    /// This tall for now: the edge is still held.
+    To(f32),
+    /// Left this tall.
+    Done(f32),
+    /// Back to the height its block gives.
+    Reset,
+}
+
+/// The edge under a site, dragged to size it.
+const SIZE_BAR: f32 = 10.0;
+
+/// The least and most a site may be sized to, in points.
+const LEAST_HEIGHT: f32 = 160.0;
+const MOST_HEIGHT: f32 = 2000.0;
 
 /// Whether an address may be shown in a site view: web pages only.
 pub fn allowed(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://") || lower == "about:blank"
+}
+
+/// The host of an https address on this computer itself (`localhost`, a name under it, or a loopback address), as the
+/// address gives it; None for any other. A site a project runs here has a certificate made here, which nothing but
+/// this computer vouches for, so its web view takes that certificate: nothing between the two could stand in for it.
+/// Every other host's certificate must be trusted as usual.
+#[cfg_attr(not(all(feature = "web-view", target_os = "linux")), allow(dead_code))]
+pub fn own_host(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok().filter(|u| u.scheme() == "https")?;
+    let own = match url.host()? {
+        url::Host::Domain(name) => {
+            let name = name.trim_end_matches('.');
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    own.then(|| url.host_str().map(String::from)).flatten()
 }
 
 /// An address as typed, made one: `example.com` is `https://example.com`, `localhost:3000` is `http://localhost:3000`.
@@ -122,7 +160,7 @@ impl Height {
             Height::Px(px) => px,
             Height::Vh(share) => window * share.min(100.0) / 100.0,
         };
-        wanted.clamp(160.0, 2000.0)
+        wanted.clamp(LEAST_HEIGHT, MOST_HEIGHT)
     }
 }
 
@@ -229,8 +267,13 @@ impl Sites {
         }
     }
 
-    /// A website `height` tall, starting at `start`, with its chrome above it; its web view goes where it shows.
-    pub fn ui(&mut self, ui: &mut Ui, key: &str, start: &str, height: f32, data: &str) {
+    /// A website `height` tall, starting at `start`, with its chrome above it and an edge under it that sizes it; its
+    /// web view goes where it shows. Never taller than what shows of the page at once, as a web view shows only whole.
+    /// What the user did to its height is returned, for the caller to draw it so and keep it.
+    pub fn ui(&mut self, ui: &mut Ui, key: &str, start: &str, height: f32, data: &str) -> Option<Resize> {
+        let view = ui.clip_rect();
+        let most = (view.height() - SIZE_BAR).clamp(LEAST_HEIGHT, MOST_HEIGHT);
+        let height = height.min(most);
         self.take_events();
         let state = self.states.entry(key.to_string()).or_insert_with(|| SiteState { address: start.to_string(), url: start.to_string(), ..SiteState::default() }).clone();
         let mut command = None;
@@ -288,6 +331,56 @@ impl Sites {
         } else if shown.height() > 1.0 {
             ui.weak("Scroll to show the whole site.");
         }
+        self.size_bar(ui, key, rect, most, view.max.y)
+    }
+
+    /// The edge under the site at `rect`: dragged (no further down than `bottom`, where the page stops showing), or
+    /// moved with Up and Down while it has focus, it sizes the site, up to `most`; double-clicked, it goes back to the
+    /// height its block gives.
+    fn size_bar(&mut self, ui: &mut Ui, key: &str, rect: Rect, most: f32, bottom: f32) -> Option<Resize> {
+        let height = rect.height();
+        // (Right under it, over the space the layout leaves between widgets)
+        let bar = ui.allocate(vec2(rect.width(), SIZE_BAR));
+        let id = ui.make_id(("site-size", key));
+        let r = ui.interact(bar, id, fabric_ui::Sense::DRAG_TAB);
+        let lit = r.hovered || r.is_pointer_down || r.has_focus;
+        if r.hovered || r.is_pointer_down {
+            ui.set_cursor_icon(fabric_ui::CursorIcon::ResizeVertical);
+        }
+        let grip = Rect::from_min_size(bar.center() - vec2(24.0, 2.0), vec2(48.0, 4.0));
+        let ink = if lit { ui.theme().accent } else { ui.theme().weak_text };
+        ui.paint_rect(grip, ink, 2.0);
+        ui.access(&r, fabric_ui::Role::Splitter, "Website height").value = Some(format!("{}", height.round()));
+        ui.tooltip(&r, "Drag to change the website's height. Double-click for the page's own height.");
+        let state = self.states.entry(key.to_string()).or_default();
+        if r.double_clicked {
+            state.dragged_from = None;
+            return Some(Resize::Reset);
+        }
+        let at = ui.pointer().map(|p| p.y);
+        if r.pressed {
+            state.dragged_from = at.map(|y| (y, height));
+        }
+        // (By how far the pointer has gone, not by where the site is: a page scrolled to its end moves the site down as
+        // it gets shorter, which would shorten it again)
+        if let Some((from, was)) = state.dragged_from {
+            let reach = (bottom - SIZE_BAR - rect.min.y).clamp(LEAST_HEIGHT, most);
+            let to = at.map_or(height, |y| if y == from { was } else { (was + y - from).clamp(LEAST_HEIGHT, reach.max(height)) });
+            if r.is_pointer_down {
+                return (to != height).then_some(Resize::To(to));
+            }
+            state.dragged_from = None;
+            return (to != was || height != was).then_some(Resize::Done(to));
+        }
+        if r.has_focus {
+            let step = if ui.modifiers().shift { 2.0 } else { 20.0 };
+            for (pressed, by) in [(fabric_ui::Key::Up, -step), (fabric_ui::Key::Down, step)] {
+                if ui.consume_plain_key(pressed) {
+                    return Some(Resize::Done((height + by).clamp(LEAST_HEIGHT, most)));
+                }
+            }
+        }
+        None
     }
 
     /// An HTML file's preview: its text drawn by the web view with no scripts, `height` tall.
@@ -567,7 +660,9 @@ mod tests {
             crate::remote_screens::testing_mark_remote();
             let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
             let drawn = sites.clone();
-            let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui, "k", "https://example.com", 200.0, ""));
+            let mut harness = fabric_ui::Harness::new(move |ui| {
+                drawn.borrow_mut().ui(ui, "k", "https://example.com", 200.0, "");
+            });
             harness.step();
             assert!(harness.query(fabric_ui::Role::Label, "Websites and HTML previews show on the computer's own screen.").is_some());
             assert!(sites.borrow_mut().take().0.is_empty(), "no web view asked for");
@@ -617,6 +712,18 @@ mod tests {
         assert_eq!(settings.get("height").map(String::as_str), Some("600"));
     }
 
+    /// Only a site on this computer itself may show with a certificate nothing vouches for: never one whose address
+    /// only looks like it, or one elsewhere on the network.
+    #[test]
+    fn only_this_computers_own_sites_may_use_a_certificate_of_their_own() {
+        for (url, host) in [("https://localhost:6082/", "localhost"), ("https://LOCALHOST/x", "localhost"), ("https://admin.localhost:5001/", "admin.localhost"), ("https://127.0.0.1:8443/", "127.0.0.1"), ("https://[::1]:8443/", "[::1]")] {
+            assert_eq!(own_host(url).as_deref(), Some(host), "{url}");
+        }
+        for url in ["https://localhost.example.com/", "https://notlocalhost/", "https://localhost@example.com/", "https://example.com/?https://localhost/", "https://192.168.1.10/", "https://10.0.0.1/", "https://0.0.0.0/", "http://localhost:3000/", "localhost:3000", ""] {
+            assert_eq!(own_host(url), None, "{url}");
+        }
+    }
+
     /// A `web:` block's title is its address, then a height in px or vh after the last colon; a last part with no unit
     /// is the address's port, and an address that isn't a web page's gives nothing.
     #[test]
@@ -643,6 +750,42 @@ mod tests {
         assert_eq!(Height::Vh(1.0).points(900.0), 160.0);
         assert_eq!(Height::Px(600.0).points(900.0), 600.0);
         assert_eq!(Height::Px(9000.0).points(900.0), 2000.0);
+    }
+
+    /// Dragging the edge under a site sizes it by as much as the pointer goes, no shorter than shows something and no
+    /// further down than the page shows; let go, it's left so. The keys move it too, and a double-click puts it back.
+    #[test]
+    fn the_edge_under_a_site_sizes_it() {
+        let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
+        let height = std::rc::Rc::new(std::cell::Cell::new(200.0));
+        let done = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (drawn, tall, kept) = (sites.clone(), height.clone(), done.clone());
+        let mut harness = fabric_ui::Harness::new(move |ui| match drawn.borrow_mut().ui(ui, "dev", "http://localhost:3000", tall.get(), "repo/default") {
+            Some(Resize::To(to)) => tall.set(to),
+            Some(Resize::Done(to)) => {
+                tall.set(to);
+                kept.borrow_mut().push(to);
+            }
+            Some(Resize::Reset) => tall.set(200.0),
+            None => {}
+        });
+        harness.set_size(vec2(600.0, 600.0)).step();
+        let asked = || sites.borrow_mut().take().0.last().map(|r| r.rect.height());
+        harness.drag(fabric_ui::Role::Splitter, "Website height", vec2(0.0, 100.0)).steps(2);
+        assert_eq!((height.get(), asked()), (300.0, Some(300.0)), "its web view is as tall");
+        assert_eq!(*done.borrow(), vec![300.0], "kept once, when it's let go");
+        harness.drag(fabric_ui::Role::Splitter, "Website height", vec2(0.0, -290.0)).steps(2);
+        assert_eq!(height.get(), LEAST_HEIGHT);
+        // Dragged past the window's bottom, it all still shows
+        harness.drag(fabric_ui::Role::Splitter, "Website height", vec2(0.0, 900.0)).steps(2);
+        assert!(height.get() > 400.0 && height.get() < 600.0, "{}", height.get());
+        sites.borrow_mut().take();
+        harness.step();
+        assert_eq!(asked(), Some(height.get()), "and its web view with it");
+        harness.pass_time(2.0).double_click(fabric_ui::Role::Splitter, "Website height").steps(2);
+        assert_eq!(height.get(), 200.0);
+        harness.focus(fabric_ui::Role::Splitter, "Website height").press(fabric_ui::Key::Down).step();
+        assert_eq!(height.get(), 220.0, "the keys move it");
     }
 
     /// Reset loads the block's own address, wherever the site has gone since.

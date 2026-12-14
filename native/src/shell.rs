@@ -579,8 +579,11 @@ pub struct Shell {
     pub nav_open: bool,
     /// The nav's width: its content's (the widest link shown), at least `nav_least` (`nav_ui`).
     pub nav_w: f32,
-    /// The widest nav link drawn this frame.
-    nav_want: f32,
+    /// The start menu's width: as wide as the widest of every link, those in closed folders too, so it's as wide
+    /// whichever are open.
+    menu_w: f32,
+    /// The nav's folders, by their place, as they open and close (`measure_nav`).
+    nav_folds: std::collections::HashMap<String, NavFold>,
     /// Where the bar's Tools button was last drawn: a press there toggles the drawer itself, never closing it first.
     tools_button: Option<Rect>,
     /// How wide the bar's buttons were last drawn, for placing them against its right end.
@@ -721,7 +724,8 @@ impl Shell {
             panes: page_panes::PagePanes::default(),
             nav_open: true,
             nav_w: NAV_W,
-            nav_want: 0.0,
+            menu_w: 0.0,
+            nav_folds: std::collections::HashMap::new(),
             tools_button: None,
             // (Until they're measured: about as wide as eight of them)
             bar_buttons_w: 352.0,
@@ -1756,6 +1760,10 @@ impl Shell {
         area.ctx().set_covered_below((!self.nav_open).then_some(page.max.y - (LOGO_SIDE + 4.0 - FAVORITES_H)));
         self.panes_ui(&mut area);
         area.ctx().set_covered_below(None);
+        // (Another computer's screen with focus is sent every key)
+        if !self.peer_has_keys() {
+            self.area_key_actions(ui);
+        }
         // What shows over the page, for the focused pane's
         let mut padded = ui.child_ui(page_inner(page), Direction::Vertical);
         self.over_page_ui(&mut padded);
@@ -2431,6 +2439,8 @@ impl Shell {
     pub fn panel_ui(&mut self, outer: &mut Ui) {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(outer, &self.app);
+        // (Before a terminal's program is sent them)
+        self.area_key_actions(outer);
         // Floating in an area of its own, it slides in from its edge as it opens
         let shown = self.drawer_shown(outer, 1);
         let out = if self.tools_left { -outer.max_rect().width() } else { outer.max_rect().width() };
@@ -2794,6 +2804,52 @@ impl Shell {
         }
     }
 
+    /// What the keymap's keys for everywhere do: Search, the AI Guide, Open Terminals, and Open or Close Tools. Each
+    /// area drawn on its own (GTK's) hears only the keys pressed while it has focus, so each asks for them; a window
+    /// drawn whole asks once, in the bar (2026-12-14: only the bar asked, so on Linux they did nothing until the bar
+    /// was clicked).
+    fn key_actions(&mut self, ui: &mut Ui) {
+        // (In a window drawn whole, every key goes to another computer's screen while that has focus)
+        if self.whole && self.peer_has_keys() {
+            return;
+        }
+        // Search, wherever focus is, by the keymap: the editor's selection searched in Files
+        if ui.action("search.open") && shell_view::open_project(&self.app).is_some() {
+            let selection = (self.native_page == Some(NativePage::Files)).then(|| self.files.selection_text()).flatten();
+            self.search.toggle(selection, None);
+        }
+        // The AI Guide's Tools tab, wherever focus is, by the keymap: opened, or closed when it shows
+        if ui.action("ai.guide") {
+            if self.panel == Some(Panel::AiGuide) {
+                self.set_panel(None);
+            } else {
+                self.open_screen("ai-guide", None, None);
+            }
+        }
+        // Open or Close Tools, and Open Terminals, wherever focus is, by the keymap
+        if ui.action("tools.terminals") {
+            self.open_screen("terminals", None, None);
+        }
+        if ui.action("tools.toggle") {
+            match self.panel {
+                Some(_) => self.set_panel(None),
+                None => self.open_screen(TOOLS.first().map_or("terminals", |t| t.0), None, None),
+            }
+        }
+    }
+
+    /// Whether another computer's screen shows and is sent the keys pressed on the page.
+    fn peer_has_keys(&self) -> bool {
+        self.native_page == Some(NativePage::Peer) && self.peer_screen.takes_keys()
+    }
+
+    /// `key_actions` in an area other than the bar, which asks for them itself in a window drawn whole.
+    fn area_key_actions(&mut self, ui: &mut Ui) {
+        if !self.whole {
+            self.key_actions(ui);
+        }
+    }
+
     /// The bar's buttons, left to right in `ui`: a ticket's timer, Even Out Panes, Search, the environment and the
     /// VPN while a project is open, then Check for Updates, Save, the screen saver, Feedback and Tools; and the keys
     /// the keymap gives them, wherever focus is.
@@ -2854,32 +2910,10 @@ impl Shell {
         if crate::icons::button_tip(ui, SAVER_ICON, 38.0, SAVER_BUTTON, &format!("Start the screen saver ({}) now", saver.label())).clicked() && !crate::screen_saver::start_now() {
             self.alert(String::from("The screen saver can't show from here."), String::from("danger"));
         }
-        // Search, wherever focus is, by the keymap: the editor's selection searched in Files
-        if ui.action("search.open") && shell_view::open_project(&self.app).is_some() {
-            let selection = (self.native_page == Some(NativePage::Files)).then(|| self.files.selection_text()).flatten();
-            self.search.toggle(selection, None);
-        }
-        // The AI Guide's Tools tab, wherever focus is, by the keymap: opened, or closed when it shows
-        if ui.action("ai.guide") {
-            if self.panel == Some(Panel::AiGuide) {
-                self.set_panel(None);
-            } else {
-                self.open_screen("ai-guide", None, None);
-            }
-        }
+        self.key_actions(ui);
         // (Its conversation is read again for the screen shown each time its tab shows)
         if self.panel != Some(Panel::AiGuide) && self.ai_guide.open {
             self.ai_guide.hidden();
-        }
-        // Open or Close Tools, and Open Terminals, wherever focus is, by the keymap
-        if ui.action("tools.terminals") {
-            self.open_screen("terminals", None, None);
-        }
-        if ui.action("tools.toggle") {
-            match self.panel {
-                Some(_) => self.set_panel(None),
-                None => self.open_screen(TOOLS.first().map_or("terminals", |t| t.0), None, None),
-            }
         }
         if crate::icons::button(ui, FEEDBACK_ICON, 38.0, "Provide us your feedback").clicked() {
             self.feedback = Some((String::new(), None));
@@ -3056,36 +3090,47 @@ impl Shell {
     fn start_menu_ui(&mut self, ui: &mut Ui, bar: Rect, logo_at: Rect) {
         let logo = *self.bar_logo.get_or_insert_with(|| fabric_ui::images::decode(LOGO).ok().and_then(|image| ui.ctx().load_image(image.width, image.height, image.rgba)));
         if self.start_menu {
-            // As tall as what it holds (the nav's links as last measured), up to the window's top
+            // As tall as what it holds, up to the window's top
             let open = shell_view::open_project(&self.app);
             let screens = if open.is_some() { PROJECT_LINKS.len() } else { 0 };
-            let width = self.nav_w.max(nav_least(ui));
+            let least = nav_least(ui);
+            if let Some(open) = &open {
+                let (links, plugin_links) = self.nav_links(open);
+                self.measure_nav(ui, &links, &plugin_links);
+            }
+            let width = if open.is_some() { self.menu_w.min((bar.width() * 2.0 / 3.0).floor()).max(least) } else { least }.ceil();
             let laid = bottom_layout(width, screens + 1);
             let list_h = if open.is_some() { self.nav_list_h } else { 0.0 };
             let want = 36.0 + list_h + 4.0 + laid.height + 4.0;
             let window = ui.ctx().host_window_rect().or(ui.ctx().window_rect()).unwrap_or(bar);
             // (Up from the bar along the bottom, over its logo; down from under the logo along the top)
             let top = title_bar_top(&self.app);
-            let room = if top { window.max.y - 8.0 - logo_at.max.y } else { bar.max.y - (window.min.y + 8.0) }.max(LOGO_SIDE + 80.0);
+            let room = if top { window.max.y - 8.0 - logo_at.max.y } else { bar.max.y - (window.min.y + 8.0) }.max(LOGO_SIDE + 80.0).floor();
             let height = want.min(room).ceil();
             let x = if self.nav_right { bar.max.x - width } else { bar.min.x };
-            let y = if top { logo_at.max.y } else { bar.max.y - height };
-            let rect = Rect::from_min_size(vec2(x, y), vec2(width, height));
+            let at = |height: f32| Rect::from_min_size(vec2(x, if top { logo_at.max.y } else { bar.max.y - height }), vec2(width, height));
+            // Its popup is all the room there is, the menu drawn at its end by the bar: a popup of its own (GTK's) moved
+            // and sized as the folders open and close would show a frame or more out of place, its bottom off the bar
+            let (area, rect) = (at(room), at(height));
             let (before, before_page) = (self.page.path.clone(), self.native_page);
             let before_project = open.map(|o| o.path);
-            ui.floating_area("start-menu", rect, |ui| {
-                self.nav_body(ui, true);
+            ui.floating_parts("start-menu", area, |ui| {
+                self.nav_body(&mut ui.child_ui_clipped(rect, Direction::Vertical), true);
                 let line = ui.theme().text.alpha(0.25);
                 ui.paint_stroke(rect, line, 1.0, 0.0);
                 if ui.consume_plain_key(fabric_ui::Key::Escape) {
                     self.start_menu = false;
                 }
                 ui.area_motion(Motion::grow(logo_at.center()));
+                ((), vec![rect])
             });
             // (Going anywhere from it closes it: a page, a screen, another project)
             if self.page.path != before || self.native_page != before_page || shell_view::open_project(&self.app).map(|o| o.path) != before_project {
                 self.start_menu = false;
             }
+        } else {
+            // (Opened again, its folders show as they are, none of them moving)
+            self.nav_folds.clear();
         }
         let opened = ui.floating_area("start-logo", logo_at, |ui| {
             let id = ui.make_id("start-logo");
@@ -3111,6 +3156,7 @@ impl Shell {
     pub fn nav_ui(&mut self, ui: &mut Ui) {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
+        self.area_key_actions(ui);
         // Floating in an area of its own, it slides in from its edge as it opens
         let shown = self.drawer_shown(ui, 0);
         let out = if self.nav_right { ui.max_rect().width() } else { -ui.max_rect().width() };
@@ -3182,70 +3228,48 @@ impl Shell {
             }
         }
         if let Some(open) = &open {
-            let links = open.navigation.clone();
-            // The folders left open in this project, as it was last left (2026-12-08: the Jira folder closed again
-            // every time the project opened)
-            if self.open_groups_for.as_deref() != Some(open.path.as_str()) {
-                self.open_groups_for = Some(open.path.clone());
-                self.open_groups = shell_view::project_value(&self.app, NAV_OPEN_KEY)
-                    .and_then(|(_, v)| v.as_array().map(|keys| keys.iter().filter_map(|k| k.as_str().map(String::from)).collect()))
-                    .unwrap_or_default();
-            }
-            // The plugins' pages, below the project's own, as the web nav's second part
-            if std::mem::take(&mut self.plugins.changed) {
-                self.plugin_nav.refresh();
-            }
-            let plugin_links = self.plugin_nav.links().to_vec();
-            // The folders holding the page shown open as it shows, as Web UI's nav groups do (`openForPage`); closing
-            // one after stays as the user leaves it
-            let shown = self.page.path.split('?').next().unwrap_or_default().to_string();
-            let listed = links.len() + plugin_links.len();
-            if self.nav_opened_for != (shown.clone(), listed) {
-                self.nav_opened_for = (shown.clone(), listed);
-                for key in groups_holding(&links, &shown, "").into_iter().chain(groups_holding(&plugin_links, &shown, "")) {
-                    self.open_groups.insert(key);
+            let (links, plugin_links) = self.nav_links(open);
+            // (The start menu was sized to them before it was drawn)
+            if !menu {
+                let before = self.nav_w;
+                self.measure_nav(t, &links, &plugin_links);
+                if self.nav_w != before {
+                    t.request_repaint();
                 }
             }
-            self.nav_want = 0.0;
             let room = list.height();
             let mut l = t.child_ui(list, Direction::Vertical);
             let scroll_down = self.nav_scrolled_for.as_deref() != Some(open.path.as_str());
-            let mut measured = 0.0;
+            let list_h = self.nav_list_h;
             l.scroll_area("nav", room, |t| {
                 // (Fewer than there's room for: pushed down against the picker)
-                t.add_space((room - self.nav_list_h).max(0.0));
-                let start = t.cursor().y;
+                let scrolled = list.min.y - t.cursor().y;
+                t.add_space((room - list_h).max(0.0));
+                // (Scrolled past the end of a list getting shorter, which the scroll area learns only once it's drawn:
+                // drawn that much lower, its end stays where it was)
+                let start = t.cursor();
+                let past = (scrolled - (list_h - room).max(0.0)).max(0.0);
+                let mut rows = t.child_ui(Rect::from_min_size(start + vec2(0.0, past), vec2(t.available_width(), list_h)), Direction::Vertical);
                 for (index, link) in links.iter().enumerate() {
-                    self.link_ui(t, link, 0.0, "", Some(vec![index]));
+                    self.link_ui(&mut rows, link, 0.0, "", Some(vec![index]));
                 }
                 if !plugin_links.is_empty() {
-                    t.separator();
+                    let line = Rect::from_min_size(rows.cursor(), vec2(rows.available_width(), NAV_LINE_H));
+                    rows.child_ui(line, Direction::Vertical).separator();
+                    rows.add_space(NAV_LINE_H);
                     for link in &plugin_links {
-                        self.link_ui(t, link, 0.0, "", None);
+                        self.link_ui(&mut rows, link, 0.0, "", None);
                     }
                 }
-                measured = t.cursor().y - start;
+                drop(rows);
+                t.reserve(Rect::from_min_size(start, vec2(t.available_width(), list_h)));
                 // (More than there's room for: opened at the bottom, nearest the picker)
-                if scroll_down && measured > room {
-                    let end = t.cursor();
-                    t.scroll_to_rect(Rect::from_min_size(end - vec2(0.0, 1.0), vec2(1.0, 1.0)));
+                if scroll_down && list_h > room {
+                    t.scroll_to_rect(Rect::from_min_size(start + vec2(0.0, list_h - 1.0), vec2(1.0, 1.0)));
                 }
             });
-            if scroll_down && self.nav_list_h > 0.0 {
+            if scroll_down && list_h > 0.0 {
                 self.nav_scrolled_for = Some(open.path.clone());
-            }
-            if (measured - self.nav_list_h).abs() >= 1.0 {
-                self.nav_list_h = measured;
-                t.request_repaint();
-            }
-            // As wide as its widest link (and room for the scroll bar), at least 36 characters (half again Web UI's 24, so
-            // the project's name in the picker isn't cut short);
-            // the window's layout keeps it to two thirds of the window
-            let least = nav_least(t);
-            let want = (self.nav_want + NAV_PAD * 2.0 + 12.0).max(least).ceil();
-            if (want - self.nav_w).abs() >= 1.0 {
-                self.nav_w = want;
-                t.request_repaint();
             }
         }
         drop(top_ui);
@@ -3350,6 +3374,85 @@ impl Shell {
         }
     }
 
+    /// The open project's links and the plugins', the folders open that were left so, and those holding the page shown.
+    fn nav_links(&mut self, open: &shell_view::OpenProject) -> (Vec<NavLink>, Vec<NavLink>) {
+        let links = open.navigation.clone();
+        // The folders left open in this project, as it was last left (2026-12-08: the Jira folder closed again
+        // every time the project opened)
+        if self.open_groups_for.as_deref() != Some(open.path.as_str()) {
+            self.open_groups_for = Some(open.path.clone());
+            self.nav_folds.clear();
+            self.open_groups = shell_view::project_value(&self.app, NAV_OPEN_KEY)
+                .and_then(|(_, v)| v.as_array().map(|keys| keys.iter().filter_map(|k| k.as_str().map(String::from)).collect()))
+                .unwrap_or_default();
+        }
+        // The plugins' pages, below the project's own, as the web nav's second part
+        if std::mem::take(&mut self.plugins.changed) {
+            self.plugin_nav.refresh();
+        }
+        let plugin_links = self.plugin_nav.links().to_vec();
+        // The folders holding the page shown open as it shows, as Web UI's nav groups do (`openForPage`); closing
+        // one after stays as the user leaves it
+        let shown = self.page.path.split('?').next().unwrap_or_default().to_string();
+        let listed = links.len() + plugin_links.len();
+        if self.nav_opened_for != (shown.clone(), listed) {
+            self.nav_opened_for = (shown.clone(), listed);
+            for key in groups_holding(&links, &shown, "").into_iter().chain(groups_holding(&plugin_links, &shown, "")) {
+                self.open_groups.insert(key);
+            }
+        }
+        (links, plugin_links)
+    }
+
+    /// How tall the nav's list is and how wide it and the start menu are, worked out before they're drawn, so what's
+    /// drawn is never placed by the frame before's: each folder moved on as it opens or closes (`NavFold`).
+    fn measure_nav(&mut self, ui: &mut Ui, links: &[NavLink], plugin_links: &[NavLink]) {
+        let mut widest = (0.0, 0.0);
+        self.nav_list_h = self.measure_links(ui, links, 0.0, "", true, &mut widest);
+        if !plugin_links.is_empty() {
+            self.nav_list_h += NAV_LINE_H + self.measure_links(ui, plugin_links, 0.0, "", true, &mut widest);
+        }
+        // As wide as its widest link (and room for the scroll bar), at least 36 characters (half again Web UI's 24, so
+        // the project's name in the picker isn't cut short);
+        // the window's layout keeps it to two thirds of the window
+        let least = nav_least(ui);
+        let wide = |link: f32| (link + NAV_PAD * 2.0 + 12.0).max(least).ceil();
+        (self.nav_w, self.menu_w) = (wide(widest.0), wide(widest.1));
+    }
+
+    /// How tall `links` are in the nav, at `parent`; `widest` grows to the widest of those that show (while `seen`),
+    /// and of them all.
+    fn measure_links(&mut self, ui: &mut Ui, links: &[NavLink], indent: f32, parent: &str, seen: bool, widest: &mut (f32, f32)) -> f32 {
+        let row = crate::widgets::LINK_H + ui.theme().item_spacing.y;
+        let mut height = 0.0;
+        for link in links {
+            let want = crate::widgets::nav_item_width(ui, &link.icon, &link.name, indent, !link.children.is_empty());
+            widest.1 = widest.1.max(want);
+            if seen {
+                widest.0 = widest.0.max(want);
+            }
+            height += row;
+            if link.children.is_empty() {
+                continue;
+            }
+            let key = format!("{parent}/{}", link.name);
+            let (now, open) = (ui.ctx().input().time, self.open_groups.contains(&key));
+            let rest = if open { 1.0 } else { 0.0 };
+            let mut fold = self.nav_folds.get(&key).copied().unwrap_or(NavFold { at: rest, time: now, height: 0.0 });
+            fold.step(open, now);
+            if ui.theme().reduce_motion {
+                fold.at = rest;
+            }
+            if fold.at != rest {
+                ui.request_repaint();
+            }
+            fold.height = self.measure_links(ui, &link.children, indent + 16.0, &key, seen && fold.at > 0.0, widest);
+            height += fold.shown();
+            self.nav_folds.insert(key, fold);
+        }
+        height
+    }
+
     /// A nav link, or a folder of them at `parent` (the names of the folders it's in), opened in place; one of the
     /// project's own (at `at` in its navigation) has a menu to make, rename, move and delete pages.
     fn link_ui(&mut self, ui: &mut Ui, link: &NavLink, indent: f32, parent: &str, at: Option<Vec<usize>>) {
@@ -3357,8 +3460,6 @@ impl Shell {
             Some(NativePage::Page) | Some(NativePage::Plugin) | None => self.page.path.split('?').next() == Some(url),
             Some(page) => page.path() == url,
         };
-        let want = crate::widgets::nav_item_width(ui, &link.icon, &link.name, indent, !link.children.is_empty());
-        self.nav_want = self.nav_want.max(want);
         if link.children.is_empty() && link.url.is_some() {
             let selected = link.url.as_deref().is_some_and(shown);
             let r = crate::widgets::nav_link(ui, &link.icon, &link.name, selected, indent);
@@ -3393,13 +3494,21 @@ impl Shell {
             let mut kept: Vec<&String> = self.open_groups.iter().collect();
             kept.sort();
             self.keep_project_value(NAV_OPEN_KEY, serde_json::json!(kept));
+            // (It opens or closes from the next frame on)
+            ui.request_repaint();
         }
-        if open {
+        // As much of what's in it as shows while it opens or closes, from its top. (Its ids are its own, so opening or
+        // closing it doesn't move those of the links after it)
+        let Some(fold) = self.nav_folds.get(&key).copied().filter(|f| f.at > 0.0) else { return };
+        let place = Rect::from_min_size(ui.cursor(), vec2(ui.available_width(), fold.shown()));
+        ui.push_id(("nav-folder", &key), |ui| {
+            let mut inside = ui.child_ui_clipped(place, Direction::Vertical);
             for (index, child) in link.children.iter().enumerate() {
                 let inner = at.as_ref().map(|at| [at.as_slice(), &[index]].concat());
-                self.link_ui(ui, child, indent + 16.0, &key, inner);
+                self.link_ui(&mut inside, child, indent + 16.0, &key, inner);
             }
-        }
+        });
+        ui.add_space(place.height());
     }
 }
 
@@ -3471,6 +3580,39 @@ fn groups_holding(links: &[NavLink], path: &str, parent: &str) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// How long a nav folder takes to open or close, in seconds.
+const FOLD: f64 = 0.3;
+
+/// How tall the line between the project's links and the plugins' is, with the space round it.
+const NAV_LINE_H: f32 = 9.0;
+
+/// A folder of the nav, opening or closing.
+#[derive(Clone, Copy, Debug, Default)]
+struct NavFold {
+    /// How far open it is, 0 to 1, at a steady pace, and when that was worked out.
+    at: f64,
+    time: f64,
+    /// How tall what's in it is, whole.
+    height: f32,
+}
+
+impl NavFold {
+    /// Moves it on to `now`, toward `open`. It starts from rest by a frame at most, however long ago it was last
+    /// drawn, and a slow frame moves it on by little enough that its way there still shows.
+    fn step(&mut self, open: bool, now: f64) {
+        let most = if self.at == 0.0 || self.at == 1.0 { 1.0 / 60.0 } else { 0.1 };
+        let by = (now - self.time).clamp(0.0, most) / FOLD;
+        self.at = if open { (self.at + by).min(1.0) } else { (self.at - by).max(0.0) };
+        self.time = now;
+    }
+
+    /// How much of what's in it shows, in whole points: slow to start and to stop.
+    fn shown(&self) -> f32 {
+        let eased = self.at * self.at * (3.0 - 2.0 * self.at);
+        (self.height * eased as f32).round()
+    }
 }
 
 /// The nav's narrowest: 36 characters of its text, half again Web UI's (`min-width: 24ch`), which cut the project's
@@ -4046,13 +4188,17 @@ mod tests {
         }
     }
 
+    /// A link, a folder of five and a link after it.
+    const FOLDERS: &str = r#"[{"name":"Start","icon":"page","url":"/start"},{"name":"Docs","icon":"folder","children":[{"name":"One","icon":"page","url":"/one"},{"name":"Two","icon":"page","url":"/two"},{"name":"Three","icon":"page","url":"/three"},{"name":"Four","icon":"page","url":"/four"},{"name":"A link with a name a good deal longer than the others have","icon":"page","url":"/five"}]},{"name":"Last","icon":"page","url":"/last"}]"#;
+
     /// Opens `path` as the app does, with one page and a folder of one.
     async fn open(app: &AppCtx, root: &std::path::Path) {
+        open_with(app, root, r#"[{"name":"Start","icon":"page","url":"/start"},{"name":"Docs","icon":"folder","children":[{"name":"Install","icon":"page","url":"/install"}]}]"#).await;
+    }
+
+    async fn open_with(app: &AppCtx, root: &std::path::Path, nav: &str) {
         std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
-        std::fs::write(
-            root.join(".taskproxy/Navigation.json"),
-            r#"[{"name":"Start","icon":"page","url":"/start"},{"name":"Docs","icon":"folder","children":[{"name":"Install","icon":"page","url":"/install"}]}]"#,
-        )
+        std::fs::write(root.join(".taskproxy/Navigation.json"), nav)
         .unwrap();
         let path = root.to_string_lossy().replace('\\', "/");
         let args = |value: serde_json::Value| taskproxy::commands::Args::new(value).unwrap();
@@ -4122,6 +4268,127 @@ mod tests {
         wait_for("kept closed", || shell_view::project_value(&app, NAV_OPEN_KEY).is_some_and(|(_, v)| v == serde_json::json!([]))).await;
     }
 
+    /// Whether two places are one, but for how sums of points round.
+    fn same_place(a: Rect, b: Rect) -> bool {
+        let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01;
+        near(a.min, b.min) && near(a.max, b.max)
+    }
+
+    /// The start menu opened in a window 1000 by `height`, with the project `nav` describes.
+    async fn start_menu(nav: &str, height: f32) -> (Harness<'static>, Rc<RefCell<Shell>>, tempfile::TempDir) {
+        let (app, dir) = app();
+        open_with(&app, dir.path(), nav).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let size = vec2(1000.0, height);
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        window.set_size(size).step();
+        window.click(Role::Button, "Close navigation").steps(2);
+        window.click(Role::Button, "Open the start menu").steps(30);
+        (window, shell, dir)
+    }
+
+    /// Opening and closing a folder in the start menu moves what's above it smoothly, over 300 ms, and nothing below
+    /// it: the menu's bottom stays on the favorites bar in every frame (2026-12-14: it was placed by its height a frame
+    /// before, so it jumped off the bar and back each time).
+    #[tokio::test]
+    async fn a_folder_opens_and_closes_smoothly_with_the_start_menus_bottom_in_place() {
+        let (mut window, _shell, _dir) = start_menu(FOLDERS, 900.0).await;
+        let top = |w: &Harness<'static>| w.get(Role::Button, "Close menu").rect.min.y;
+        let below = |w: &Harness<'static>| [w.get(Role::ToggleButton, "Last").rect, w.get(Role::Button, "Agents").rect, w.get(Role::Button, "Close the start menu").rect];
+        let (closed, still) = (top(&window), below(&window));
+        let popup = |w: &mut Harness<'static>| w.ctx().popup_rects().to_vec();
+        let popups = popup(&mut window);
+        for opening in [true, false] {
+            window.click(Role::Button, "Docs");
+            let mut tops = vec![top(&window)];
+            for frame in 0..24 {
+                window.step();
+                assert!(below(&window).iter().zip(&still).all(|(now, was)| same_place(*now, *was)), "frame {frame}, opening {opening}: {:?} {still:?}", below(&window));
+                assert_eq!(popup(&mut window), popups, "its popup is never moved or sized: frame {frame}, opening {opening}");
+                // The links stay one after another: the folder right under the one before it
+                let (start, docs) = (window.get(Role::ToggleButton, "Start").rect, window.get(Role::Button, "Docs").rect);
+                assert!((docs.min.y - start.max.y).abs() < 8.0, "{start:?} {docs:?}");
+                tops.push(top(&window));
+            }
+            let moves: Vec<f32> = tops.windows(2).map(|t| if opening { t[0] - t[1] } else { t[1] - t[0] }).collect();
+            let moved: f32 = moves.iter().sum();
+            assert!(moves.iter().all(|m| *m >= 0.0 && *m < moved / 4.0), "a little each frame, one way: {moves:?}");
+            let frames = moves.iter().rposition(|m| *m > 0.0).unwrap() + 1;
+            assert!((15..=20).contains(&frames), "over about 300 ms (18 frames): {frames} {moves:?}");
+            assert_eq!(top(&window) == closed, !opening);
+            assert_eq!(window.query(Role::ToggleButton, "Two").is_some(), opening);
+        }
+    }
+
+    /// With more links than there's room for, scrolled to the end, a folder closing leaves the links after it in place
+    /// in every frame.
+    #[tokio::test]
+    async fn a_folder_closing_in_a_scrolled_start_menu_leaves_the_links_after_it_in_place() {
+        let (mut window, shell, _dir) = start_menu(FOLDERS, 450.0).await;
+        window.click(Role::Button, "Docs").steps(24);
+        // (Opened again, it's scrolled to its end)
+        shell.borrow_mut().nav_scrolled_for = None;
+        window.steps(3);
+        let last = |w: &Harness<'static>| w.get(Role::ToggleButton, "Last").rect;
+        let still = last(&window);
+        let header = window.get(Role::Button, "Close menu").rect;
+        assert!(window.get(Role::ToggleButton, "Start").rect.min.y < header.max.y, "scrolled: its first link is out of sight");
+        window.click(Role::Button, "Docs");
+        for frame in 0..24 {
+            window.step();
+            assert!(same_place(last(&window), still), "frame {frame}: {:?} {still:?}", last(&window));
+        }
+        assert!(window.query(Role::ToggleButton, "Two").is_none());
+    }
+
+    /// A folder's opening counts only the time it was drawn in, and turns back from where it got to.
+    #[test]
+    fn a_nav_fold_goes_from_rest_by_a_frame_and_ends_where_its_going() {
+        let mut fold = NavFold { at: 0.0, time: 0.0, height: 100.0 };
+        fold.step(true, 60.0);
+        assert!(fold.at > 0.0 && fold.at < 0.1, "a minute idle isn't counted: {}", fold.at);
+        fold.step(true, 60.15);
+        let part = fold.shown();
+        assert!(part > 0.0 && part < 100.0);
+        // Turned back partway, it goes on from where it was; a clock gone back moves it by nothing
+        fold.step(false, 60.15);
+        assert_eq!(fold.shown(), part);
+        fold.step(false, 10.0);
+        assert_eq!(fold.shown(), part);
+        for frame in 1..40 {
+            fold.step(false, 10.0 + f64::from(frame) / 60.0);
+        }
+        assert_eq!((fold.at, fold.shown()), (0.0, 0.0));
+    }
+
+    /// The keys for everywhere work in each of the window's areas, each drawn on its own as GTK's are, with focus only
+    /// there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_keys_for_everywhere_work_in_every_area_of_the_window() {
+        use fabric_ui::{Key, Modifiers};
+        let (app, dir) = app();
+        open(&app, dir.path()).await;
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        shell.borrow_mut().set_panel(Some(Panel::Variables));
+        type Draw = fn(&mut Shell, &mut Ui);
+        let areas: [(&str, Draw); 4] = [("nav", Shell::nav_ui), ("page", Shell::native_page_ui), ("Tools", Shell::panel_ui), ("bar", Shell::favorites_ui)];
+        for (name, draw) in areas {
+            let drawn = shell.clone();
+            let mut area = Harness::new(move |ui| draw(&mut drawn.borrow_mut(), ui));
+            area.set_size(vec2(900.0, 700.0)).steps(2);
+            let keys = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
+            assert!(!shell.borrow().search.open);
+            area.shortcut(keys, Key::F).step();
+            assert!(shell.borrow().search.open, "Search opens from the {name}");
+            area.shortcut(keys, Key::F).step();
+            assert!(!shell.borrow().search.open, "and closes from the {name}");
+            area.shortcut(keys, Key::I).step();
+            assert_eq!(shell.borrow().panel, Some(Panel::AiGuide), "the AI Guide opens from the {name}");
+            shell.borrow_mut().set_panel(Some(Panel::Variables));
+        }
+    }
+
     #[test]
     fn with_no_project_open_the_nav_has_the_dashboard_and_no_projects_screens() {
         let (app, _dir) = app();
@@ -4151,8 +4418,7 @@ mod tests {
         nav.step();
         assert_eq!(nav.get(Role::Button, "Docs").expanded, Some(true));
         assert!(nav.query(Role::ToggleButton, "Install").is_some());
-        nav.click(Role::Button, "Docs").step();
-        nav.step();
+        nav.click(Role::Button, "Docs").steps(24);
         assert!(nav.query(Role::ToggleButton, "Install").is_none(), "closed again by the user");
     }
 
@@ -4316,12 +4582,11 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
         let mut nav = nav(shell.clone());
         nav.step();
-        nav.click(Role::Button, "Team").step();
-        nav.click(Role::Button, "Ops").step();
+        nav.click(Role::Button, "Team").steps(24);
+        nav.click(Role::Button, "Ops").steps(24);
         let guides = nav.all(Role::Button).into_iter().filter(|b| b.label == "Guides").collect::<Vec<_>>();
         assert_eq!(guides.len(), 2);
-        nav.click_at(guides[0].rect.center()).step();
-        nav.step();
+        nav.click_at(guides[0].rect.center()).steps(24);
         assert!(nav.query(Role::ToggleButton, "Team guide").is_some());
         assert!(nav.query(Role::ToggleButton, "Ops guide").is_none(), "the other Guides stays closed");
     }
@@ -4339,7 +4604,7 @@ mod tests {
         nav.click(Role::ToggleButton, "Start").step();
         // (Install is in a folder, closed until it's opened)
         assert!(nav.query(Role::ToggleButton, "Install").is_none());
-        nav.click(Role::Button, "Docs").step();
+        nav.click(Role::Button, "Docs").steps(24);
         nav.click(Role::ToggleButton, "Install").step();
         // (Routes the app has no page for say so)
         assert_eq!((shell.borrow().native_page, shell.borrow().page.path.as_str()), (Some(NativePage::NotFound), "/install"));

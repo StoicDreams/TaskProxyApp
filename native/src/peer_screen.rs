@@ -362,6 +362,11 @@ impl PeerScreen {
         self.shared.lock().map(|s| s.frames).unwrap_or(0)
     }
 
+    /// Whether keys pressed now go to the other computer: its screen has focus, and they weren't given back.
+    pub fn takes_keys(&self) -> bool {
+        self.focused.load(Ordering::SeqCst) && !self.released
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         // (The keymap's actions, as bound now, for drawing on its own too)
         crate::keys::apply(ui, &self.app);

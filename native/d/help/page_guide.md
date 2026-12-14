@@ -165,7 +165,7 @@ Shows as:
 
 **Pictures and videos** on a line of their own show in the page: `![Chart](../media/chart.png)`. See **Editing Pages** for pasting, sizes, posters and galleries. A picture inside a sentence shows its name.
 
-**Websites** show in the page in a code block whose language is `web:` and the address, then a colon and the height: in `px`, or in `vh`, a share of the window's height (`80vh` is four fifths of it). It is as wide as the segment, 480 points tall when no height is given, and the block's text shows above it to say what the site is. A website is shown on its own, apart from Task Proxy: it can't reach Task Proxy, your files or the app's own servers, it keeps its sign-ins and data apart from your browser's (for each project, and each environment unless **Manage Environments** in Variables says to share them), and links that open a new window open in your browser. **Back**, **Forward**, **Reload**, its address and **Open in the browser** are above it, and **Reset** goes back to the block's own address, wherever its links have taken it.
+**Websites** show in the page in a code block whose language is `web:` and the address, then a colon and the height: in `px`, or in `vh`, a share of the window's height (`80vh` is four fifths of it). It is as wide as the segment, 480 points tall when no height is given, and the block's text shows above it to say what the site is. A website is shown on its own, apart from Task Proxy: it can't reach Task Proxy, your files or the app's own servers, it keeps its sign-ins and data apart from your browser's (for each project, and each environment unless **Manage Environments** in Variables says to share them), and links that open a new window open in your browser. **Back**, **Forward**, **Reload**, its address and **Open in the browser** are above it, and **Reset** goes back to the block's own address, wherever its links have taken it. Drag the edge under it to change its height (or move the edge with **Up** and **Down**); the height is kept with the project on this computer, and the page itself isn't changed. Double-click the edge to go back to the height the block gives.
 
 ````md:A website
 ```web:https://example.com/status:60vh
@@ -173,7 +173,7 @@ The team's status page: check it's green before deploying.
 ```
 ````
 
-An address without `https://` is taken as https, and `localhost` as http, with its port before the height: `web:localhost:3000:80vh`. In a project not trusted, the website waits for **Load Website** (see **Editing Pages**).
+An address without `https://` is taken as https, and `localhost` as http, with its port before the height: `web:localhost:3000:80vh`. For a local site on https, write the `https://`; on Linux its development certificate needn't be trusted first, when the site is on this computer itself (`localhost`, a name ending in `.localhost`, or `127.0.0.1`). Every other site's certificate must be trusted. In a project not trusted, the website waits for **Load Website** (see **Editing Pages**).
 
 **Comments** (`<!-- like this -->`) don't show, except those that make tabs (below) and layout components (see **Layout**). Other HTML tags show only the text inside them (see **HTML & Components**).
 
