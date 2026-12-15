@@ -156,6 +156,15 @@ fn main() {
         }
     }
     windows_app_id();
+    // An AppImage's websites: GLib loads its TLS module from inside it (what the app starts for a script or a program
+    // of the computer's doesn't get this, `common::host_env_changes`)
+    #[cfg(target_os = "linux")]
+    if let (Some(appdir), Ok(exe)) = (std::env::var_os("APPDIR"), std::env::current_exe())
+        && let Some(modules) = webkit_check::tls_modules(std::path::Path::new(&appdir), &exe)
+    {
+        // SAFETY: the process's one thread so far; nothing else reads the environment yet
+        unsafe { std::env::set_var("GIO_MODULE_DIR", modules) };
+    }
     let dir = data_dir();
     if let Ok(dir) = &dir
         && std::fs::create_dir_all(dir).is_ok()

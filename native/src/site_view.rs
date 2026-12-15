@@ -74,6 +74,8 @@ pub enum Resize {
 
 /// The edge under a site, dragged to size it.
 const SIZE_BAR: f32 = 10.0;
+/// The side of the button after a site's address, which opens it in the browser.
+const OPEN_SIDE: f32 = 26.0;
 
 /// The least and most a site may be sized to, in points.
 const LEAST_HEIGHT: f32 = 160.0;
@@ -292,7 +294,10 @@ impl Sites {
                 command = Some(Command::Load(start.to_string()));
             }
             let mut address = state.address.clone();
-            let field = ui.text_edit(&mut address, "Address");
+            // (The field takes the row but the button after it: filling it all put the button off the page's edge)
+            let room = ui.available_width() - OPEN_SIDE - ui.theme().item_spacing.x;
+            let rect = ui.allocate(vec2(room.max(0.0), ui.theme().row_height));
+            let field = ui.child_ui(rect, fabric_ui::Direction::Vertical).text_edit(&mut address, "Address");
             if field.changed() {
                 self.states.entry(key.to_string()).or_default().address = address.clone();
             }
@@ -301,7 +306,7 @@ impl Sites {
             {
                 command = Some(Command::Load(url));
             }
-            if crate::icons::button(ui, "arrow-corner-from-square", 26.0, "Open in the browser").clicked() && allowed(&state.url) {
+            if crate::icons::button(ui, "arrow-corner-from-square", OPEN_SIDE, "Open in the browser").clicked() && allowed(&state.url) {
                 self.open.push(state.url.clone());
             }
         });
@@ -803,6 +808,23 @@ mod tests {
         harness.click(fabric_ui::Role::Button, "Reset").step();
         assert_eq!(sites.borrow_mut().take().1, vec![(String::from("docs"), Command::Load(String::from("https://example.com/docs")))]);
         assert_eq!(sites.borrow().states["docs"].address, "https://example.com/docs");
+    }
+
+    /// The button after the address is all on the page, to be clicked: the address takes only the rest of the row.
+    #[test]
+    fn the_button_that_opens_a_site_in_the_browser_is_on_the_page() {
+        let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
+        let drawn = sites.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, "docs", "https://example.com/docs", 200.0, "repo/default");
+        });
+        harness.set_size(vec2(600.0, 400.0)).step();
+        let button = harness.get(fabric_ui::Role::Button, "Open in the browser").rect;
+        assert!(button.max.x <= 600.0, "{button:?}");
+        let field = harness.get(fabric_ui::Role::TextInput, "Address").rect;
+        assert!(field.width() > 0.0 && field.max.x <= button.min.x, "{field:?} {button:?}");
+        harness.click(fabric_ui::Role::Button, "Open in the browser").step();
+        assert_eq!(sites.borrow().open, vec![String::from("https://example.com/docs")]);
     }
 
     #[test]

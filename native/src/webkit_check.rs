@@ -1,7 +1,7 @@
 //! Whether WebKit can start a web view here: its helper programs must be where the WebKit library loaded starts them
 //! from. Only the standard library, so the end-to-end tests (e2e/) check this computer's own WebKit with it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Why WebKit can't start a web view in this process: its helper programs (WebKitNetworkProcess, WebKitWebProcess)
 /// aren't where the WebKit library loaded here starts them from. An AppImage made on another distribution kept the
@@ -49,9 +49,31 @@ pub fn missing_helpers(folder: &Path) -> Option<String> {
     (!missing.is_empty()).then(|| format!("Websites and previews can't be shown here: WebKit's {} isn't in {}. Installing Task Proxy's .deb, or a newer AppImage, puts it there.", missing.join(" and "), folder.display()))
 }
 
+/// Where an AppImage keeps GLib's TLS module (the webkit plugin, native/packaging, puts it there), when `exe` is the
+/// app running from the AppImage unpacked at `appdir`. The GLib it bundles looks for the module only in the folder it
+/// was built for, so without being told, no https site loads.
+pub fn tls_modules(appdir: &Path, exe: &Path) -> Option<PathBuf> {
+    // (APPDIR is also there in a program another AppImage started)
+    if !exe.starts_with(appdir) {
+        return None;
+    }
+    Some(appdir.join("usr/lib/gio/modules")).filter(|folder| folder.is_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_appimage_gives_its_own_tls_modules_only_to_the_app_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("usr/bin/taskproxy-native");
+        assert_eq!(tls_modules(dir.path(), &exe), None, "an AppImage without them");
+        let modules = dir.path().join("usr/lib/gio/modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        assert_eq!(tls_modules(dir.path(), &exe), Some(modules));
+        assert_eq!(tls_modules(dir.path(), Path::new("/usr/bin/taskproxy-native")), None, "installed, and started from another AppImage");
+    }
 
     #[test]
     fn webkits_helper_folder_is_read_from_its_library_and_checked() {
