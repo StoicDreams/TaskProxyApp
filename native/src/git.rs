@@ -271,6 +271,11 @@ pub struct Git {
     pub(super) tabs: tabs::State,
     /// Open in Files was asked for, for the window to show Files.
     pub open_files: bool,
+    /// A line of the diff was clicked, for the window to show in Files: its file (in the project) and its line there,
+    /// from 0.
+    pub open_line: Option<(String, usize)>,
+    /// The press on the diff, to tell a click on a line from text being selected.
+    diff_press: DiffPress,
     /// Run Before Commit waits for the project to be trusted, which the user is asked to do.
     pub trust: bool,
     /// Run Before Commit in a protected environment waits for the question; once answered, the commit is sent
@@ -642,6 +647,8 @@ impl Git {
             last_fetch: BTreeMap::new(),
             tabs: tabs::State::default(),
             open_files: false,
+            open_line: None,
+            diff_press: DiffPress::default(),
             trust: false,
             confirm_env: crate::protect::Confirm::default(),
             env_confirmed: false,
@@ -2371,7 +2378,11 @@ impl Git {
         }
         let Some((_, diff)) = self.diff.clone() else { return };
         let found = self.found.as_mut().filter(|f| self.selected.as_deref() == Some(f.path.as_str()));
-        diff_ui(ui, &diff, found);
+        let clicked = diff_ui(ui, &diff, found, &mut self.diff_press);
+        // (A deleted file has no line to go to)
+        if let Some(line) = clicked.filter(|_| !deleted) {
+            self.open_line = Some((full, line));
+        }
     }
 
     /// Opens search's result in a changed file: the line (from 0, in the file now) its diff is scrolled to, and what
@@ -2633,7 +2644,41 @@ fn gap(ui: &mut Ui) {
     ui.add_space((PAD - spacing).max(0.0));
 }
 
-fn diff_ui(ui: &mut Ui, lined: &LinedUp, mut found: Option<&mut DiffFound>) {
+/// The primary button's press on a diff. Its lines are clicked to open them in Files and dragged over to select their
+/// text, and a press with text selected takes the selection away, so only a press let go where it was, with nothing
+/// selected, is a click.
+#[derive(Clone, Copy, Debug, Default)]
+struct DiffPress {
+    at: Option<fabric_ui::Vec2>,
+    /// It moved, or took a selection away.
+    other: bool,
+    /// Some of the diff's text was selected when last drawn.
+    selected: bool,
+}
+
+impl DiffPress {
+    /// How far the pointer moves from where it was pressed before it's a drag.
+    const STILL: f32 = 4.0;
+
+    fn follow(&mut self, pointer: Option<fabric_ui::Vec2>, pressed: bool) {
+        if pressed {
+            (self.at, self.other) = (pointer, self.selected);
+        }
+        if let (Some(from), Some(p)) = (self.at, pointer) {
+            self.other |= (p - from).length() > Self::STILL;
+        }
+    }
+}
+
+/// The line (from 0) of the file as it is now for row `at` of a diff: its own, or for a line removed, the line now where
+/// it was.
+fn line_now(pairs: &[git_model::Pair], at: usize) -> Option<usize> {
+    let new = |p: &git_model::Pair| p.new.as_ref().map(|(n, _)| n.saturating_sub(1));
+    pairs[at..].iter().find_map(new).or_else(|| pairs[..at].iter().rev().find_map(new))
+}
+
+/// Draws a diff. Returns the line clicked, from 0, as it is in the file now.
+fn diff_ui(ui: &mut Ui, lined: &LinedUp, mut found: Option<&mut DiffFound>, press: &mut DiffPress) -> Option<usize> {
     let (pairs, rows) = (&lined.pairs, &lined.rows);
     let theme = ui.theme().clone();
     // A search result's line: its row scrolled to once, the text found marked on it (the file as it is now)
@@ -2659,6 +2704,9 @@ fn diff_ui(ui: &mut Ui, lined: &LinedUp, mut found: Option<&mut DiffFound>) {
     ui.paint_rect(full, shade, 0.0);
     let input = ui.ctx().input();
     let left_alone = input.wheel == vec2(0.0, 0.0) && !input.primary.pressed && input.events.is_empty();
+    press.follow(input.pointer, input.primary.pressed);
+    let released = input.primary.released;
+    let mut any_selected = false;
     if let Some(f) = found.as_mut().filter(|f| f.revealed && !left_alone) {
         f.revealed_in = None;
     }
@@ -2670,7 +2718,7 @@ fn diff_ui(ui: &mut Ui, lined: &LinedUp, mut found: Option<&mut DiffFound>) {
     if let Some(row) = reveal {
         options = options.reveal(row);
     }
-    ui.virtual_list(
+    let list = ui.virtual_list(
         "diff",
         options,
         &mut selection,
@@ -2737,6 +2785,7 @@ fn diff_ui(ui: &mut Ui, lined: &LinedUp, mut found: Option<&mut DiffFound>) {
                 let selected = galley.map(|g| {
                     let at = vec2(cell.min.x + gutter + 8.0, top + 2.0);
                     let selected = ui.text_region_id(regions[k.min(1)], |ui| ui.select_painted(&r, at, &g, text));
+                    any_selected |= selected.is_some();
                     ui.paint_galley(at, &g, theme.text);
                     selected
                 });
@@ -2752,6 +2801,10 @@ fn diff_ui(ui: &mut Ui, lined: &LinedUp, mut found: Option<&mut DiffFound>) {
         }
         f.marked = marked;
     }
+    press.selected = any_selected;
+    // (A click asked for by a screen reader has no press)
+    let row = list.clicked.filter(|_| !(released && press.other))?;
+    line_now(pairs, rows[row]?)
 }
 
 #[cfg(test)]
@@ -3151,6 +3204,35 @@ mod tests {
         harness.scroll_at(line.center(), vec2(0.0, 1.0e6)).steps(3);
         harness.set_size(vec2(1200.0, 640.0)).steps(5);
         assert!(harness.query(fabric_ui::Role::Label, "Added: the Rollout is here").is_none(), "not scrolled back to");
+    }
+
+    /// A line of the diff clicked asks for its file at that line as it is now, a removed line at the line now in its
+    /// place; text dragged over is selected, and a click that takes the selection away opens nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_of_the_diff_clicked_opens_its_file_there_and_a_drag_selects_its_text() {
+        let (app, dir) = project().await;
+        std::fs::write(dir.path().join("repo/a.txt"), "zero\none\nthree\n").unwrap();
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes.iter().any(|c| c.path == "a.txt")).await;
+        git.borrow_mut().select("a.txt");
+        until(&git, &mut harness, |g| g.selected.as_deref() == Some("a.txt") && matches!(g.sides, Some(Ok(_)))).await;
+        harness.steps(3);
+        let open = |harness: &mut Harness, label: &str| {
+            harness.click(Role::Label, label).step();
+            git.borrow_mut().open_line.take()
+        };
+        assert_eq!(open(&mut harness, "Added: zero"), Some((String::from("a.txt"), 0)));
+        assert_eq!(open(&mut harness, "Removed: two"), Some((String::from("a.txt"), 2)), "the line now where it was");
+        let line = harness.get(Role::Label, "Added: zero").rect;
+        let text = |x: f32| fabric_ui::vec2(line.min.x + 70.0 + x, line.center().y);
+        harness.drag_at(text(0.0), text(60.0), 4).step();
+        assert!(harness.get(Role::Label, "Added: zero").text_selection.is_some());
+        assert_eq!(git.borrow_mut().open_line.take(), None, "selecting isn't clicking");
+        harness.click(Role::Label, "Removed: two").step();
+        assert_eq!(git.borrow_mut().open_line.take(), None, "that click only took the selection away");
+        harness.steps(60);
+        harness.click(Role::Label, "Removed: two").step();
+        assert!(git.borrow_mut().open_line.take().is_some());
     }
 
     /// Plugins' cards about the branch show under the status, as the web one's; an answer to an older load is left.

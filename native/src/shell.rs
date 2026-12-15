@@ -1813,6 +1813,11 @@ impl Shell {
                 if std::mem::take(&mut self.git.open_files) {
                     self.go(NativePage::Files.path());
                 }
+                // A line of the diff clicked: its file in Files, at the line
+                if let Some((path, line)) = self.git.open_line.take() {
+                    self.go(NativePage::Files.path());
+                    self.files.go_to_line_centered(&path, line);
+                }
                 // What a plugin's branch card asked for
                 for (text, variant) in std::mem::take(&mut self.git.alerts) {
                     self.alert(text, variant);

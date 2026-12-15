@@ -7,7 +7,8 @@
 //! manager's own command in Terminals, in the folder of the file that names it: on a branch of its own if asked (the
 //! commit message drafted), and with the project's tests run after if asked. Before updating, the release notes
 //! between the two versions are read (`dependency_notes`): the releases of the package's GitHub repository, as its
-//! registry names it, else a link to its changelog.
+//! registry names it, else a link to its changelog. A check's results are kept with the project (`RESULTS_FILE`), so
+//! they're shown when it's next opened (`dependencies_saved`), here or on a teammate's computer.
 
 use crate::app::AppCtx;
 use crate::os::{HttpGet, HttpSend};
@@ -15,6 +16,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
+
+/// The project's file keeping its last check: `{checked, dependencies}`, when it was made (ms) and its rows as
+/// `look_up` gives them.
+pub const RESULTS_FILE: &str = ".taskproxy/dependencies.json";
 
 /// The most dependencies looked up at once.
 const AT_ONCE: usize = 8;
@@ -360,11 +365,13 @@ pub fn update_command(d: &Dependency, to: &str) -> Option<String> {
 
 /// Looks one dependency up: `{manager, file, name, range, current, dev, inRange, newest, step, vulnerable: [{id,
 /// summary, fixed, ...advisory}], notices: [{id, summary, kind, ...advisory}], update?}` (see `advisory`): `notices` are informational advisories (a crate no
-/// longer maintained), never counted as vulnerable.
-async fn look_up(app: &AppCtx, d: Dependency) -> Value {
+/// longer maintained), never counted as vulnerable. With it, whether its registry answered, and whether OSV did.
+async fn look_up(app: &AppCtx, d: &Dependency) -> (Value, bool, bool) {
     let os = crate::os::of(app);
     let (url, headers) = registry(d.manager, &d.name);
     let answer = os.http_get(HttpGet { url, headers, most: MOST, https_only: true, timeout: Duration::from_secs(20) }).await;
+    // (A package a registry says it doesn't have, as a private one, is an answer too)
+    let registry_answered = answer.as_ref().is_ok_and(|a| a.is_success() || a.status == 404);
     let mut versions = answer.ok().filter(|a| a.is_success()).and_then(|a| serde_json::from_slice::<Value>(&a.body).ok()).map(|a| versions_in(d.manager, &a)).unwrap_or_default();
     // (Only NuGet versions listed and supporting each framework the projects build for are offered: the newest
     // ASP.NET Core packages support only the newest .NET)
@@ -376,21 +383,19 @@ async fn look_up(app: &AppCtx, d: Dependency) -> Value {
             found.is_none_or(|(_, listed, groups)| *listed && frameworks::supports(groups, &d.frameworks))
         });
     }
-    let current = version(&d.current);
     let newest = versions.iter().max().cloned();
     let in_range = versions.iter().filter(|v| fits(d.manager, &d.range, v)).max().cloned();
-    let step_to = match (&current, &newest) {
-        (Some(c), Some(n)) => step(c, n),
-        _ => "",
-    };
     // Notices against the version used
     let (mut vulnerable, mut notices) = (Vec::new(), Vec::new());
+    let mut osv_answered = d.current.is_empty();
     if !d.current.is_empty() {
         let body = json!({ "version": d.current, "package": { "name": d.name, "ecosystem": ecosystem(d.manager) } }).to_string();
         let send = HttpSend { method: String::from("POST"), url: String::from("https://api.osv.dev/v1/query"), headers: vec![(String::from("Content-Type"), String::from("application/json"))], body: body.into_bytes(), most: MOST, timeout: Duration::from_secs(20), via: None };
         if let Ok(reply) = os.http_send(send).await
+            && (200..300).contains(&reply.status)
             && let Ok(found) = serde_json::from_slice::<Value>(&reply.body)
         {
+            osv_answered = true;
             for v in found["vulns"].as_array().into_iter().flatten() {
                 let fixed = v["affected"].as_array().into_iter().flatten().flat_map(|a| a["ranges"].as_array().into_iter().flatten()).flat_map(|r| r["events"].as_array().into_iter().flatten()).filter_map(|e| e["fixed"].as_str()).next().unwrap_or_default();
                 let mut notice = advisory(v);
@@ -406,15 +411,92 @@ async fn look_up(app: &AppCtx, d: Dependency) -> Value {
             }
         }
     }
+    (row(d, in_range, newest, vulnerable, notices), registry_answered, osv_answered)
+}
+
+/// Dependency `d`'s row, from the newest version its range takes, the newest of all, and what's said against the
+/// version it's at: its updates (and their commands) worked out here.
+fn row(d: &Dependency, in_range: Option<semver::Version>, newest: Option<semver::Version>, vulnerable: Vec<Value>, notices: Vec<Value>) -> Value {
+    let current = version(&d.current);
+    let step_to = match (&current, &newest) {
+        (Some(c), Some(n)) => step(c, n),
+        _ => "",
+    };
     let newer = |v: &semver::Version| current.as_ref().is_some_and(|c| v > c);
     let target = in_range.as_ref().filter(|r| newer(r)).or(newest.as_ref().filter(|n| newer(n)));
-    let update = target.and_then(|t| update_command(&d, &t.to_string()));
-    let update_in_range = in_range.as_ref().filter(|r| newer(r)).and_then(|r| update_command(&d, &r.to_string()));
+    let update = target.and_then(|t| update_command(d, &t.to_string()));
+    let update_in_range = in_range.as_ref().filter(|r| newer(r)).and_then(|r| update_command(d, &r.to_string()));
     json!({
         "manager": d.manager, "file": d.file, "name": d.name, "range": d.range, "current": d.current, "dev": d.dev,
         "inRange": in_range.map(|v| v.to_string()), "newest": newest.map(|v| v.to_string()), "step": step_to,
         "vulnerable": vulnerable, "notices": notices, "update": update, "updateInRange": update_in_range,
     })
+}
+
+/// Dependency `d`'s row from a kept check's row for it (`saved`), as the project is now: one updated since is at its
+/// new version, with no update it's had and nothing said that its version fixes. Only what was looked up is taken
+/// from the file (a repository can bring one saying anything): its versions as versions, its links as `advisory`
+/// makes them, and its commands never. One the check didn't have, added since, is marked `unchecked`.
+fn as_now(d: &Dependency, saved: Option<&Value>) -> Value {
+    let Some(saved) = saved else {
+        let mut row = row(d, None, None, Vec::new(), Vec::new());
+        row["unchecked"] = json!(true);
+        return row;
+    };
+    let current = version(&d.current);
+    let read = |key: &str| saved[key].as_str().and_then(version);
+    // (At a version later than any the check found: that's the newest known)
+    let newest = read("newest").max(current.clone());
+    let same_range = saved["range"] == d.range.as_str();
+    let in_range = if same_range { read("inRange").max(current.clone()) } else { newest.clone().filter(|n| fits(d.manager, &d.range, n)) };
+    let moved = saved["current"] != d.current.as_str();
+    let listed = |key: &str| -> Vec<Value> {
+        let notices = saved[key].as_array().into_iter().flatten().filter(|n| n.is_object());
+        notices
+            .filter(|n| !moved || n["fixed"].as_str().and_then(version).zip(current.as_ref()).is_none_or(|(fixed, at)| fixed > *at))
+            .map(|n| {
+                let mut notice = n.clone();
+                let id = n["id"].as_str().unwrap_or_default();
+                notice["url"] = json!(osv_page(id));
+                let web = |u: &&Value| u.as_str().is_some_and(|u| u.starts_with("https://") || u.starts_with("http://"));
+                notice["references"] = n["references"].as_array().into_iter().flatten().filter(web).cloned().collect();
+                notice
+            })
+            .collect()
+    };
+    let mut row = row(d, in_range, newest, listed("vulnerable"), listed("notices"));
+    if saved["unchecked"] == true {
+        row["unchecked"] = json!(true);
+    }
+    row
+}
+
+/// The kept check's row for `d`: of its file, manager and name, the one for its kind (dev or not) and range first.
+fn saved_row<'a>(saved: &'a Value, d: &Dependency) -> Option<&'a Value> {
+    let rows = saved["dependencies"].as_array().into_iter().flatten();
+    rows.filter(|r| r["file"] == d.file.as_str() && r["manager"] == d.manager && r["name"] == d.name.as_str()).max_by_key(|r| (r["dev"] == d.dev, r["range"] == d.range.as_str()))
+}
+
+/// The open project's last check as its file keeps it (`RESULTS_FILE`), for its dependencies as they are now:
+/// `{checked, dependencies}`, or null when none was kept. Nothing is looked up.
+pub async fn dependencies_saved(app: AppCtx) -> Result<Value, String> {
+    let root = super::logs::root(&app)?;
+    let scope = super::test_runner::repos::chosen(&app, &root);
+    crate::app::spawn_blocking(move || {
+        let (saved, _): (Value, String) = super::whole_files::read_json(&root, RESULTS_FILE)?;
+        if !saved["dependencies"].is_array() {
+            return Ok(Value::Null);
+        }
+        let rows: Vec<Value> = find_in(&root, &scope).iter().map(|d| as_now(d, saved_row(&saved, d))).collect();
+        Ok(json!({ "checked": saved["checked"].as_i64(), "dependencies": rows }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// OSV entry `id`'s page on osv.dev ("" for none).
+fn osv_page(id: &str) -> String {
+    if id.is_empty() { String::new() } else { format!("https://osv.dev/vulnerability/{}", encode_component(id)) }
 }
 
 /// What's shown of OSV entry `v` when its notice is opened: `{id, summary, details, aliases, published, modified,
@@ -425,7 +507,7 @@ fn advisory(v: &Value) -> Value {
     let aliases: Vec<&str> = v["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let references: Vec<&str> = v["references"].as_array().into_iter().flatten().filter_map(|r| r["url"].as_str()).filter(|u| u.starts_with("https://") || u.starts_with("http://")).collect();
     let severity: Vec<String> = v["severity"].as_array().into_iter().flatten().filter_map(|s| Some(format!("{} {}", s["type"].as_str()?, s["score"].as_str()?))).collect();
-    let url = if id.is_empty() { String::new() } else { format!("https://osv.dev/vulnerability/{}", encode_component(&id)) };
+    let url = osv_page(&id);
     json!({
         "id": id, "summary": text("summary"), "details": text("details"), "aliases": aliases, "published": text("published"),
         "modified": text("modified"), "severity": severity.join(", "), "references": references, "url": url,
@@ -445,25 +527,56 @@ fn informational(v: &Value) -> Option<String> {
     })
 }
 
-/// Every dependency of the open project, looked up (a few at once).
-pub async fn dependencies_list(app: AppCtx) -> Result<Value, String> {
+/// Every dependency of the open project, looked up (a few at once): `{checked, dependencies}`, kept in the project's
+/// `RESULTS_FILE` if `keep` (a browser that may only view changes no file), with `notKept` saying why when it
+/// couldn't be. One whose registry or OSV didn't answer shows what the kept check says of it, or is marked
+/// `unchecked`. When no registry answered at all (no network), it fails and the kept check stays.
+pub async fn dependencies_list(app: AppCtx, keep: bool) -> Result<Value, String> {
     let root = super::logs::root(&app)?;
     // (Only the repositories worked in, in a project holding several: those chosen, as Tests has them)
     let scope = super::test_runner::repos::chosen(&app, &root);
-    let found = crate::app::spawn_blocking(move || find_in(&root, &scope)).await.map_err(|e| e.to_string())?;
+    let folder = root.clone();
+    let (found, saved) = crate::app::spawn_blocking(move || {
+        let saved = super::whole_files::read_json::<Value>(&folder, RESULTS_FILE).map(|(v, _)| v).unwrap_or_default();
+        (find_in(&folder, &scope), saved)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut reached = found.is_empty();
     let mut rows = vec![Value::Null; found.len()];
     for (start, chunk) in found.chunks(AT_ONCE).enumerate() {
         let mut looks = tokio::task::JoinSet::new();
         for (i, d) in chunk.iter().cloned().enumerate() {
             let app = app.clone();
-            looks.spawn(async move { (start * AT_ONCE + i, look_up(&app, d).await) });
+            looks.spawn(async move {
+                let looked = look_up(&app, &d).await;
+                (start * AT_ONCE + i, d, looked)
+            });
         }
         while let Some(done) = looks.join_next().await {
-            let (at, row) = done.map_err(|e| e.to_string())?;
+            let (at, d, (mut row, registry_answered, osv_answered)) = done.map_err(|e| e.to_string())?;
+            reached |= registry_answered;
+            if !(registry_answered && osv_answered) {
+                match saved_row(&saved, &d) {
+                    Some(kept) => row = as_now(&d, Some(kept)),
+                    None => row["unchecked"] = json!(true),
+                }
+            }
             rows[at] = row;
         }
     }
-    Ok(json!({ "dependencies": rows }))
+    if !reached {
+        return Err(String::from("No package registry could be reached, so nothing was checked. Check this computer's network connection, then check again."));
+    }
+    let mut listed = json!({ "checked": chrono::Utc::now().timestamp_millis(), "dependencies": rows });
+    if keep {
+        let results = listed.clone();
+        let kept = crate::app::spawn_blocking(move || super::whole_files::save_json(&root, RESULTS_FILE, &results, &super::whole_files::Base::unchecked())).await.map_err(|e| e.to_string())?;
+        if let Err(err) = kept {
+            listed["notKept"] = json!(err);
+        }
+    }
+    Ok(listed)
 }
 
 /// The most releases' notes read, and the most of each kept.

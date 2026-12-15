@@ -284,7 +284,9 @@ commands! {
     View runbooks_list => runbooks::runbooks_list(app);
     Work runbook_record => runbooks::runbook_record(app, a.get("record")?).await;
     // A project's dependencies looked up in their registries and OSV, and one updated with its manager's command
-    View dependencies_list => dependencies::dependencies_list(app.clone()).await;
+    // (A browser that may only view checks without keeping the results: they're a file of the project)
+    View dependencies_list => dependencies::dependencies_list(app.clone(), from.browser().is_none_or(|b| b.level >= Level::Work)).await;
+    View dependencies_saved => dependencies::dependencies_saved(app.clone()).await;
     Work dependency_update => dependencies::dependency_update(app.clone(), a.get("file")?, a.get("name")?, a.get("version")?, a.get::<Option<bool>>("confirmed")?.unwrap_or(false), a.get::<Option<bool>>("branch")?.unwrap_or(false), a.get::<Option<bool>>("test")?.unwrap_or(false)).await;
     View dependency_notes => dependencies::dependency_notes(app.clone(), a.get("manager")?, a.get("name")?, a.get::<Option<String>>("from")?.unwrap_or_default(), a.get("to")?).await;
     // A project's triggers (a file of the project), which are on here, and running one now

@@ -17,6 +17,10 @@ use crate::tests_page::REPOS;
 
 enum Incoming {
     Listed(String, Result<Value, String>),
+    /// The kept check read (null: none), by which read it was (`DependenciesPage::read`).
+    Saved(u64, Result<Value, String>),
+    /// The file keeping the check changed on disk (a pull, another screen's check).
+    SavedChanged,
     /// An update started: the dependency, whether its tests run after it, and its terminal (or why not).
     Started(String, bool, Result<String, String>),
     Notes(String, Result<Value, String>),
@@ -97,7 +101,15 @@ fn notice_badge(n: &Value) -> (String, &'static str, String) {
 fn summary_line(rows: &[Value], outdated: usize, vulnerable: usize) -> String {
     let notices = rows.iter().filter(|d| d["notices"].as_array().is_some_and(|n| !n.is_empty())).count();
     let others = if notices > 0 { format!(", {notices} with other notices") } else { String::new() };
-    format!("{} dependencies: {outdated} with an update, {vulnerable} vulnerable{others}", rows.len())
+    let unchecked = rows.iter().filter(|d| d["unchecked"] == true).count();
+    let left = if unchecked > 0 { format!(", {unchecked} not checked yet") } else { String::new() };
+    format!("{} dependencies: {outdated} with an update, {vulnerable} vulnerable{others}{left}", rows.len())
+}
+
+/// When a check was made, said after its summary ("" when it doesn't say).
+fn checked_line(listed: &Value) -> String {
+    let at = listed["checked"].as_i64().and_then(chrono::DateTime::from_timestamp_millis);
+    at.map(|at| format!("Checked {}", crate::clock::local(&at).format("%-m/%-d/%Y, %-I:%M %p"))).unwrap_or_default()
 }
 
 /// The filters: all, outdated, vulnerable, or a major update waiting.
@@ -125,6 +137,12 @@ pub struct DependenciesPage {
     project: Option<String>,
     pub listed: Option<Result<Value, String>>,
     pub checking: bool,
+    /// Whether the kept check was asked for since the project opened (once the page is first shown), the latest read
+    /// of it (a check started meanwhile, or a later read, makes an earlier one's answer stale), and whether it's
+    /// still being read.
+    asked_saved: bool,
+    read: u64,
+    reading: bool,
     pub showing: usize,
     pub manager: usize,
     pub note: Option<(String, &'static str)>,
@@ -176,6 +194,14 @@ impl DependenciesPage {
             let (inbox, wake) = (inbox.clone(), wake.clone());
             let finished = crate::pages::FinishedRuns::default();
             taskproxy::events::listen(&app, move |event, payload| {
+                if event == "project-files-changed" {
+                    let kept = |f: &Value| f == taskproxy::services::dependencies::RESULTS_FILE;
+                    if payload["files"].as_array().is_some_and(|files| files.iter().any(kept)) && let Ok(mut inbox) = inbox.lock() {
+                        inbox.push(Incoming::SavedChanged);
+                        wake();
+                    }
+                    return;
+                }
                 if event == "run-changed"
                     && let Some(terminal) = payload["terminalId"].as_str().filter(|t| t.starts_with("Update: "))
                     && finished.first_finish(payload)
@@ -186,7 +212,7 @@ impl DependenciesPage {
                 }
             })
         };
-        DependenciesPage { listener, app, wake, inbox, project: None, listed: None, checking: false, showing: 0, manager: 0, note: None, trust: crate::trust::TrustAsk::default(), started: None, alerts: Vec::new(), tried: None, confirm: crate::protect::Confirm::default(), pending: None, updating: Default::default(), targets: Default::default(), updating_to: Default::default(), results: Default::default(), chosen: None, opened: None }
+        DependenciesPage { listener, app, wake, inbox, project: None, listed: None, checking: false, asked_saved: false, read: 0, reading: false, showing: 0, manager: 0, note: None, trust: crate::trust::TrustAsk::default(), started: None, alerts: Vec::new(), tried: None, confirm: crate::protect::Confirm::default(), pending: None, updating: Default::default(), targets: Default::default(), updating_to: Default::default(), results: Default::default(), chosen: None, opened: None }
     }
 
     /// The update choices kept for the open project: on a branch of its own, and the tests run after.
@@ -302,7 +328,19 @@ impl DependenciesPage {
     pub fn check(&mut self) {
         let Some(project) = self.project.clone() else { return };
         self.checking = true;
+        // (A read of the kept check begun before is of an older one)
+        self.read += 1;
+        self.reading = false;
         self.call("dependencies_list", json!({}), move |r| Incoming::Listed(project, r));
+    }
+
+    /// Reads the check kept with the project, for its dependencies as they are now (nothing is looked up).
+    fn read_saved(&mut self) {
+        self.asked_saved = true;
+        self.read += 1;
+        self.reading = true;
+        let read = self.read;
+        self.call("dependencies_saved", json!({}), move |r| Incoming::Saved(read, r));
     }
 
     /// Updates a dependency to version `to` (the services make its command), asking first in a protected environment.
@@ -411,6 +449,9 @@ impl DependenciesPage {
             self.project = project;
             self.listed = None;
             self.checking = false;
+            self.asked_saved = false;
+            self.read += 1;
+            self.reading = false;
             self.tried = None;
             self.pending = None;
             // (An update asked about in the other project's protected environment is never sent in this one)
@@ -438,7 +479,30 @@ impl DependenciesPage {
                             watch["vulnerable"] = json!(count);
                             self.keep_watch(&id, watch);
                         }
-                        self.listed = Some(result);
+                        if let Some(why) = result.as_ref().ok().and_then(|l| l["notKept"].as_str()) {
+                            self.note = Some((format!("The check is shown, but couldn't be kept for next time: {why}"), "warning"));
+                        }
+                        match result {
+                            // (A check that failed leaves the last one shown)
+                            Err(err) if matches!(self.listed, Some(Ok(_))) => self.note = Some((err, "danger")),
+                            result => self.listed = Some(result),
+                        }
+                    }
+                }
+                Incoming::Saved(read, result) => {
+                    if read == self.read {
+                        self.reading = false;
+                        match result {
+                            Ok(Value::Null) => {}
+                            Ok(listed) => self.listed = Some(Ok(listed)),
+                            Err(err) => self.note = Some((format!("The last check couldn't be read: {err}"), "warning")),
+                        }
+                    }
+                }
+                Incoming::SavedChanged => {
+                    // (One being made replaces it; one never asked for is read when the page is shown)
+                    if self.asked_saved && !self.checking && self.project.is_some() {
+                        self.read_saved();
                     }
                 }
                 // (Read More's answer: nothing to show)
@@ -539,6 +603,12 @@ impl DependenciesPage {
             ui.wrapped_label("Open a project to see its dependencies.");
             return;
         }
+        if !self.asked_saved {
+            if self.listed.is_none() && !self.checking {
+                self.read_saved();
+            }
+            self.asked_saved = true;
+        }
         let rows: Vec<Value> = self.listed.as_ref().and_then(|l| l.as_ref().ok()).and_then(|l| l["dependencies"].as_array().cloned()).unwrap_or_default();
         // (Only the repositories worked in: one unticked since the check is no longer shown, nor updated)
         let (choices, scope) = self.repos();
@@ -596,8 +666,12 @@ impl DependenciesPage {
                 ui.weak("Looking every dependency up in its registry…");
                 return;
             }
+            None if self.reading => {
+                ui.weak("Reading the last check…");
+                return;
+            }
             None => {
-                crate::layout::empty_state(ui, "Not checked yet", "Check Dependencies lists every npm, Cargo, NuGet and pip dependency of the project, with the newest versions in their registries and any security notice against the version used. It asks each registry and osv.dev about the packages named, from this computer.", None);
+                crate::layout::empty_state(ui, "Not checked yet", "Check Dependencies lists every npm, Cargo, NuGet and pip dependency of the project, with the newest versions in their registries and any security notice against the version used, and keeps the results with the project. It asks each registry and osv.dev about the packages named, from this computer.", None);
                 return;
             }
             Some(Err(err)) => {
@@ -624,7 +698,13 @@ impl DependenciesPage {
         let vulnerable = rows.iter().filter(|d| d["vulnerable"].as_array().is_some_and(|v| !v.is_empty())).count();
         let outdated = rows.iter().filter(|d| d["update"].is_string()).count();
         ui.add_space(crate::layout::ROW_GAP);
-        ui.weak(&summary_line(&rows, outdated, vulnerable));
+        let checked = if self.checking { String::from("Checking again…") } else { self.listed.as_ref().and_then(|l| l.as_ref().ok()).map(checked_line).unwrap_or_default() };
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(&summary_line(&rows, outdated, vulnerable));
+            if !checked.is_empty() {
+                ui.weak(&checked);
+            }
+        });
         let manager = MANAGERS[self.manager.min(MANAGERS.len() - 1)].0;
         let shown_rows: Vec<Value> = rows.iter().filter(|d| shown(d, self.showing, manager)).cloned().collect();
         if shown_rows.is_empty() {
@@ -1090,6 +1170,48 @@ mod tests {
         // Its result beside the row once its run ends, and the commit drafted
         until(&mut h, "result shown", &|h| h.tree().dump().contains("Updated, tests passed"));
         until(&mut h, "the commit drafted", &|_| taskproxy::shell_view::project_value(&app, "_gitCommitMessages").is_some_and(|(_, v)| v.to_string().contains("Update lodash from 4.17.20 to 4.17.21")));
+    }
+
+    /// A check is kept with the project: the page opened again (or the project, on a teammate's computer) shows it, with
+    /// when it was made and nothing looked up, as the project is now; a check that can't reach a registry leaves it
+    /// shown, and the file changing on disk (a pull) shows the newer one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_check_is_shown_when_the_page_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{ "dependencies": { "lodash": "^4.17.0" } }"#).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{ "packages": { "node_modules/lodash": { "version": "4.17.20" } } }"#).unwrap();
+        let kept = |newest: &str| json!({ "checked": 1_700_000_000_000_i64, "dependencies": [{ "manager": "npm", "file": "package.json", "name": "lodash", "range": "^4.17.0", "current": "4.17.20", "dev": false, "inRange": "4.17.21", "newest": newest, "vulnerable": [], "notices": [] }] });
+        let file = root.join(taskproxy::services::dependencies::RESULTS_FILE);
+        std::fs::write(&file, kept("5.0.0").to_string()).unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let path = root.to_string_lossy().replace('\\', "/");
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
+        // (A computer with no network: anything looked up would fail)
+        let played = taskproxy::os::play(&app);
+        let page = std::rc::Rc::new(std::cell::RefCell::new(DependenciesPage::new(app.clone(), Arc::new(|| {}))));
+        let drawn = page.clone();
+        let mut h = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        h.set_size(vec2(1400.0, 900.0)).step();
+        let until = |h: &mut Harness<'_>, what: &str| {
+            let started = Instant::now();
+            while !h.tree().dump().contains(what) {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut h, "1 dependencies: 1 with an update, 0 vulnerable");
+        assert!(h.tree().dump().contains("Checked 11/14/2023, "), "{}", h.tree().dump());
+        assert!(h.query(Role::Button, "Update lodash in Range").is_some() && h.query(Role::Button, "Check Again").is_some());
+        assert!(played.sent().is_empty(), "nothing looked up");
+        h.click(Role::Button, "Check Again").step();
+        until(&mut h, "No package registry could be reached");
+        assert!(h.query(Role::Button, "Update lodash in Range").is_some(), "still shown: {}", h.tree().dump());
+        std::fs::write(&file, kept("6.0.0").to_string()).unwrap();
+        taskproxy::shell_view::testing::send_event(&app, "project-files-changed", json!({ "root": path, "files": [taskproxy::services::dependencies::RESULTS_FILE] }));
+        until(&mut h, "6.0.0");
     }
 
     /// An update started in one project says nothing in the next one opened when it ends (it said "Updated" beside a

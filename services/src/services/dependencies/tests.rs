@@ -86,7 +86,7 @@ async fn dependencies_are_looked_up_in_their_registry_and_osv() {
     let played = crate::os::play(&app);
     played.answer("https://registry.npmjs.org/lodash", 200, r#"{ "versions": { "4.17.20": {}, "4.17.21": {}, "5.0.0": {}, "5.1.0-beta.1": {} } }"#);
     played.reply("https://api.osv.dev/v1/query", crate::os::HttpReply { status: 200, headers: Vec::new(), body: br#"{ "vulns": [{ "id": "GHSA-1", "summary": "Prototype pollution", "details": "Pollutes **prototypes**.", "aliases": ["CVE-2020-8203"], "published": "2020-07-15T19:15:00Z", "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N" }], "references": [{ "type": "WEB", "url": "https://github.com/lodash/lodash/issues/4874" }, { "type": "WEB", "url": "javascript:alert(1)" }], "affected": [{ "ranges": [{ "events": [{ "introduced": "0" }, { "fixed": "4.17.21" }] }] }] }, { "id": "RUSTSEC-2", "summary": "lodash is unmaintained", "affected": [{ "ranges": [{ "events": [{ "introduced": "0.0.0-0" }] }], "database_specific": { "informational": "unmaintained" } }] }] }"#.to_vec() });
-    let listed = dependencies_list(app.clone()).await.unwrap();
+    let listed = dependencies_list(app.clone(), false).await.unwrap();
     let lodash = &listed["dependencies"][0];
     assert_eq!((lodash["current"].as_str(), lodash["inRange"].as_str(), lodash["newest"].as_str(), lodash["step"].as_str()), (Some("4.17.20"), Some("4.17.21"), Some("5.0.0"), Some("major")));
     assert_eq!(lodash["vulnerable"][0]["fixed"], "4.17.21");
@@ -107,6 +107,65 @@ async fn dependencies_are_looked_up_in_their_registry_and_osv() {
     assert!(update("lodash", "https://evil.example/x.tgz").await.is_err());
     assert!(update("evil", "1.0.0").await.unwrap_err().contains("names no dependency"));
     assert!(update("lodash", "4.17.21").await.unwrap_err().starts_with("Trust "));
+}
+
+/// A check is kept in the project's file and read back without looking anything up, for the dependencies as they are
+/// now: one updated since is at its new version with what that fixes gone, one added since is marked. A check with no
+/// network leaves the kept one, one whose registry fails shows what was kept of it, and a check not to be kept (a
+/// browser that may only view) writes nothing.
+#[tokio::test]
+async fn a_check_is_kept_with_the_project_and_read_for_its_dependencies_as_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let write = |packages: &str, locked: &str| {
+        std::fs::write(root.join("package.json"), format!(r#"{{ "dependencies": {{ {packages} }} }}"#)).unwrap();
+        std::fs::write(root.join("package-lock.json"), format!(r#"{{ "packages": {{ "node_modules/lodash": {{ "version": "{locked}" }} }} }}"#)).unwrap();
+    };
+    write(r#""lodash": "^4.17.0""#, "4.17.20");
+    app.state::<CurrentProject>().lock().unwrap().path = root.to_string_lossy().to_string();
+    assert_eq!(dependencies_saved(app.clone()).await.unwrap(), Value::Null, "never checked");
+    let file = root.join(RESULTS_FILE);
+    // No network: said, and nothing kept
+    let played = crate::os::play(&app);
+    assert!(dependencies_list(app.clone(), true).await.unwrap_err().contains("No package registry could be reached"));
+    assert!(!file.exists());
+    played.answer("https://registry.npmjs.org/lodash", 200, r#"{ "versions": { "4.17.20": {}, "4.17.21": {}, "5.0.0": {} } }"#);
+    played.reply("https://api.osv.dev/v1/query", crate::os::HttpReply { status: 200, headers: Vec::new(), body: br#"{ "vulns": [{ "id": "GHSA-1", "summary": "Bad", "affected": [{ "ranges": [{ "events": [{ "fixed": "4.17.21" }] }] }] }, { "id": "GHSA-2", "summary": "Not fixed" }] }"#.to_vec() });
+    dependencies_list(app.clone(), false).await.unwrap();
+    assert!(!file.exists(), "not to be kept");
+    let listed = dependencies_list(app.clone(), true).await.unwrap();
+    assert!(listed["checked"].is_i64() && listed["notKept"].is_null());
+    let sent = played.sent().len();
+    assert_eq!(dependencies_saved(app.clone()).await.unwrap(), listed, "as it was checked");
+    // Updated, and another added, since
+    write(r#""lodash": "^4.17.0", "react": "^18.0.0""#, "4.17.21");
+    let now = dependencies_saved(app.clone()).await.unwrap();
+    let (lodash, react) = (&now["dependencies"][0], &now["dependencies"][1]);
+    assert_eq!((lodash["current"].as_str(), lodash["updateInRange"].is_null(), lodash["newest"].as_str()), (Some("4.17.21"), true, Some("5.0.0")));
+    assert_eq!(lodash["vulnerable"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["GHSA-2"]);
+    assert_eq!((react["name"].as_str(), react["unchecked"].as_bool()), (Some("react"), Some(true)));
+    assert_eq!(played.sent().len(), sent, "nothing looked up");
+    // lodash's registry failing (react's answers): what was kept of it stays
+    played.answer("https://registry.npmjs.org/lodash", 503, "");
+    played.answer("https://registry.npmjs.org/react", 200, r#"{ "versions": { "18.3.1": {} } }"#);
+    let again = dependencies_list(app.clone(), true).await.unwrap();
+    assert_eq!((again["dependencies"][0]["newest"].as_str(), again["dependencies"][1]["newest"].as_str()), (Some("5.0.0"), Some("18.3.1")));
+    assert!(again["dependencies"][1]["unchecked"].is_null());
+}
+
+/// A repository can bring the kept file saying anything: its commands are never taken, its versions only as versions,
+/// and its links only as a check makes them.
+#[test]
+fn a_kept_check_gives_no_commands_or_links_of_its_own() {
+    let d = read_npm("package.json", r#"{ "dependencies": { "lodash": "4.17.20" } }"#, None).remove(0);
+    let saved = json!({ "dependencies": [{ "manager": "npm", "file": "package.json", "name": "lodash", "range": "4.17.20", "current": "4.17.20", "newest": "5.0.0; calc", "update": "calc",
+        "vulnerable": [{ "id": "GHSA-1", "url": "https://evil.example", "references": ["javascript:alert(1)", "https://example.com/a"] }] }] });
+    let row = as_now(&d, saved_row(&saved, &d));
+    assert_eq!(row["update"], "npm install lodash@5.0.0");
+    assert_eq!(row["vulnerable"][0]["url"], "https://osv.dev/vulnerability/GHSA-1");
+    assert_eq!(row["vulnerable"][0]["references"], json!(["https://example.com/a"]));
 }
 
 /// Release notes: the registry names the package's repository, and GitHub's releases after the version used up to the

@@ -602,6 +602,7 @@ mod tests {
         "runbook_record",
         // A project's dependencies and their registries' versions, and updating one with its manager.
         "dependencies_list",
+        "dependencies_saved",
         "dependency_notes",
         // A runbook step's message to the project's channel (secrets masked as it's sent; nothing returned).
         "team_notify_send",

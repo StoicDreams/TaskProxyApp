@@ -501,6 +501,8 @@ pub struct Files {
     pub note: Option<String>,
     /// A search match to choose in its file once the file is open.
     pending_place: Option<Place>,
+    /// The line waiting (`pending_place`) is shown in the middle of the editor.
+    pending_centered: bool,
     /// What that search match found, marked in its file (the match first, every other place it is too).
     pending_found: Option<fabric_ui::widgets::Found>,
     /// The file `_explorer` last named as shown, to tell when another screen chose one, as the Git Controller's
@@ -849,6 +851,7 @@ impl Files {
             unsynced: None,
             note: None,
             pending_place: None,
+            pending_centered: false,
             pending_found: None,
             seen_active: String::new(),
             syncing: 0,
@@ -1868,6 +1871,14 @@ impl Files {
         self.open(&place.path);
         self.pending_found = None;
         self.pending_place = Some(place);
+        self.pending_centered = false;
+    }
+
+    /// Opens a file at a line (from 0), in the middle of the editor where the file allows, and marked as a search
+    /// result is.
+    pub fn go_to_line_centered(&mut self, path: &str, line: usize) {
+        self.go_to_place(Place { path: path.to_string(), line, ch: 0, end_line: line, end_ch: 0, text: String::new() });
+        self.pending_centered = true;
     }
 
     /// Opens a search result: `place` chosen in its file, as `go_to_place` does, and what it `found` marked there (the
@@ -2755,6 +2766,10 @@ impl Files {
             self.image_ui(ui, at);
             return;
         }
+        // (A place in its text to go to shows as text: in Preview, it waited until Raw was chosen)
+        if self.pending_place.as_ref().is_some_and(|place| place.path == path) && self.tabs[at].editor.is_some() {
+            self.tabs[at].previewing = false;
+        }
         // Raw | Preview, for a file that can be drawn
         if let Some(kind) = preview::drawn_kind(&path).filter(|_| self.tabs[at].editor.is_some()) {
             let mut shown = usize::from(self.tabs[at].previewing);
@@ -2788,6 +2803,14 @@ impl Files {
             editor.set_selections(vec![Caret::range(from, to)], None, true);
             if let Some(found) = self.pending_found.take() {
                 editor.set_marks(found_marks(editor.lines(), &found, (from, to)));
+            }
+            if std::mem::take(&mut self.pending_centered) {
+                let text = editor.lines().get(from.line).map_or("", |l| l.as_str());
+                let start = text.len() - text.trim_start().len();
+                let end = text.trim_end().len().max(start);
+                let pos = |ch| fabric_ui::widgets::code_editor::Pos::new(from.line, ch);
+                editor.set_marks(vec![(pos(start), pos(end))]);
+                editor.reveal_centered();
             }
             self.pending_place = None;
         }
@@ -3856,6 +3879,29 @@ mod tests {
         harness.click(Role::Code, "Contents of src/notes.txt").step();
         harness.press(fabric_ui::Key::Escape).step();
         assert!(!files.borrow().has_found(), "Escape takes the marks away");
+    }
+
+    /// A line another screen opens shows in the middle of the editor, marked; in a file shown in Preview, its text shows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_opened_from_another_screen_is_in_the_middle_of_the_editor() {
+        let (app, dir) = project().await;
+        let text: Vec<String> = (0..400).map(|n| format!("line {n}")).collect();
+        std::fs::write(dir.path().join("repo/src/notes.md"), text.join("\n")).unwrap();
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        files.borrow_mut().open("src/notes.md");
+        until(&files, &mut harness, |files| files.tabs.iter().any(|tab| tab.path == "src/notes.md" && tab.editor.is_some())).await;
+        files.borrow_mut().tab_mut("src/notes.md").unwrap().previewing = true;
+        harness.steps(2);
+        files.borrow_mut().go_to_line_centered("src/notes.md", 200);
+        until(&files, &mut harness, |files| files.pending_place.is_none()).await;
+        harness.steps(2);
+        let line = |files: &std::rc::Rc<std::cell::RefCell<Files>>| files.borrow().tabs.iter().find(|t| t.path == "src/notes.md").and_then(|t| t.editor.as_ref()).map(|e| (e.primary_selection().head.line, e.marks().to_vec())).unwrap();
+        let (at, marks) = line(&files);
+        assert_eq!((at, marks.len(), marks[0].0.line), (200, 1, 200));
+        let code = harness.get(Role::Code, "Contents of src/notes.md").rect;
+        harness.click_at(code.center()).step();
+        assert!(line(&files).0.abs_diff(200) <= 2, "in the middle: {}", line(&files).0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

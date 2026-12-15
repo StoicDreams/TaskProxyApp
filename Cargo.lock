@@ -2195,9 +2195,9 @@ dependencies = [
 
 [[package]]
 name = "fabric_ui"
-version = "0.1.99"
+version = "0.1.100"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6125d7f6f1b8673db48f0a5dae4f75c49abaa8d75435e3c523129399cfe50ac9"
+checksum = "8f43e73de5e5dca2e889f8f45ae77b605c163b01061c7aa0af7bf940066a037b"
 dependencies = [
  "bytemuck",
  "fabric_font",
@@ -7055,7 +7055,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taskproxy"
-version = "0.4.15"
+version = "0.4.16"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7145,7 +7145,7 @@ dependencies = [
 
 [[package]]
 name = "taskproxy-native"
-version = "0.4.15"
+version = "0.4.16"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
