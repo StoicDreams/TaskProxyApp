@@ -109,6 +109,13 @@ pub fn title(finding: &Value) -> String {
 }
 
 impl Secrets {
+    /// Forgets what was found, to be checked again, unless something is still going.
+    pub fn refresh(&mut self) {
+        if !(self.checking || self.reading_history || self.busy || self.using.is_some()) {
+            *self = Secrets::default();
+        }
+    }
+
     fn call(&self, app: &AppCtx, wake: &Wake, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (app.clone(), self.inbox.clone(), wake.clone(), name.to_string());
         taskproxy::app::spawn(async move {

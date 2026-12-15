@@ -453,6 +453,11 @@ commands! {
     Work db_schema => databases::db_schema(app, a.get("connection")?).await;
     View db_query_log => databases::db_query_log(app, a.get("page")?);
     View database_files => databases::database_files(app);
+    // Logins kept for websites in pages (only this window's: a browser shows no website and is never given one)
+    Desktop site_logins => site_logins::site_logins(app, &a.get::<String>("url")?);
+    Desktop site_login_save => site_logins::site_login_save(app, a.get("login")?);
+    Desktop site_login_delete => site_logins::site_login_delete(app, &a.get::<String>("id")?);
+    Desktop site_login_fill => site_logins::site_login_fill(app, &a.get::<String>("id")?, &a.get::<String>("url")?);
     // A project's VPN (only the desktop's: a browser can't connect, import or change it): its status, the profile
     // imported through the file dialog or removed, its settings, connecting and disconnecting
     Desktop vpn_status => crate::services::vpn::vpn_status(app).await;

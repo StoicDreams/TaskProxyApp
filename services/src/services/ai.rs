@@ -1176,7 +1176,7 @@ fn unreachable(name: &str, err: reqwest::Error) -> String {
     if err.is_timeout() {
         format!("{} took too long to answer.", name)
     } else {
-        format!("{} can't be reached: {}", name, err.without_url())
+        format!("{} can't be reached: {}", name, crate::common::with_causes(&err.without_url()))
     }
 }
 

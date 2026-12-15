@@ -240,7 +240,7 @@ fn unreachable(err: reqwest::Error) -> String {
     } else if err.is_timeout() {
         String::from("Ollama took too long to answer.")
     } else {
-        format!("Ollama can't be reached: {}", err.without_url())
+        format!("Ollama can't be reached: {}", crate::common::with_causes(&err.without_url()))
     }
 }
 

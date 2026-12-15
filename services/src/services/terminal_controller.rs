@@ -1689,8 +1689,8 @@ mod tests {
         assert!(bare.calls_of(crate::os::played::OWN_PROGRAM).is_empty());
     }
 
-    /// With Proxy Terminal chosen, it runs what it can translate, and PowerShell (installed) the rest; with PowerShell
-    /// chosen, PowerShell runs everything.
+    /// With Proxy Terminal chosen, it runs every script, saying in the terminal what it can't translate (and running that
+    /// with PowerShell itself, which the one played here doesn't find: 2026-12-15, nothing said so); with PowerShell chosen, PowerShell runs everything.
     #[tokio::test]
     async fn the_shell_chosen_in_settings_runs_the_script() {
         let (app, played, target, _dir) = played_app(|mut call| {
@@ -1702,7 +1702,8 @@ mod tests {
         let (info, output) = run_to_end(&app, &target, "Write-Host 'from proxy'").await;
         assert_eq!((info.shell.as_str(), output.contains("from proxy")), ("Proxy Terminal", true), "{output:?}");
         let (info, output) = run_to_end(&app, &target, "Get-AzVM | Out-Null").await;
-        assert_eq!((info.shell.as_str(), output.contains("from pwsh")), ("PowerShell", true), "{output:?}");
+        let said = output.contains("Get-AzVM isn't translated") && output.contains("pwsh isn't available to run it instead");
+        assert_eq!((info.shell.as_str(), said), ("Proxy Terminal", true), "{output:?}");
         choose_shell(&app, "pwsh");
         let (info, _) = run_to_end(&app, &target, "Write-Host 'x'").await;
         assert_eq!(info.shell, "PowerShell");

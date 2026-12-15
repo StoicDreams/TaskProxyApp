@@ -139,6 +139,13 @@ pub fn with_reference(message: &str, reference: &str) -> String {
 }
 
 impl Tickets {
+    /// Asks the plugins for their tickets again when next shown; those chosen stay.
+    pub fn refresh(&mut self) {
+        if !self.asking {
+            self.listed = None;
+        }
+    }
+
     fn ask(&mut self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>) {
         self.asking = true;
         let (app, answer, wake, search) = (app.clone(), self.answer.clone(), wake.clone(), self.search.trim().to_string());

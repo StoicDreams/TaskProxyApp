@@ -119,6 +119,60 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
     }
 }
 
+/// The first error in `err`'s chain of causes that's a `T`.
+fn cause<'a, T: std::error::Error + 'static>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a T> {
+    let mut at = Some(err);
+    while let Some(err) = at {
+        if let Some(found) = err.downcast_ref::<T>() {
+            return Some(found);
+        }
+        // (An I/O error gives the cause of what it holds, not what it holds)
+        at = match err.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref) {
+            Some(held) => Some(held),
+            None => err.source(),
+        };
+    }
+    None
+}
+
+/// What to do about a certificate that's refused.
+const CERTIFICATE_ADVICE: &str = "Fix the certificate on the server. Or, if you know this server is yours, choose Edit and turn on Trust the server's own certificate, which takes any certificate.";
+
+/// Why a server's certificate was refused, and what to do, for a connection to `host`.
+fn certificate_refused(err: &rustls::CertificateError, host: &str) -> String {
+    use rustls::CertificateError as C;
+    let day = |time: &rustls::pki_types::UnixTime| i64::try_from(time.as_secs()).ok().and_then(|s| chrono::DateTime::from_timestamp(s, 0)).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+    let why = match err {
+        C::Expired => String::from("has expired"),
+        C::ExpiredContext { not_after, .. } => format!("expired on {}", day(not_after)),
+        C::NotValidYet => String::from("isn't valid yet"),
+        C::NotValidYetContext { not_before, .. } => format!("isn't valid until {}", day(not_before)),
+        C::UnknownIssuer => String::from("isn't from an issuer this computer trusts (the server made it itself, or doesn't send its issuer's certificate with it)"),
+        C::NotValidForName => format!("isn't for {host}"),
+        C::NotValidForNameContext { presented, .. } => {
+            // (Each as `DnsName("db.example.com")`)
+            let names: Vec<&str> = presented.iter().map(|n| n.split('"').nth(1).unwrap_or(n)).collect();
+            if names.is_empty() { format!("isn't for {host}") } else { format!("is for {}, not {host}", names.join(", ")) }
+        }
+        other => return format!("the server's certificate was refused: {other}. {CERTIFICATE_ADVICE}"),
+    };
+    format!("the server's certificate {why}. {CERTIFICATE_ADVICE}")
+}
+
+/// Why `err` came of connecting to `host`: what's wrong with its certificate, else the error with each of its causes
+/// (the drivers' own text may leave them out, as PostgreSQL's "error performing TLS handshake", 2026-12-15).
+pub(crate) fn why(err: &(dyn std::error::Error + 'static), host: &str) -> String {
+    if let Some(rustls::Error::InvalidCertificate(refused)) = cause::<rustls::Error>(err) {
+        return certificate_refused(refused, host);
+    }
+    crate::common::with_causes(err)
+}
+
+/// Why PostgreSQL failed: the server's own message when it gave one (a wrong password), else `why`.
+fn pg_why(err: &tokio_postgres::Error, host: &str) -> String {
+    err.as_db_error().map_or_else(|| why(err, host), |db| db.message().to_string())
+}
+
 // --- PostgreSQL ------------------------------------------------------------------------------------------------
 
 /// A parameter sent as text, which PostgreSQL reads as the type it needs there.
@@ -199,13 +253,13 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
         _ => tokio_postgres::config::SslMode::Prefer,
     });
     let (client, connection) = if target.tls == "disable" {
-        let (client, connection) = config.connect_raw(stream, tokio_postgres::NoTls).await.map_err(|err| format!("PostgreSQL refused: {err}"))?;
+        let (client, connection) = config.connect_raw(stream, tokio_postgres::NoTls).await.map_err(|err| format!("PostgreSQL refused: {}", pg_why(&err, &target.host)))?;
         (client, tokio::spawn(connection))
     } else {
         let mut make = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(target.trust_cert)?);
         // (Making the connector can't fail: a host name that isn't one fails when connecting)
         let Ok(tls) = tokio_postgres::tls::MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(&mut make, &target.host);
-        let (client, connection) = config.connect_raw(stream, tls).await.map_err(|err| format!("PostgreSQL refused: {err}"))?;
+        let (client, connection) = config.connect_raw(stream, tls).await.map_err(|err| format!("PostgreSQL refused: {}", pg_why(&err, &target.host)))?;
         (client, tokio::spawn(connection))
     };
     // (Ended however this ends, the connection with it: the server rolls back what it was given)
@@ -216,10 +270,7 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
         }
     }
     let _connection = Ends(connection);
-    let error = |err: tokio_postgres::Error| match err.as_db_error() {
-        Some(db) => db.message().to_string(),
-        None => err.to_string(),
-    };
+    let error = |err: tokio_postgres::Error| pg_why(&err, &target.host);
     client.batch_execute(if ask.read_only { "BEGIN READ ONLY" } else { "BEGIN" }).await.map_err(error)?;
     // Rows read as they come, never all of them first (a table of millions was held whole to keep its first
     // thousand). A read stops once it has a row more than it keeps: what's left isn't read, and leaving rolls it back.
@@ -335,7 +386,11 @@ async fn sql_server(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> R
         _ => tiberius::EncryptionLevel::On,
     });
     crate::common::use_tls();
-    let mut client = tiberius::Client::connect(config, stream.compat_write()).await.map_err(|err| format!("SQL Server refused: {err}"))?;
+    let mut client = tiberius::Client::connect(config, stream.compat_write()).await.map_err(|err| {
+        // (Its errors keep only the text of their cause)
+        let advice = if err.to_string().contains("invalid peer certificate") { format!(". {CERTIFICATE_ADVICE}") } else { String::new() };
+        format!("SQL Server refused: {}{advice}", why(&err, &target.host))
+    })?;
     client.simple_query("SET XACT_ABORT ON; BEGIN TRANSACTION").await.map_err(|e| e.to_string())?.into_results().await.map_err(|e| e.to_string())?;
     let ran: Result<Vec<ResultSet>, String> = async {
         let params: Vec<&dyn tiberius::ToSql> = ask.params.iter().map(|p| p as &dyn tiberius::ToSql).collect();
@@ -427,7 +482,7 @@ async fn mysql(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Result
         let tls = mysql_async::SslOpts::default().with_danger_accept_invalid_certs(target.trust_cert);
         opts = opts.ssl_opts(Some(if target.via.is_some() { tls.with_danger_tls_hostname_override(Some(target.host.clone())) } else { tls }));
     }
-    let mut conn = mysql_async::Conn::new(opts).await.map_err(|err| format!("MySQL refused: {err}"))?;
+    let mut conn = mysql_async::Conn::new(opts).await.map_err(|err| format!("MySQL refused: {}", why(&err, &target.host)))?;
     conn.query_drop(if ask.read_only { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" }).await.map_err(|e| e.to_string())?;
     let ran = if ask.params.is_empty() {
         match conn.query_iter(ask.sql.as_str()).await {

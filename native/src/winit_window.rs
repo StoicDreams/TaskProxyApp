@@ -530,6 +530,7 @@ impl App {
         let Some(main) = &self.main else { return };
         let _ = self.sites.stale(&frame.requests, 600);
         let data_dir = self.app.data_dir().unwrap_or_default();
+        let popups: Vec<_> = main.ctx.popup_rects().iter().map(|(id, rect)| (*rect, main.ctx.popup_hits(*id).map(<[Rect]>::to_vec))).collect();
         for request in &frame.requests {
             if self.sites.views.get(&request.key).is_some_and(|(_, shown)| *shown != request.content) {
                 self.sites.views.remove(&request.key);
@@ -546,7 +547,8 @@ impl App {
             }
             if let Some((view, _)) = self.sites.views.get(&request.key) {
                 let _ = view.set_bounds(bounds(request.rect));
-                let _ = view.set_visible(true);
+                // (The window's children are over all it draws: one under a menu, dialog or drawer is hidden for it)
+                let _ = view.set_visible(!crate::site_view::covered(request.rect, &popups));
             }
         }
         for (key, (view, _)) in &self.sites.views {
@@ -556,7 +558,7 @@ impl App {
         }
         for (key, command) in &frame.commands {
             if let Some((view, _)) = self.sites.views.get(key) {
-                crate::site_view::run(view, command);
+                crate::site_view::run(view, key, command, &frame.events, &self.wake);
             }
         }
     }

@@ -885,6 +885,7 @@ impl Shell {
         }
         // AI commit messages kept for a project that wasn't open go into it once it is
         if !self.core.busy() {
+            self.git.take_ai();
             for note in crate::git::apply_pending_drafts(&self.app) {
                 self.alert(note, String::from("info"));
             }
@@ -4542,11 +4543,8 @@ mod tests {
         h.step();
         let link = h.get(Role::ToggleButton, long);
         assert!(link.rect.max.x <= wide, "inside it");
-        h.hover(Role::ToggleButton, long);
-        for _ in 0..90 {
-            h.step();
-        }
-        assert!(h.query(Role::Tooltip, long).is_none(), "its whole name shows, so no tooltip spells it out");
+        // (A tooltip is its widget's description)
+        assert_eq!(link.description, None, "its whole name shows, so no tooltip spells it out");
         let l = layout_docked(vec2(900.0, 700.0), Some(wide.max(800.0)), None, false, false, true, true);
         // (The page keeps its place beside it, in the window)
         let (nav, page) = (l.nav.unwrap(), l.page);

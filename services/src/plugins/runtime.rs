@@ -703,7 +703,8 @@ impl HttpSend for NetworkHttp {
                 if err.is_timeout() {
                     String::from("The server took too long to answer.")
                 } else {
-                    format!("Could not reach the server: {}", err)
+                    // (Without its address, which can hold a key)
+                    format!("Could not reach the server: {}", crate::common::with_causes(&err.without_url()))
                 }
             })?;
             let status = response.status().as_u16();
@@ -713,7 +714,7 @@ impl HttpSend for NetworkHttp {
                 .and_then(|value| value.to_str().ok())
                 .map(String::from);
             let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+            while let Some(chunk) = response.chunk().await.map_err(|err| crate::common::with_causes(&err.without_url()))? {
                 if body.len() + chunk.len() > HTTP_MAX_BYTES {
                     return Err(String::from("The server's answer was larger than 10 MB."));
                 }

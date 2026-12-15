@@ -292,7 +292,7 @@ impl Values<'_> {
 /// variable's name ignores case, as PowerShell's do (a block converted to Proxy Terminal has its names in lower case,
 /// and still binds the page's `ProjectName`).
 fn any_case<'a>(exact: Option<&'a Value>, all: impl IntoIterator<Item = (&'a String, &'a Value)>, name: &str) -> Option<&'a Value> {
-    exact.or_else(|| all.into_iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value))
+    exact.or_else(|| super::variable_names::closest_in_case(all.into_iter().map(|(key, value)| (0, key.as_str(), value)), name))
 }
 
 /// `abc***xyz` for a value longer than 6 characters, so the masked copy hints at it without showing it.

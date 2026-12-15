@@ -237,28 +237,6 @@ impl DatabasesPage {
         }
     }
 
-    /// The project's environments by name, as the Variables tool keeps them.
-    fn environments(&self) -> Vec<String> {
-        let list = taskproxy::shell_view::project_value(&self.app, "_environments").map(|(_, v)| v).unwrap_or(Value::Null);
-        let names: Vec<String> = list.as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(String::from)).collect();
-        if names.is_empty() { vec![String::from("dev")] } else { names }
-    }
-
-    /// The variables that can hold a password: the project's secret ones first, then the rest of the project's and
-    /// the global ones, by name.
-    fn password_variables(&self) -> Vec<String> {
-        let name_of = |d: &String| d.split('|').next().unwrap_or_default().to_string();
-        let project = taskproxy::shell_view::project_variables(&self.app).map(|(_, v)| v).unwrap_or_default();
-        let mut names: Vec<String> = project.iter().filter(|d| d.split('|').nth(1) == Some("secret")).map(name_of).collect();
-        for d in project.iter().chain(taskproxy::shell_view::app_variables(&self.app).iter()) {
-            let name = name_of(d);
-            if !name.is_empty() && !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        names
-    }
-
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load();
         self.receive();
@@ -401,8 +379,8 @@ impl DatabasesPage {
     /// when changing one) at the left and Save Connection at the right.
     fn editor_ui(&mut self, ui: &mut Ui, databases: &Databases) {
         let Some(mut e) = self.editing.take() else { return };
-        let environments = self.environments();
-        let passwords = self.password_variables();
+        let environments = crate::pickers::environments(&self.app);
+        let passwords = crate::pickers::password_variables(&self.app);
         let files = self.files.clone().unwrap_or_default();
         let hosts = self.hosts.clone().unwrap_or_default();
         let mut open = true;

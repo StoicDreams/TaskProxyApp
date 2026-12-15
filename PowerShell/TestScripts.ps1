@@ -83,9 +83,8 @@ try {
     $workers = if ($Parts -gt 0) { $Parts } elseif ($env:PW_WORKERS -match '^\s*(\d+)\s*$' -and [int]$Matches[1] -gt 0) { [int]$Matches[1] } else { [Environment]::ProcessorCount }
     $count = [Math]::Max(1, [Math]::Min($workers, $places.Count))
     $each = [int][Math]::Ceiling($places.Count / $count)
-    # PowerShell for the parts: pwsh where it's installed, else Proxy Terminal's proxsh, else this one
+    # PowerShell for the parts: pwsh where it's installed, else this one
     $shell = (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-    if (-not $shell) { $shell = (Get-Command proxsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
     if (-not $shell) { $shell = (Get-Process -Id $PID).Path }
 
     $started = [System.Collections.Generic.List[object]]::new()

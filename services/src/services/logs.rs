@@ -254,10 +254,9 @@ pub(crate) fn root(app: &AppCtx) -> Result<PathBuf, String> {
 /// `{NAME}` is left as it is, never filled in turn.
 pub(crate) fn fill(text: &str, values: &[(String, Value)]) -> String {
     let value_of = |name: &str| {
-        values.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).find_map(|(_, value)| match value {
-            Value::String(s) => Some(s.clone()),
-            Value::Null => None,
-            other => Some(other.to_string()),
+        super::variable_names::closest_in_case(values.iter().enumerate().filter(|(_, (_, v))| !v.is_null()).map(|(at, (n, v))| (at, n.as_str(), v)), name).map(|value| match value {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
         })
     };
     let mut out = String::with_capacity(text.len());
@@ -1065,6 +1064,9 @@ pub(crate) mod tests {
         // (A value naming another's token is never filled in turn)
         let chained = vec![(String::from("a"), Value::from("{b}")), (String::from("b"), Value::from("secret"))];
         assert_eq!(fill("{a} {B}", &chained), "{b} secret");
+        // (Its own name before another case of it, whichever comes first)
+        let alike = vec![(String::from("KEY"), Value::from("one")), (String::from("key"), Value::from("two"))];
+        assert_eq!(fill("{key} {KEY} {Key}", &alike), "two one one");
     }
 
     #[test]

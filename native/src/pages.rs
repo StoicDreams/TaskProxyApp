@@ -773,6 +773,8 @@ pub struct Pages {
     pub bar: bar::BarState,
     /// Websites in the page, in isolated web views.
     pub sites: crate::site_view::Sites,
+    /// The logins offered for the page's websites.
+    logins: crate::site_logins::SiteLogins,
     /// The project the page shown is in (its id), which keeps its unsaved changes.
     project: Option<String>,
     /// A change to the page's segments chosen (Delete, Move Up, Add Below, ...), made once every segment is drawn (the
@@ -860,6 +862,7 @@ impl Pages {
             ask_trust: None,
             block_trust: crate::trust::TrustAsk::default(),
             confirm_env: crate::protect::Confirm::default(),
+            logins: crate::site_logins::SiteLogins::new(app.clone(), wake.clone()),
             app,
             listener,
             inbox,
@@ -984,6 +987,7 @@ impl Pages {
         }
         self.keep_draft();
         self.values.clear();
+        self.logins.close();
         // (The page before's values, never shown in this one's)
         self.previews.clear();
         self.refill_previews();
@@ -2669,7 +2673,7 @@ impl Pages {
         let points = crate::site_view::Height::Px(chosen.unwrap_or(0.0)).points(window);
         let shown = if chosen.is_some() { points } else { height.points(window) };
         use crate::site_view::Resize;
-        if let Some(resize) = self.sites.ui(ui, &format!("{page}#{index}#{url}"), url, shown, &data) {
+        if let Some(resize) = self.sites.ui(ui, &format!("{page}#{index}#{url}"), url, shown, &data, &mut self.logins) {
             let to = match resize {
                 Resize::To(to) | Resize::Done(to) => Some(to),
                 Resize::Reset => None,

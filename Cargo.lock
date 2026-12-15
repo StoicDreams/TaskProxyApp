@@ -2057,9 +2057,9 @@ checksum = "d487560a6f5d2f31a1bf58e3d39d1e13b2e6c9f21b7cd2568bff2afb253c477c"
 
 [[package]]
 name = "fabric_gtk"
-version = "0.1.67"
+version = "0.1.68"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54c86432f014b2fd5d75a082906b38eeeff951ab61d7489612d8a34453bf97cb"
+checksum = "617f1b7379292b69fdd6d20e7ed09073ce1ad86a8c85e44e8442a68ddddc360f"
 dependencies = [
  "fabric_ui",
  "gtk",
@@ -2195,9 +2195,9 @@ dependencies = [
 
 [[package]]
 name = "fabric_ui"
-version = "0.1.100"
+version = "0.1.101"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f43e73de5e5dca2e889f8f45ae77b605c163b01061c7aa0af7bf940066a037b"
+checksum = "01dd48a1185ecea2b4ff8bd0430f377b358a2557800296724c6d9ce30460da01"
 dependencies = [
  "bytemuck",
  "fabric_font",
@@ -3207,9 +3207,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
-version = "0.27.10"
+version = "0.27.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
+checksum = "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1"
 dependencies = [
  "http",
  "hyper",
@@ -5587,9 +5587,9 @@ dependencies = [
 
 [[package]]
 name = "proxsh"
-version = "0.1.11"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "388a3e588bda9c8ccbdf0a5835433c5798ec5de223fbb69c1e17b848378d73e2"
+checksum = "db8a6079cdd2cad2064d6a0f7f6219eef0dfb7c9019908f8e26c32dd87c5a4e8"
 dependencies = [
  "fabric_regex",
 ]
@@ -7055,7 +7055,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taskproxy"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7128,11 +7128,13 @@ name = "taskproxy-e2e"
 version = "0.1.0"
 dependencies = [
  "fabric_media",
+ "gtk",
  "libc",
  "serde_json",
  "taskproxy",
  "tempfile",
  "tokio",
+ "wry",
 ]
 
 [[package]]
@@ -7145,7 +7147,7 @@ dependencies = [
 
 [[package]]
 name = "taskproxy-native"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -9920,9 +9922,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"
@@ -9984,9 +9986,9 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.5.4"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
 
 [[package]]
 name = "zune-jpeg"

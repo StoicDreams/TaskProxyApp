@@ -233,12 +233,9 @@ pub async fn vpn_save(app: &AppCtx, given: VpnSettings) -> Result<Value, String>
 /// A variable's value of the open project's, or the global ones, by name (any case, `VPN_PASSWORD` matching
 /// `vpnPassword`).
 fn value_named(app: &AppCtx, name: &str) -> Option<String> {
-    let plain = |n: &str| n.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect::<String>();
-    let want = plain(name);
-    let find = |map: &HashMap<String, Value>| map.iter().find(|(k, _)| !k.starts_with('_') && !crate::services::secrets::is_app_key(k) && plain(k) == want).and_then(|(_, v)| v.as_str().map(String::from));
     let project = app.state::<crate::datatypes::CurrentProject>().lock().ok().map(|p| p.data.clone()).unwrap_or_default();
     let global = app.state::<crate::datatypes::SharedAppData>().lock().ok().map(|a| a.data.clone()).unwrap_or_default();
-    find(&project).or_else(|| find(&global))
+    super::variable_names::value_named(name, &project, &global)
 }
 
 /// The client's settings: the profile, the username, and the password from its variable or as given, with a

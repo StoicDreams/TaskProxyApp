@@ -175,6 +175,14 @@ The team's status page: check it's green before deploying.
 
 An address without `https://` is taken as https, and `localhost` as http, with its port before the height: `web:localhost:3000:80vh`. For a local site on https, write the `https://`; on Linux its development certificate needn't be trusted first, when the site is on this computer itself (`localhost`, a name ending in `.localhost`, or `127.0.0.1`). Every other site's certificate must be trusted. In a project not trusted, the website waits for **Load Website** (see **Editing Pages**).
 
+The **key** button beside a website's address is for its sign-ins (**Logins**):
+
+- **Save Login…** keeps what's typed in the site's sign-in fields. Give the login a name, and save it. With nothing typed there, type the username and password in the dialog.
+- Choose a login's name to fill its username and password into the site, then press the site's own sign-in button. Nothing is filled until you choose it. A site that asks for the username first gets that, then the password when you choose the login again.
+- **Edit Login** changes or deletes one.
+
+A login is offered only at the exact address it was saved for: `https://localhost:6082` and `https://localhost:3000` each have their own. A site can have several, and **Offered in** keeps one to a single environment. **Password from** takes the password from a variable instead, so it's kept in one place. Logins are kept encrypted on this computer, not in the project, and aren't shown to a browser connected to it. A few sites show their sign-in fields in a part of the page that can't be filled: copy the username and password there.
+
 **Comments** (`<!-- like this -->`) don't show, except those that make tabs (below) and layout components (see **Layout**). Other HTML tags show only the text inside them (see **HTML & Components**).
 
 **Tabs** show parts of a segment one at a time. Each tab starts with a `<!-- tab: Name -->` line, between `<!-- tabs -->` and `<!-- /tabs -->` (`<!-- tabs: side -->` puts the tabs down the side). A tab with `(os: windows)`, `(os: macos)` or `(os: linux)` after its name opens on that computer, and the tab you choose is kept for the page. Code in a tab runs as any other.

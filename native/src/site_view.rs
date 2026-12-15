@@ -37,6 +37,18 @@ pub enum Command {
     Back,
     Forward,
     Reload,
+    /// Run a login's script (`site_logins`), its answer told as `SiteEvent::Login`. (The script holds the login.)
+    Login(Secret),
+}
+
+/// Text never written to a log or a test's output: it may hold a password.
+#[derive(Clone, Default, PartialEq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
 }
 
 /// What a web view did.
@@ -46,6 +58,8 @@ pub enum SiteEvent {
     Loading(String),
     Loaded(String),
     Title(String),
+    /// What a login's script answered, as JSON.
+    Login(Secret),
 }
 
 /// A site's state, as its chrome shows it.
@@ -74,7 +88,7 @@ pub enum Resize {
 
 /// The edge under a site, dragged to size it.
 const SIZE_BAR: f32 = 10.0;
-/// The side of the button after a site's address, which opens it in the browser.
+/// The side of each button after a site's address: its logins, and opening it in the browser.
 const OPEN_SIDE: f32 = 26.0;
 
 /// The least and most a site may be sized to, in points.
@@ -233,6 +247,8 @@ pub struct Sites {
     pub events: Arc<Mutex<Vec<(String, SiteEvent)>>>,
     /// Addresses to open in the system's browser.
     pub open: Vec<String>,
+    /// What logins' scripts answered, by key, until their site is drawn.
+    answers: Vec<(String, Secret)>,
 }
 
 impl Sites {
@@ -252,6 +268,10 @@ impl Sites {
             })
             .unwrap_or_default();
         for (key, event) in events {
+            if let SiteEvent::Login(answer) = event {
+                self.answers.push((key, answer));
+                continue;
+            }
             let state = self.states.entry(key).or_default();
             match event {
                 SiteEvent::Loading(url) => {
@@ -265,20 +285,24 @@ impl Sites {
                     state.address = url;
                 }
                 SiteEvent::Title(title) => state.title = title,
+                SiteEvent::Login(_) => {}
             }
         }
     }
 
     /// A website `height` tall, starting at `start`, with its chrome above it and an edge under it that sizes it; its
     /// web view goes where it shows. Never taller than what shows of the page at once, as a web view shows only whole.
-    /// What the user did to its height is returned, for the caller to draw it so and keep it.
-    pub fn ui(&mut self, ui: &mut Ui, key: &str, start: &str, height: f32, data: &str) -> Option<Resize> {
+    /// What the user did to its height is returned, for the caller to draw it so and keep it. A key button after its
+    /// address offers the `logins` kept for it.
+    pub fn ui(&mut self, ui: &mut Ui, key: &str, start: &str, height: f32, data: &str, logins: &mut crate::site_logins::SiteLogins) -> Option<Resize> {
         let view = ui.clip_rect();
         let most = (view.height() - SIZE_BAR).clamp(LEAST_HEIGHT, MOST_HEIGHT);
         let height = height.min(most);
         self.take_events();
         let state = self.states.entry(key.to_string()).or_insert_with(|| SiteState { address: start.to_string(), url: start.to_string(), ..SiteState::default() }).clone();
         let mut command = None;
+        // (A browser's screen shows no website to sign in to, and is given no logins)
+        let offers_logins = !crate::remote_screens::is_remote();
         ui.horizontal(|ui| {
             if crate::icons::button(ui, "arrow|rotate:180", 26.0, "Back").clicked() {
                 command = Some(Command::Back);
@@ -294,8 +318,8 @@ impl Sites {
                 command = Some(Command::Load(start.to_string()));
             }
             let mut address = state.address.clone();
-            // (The field takes the row but the button after it: filling it all put the button off the page's edge)
-            let room = ui.available_width() - OPEN_SIDE - ui.theme().item_spacing.x;
+            // (The field takes the row but the buttons after it: filling it all put them off the page's edge)
+            let room = ui.available_width() - (OPEN_SIDE + ui.theme().item_spacing.x) * if offers_logins { 2.0 } else { 1.0 };
             let rect = ui.allocate(vec2(room.max(0.0), ui.theme().row_height));
             let field = ui.child_ui(rect, fabric_ui::Direction::Vertical).text_edit(&mut address, "Address");
             if field.changed() {
@@ -306,12 +330,27 @@ impl Sites {
             {
                 command = Some(Command::Load(url));
             }
+            if offers_logins {
+                logins.button(ui, key, &state.url, OPEN_SIDE);
+            }
             if crate::icons::button(ui, "arrow-corner-from-square", OPEN_SIDE, "Open in the browser").clicked() && allowed(&state.url) {
                 self.open.push(state.url.clone());
             }
         });
         if !state.title.is_empty() {
             ui.small(&state.title);
+        }
+        let answers = std::mem::take(&mut self.answers);
+        for (k, answer) in answers {
+            if k == key {
+                logins.answered(key, &answer);
+            } else {
+                self.answers.push((k, answer));
+            }
+        }
+        if offers_logins {
+            logins.ui(ui, key);
+            self.commands.extend(logins.take_script(key).map(|script| (key.to_string(), Command::Login(script))));
         }
         if let Some(command) = command {
             if let Command::Load(url) = &command {
@@ -497,15 +536,37 @@ pub fn sealed_html(html: &str) -> String {
     }
 }
 
-/// Runs a command on a web view.
+/// Whether something the app draws over the page covers part of `site`: a menu, a dialog or a drawer (`popups`, each
+/// with the only parts of it that take the pointer when it isn't there all over, as the Help bubble's). Where web
+/// views are the window's own children, they're over all it draws, so one covered is hidden meanwhile: a menu opened
+/// over a website was out of sight under it.
+#[cfg_attr(not(feature = "web-view"), allow(dead_code))]
+pub fn covered(site: Rect, popups: &[(Rect, Option<Vec<Rect>>)]) -> bool {
+    let over = |r: &Rect| {
+        let both = r.intersect(&site);
+        both.width() > 0.5 && both.height() > 0.5
+    };
+    popups.iter().any(|(rect, parts)| parts.as_ref().map_or_else(|| over(rect), |parts| parts.iter().any(over)))
+}
+
+/// Runs a command on the web view at `key`, telling what a login's script answered to `events`.
 #[cfg(feature = "web-view")]
-pub fn run(view: &wry::WebView, command: &Command) {
+pub fn run(view: &wry::WebView, key: &str, command: &Command, events: &Arc<Mutex<Vec<(String, SiteEvent)>>>, wake: &Arc<dyn Fn() + Send + Sync>) {
     let _ = match command {
         Command::Load(url) if allowed(url) => view.load_url(url),
         Command::Load(_) => Ok(()),
         Command::Back => view.go_back(),
         Command::Forward => view.go_forward(),
         Command::Reload => view.reload(),
+        Command::Login(script) => {
+            let (key, events, wake) = (key.to_string(), events.clone(), wake.clone());
+            view.evaluate_script_with_callback(&script.0, move |answer| {
+                if let Ok(mut events) = events.lock() {
+                    events.push((key.clone(), SiteEvent::Login(Secret(answer))));
+                }
+                wake();
+            })
+        }
     };
 }
 
@@ -666,7 +727,7 @@ mod tests {
             let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
             let drawn = sites.clone();
             let mut harness = fabric_ui::Harness::new(move |ui| {
-                drawn.borrow_mut().ui(ui, "k", "https://example.com", 200.0, "");
+                drawn.borrow_mut().ui(ui, "k", "https://example.com", 200.0, "", &mut crate::site_logins::SiteLogins::for_test());
             });
             harness.step();
             assert!(harness.query(fabric_ui::Role::Label, "Websites and HTML previews show on the computer's own screen.").is_some());
@@ -690,7 +751,7 @@ mod tests {
         let mut harness = fabric_ui::Harness::new(move |ui| {
             let mut sites = drawn.borrow_mut();
             sites.html_ui(ui, "git:clip.mp4", "<video></video>", 200.0, "previews");
-            sites.ui(ui, "dev", "http://localhost:3000", 200.0, "repo/default");
+            sites.ui(ui, "dev", "http://localhost:3000", 200.0, "repo/default", &mut crate::site_logins::SiteLogins::for_test());
         });
         harness.set_size(vec2(600.0, 800.0)).step();
         assert!(sites.borrow_mut().take().0.is_empty(), "no web view asked for");
@@ -765,7 +826,7 @@ mod tests {
         let height = std::rc::Rc::new(std::cell::Cell::new(200.0));
         let done = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let (drawn, tall, kept) = (sites.clone(), height.clone(), done.clone());
-        let mut harness = fabric_ui::Harness::new(move |ui| match drawn.borrow_mut().ui(ui, "dev", "http://localhost:3000", tall.get(), "repo/default") {
+        let mut harness = fabric_ui::Harness::new(move |ui| match drawn.borrow_mut().ui(ui, "dev", "http://localhost:3000", tall.get(), "repo/default", &mut crate::site_logins::SiteLogins::for_test()) {
             Some(Resize::To(to)) => tall.set(to),
             Some(Resize::Done(to)) => {
                 tall.set(to);
@@ -799,7 +860,7 @@ mod tests {
         let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
         let drawn = sites.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| {
-            drawn.borrow_mut().ui(ui, "docs", "https://example.com/docs", 200.0, "repo/default");
+            drawn.borrow_mut().ui(ui, "docs", "https://example.com/docs", 200.0, "repo/default", &mut crate::site_logins::SiteLogins::for_test());
         });
         harness.set_size(vec2(600.0, 400.0)).step();
         sites.borrow().events.lock().unwrap().push((String::from("docs"), SiteEvent::Loaded(String::from("https://elsewhere.example.org/"))));
@@ -816,7 +877,7 @@ mod tests {
         let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
         let drawn = sites.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| {
-            drawn.borrow_mut().ui(ui, "docs", "https://example.com/docs", 200.0, "repo/default");
+            drawn.borrow_mut().ui(ui, "docs", "https://example.com/docs", 200.0, "repo/default", &mut crate::site_logins::SiteLogins::for_test());
         });
         harness.set_size(vec2(600.0, 400.0)).step();
         let button = harness.get(fabric_ui::Role::Button, "Open in the browser").rect;
@@ -839,7 +900,7 @@ mod tests {
         let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
         let drawn = sites.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| {
-            drawn.borrow_mut().ui(ui, "dev", "http://localhost:3000", 200.0, "repo/default");
+            drawn.borrow_mut().ui(ui, "dev", "http://localhost:3000", 200.0, "repo/default", &mut crate::site_logins::SiteLogins::for_test());
         });
         harness.set_size(vec2(600.0, 400.0)).step();
         let (requests, _) = sites.borrow_mut().take();
@@ -869,5 +930,20 @@ mod tests {
         b.take_events();
         assert_eq!((a.states["a#0"].title.as_str(), b.states["b#0"].title.as_str()), ("A", "B"));
         assert!(a.events.lock().unwrap().is_empty());
+    }
+
+    /// A website is hidden where web views are over all the window draws while a menu, dialog or drawer covers part of
+    /// it, and shown on under what only passes over it: the Help bubble's page-wide area takes the pointer on the
+    /// bubble alone.
+    #[test]
+    fn a_website_is_covered_by_what_opens_over_it() {
+        let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(vec2(x, y), vec2(w, h));
+        let site = at(100.0, 100.0, 400.0, 300.0);
+        assert!(!covered(site, &[]));
+        assert!(covered(site, &[(at(450.0, 80.0, 200.0, 100.0), None)]), "a menu over its corner");
+        assert!(!covered(site, &[(at(100.0, 40.0, 200.0, 60.0), None)]), "one that ends where it starts");
+        let page = at(0.0, 0.0, 1000.0, 800.0);
+        assert!(!covered(site, &[(page, Some(vec![at(700.0, 600.0, 60.0, 60.0)]))]));
+        assert!(covered(site, &[(page, Some(vec![at(460.0, 360.0, 60.0, 60.0)]))]));
     }
 }

@@ -301,10 +301,11 @@ pub(crate) fn kept_redirects() -> reqwest::redirect::Policy {
 }
 
 /// Why an address couldn't be read, naming only its host: its path and query (a webhook's key, a token) never, and
-/// reqwest's own words without the address it puts in them.
+/// reqwest's own words without the address it puts in them, with their causes (a certificate refused, a name not
+/// found), which it leaves out.
 fn unreached(url: &str, err: reqwest::Error) -> String {
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| String::from("the address"));
-    format!("Could not reach {host}: {}", err.without_url())
+    format!("Could not reach {host}: {}", crate::common::with_causes(&err.without_url()))
 }
 
 /// Whether a header says only what's wanted back (`Accept`), never anything secret, so a request carrying only such

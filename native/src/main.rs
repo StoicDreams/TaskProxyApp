@@ -78,6 +78,7 @@ mod script;
 mod settings;
 mod shell;
 mod single;
+mod site_logins;
 mod site_view;
 mod webkit_check;
 #[cfg(feature = "snapshot")]

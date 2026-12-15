@@ -12,7 +12,7 @@ $RunSettings = @('CI', 'GITHUB_ACTIONS', 'PW_NO_CACHE', 'PW_WORKERS', 'PW_NICE',
 <# Output with PowerShell's error lines that wrap (`     | …` after the first) joined to the line before, so a message is
 matched whole however wide the terminal running the tests is (2026-12-11: one split across two lines in a narrow
 one). #>
-function Join-Wrapped([string]$Text) { $Text -replace '\r?\n[ \t]*(?:\x1b\[[0-9;]*m)*\|[ \t]*(?:\x1b\[[0-9;]*m)*(?=\S)', ' ' }
+function Join-Wrapped([string]$Text) { ($Text -replace '\x1b\[[0-9;]*m', '') -replace '[ \t]*\r?\n[ \t]*\|[ \t]*(?=\S)', ' ' }
 <# Runs a program to its end, with the environment above plus these values, and gives its exit code and output. #>
 function Invoke-Program([string]$File, [string[]]$Arguments = @(), [string]$WorkingDirectory, [hashtable]$Environment = @{}) {
     $info = [System.Diagnostics.ProcessStartInfo]::new($File)

@@ -650,13 +650,18 @@ impl Favorites {
         let shown = self.shown();
         if shown.is_empty() {
             let room = ui.available_width();
-            let galley = ui.layout_text("Favorite scripts show here. Add one with the pencil.", ui.theme().text_size, None);
+            let hint = "Favorite scripts show here. Add one with the pencil.";
+            // (Wider than its room it ran over the pencil and the page's title, 2026-12-15)
+            let (galley, cut) = ui.layout_text_fitted(hint, ui.theme().text_size, room);
             let rect = ui.allocate(fabric_ui::vec2(room, 34.0));
             let color = ui.theme().weak_text;
             ui.paint_galley(fabric_ui::vec2(rect.center().x - galley.size.x / 2.0, rect.center().y - galley.size.y / 2.0), &galley, color);
             let id = ui.next_id();
             let r = ui.interact(rect, id, fabric_ui::Sense::HOVER);
-            ui.access(&r, fabric_ui::Role::Label, "Favorite scripts show here. Add one with the pencil.");
+            ui.access(&r, fabric_ui::Role::Label, hint);
+            if cut {
+                ui.tooltip(&r, hint);
+            }
         }
         for favorite in shown {
             let name = favorite["name"].as_str().unwrap_or("Favorite").to_string();
@@ -1384,6 +1389,25 @@ mod tests {
         assert_eq!(f.borrow().started_remote.as_ref().map(|r| r.name.as_str()), Some("Studio"));
         let confirmed: Vec<Value> = sent.lock().unwrap().iter().map(|a| a["confirmed"].clone()).collect();
         assert_eq!(confirmed, [json!(false), json!(true)], "refused, then sent confirmed");
+    }
+
+    /// With no favorites, the bar's hint is cut short where its room is too narrow for it, its whole text as its
+    /// tooltip, and is whole, with no tooltip, where it fits. (2026-12-15: it ran over the pencil and the page's title.)
+    #[test]
+    fn the_bars_hint_is_cut_short_where_it_does_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        for (width, cut) in [(200.0, true), (1200.0, false)] {
+            let mut favorites = Favorites::new(app.clone(), Arc::new(|| {}));
+            let mut h = Harness::new(move |ui| {
+                ui.horizontal(|ui| favorites.bar_ui(ui));
+            });
+            h.set_size(vec2(width, 200.0));
+            h.steps(2);
+            let hint = "Favorite scripts show here. Add one with the pencil.";
+            // (A tooltip is its widget's description)
+            assert_eq!(h.get(Role::Label, hint).description.as_deref(), cut.then_some(hint), "{width} wide");
+        }
     }
 
     /// Add Script lists the page's scripts and the project's files in a dialog, one added with a click; removing the

@@ -216,6 +216,9 @@ pub struct Git {
     pub full_file: bool,
     pub(super) app: AppCtx,
     pub(super) inbox: Arc<Mutex<Vec<Incoming>>>,
+    /// What AI wrote: the messages and reviews asked for, each with its own project and repo. Kept apart from `inbox`,
+    /// which goes with its project, so one still being written when another project opens isn't lost.
+    ai_inbox: Arc<Mutex<Vec<Incoming>>>,
     pub(super) wake: Arc<dyn Fn() + Send + Sync>,
     listener: u64,
     /// The project shown: another opened starts everything again.
@@ -611,6 +614,7 @@ impl Git {
             full_file: false,
             app,
             inbox,
+            ai_inbox: Arc::default(),
             wake,
             listener,
             project: None,
@@ -676,9 +680,18 @@ impl Git {
         args: Value,
         then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static,
     ) {
+        self.call_into(&self.inbox, name, args, then);
+    }
+
+    /// `call` for what AI writes, its answer kept whatever project is open when it comes.
+    pub(super) fn call_ai(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
+        self.call_into(&self.ai_inbox, name, args, then);
+    }
+
+    fn call_into(&self, inbox: &Arc<Mutex<Vec<Incoming>>>, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (
             self.app.clone(),
-            self.inbox.clone(),
+            inbox.clone(),
             self.wake.clone(),
             name.to_string(),
         );
@@ -742,7 +755,11 @@ impl Git {
         let (app, wake) = (self.app.clone(), self.wake.clone());
         // (Nothing of the project left goes on playing, and its video's picture is freed)
         let unused = self.media.release();
+        // (What AI is still writing for it goes on, to be kept for when it opens again)
+        let (ai_inbox, writing, reviewing) = (self.ai_inbox.clone(), std::mem::take(&mut self.tabs.writing), std::mem::take(&mut self.tabs.reviewing));
         *self = Git::new(app, wake);
+        self.ai_inbox = ai_inbox;
+        (self.tabs.writing, self.tabs.reviewing) = (writing, reviewing);
         self.media.adopt(unused);
         self.project = id;
         if self.project.is_none() {
@@ -753,6 +770,11 @@ impl Git {
             .as_str()
             .and_then(Tab::of)
             .unwrap_or(Tab::Commit);
+        self.read_repos();
+    }
+
+    /// Reads the project's repos and the commit queue's jobs.
+    fn read_repos(&mut self) {
         self.call("get_git_repos", json!({}), |result| {
             Incoming::Repos(result.map(|list| {
                 list.as_array()
@@ -767,10 +789,39 @@ impl Git {
         });
     }
 
-    /// Loads the repos again (Refresh).
+    /// Reads everything shown again (Refresh), keeping what the user did here: what AI is writing goes on, the files
+    /// left out of the commit stay out, and what's typed stays. (Started again as for another project, all of it was
+    /// lost: 2026-12-15.)
     pub fn refresh(&mut self) {
-        self.project = None;
+        let open = taskproxy::shell_view::open_project(&self.app).map(|project| project.id);
+        if open != self.project || open.is_none() {
+            self.load_project();
+            return;
+        }
+        if self.message_changed.is_some() {
+            self.keep_message();
+        }
+        self.note = None;
+        self.last_fetch.clear();
+        self.tabs_refresh();
+        self.secrets.refresh();
+        self.release.refresh();
+        self.maintenance.refresh();
+        self.tickets.refresh();
+        self.read_repos();
+    }
+
+    /// Takes what AI finished writing, into its own project and repo, or kept for it while another is open. The window
+    /// asks each frame, so it's kept even when this screen isn't shown again before the app closes.
+    pub fn take_ai(&mut self) {
+        let written = self.ai_inbox.lock().map(|mut inbox| std::mem::take(&mut *inbox)).unwrap_or_default();
+        if written.is_empty() {
+            return;
+        }
         self.load_project();
+        for item in written {
+            self.receive(item);
+        }
     }
 
     /// Shows `repo`: its message, its changes, its remote and its branches.
@@ -885,8 +936,13 @@ impl Git {
                 let repo = saved
                     .filter(|r| repos.contains(r))
                     .or_else(|| repos.first().cloned());
+                // (Read again by Refresh: the repo shown stays, as it is here)
+                let stays = self.repo.as_ref().is_some_and(|r| repos.contains(r));
                 self.repos = Some(repos);
-                if let Some(repo) = repo {
+                if stays {
+                    self.load_changes(self.excluded());
+                    self.tabs_read();
+                } else if let Some(repo) = repo {
                     self.choose_repo(&repo);
                 }
             }
@@ -1496,6 +1552,7 @@ impl Git {
     /// The screen, filling `ui`'s region.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.load_project();
+        self.take_ai();
         self.media.free_unused(ui);
         let incoming = self
             .inbox
@@ -2969,6 +3026,76 @@ mod tests {
         })
         .await
         .expect("put in its repo's review, the other project's kept");
+    }
+
+    /// Refresh while AI writes a commit message and a review leaves both going, and both come; what's typed and the
+    /// files left out of the commit stay too (2026-12-15: Refresh started the screen again, so AI's answers went
+    /// nowhere, and files left out were back in the next commit).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_keeps_what_ai_is_writing_and_what_the_user_did() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        loaded(&git, &mut harness).await;
+        let (repo, path) = (git.borrow().repo.clone().unwrap(), taskproxy::shell_view::open_project(&app).unwrap().path.replace('\\', "/"));
+        let key = tabs::busy_key(&path, &repo);
+        // (Where the answers of requests on their way go)
+        let answers = git.borrow().ai_inbox.clone();
+        {
+            let mut g = git.borrow_mut();
+            g.tabs.writing.insert(key.clone());
+            g.tabs.reviewing.insert(key.clone());
+            g.set_include("new.txt", Inclusion::Exclude);
+            g.message = String::from("Typed just now");
+            g.message_changed = Some(Instant::now());
+        }
+        std::fs::write(std::path::Path::new(&path).join("later.txt"), "later\n").unwrap();
+        harness.click(Role::Button, "Refresh").step();
+        until(&git, &mut harness, |g| g.changes.len() == 3).await;
+        {
+            let g = git.borrow();
+            assert_eq!(g.message, "Typed just now");
+            assert!(!g.included().contains(&String::from("new.txt")), "left out still");
+            assert!(g.included().contains(&String::from("later.txt")), "what's new is read");
+            assert!(g.tabs.writing.contains(&key) && g.tabs.reviewing.contains(&key), "still shown as going, to be cancelled");
+        }
+        answers.lock().unwrap().extend([
+            Incoming::Tab(tabs::Incoming::Draft { path: path.clone(), repo: repo.clone(), before: String::from("Typed just now"), result: Ok(json!("Feature: Written by AI")) }),
+            Incoming::Tab(tabs::Incoming::Review { path, repo: repo.clone(), scope: "changes", focus: String::new(), result: Ok(json!("Looks good")) }),
+        ]);
+        until(&git, &mut harness, |g| g.message == "Feature: Written by AI" && g.data("_aiReviews")[repo.as_str()]["markdown"] == "Looks good").await;
+        assert!(git.borrow().tabs.writing.is_empty() && git.borrow().tabs.reviewing.is_empty());
+    }
+
+    /// A commit message AI finishes once another project is open is kept for its own, without the Git Controller
+    /// being shown, and goes in when that project opens again (2026-12-15: opening another project threw away where
+    /// its answer goes, so it was lost, though the draft would have been kept).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_ai_finishes_in_another_project_is_kept_for_its_own() {
+        let (app, dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        loaded(&git, &mut harness).await;
+        let (repo, path) = (git.borrow().repo.clone().unwrap(), taskproxy::shell_view::open_project(&app).unwrap().path.replace('\\', "/"));
+        let key = tabs::busy_key(&path, &repo);
+        let answers = git.borrow().ai_inbox.clone();
+        git.borrow_mut().tabs.writing.insert(key.clone());
+        let open = |name: &str, path: String| {
+            let app = app.clone();
+            let args = Args::new(json!({ "project": { "name": name, "path": path } })).unwrap();
+            async move { taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap() }
+        };
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        open("Other", other.to_string_lossy().replace('\\', "/")).await;
+        until(&git, &mut harness, |g| g.repos.is_some() && g.repo != Some(repo.clone()) || g.repos.as_ref().is_some_and(Vec::is_empty)).await;
+        answers.lock().unwrap().push(Incoming::Tab(tabs::Incoming::Draft { path: path.clone(), repo: repo.clone(), before: String::new(), result: Ok(json!("Feature: Written meanwhile")) }));
+        git.borrow_mut().take_ai();
+        assert!(pending(&app).contains_key(&key), "kept for its project");
+        open("Repo", path).await;
+        until(&git, &mut harness, |g| {
+            apply_pending_drafts(&app);
+            g.data("_gitCommitMessages")[repo.as_str()] == "Feature: Written meanwhile"
+        })
+        .await;
     }
 
     /// Each project's and repo's AI requests have ids of their own, so one started in another project never stops one

@@ -27,6 +27,7 @@ pub(crate) mod page_import;
 pub mod page_media;
 pub mod page_requests;
 pub mod databases;
+pub mod site_logins;
 pub mod logs;
 pub mod git_maintenance;
 pub mod log_reports;
@@ -70,6 +71,7 @@ pub(crate) mod task_manager;
 pub mod tasks;
 pub(crate) mod terminal_controller;
 pub mod updates;
+pub(crate) mod variable_names;
 pub mod web_icons;
 pub mod whole_files;
 

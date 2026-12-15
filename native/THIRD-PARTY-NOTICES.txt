@@ -2242,6 +2242,12 @@ objc2-encode
   Source: https://github.com/madsmtm/objc2
   Texts: [38] the standard MIT text
 
+objc2-exception-helper
+  Licence: Zlib OR Apache-2.0 OR MIT
+  By: Mads Marquart <mads@marquart.dk>
+  Source: https://github.com/madsmtm/objc2
+  Texts: [115] the standard Zlib text, [30] the standard Apache-2.0 text, [38] the standard MIT text
+
 objc2-foundation
   Licence: MIT
   Source: https://github.com/madsmtm/objc2

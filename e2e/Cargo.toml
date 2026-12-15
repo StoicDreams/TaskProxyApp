@@ -25,3 +25,8 @@ libc = "0.2"
 [dev-dependencies]
 # The native app's video and sound, decoded as it decodes them (its features, with the computer's own decoders)
 fabric_media = { version = "0.1", default-features = false, features = ["mp4", "matroska", "system-codecs"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The native app's web views, as it makes them (its versions), for the script that fills a website's login
+wry = "0.58.2"
+gtk = "0.19"

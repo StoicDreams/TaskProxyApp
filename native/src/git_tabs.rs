@@ -175,10 +175,25 @@ impl Git {
         // (This repo's Run Before Commit at once: until the scripts were listed, a commit here ran the last repo's)
         let chosen = self.data("_gitBeforeCommit")["scripts"][self.repo.clone().unwrap_or_default().as_str()].as_str().map(String::from);
         self.choose_script(chosen);
+        self.tabs_read();
+        self.load_token();
+    }
+
+    /// Reads what the tabs show of the repo.
+    pub(super) fn tabs_read(&mut self) {
         self.load_branches();
         self.load_ignores();
         self.load_scripts();
-        self.load_token();
+    }
+
+    /// The tabs' part of Refresh: what was said goes, and the AI models are read again.
+    pub(super) fn tabs_refresh(&mut self) {
+        self.tabs.said = None;
+        (self.tabs.models, self.tabs.models_asked) = (None, false);
+        // (A token being typed stays)
+        if self.tabs.token.is_empty() {
+            self.load_token();
+        }
     }
 
     /// What a tab loads when it's opened.
@@ -1159,7 +1174,7 @@ impl Git {
             "files": files,
         });
         let (r, before) = (repo.clone(), self.message.clone());
-        self.call("ai_write", json!({ "request": request }), move |result| {
+        self.call_ai("ai_write", json!({ "request": request }), move |result| {
             Outer::Tab(Incoming::Draft {
                 path,
                 repo: r,
@@ -1334,7 +1349,7 @@ impl Git {
             "focus": focus,
         });
         let r = repo.clone();
-        self.call("ai_review", json!({ "request": request }), move |result| {
+        self.call_ai("ai_review", json!({ "request": request }), move |result| {
             Outer::Tab(Incoming::Review { path, repo: r, scope, focus, result })
         });
     }

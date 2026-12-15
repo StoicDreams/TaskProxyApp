@@ -633,21 +633,13 @@ fn default_port(kind: &str) -> u16 {
     }
 }
 
-/// A value of the open project's or global ones, by name (any case, `DB_PASSWORD` matching `dbPassword`).
-fn value_named(name: &str, project: &std::collections::HashMap<String, Value>, global: &std::collections::HashMap<String, Value>) -> Option<String> {
-    let plain = |n: &str| n.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect::<String>();
-    let want = plain(name);
-    let find = |map: &std::collections::HashMap<String, Value>| map.iter().find(|(k, _)| !k.starts_with('_') && !crate::services::secrets::is_app_key(k) && plain(k) == want).and_then(|(_, v)| v.as_str().map(String::from));
-    find(project).or_else(|| find(global))
-}
-
 /// The target `connection` reaches in `env`, its password read from its variable.
 fn target_of(root: &std::path::Path, connection: &Connection, env: &str, project: &std::collections::HashMap<String, Value>, global: &std::collections::HashMap<String, Value>) -> Result<Target, String> {
     let place = place_in(connection, env)?;
     let password = if place.password.is_empty() {
         String::new()
     } else {
-        value_named(&place.password, project, global).ok_or_else(|| format!("{}'s password variable {} has no value here: set it in Variables.", connection.name, place.password))?
+        super::variable_names::value_named(&place.password, project, global).ok_or_else(|| format!("{}'s password variable {} has no value here: set it in Variables.", connection.name, place.password))?
     };
     let file = if connection.kind == "sqlite" {
         let full = root.join(crate::common::safe_relative_path(&place.file)?);

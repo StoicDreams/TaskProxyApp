@@ -58,6 +58,13 @@ pub fn size(bytes: u64) -> String {
 }
 
 impl Maintenance {
+    /// Reads the files again when next shown, unless something is still going.
+    pub fn refresh(&mut self) {
+        if !self.busy {
+            self.files = None;
+        }
+    }
+
     fn call(&self, app: &AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Incoming + Send + 'static) {
         let (app, inbox, wake, name) = (app.clone(), self.inbox.clone(), wake.clone(), name.to_string());
         taskproxy::app::spawn(async move {

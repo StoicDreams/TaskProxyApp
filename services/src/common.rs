@@ -371,6 +371,25 @@ pub(crate) fn glob_match(pattern: &str, text: &str, question: bool, ignore_case:
 #[cfg(test)]
 mod tests {
 
+    /// An error's causes follow it, one it already says left out.
+    #[test]
+    fn an_errors_causes_are_said_after_it() {
+        #[derive(Debug)]
+        struct Failed(&'static str, Option<Box<Failed>>);
+        impl std::fmt::Display for Failed {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Failed {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|e| e as _)
+            }
+        }
+        let err = Failed("sending failed", Some(Box::new(Failed("failed", Some(Box::new(Failed("certificate expired", None)))))));
+        assert_eq!(super::with_causes(&err), "sending failed: certificate expired");
+    }
+
     /// (2026-12-09) A pattern of many `*`s against a long name that nearly matches ends at once.
     #[test]
     fn globs_with_many_stars_end_on_long_names() {
@@ -692,6 +711,21 @@ mod host_env_tests {
         assert_eq!(get("HOME"), None);
         assert_eq!(get("GTK_THEME"), None);
     }
+}
+
+/// An error's text with each of its causes after it, none said twice: many libraries' own text leaves out the cause
+/// that says what's wrong (2026-12-15: "error performing TLS handshake", for an expired certificate).
+pub(crate) fn with_causes(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut said = err.to_string();
+    let mut at = err.source();
+    while let Some(err) = at {
+        let more = err.to_string();
+        if !said.contains(&more) {
+            said = format!("{said}: {more}");
+        }
+        at = err.source();
+    }
+    said
 }
 
 /// Makes aws-lc-rs the TLS provider for every HTTPS client, once: reqwest is built without one of its own

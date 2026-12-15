@@ -60,17 +60,13 @@ pub fn render(kind: &str, template: Option<&str>, fields: &[(&str, String)], val
     // saying `{deploy_url}` would send that value to the channel)
     static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{([A-Za-z0-9_.-]+)\}").expect("a token"));
     // (A variable named as Web UI names them: `{TEAM_CHANNEL}` finds `teamChannel` too; never the app's own keys)
-    let plain = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
     TOKEN
         .replace_all(text, |found: &regex::Captures| {
             if let Some((_, value)) = fields.iter().find(|(name, _)| *name == &found[1]) {
                 return value.clone();
             }
-            let want = plain(&found[1]);
-            values
-                .iter()
-                .find(|(k, _)| plain(k) == want && !crate::services::secrets::is_app_key(k))
-                .and_then(|(_, v)| match v {
+            super::variable_names::closest(values.iter().enumerate().filter(|(_, (k, _))| !crate::services::secrets::is_app_key(k)).map(|(at, (k, v))| (at, k.as_str(), v)), &found[1])
+                .and_then(|v| match v {
                     Value::String(s) => Some(s.clone()),
                     Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
                     _ => None,
@@ -359,6 +355,9 @@ mod tests {
         let fields = vec![("branch", String::from("main")), ("message", String::from("Use {DEPLOY_URL} and {branch}"))];
         let said = render("commit", Some("{branch}: {message} via {deployUrl}"), &fields, &values);
         assert_eq!(said, "main: Use {DEPLOY_URL} and {branch} via https://internal.example/deploy");
+        // (Two spelled alike are each found by their own name)
+        let alike = vec![(String::from("adminPW"), json!("one")), (String::from("admin_pw"), json!("two"))];
+        assert_eq!(render("commit", Some("{admin_pw} {adminPW}"), &fields, &alike), "two one");
         assert_eq!(quiet("slack", "<!channel> a & b"), "&lt;!channel&gt; a &amp; b");
         assert_eq!(quiet("discord", "@everyone look <@12>"), "@\u{200b}everyone look <\u{200b}@12>");
         assert_eq!(quiet("teams", "@everyone"), "@everyone");

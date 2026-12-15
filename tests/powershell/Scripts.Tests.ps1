@@ -36,8 +36,8 @@ BeforeAll {
 
     <# Output with PowerShell's error lines that wrap (`     | …` after the first) joined to the line before, so a message is
     matched whole however wide the terminal running the tests is (2026-12-11: one split across two lines in a narrow
-    one). #>
-    function Join-Wrapped([string]$Text) { $Text -replace '\r?\n[ \t]*(?:\x1b\[[0-9;]*m)*\|[ \t]*(?:\x1b\[[0-9;]*m)*(?=\S)', ' ' }
+    one), and without colors, whose codes PowerShell writes before a wrapped line's indent (2026-12-15). #>
+    function Join-Wrapped([string]$Text) { ($Text -replace '\x1b\[[0-9;]*m', '') -replace '[ \t]*\r?\n[ \t]*\|[ \t]*(?=\S)', ' ' }
     <# Runs a program to its end, with the environment above plus these values, and gives its exit code and output. #>
     function Invoke-Program([string]$File, [string[]]$Arguments = @(), [string]$WorkingDirectory, [hashtable]$Environment = @{}) {
         $info = [System.Diagnostics.ProcessStartInfo]::new($File)
@@ -971,7 +971,8 @@ Describe 'StressTests.ps1 with Rust tests' {
 Describe "The tests' own helpers" {
     It "joins PowerShell's wrapped error lines, so a message is matched whole whatever the terminal's width" {
         $esc = [char]27
-        $wrapped = "Exception: /tmp/x/Minify.ps1:45`n$esc[36;1mLine |$esc[0m`n     | $esc[31;1mESBUILD_BINARY_PATH is set to`n     | /tmp/scripts-tests-zw7hrW/no-esbuild, which is not a`n     | file.$esc[0m`nnext line`n"
+        # (As PowerShell writes it, the color codes before each wrapped line's indent included)
+        $wrapped = "$esc[31;1mException: $esc[0m/tmp/x/Minify.ps1:45`n$esc[36;1mLine |$esc[0m`n$esc[36;1m$esc[31;1m$esc[36;1m     | $esc[31;1mESBUILD_BINARY_PATH is set to$esc[0m`n$esc[36;1m$esc[31;1m$esc[36;1m     | $esc[31;1m/tmp/scripts-tests-zw7hrW/no-esbuild, which is not a$esc[0m`n$esc[36;1m$esc[31;1m$esc[36;1m     | $esc[31;1mfile.$esc[0m`nnext line`n"
         $joined = Join-Wrapped $wrapped
         $joined | Should -MatchExactly (Text 'ESBUILD_BINARY_PATH is set to /tmp/scripts-tests-zw7hrW/no-esbuild, which is not a file.')
         $joined | Should -MatchExactly "(?m)^next line$"

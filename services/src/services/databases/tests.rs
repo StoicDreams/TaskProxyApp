@@ -1,5 +1,6 @@
 use super::*;
 use crate::datatypes::{CurrentProject, SharedAppData};
+use std::sync::Arc;
 
 #[test]
 fn a_block_reads_its_settings_then_its_query() {
@@ -548,4 +549,85 @@ fn what_reaches_past_a_reads_transaction_is_a_change() {
         assert!(changes_data(hidden), "{hidden}");
     }
     assert!(!changes_data_in("SELECT link, blinked FROM orders", "postgres"), "only those functions' own names");
+}
+
+/// A played PostgreSQL that takes encrypted connections with a certificate for `name` that ended at `ends` (a year),
+/// made by itself; or, with no name, refuses the password. Its port, and its certificate.
+fn refusing_postgres(certificate: Option<(&str, i32)>) -> (u16, Option<rustls::pki_types::CertificateDer<'static>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let made = certificate.map(|(name, ends)| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(ends, 3, 29);
+        (params.self_signed(&key).unwrap().der().clone(), key.serialize_der())
+    });
+    let cert = made.as_ref().map(|m| m.0.clone());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut asked = [0u8; 8];
+        let Some((cert, key)) = made else {
+            // (Its startup message, then the refusal)
+            socket.read_exact(&mut asked[..4]).unwrap();
+            let mut rest = vec![0u8; u32::from_be_bytes(asked[..4].try_into().unwrap()) as usize - 4];
+            socket.read_exact(&mut rest).unwrap();
+            let body = b"SFATAL\0C28P01\0Mpassword authentication failed for user \"pat\"\0\0";
+            socket.write_all(&[b"E".as_slice(), &(body.len() as u32 + 4).to_be_bytes(), body].concat()).unwrap();
+            return;
+        };
+        socket.read_exact(&mut asked).unwrap();
+        socket.write_all(b"S").unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()))
+            .unwrap();
+        let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        // (Ends when the client refuses)
+        while tls.is_handshaking() && tls.complete_io(&mut socket).is_ok() {}
+    });
+    (port, cert)
+}
+
+/// A connection refused says why: what's wrong with the server's certificate and what to do about it, or the server's
+/// own message. (2026-12-15: only "error performing TLS handshake", and "db error" for a wrong password.)
+#[tokio::test]
+async fn a_refused_connection_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    crate::os::play(&app);
+    for (certificate, says) in [(Some(("localhost", 2090)), "isn't from an issuer this computer trusts"), (None, "password authentication failed for user \"pat\"")] {
+        let (port, _) = refusing_postgres(certificate);
+        let tls = if certificate.is_some() { "require" } else { "disable" };
+        let target = Target { kind: String::from("postgres"), host: String::from("127.0.0.1"), port, database: String::from("shop"), user: String::from("pat"), password: String::from("x"), file: PathBuf::new(), namespace: String::new(), tls: String::from(tls), trust_cert: false, via: None };
+        let ask = Ask { sql: String::from("SELECT 1"), params: Vec::new(), read_only: true, rows: 3, timeout: Duration::from_secs(60) };
+        let refused = tokio::time::timeout(Duration::from_secs(60), drivers::run(crate::os::of(&app), target, ask)).await.expect("it answers").unwrap_err();
+        assert!(refused.contains(says), "{refused}");
+        assert_eq!(refused.contains("Trust the server's own certificate"), certificate.is_some(), "{refused}");
+    }
+}
+
+/// An expired certificate says when it ended, and one for another name says whose it is, from rustls's own check.
+#[test]
+fn a_refused_certificate_says_when_it_ended_or_whose_it_is() {
+    for (name, ends, host, says) in [("db.example.com", 2024, "db.example.com", "expired on 2024-03-29"), ("db.example.com", 2090, "192.0.2.7", "is for db.example.com, not 192.0.2.7")] {
+        let (port, cert) = refusing_postgres(Some((name, ends)));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.unwrap()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::io::Write::write_all(&mut socket, &[0u8; 8]).unwrap();
+        std::io::Read::read_exact(&mut socket, &mut [0u8; 1]).unwrap();
+        let mut tls = rustls::ClientConnection::new(Arc::new(config), host.to_string().try_into().unwrap()).unwrap();
+        let err = loop {
+            if let Err(err) = tls.complete_io(&mut socket) {
+                break err;
+            }
+        };
+        let said = drivers::why(&err, host);
+        assert!(said.contains(says), "{said}");
+    }
 }

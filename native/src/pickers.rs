@@ -428,6 +428,28 @@ pub fn choose(ui: &mut Ui, label: &str, none: &str, offered: &[String], value: &
     false
 }
 
+/// The project's environments by name, as the Variables tool keeps them.
+pub fn environments(app: &taskproxy::app::AppCtx) -> Vec<String> {
+    let list = taskproxy::shell_view::project_value(app, "_environments").map(|(_, v)| v).unwrap_or(serde_json::Value::Null);
+    let names: Vec<String> = list.as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(String::from)).collect();
+    if names.is_empty() { vec![String::from("dev")] } else { names }
+}
+
+/// The variables that can hold a password: the project's secret ones first, then the rest of the project's and the
+/// global ones, by name.
+pub fn password_variables(app: &taskproxy::app::AppCtx) -> Vec<String> {
+    let name_of = |d: &String| d.split('|').next().unwrap_or_default().to_string();
+    let project = taskproxy::shell_view::project_variables(app).map(|(_, v)| v).unwrap_or_default();
+    let mut names: Vec<String> = project.iter().filter(|d| d.split('|').nth(1) == Some("secret")).map(name_of).collect();
+    for d in project.iter().chain(taskproxy::shell_view::app_variables(app).iter()) {
+        let name = name_of(d);
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// A daily time or an interval in minutes ("" for neither), chosen, never typed: "Each day at" and "Or repeating"
 /// combos, each clearing the other. Whether either changed.
 pub fn schedule_ui(ui: &mut Ui, at: &mut String, every: &mut String) -> bool {

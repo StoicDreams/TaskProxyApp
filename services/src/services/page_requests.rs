@@ -222,11 +222,6 @@ pub(crate) fn tokens(text: &str) -> Vec<String> {
 /// A `{NAME}` in a request block.
 static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{([A-Za-z_][A-Za-z0-9_\- ]*)\}").expect("a token"));
 
-/// A name as compared with a token: letters and digits, lower case (`API_URL`, `apiUrl` and `api-url` are one).
-fn plain(name: &str) -> String {
-    name.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
-}
-
 /// A value filled in: its text, and whether it's secret.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Filled {
@@ -234,8 +229,8 @@ pub(crate) struct Filled {
     pub(crate) secret: bool,
 }
 
-/// The value each token of `text` takes: the page's first, then the project's, then global ones (as each scope is
-/// switched on), never the app's own keys. Global values and the project's secret variables are secret.
+/// The value each token of `text` takes: the page's first, then the closest spelling of the project's and global ones,
+/// the project's first (as each scope is switched on), never the app's own keys. Global values and the project's secret variables are secret.
 pub(crate) fn values_for(text: &str, page: &Map<String, Value>, project: &HashMap<String, Value>, definitions: &[String], global: &HashMap<String, Value>) -> HashMap<String, Filled> {
     let on = |key: &str| global.get(key).is_none_or(|v| v.as_bool() != Some(false));
     let secret_project = crate::services::secrets::secret_keys(definitions, &[]);
@@ -245,23 +240,20 @@ pub(crate) fn values_for(text: &str, page: &Map<String, Value>, project: &HashMa
         Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
         _ => None,
     };
+    use super::variable_names::closest;
     let find = |token: &str| -> Option<Filled> {
-        let want = plain(token);
-        let pick = |map: &dyn Fn(&str) -> Option<Value>, keys: Vec<String>| keys.into_iter().find(|k| plain(k) == want && !crate::services::secrets::is_app_key(k)).and_then(|k| map(&k).map(|v| (k, v)));
+        let yours = |k: &str| !crate::services::secrets::is_app_key(k);
         if on("app-env-page-enabled")
-            && let Some((_, v)) = pick(&|k| page.get(k).filter(|v| !crate::services::secrets::is_marker(v)).cloned(), page.keys().cloned().collect())
+            && let Some(v) = closest(page.iter().filter(|(k, v)| yours(k) && !crate::services::secrets::is_marker(v)).map(|(k, v)| (0, k.as_str(), v)), token)
         {
-            return text_of(&v).map(|text| Filled { text, secret: false });
+            return text_of(v).map(|text| Filled { text, secret: false });
         }
-        if on("app-env-project-enabled")
-            && let Some((k, v)) = pick(&|k| project.get(k).cloned(), project.keys().filter(|k| !k.starts_with('_')).cloned().collect())
-        {
-            return text_of(&v).map(|text| Filled { text, secret: secret_project.contains(&k) });
-        }
-        if on("app-env-global-enabled")
-            && let Some((_, v)) = pick(&|k| global.get(k).cloned(), global.keys().cloned().collect())
-        {
-            return text_of(&v).map(|text| Filled { text, secret: true });
+        // (The project's and global ones together, so a global variable named exactly so isn't passed over for a
+        // project's that's only spelled alike)
+        let project = project.iter().filter(|(k, _)| on("app-env-project-enabled") && !k.starts_with('_') && yours(k)).map(|(k, v)| (0, k.as_str(), (v, secret_project.contains(k))));
+        let global = global.iter().filter(|(k, _)| on("app-env-global-enabled") && yours(k)).map(|(k, v)| (1, k.as_str(), (v, true)));
+        if let Some((v, secret)) = closest(project.chain(global), token) {
+            return text_of(v).map(|text| Filled { text, secret });
         }
         None
     };
@@ -495,6 +487,18 @@ mod tests {
         let values = values_for(text, &page, &project, &definitions, &global);
         assert_eq!(fill(text, &values, false), "GET https://api.example.com/items/42?r=eu-west-1&t={app-theme}&p={_private}\nAuthorization: Bearer tok-123456789");
         assert_eq!(fill(text, &values, true), "GET https://api.example.com/items/42?r=eu-***t-1&t={app-theme}&p={_private}\nAuthorization: Bearer tok***789");
+    }
+
+    /// Names that differ only in capitals and underscores each fill with their own value (2026-12-15: either one's).
+    #[test]
+    fn variables_spelled_alike_each_fill_their_own_token() {
+        for _ in 0..50 {
+            let page: Map<String, Value> = serde_json::from_value(json!({ "itemId": "1", "item_id": "2" })).unwrap();
+            let project: HashMap<String, Value> = serde_json::from_value(json!({ "admin_pw": "one", "adminPW": "two", "apiKey": "project's" })).unwrap();
+            let global: HashMap<String, Value> = serde_json::from_value(json!({ "api_key": "global's" })).unwrap();
+            let text = "{admin_pw} {adminPW} {itemId} {item_id} {api_key} {apiKey}";
+            assert_eq!(fill(text, &values_for(text, &page, &project, &[], &global), false), "one two 1 2 global's project's");
+        }
     }
 
     #[test]

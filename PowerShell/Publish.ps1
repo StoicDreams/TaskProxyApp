@@ -104,9 +104,8 @@ function Invoke-Check([string]$Name, [scriptblock]$Command) {
 function Invoke-Together([object[]]$Checks) {
     $Checks = @($Checks | Where-Object { $_ })
     if ($Checks.Count -eq 0) { return }
-    # PowerShell for them: pwsh where it's installed, else Proxy Terminal's proxsh, else this one
+    # PowerShell for them: pwsh where it's installed, else this one
     $shell = (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-    if (-not $shell) { $shell = (Get-Command proxsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
     if (-not $shell) { $shell = (Get-Process -Id $PID).Path }
     $work = [System.IO.Directory]::CreateTempSubdirectory('publish-checks-').FullName
     $here = (Get-Location).ProviderPath

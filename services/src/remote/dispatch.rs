@@ -510,6 +510,11 @@ mod tests {
             "sync_now",
             // Trusting a project, as a patch naming the trusted list is refused to a browser.
             "trust_project",
+            // Websites' logins, and their passwords.
+            "site_logins",
+            "site_login_save",
+            "site_login_delete",
+            "site_login_fill",
         ] {
             assert!(desktop_only().contains(&name), "{}", name);
         }

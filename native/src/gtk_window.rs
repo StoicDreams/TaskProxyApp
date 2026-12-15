@@ -162,10 +162,14 @@ pub fn run(
                     floating.remove(widget);
                     columns.pack_start(widget, false, false, 0);
                     area.set_clear_color(None);
+                    area.paint_in_window(false);
                 } else if !docked && in_columns {
                     columns.remove(widget);
                     floating.add_overlay(widget);
                     area.set_clear_color(Some(fabric_ui::Color::TRANSPARENT));
+                    // (Over a page's website, which WebKit paints in the window: on a surface under the window the
+                    // drawer was hidden behind the site, and still took the mouse there, 2026-12-15)
+                    area.paint_in_window(true);
                 }
                 // (Only when they change: setting them asks GTK to lay the window out again, and draw it)
                 let side = if right { gtk::Align::End } else { gtk::Align::Start };
@@ -249,10 +253,8 @@ pub fn run(
     let overlay = gtk::Overlay::new();
     overlay.set_no_show_all(true);
     overlay.add(native_page.widget());
-    let sites_layer = gtk::Fixed::new();
-    overlay.add_overlay(&sites_layer);
-    overlay.set_overlay_pass_through(&sites_layer, true);
-    sites_layer.show();
+    #[cfg(feature = "web-view")]
+    let sites_layer = fabric_gtk::layer_over(&overlay);
     page.pack_end(&overlay, true, true, 0);
     #[cfg(feature = "web-view")]
     let hosted: Rc<RefCell<crate::site_view::Hosted<wry::WebView, wry::WebContext>>> = Rc::default();
@@ -682,7 +684,7 @@ fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebCo
     }
     for (key, command) in &frame.commands {
         if let Some((view, _)) = hosted.views.get(key) {
-            crate::site_view::run(view, command);
+            crate::site_view::run(view, key, command, &frame.events, wake);
         }
     }
 }
