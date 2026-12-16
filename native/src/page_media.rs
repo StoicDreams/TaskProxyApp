@@ -444,7 +444,7 @@ impl PageMedia {
             .fold(0.0, f32::max);
         ui.horizontal_wrapped(|ui| {
             for (at, media) in items.iter().enumerate() {
-                let side = media.width.unwrap_or(THUMBNAIL).min(ui.available_width().max(48.0));
+                let side = media.width.unwrap_or(THUMBNAIL).min(widest);
                 ui.push_id(("gallery", at), |ui| {
                     if media.is_web() && !allowed {
                         ui.vertical(|ui| self.not_loaded_ui(ui, media));
@@ -561,7 +561,7 @@ impl PageMedia {
                 if ui.add_enabled(at > 0, |ui| crate::widgets::icon_button(ui, "arrow|rotate:180", "Previous", "primary")).clicked() {
                     to = at.checked_sub(1);
                 }
-                ui.label(&place);
+                crate::widgets::row_label(ui, &place);
                 if ui.add_enabled(at + 1 < items.len(), |ui| crate::widgets::icon_button(ui, "arrow", "Next", "primary")).clicked() {
                     to = Some(at + 1);
                 }
@@ -1187,6 +1187,11 @@ mod tests {
         h.get_label("Dwarf");
         h.get_label("High Elves");
         assert!(!h.all(Role::Label).iter().any(|n| n.label == "pasted-2"));
+        // (Where a row has no room for another, it goes on the next as large, 2026-12-16: it shrank to what was left)
+        h.set_size(vec2(500.0, 800.0)).step();
+        let thumbs: Vec<Rect> = ["Dwarf", "pasted-2", "High Elves"].iter().map(|name| h.get(Role::Button, &format!("Open {name} larger")).rect).collect();
+        assert!(thumbs.iter().all(|r| r.size() == thumbs[0].size()) && thumbs[2].min.y > thumbs[0].max.y, "{thumbs:?}");
+        h.set_size(vec2(900.0, 800.0)).step();
         h.click(Role::Button, "Open Dwarf larger").steps(2);
         let at = || media.borrow().large.as_ref().map(Media::label).unwrap_or_default();
         h.get_label("1 of 3");
