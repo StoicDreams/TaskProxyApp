@@ -150,8 +150,15 @@ pub enum Height {
     Vh(f32),
 }
 
-/// A website's height when its block gives none.
-pub const DEFAULT_HEIGHT: Height = Height::Px(480.0);
+/// The height a website has when its block gives none, until another is chosen in Settings.
+pub const DEFAULT_HEIGHT: f32 = 900.0;
+/// The app's value of the height chosen in Settings.
+pub const DEFAULT_HEIGHT_KEY: &str = "app-website-height";
+
+/// A website's height when its block gives none, as chosen in Settings (`saved`).
+pub fn default_height(saved: &serde_json::Value) -> f32 {
+    saved.as_f64().map_or(DEFAULT_HEIGHT, |h| h as f32).clamp(LEAST_HEIGHT, MOST_HEIGHT)
+}
 
 impl Height {
     /// `600px`, `80vh`, or (when `bare_is_px`, as a `taskproxy-website` block's `height:` setting) `600`.
@@ -182,15 +189,16 @@ impl Height {
 
 /// A `web:` block's title, after the language's colon: `<url>`, or `<url>:<height>` with the height ending in `px` or
 /// `vh` (`https://example.com:80vh`). A last part with no unit is the address's port (`http://localhost:3000`). The
-/// address is made whole as one typed (`example.com` is https); None when it isn't a web page's.
-pub fn web_block(title: &str) -> Option<(String, Height)> {
+/// address is made whole as one typed (`example.com` is https), with no height when none is given; None when it isn't a
+/// web page's.
+pub fn web_block(title: &str) -> Option<(String, Option<Height>)> {
     let title = title.trim();
     let (url, height) = match title.rsplit_once(':') {
         Some((url, last)) => match Height::parse(last, false) {
-            Some(height) => (url.trim(), height),
-            None => (title, DEFAULT_HEIGHT),
+            Some(height) => (url.trim(), Some(height)),
+            None => (title, None),
         },
-        None => (title, DEFAULT_HEIGHT),
+        None => (title, None),
     };
     Some((normalize(url).filter(|u| allowed(u) && u != "about:blank")?, height))
 }
@@ -794,11 +802,11 @@ mod tests {
     /// is the address's port, and an address that isn't a web page's gives nothing.
     #[test]
     fn a_web_blocks_title_gives_its_address_and_height() {
-        assert_eq!(web_block("https://google.com:80vh"), Some((String::from("https://google.com"), Height::Vh(80.0))));
-        assert_eq!(web_block("http://localhost:3000/admin:600px"), Some((String::from("http://localhost:3000/admin"), Height::Px(600.0))));
-        assert_eq!(web_block("http://localhost:3000"), Some((String::from("http://localhost:3000"), DEFAULT_HEIGHT)));
-        assert_eq!(web_block(" example.com/docs "), Some((String::from("https://example.com/docs"), DEFAULT_HEIGHT)));
-        assert_eq!(web_block("localhost:5173:40VH"), Some((String::from("http://localhost:5173"), Height::Vh(40.0))));
+        assert_eq!(web_block("https://google.com:80vh"), Some((String::from("https://google.com"), Some(Height::Vh(80.0)))));
+        assert_eq!(web_block("http://localhost:3000/admin:600px"), Some((String::from("http://localhost:3000/admin"), Some(Height::Px(600.0)))));
+        assert_eq!(web_block("http://localhost:3000"), Some((String::from("http://localhost:3000"), None)));
+        assert_eq!(web_block(" example.com/docs "), Some((String::from("https://example.com/docs"), None)));
+        assert_eq!(web_block("localhost:5173:40VH"), Some((String::from("http://localhost:5173"), Some(Height::Vh(40.0)))));
         assert_eq!(web_block(""), None);
         assert_eq!(web_block("file:///etc/passwd:80vh"), None);
         assert_eq!(web_block("javascript:alert(1)"), None);

@@ -59,6 +59,13 @@ impl Media {
         if self.alt.is_empty() { file_name(&self.path).to_string() } else { self.alt.clone() }
     }
 
+    /// What's shown under it in a gallery: its alt text, unless that's only its file's name, as a pasted picture's is.
+    fn caption(&self) -> Option<&str> {
+        let (alt, file) = (self.alt.trim(), file_name(&self.path));
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        (!alt.is_empty() && alt != file && alt != stem).then_some(alt)
+    }
+
     /// Whether it's a picture or a video, by its file's extension.
     pub fn kind(&self) -> MediaKind {
         kind_of(file_name(&self.path))
@@ -179,6 +186,8 @@ pub struct PageMedia {
     pub open_url: Option<String>,
     /// The picture or video opened larger, in a dialog.
     pub large: Option<Media>,
+    /// The gallery the one opened larger is in, and its place there (empty: it's in none).
+    among: (Vec<Media>, usize),
     /// Why a picture couldn't be copied.
     copy_notes: Arc<Mutex<Vec<String>>>,
     /// Project files included in the page (`taskproxy-include`), by path.
@@ -211,7 +220,7 @@ pub const THUMBNAIL: f32 = 200.0;
 
 impl PageMedia {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PageMedia {
-        PageMedia { app, wake, inbox: Arc::default(), images: HashMap::new(), video: None, player: None, unused: Vec::new(), note: None, open_in_files: None, open_url: None, large: None, copy_notes: Arc::default(), includes: HashMap::new() }
+        PageMedia { app, wake, inbox: Arc::default(), images: HashMap::new(), video: None, player: None, unused: Vec::new(), note: None, open_in_files: None, open_url: None, large: None, among: Default::default(), copy_notes: Arc::default(), includes: HashMap::new() }
     }
 
     /// Lets every picture and video go (another page, or another project): freed on the next frame.
@@ -423,10 +432,16 @@ impl PageMedia {
         });
     }
 
-    /// Pictures and videos on lines next to each other: a grid of thumbnails the same size, each opened larger when
-    /// clicked.
+    /// Pictures and videos on lines next to each other: a grid of thumbnails the same size, each with its caption
+    /// under it, opened larger when clicked.
     pub fn gallery_ui(&mut self, ui: &mut Ui, items: &[Media]) {
         let allowed = self.web_allowed();
+        // (Every one as much room under it as the tallest caption takes, so the rows line up)
+        let (size, gap, widest) = (ui.theme().text_size, 4.0, ui.available_width().max(48.0));
+        let under = items
+            .iter()
+            .filter_map(|media| Some(ui.layout_text(media.caption()?, size, Some(media.width.unwrap_or(THUMBNAIL).min(widest))).size.y + gap * 2.0))
+            .fold(0.0, f32::max);
         ui.horizontal_wrapped(|ui| {
             for (at, media) in items.iter().enumerate() {
                 let side = media.width.unwrap_or(THUMBNAIL).min(ui.available_width().max(48.0));
@@ -439,7 +454,12 @@ impl PageMedia {
                         MediaKind::Image => Some(media.path.clone()),
                         _ => self.poster(media, allowed).map(String::from),
                     };
-                    let rect = ui.allocate(vec2(side, side));
+                    let cell = ui.allocate(vec2(side, side + under));
+                    let rect = Rect::from_min_size(cell.min, vec2(side, side));
+                    if let Some(caption) = media.caption() {
+                        let room = Rect::from_min_max(vec2(rect.min.x, rect.max.y + gap), cell.max);
+                        ui.child_ui(room, fabric_ui::Direction::Vertical).wrapped_label(caption);
+                    }
                     let id = ui.make_id(("thumb", &media.path));
                     let r = ui.interact(rect, id, fabric_ui::Sense::CLICK);
                     ui.paint_rect(rect, ui.theme().group_bg, ui.theme().radius);
@@ -469,6 +489,7 @@ impl PageMedia {
                     }
                     if r.clicked() {
                         self.large = Some(media.clone());
+                        self.among = (items.to_vec(), at);
                     }
                     if media.kind() == MediaKind::Image {
                         self.picture_menu(ui, &r, media);
@@ -478,30 +499,98 @@ impl PageMedia {
         });
     }
 
-    /// The picture or video opened larger, in a dialog over the page.
+    /// The picture or video opened larger, in a dialog over the page; one of a gallery with its caption, its place in
+    /// it, and Previous and Next (the Left and Right keys too).
     pub fn large_ui(&mut self, ui: &mut Ui) {
         let Some(media) = self.large.clone() else { return };
+        let (items, at) = self.among.clone();
+        let gallery = items.len() > 1;
         let mut open = true;
-        let title = media.label();
+        // (One title for all of a gallery: a dialog is told apart by its title, so one titled for each picture would
+        // close and open again at each)
+        let title = if gallery { String::from("Gallery") } else { media.label() };
+        let window = ui.ctx().window_rect().map_or(800.0, |r| r.height());
+        let mut to = None;
         fabric_ui::widgets::Dialog::new(&title).width(1400.0).show(ui, &mut open, |ui| {
+            let mut room = vec2(ui.available_width(), ui.available_width() * 0.7);
+            if gallery {
+                // (Short enough for what's under it to show too, and as tall for each picture as the tallest of them,
+                // so Next stays under the pointer)
+                room.y = room.y.min(window - 260.0).max(120.0);
+                let (mut tallest, allowed) = (0.0_f32, self.web_allowed());
+                for item in items.iter().filter(|item| item.kind() == MediaKind::Image && (!item.is_web() || allowed)) {
+                    if let Some((_, width, height)) = self.texture(ui, &item.path) {
+                        tallest = tallest.max(height * (room.x / width).min(room.y / height).min(1.0));
+                    }
+                }
+                room.y = if tallest > 0.0 { tallest } else { room.y };
+            }
             match media.kind() {
+                MediaKind::Image if gallery => {
+                    let area = ui.allocate(room);
+                    let wide = self.texture(ui, &media.path).map_or(room.x, |(_, width, height)| width * (room.x / width).min(room.y / height).min(1.0));
+                    let start = vec2(area.min.x + (room.x - wide) * 0.5, area.min.y);
+                    let mut c = ui.child_ui(Rect::from_min_max(start, area.max), fabric_ui::Direction::Vertical);
+                    if let Some(r) = self.picture_ui(&mut c, &media, room) {
+                        self.picture_menu(&mut c, &r, &media);
+                    }
+                }
                 MediaKind::Image => {
-                    let room = vec2(ui.available_width(), ui.available_width() * 0.7);
                     if let Some(r) = self.picture_ui(ui, &media, room) {
                         self.picture_menu(ui, &r, &media);
                     }
                 }
-                _ => self.video_ui(ui, &media),
+                _ => ui.push_id(("large", &media.path), |ui| self.video_ui(ui, &media)),
             }
-            if crate::widgets::button(ui, "Close", "primary").clicked() {
-                ui.close_dialog();
+            if !gallery {
+                if crate::widgets::button(ui, "Close", "primary").clicked() {
+                    ui.close_dialog();
+                }
+                return;
+            }
+            ui.wrapped_label(&media.label());
+            ui.horizontal(|ui| {
+                if crate::widgets::button(ui, "Close", "secondary").clicked() {
+                    ui.close_dialog();
+                }
+                let place = format!("{} of {}", at + 1, items.len());
+                let gap = ui.theme().item_spacing.x;
+                let size = ui.theme().text_size;
+                let w = crate::widgets::icon_buttons_width(ui, &["Previous", "Next"], gap) + ui.layout_text(&place, size, None).size.x + gap;
+                ui.add_space((ui.available_width() - w).max(0.0));
+                if ui.add_enabled(at > 0, |ui| crate::widgets::icon_button(ui, "arrow|rotate:180", "Previous", "primary")).clicked() {
+                    to = at.checked_sub(1);
+                }
+                ui.label(&place);
+                if ui.add_enabled(at + 1 < items.len(), |ui| crate::widgets::icon_button(ui, "arrow", "Next", "primary")).clicked() {
+                    to = Some(at + 1);
+                }
+            });
+            // (After what's in the dialog, so a control that uses the keys itself has them first)
+            if ui.consume_plain_key(fabric_ui::Key::Left) {
+                to = at.checked_sub(1);
+            }
+            if ui.consume_plain_key(fabric_ui::Key::Right) {
+                to = Some(at + 1);
             }
         });
-        if !open {
-            if self.video.as_ref().is_some_and(|(p, _)| *p == media.path) {
-                self.stop();
+        let next = to.and_then(|to| Some((to, items.get(to)?.clone())));
+        if next.is_none() && open {
+            return;
+        }
+        if self.video.as_ref().is_some_and(|(p, _)| *p == media.path) {
+            self.stop();
+        }
+        match next.filter(|_| open) {
+            Some((to, media)) => {
+                self.large = Some(media);
+                self.among.1 = to;
+                ui.request_repaint();
             }
-            self.large = None;
+            None => {
+                self.large = None;
+                self.among = Default::default();
+            }
         }
     }
 
@@ -578,6 +667,7 @@ impl PageMedia {
                     ui.tooltip(&r, "Open the picture larger");
                     if r.clicked() {
                         self.large = Some(media.clone());
+                        self.among = Default::default();
                     }
                 }
                 Some(r)
@@ -1062,12 +1152,58 @@ mod tests {
         h.step();
         assert!(h.query(Role::Image, "A").is_some());
         h.click(Role::Button, "Open C larger").step();
-        h.get(Role::Dialog, "C");
+        h.get(Role::Dialog, "Gallery");
+        h.get_label("2 of 2");
         h.click(Role::Button, "Close").steps(2);
         assert!(media.borrow().large.is_none());
+        h.click(Role::Image, "A").step();
+        h.get(Role::Dialog, "A");
+        assert!(h.query(Role::Button, "Next").is_none(), "a picture on its own has no others beside it");
+        h.click(Role::Button, "Close").steps(2);
         // Kept: read again from the data folder with the server gone
         played.answer("https://example.com/a.png", 404, Vec::new());
         assert!(web_media::fetch(&app, "https://example.com/a.png", web_media::MOST_PICTURE_BYTES).await.is_ok());
+    }
+
+    /// A gallery's pictures have their captions under them (none for a name that's only the file's), and one opened
+    /// larger goes to the next and back, by the buttons and the keys, stopping at each end, in the same dialog.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gallery_shows_captions_and_goes_from_one_picture_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let lines = "![Dwarf](../media/one.png)\n![pasted-2](../media/pasted-2.png)\n![High Elves](../media/three.png)";
+        let parts = crate::pages::parts(lines);
+        let [crate::pages::Part::Gallery(items)] = &parts[..] else { panic!("one gallery: {parts:?}") };
+        let items = items.clone();
+        assert_eq!(items.iter().map(Media::caption).collect::<Vec<_>>(), [Some("Dwarf"), None, Some("High Elves")]);
+        let media = std::rc::Rc::new(std::cell::RefCell::new(PageMedia::new(app, Arc::new(|| {}))));
+        let drawn = media.clone();
+        let mut h = Harness::new(move |ui| {
+            let mut m = drawn.borrow_mut();
+            m.large_ui(ui);
+            m.gallery_ui(ui, &items);
+        });
+        h.set_size(vec2(900.0, 800.0)).step();
+        h.get_label("Dwarf");
+        h.get_label("High Elves");
+        assert!(!h.all(Role::Label).iter().any(|n| n.label == "pasted-2"));
+        h.click(Role::Button, "Open Dwarf larger").steps(2);
+        let at = || media.borrow().large.as_ref().map(Media::label).unwrap_or_default();
+        h.get_label("1 of 3");
+        h.press(fabric_ui::Key::Left).steps(2);
+        assert_eq!(at(), "Dwarf", "nothing before the first");
+        h.click(Role::Button, "Next").steps(2);
+        assert_eq!(at(), "pasted-2");
+        h.press(fabric_ui::Key::Right).steps(2);
+        assert_eq!(at(), "High Elves");
+        h.get_label("3 of 3");
+        h.press(fabric_ui::Key::Right).steps(2);
+        assert_eq!(at(), "High Elves", "nothing after the last");
+        h.click(Role::Button, "Previous").steps(2);
+        assert_eq!(at(), "pasted-2");
+        h.get(Role::Dialog, "Gallery");
+        h.press(fabric_ui::Key::Escape).steps(2);
+        assert!(media.borrow().large.is_none());
     }
 
     /// A `taskproxy-include` block draws the markdown file it names: a file of the project, from the page's file, or

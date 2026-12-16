@@ -450,6 +450,35 @@ impl Settings {
         self.not_kept_ui(ui, "performance", &[PERFORMANCE, SCRIPT_SHELL]);
     }
 
+    /// Websites in Pages (a quick setting's card, under its heading): how tall one is when its block doesn't say.
+    pub(crate) fn websites_ui(&mut self, ui: &mut Ui) {
+        use crate::site_view::{DEFAULT_HEIGHT, DEFAULT_HEIGHT_KEY, default_height};
+        ui.wrapped_label("How tall a website in a page is when its block doesn't give a height. One you've sized by dragging its edge keeps that size.");
+        let mut height = default_height(&self.kept(DEFAULT_HEIGHT_KEY));
+        let r = ui.horizontal(|ui| {
+            let size = ui.theme().text_size;
+            let room = ui.layout_text("2000 px", size, None).size.x + ui.theme().item_spacing.x;
+            let w = (ui.available_width() - room).max(80.0);
+            let r = ui.range_slider(&mut height, 200.0..=2000.0, 50.0, w, "Website height");
+            ui.tooltip(&r, "Website height");
+            ui.label(&format!("{} px", height.round()));
+            r
+        });
+        if r.changed() {
+            self.save(DEFAULT_HEIGHT_KEY, json!(height.round()));
+        }
+        ui.horizontal(|ui| {
+            let w = crate::widgets::icon_buttons_width(ui, &["Reset"], 0.0);
+            ui.add_space((ui.available_width() - w).max(0.0));
+            let r = ui.add_enabled(height != DEFAULT_HEIGHT, |ui| crate::widgets::icon_button(ui, "undo", "Reset", "secondary"));
+            ui.tooltip(&r, &format!("Go back to {DEFAULT_HEIGHT} px"));
+            if r.clicked() {
+                self.save(DEFAULT_HEIGHT_KEY, json!(DEFAULT_HEIGHT));
+            }
+        });
+        self.not_kept_ui(ui, "websites", &[DEFAULT_HEIGHT_KEY]);
+    }
+
     /// The room the thread count beside the slider takes: its widest reading, "12 of 12 threads" being wider than the
     /// "All 12 threads" it was once measured from (2026-12-09: "2 of 4 thre…").
     pub(crate) fn count_room(ui: &mut Ui, all: u64) -> f32 {
@@ -1062,5 +1091,33 @@ mod tests {
         until(&mut harness, &|| {
             taskproxy::shell_view::app_value(&app, "app-update-auto-check") == json!(true)
         });
+    }
+
+    /// Websites in Pages keeps the height chosen on its slider, and Reset goes back to the usual one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_website_height_chosen_is_kept_and_reset() {
+        use crate::site_view::{DEFAULT_HEIGHT_KEY, default_height};
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let mut settings = Settings::new(app.clone(), Arc::new(|| {}));
+        let mut harness = fabric_ui::Harness::new(move |ui| settings.websites_ui(ui));
+        harness.step();
+        harness.get_label("900 px");
+        let kept = || default_height(&taskproxy::shell_view::app_value(&app, DEFAULT_HEIGHT_KEY));
+        let started = std::time::Instant::now();
+        let until = |harness: &mut fabric_ui::Harness<'_>, height: f32| {
+            while kept() != height {
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept {}", kept());
+                harness.step();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            harness.step();
+        };
+        harness.click(fabric_ui::Role::Slider, "Website height").step();
+        until(&mut harness, 1100.0);
+        harness.get_label("1100 px");
+        harness.click(fabric_ui::Role::Button, "Reset").step();
+        until(&mut harness, 900.0);
+        harness.get_label("900 px");
     }
 }

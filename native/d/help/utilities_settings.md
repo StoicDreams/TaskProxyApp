@@ -71,6 +71,11 @@ subtitle: ""
 - **What it holds**: The title bar runs along the window: the logo and project picker on the navigation's side, the favorite scripts, the page's title in the middle (click a project page's title to edit it), and the app's buttons at its right: Search, the environment, Check for Updates, Save, the screen saver, Feedback and Tools.
 - **Top or bottom**: Choose **Top** or **Bottom** in the **Title Bar** card, in Tools' **Settings** tool. It's along the bottom until you choose. Alerts pop up at the page's other end: at its top while the title bar is along the bottom, at its bottom while it's along the top, beside the Tools drawer when that's open over the page.
 
+<!-- tab: Websites in Pages -->
+
+- **Website height**: The **Websites in Pages** card, in Tools' **Settings** tool, sets how tall a website in a page is when its block doesn't give a height. It's 900 px until you choose, and applies to every project on this computer. **Reset** goes back to 900 px.
+- **Which websites it changes**: A block that gives its own height keeps it, and so does a website you've sized by dragging the edge under it. Double-click that edge to go back to the block's height, or this one.
+
 <!-- tab: Tray Icon -->
 
 - **Tray Icon**: Turn on **Show Task Proxy in the system tray** in the **Tray Icon** card, in Tools' **Settings** tool. Its menu runs the open project's favorite scripts by name, **Show Task Proxy** brings its window back, and **Quit Task Proxy** closes it.

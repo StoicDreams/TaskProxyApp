@@ -638,9 +638,9 @@ impl Home {
         ui.reserve(Rect::from_min_max(start, vec2(start.x + width, bottom)));
     }
 
-    /// The quick settings, each a card with little to it, in a grid: as many columns as fit, each card going to the
-    /// column with the least in it, so none is left with a gap below a short card. The app's links below.
-    /// The quick settings, as Tools' Settings tool shows them: a card each in a grid, then the app's links.
+    /// The quick settings, as Tools' Settings tool shows them: each a card with little to it, in a grid of as many
+    /// columns as fit, each card going to the column with the least in it, so none is left with a gap below a short
+    /// card. The app's links below.
     pub(crate) fn quick_ui(&mut self, ui: &mut Ui) {
         let theme = ui.theme().clone();
         let width = ui.available_width();
@@ -649,10 +649,11 @@ impl Home {
         let card_w = (width - QUICK_GAP * (columns - 1) as f32) / columns as f32;
         let mut heights = vec![0.0_f32; columns];
         type Body = fn(&mut Home, &mut Ui);
-        let cards: [(&str, &str, Body); 6] = [
+        let cards: [(&str, &str, Body); 7] = [
             ("Application Updates", "download|fill", |home, ui| home.settings.updates_ui(ui)),
             ("Title Bar", "window-maximize|fill", |home, ui| home.settings.title_bar_ui(ui)),
             ("Plugins", "puzzle-piece|fill", |home, ui| home.plugins_ui(ui)),
+            ("Websites in Pages", "globe|fill", |home, ui| home.settings.websites_ui(ui)),
             ("Performance", "gauge|fill", |home, ui| home.settings.performance_ui(ui)),
             ("Tray Icon", "inbox|fill", |home, ui| home.settings.tray_ui(ui)),
             ("Screen Saver", "moon|fill", |home, ui| home.settings.screen_saver_ui(ui)),
@@ -1685,7 +1686,7 @@ mod tests {
         let drawn = home.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().settings_tool_ui(ui));
         harness.set_size(vec2(760.0, 1400.0)).steps(2);
-        let heads: Vec<Rect> = ["Application Updates", "Title Bar", "Plugins", "Performance", "Tray Icon", "Screen Saver"].iter().map(|h| harness.get(Role::Heading, h).rect).collect();
+        let heads: Vec<Rect> = ["Application Updates", "Title Bar", "Plugins", "Websites in Pages", "Performance", "Tray Icon", "Screen Saver"].iter().map(|h| harness.get(Role::Heading, h).rect).collect();
         let mut columns: Vec<i32> = heads.iter().map(|r| r.min.x.round() as i32).collect();
         columns.sort();
         columns.dedup();

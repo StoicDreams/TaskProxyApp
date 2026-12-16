@@ -2639,11 +2639,11 @@ impl Pages {
         });
     }
 
-    /// A website from a page's block, `height` tall (the window's share for `vh`) and as wide as its place, with `text`
+    /// A website from a page's block, `height` tall (the window's share for `vh`; none: as Settings says) and as wide as its place, with `text`
     /// (the block's own, markdown) above it saying what it is. Until the project shows what's on the web, the text
     /// and the address show with Load Website in its place: loading it tells the site this computer's address, and
     /// its scripts could reach this computer's own servers and the network's.
-    fn website_ui(&mut self, ui: &mut Ui, url: &str, height: crate::site_view::Height, text: &str, index: usize) {
+    fn website_ui(&mut self, ui: &mut Ui, url: &str, height: Option<crate::site_view::Height>, text: &str, index: usize) {
         let page = self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default();
         let text = text.trim();
         if !text.is_empty() {
@@ -2671,7 +2671,8 @@ impl Pages {
             None => taskproxy::shell_view::project_value(&self.app, SITE_HEIGHTS).and_then(|(_, v)| v[sized.as_str()].as_f64()).map(|h| h as f32),
         };
         let points = crate::site_view::Height::Px(chosen.unwrap_or(0.0)).points(window);
-        let shown = if chosen.is_some() { points } else { height.points(window) };
+        let usual = || crate::site_view::Height::Px(crate::site_view::default_height(&taskproxy::shell_view::app_value(&self.app, crate::site_view::DEFAULT_HEIGHT_KEY)));
+        let shown = if chosen.is_some() { points } else { height.unwrap_or_else(usual).points(window) };
         use crate::site_view::Resize;
         if let Some(resize) = self.sites.ui(ui, &format!("{page}#{index}#{url}"), url, shown, &data, &mut self.logins) {
             let to = match resize {
@@ -2759,7 +2760,7 @@ impl Pages {
         if language == "taskproxy-website" {
             let settings = crate::site_view::block_settings(code);
             let url = settings.get("url").cloned().unwrap_or_default();
-            let height = settings.get("height").and_then(|h| crate::site_view::Height::parse(h, true)).unwrap_or(crate::site_view::DEFAULT_HEIGHT);
+            let height = settings.get("height").and_then(|h| crate::site_view::Height::parse(h, true));
             if crate::site_view::allowed(&url) {
                 self.website_ui(ui, &url, height, "", index);
             } else {
@@ -4125,6 +4126,23 @@ mod tests {
         again.borrow_mut().sites.take();
         second.step();
         assert_eq!(again.borrow().sites.requests[0].rect.height(), 200.0);
+    }
+
+    /// A website whose block gives no height is as tall as Settings says, changed at once there; one whose block gives
+    /// its own keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_website_without_a_height_is_as_tall_as_settings_says() {
+        let segments = ["```web:http://localhost:3000/a\n```\n\n```web:http://localhost:3000/b:200px\n```"];
+        let (_dir, _root, app, pages, mut harness) = page_in_project(&segments, &segments).await;
+        harness.set_size(vec2(900.0, 2400.0)).step();
+        harness.click(Role::Button, "Load Website").step();
+        let heights = || pages.borrow().sites.requests.iter().map(|r| r.rect.height()).collect::<Vec<_>>();
+        until(&mut harness, || heights() == [900.0, 200.0]).await;
+        let set = Args::new(json!({ "patch": { "set": { crate::site_view::DEFAULT_HEIGHT_KEY: 600 } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, crate::host::WINDOW, "patch_app_data", set).await.unwrap();
+        pages.borrow_mut().sites.take();
+        harness.step();
+        assert_eq!(heights(), [600.0, 200.0]);
     }
 
     /// A `web:` block with no address says what it needs, and asks for no web view.
