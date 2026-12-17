@@ -2235,6 +2235,15 @@ pub(crate) async fn git_check_ignored(
 mod tests {
     use super::*;
 
+    /// libgit2 is built to reach https and ssh remotes (2026-12-17: an update of its crate left both out unless asked
+    /// for, so every pull, push and fetch failed with "there is no TLS stream available").
+    #[test]
+    fn git_reaches_https_and_ssh_remotes() {
+        let version = git2::Version::get();
+        assert!(version.https(), "no https");
+        assert!(version.ssh(), "no ssh");
+    }
+
     fn saved(path: &str) -> Project {
         Project {
             name: String::from("Saved"),

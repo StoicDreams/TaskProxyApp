@@ -1,21 +1,12 @@
-# Task Proxy: its window, drawn with Fabric UI, running the services (services/), for this computer and for remote
-# browsers, which show its screens through the remote viewer TaskProxy.com serves.
-#
-# A member of the repository's workspace (its Cargo.toml), whose git-ignored .cargo/config.toml can point it at local
-# Fabric checkouts (see the Native App page); without one, their crates come from crates.io.
 [package]
 name = "taskproxy-native"
-version = "0.4.19"
+version = "0.4.20"
 description = "Stoic Dreams Task Proxy"
 license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"
 edition = "2024"
 publish = false
 
-
-# The bundles the release workflow makes with cargo-packager (`cargo packager --release` here): an AppImage and a deb
-# on Linux, an NSIS installer on Windows, and an .app and a dmg on macOS. The workflow signs the updater's files
-# itself (tools/sign-update).
 [package.metadata.packager]
 product-name = "Task Proxy"
 identifier = "com.stoic-dreams.task-proxy"
@@ -26,7 +17,6 @@ category = "DeveloperTool"
 description = "Dev Doc/Script/Workflow Organizer"
 long-description = "Developer tool for organizing developer documentation, scripts, and workflows"
 homepage = "https://www.taskproxy.com"
-# (The workspace's target folder, beside native/: cargo-packager runs in native/)
 out-dir = "../target/packages"
 binaries-dir = "../target/release"
 binaries = [{ path = "taskproxy-native", main = true }]
@@ -34,16 +24,12 @@ icons = ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/
 resources = [{ src = "THIRD-PARTY-NOTICES.txt", target = "THIRD-PARTY-NOTICES.txt" }]
 
 [package.metadata.packager.windows]
-# Signs the app and its installer with Azure Trusted Signing (the EV_AZURE_ secrets)
 sign-command = "pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File packaging/sign-windows.ps1 %1"
 digest-algorithm = "SHA256"
 allow-downgrades = false
 
 [package.metadata.packager.nsis]
 installer-mode = "currentUser"
-# The app's exe is "Task Proxy.exe" on Windows, as the Tauri app's was (deploy.yml names it so before packaging), so an
-# update replaces it and its pinned and Start menu shortcuts keep working. The first native release installed "taskproxy-native.exe"
-# beside it, which an update removes, waiting while that copy is still closing.
 preinstall-section = """
 Section RemoveOtherExes
   StrCpy $0 0
@@ -63,14 +49,9 @@ SectionEnd
 minimum-system-version = "11.0"
 
 [package.metadata.packager.appimage]
-# WebKit's helper programs, which the isolated web view starts, copied in and the bundled library pointed at them by
-# the webkit plugin (packaging/linuxdeploy-plugin-webkit.sh, which deploy.yml puts in cargo-packager's tools folder
-# first). Without them, the first web view aborted the app wherever WebKit lives elsewhere than on the computer that
-# made the AppImage (Ubuntu's /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1; Arch's is /usr/lib/webkit2gtk-4.1).
 linuxdeploy-plugins = { webkit = "https://raw.githubusercontent.com/StoicDreams/TaskProxyApp/main/native/packaging/linuxdeploy-plugin-webkit.sh" }
 
 [package.metadata.packager.deb]
-# The isolated web view (wry) and the window (GTK); sound is loaded when played (ALSA)
 depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libasound2"]
 
 [[bin]]
@@ -78,79 +59,48 @@ name = "taskproxy-native"
 path = "src/main.rs"
 
 [dependencies]
-# The services: everything the app does, without its window.
 taskproxy = { path = "../services" }
-# intl: right-to-left text, Arabic, colour emoji and the system's fonts, as Task Proxy needs.
 fabric_ui = { version = "0.1", features = ["intl", "winit", "images", "themes"] }
-# Sound and video played in Files, the Git Controller and pages: Fabric Media's own decoders, and H.264, HEVC and AAC by
-# the computer's own (system-codecs: FFmpeg's libavcodec loaded at run time on Linux, never linked; Media Foundation;
-# VideoToolbox and AudioToolbox)
 fabric_media = { version = "0.1", default-features = false, features = ["wav", "flac", "ogg", "vorbis", "opus", "mp3", "mp4", "matroska", "vp8", "vp9", "av1", "output", "system-codecs"] }
-# Website loops encoded as Faryn's recordings are (the `record` feature)
 fabric_recorder = { version = "0.1", optional = true }
-# The isolated web views websites and HTML previews show in (`web-view`, on by default)
 wry = { version = "0.58.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.44", features = ["full"] }
 base64 = "0.23.1"
 url = "2"
-# The desktop's folder and save dialogs, and its notifications.
 rfd = "0.18.0"
 notify-rust = "4"
 open = "5.4"
-# The terminal emulator behind the native Terminals: it reads what scripts print, and Fabric UI draws its screen.
 alacritty_terminal = "0.26"
-# The Task Manager's "matches pattern" rules, as the web one's RegExp.
 regex = "1"
-# Times shown in this computer's time zone (Remote Connections' browsers and activity).
 chrono = "0.4"
 uuid = { version = "1.16", features = ["v4"] }
-
-# The winit window, for Windows and macOS, and on Linux with --backend winit (X11 only), so it's built and checked
-# there too.
 winit = "0.30"
 wgpu = "31.0.1"
 pollster = "1.0.3"
-
-# The demo project's repositories, made for recordings with libgit2 (`record`), as the services build it.
-git2 = { version = "0.21.0", features = ["vendored-openssl"], optional = true }
-
-# For `--snapshot` (snapshot.rs): a data folder of its own, and a project remembered without saving the list.
+git2 = { version = "0.21.0", features = ["https", "ssh", "vendored-libgit2", "vendored-openssl"], optional = true }
 tempfile = { version = "3", optional = true }
 
 [features]
-# No default features: the unit tests (`cargo test -p taskproxy-native`) load nothing from the computer.
 default = []
-# The isolated web views (wry: WebKitGTK on Linux, WebView2, WKWebView) the windows show websites and HTML previews in:
-# the app as it ships, turned on by RunNative.ps1 and deploy.yml's release builds (`--features web-view`). Without it,
-# pages ask for web views as always (site_view.rs), and no window shows them.
 web-view = ["dep:wry", "dep:webkit2gtk"]
-# `taskproxy-native --snapshot <file.ppm>`: draws the window headless.
 snapshot = ["dep:tempfile", "taskproxy/test-support"]
-# `taskproxy-native --record <folder>`: records TaskProxy.com's loops from the native app (needs ffmpeg).
 record = ["snapshot", "dep:fabric_recorder", "dep:git2"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fabric_gtk = "0.1"
-# WebKitGTK itself, as wry builds it: a local site's own certificate (gtk_window.rs), which wry has no setting for
 webkit2gtk = { version = "3", features = ["v2_38"], optional = true }
-# The tray icon's StatusNotifierItem over D-Bus (tray.rs), as the app's other crates already build it.
 zbus = "6.6.0"
-# The screen saver's idle time (idle.rs): Wayland's ext-idle-notify, and X11's XScreenSaver extension, as winit and
-# rfd already build them.
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 x11rb = { version = "0.14.0", features = ["screensaver"] }
 
 [target.'cfg(windows)'.dependencies]
-# The tray icon (tray.rs), the screen saver's idle time (idle.rs), the crash log's faults (crash_log.rs) and the app id (main.rs), the version the services already build.
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
-# (Tests make their repositories with libgit2, as the services crate builds it: repo_setup.rs)
-git2 = { version = "0.21.0", features = ["vendored-openssl"] }
+git2 = { version = "0.21.0", features = ["https", "ssh", "vendored-libgit2", "vendored-openssl"] }
 tempfile = "3"
-# (Tests make SQLite databases for the Databases page and query blocks)
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 taskproxy = { path = "../services", features = ["test-support"] }

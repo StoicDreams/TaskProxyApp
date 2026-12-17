@@ -1842,6 +1842,12 @@ libsqlite3-sys
   Source: https://github.com/rusqlite/rusqlite
   Texts: [263] LICENSE
 
+libssh2-sys
+  Licence: MIT OR Apache-2.0
+  By: Alex Crichton <alex@alexcrichton.com>, Wez Furlong <wez@wezfurlong.org>, Matteo Bigoi <bigo@crisidev.org>
+  Source: https://github.com/alexcrichton/ssh2-rs
+  Texts: [2] LICENSE-APACHE, [63] LICENSE-MIT
+
 libz-sys
   Licence: MIT OR Apache-2.0
   By: Alex Crichton <alex@alexcrichton.com>, Josh Triplett <josh@joshtriplett.org>, Sebastian Thiel <sebastian.thiel@icloud.com>
@@ -2349,9 +2355,9 @@ openssl-macros
   Texts: [69] LICENSE-APACHE, [315] LICENSE-MIT
 
 openssl-probe
-  Licence: MIT OR Apache-2.0
+  Licence: MIT/Apache-2.0; MIT OR Apache-2.0
   By: Alex Crichton <alex@alexcrichton.com>
-  Source: https://github.com/rustls/openssl-probe
+  Source: https://github.com/alexcrichton/openssl-probe, https://github.com/rustls/openssl-probe
   Texts: [2] LICENSE-APACHE, [63] LICENSE-MIT
 
 openssl-sys

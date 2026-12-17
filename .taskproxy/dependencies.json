@@ -1,5 +1,5 @@
 {
-  "checked": 1797378669788,
+  "checked": 1797531352127,
   "dependencies": [
     {
       "current": "1.0.157",
@@ -689,11 +689,11 @@
       "inRange": "7.8.2",
       "manager": "cargo",
       "name": "fastembed",
-      "newest": "7.8.2",
+      "newest": "8.0.0",
       "notices": [],
       "range": "7.8.2",
-      "step": "",
-      "update": null,
+      "step": "major",
+      "update": "cargo add fastembed@8.0.0",
       "updateInRange": null,
       "vulnerable": []
     },
