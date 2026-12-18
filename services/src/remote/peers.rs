@@ -34,7 +34,7 @@ const APPROVAL_FOR: Duration = Duration::from_secs(10 * 60);
 pub(crate) enum State {
     Off,
     Connecting,
-    /// Waiting for someone at the other computer to approve this one, after comparing this computer's code.
+    /// Not allowed at the other computer yet: it keeps asking, and connects once that computer allows this one.
     Approval,
     /// Connected, and what the other computer lets this one do (None until it said).
     Connected { level: Option<Level> },
@@ -193,6 +193,14 @@ pub(crate) async fn peer_list(app: AppCtx) -> Result<Value, String> {
     };
     list.sort_by_key(|peer| peer.name.to_lowercase());
     let remembered = lock(&app.state::<super::Remote>().store)?.peers.clone();
+    // The computers allowed to connect to this one, and those asking to
+    let asking = lock(&app.state::<super::Remote>().waiting)?.list(super::now_ms());
+    let allowed: Vec<String> = lock(&app.state::<super::Remote>().store)?
+        .approved
+        .iter()
+        .filter(|approved| approved.kind == super::browsers::Kind::Computer)
+        .map(|approved| approved.key.clone())
+        .collect();
     let states = lock(&peers(&app).peers)?;
     let computers: Vec<Value> = list
         .iter()
@@ -211,10 +219,94 @@ pub(crate) async fn peer_list(app: AppCtx) -> Result<Value, String> {
             if let (Some(shown), Ok(Value::Object(state))) = (shown.as_object_mut(), serde_json::to_value(&state)) {
                 shown.extend(state);
             }
+            // Whether it may connect to this one, is asking to, and when variables last synced with it
+            let known = !info.public_key.is_empty();
+            shown["allowed"] = Value::from(known && allowed.contains(&info.public_key));
+            shown["asking"] = Value::from(known && asking.iter().any(|request| request.key == info.public_key));
+            if known && let Some(synced) = super::variable_sync::last_synced(&app, &info.public_key) {
+                shown["lastSynced"] = serde_json::json!(synced);
+            }
             shown
         })
         .collect();
     Ok(serde_json::json!({ "code": code, "computers": computers }))
+}
+
+/// Allows the computer `desktop_id` to connect to this one, with everything, and to sync variables with it (`on`), by
+/// the key it's listed with (remembered from then on); or stops allowing it, which ends its connections here and
+/// its syncing. Returns the list after it.
+pub(crate) async fn peer_allow(app: AppCtx, desktop_id: String, on: bool) -> Result<Value, String> {
+    let info = listed(&app, &desktop_id).await?;
+    let remote = app.state::<super::Remote>();
+    let key = {
+        let mut store = lock(&remote.store)?;
+        match store.peer(&desktop_id).map(|peer| peer.key.clone()) {
+            Some(key) => key,
+            None if info.public_key.is_empty() => return Err(format!("{} can't be allowed: it isn't listed with a key.", info.name)),
+            None => {
+                store.remember_peer(&desktop_id, &info.name, &info.public_key);
+                info.public_key.clone()
+            }
+        }
+    };
+    if on {
+        if key != info.public_key {
+            return Err(format!("{}'s key changed since this computer first knew it, so it wasn't allowed. If you reinstalled Task Proxy there, choose Trust New Key first.", info.name));
+        }
+        {
+            let mut store = lock(&remote.store)?;
+            store.approve_kind(&key, &info.name, super::browsers::Kind::Computer, super::now_ms());
+            store.set_level(&key, Level::Commit)?;
+        }
+        remote.set_level(&key, Level::Commit);
+        // (No longer asking: it may connect)
+        let _ = lock(&remote.waiting)?.take(&key, super::now_ms());
+        super::service::save_store(&app).await?;
+    } else {
+        if lock(&remote.store)?.find(&key).is_some() {
+            super::service::remove_browser(&app, &key, None).await?;
+        }
+        super::service::save_store(&app).await?;
+    }
+    // Syncing follows it; the connection's change stands, and is shown, whatever this says
+    let synced = super::variable_sync::last_synced(&app, &key).is_some();
+    let sync = if synced == on { Ok(Value::Null) } else { super::variable_sync::sync_computer(app.clone(), key, on).await };
+    super::service::changed_now(&app);
+    changed(&app, None);
+    match sync {
+        Ok(_) => peer_list(app).await,
+        Err(err) if on => Err(format!("{} may connect to this computer now, but variables won't sync with it: {err}", info.name)),
+        Err(err) => Err(format!("{} can't connect to this computer now, but it's still listed for syncing variables: {err}", info.name)),
+    }
+}
+
+/// Syncs variables with the computer `desktop_id` now, connecting to it first when it isn't connected. Returns
+/// `{synced}`: false when it isn't approved for sync on both sides.
+pub(crate) async fn peer_sync(app: AppCtx, desktop_id: String) -> Result<Value, String> {
+    if !connected(&app).iter().any(|(id, _)| *id == desktop_id) {
+        peer_connect(app.clone(), desktop_id.clone()).await?;
+        let started = std::time::Instant::now();
+        loop {
+            let state = lock(&peers(&app).peers)?.get(&desktop_id).map(|peer| peer.state.clone());
+            match state {
+                Some(State::Connected { .. }) => break,
+                Some(State::Connecting) | None if started.elapsed() < client::OPEN_WITHIN * 2 => sleep(Duration::from_millis(200)).await,
+                Some(State::Approval) => {
+                    let name = listed(&app, &desktop_id).await.map(|info| info.name).unwrap_or_default();
+                    return Err(format!("{name} hasn't allowed this computer yet. Turn on Allow for this computer there, and it connects and syncs."));
+                }
+                Some(State::Failed { reason }) => return Err(reason),
+                Some(State::Refused) => return Err(String::from("That computer refused this one.")),
+                Some(State::KeyChanged) => return Err(String::from("That computer's key changed. Trust its new key first.")),
+                _ => return Err(String::from("That computer didn't connect.")),
+            }
+        }
+    }
+    let synced = super::variable_sync::sync_with(&app, &desktop_id).await?;
+    if !synced {
+        return Err(String::from("Variables don't sync with that computer: turn on Allow for it here and for this computer there."));
+    }
+    Ok(serde_json::json!({ "synced": true }))
 }
 
 /// Connects to the computer `desktop_id`. It runs in the background: the state changes as it goes (`peer-changed`).
@@ -579,7 +671,8 @@ pub(crate) fn play(app: &AppCtx, desktop_id: &str, name: &str, level: Level, ans
     let info = PeerInfo {
         desktop_id: desktop_id.into(),
         name: name.into(),
-        public_key: String::new(),
+        // (A key of its own, as a listed computer has, so it can be allowed)
+        public_key: keys::SigningKey::generate()?.public_key(),
         active: true,
         last_seen: Value::Null,
     };
@@ -640,6 +733,43 @@ mod tests {
         assert_eq!(listed["projects"][0]["remotes"], json!(["https://github.com/o/app.git"]));
         assert_eq!(listed["projects"][0]["open"], false);
         assert!(!listed.to_string().contains("secret"));
+    }
+
+    /// Your Computers says which computers may connect here, and which are asking to; Allow lets one connect with
+    /// everything and sync variables, by the key it's listed with, and turning it off undoes both (2026-12-18:
+    /// computers were approved by comparing codes, and approved for sync apart).
+    #[tokio::test]
+    async fn allowing_a_computer_lets_it_connect_and_sync_and_it_shows_in_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(dir.path());
+        super::super::variable_sync::load(&app).await;
+        let remote = app.state::<super::super::Remote>();
+        remote.store.lock().unwrap().enabled = true;
+        let key = keys::SigningKey::generate().unwrap().public_key();
+        play(&app, "d1", "Studio", Level::Work, Arc::new(|_, _| Ok(Value::Null))).unwrap();
+        play(&app, "d2", "Laptop", Level::Work, Arc::new(|_, _| Ok(Value::Null))).unwrap();
+        lock(&peers(&app).played).unwrap().get_mut("d1").unwrap().0.public_key = key.clone();
+        let offer = super::super::signal::Offer { sdp: String::new(), key: key.clone(), name: String::from("Studio"), time: 1, kind: super::super::browsers::Kind::Computer };
+        let mut store = remote.store.lock().unwrap().clone();
+        remote.waiting.lock().unwrap().decide(&mut store, &offer, super::super::now_ms());
+        let listed = peer_list(app.clone()).await.unwrap();
+        let (laptop, studio) = (&listed["computers"][0], &listed["computers"][1]);
+        assert_eq!((studio["name"].clone(), studio["asking"].clone(), studio["allowed"].clone()), (json!("Studio"), json!(true), json!(false)));
+        assert_eq!((laptop["asking"].clone(), laptop["allowed"].clone()), (json!(false), json!(false)));
+
+        let listed = peer_allow(app.clone(), String::from("d1"), true).await.unwrap();
+        assert_eq!((listed["computers"][1]["asking"].clone(), listed["computers"][1]["allowed"].clone()), (json!(false), json!(true)));
+        assert_eq!(listed["computers"][1]["lastSynced"], Value::Null, "approved for sync, never synced");
+        assert_eq!(remote.store.lock().unwrap().find(&key).map(|a| (a.level, a.kind)), Some((Level::Commit, super::super::browsers::Kind::Computer)));
+        let mut store = remote.store.lock().unwrap().clone();
+        assert_eq!(remote.waiting.lock().unwrap().decide(&mut store, &offer, super::super::now_ms()), super::super::browsers::Decision::Connect(Level::Commit));
+        assert!(super::super::variable_sync::require_sync_computer(&app, &key).is_ok());
+
+        let listed = peer_allow(app.clone(), String::from("d1"), false).await.unwrap();
+        assert_eq!(listed["computers"][1]["allowed"], false);
+        assert!(listed["computers"][1].get("lastSynced").is_none());
+        assert!(remote.store.lock().unwrap().find(&key).is_none());
+        assert!(super::super::variable_sync::require_sync_computer(&app, &key).is_err());
     }
 
     #[tokio::test]

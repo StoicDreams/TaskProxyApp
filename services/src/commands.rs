@@ -861,6 +861,8 @@ commands! {
     Desktop peer_connect => crate::remote::peers::peer_connect(app.clone(), a.get("desktopId")?).await;
     Desktop peer_disconnect => crate::remote::peers::peer_disconnect(app.clone(), a.get("desktopId")?).await;
     Desktop peer_forget => crate::remote::peers::peer_forget(app.clone(), a.get("desktopId")?).await;
+    Desktop peer_allow => crate::remote::peers::peer_allow(app.clone(), a.get("desktopId")?, a.get("on")?).await;
+    Desktop peer_sync => crate::remote::peers::peer_sync(app.clone(), a.get("desktopId")?).await;
     Desktop peer_trust_key => crate::remote::peers::peer_trust_key(app.clone(), a.get("desktopId")?).await;
     Desktop peer_matches => crate::remote::peers::peer_matches(app.clone()).await;
     Desktop peer_request => crate::remote::peers::peer_request(

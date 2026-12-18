@@ -597,6 +597,16 @@ pub mod testing {
     }
 
     /// Shows a computer named `name` approved for sync in Settings, which syncs nothing: for recordings. Its key.
+    /// Shows Remote Connections on, without registering this computer anywhere.
+    pub fn play_remote_on(app: &AppCtx) -> Result<(), String> {
+        crate::remote::service::play_on(app)
+    }
+
+    /// Reads Remote Connections' lists and the synced variables, as the app does at start.
+    pub async fn load_remote(app: &AppCtx) {
+        crate::remote::load(app.clone()).await;
+    }
+
     pub fn play_sync_computer(app: &AppCtx, name: &str) -> Result<String, String> {
         crate::remote::variable_sync::play_computer(app, name)
     }

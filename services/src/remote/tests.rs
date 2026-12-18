@@ -45,7 +45,7 @@ fn over_the_channel(message: &impl Serialize) -> Value {
 }
 
 #[test]
-fn a_new_browser_is_approved_then_connects_says_hello_and_sends_a_command() {
+fn a_new_browser_is_added_then_connects_says_hello_and_sends_a_command() {
     const DESK: &str = "3160d8e4-e8dd-43c7-a397-43b17ef46cbc";
     let mut store = Store::default();
     let mut waiting = Waiting::default();
@@ -55,12 +55,10 @@ fn a_new_browser_is_approved_then_connects_says_hello_and_sends_a_command() {
     let text = signal::tests::signed_offer(&browser, DESK, "Firefox on Android", now, "v=0\r\n")
         .to_string();
 
-    // The first offer is kept for approval, and answered with a signed `approval` and no SDP.
+    // A browser signed in to the account is added the first time it asks, with everything. A computer not allowed
+    // is answered with a signed `approval` and no SDP.
     let offer = signal::read_offer(&text, DESK, now).unwrap();
-    assert_eq!(
-        waiting.decide(&store, &offer, now),
-        Decision::Approval { new: true }
-    );
+    assert_eq!(waiting.decide(&mut store, &offer, now), Decision::Added);
     let answer: Value = serde_json::from_str(
         &signal::answer(&computer, "c-1", Status::Approval, &offer.sdp_hash(), None).unwrap(),
     )
@@ -74,13 +72,10 @@ fn a_new_browser_is_approved_then_connects_says_hello_and_sends_a_command() {
         answer["sig"].as_str().unwrap()
     ));
 
-    // Someone checks the code against the browser's screen and approves it. Its next offer connects.
-    let request_waiting = waiting.take(&browser.public_key(), now).unwrap();
-    store.approve(&request_waiting.key, &request_waiting.name, now);
-    let Decision::Connect(level) = waiting.decide(&store, &offer, now + 3000) else {
-        panic!("an approved browser connects");
+    // Its next offer connects.
+    let Decision::Connect(level) = waiting.decide(&mut store, &offer, now + 3000) else {
+        panic!("an added browser connects");
     };
-
     let remote = Remote::default();
     let (id, mut outgoing) = remote.open(Caller {
         key: offer.key.clone(),
@@ -97,7 +92,7 @@ fn a_new_browser_is_approved_then_connects_says_hello_and_sends_a_command() {
     let command = deliver(&request(7, "get_runs")).expect("a command to run");
     assert_eq!(
         (&command.request, command.cmd.as_str(), command.caller.level),
-        (&json!(7), "get_runs", Level::View)
+        (&json!(7), "get_runs", Level::Commit)
     );
     remote.finish(id, &command, Ok(json!([])));
     let replies: Vec<Value> = drain(&mut outgoing).iter().map(over_the_channel).collect();

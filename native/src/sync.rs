@@ -1,6 +1,5 @@
 //! Synced variables in the native app (the services' `remote::variable_sync`): the Sync switches, matching and
-//! conflicts in the Variables tool, and Sync Variables in the Account panel's Remote Connections (the computers approved
-//! for sync, with when each last synced). What's shown is `sync_status`, read again on `sync-changed` and when the
+//! conflicts in the Variables tool. Which computers sync is Allow in Remote Connections' Your Computers (`remote.rs`). What's shown is `sync_status`, read again on `sync-changed` and when the
 //! variables' definitions or the open project change. A browser's remote screen shows none of it: syncing is the
 //! computer's own.
 
@@ -37,8 +36,6 @@ pub struct SyncView {
     taken: u64,
     /// What the last action said, shown by its buttons.
     pub note: Option<(String, &'static str)>,
-    /// The computer whose removal is being asked about.
-    pub confirm_remove: Option<String>,
     /// The project chosen to link the open one to.
     link_at: usize,
 }
@@ -91,7 +88,7 @@ impl SyncView {
                 }
             })
         };
-        SyncView { listener, app, inbox, wake, status: None, asked: false, read_for: String::new(), asks: Cell::new(0), taken: 0, note: None, confirm_remove: None, link_at: 0 }
+        SyncView { listener, app, inbox, wake, status: None, asked: false, read_for: String::new(), asks: Cell::new(0), taken: 0, note: None, link_at: 0 }
     }
 
     fn call(&self, name: &str, args: Value) {
@@ -276,93 +273,6 @@ impl SyncView {
             self.call("sync_link", json!({ "syncId": option["syncId"] }));
         }
     }
-
-    /// Settings' Sync Variables: the computers approved for sync, and those that could be.
-    pub fn settings_ui(&mut self, ui: &mut Ui) {
-        // Sync Now (the section's primary action) at the right of its title, once a computer is approved
-        let ready = self.refresh();
-        let approved = self.status.as_ref().and_then(|s| s["computers"].as_array().map(|c| !c.is_empty())).unwrap_or(false);
-        let actions: Vec<crate::widgets::Action> = if ready { vec![crate::widgets::Action::icon("Sync Now", "refresh", "primary").enabled(approved)] } else { Vec::new() };
-        let pressed = crate::layout::section_header(ui, "Sync Variables", &actions);
-        if pressed.first().is_some_and(|r| r.clicked()) && approved {
-            self.note = None;
-            self.call("sync_now", json!({}));
-        }
-        if !ready {
-            ui.wrapped_label("Which computers sync variables is chosen on this computer itself.");
-            return;
-        }
-        if let Some((text, variant)) = self.note.clone()
-            && crate::widgets::alert(ui, &text, variant, true)
-        {
-            self.note = None;
-        }
-        ui.wrapped_label("Your computers approved here keep the variables you choose in sync with this one: switch Sync on for a variable, or a whole scope, in the Variables tool. Values go only directly between your computers while they're connected, never through Stoic Dreams' servers, and browsers never get them. Approve this computer on each other computer too.");
-        let Some(status) = self.status.clone() else {
-            ui.weak("Reading…");
-            return;
-        };
-        if status["ready"] == false {
-            crate::widgets::alert(ui, "Synced variables couldn't be read, so nothing syncs until Task Proxy starts again.", "warning", false);
-        }
-        let computers = status["computers"].as_array().cloned().unwrap_or_default();
-        if computers.is_empty() {
-            ui.wrapped_label("No computer is approved for sync. Approve one of your connected computers below.");
-        }
-        for computer in &computers {
-            let key = computer["key"].as_str().unwrap_or_default().to_string();
-            let name = computer["name"].as_str().unwrap_or_default().to_string();
-            ui.push_id(("sync", key.as_str()), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    crate::widgets::term(ui, &name, "");
-                    crate::widgets::badge(ui, computer["code"].as_str().unwrap_or_default(), "secondary");
-                    if computer["connected"] == true {
-                        crate::widgets::badge(ui, "Connected", "success");
-                    }
-                });
-                // Its own action at the right of its last row, asking first
-                let (_, remove) = crate::widgets::action_row(
-                    ui,
-                    |ui| {
-                        ui.small(&format!("Last synced {}.", when(computer["lastSynced"].as_i64())));
-                    },
-                    &[crate::widgets::Action::icon("Remove from Sync", "trash", "")],
-                );
-                if remove[0].clicked() {
-                    self.confirm_remove = Some(key.clone());
-                }
-                if self.confirm_remove.as_deref() == Some(key.as_str()) {
-                    let mut open = true;
-                    let answer = ui.confirm_dialog(&mut open, "Remove from Sync", &format!("Remove {name} from sync? Your computers stop sending it changes, and it keeps the values it has until you clear them there."), "Remove", "Cancel");
-                    if answer == Some(true) {
-                        self.note = None;
-                        self.call("sync_computer", json!({ "key": key, "on": false }));
-                    }
-                    if answer.is_some() || !open {
-                        self.confirm_remove = None;
-                    }
-                }
-            });
-        }
-        let candidates = status["candidates"].as_array().cloned().unwrap_or_default();
-        if !candidates.is_empty() {
-            ui.wrapped_label("Your computers connected with Remote Connections, not approved for sync:");
-        }
-        for candidate in &candidates {
-            let key = candidate["key"].as_str().unwrap_or_default().to_string();
-            ui.push_id(("sync-candidate", key.as_str()), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    crate::widgets::term(ui, candidate["name"].as_str().unwrap_or_default(), "");
-                    crate::widgets::badge(ui, candidate["code"].as_str().unwrap_or_default(), "secondary");
-                });
-                let (_, approve) = crate::widgets::action_row(ui, |_| (), &[crate::widgets::Action::new("Approve for Sync", "success")]);
-                if approve[0].clicked() {
-                    self.note = None;
-                    self.call("sync_computer", json!({ "key": key, "on": true }));
-                }
-            });
-        }
-    }
 }
 
 #[cfg(test)]
@@ -415,10 +325,9 @@ mod tests {
         assert_eq!(view.status.as_ref().unwrap()["n"], 5, "a newer one taken");
     }
 
-    /// A computer approved for sync is listed with when it last synced, and a conflict's values each have a button
-    /// that keeps it.
+    /// A conflict's values each have a button that keeps it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn settings_list_the_computers_and_variables_offer_each_value_of_a_conflict() {
+    async fn variables_offer_each_value_of_a_conflict() {
         taskproxy::shell_view::testing::use_throwaway_key();
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
@@ -428,20 +337,10 @@ mod tests {
         let view = std::rc::Rc::new(std::cell::RefCell::new(SyncView::new(app.clone(), Arc::new(|| {}))));
         let drawn = view.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| {
-            let mut view = drawn.borrow_mut();
-            view.settings_ui(ui);
-            view.scope_ui(ui, false);
+            drawn.borrow_mut().scope_ui(ui, false);
         });
         harness.set_size(fabric_ui::vec2(900.0, 1400.0)).step();
-        until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Remove from Sync").is_some()).await;
-        assert_eq!(view.borrow().status.as_ref().unwrap()["computers"][0]["name"], "Studio");
-        // Removing a computer from sync asks in a dialog first
-        harness.click(fabric_ui::Role::Button, "Remove from Sync");
-        harness.steps(2);
-        harness.get(fabric_ui::Role::AlertDialog, "Remove from Sync");
-        harness.click(fabric_ui::Role::Button, "Cancel");
-        harness.steps(2);
-        assert!(view.borrow().confirm_remove.is_none());
+        until(&mut harness, |_| view.borrow().status.as_ref().is_some_and(|s| s["computers"][0]["name"] == "Studio")).await;
         // The whole scope switched on, then the same variable changed there and here at once
         harness.click(fabric_ui::Role::Switch, "Sync every global variable with your computers");
         until(&mut harness, |_| view.borrow().variable(false, "token").is_some_and(|v| v["synced"] == true)).await;

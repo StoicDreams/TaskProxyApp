@@ -668,7 +668,7 @@ pub(crate) fn require_sync_computer(app: &AppCtx, key: &str) -> Result<(), Strin
     if store.loaded && store.approved(key) && is_computer {
         Ok(())
     } else {
-        Err(String::from("This computer doesn't sync variables with yours. Approve it for sync there, in Tools, Account, under Remote Connections."))
+        Err(String::from("This computer doesn't sync variables with yours. Turn on Allow for it there, in Tools, Account, Remote Connections, Your Computers."))
     }
 }
 
@@ -986,6 +986,13 @@ async fn after_change(app: &AppCtx) -> Result<Value, String> {
     }
     changed_event(app);
     sync_status(app.clone()).await
+}
+
+/// When variables last synced with the computer `key` (milliseconds since 1970), if it is approved for sync here:
+/// `Some(None)` when they never have.
+pub(crate) fn last_synced(app: &AppCtx, key: &str) -> Option<Option<u64>> {
+    let store = lock(&state(app).store).ok()?;
+    store.computers.iter().find(|computer| computer.key == key).map(|computer| computer.last_synced)
 }
 
 /// Approves a computer for sync (`on`) or removes it. Removing it is passed on, so the others stop syncing with it

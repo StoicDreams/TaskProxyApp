@@ -42,6 +42,10 @@ pub(crate) trait Hooks: Send + 'static {
     fn message(&mut self, id: u64, message: BrowserMessage);
     /// The connection ended. `id` is None when the channel never opened.
     fn closed(&mut self, id: Option<u64>, reason: &str);
+    /// What is connecting, as said in why it didn't: "the browser", or "the other computer".
+    fn other(&self) -> &'static str {
+        "the browser"
+    }
 }
 
 /// The computer's own addresses: every interface's IPv4 address except loopback. A browser on the same network or
@@ -58,6 +62,32 @@ pub(crate) fn local_addresses() -> Vec<IpAddr> {
     addresses.sort();
     addresses.dedup();
     addresses
+}
+
+/// How far a connection got before it opened, or didn't: packets from the other side, whether the two agreed on a
+/// route, and whether the data channel opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Reached {
+    pub packets: usize,
+    pub route: bool,
+    pub channel: bool,
+}
+
+/// Why a connection with `other` ("the other computer", "the browser") didn't open, from how far it got (2026-12-18:
+/// two computers on one network failed with only "the two networks may not allow a direct connection", whatever
+/// stopped them).
+pub(crate) fn not_opened(reached: Reached, other: &str) -> String {
+    let mut chars = other.chars();
+    let other_cap = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
+    if reached.packets == 0 {
+        format!("Nothing from {other} reached this computer. A firewall on one side is most likely blocking it: on a Mac, allow Task Proxy in System Settings, Network, Firewall; on Windows, in Windows Defender Firewall; on Linux, let firewalld or ufw accept UDP for it. Between different networks, one of them may not allow a direct connection.")
+    } else if !reached.route {
+        format!("This computer and {other} heard each other but found no way through in both directions. A firewall on one side may let only its own traffic out: allow Task Proxy in it.")
+    } else if !reached.channel {
+        format!("This computer and {other} reached each other, but the connection couldn't be secured. Update Task Proxy, and try again.")
+    } else {
+        format!("{other_cap} connected but didn't answer. Update Task Proxy on both sides, and try again.")
+    }
 }
 
 /// A connection this computer answered, waiting for the browser to reach it.
@@ -255,6 +285,7 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
     let (mut incoming, readers) = read_packets(&sockets);
 
     let started = Instant::now();
+    let mut reached = Reached::default();
     let mut heard = Instant::now();
     let mut open: Option<(u64, Outgoing, ChannelId)> = None;
     let mut remote_addr: Option<(SocketAddr, SocketAddr)> = None;
@@ -282,6 +313,7 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
                     let route = remote_addr
                         .map(|(local, remote)| route(local, remote))
                         .unwrap_or("Direct (same network)");
+                    reached.channel = true;
                     let (connection, outgoing) = hooks.open(route);
                     heard = Instant::now();
                     open = Some((connection, outgoing, id));
@@ -320,6 +352,9 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
                 ))) => {
                     break Err(String::from("The browser's network went away."));
                 }
+                Ok(Output::Event(Event::IceConnectionStateChange(
+                    IceConnectionState::Connected | IceConnectionState::Completed,
+                ))) => reached.route = true,
                 Ok(Output::Event(_)) => {}
                 Err(err) => break Err(err.to_string()),
             }
@@ -329,9 +364,7 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
             Err(reason) => break reason,
         };
         if open.is_none() && started.elapsed() > OPEN_WITHIN {
-            break String::from(
-                "The browser didn't reach this computer. The two networks may not allow a direct connection.",
-            );
+            break not_opened(reached, hooks.other());
         }
         if open.is_some() && heard.elapsed() > SILENT_FOR {
             break String::from("The browser stopped answering.");
@@ -355,6 +388,7 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
                 let Some((bytes, from, local)) = packet else {
                     break String::from("The network sockets closed.");
                 };
+                reached.packets += 1;
                 if let Ok(receive) = Receive::new(Protocol::Udp, from, local, &bytes) {
                     let _ = rtc.handle_input(Input::Receive(Instant::now(), receive));
                 }
@@ -382,6 +416,16 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
 
 #[cfg(test)]
 mod tests {
+    /// Each way a connection fails to open says what got through, and what to check (2026-12-18).
+    #[test]
+    fn a_connection_that_didnt_open_says_how_far_it_got() {
+        let none = not_opened(Reached::default(), "the other computer");
+        assert!(none.starts_with("Nothing from the other computer reached this computer.") && none.contains("Firewall"), "{none}");
+        assert!(not_opened(Reached { packets: 3, ..Default::default() }, "the browser").contains("heard each other"));
+        assert!(not_opened(Reached { packets: 3, route: true, channel: false }, "the browser").contains("couldn't be secured"));
+        assert!(not_opened(Reached { packets: 3, route: true, channel: true }, "the browser").starts_with("The browser connected but didn't answer."));
+    }
+
     use super::*;
     use crate::remote::Remote;
     use crate::remote::browsers::Level;

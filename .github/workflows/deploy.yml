@@ -12,7 +12,7 @@ permissions:
 # Inline PowerShell runs with Proxy Terminal (proxsh) as GitHub runs it with pwsh: stopping at an error, and failing when
 # the last program did. Only steps using PowerShell's own modules (Azure's signing) still need pwsh.
 env:
-  VERSION: 0.4.20
+  VERSION: 0.4.21
 
 jobs:
   # The tests run side by side, each in its own job. The builds wait for all of them, as they sign and notarize what

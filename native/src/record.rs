@@ -1331,12 +1331,11 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::ToggleButton, "Account", 900)
     }, |r| {
         r.click(Role::Button, "Turn On", 1200)?;
+        // (A browser signed in to the account connects without asking, and is listed)
         taskproxy::shell_view::testing::play_browser_asking(&r.app, "Chrome on Pixel 8")?;
-        r.find(Role::Button, "Approve")?;
-        let code = r.find_starting(Role::Label, "Chrome on Pixel 8")?;
-        r.move_to_point(code.center())?;
+        let browser = r.find_starting(Role::Label, "Chrome on Pixel 8")?;
+        r.move_to_point(browser.center())?;
         r.wait(1000)?;
-        r.click(Role::Button, "Approve", 1200)?;
         r.move_to(Role::Button, "Disconnect").or_else(|_| r.move_to(Role::Button, "Remove"))
     }),
     ("your-computers", |r| {
@@ -1359,9 +1358,10 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::ToggleButton, "Account", 900)?;
         r.click(Role::Button, "Turn On", 900)
     }, |r| {
-        r.scroll_into_view(Role::Button, "Connect")?;
-        r.click(Role::Button, "Connect", 1500)?;
-        r.click(Role::Button, "Open Screen", 2500)?;
+        r.scroll_into_view(Role::Button, "Connect to Studio PC")?;
+        r.click(Role::Switch, "Allow Studio PC to connect to this computer", 1200)?;
+        r.click(Role::Button, "Connect to Studio PC", 1500)?;
+        r.click(Role::Button, "Open Studio PC's screen", 2500)?;
         r.move_to(Role::Image, "Studio PC's screen")?;
         r.wait(1500)
     }),

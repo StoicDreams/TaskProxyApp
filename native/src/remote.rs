@@ -1,13 +1,12 @@
 //! Remote Connections, in the Account panel while signed in (`account.rs`), as the web Settings tab was (`remote-connections.js`): turning it on under this computer's
-//! name (and off), keeping the computer awake while it's on, the browsers waiting to be approved (approved only when
-//! their code matches the one on their screen), those refused, those approved (what each may do, Disconnect,
-//! Remove), and what browsers did. A notice the services send goes to the alerts.
+//! name (and off), keeping the computer awake while it's on, Your Computers, the browsers that connected (what each
+//! may do, Disconnect, Remove), those removed lately, and what browsers did. A notice the services send goes to the
+//! alerts.
 //!
-//! Your Computers (Computer to Computer): the account's other computers with Remote Connections on, each connected
-//! to from here as a browser connects (`peer_*` commands): this computer's code to compare while one approves it,
-//! what it lets this one do once connected, and Open Screen, which shows its screens here (`peer_screen.rs`).
-//! Another computer connected to this one is listed with the approved browsers, with a computer's icon. Sync
-//! Variables lists the computers approved for sync (`sync.rs`).
+//! Your Computers (Computer to Computer): a table of the account's other computers with Remote Connections on
+//! (`peer_*` commands): each one's status, Allow (it may connect to this one, with everything, and sync variables),
+//! Sync (variables, now), and Connect, with Disconnect and its screen once connected (`peer_screen.rs`). Browsers
+//! signed in to the account connect without asking.
 
 use fabric_ui::Ui;
 use serde_json::{Value, json};
@@ -62,8 +61,6 @@ pub struct Remote {
     log: Option<Vec<Value>>,
     pub note: Option<(String, &'static str)>,
     pub confirm_remove: Option<String>,
-    /// A computer of Your Computers being asked about before it's forgotten, by its id.
-    pub confirm_forget: Option<String>,
     /// Notices the services sent, for the shell's alerts.
     pub notices: Vec<(String, String)>,
     /// The account's other computers (`peer_list`), and whether they were asked for.
@@ -76,8 +73,6 @@ pub struct Remote {
     pub peer_note: Option<(String, &'static str)>,
     /// A computer whose screen to open (`/computer/{id}`), for the shell.
     pub open_screen: Option<String>,
-    /// Sync Variables: the computers approved for sync.
-    pub sync: crate::sync::SyncView,
 }
 
 /// A small icon saying what something is (a computer or a browser), told to a screen reader as `label`.
@@ -97,7 +92,7 @@ pub fn peer_state_text(computer: &Value) -> String {
     let name = computer["name"].as_str().unwrap_or("That computer");
     match computer["state"].as_str().unwrap_or("off") {
         "connecting" => String::from("Connecting…"),
-        "approval" => format!("Waiting for someone at {name} to approve this computer."),
+        "approval" => format!("{name} hasn't allowed this computer. Turn on Allow for this computer in {name}'s Your Computers: it connects as soon as it does."),
         "connected" => match computer["level"].as_str() {
             Some("view") => format!("Connected. {name} lets this computer look at its projects, changes, and runs."),
             Some("work") => format!("Connected. {name} lets this computer look, edit, set variables, and run trusted scripts there."),
@@ -106,11 +101,26 @@ pub fn peer_state_text(computer: &Value) -> String {
         },
         // (It's only told it was refused: by someone there, or by a check. Only a check is said in that computer's
         // alerts, and only by a release that says it, so it's never promised)
-        "refused" => format!("{name} refused this computer. Most often the two run different versions of Task Proxy (update both), or their clocks differ by more than 2 minutes. If someone there refused it, they can allow it to ask again. When a check refused it, {name}'s alerts say why, if it's up to date."),
+        "refused" => format!("{name} refused this computer. Most often the two run different versions of Task Proxy (update both), or their clocks differ by more than 2 minutes. When a check refused it, {name}'s alerts say why, if it's up to date."),
         "keyChanged" => format!("{name}'s key changed since this computer first connected to it."),
         "failed" => computer["reason"].as_str().unwrap_or("It couldn't connect.").to_string(),
         _ if computer["active"].as_bool() == Some(false) => format!("{name} isn't on right now. Last seen {}.", when(computer["lastSeen"].as_i64())),
         _ => String::from("Not connected."),
+    }
+}
+
+/// A computer's status in Your Computers, short, and its theme: what `peer_state_text` says in full.
+pub fn status_badge(computer: &Value) -> (&'static str, &'static str) {
+    match computer["state"].as_str().unwrap_or("off") {
+        "connected" => ("Connected", "success"),
+        "approval" => ("Not allowed there", "info"),
+        "connecting" => ("Connecting", "info"),
+        "refused" => ("Refused", "danger"),
+        "keyChanged" => ("Key changed", "warning"),
+        "failed" => ("Not connected", "warning"),
+        _ if computer["asking"] == true && computer["allowed"] != true => ("Asking to connect", "info"),
+        _ if computer["active"].as_bool() == Some(false) => ("Off", "secondary"),
+        _ => ("Not connected", "secondary"),
     }
 }
 
@@ -152,7 +162,6 @@ impl Remote {
                 wake();
             })
         };
-        let sync = crate::sync::SyncView::new(app.clone(), wake.clone());
         Remote {
             listener,
             app,
@@ -167,7 +176,6 @@ impl Remote {
             log: None,
             note: None,
             confirm_remove: None,
-            confirm_forget: None,
             notices: Vec::new(),
             peers: None,
             peers_asked: false,
@@ -175,7 +183,6 @@ impl Remote {
             peers_taken: 0,
             peer_note: None,
             open_screen: None,
-            sync,
         }
     }
 
@@ -350,57 +357,22 @@ impl Remote {
         if ui.horizontal(|ui| crate::widgets::select(ui, "While it's on", &mut keep, &["Keep this computer awake", "Let this computer sleep as usual"])).changed() {
             self.apply("remote_settings", json!({ "settings": { "keepAwake": keep == 0 } }));
         }
-        // Waiting
-        crate::layout::section_header(ui, "Waiting for Approval", &[]);
-        let waiting = status["waiting"].as_array().cloned().unwrap_or_default();
-        if waiting.is_empty() {
-            ui.wrapped_label(if enabled { "No browser is waiting. A new browser shows here when it tries to connect from www.taskproxy.com." } else { "No browser is waiting." });
+        self.your_computers_ui(ui, enabled);
+        // Browsers (your computers are in the table above)
+        crate::layout::section_header(ui, "Browsers", &[]);
+        let approved: Vec<Value> = status["approved"].as_array().cloned().unwrap_or_default().into_iter().filter(|b| b["kind"] != "computer").collect();
+        ui.wrapped_label(if approved.is_empty() {
+            "No browser has connected yet. A browser signed in to your account on www.taskproxy.com connects without asking, with everything, and shows here."
         } else {
-            ui.wrapped_label("Approve a browser only when its code here matches the code on that browser's screen.");
-            for browser in &waiting {
-                self.title_ui(ui, browser, "");
-                ui.small(&format!("Asked {}.", when(browser["asked"].as_i64())));
-                let key = browser["key"].clone();
-                // (Refuse at the left edge, Approve at the right)
-                let (refuse, approve) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, "Refuse", ""), &[crate::widgets::Action::new("Approve", "success")]);
-                if approve[0].clicked() {
-                    self.apply("remote_browser_approve", json!({ "key": key }));
-                }
-                if refuse.clicked() {
-                    self.apply("remote_browser_remove", json!({ "key": key }));
-                }
-            }
-        }
-        // Refused
-        let refused = status["refused"].as_array().cloned().unwrap_or_default();
-        if !refused.is_empty() {
-            crate::layout::section_header(ui, "Refused", &[]);
-            ui.wrapped_label("A refused browser can't ask again for 10 minutes, unless you allow it to.");
-            for browser in &refused {
-                self.title_ui(ui, browser, "");
-                ui.small(&format!("Refused {}.", when(browser["refused"].as_i64())));
-                if ui.push_id(browser["key"].as_str().unwrap_or_default(), |ui| crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::new("Allow to Ask Again", "")]).1[0].clicked()) {
-                    self.apply("remote_browser_allow", json!({ "key": browser["key"] }));
-                }
-            }
-        }
-        // Approved
-        crate::layout::section_header(ui, "Approved Browsers", &[]);
-        let approved = status["approved"].as_array().cloned().unwrap_or_default();
-        if approved.is_empty() {
-            ui.wrapped_label("No browser is approved. A browser you approve above shows here, with what it may do.");
-        }
+            "Browsers signed in to your account on www.taskproxy.com connect without asking. Remove one to keep it out for 10 minutes."
+        });
         for browser in &approved {
             let key = browser["key"].as_str().unwrap_or_default().to_string();
             let connected = browser["connected"].as_bool().unwrap_or(false);
-            let computer = browser["kind"] == "computer";
-            let extra = match (connected, computer, browser["route"].as_str()) {
-                (true, true, Some(route)) => format!("(a computer, connected to this one now: {route})"),
-                (true, true, None) => String::from("(a computer, connected to this one now)"),
-                (true, false, Some(route)) => format!("(connected now: {route})"),
-                (true, false, None) => String::from("(connected now)"),
-                (false, true, _) => String::from("(a computer)"),
-                (false, false, _) => String::new(),
+            let extra = match (connected, browser["route"].as_str()) {
+                (true, Some(route)) => format!("(connected now: {route})"),
+                (true, None) => String::from("(connected now)"),
+                (false, _) => String::new(),
             };
             self.title_ui(ui, browser, &extra);
             ui.small(&format!("Added {}.", when(browser["added"].as_i64())));
@@ -424,7 +396,7 @@ impl Remote {
             }
             if self.confirm_remove.as_deref() == Some(key.as_str()) {
                 let mut open = true;
-                let message = format!("Remove {} ({})? It is disconnected now. It can't connect again until it is approved again.", browser["name"].as_str().unwrap_or_default(), browser["code"].as_str().unwrap_or_default());
+                let message = format!("Remove {} ({})? It is disconnected now, and can't connect again for 10 minutes.", browser["name"].as_str().unwrap_or_default(), browser["code"].as_str().unwrap_or_default());
                 let answer = ui.confirm_dialog(&mut open, "Remove Browser", &message, "Remove", "Cancel");
                 if answer == Some(true) {
                     self.apply("remote_browser_remove", json!({ "key": key }));
@@ -434,8 +406,19 @@ impl Remote {
                 }
             }
         }
-        self.your_computers_ui(ui, enabled);
-        self.sync.settings_ui(ui);
+        // Removed lately
+        let refused = status["refused"].as_array().cloned().unwrap_or_default();
+        if !refused.is_empty() {
+            crate::layout::section_header(ui, "Removed", &[]);
+            ui.wrapped_label("A removed browser can't connect again for 10 minutes, unless you let it.");
+            for browser in &refused {
+                self.title_ui(ui, browser, "");
+                ui.small(&format!("Removed {}.", when(browser["refused"].as_i64())));
+                if ui.push_id(browser["key"].as_str().unwrap_or_default(), |ui| crate::widgets::action_row(ui, |_| {}, &[crate::widgets::Action::new("Let It Connect", "")]).1[0].clicked()) {
+                    self.apply("remote_browser_allow", json!({ "key": browser["key"] }));
+                }
+            }
+        }
         // Activity
         let show = crate::layout::section_header(ui, "Activity", &[crate::widgets::Action::icon("Show Activity", "list", "")]);
         ui.wrapped_label("Every command a browser sends is logged here, without what it sent.");
@@ -465,7 +448,10 @@ impl Remote {
         }
     }
 
-    /// Your Computers: the account's other computers, connected to from here.
+    /// Your Computers: the account's other computers with Remote Connections on, one row each: its status, whether it
+    /// may connect to this one (Allow), syncing variables with it now (Sync), and connecting to it (2026-12-18: a
+    /// list with its status said twice and its buttons nearer the next computer, and approvals by code, became this
+    /// table).
     fn your_computers_ui(&mut self, ui: &mut Ui, enabled: bool) {
         let refresh: Vec<crate::widgets::Action> = if enabled { vec![crate::widgets::Action::icon("Refresh", "refresh", "")] } else { Vec::new() };
         let refreshed = crate::layout::section_header(ui, "Your Computers", &refresh).first().is_some_and(|r| r.clicked());
@@ -476,76 +462,130 @@ impl Remote {
         if !self.peers_asked {
             self.load_peers();
         }
-        ui.wrapped_label("Your other computers with Remote Connections on. Connect to one to use it from here: someone there approves this computer once its code matches, and chooses what it may do. That computer can't use this one unless you approve it here too.");
-        let peers = self.peers.clone();
-        let code = peers.as_ref().and_then(|p| p["code"].as_str()).unwrap_or_default().to_string();
-        let computers = peers.as_ref().and_then(|p| p["computers"].as_array().cloned()).unwrap_or_default();
-        if peers.is_some() && computers.is_empty() {
+        ui.wrapped_label("Allow a computer to let it connect to this one and sync variables with it. Connecting to one works once it allows this computer. Sync keeps the variables switched to Sync in the Variables tool the same on both.");
+        let computers = self.peers.as_ref().and_then(|p| p["computers"].as_array().cloned()).unwrap_or_default();
+        if self.peers.is_some() && computers.is_empty() {
             ui.wrapped_label("No other computer on your account has Remote Connections on.");
         }
-        for computer in &computers {
-            let id = computer["desktopId"].as_str().unwrap_or_default().to_string();
-            let name = computer["name"].as_str().unwrap_or_default();
-            let state = computer["state"].as_str().unwrap_or("off");
-            ui.push_id(&id, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    kind_icon(ui, "desktop", "A computer");
-                    crate::widgets::term(ui, name, "");
-                    let (badge, theme) = match state {
-                        "connected" => ("Connected", "success"),
-                        "approval" => ("Waiting for approval", "info"),
-                        "connecting" => ("Connecting", "info"),
-                        "refused" => ("Refused", "danger"),
-                        "keyChanged" => ("Key changed", "warning"),
-                        "failed" => ("Not connected", "warning"),
-                        _ if computer["active"].as_bool() == Some(false) => ("Off", "secondary"),
-                        _ => ("Not connected", "secondary"),
-                    };
-                    crate::widgets::badge(ui, badge, theme);
+        if !computers.is_empty() {
+            let mut act: Option<(&'static str, String, Value)> = None;
+            let width = ui.available_width() - ui.theme().scrollbar_width - 6.0;
+            let (status_w, allow_w, sync_w, connect_w) = (150.0, 70.0, 80.0, 200.0);
+            let columns = [
+                fabric_ui::widgets::Column::new("computer", "Computer", (width - status_w - allow_w - sync_w - connect_w).max(140.0)).unsortable().fixed(),
+                fabric_ui::widgets::Column::new("status", "Status", status_w).unsortable().fixed(),
+                fabric_ui::widgets::Column::new("allow", "Allow", allow_w).unsortable().fixed(),
+                fabric_ui::widgets::Column::new("sync", "Sync", sync_w).unsortable().fixed(),
+                fabric_ui::widgets::Column::new("connect", "Connect", connect_w).unsortable().fixed(),
+            ];
+            let row = crate::widgets::button_height(ui) + 6.0;
+            let theme = ui.theme().clone();
+            let height = theme.row_height + 2.0 + theme.item_spacing.y + theme.scrollbar_width + computers.len() as f32 * row + 4.0;
+            let (mut sort, mut selection) = (None, fabric_ui::widgets::Selection::new());
+            let options = fabric_ui::widgets::ListOptions::new("Your computers", computers.len()).height(height).row_height(row).not_selectable();
+            ui.table("your-computers", options, &columns, &mut sort, &mut selection, |ui, cell| {
+                let Some(computer) = computers.get(cell.row) else { return };
+                let id = computer["desktopId"].as_str().unwrap_or_default().to_string();
+                let name = computer["name"].as_str().unwrap_or_default();
+                let state = computer["state"].as_str().unwrap_or("off");
+                let allowed = computer["allowed"] == true;
+                ui.push_id((&id, cell.column), |ui| match cell.column {
+                    0 => {
+                        ui.horizontal(|ui| {
+                            kind_icon(ui, "desktop", "A computer");
+                            crate::widgets::fitted_label(ui, name, false, true);
+                        });
+                    }
+                    1 => {
+                        let (text, theme) = status_badge(computer);
+                        let r = crate::widgets::badge_fitted(ui, text, theme);
+                        ui.tooltip(&r, &peer_state_text(computer));
+                    }
+                    2 => {
+                        let mut on = allowed;
+                        let r = ui.toggle(&mut on, "");
+                        let label = format!("Allow {name} to connect to this computer");
+                        ui.access(&r, fabric_ui::Role::Switch, &label);
+                        ui.tooltip(&r, &label);
+                        if r.clicked() {
+                            act = Some(("peer_allow", id.clone(), json!(on)));
+                        }
+                    }
+                    3 => {
+                        let why = if allowed { "" } else { "Allow it first, and this computer there" };
+                        let r = ui.add_enabled(why.is_empty(), |ui| crate::widgets::icon_button(ui, "refresh", "Sync", ""));
+                        let synced = match computer.get("lastSynced") {
+                            Some(Value::Null) => String::from("Never synced"),
+                            Some(at) => format!("Last synced {}", when(at.as_i64())),
+                            None => String::new(),
+                        };
+                        ui.tooltip(&r, if why.is_empty() { &synced } else { why });
+                        ui.access(&r, fabric_ui::Role::Button, &format!("Sync variables with {name}"));
+                        if r.clicked() {
+                            act = Some(("peer_sync", id.clone(), Value::Null));
+                        }
+                    }
+                    _ => {
+                        ui.horizontal(|ui| match state {
+                            "connected" => {
+                                if crate::widgets::icon_button(ui, "power", "Disconnect", "").clicked() {
+                                    act = Some(("peer_disconnect", id.clone(), Value::Null));
+                                }
+                                let r = crate::widgets::icon_only_button(ui, "desktop", &format!("Open {name}'s screen"), "primary");
+                                if r.clicked() {
+                                    act = Some(("open", id.clone(), Value::Null));
+                                }
+                            }
+                            "connecting" | "approval" => {
+                                if crate::widgets::button(ui, "Cancel", "").clicked() {
+                                    act = Some(("peer_disconnect", id.clone(), Value::Null));
+                                }
+                            }
+                            "keyChanged" => {
+                                if crate::widgets::button(ui, "Trust New Key", "warning").clicked() {
+                                    act = Some(("peer_trust_key", id.clone(), Value::Null));
+                                }
+                            }
+                            _ => {
+                                let r = crate::widgets::icon_button(ui, "plug", "Connect", "primary");
+                                ui.access(&r, fabric_ui::Role::Button, &format!("Connect to {name}"));
+                                if r.clicked() {
+                                    act = Some(("peer_connect", id.clone(), Value::Null));
+                                }
+                            }
+                        });
+                    }
                 });
-                ui.wrapped_label(&peer_state_text(computer));
-                if state == "approval" {
-                    crate::widgets::alert(ui, &format!("Approve it on {name} only when the code it shows is this computer's: {code}"), "info", false);
-                }
-                if state == "keyChanged" || computer["keyChanged"] == true {
-                    crate::widgets::alert(ui, &format!("{name}'s key isn't the one this computer remembers for it. That happens when Task Proxy is installed again there; otherwise someone may be pretending to be it. Trust the new key only if you know why it changed."), "warning", false);
-                }
-                let (left, right) = match state {
-                    "connected" => ("Disconnect", vec![crate::widgets::Action::new("Open Screen", "primary")]),
-                    "connecting" | "approval" => ("Cancel", Vec::new()),
-                    "keyChanged" => ("Forget", vec![crate::widgets::Action::new("Trust New Key", "warning")]),
-                    _ => ("Forget", vec![crate::widgets::Action::new("Connect", "primary")]),
-                };
-                let (left_clicked, right) = crate::widgets::action_row(ui, |ui| crate::widgets::button(ui, left, "secondary"), &right);
-                if left_clicked.clicked() {
-                    self.peer_note = None;
-                    // (Forgetting a computer asks first, as every removal does)
-                    if left == "Forget" {
-                        self.confirm_forget = Some(id.clone());
-                    } else {
-                        self.peer_act("peer_disconnect", &id);
-                    }
-                }
-                if self.confirm_forget.as_deref() == Some(id.as_str()) {
-                    let mut open = true;
-                    let message = format!("Forget {name}? This computer no longer remembers its key, and connecting to it again asks it to approve this one again.");
-                    let answer = ui.confirm_dialog(&mut open, "Forget Computer", &message, "Forget", "Cancel");
-                    if answer == Some(true) {
-                        self.peer_act("peer_forget", &id);
-                    }
-                    if answer.is_some() || !open {
-                        self.confirm_forget = None;
-                    }
-                }
-                if right.first().is_some_and(|r| r.clicked()) {
-                    self.peer_note = None;
-                    match state {
-                        "connected" => self.open_screen = Some(id.clone()),
-                        "keyChanged" => self.peer_act("peer_trust_key", &id),
-                        _ => self.peer_act("peer_connect", &id),
-                    }
-                }
             });
+            // What needs saying about a computer, under the table: why it isn't connected, or that it's asking
+            for computer in &computers {
+                let name = computer["name"].as_str().unwrap_or("That computer");
+                let state = computer["state"].as_str().unwrap_or("off");
+                if matches!(state, "failed" | "refused" | "keyChanged" | "approval") {
+                    crate::widgets::alert(ui, &format!("{name}: {}", peer_state_text(computer)), if state == "approval" { "info" } else { "warning" }, false);
+                }
+                if computer["asking"] == true && computer["allowed"] != true {
+                    crate::widgets::alert(ui, &format!("{name} is asking to connect to this computer. Turn on Allow for it to let it."), "info", false);
+                }
+            }
+            if let Some((cmd, id, arg)) = act {
+                self.peer_note = None;
+                match cmd {
+                    "open" => self.open_screen = Some(id),
+                    "peer_allow" => self.call("peer_allow", json!({ "desktopId": id, "on": arg }), |r| Some(match r {
+                        Ok(_) => Incoming::PeersChanged,
+                        Err(err) => Incoming::PeerNote(err, "danger"),
+                    })),
+                    "peer_sync" => {
+                        let name = self.peer_name(&id);
+                        self.call("peer_sync", json!({ "desktopId": id }), move |r| Some(match r {
+                            Ok(_) => Incoming::PeerNote(format!("Variables synced with {name}."), "success"),
+                            Err(err) => Incoming::PeerNote(err, "danger"),
+                        }));
+                    }
+                    _ => self.peer_act(cmd, &id),
+                }
+            }
         }
         if refreshed {
             self.peer_note = None;
@@ -558,7 +598,6 @@ impl Remote {
         }
     }
 
-    /// A browser's name with its code, which is what's compared across the two screens.
     fn title_ui(&self, ui: &mut Ui, browser: &Value, extra: &str) {
         ui.horizontal_wrapped(|ui| {
             let computer = browser["kind"] == "computer";
@@ -665,42 +704,52 @@ mod tests {
         assert_eq!(remote.status.as_ref().unwrap()["enabled"], false, "a newer one is taken");
     }
 
+    /// Your Computers is a table, a row per computer: Allow lets it connect here, Connect connects to it, and once
+    /// connected, Disconnect and its screen are in its row; why one didn't connect is said under the table, once
+    /// (2026-12-18: its status was said twice, and its buttons sat nearer the next computer).
     #[tokio::test(flavor = "multi_thread")]
-    async fn your_computers_connects_to_another_computer_and_shows_what_it_may_do_there() {
+    async fn your_computers_allows_connects_and_says_why_one_didnt_in_a_table() {
         let dir = tempfile::tempdir().unwrap();
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        // (Its lists and synced variables read, as at start)
+        taskproxy::shell_view::testing::load_remote(&app).await;
+        taskproxy::shell_view::testing::play_remote_on(&app).unwrap();
         taskproxy::shell_view::testing::play_peer(&app, "d1", "Studio", "work", |_, _| Ok(Value::Null)).unwrap();
+        taskproxy::shell_view::testing::play_peer(&app, "d2", "Laptop", "work", |_, _| Ok(Value::Null)).unwrap();
         let remote = std::rc::Rc::new(std::cell::RefCell::new(Remote::new(app, Arc::new(|| {}))));
         {
             let mut r = remote.borrow_mut();
             r.asked = true;
-            r.status = Some(json!({ "enabled": true, "name": "Laptop", "keepAwake": false, "waiting": [], "approved": [] }));
+            r.status = Some(json!({ "enabled": true, "name": "Desk", "keepAwake": false, "waiting": [], "approved": [] }));
         }
         let drawn = remote.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(fabric_ui::vec2(900.0, 2400.0)).step();
-        until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Connect").is_some()).await;
-        harness.click(fabric_ui::Role::Button, "Connect");
-        until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Open Screen").is_some()).await;
-        assert!(harness.get_label("Connected. Studio lets this computer look, edit, set variables, and run trusted scripts there.").rect.width() > 0.0);
-        harness.click(fabric_ui::Role::Button, "Open Screen");
+        until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Connect to Studio").is_some()).await;
+        harness.get(fabric_ui::Role::Table, "Your computers");
+        // Allowed, its switch is on and its Sync can be chosen
+        harness.click(fabric_ui::Role::Switch, "Allow Studio to connect to this computer");
+        until(&mut harness, |h| h.query(fabric_ui::Role::Switch, "Allow Studio to connect to this computer").is_some_and(|s| s.toggled == Some(true.into()))).await;
+        assert!(!harness.get(fabric_ui::Role::Button, "Sync variables with Studio").disabled);
+        assert!(harness.get(fabric_ui::Role::Button, "Sync variables with Laptop").disabled, "not allowed");
+        // Connected, Disconnect and its screen are in its own row
+        harness.click(fabric_ui::Role::Button, "Connect to Studio");
+        until(&mut harness, |h| h.query(fabric_ui::Role::Button, "Open Studio's screen").is_some()).await;
+        let (studio, disconnect) = (harness.get(fabric_ui::Role::Button, "Sync variables with Studio").rect, harness.get(fabric_ui::Role::Button, "Disconnect").rect);
+        assert!((disconnect.center().y - studio.center().y).abs() < 2.0, "on Studio's row: {studio:?} {disconnect:?}");
+        harness.click(fabric_ui::Role::Button, "Open Studio's screen");
         assert_eq!(remote.borrow_mut().open_screen.take().as_deref(), Some("d1"));
-        // While it waits for approval there, this computer's code shows to compare
+        // Not allowed there yet: said once, under the table, with Cancel in its row
         remote.borrow_mut().peers = Some(json!({ "code": "ABC-DEF", "computers": [{ "desktopId": "d1", "name": "Studio", "active": true, "state": "approval" }] }));
         harness.step();
         assert!(harness.query(fabric_ui::Role::Button, "Cancel").is_some());
-        assert!(harness.get_label("Approve it on Studio only when the code it shows is this computer's: ABC-DEF").rect.width() > 0.0);
-        // Forgetting it asks first (it went at once): Cancel keeps it
-        remote.borrow_mut().peers = Some(json!({ "code": "ABC-DEF", "computers": [{ "desktopId": "d1", "name": "Studio", "active": true, "state": "off" }] }));
+        let said = "Studio: Studio hasn't allowed this computer. Turn on Allow for this computer in Studio's Your Computers: it connects as soon as it does.";
+        assert!(harness.get_label(said).rect.width() > 0.0);
+        // Asking to connect here: said under the table too
+        remote.borrow_mut().peers = Some(json!({ "code": "ABC-DEF", "computers": [{ "desktopId": "d1", "name": "Studio", "active": true, "state": "off", "asking": true, "allowed": false }] }));
         harness.step();
-        harness.click(fabric_ui::Role::Button, "Forget");
-        harness.pass_time(1.0).steps(2);
-        assert!(harness.get_label("Forget Studio? This computer no longer remembers its key, and connecting to it again asks it to approve this one again.").rect.width() > 0.0);
-        assert_eq!(remote.borrow().confirm_forget.as_deref(), Some("d1"));
-        harness.click(fabric_ui::Role::Button, "Cancel");
-        harness.pass_time(1.0).steps(2);
-        assert!(remote.borrow().confirm_forget.is_none());
-        assert!(harness.query(fabric_ui::Role::Button, "Forget").is_some(), "still remembered");
+        assert!(harness.get_label("Studio is asking to connect to this computer. Turn on Allow for it to let it.").rect.width() > 0.0);
+        assert!(harness.query(fabric_ui::Role::Label, "Asking to connect").is_some());
     }
 
     #[test]

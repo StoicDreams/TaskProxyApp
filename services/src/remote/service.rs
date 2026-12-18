@@ -425,16 +425,29 @@ pub(crate) fn play_name(app: &AppCtx, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A browser named `name` asks to connect, as a played one would (see `shell_view::testing::play_browser_asking`).
+/// Shows Remote Connections on, without registering anywhere: for recordings and tests.
+#[cfg(feature = "test-support")]
+pub(crate) fn play_on(app: &AppCtx) -> Result<(), String> {
+    lock(&app.state::<Remote>().store)?.enabled = true;
+    changed(app, None);
+    Ok(())
+}
+
+/// A browser named `name` asks to connect for the first time, and is added, as a played one would be (see
+/// `shell_view::testing::play_browser_asking`).
 #[cfg(feature = "test-support")]
 pub(crate) fn play_browser_asking(app: &AppCtx, name: &str) -> Result<(), String> {
     let key = keys::SigningKey::generate()?.public_key();
     let remote = app.state::<Remote>();
-    let store = lock(&remote.store)?.clone();
     let offer = Offer { sdp: String::new(), key, name: name.to_string(), time: now_ms(), kind: browsers::Kind::Browser };
-    lock(&remote.waiting)?.decide(&store, &offer, now_ms());
+    lock(&remote.waiting)?.decide(&mut *lock(&remote.store)?, &offer, now_ms());
     changed(app, None);
     Ok(())
+}
+
+/// Tells the window and connected browsers the lists changed, with no notice.
+pub(crate) fn changed_now(app: &AppCtx) {
+    changed(app, None);
 }
 
 fn changed(app: &AppCtx, notice: Option<Notice>) {
@@ -685,7 +698,7 @@ pub(crate) struct Checked {
 
 /// Checks a request's offer and looks its browser up.
 pub(crate) fn check_request(
-    store: &browsers::Store,
+    store: &mut browsers::Store,
     waiting: &mut browsers::Waiting,
     offer: &str,
     desktop_id: &str,
@@ -756,14 +769,21 @@ async fn answer_request(app: &AppCtx, api: &MyFiApi, desktop_id: &str, request: 
 pub(crate) async fn answer_with(app: &AppCtx, desktop_id: &str, request: ConnectionRequest, answering: &dyn Answering) {
     let remote = app.state::<Remote>();
     let checked = {
-        let (Ok(store), Ok(mut waiting)) = (remote.store.lock(), remote.waiting.lock()) else {
+        let (Ok(mut store), Ok(mut waiting)) = (remote.store.lock(), remote.waiting.lock()) else {
             return;
         };
         if !store.enabled {
             return;
         }
-        check_request(&store, &mut waiting, &request.offer, desktop_id, now_ms())
+        check_request(&mut store, &mut waiting, &request.offer, desktop_id, now_ms())
     };
+    // A browser asking for the first time was added: kept, so it connects again without asking
+    if checked.decision == Decision::Added
+        && let Err(reason) = save(app).await
+    {
+        remote.record("", "A browser", "connect", Err(reason));
+        return;
+    }
     let Ok(key) = lock(&remote.store).and_then(|mut store| store.signing_key()) else {
         return;
     };
@@ -792,20 +812,16 @@ pub(crate) async fn answer_with(app: &AppCtx, desktop_id: &str, request: Connect
     let failed_check = checked.offer.is_none();
     let (level, offer) = match (checked.decision, checked.offer) {
         (Decision::Connect(level), Some(offer)) => (level, offer),
+        (Decision::Added, Some(offer)) => (Level::Commit, offer),
         (Decision::Approval { new }, offer) => {
             let _ = reply(Status::Approval, None).await;
             if new {
-                let what = if offer.is_some_and(|offer| offer.kind == browsers::Kind::Computer) {
-                    "Your computer "
-                } else {
-                    ""
-                };
+                let _ = offer;
                 changed(
                     app,
                     Some(Notice {
                         text: format!(
-                            "{}{} is asking to connect to this computer. Check its code in Tools, Account, under Remote Connections.",
-                            what, browser_name
+                            "Your computer {browser_name} is asking to connect to this computer. To let it, turn on Allow for it in Tools, Account, Remote Connections, under Your Computers."
                         ),
                         severity: "info",
                     }),
@@ -896,14 +912,25 @@ impl webrtc::Hooks for AppHooks {
                 remote.close(id);
                 remote.record(&self.caller.key, &self.caller.name, "disconnect", Ok(()));
             }
-            None => remote.record(
-                &self.caller.key,
-                &self.caller.name,
-                "connect",
-                Err(reason.into()),
-            ),
+            None => {
+                remote.record(&self.caller.key, &self.caller.name, "connect", Err(reason.into()));
+                // Said on this computer too, when one of the account's computers couldn't connect (2026-12-18: only
+                // the one connecting said so)
+                if self.other() == "the other computer" {
+                    changed(&self.app, Some(Notice { text: format!("{} couldn't connect to this computer. {reason}", self.caller.name), severity: "warning" }));
+                    return;
+                }
+            }
         }
         changed(&self.app, None);
+    }
+
+    fn other(&self) -> &'static str {
+        let computer = lock(&self.app.state::<Remote>().store)
+            .ok()
+            .and_then(|store| store.find(&self.caller.key).map(|known| known.kind == browsers::Kind::Computer))
+            .unwrap_or(false);
+        if computer { "the other computer" } else { "the browser" }
     }
 }
 
@@ -970,6 +997,10 @@ pub(crate) async fn remove_browser(
     };
     match &removed {
         Some(browser) => {
+            // A browser removed stays out for 10 minutes, as it would be added again the next time it asked
+            if browser.kind == browsers::Kind::Browser {
+                lock(&remote.waiting)?.block(key, &browser.name, now_ms());
+            }
             remote.disconnect_browser(key);
             // (Its screens' commands are refused from now on, so nothing is left for them to do)
             super::screens::close_browser(app, key);
@@ -1180,7 +1211,7 @@ mod tests {
     }
 
     /// A recording's MyFi: signed out, Remote Connections won't turn on; signed in, it turns on without registering
-    /// anywhere, and a played browser waits for approval with its code, which approving moves to the approved.
+    /// anywhere, and a played browser asking is added at once, with everything.
     #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn a_played_myfi_turns_remote_connections_on_and_a_played_browser_asks_to_connect() {
@@ -1197,13 +1228,9 @@ mod tests {
         assert!(on.enabled);
         assert_eq!(on.name, "Sam's Workstation");
         play_browser_asking(&app, "Chrome on Pixel 8").unwrap();
-        let waiting = status(&app).unwrap().waiting;
-        assert_eq!(waiting.len(), 1);
-        assert_eq!(waiting[0].name, "Chrome on Pixel 8");
-        approve_browser(&app, &waiting[0].key, None).await.unwrap();
         let after = status(&app).unwrap();
         assert!(after.waiting.is_empty());
-        assert_eq!(after.approved.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Chrome on Pixel 8"]);
+        assert_eq!(after.approved.iter().map(|b| (b.name.as_str(), b.level)).collect::<Vec<_>>(), [("Chrome on Pixel 8", Level::Commit)]);
     }
     use crate::remote::keys::{SigningKey, fixed};
     use crate::remote::signal::tests::{DESK, signed_offer};
@@ -1341,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_refused_kept_for_approval_or_connected() {
+    fn a_request_is_refused_added_kept_for_allowing_or_connected() {
         let mut store = browsers::Store::default();
         let mut waiting = browsers::Waiting::default();
         let browser = SigningKey::generate().unwrap();
@@ -1349,38 +1376,41 @@ mod tests {
         let offer = signed_offer(&browser, DESK, "Firefox", now, "v=0\r\n").to_string();
 
         // An offer that fails a check is refused, and its browser is not kept.
-        let bad = check_request(&store, &mut waiting, "{}", DESK, now);
+        let bad = check_request(&mut store, &mut waiting, "{}", DESK, now);
         assert_eq!(bad.decision, Decision::Refused);
         assert_eq!(bad.refusal, Some("The offer is missing something."));
         assert_eq!(bad.offer_sdp_hash, "");
-        let elsewhere = check_request(&store, &mut waiting, &offer, "another-computer", now);
+        let elsewhere = check_request(&mut store, &mut waiting, &offer, "another-computer", now);
         assert_eq!(elsewhere.decision, Decision::Refused);
         assert_eq!(elsewhere.offer_sdp_hash, keys::sha256_hex("v=0\r\n"));
-        let stale = check_request(&store, &mut waiting, &offer, DESK, now + 121_000);
+        let stale = check_request(&mut store, &mut waiting, &offer, DESK, now + 121_000);
         assert_eq!(stale.decision, Decision::Refused);
         assert!(waiting.list(now).is_empty());
 
-        // A browser this computer hasn't seen is kept for approval.
-        let first = check_request(&store, &mut waiting, &offer, DESK, now);
-        assert_eq!(first.decision, Decision::Approval { new: true });
+        // A browser this computer hasn't seen is added, with everything, and connects from then on.
+        let first = check_request(&mut store, &mut waiting, &offer, DESK, now);
+        assert_eq!(first.decision, Decision::Added);
         assert!(first.refusal.is_none());
-        assert_eq!(waiting.list(now).len(), 1);
-
-        // Approved, its next offer connects.
-        store.approve(&browser.public_key(), "Firefox", now);
-        let next = check_request(&store, &mut waiting, &offer, DESK, now + 3000);
-        assert_eq!(next.decision, Decision::Connect(Level::View));
+        assert!(waiting.list(now).is_empty());
+        let next = check_request(&mut store, &mut waiting, &offer, DESK, now + 3000);
+        assert_eq!(next.decision, Decision::Connect(Level::Commit));
         assert_eq!(next.offer.unwrap().key, browser.public_key());
 
-        // Removed, it waits again. Refused, it is refused.
-        store.remove(&browser.public_key());
-        waiting.clear();
+        // A computer not allowed is kept, so its row says it's asking. Refused, it is refused.
+        let computer = SigningKey::generate().unwrap();
+        let computer_offer = crate::remote::signal::make_offer(&computer, DESK, "Studio", now, "v=0\r\n").unwrap();
         assert_eq!(
-            check_request(&store, &mut waiting, &offer, DESK, now).decision,
+            check_request(&mut store, &mut waiting, &computer_offer, DESK, now).decision,
             Decision::Approval { new: true }
         );
-        waiting.refuse(&browser.public_key(), now);
-        let refused = check_request(&store, &mut waiting, &offer, DESK, now);
+        assert_eq!(waiting.list(now).len(), 1);
+        waiting.refuse(&computer.public_key(), now);
+        let refused = check_request(&mut store, &mut waiting, &computer_offer, DESK, now);
+        assert_eq!(refused.decision, Decision::Refused);
+        assert!(refused.refusal.is_some());
+        store.remove(&browser.public_key());
+        waiting.block(&browser.public_key(), "Firefox", now);
+        let refused = check_request(&mut store, &mut waiting, &offer, DESK, now);
         assert_eq!(refused.decision, Decision::Refused);
         assert!(refused.refusal.is_some());
     }

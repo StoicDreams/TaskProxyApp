@@ -1,9 +1,10 @@
-//! The browsers that may connect to this computer, and the ones waiting to be approved.
+//! The browsers and computers that may connect to this computer, and the computers asking to.
 //!
-//! A browser is known by its public key. The approved list is kept only on this computer, in
-//! `remote-connections.enc` with this computer's own signing key, and never sent to api.myfi.ws. A browser that
-//! isn't on it is kept as a waiting request for 10 minutes, at most 10 at a time, until someone approves it here or
-//! from a browser that is already connected, after checking its code matches the one on the new browser's screen.
+//! Each is known by its public key. The list is kept only on this computer, in `remote-connections.enc` with this
+//! computer's own signing key, and never sent to api.myfi.ws. A browser signed in to the account (api.myfi.ws passes
+//! on only requests from the account's own browsers) is added the first time it asks, and may do everything. Another
+//! of the account's computers connects only once it is allowed here (`peers::peer_allow`); until then its request is
+//! kept for 10 minutes, at most 10 at a time, so its row says it's asking.
 
 use super::keys::{self, SigningKey};
 use super::signal::Offer;
@@ -215,7 +216,9 @@ pub(crate) struct Waiting {
 pub(crate) enum Decision {
     /// The browser is approved: connect it, at its level.
     Connect(Level),
-    /// The browser's request is kept for someone to approve. `new` when it wasn't already waiting.
+    /// A browser asking for the first time, added to the list: connect it with everything, and save the list.
+    Added,
+    /// A computer not allowed here: its request is kept so its row says it's asking. `new` when it wasn't already.
     Approval { new: bool },
     /// The browser was refused in the last 10 minutes, or too many are waiting already.
     Refused,
@@ -235,15 +238,20 @@ impl Waiting {
         self.requests.clone()
     }
 
-    /// Decides what to answer an offer: connect an approved browser, refuse one refused lately, and keep any other
-    /// as a waiting request.
-    pub(crate) fn decide(&mut self, store: &Store, offer: &Offer, now: u64) -> Decision {
+    /// Decides what to answer an offer: connect one on the list, refuse one refused lately, add a browser, and keep
+    /// a computer not allowed as a waiting request.
+    pub(crate) fn decide(&mut self, store: &mut Store, offer: &Offer, now: u64) -> Decision {
         self.prune(now);
         if let Some(browser) = store.find(&offer.key) {
             return Decision::Connect(browser.level);
         }
         if self.refused.iter().any(|browser| browser.key == offer.key) {
             return Decision::Refused;
+        }
+        if offer.kind == Kind::Browser {
+            store.approve_kind(&offer.key, &offer.name, Kind::Browser, now);
+            let _ = store.set_level(&offer.key, Level::Commit);
+            return Decision::Added;
         }
         if let Some(request) = self
             .requests
@@ -293,6 +301,17 @@ impl Waiting {
             self.refused.remove(0);
         }
         true
+    }
+
+    /// Refuses `key` for the next 10 minutes, waiting or not: a browser removed, which would otherwise be added again
+    /// the next time it asks.
+    pub(crate) fn block(&mut self, key: &str, name: &str, now: u64) {
+        let _ = self.take(key, now);
+        self.refused.retain(|browser| browser.key != key);
+        self.refused.push(Refused { key: key.into(), name: name.into(), refused: now });
+        if self.refused.len() > MAX_REFUSED {
+            self.refused.remove(0);
+        }
     }
 
     /// The browsers refused in the last 10 minutes, oldest first.
@@ -371,7 +390,7 @@ pub(crate) mod tests {
             key: key.into(),
             name: name.into(),
             time: 0,
-            kind: Kind::Browser,
+            kind: Kind::Computer,
         }
     }
 
@@ -380,16 +399,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_unknown_browser_waits_and_an_approved_one_connects() {
+    fn an_unknown_computer_waits_and_an_approved_one_connects() {
         let mut store = Store::default();
         let mut waiting = Waiting::default();
         let offer = offer_from(fixed::PUBLIC_KEY, "Firefox on Android");
         assert_eq!(
-            waiting.decide(&store, &offer, 1000),
+            waiting.decide(&mut store, &offer, 1000),
             Decision::Approval { new: true }
         );
         assert_eq!(
-            waiting.decide(&store, &offer, 4000),
+            waiting.decide(&mut store, &offer, 4000),
             Decision::Approval { new: false },
             "asking again every few seconds keeps one request"
         );
@@ -404,7 +423,7 @@ pub(crate) mod tests {
         store.approve(&request.key, &request.name, 5000);
         assert!(waiting.list(5000).is_empty());
         assert_eq!(
-            waiting.decide(&store, &offer, 6000),
+            waiting.decide(&mut store, &offer, 6000),
             Decision::Connect(Level::View),
             "a newly approved browser may look, until its level is raised"
         );
@@ -420,18 +439,38 @@ pub(crate) mod tests {
         );
     }
 
+    /// A browser signed in to the account is added the first time it asks, with everything, and connects from then
+    /// on; one removed (refused) stays out for 10 minutes (2026-12-18: browsers were approved by hand).
+    #[test]
+    fn a_new_browser_is_added_with_everything_and_connects() {
+        let mut store = Store::default();
+        let mut waiting = Waiting::default();
+        let offer = Offer { kind: Kind::Browser, ..offer_from(fixed::PUBLIC_KEY, "Firefox on Android") };
+        assert_eq!(waiting.decide(&mut store, &offer, 1000), Decision::Added);
+        assert!(waiting.list(1000).is_empty(), "nothing waits");
+        assert_eq!(
+            store.find(fixed::PUBLIC_KEY),
+            Some(&Approved { key: fixed::PUBLIC_KEY.into(), name: "Firefox on Android".into(), added: 1000, level: Level::Commit, kind: Kind::Browser })
+        );
+        assert_eq!(waiting.decide(&mut store, &offer, 2000), Decision::Connect(Level::Commit));
+        store.remove(fixed::PUBLIC_KEY);
+        waiting.block(fixed::PUBLIC_KEY, "Firefox on Android", 3000);
+        assert_eq!(waiting.decide(&mut store, &offer, 4000), Decision::Refused);
+        assert_eq!(waiting.decide(&mut store, &offer, 3000 + WAITING_MS), Decision::Added);
+    }
+
     #[test]
     fn a_request_is_kept_for_10_minutes_after_the_browser_last_asked() {
-        let store = Store::default();
+        let mut store = Store::default();
         let mut waiting = Waiting::default();
         let offer = offer_from(fixed::PUBLIC_KEY, "Firefox");
-        waiting.decide(&store, &offer, 0);
+        waiting.decide(&mut store, &offer, 0);
         assert_eq!(waiting.list(WAITING_MS - 1).len(), 1);
         assert!(waiting.list(WAITING_MS).is_empty());
         assert!(waiting.take(fixed::PUBLIC_KEY, WAITING_MS).is_none());
         // A browser still asking keeps its request, with the time it first asked.
-        waiting.decide(&store, &offer, 0);
-        waiting.decide(&store, &offer, WAITING_MS - 1);
+        waiting.decide(&mut store, &offer, 0);
+        waiting.decide(&mut store, &offer, WAITING_MS - 1);
         let listed = waiting.list(WAITING_MS + 5);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].asked, 0);
@@ -439,21 +478,21 @@ pub(crate) mod tests {
 
     #[test]
     fn at_most_10_browsers_wait_at_a_time() {
-        let store = Store::default();
+        let mut store = Store::default();
         let mut waiting = Waiting::default();
         for n in 0..MAX_WAITING {
             let offer = offer_from(&new_key(), &format!("Browser {}", n));
             assert_eq!(
-                waiting.decide(&store, &offer, n as u64),
+                waiting.decide(&mut store, &offer, n as u64),
                 Decision::Approval { new: true }
             );
         }
         let extra = offer_from(&new_key(), "One too many");
-        assert_eq!(waiting.decide(&store, &extra, 100), Decision::Refused);
+        assert_eq!(waiting.decide(&mut store, &extra, 100), Decision::Refused);
         assert_eq!(waiting.list(100).len(), MAX_WAITING);
         // Once the oldest has gone, there is room again.
         assert_eq!(
-            waiting.decide(&store, &extra, WAITING_MS),
+            waiting.decide(&mut store, &extra, WAITING_MS),
             Decision::Approval { new: true }
         );
         assert_eq!(waiting.list(WAITING_MS).len(), MAX_WAITING);
@@ -461,17 +500,17 @@ pub(crate) mod tests {
 
     #[test]
     fn a_refused_browser_is_refused_for_10_minutes() {
-        let store = Store::default();
+        let mut store = Store::default();
         let mut waiting = Waiting::default();
         let offer = offer_from(fixed::PUBLIC_KEY, "Firefox");
-        waiting.decide(&store, &offer, 0);
+        waiting.decide(&mut store, &offer, 0);
         assert!(waiting.refuse(fixed::PUBLIC_KEY, 1000));
         assert!(
             !waiting.refuse(fixed::PUBLIC_KEY, 1000),
             "it is no longer waiting"
         );
         assert!(waiting.list(1000).is_empty());
-        assert_eq!(waiting.decide(&store, &offer, 2000), Decision::Refused);
+        assert_eq!(waiting.decide(&mut store, &offer, 2000), Decision::Refused);
         assert_eq!(
             waiting.refused(2000),
             vec![Refused {
@@ -484,13 +523,13 @@ pub(crate) mod tests {
         assert!(waiting.allow(fixed::PUBLIC_KEY));
         assert!(!waiting.allow(fixed::PUBLIC_KEY));
         assert_eq!(
-            waiting.decide(&store, &offer, 2500),
+            waiting.decide(&mut store, &offer, 2500),
             Decision::Approval { new: true }
         );
         assert!(waiting.refuse(fixed::PUBLIC_KEY, 1000));
         assert!(waiting.refused(1000 + WAITING_MS).is_empty());
         assert_eq!(
-            waiting.decide(&store, &offer, 1000 + WAITING_MS),
+            waiting.decide(&mut store, &offer, 1000 + WAITING_MS),
             Decision::Approval { new: true }
         );
     }
@@ -530,13 +569,13 @@ pub(crate) mod tests {
         let mut waiting = Waiting::default();
         let other = new_key();
         store.approve(fixed::PUBLIC_KEY, "Firefox", 5);
-        waiting.decide(&store, &offer_from(&other, "Safari"), 7);
+        waiting.decide(&mut store, &offer_from(&other, "Safari"), 7);
         let lists = lists(&store, &waiting.list(8), Some(fixed::PUBLIC_KEY));
         assert_eq!(
             lists,
             serde_json::json!({
                 "approved": [{ "key": fixed::PUBLIC_KEY, "name": "Firefox", "code": fixed::CODE, "added": 5, "level": "view", "kind": "browser", "current": true }],
-                "waiting": [{ "key": other, "name": "Safari", "code": keys::browser_code(&other).unwrap(), "asked": 7, "kind": "browser" }],
+                "waiting": [{ "key": other, "name": "Safari", "code": keys::browser_code(&other).unwrap(), "asked": 7, "kind": "computer" }],
             })
         );
         assert_eq!(
@@ -550,7 +589,7 @@ pub(crate) mod tests {
         let mut store = Store::default();
         let mut waiting = Waiting::default();
         let offer = Offer { kind: Kind::Computer, ..offer_from(fixed::PUBLIC_KEY, "Studio PC") };
-        assert_eq!(waiting.decide(&store, &offer, 1), Decision::Approval { new: true });
+        assert_eq!(waiting.decide(&mut store, &offer, 1), Decision::Approval { new: true });
         let request = waiting.take(fixed::PUBLIC_KEY, 2).unwrap();
         assert_eq!(request.kind, Kind::Computer);
         store.approve_kind(&request.key, &request.name, request.kind, 2);

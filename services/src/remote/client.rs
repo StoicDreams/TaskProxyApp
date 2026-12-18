@@ -57,6 +57,9 @@ pub(crate) struct Offerer {
     ping: u64,
     /// Pings, and gives up on a connection gone silent, as a long-lived connection should (not a test's).
     keep_alive: bool,
+    /// How far it got, for what to say when the channel doesn't open: packets from the other side, and whether
+    /// they agreed on a route.
+    reached: webrtc::Reached,
 }
 
 impl Drop for Offerer {
@@ -100,6 +103,7 @@ impl Offerer {
             pinged: Instant::now(),
             ping: 0,
             keep_alive: false,
+            reached: webrtc::Reached::default(),
         };
         Ok((offerer, offer.to_sdp_string()))
     }
@@ -146,6 +150,7 @@ impl Offerer {
                     Output::Timeout(at) => break at,
                     Output::Transmit(transmit) => webrtc::transmit(&self.sockets, &transmit).await,
                     Output::Event(Event::ChannelOpen(id, _)) if self.data.is_none() => {
+                        self.reached.channel = true;
                         self.data = Some(id);
                         self.heard = Instant::now();
                         self.pinged = Instant::now();
@@ -176,6 +181,9 @@ impl Offerer {
                     Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected)) => {
                         return Err(String::from("The other computer's network went away."));
                     }
+                    Output::Event(Event::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed)) => {
+                        self.reached.route = true;
+                    }
                     Output::Event(_) => {}
                 }
             };
@@ -204,6 +212,7 @@ impl Offerer {
                     let Some((bytes, from, local)) = packet else {
                         return Err(String::from("The network sockets closed."));
                     };
+                    self.reached.packets += 1;
                     if let Ok(receive) = Receive::new(Protocol::Udp, from, local, &bytes) {
                         self.rtc
                             .handle_input(Input::Receive(Instant::now(), receive))
@@ -249,9 +258,7 @@ impl Offerer {
             .await?;
         match answer {
             Some(answer) if done => answer,
-            _ => Err(String::from(
-                "The other computer didn't reach this one. The two networks may not allow a direct connection.",
-            )),
+            _ => Err(webrtc::not_opened(self.reached, "the other computer")),
         }
     }
 }
