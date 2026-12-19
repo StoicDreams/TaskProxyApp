@@ -17,7 +17,7 @@ subtitle: ""
 
 <!-- tab: Query Blocks -->
 
-- **On a page**: a `taskproxy-query` code block, with its title after a colon: ```` ```taskproxy-query:Recent orders ````. Its first lines may say `@connection Orders` (needed when the project has more than one), `@rows 500` (1000 by default) and `@timeout 60` (30 seconds by default); the SQL follows.
+- **On a page**: a `taskproxy-query` code block, with its title after a colon: ```` ```taskproxy-query:Recent orders ````. Its first lines may say `@connection Orders` (needed when the project has more than one), `@rows 500` (1000 by default) and `@timeout 60` (30 seconds by default); the SQL follows. A plain `sql` block runs the same way once the project has a connection: on the only one, or, when there are several and it names none, on the one chosen when it first runs, remembered for that block on this computer (its database button chooses another).
 - **Values**: write `{CUSTOMER}`, without quotes, for a page variable or one of the project's or global values. It's sent to the database as a parameter, never pasted into the SQL, so a value can't change the query.
 - **Above the block**: the connection and the active environment it runs in, and **Changes data** when it does. Its bar has **Run Query**, **Tables**, **Write with AI** and **Copy**.
 - **Run Query** shows the results under the block, with the connection, environment and how long it took: a choice of result when there are several, a table that sorts by any column, a hundred rows at a time (**Previous rows**, **Next rows**), **Copy as CSV** and **Export CSV**. When rows were left out, it says so: raise `@rows` to keep more.

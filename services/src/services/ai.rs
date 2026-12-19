@@ -47,7 +47,7 @@ pub(crate) const TASK_PROXY_CONTEXT: &str = r#"You are helping a developer insid
 
 Task Proxy's parts:
 - The project: a folder on the developer's computer. Its files that Task Proxy owns are in the project's .taskproxy folder, committed with the project: .taskproxy/pages/*.md (the pages), .taskproxy/Navigation.json (the pages' menu, a tree of folders and pages), .taskproxy/Variables.json (the names of variables; their values are kept by Task Proxy, never in the project), .taskproxy/scripts/*.ps1 (scripts saved for Task Proxy to run; any .ps1 file in the project can be run from Files), and .taskproxy/Project.json (the project's settings).
-- Pages: a page starts with <webui-data data-page-title="Title" data-page-subtitle="One line"></webui-data>. Its content is markdown. Each part is wrapped in <webui-page-segment> and </webui-page-segment> tags, with a heading such as ### Install Rust above it.
+- Pages: a page starts with YAML front matter holding its title and subtitle (a --- line, title: "Title", subtitle: "One line", and a --- line). Its content is markdown, in parts called segments, each separated from the next by a <!-- segment --> line. A heading such as # Install Rust is a segment of its own, above the segments it introduces. Pages with <webui-data> and <webui-page-segment> tags are in Task Proxy's older format, which it still reads and rewrites in this one when they are saved; don't write it.
 - Run blocks: a fenced code block marked pwsh, powershell, or ps1 in a page gets a Run button. It runs as a PowerShell 7 script in the project's folder, in Terminals, where the developer watches the output and answers its prompts. A block marked proxsh is written in Proxy Terminal's own language (let name = 'value', $name, echo) and always runs with Proxy Terminal, built into Task Proxy (blocks marked proxy or prox, its old names, are plain code and never run). Before it runs, a line such as $name = 'default' (let name = 'default' in a proxsh block) is given the value of the variable called name, from the page, the project, or the global variables. So steps belong in runnable blocks, not in text asking someone to copy a command into a terminal.
 - Each block runs as its own script. Anything one block changes, such as $env:PATH or a variable, is gone in the next, so a block that needs a tool another block installed must add that tool's folder to $env:PATH itself and check for the tool with Get-Command first. Start each block with $ErrorActionPreference = 'Stop', check $LASTEXITCODE after native commands, and use $IsMacOS, $IsWindows, and $IsLinux for platform differences.
 - Scripts on a commit: the Git Controller can run a script before every commit, such as a Publish script, and stop the commit if it fails. The project's own tools, such as cargo or npm, must be installed on the developer's computer for those scripts to run.
@@ -78,7 +78,7 @@ pub(crate) const INTEGRATIONS: [(&str, &str); 11] = [
     (
         "pages",
         "You write a project's documentation pages in markdown, as described above. Write the part of the page the \
-         user asks for, matching the rest of the page: keep its headings, its <webui-page-segment> tags, and the style \
+         user asks for, matching the rest of the page: keep its headings, its <!-- segment --> lines, and the style \
          of its Run blocks. Give steps as runnable pwsh blocks, one per step, with a sentence above each saying what it \
          does. Name only the tools, files, and commands the project summary or the page shows or that the step installs, \
          and check for a tool before using it. Reply with only the markdown for that part.",
@@ -3078,6 +3078,20 @@ pub(crate) async fn ai_review(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ai_is_told_the_page_format_pages_are_written_in() {
+        // A page saved in that format, read back, so the instructions can't fall behind it again.
+        let page = crate::services::page_format::Page { title: String::from("Title"), subtitle: String::from("One line"), fields: vec![], segments: vec![String::from("# Install Rust"), String::from("Run it.")] };
+        let written = crate::services::page_format::write(&page);
+        assert!(written.starts_with("---\ntitle: \"Title\"\nsubtitle: \"One line\"\n---"), "{}", written);
+        assert!(written.contains(crate::services::page_format::SEPARATOR));
+        for told in [super::TASK_PROXY_CONTEXT, super::built_in("pages").unwrap()] {
+            assert!(told.contains(crate::services::page_format::SEPARATOR), "{}", told);
+            assert!(!told.contains("wrapped in <webui-page-segment>") && !told.contains("its <webui-page-segment> tags"), "{}", told);
+        }
+        assert!(super::TASK_PROXY_CONTEXT.contains("title: \"Title\", subtitle: \"One line\""));
+    }
+
     #[test]
     fn the_open_project_is_described_by_its_kind_and_top_level_names_only() {
         let folder = tempfile::tempdir().unwrap();

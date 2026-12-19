@@ -534,6 +534,58 @@ impl Drop for PluginPage {
     }
 }
 
+/// A plugin's markdown, in the order drawn: its text, and each picture (its alt text and its key in the node's images).
+#[derive(Debug, PartialEq)]
+enum Piece {
+    Text(String),
+    Image(String, String),
+}
+
+/// Splits markdown at the lines with pictures, each drawn in its line's place. What's left of a picture's line is kept
+/// unless it's only a list item's number or bullet, and text after a picture loses its indent: a list item 4 or more
+/// spaces in, cut off from its list, would read as code (2026-12-18: a Jira description's nested `1. ![shot](media-0)`
+/// left `1.` drawn as a code block under each picture).
+fn image_pieces(text: &str) -> Vec<Piece> {
+    static IMAGE_LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").expect("pattern"));
+    static MARKER_ONLY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*(?:[-*+]|\d+[.)])?\s*$").expect("pattern"));
+    let mut pieces = Vec::new();
+    let mut chunk: Vec<&str> = Vec::new();
+    let mut rests: Vec<String> = Vec::new();
+    let mut after_image = false;
+    let flush = |chunk: &mut Vec<&str>, rests: &mut Vec<String>, after_image: bool, pieces: &mut Vec<Piece>| {
+        let mut lines: Vec<String> = std::mem::take(rests);
+        lines.extend(chunk.drain(..).map(String::from));
+        if lines.iter().all(|l| l.trim().is_empty()) {
+            return;
+        }
+        if after_image {
+            let indent = lines.iter().find(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).unwrap_or(0);
+            for line in &mut lines {
+                let strip = (line.len() - line.trim_start().len()).min(indent);
+                line.drain(..strip);
+            }
+        }
+        pieces.push(Piece::Text(lines.join("\n") + "\n"));
+    };
+    for line in text.lines() {
+        if IMAGE_LINE.is_match(line) {
+            flush(&mut chunk, &mut rests, after_image, &mut pieces);
+            for found in IMAGE_LINE.captures_iter(line) {
+                pieces.push(Piece::Image(found[1].to_string(), found[2].to_string()));
+            }
+            after_image = true;
+            let rest = IMAGE_LINE.replace_all(line, "");
+            if !MARKER_ONLY.is_match(&rest) {
+                rests.push(rest.trim_start().to_string());
+            }
+        } else {
+            chunk.push(line);
+        }
+    }
+    flush(&mut chunk, &mut rests, after_image, &mut pieces);
+    pieces
+}
+
 impl PluginPage {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PluginPage {
         PluginPage {
@@ -1758,36 +1810,18 @@ impl PluginPage {
             }
         }
         // Images come only from the node's own data URIs, each drawn where its line is
-        static IMAGE_LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").expect("pattern"));
-        let image_line = &*IMAGE_LINE;
         // (Borrowed: copied, every frame copied each picture's data)
         let empty = Map::new();
         let images = node["images"].as_object().unwrap_or(&empty);
-        let mut chunk = String::new();
-        for line in text.lines() {
-            if image_line.is_match(line) {
-                let rest = image_line.replace_all(line, "");
-                if !chunk.trim().is_empty() {
-                    self.follow_links(ui, &chunk, path);
-                }
-                chunk.clear();
-                for found in image_line.captures_iter(line) {
-                    let alt = found[1].to_string();
-                    if let Some(uri) = images.get(&found[2]).and_then(Value::as_str) {
+        for piece in image_pieces(&text) {
+            match piece {
+                Piece::Text(chunk) => self.follow_links(ui, &chunk, path),
+                Piece::Image(alt, key) => {
+                    if let Some(uri) = images.get(&key).and_then(Value::as_str) {
                         self.image_ui(ui, uri, &alt);
                     }
                 }
-                if !rest.trim().is_empty() {
-                    chunk.push_str(&rest);
-                    chunk.push('\n');
-                }
-            } else {
-                chunk.push_str(line);
-                chunk.push('\n');
             }
-        }
-        if !chunk.trim().is_empty() {
-            self.follow_links(ui, &chunk, path);
         }
         self.note_ui(ui, path);
     }
@@ -2450,6 +2484,26 @@ mod tests {
         assert_eq!(page.borrow().unused_textures.len(), 1);
         harness.step();
         assert!(page.borrow().unused_textures.is_empty(), "its texture freed");
+    }
+
+    /// A picture in a nested list item leaves no list number behind to read as code, and the text after it keeps its
+    /// list without its indent (2026-12-18: each Jira screenshot had a `1.` code block under it).
+    #[test]
+    fn pictures_in_a_nested_list_leave_no_code_blocks() {
+        let text = "1. Screenshots:\n   1. From search\n      1. ![one](media-0)\n   2. From my team\n      1. ![two](media-1)\n      2. ![three](media-2) after\n";
+        let pieces = image_pieces(text);
+        let image = |alt: &str, key: &str| Piece::Image(alt.to_string(), key.to_string());
+        assert_eq!(
+            pieces,
+            vec![
+                Piece::Text(String::from("1. Screenshots:\n   1. From search\n")),
+                image("one", "media-0"),
+                Piece::Text(String::from("2. From my team\n")),
+                image("two", "media-1"),
+                image("three", "media-2"),
+                Piece::Text(String::from("2.  after\n")),
+            ]
+        );
     }
 
     /// A link in a plugin's markdown that can't be opened says why below its text (2026-12-09: the failure was dropped,

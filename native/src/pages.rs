@@ -2725,7 +2725,12 @@ impl Pages {
         }
         // A database query, run on one of the project's connections
         if language == "taskproxy-query" {
-            self.query_ui(ui, code, before, index);
+            self.query_ui(ui, code, before, index, false);
+            return;
+        }
+        // A plain SQL block, run as a query once the project has a database connection
+        if language.eq_ignore_ascii_case("sql") && self.sql_runs() {
+            self.query_ui(ui, code, before, index, true);
             return;
         }
         // Who to tell, how, and the message drafted (a runbook's step, say)
@@ -4505,6 +4510,61 @@ mod tests {
         assert_eq!(cells.first().map(String::as_str), Some("3"), "{cells:?}");
         harness.click(Role::Button, "Tables for Sam's orders").steps(2);
         step_until(&mut harness, &pages, "tables", |h, _| h.tree().dump().contains("orders")  && h.query(Role::Button, "orders").is_some()).await;
+    }
+
+    /// A plain `sql` block runs as a query block does: on the project's only connection, or on the one chosen in a
+    /// dialog when it has several, kept for the block across restarts; in a project with none it's only code (2026-12-18: `sql`
+    /// blocks never ran).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sql_block_runs_on_the_only_database_or_asks_which() {
+        let segment = "```sql:Sam's orders\nSELECT id, customer FROM orders WHERE customer = 'sam'\n```";
+        // One connection: runs on it
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "runnable", |h, _| h.query(Role::Button, "Run query: Sam's orders").is_some()).await;
+        harness.click(Role::Button, "Run query: Sam's orders").steps(2);
+        step_until(&mut harness, &pages, "ran", |h, _| h.query(Role::ColumnHeader, "customer").is_some()).await;
+        assert!(!harness.tree().dump().contains("Choose a Database"), "{}", harness.tree().dump());
+        // Several: asks which, runs on the one chosen, and runs on it again without asking
+        let dir = tempfile::tempdir().unwrap();
+        let (app, root) = query_project(dir.path(), false).await;
+        rusqlite::Connection::open(root.join("old.db")).unwrap().execute_batch("CREATE TABLE orders (id INTEGER, customer TEXT); INSERT INTO orders VALUES (9, 'sam');").unwrap();
+        let both = json!({ "connections": [
+            { "id": "shop", "name": "Shop", "kind": "sqlite", "environments": { "*": { "file": "shop.db" } } },
+            { "id": "archive", "name": "Archive", "kind": "sqlite", "environments": { "*": { "file": "old.db" } } },
+        ] });
+        std::fs::write(root.join(".taskproxy/databases.json"), both.to_string()).unwrap();
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "runnable", |h, _| h.query(Role::Button, "Run query: Sam's orders").is_some()).await;
+        harness.click(Role::Button, "Run query: Sam's orders").steps(2);
+        step_until(&mut harness, &pages, "asked which", |h, _| h.query(Role::Button, "Archive").is_some()).await;
+        assert!(harness.query(Role::ColumnHeader, "customer").is_none(), "not run before one is chosen");
+        harness.click(Role::Button, "Archive").steps(2);
+        step_until(&mut harness, &pages, "ran on Archive", |h, _| h.query(Role::Cell, "9").is_some()).await;
+        assert!(harness.query(Role::Button, "Database for Sam's orders: Archive").is_some(), "{}", harness.tree().dump());
+        harness.click(Role::Button, "Run query: Sam's orders").steps(2);
+        harness.pass_time(0.5).steps(2);
+        assert!(harness.query(Role::Button, "Shop").is_none(), "not asked again");
+        // Kept with the project: a page drawn again (as after a restart) runs on it without asking
+        let kept = |app: &AppCtx| taskproxy::shell_view::project_value(app, super::queries::SQL_DATABASES).map(|(_, v)| v.to_string()).unwrap_or_default();
+        step_until(&mut harness, &pages, "kept", |_, p| kept(&p.app).contains("Archive")).await;
+        let app = pages.borrow().app.clone();
+        drop((pages, harness));
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "runnable again", |h, _| h.query(Role::Button, "Database for Sam's orders: Archive").is_some()).await;
+        harness.click(Role::Button, "Run query: Sam's orders").steps(2);
+        step_until(&mut harness, &pages, "ran on Archive again", |h, _| h.query(Role::Cell, "9").is_some()).await;
+        assert!(harness.query(Role::Button, "Shop").is_none(), "not asked after the restart");
+        // None: only code
+        let dir = tempfile::tempdir().unwrap();
+        let (app, root) = query_project(dir.path(), false).await;
+        std::fs::write(root.join(".taskproxy/databases.json"), json!({ "connections": [] }).to_string()).unwrap();
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "connections read", |_, p| p.queries.connections_read()).await;
+        harness.steps(2);
+        assert!(harness.query(Role::Button, "Copy").is_some() || harness.tree().dump().contains("SELECT"), "shown as code: {}", harness.tree().dump());
+        assert!(harness.query(Role::Button, "Run query: Sam's orders").is_none(), "{}", harness.tree().dump());
     }
 
     /// A query that changes data asks first, and in a protected environment runs only once the environment's name is

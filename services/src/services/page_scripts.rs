@@ -690,11 +690,19 @@ pub(crate) fn page_has_request_block(root: &Path, request: &str) -> bool {
     page_has_fenced(root, request, &BLOCK)
 }
 
-/// Whether `query` is one of the query blocks (`taskproxy-query`) on a page saved in the project. A remote browser
-/// may only run those.
+/// Whether `query` is one of the query blocks (`taskproxy-query`) on a page saved in the project, or one of its `sql`
+/// blocks, which run as query blocks do: sent as written, or with the `@connection` chosen for it on a line before
+/// it. A remote browser may only run those.
 pub(crate) fn page_has_query_block(root: &Path, query: &str) -> bool {
     static BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| fenced("taskproxy-query"));
-    page_has_fenced(root, query, &BLOCK)
+    static SQL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| fenced("sql"));
+    if page_has_fenced(root, query, &BLOCK) || page_has_fenced(root, query, &SQL) {
+        return true;
+    }
+    let text = query.replace("\r\n", "\n");
+    text.split_once('\n')
+        .filter(|(first, _)| first.trim().strip_prefix('@').and_then(|s| s.split_whitespace().next()).is_some_and(|s| s.eq_ignore_ascii_case("connection")))
+        .is_some_and(|(_, rest)| page_has_fenced(root, rest, &SQL))
 }
 
 /// A fenced block in one of `languages` (a regex's alternatives), its text the first capture.
@@ -1055,6 +1063,25 @@ mod tests {
         assert!(page_has_request_block(dir.path(), "GET https://example.com\n"));
         assert!(!page_has_request_block(dir.path(), "Write-Host 'hi'\n"));
         assert!(!page_has_block(dir.path(), "GET https://example.com\n", ScriptLanguage::PowerShell));
+    }
+
+    /// A page's `sql` blocks run as query blocks do, so a remote screen may run one as written or with the connection
+    /// chosen for it, and nothing else (2026-12-18: only `taskproxy-query` blocks ran).
+    #[test]
+    fn a_pages_sql_block_may_run_as_a_query_with_its_connection_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join(".taskproxy").join("pages");
+        fs::create_dir_all(&pages).unwrap();
+        fs::write(pages.join("a.md"), "```sql:Orders\nSELECT id FROM orders\n```\n```taskproxy-query\nSELECT 1\n```\n").unwrap();
+        assert!(page_has_query_block(dir.path(), "SELECT 1"));
+        assert!(page_has_query_block(dir.path(), "SELECT id FROM orders"));
+        assert!(page_has_query_block(dir.path(), "@connection Shop\nSELECT id FROM orders"));
+        assert!(page_has_query_block(dir.path(), "@Connection Shop\r\nSELECT id FROM orders\r\n"));
+        assert!(!page_has_query_block(dir.path(), "@rows 5\nSELECT id FROM orders"));
+        assert!(!page_has_query_block(dir.path(), "@connection Shop\nDELETE FROM orders"));
+        assert!(!page_has_query_block(dir.path(), "DELETE FROM orders"));
+        fs::write(pages.join("b.md"), "```sqlite\nDELETE FROM orders\n```\n").unwrap();
+        assert!(!page_has_query_block(dir.path(), "DELETE FROM orders"), "only sql blocks");
     }
 
     #[test]

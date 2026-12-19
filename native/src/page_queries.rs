@@ -2,7 +2,8 @@
 //! environment it runs in, Run (a query that changes data asks first, and in a protected environment asks for the
 //! environment's name typed), and its results under it: a tab for each result, a table sorted by any column, a page of
 //! rows at a time, Copy as CSV and Export. Tables lists the connection's tables and columns beside it, and Write with
-//! AI drafts a query from a question, knowing them.
+//! AI drafts a query from a question, knowing them. A plain `sql` block runs the same way once the project has a
+//! connection: on the only one, or on the one chosen in a dialog when there are several (2026-12-18).
 
 use super::Pages;
 use fabric_ui::Ui;
@@ -25,6 +26,10 @@ pub enum Incoming {
     Exported(String, (String, &'static str)),
     /// The project's connections, for what they were asked for (the project and page).
     Connections(Listed, Result<Value, String>),
+    /// A block's chosen connection not kept: its key, and why.
+    NotKept(String, String),
+    /// A block's chosen connection kept.
+    Kept,
 }
 
 /// What the connections were asked for: the open project's folder and the page's id.
@@ -84,6 +89,25 @@ pub struct Queries {
     changes: HashMap<String, (String, Option<String>, bool)>,
     /// What was refused as the project isn't trusted, for the page to ask about.
     refused: Vec<(super::PageRetry, String)>,
+    /// The connection chosen for each `sql` block, by project folder and block, when the project has several: kept
+    /// with the project (`SQL_DATABASES`), and here until that save lands.
+    pub chosen: HashMap<(String, String), String>,
+    /// Why a block's chosen connection couldn't be kept: its key, and why.
+    not_kept: Option<(String, String)>,
+    /// A `sql` block asking which connection to use: its key, and what to do once one is chosen.
+    pub choosing: Option<(String, Then)>,
+}
+
+/// The project data key holding the connection chosen for each `sql` block, by `{page id}#{block}`.
+pub const SQL_DATABASES: &str = "_sqlDatabases";
+
+/// What a `sql` block does once its connection is chosen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Then {
+    Run,
+    Tables,
+    /// Only chosen (its database button).
+    Choose,
 }
 
 /// Rows as CSV: the columns, then each row, values quoted where they need to be.
@@ -183,6 +207,8 @@ impl Queries {
                     self.tables.insert(connection, Some(result));
                 }
                 Incoming::Refused(retry, err) => self.refused.push((retry, err)),
+                Incoming::NotKept(key, err) => self.not_kept = Some((key, err)),
+                Incoming::Kept => {}
                 Incoming::Exported(key, note) => self.shown.entry(key).or_default().exported = Some(note),
                 Incoming::Connections(listed, result) => {
                     if self.connections.as_ref().is_some_and(|(asked, _)| *asked == listed) {
@@ -203,6 +229,12 @@ impl Queries {
     /// The kind of database a block's connection is, once the project's connections are read (asked for once for each
     /// project and page shown); None until then, or when it names none.
     fn kind_for(&mut self, app: &taskproxy::app::AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, listed: Listed, connection: &str) -> Option<String> {
+        taskproxy::services::databases::kind_for(self.databases(app, wake, listed)?, connection)
+    }
+
+    /// The project's connections, once read (asked for once for each project and page shown).
+    fn databases(&mut self, app: &taskproxy::app::AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, listed: Listed) -> Option<&taskproxy::services::databases::Databases> {
+        self.receive();
         if self.connections.as_ref().is_none_or(|(asked, _)| *asked != listed) {
             self.connections = Some((listed.clone(), None));
             if listed.0.is_some() {
@@ -210,8 +242,19 @@ impl Queries {
                 self.call(app, wake, "databases_list", json!({}), move |r| Incoming::Connections(answer, r));
             }
         }
-        let databases = self.connections.as_ref().and_then(|(_, d)| d.as_ref())?;
-        taskproxy::services::databases::kind_for(databases, connection)
+        self.connections.as_ref().and_then(|(_, d)| d.as_ref())
+    }
+
+    /// Whether the project's connections have been read.
+    #[cfg(test)]
+    pub fn connections_read(&self) -> bool {
+        self.connections.as_ref().is_some_and(|(_, d)| d.is_some())
+    }
+
+    /// The names of the project's connections, read or not yet.
+    fn names(&self) -> Vec<String> {
+        let databases = self.connections.as_ref().and_then(|(_, d)| d.as_ref());
+        databases.map(|d| d.connections.iter().map(|c| c.name.clone()).collect()).unwrap_or_default()
     }
 
     /// Whether block `key`'s `sql` changes data on a `kind` database (any kind, when it isn't known), worked out
@@ -235,6 +278,18 @@ impl Queries {
 }
 
 impl Pages {
+    /// The open project's folder and the page's id, as the connections are read for.
+    fn listed(&self) -> Listed {
+        (taskproxy::shell_view::open_project_path(&self.app), self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default())
+    }
+
+    /// Whether a plain `sql` block runs as a query: once the project has a database connection. Until then (or in a
+    /// project with none) it's shown as code.
+    pub(super) fn sql_runs(&mut self) -> bool {
+        let listed = self.listed();
+        self.queries.databases(&self.app, &self.wake, listed).is_some_and(|d| !d.connections.is_empty())
+    }
+
     /// The page's values, as a query's `{NAME}`s are filled from.
     fn query_values(&self) -> Value {
         let mut out = serde_json::Map::new();
@@ -278,11 +333,18 @@ impl Pages {
     }
 
     /// A query block: its bar (Run, Tables, Write with AI), the query, and its results.
-    pub(super) fn query_ui(&mut self, ui: &mut Ui, code: &str, title: &str, index: usize) {
+    /// A `sql` block (`plain`) runs on its own `@connection`, the only one, or the one chosen for it.
+    pub(super) fn query_ui(&mut self, ui: &mut Ui, code: &str, title: &str, index: usize, plain: bool) {
         self.queries.receive();
         let key = format!("{}#{index}", self.loaded.as_ref().map(|l| l.id.as_str()).unwrap_or_default());
         let block = taskproxy::services::databases::read_block(code);
-        let connection = block.as_ref().map(|b| b.connection.clone()).unwrap_or_default();
+        let names = self.queries.names();
+        let mut connection = block.as_ref().map(|b| b.connection.clone()).unwrap_or_default();
+        // Chosen for a block naming none, when there are several (one chosen that's gone is chosen again)
+        let choose = plain && connection.is_empty() && names.len() > 1;
+        if choose {
+            connection = self.chosen_for(&key).filter(|c| names.contains(c)).unwrap_or_default();
+        }
         let theme = ui.theme().clone();
         let busy = self.queries.shown.get(&key).is_some_and(|s| s.busy);
         let name = if title.is_empty() { format!("query #{index}") } else { title.to_string() };
@@ -297,23 +359,58 @@ impl Pages {
             ui.copy_text(code);
         }
         let sql = block.as_ref().map(|b| b.sql.clone()).unwrap_or_else(|_| code.to_string());
-        let listed = (taskproxy::shell_view::open_project_path(&self.app), self.loaded.as_ref().map(|l| l.id.clone()).unwrap_or_default());
+        let listed = self.listed();
         let kind = self.queries.kind_for(&self.app, &self.wake, listed, &connection);
         let changing = self.queries.changes(&key, &sql, kind);
+        let mut change_connection = false;
         ui.horizontal_wrapped(|ui| {
             let env = taskproxy::shell_view::project_value(&self.app, "_activeEnvironment").and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_else(|| String::from("dev"));
-            let on = if connection.is_empty() { String::from("The project's connection") } else { connection.clone() };
-            ui.weak(&format!("{on}, in {env}"));
+            if choose {
+                let on = if connection.is_empty() { String::from("Choose a database") } else { connection.clone() };
+                change_connection = crate::icons::button_tip(ui, "database", theme.row_height, &format!("Database for {name}: {on}"), "Choose which database it runs on").clicked();
+                ui.weak(&format!("{on}, in {env}"));
+            } else {
+                let on = if connection.is_empty() { String::from("The project's connection") } else { connection.clone() };
+                ui.weak(&format!("{on}, in {env}"));
+            }
             if changing {
                 crate::widgets::badge(ui, "Changes data", "warning");
             }
         });
+        if let Some((_, err)) = self.queries.not_kept.clone().filter(|(at, _)| *at == key)
+            && crate::widgets::alert(ui, &format!("The database chosen couldn't be kept for next time: {err}"), "warning", true)
+        {
+            self.queries.not_kept = None;
+        }
+        // A block naming no connection, with several to run on, asks which first
+        let unchosen = choose && connection.is_empty();
+        if change_connection {
+            self.queries.choosing = Some((key.clone(), Then::Choose));
+        }
+        if unchosen && (run || tables) {
+            self.queries.choosing = Some((key.clone(), if run { Then::Run } else { Then::Tables }));
+            (run, tables) = (false, false);
+        }
+        match self.choose_ui(ui, &key, &name, &names) {
+            Some((Then::Run, chosen)) => {
+                run = true;
+                connection = chosen;
+            }
+            Some((Then::Tables, chosen)) => {
+                tables = true;
+                connection = chosen;
+            }
+            Some((Then::Choose, chosen)) => connection = chosen,
+            None => {}
+        }
+        // What runs: the block, with the connection chosen for it
+        let sent = if choose && !connection.is_empty() { format!("@connection {connection}\n{code}") } else { code.to_string() };
         if let Err(err) = &block {
             crate::widgets::alert(ui, err, "danger", false);
         }
         crate::code_block::lines(ui, &sql, self.highlights.tokens(&crate::code_block::block_path("sql"), &sql));
         if run {
-            self.run_query(&key, code, false, block.is_ok() && changing);
+            self.run_query(&key, &sent, false, block.is_ok() && changing);
         }
         if tables && !self.queries.tables_open.remove(&key) {
             self.queries.tables_open.insert(key.clone());
@@ -328,10 +425,69 @@ impl Pages {
             self.queries.question.entry(key.clone()).or_default();
         }
         if self.queries.question.contains_key(&key) {
-            self.query_ai_ui(ui, &key, &connection, &sql);
+            self.query_ai_ui(ui, &key, &connection, &sql, if plain { "sql" } else { "taskproxy-query" });
         }
         self.asking_ui(ui, &key);
         self.results_ui(ui, &key);
+    }
+
+    /// The connection chosen for `sql` block `key` in the open project, here or kept with it.
+    fn chosen_for(&self, key: &str) -> Option<String> {
+        let here = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        match self.queries.chosen.get(&(here, key.to_string())) {
+            Some(chosen) => Some(chosen.clone()),
+            None => taskproxy::shell_view::project_value(&self.app, SQL_DATABASES).and_then(|(_, v)| v[key].as_str().map(String::from)),
+        }
+    }
+
+    /// Keeps `chosen` as `sql` block `key`'s connection, with the open project so it's chosen after a restart.
+    fn keep_chosen(&mut self, key: &str, chosen: &str) {
+        let here = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        self.queries.chosen.insert((here.clone(), key.to_string()), chosen.to_string());
+        let Some((id, mut kept)) = taskproxy::shell_view::project_value(&self.app, SQL_DATABASES) else { return };
+        if !kept.is_object() {
+            kept = json!({});
+        }
+        // (Every one chosen here in this project: one whose save hasn't landed yet would be undone by this save)
+        if let Some(all) = kept.as_object_mut() {
+            for ((project, block), connection) in &self.queries.chosen {
+                if *project == here {
+                    all.insert(block.clone(), json!(connection));
+                }
+            }
+        }
+        self.queries.not_kept = None;
+        let answer = key.to_string();
+        self.queries.call(&self.app, &self.wake, "patch_project_data", json!({ "id": id, "patch": { "set": { SQL_DATABASES: kept } }, "screen": "native-pages" }), move |r| match r {
+            Err(err) => Incoming::NotKept(answer, err),
+            Ok(_) => Incoming::Kept,
+        });
+    }
+
+    /// Asks which database a `sql` block runs on, a button for each of the project's connections: the one chosen (kept
+    /// for the block) and what to do with it, once one is.
+    fn choose_ui(&mut self, ui: &mut Ui, key: &str, name: &str, names: &[String]) -> Option<(Then, String)> {
+        let (_, then) = self.queries.choosing.clone().filter(|(k, _)| k == key)?;
+        let mut open = true;
+        let (mut chosen, mut cancel) = (None, false);
+        ui.dialog(&mut open, "Choose a Database", |ui| {
+            ui.label(&format!("Which database should {name} run on? It's kept for this block until you choose another."));
+            ui.horizontal_wrapped(|ui| {
+                for each in names {
+                    if crate::widgets::button(ui, each, "secondary").clicked() {
+                        chosen = Some(each.clone());
+                    }
+                }
+            });
+            cancel = crate::widgets::action_row(ui, |ui| crate::widgets::dialog_cancel(ui, "Cancel"), &[]).0;
+        });
+        if let Some(chosen) = &chosen {
+            self.keep_chosen(key, chosen);
+        }
+        if chosen.is_some() || cancel || !open {
+            self.queries.choosing = None;
+        }
+        chosen.map(|c| (then, c))
     }
 
     /// The connection's tables, each with its columns (a name clicked is copied).
@@ -371,7 +527,7 @@ impl Pages {
     }
 
     /// Write with AI: a question, sent with the connection's tables, for the page's AI writing to draft the block.
-    fn query_ai_ui(&mut self, ui: &mut Ui, key: &str, connection: &str, sql: &str) {
+    fn query_ai_ui(&mut self, ui: &mut Ui, key: &str, connection: &str, sql: &str, language: &str) {
         let mut send = false;
         let mut close = false;
         ui.group(|ui| {
@@ -388,7 +544,7 @@ impl Pages {
         }
         if send && let Some(question) = self.queries.question.remove(key).filter(|q| !q.trim().is_empty()) {
             let tables = self.queries.tables.get(connection).cloned().flatten().and_then(Result::ok).map(|t| t.to_string()).unwrap_or_default();
-            let more = format!("Rewrite only the taskproxy-query block whose query is:\n{sql}\nKeep its @ settings. Its tables and columns: {tables}. Write values the page gives as {{NAME}} without quotes; they're sent as parameters.");
+            let more = format!("Rewrite only the {language} block whose query is:\n{sql}\nKeep its @ settings. Its tables and columns: {tables}. Write values the page gives as {{NAME}} without quotes; they're sent as parameters.");
             self.write_page_with_ai_about(&format!("A query that finds: {question}"), &more);
         }
     }
@@ -615,7 +771,7 @@ mod tests {
         let code = std::rc::Rc::new(std::cell::RefCell::new(String::from("@connection Files\nSELECT * FROM t WHERE path = 'C:\\'")));
         let (drawn, text) = (pages.clone(), code.clone());
         let before = JUDGED.with(|n| n.get());
-        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().query_ui(ui, &text.borrow(), "Paths", 0));
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().query_ui(ui, &text.borrow(), "Paths", 0, false));
         h.set_size(fabric_ui::vec2(800.0, 600.0)).steps(5);
         assert!(h.query(fabric_ui::Role::Label, "Changes data").is_none(), "SQL Server reads it as a read");
         assert_eq!(JUDGED.with(|n| n.get()) - before, 1, "kept between frames");

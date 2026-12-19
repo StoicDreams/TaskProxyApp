@@ -44,7 +44,7 @@ pub fn prompt(segments: &[String], at: usize, title: &str, asked: &str) -> (Stri
     let context = format!("The page{named}, with {MARKER} where the part goes:\n\n{}", page.join("\n\n"));
     let (kind, current) = kind_of(&segments[at]);
     let heading = (1..=6).contains(&kind);
-    let what = if heading { "It is a heading: reply with the heading text only, on one line." } else { "Reply with the markdown for that part only, without the <webui-page-segment> tags around it." };
+    let what = if heading { "It is a heading: reply with the heading text only, on one line." } else { "Reply with the markdown for that part only, without a <!-- segment --> line or tags around it." };
     let now = if current.trim().is_empty() { String::new() } else { format!("\n\nWhat the part says now:\n\n{current}") };
     (format!("{asked}\n\n{what}{now}"), context)
 }
