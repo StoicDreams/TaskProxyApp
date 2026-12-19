@@ -14,12 +14,10 @@ use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
-/// The global keys never listed: the app's own.
+/// The global keys never listed: the app's own, as the services tell them (2026-12-19: `session-` keys were listed as
+/// global variables).
 fn hidden_global(key: &str) -> bool {
-    key.starts_with("app-")
-        || key.starts_with("page-")
-        || key == "webui-version"
-        || key == "app-home-source"
+    taskproxy::services::secrets::is_app_key(key)
 }
 
 /// The short label of a project variable's Environment variable checkbox (its name and tooltip say the rest).
@@ -724,7 +722,8 @@ impl Variables {
             self.adding = true;
         }
         // Which scopes are used, as toggle chips under the header
-        let scopes = [("app-env-page-enabled", "Page"), ("app-env-project-enabled", "Project"), ("app-env-global-enabled", "Global")];
+        use taskproxy::services::variable_names::{GLOBAL_ON, PAGE_ON, PROJECT_ON};
+        let scopes = [(PAGE_ON, "Page"), (PROJECT_ON, "Project"), (GLOBAL_ON, "Global")];
         let on: Vec<bool> = scopes.iter().map(|(key, _)| self.global_value(key).as_bool().unwrap_or(true)).collect();
         let access: Vec<String> = scopes.iter().map(|(_, label)| format!("Use {label} variables")).collect();
         let chips: Vec<crate::layout::Chip> = scopes.iter().zip(&on).zip(&access).map(|(((_, label), on), access)| crate::layout::Chip::new(label, *on).named(access)).collect();
@@ -1176,7 +1175,7 @@ mod tests {
             sorted(vec!["b|text|".into(), "A|text|".into()]),
             vec!["A|text|", "b|text|"]
         );
-        assert!(hidden_global("app-theme") && !hidden_global("token"));
+        assert!(hidden_global("app-theme") && hidden_global("session-started") && !hidden_global("token"));
     }
 
     async fn project() -> (AppCtx, tempfile::TempDir) {

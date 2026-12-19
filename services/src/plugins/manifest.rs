@@ -175,8 +175,7 @@ impl PluginManifest {
                     .key
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                || variable.key.starts_with("app-")
-                || variable.key.starts_with("session-")
+                || crate::services::secrets::is_app_key(&variable.key)
                 // A project's own state (`_environments` holds every environment's values, secrets included)
                 || variable.key.starts_with('_')
                 // The Git tokens reach the user's repositories, which no plugin needs.

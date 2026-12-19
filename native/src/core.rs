@@ -24,10 +24,8 @@ pub enum Done {
     Failed,
 }
 
-/// Keys of the app's data that are its own (the rest are global variables).
-pub fn is_app_key(key: &str) -> bool {
-    key.starts_with("app-") || key.starts_with("session-") || ["page-path", "page-title", "page-subtitle", "webui-version"].contains(&key)
-}
+/// Keys of the app's data that are its own (the rest are global variables), as the services tell them.
+pub use taskproxy::services::secrets::is_app_key;
 
 /// What a just-read app's data needs changed, as `app.js` changes it: keys that aren't the app's own or a global
 /// variable removed, the version noted, and each variable scope switched on unless the user switched it off.
@@ -38,7 +36,7 @@ pub fn startup_patch(data: &Value, version: Option<&str>) -> Value {
     if let Some(version) = version {
         set.insert(String::from("app-version"), json!(format!("v{version}")));
     }
-    for key in ["app-env-page-enabled", "app-env-project-enabled", "app-env-global-enabled"] {
+    for key in taskproxy::services::variable_names::SCOPE_SWITCHES {
         if data["data"][key].is_null() {
             set.insert(key.to_string(), json!(true));
         }

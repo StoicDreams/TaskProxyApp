@@ -353,12 +353,14 @@ pub fn ai_default_model(app: &AppCtx, integration: &str) -> Option<Value> {
         .cloned()
 }
 
-/// The values of the open project's variables and of the global ones, for a page's `{PLACEHOLDERS}`: each scope's
-/// only while it's switched on (`app-env-project-enabled`, `app-env-global-enabled`, on unless set off).
+/// The values of the open project's variables and of the global ones, as `variable_names::find` looks a variable up in
+/// them: each scope's only while it's switched on, the global ones always with the scopes' switches (so the page's
+/// switch is still seen with global variables switched off).
 pub fn variable_values(app: &AppCtx) -> (HashMap<String, Value>, HashMap<String, Value>) {
-    let on = |key: &str| app_value(app, key) != Value::Bool(false);
+    use crate::services::variable_names::{GLOBAL_ON, PROJECT_ON, SCOPE_SWITCHES, scope_on};
     let browser = app.browser_key().is_some();
-    let project = on("app-env-project-enabled")
+    let all = app.try_state::<SharedAppData>().and_then(|d| d.lock().ok().map(|d| if browser { browser_app_values(&d) } else { d.data.clone() })).unwrap_or_default();
+    let project = scope_on(&all, PROJECT_ON)
         .then(|| {
             app.try_state::<CurrentProject>().and_then(|p| {
                 p.lock().ok().filter(|p| !p.id.is_empty()).map(|p| if browser { browser_project_values(app, &p, p.data.clone()) } else { p.data.clone() })
@@ -366,11 +368,18 @@ pub fn variable_values(app: &AppCtx) -> (HashMap<String, Value>, HashMap<String,
         })
         .flatten()
         .unwrap_or_default();
-    let global = on("app-env-global-enabled")
-        .then(|| app.try_state::<SharedAppData>().and_then(|d| d.lock().ok().map(|d| if browser { browser_app_values(&d) } else { d.data.clone() })))
-        .flatten()
-        .unwrap_or_default();
+    let global = if scope_on(&all, GLOBAL_ON) { all } else { all.into_iter().filter(|(k, _)| SCOPE_SWITCHES.contains(&k.as_str())).collect() };
     (project, global)
+}
+
+/// The names of the open project's variables and of the global ones that a setting can name (each once, sorted; not
+/// the app's own keys or the project's `_` settings), for a picker.
+pub fn variable_names(app: &AppCtx) -> Vec<String> {
+    let (project, global) = variable_values(app);
+    let mut names: Vec<String> = project.keys().chain(global.keys()).filter(|k| !k.starts_with('_') && !crate::services::secrets::is_app_key(k)).cloned().collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The page the open project was last left on (its `currentPage`).

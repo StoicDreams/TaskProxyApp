@@ -8,7 +8,7 @@
 use crate::app::AppCtx;
 use crate::datatypes::{CurrentProject, SharedAppData};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 /// Where a project keeps, on this computer, what it sends and where.
@@ -52,8 +52,9 @@ pub const FIELDS: [(&str, &[&str], &str); 6] = [
     ("pipeline", &["project", "repo", "service", "result", "url"], "{project}{repo}: {service} {result}.\n{url}"),
 ];
 
-/// `template` (else Task Proxy's wording for `kind`) with each `{field}` filled, and any other `{VARIABLE}` from `values`.
-pub fn render(kind: &str, template: Option<&str>, fields: &[(&str, String)], values: &[(String, Value)]) -> String {
+/// `template` (else Task Proxy's wording for `kind`) with each `{field}` filled, and any other `{VARIABLE}` with the
+/// variable it names (`variable_names::find`).
+pub fn render(kind: &str, template: Option<&str>, fields: &[(&str, String)], values: &super::variable_names::Scopes) -> String {
     let default = FIELDS.iter().find(|(k, _, _)| *k == kind).map(|(_, _, d)| *d).unwrap_or_default();
     let text = template.map(str::trim).filter(|t| !t.is_empty()).unwrap_or(default);
     // (One pass over the wording: a field's value, as a commit message, is never read for names again, or a message
@@ -65,21 +66,18 @@ pub fn render(kind: &str, template: Option<&str>, fields: &[(&str, String)], val
             if let Some((_, value)) = fields.iter().find(|(name, _)| *name == &found[1]) {
                 return value.clone();
             }
-            super::variable_names::closest(values.iter().enumerate().filter(|(_, (k, _))| !crate::services::secrets::is_app_key(k)).map(|(at, (k, v))| (at, k.as_str(), v)), &found[1])
-                .and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
-                    _ => None,
-                })
+            super::variable_names::find(&found[1], values)
+                .map(|f| f.text())
                 .unwrap_or_else(|| found[0].to_string())
         })
         .into_owned()
 }
 
-/// The values a message's wording may name: the open project's, then the global ones.
-fn wording_values(app: &AppCtx) -> Vec<(String, Value)> {
-    let (project, global) = crate::shell_view::variable_values(app);
-    project.into_iter().chain(global).collect()
+
+/// Task Proxy's own wording for `kind`, with its fields filled: it names no variables.
+fn in_own_words(kind: &str, fields: &[(&str, String)]) -> String {
+    let none = std::collections::HashMap::new();
+    render(kind, None, fields, &super::variable_names::Scopes { page: &Map::new(), project: &none, global: &none })
 }
 
 /// A message as each service's webhook takes it.
@@ -101,7 +99,7 @@ pub fn commit_fields(project: &str, branch: &str, message: &str, tickets: &[Stri
 
 /// What a pushed commit says.
 pub fn commit_text(project: &str, branch: &str, message: &str, tickets: &[String], url: Option<&str>) -> String {
-    render("commit", None, &commit_fields(project, branch, message, tickets, url), &[])
+    in_own_words("commit", &commit_fields(project, branch, message, tickets, url))
 }
 
 /// The last lines of a run's output, its terminal's colours and cursor moves left out.
@@ -125,7 +123,7 @@ pub fn run_fields(project: &str, terminal: &str, exit: Option<i64>, output_tail:
 
 /// What a finished run says.
 pub fn run_text(project: &str, terminal: &str, exit: Option<i64>, output_tail: &str) -> String {
-    render("run", None, &run_fields(project, terminal, exit, output_tail), &[])
+    in_own_words("run", &run_fields(project, terminal, exit, output_tail))
 }
 
 /// An agent's job that ended: done, failed or stopped, and its result's start.
@@ -142,13 +140,15 @@ pub fn agent_fields(project: &str, agent: &str, state: &str, result: &str) -> Ve
 
 /// What an agent's job that ended says.
 pub fn agent_text(project: &str, agent: &str, state: &str, result: &str) -> String {
-    render("agent", None, &agent_fields(project, agent, state, result), &[])
+    in_own_words("agent", &agent_fields(project, agent, state, result))
 }
 
 /// A message as the project's settings word it, filled.
 fn worded(app: &AppCtx, settings: &NotifySettings, kind: &str, fields: &[(&'static str, String)]) -> String {
     let fields: Vec<(&str, String)> = fields.iter().map(|(name, value)| (*name, quiet(&settings.kind, value))).collect();
-    render(kind, settings.messages.get(kind).map(String::as_str), &fields, &wording_values(app))
+    // (The open project's variables, then the global ones: a message has no page)
+    let (project, global) = crate::shell_view::variable_values(app);
+    render(kind, settings.messages.get(kind).map(String::as_str), &fields, &super::variable_names::Scopes { page: &Map::new(), project: &project, global: &global })
 }
 
 /// A field's value (a commit message, a run's output) as text the service shows and never acts on: Slack reads
@@ -349,14 +349,21 @@ pub fn watch(app: &AppCtx) {
 mod tests {
     use super::*;
 
+    /// Variables as a message's wording finds them: these as the project's.
+    fn scopes(values: &[(&str, Value)]) -> (Map<String, Value>, std::collections::HashMap<String, Value>, std::collections::HashMap<String, Value>) {
+        (Map::new(), values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(), std::collections::HashMap::new())
+    }
+
     #[test]
     fn a_fields_value_is_never_read_for_names_or_calls_to_everyone() {
-        let values = vec![(String::from("deployUrl"), json!("https://internal.example/deploy")), (String::from("branch"), json!("not this"))];
+        let (page, project, global) = scopes(&[("deployUrl", json!("https://internal.example/deploy")), ("branch", json!("not this"))]);
+        let values = super::super::variable_names::Scopes { page: &page, project: &project, global: &global };
         let fields = vec![("branch", String::from("main")), ("message", String::from("Use {DEPLOY_URL} and {branch}"))];
         let said = render("commit", Some("{branch}: {message} via {deployUrl}"), &fields, &values);
         assert_eq!(said, "main: Use {DEPLOY_URL} and {branch} via https://internal.example/deploy");
         // (Two spelled alike are each found by their own name)
-        let alike = vec![(String::from("adminPW"), json!("one")), (String::from("admin_pw"), json!("two"))];
+        let (page, project, global) = scopes(&[("adminPW", json!("one")), ("admin_pw", json!("two"))]);
+        let alike = super::super::variable_names::Scopes { page: &page, project: &project, global: &global };
         assert_eq!(render("commit", Some("{admin_pw} {adminPW}"), &fields, &alike), "two one");
         assert_eq!(quiet("slack", "<!channel> a & b"), "&lt;!channel&gt; a &amp; b");
         assert_eq!(quiet("discord", "@everyone look <@12>"), "@\u{200b}everyone look <\u{200b}@12>");
@@ -388,7 +395,8 @@ mod tests {
         assert_eq!(agent_text("Shop", "Triage", "failed", ""), "Shop: the agent Triage failed.");
         // The team's wording: the message's fields, then variables
         let fields = commit_fields("Shop", "main", "Fix the login", &[], None);
-        let values = vec![(String::from("teamChannel"), json!("#shop"))];
+        let (page, project, global) = scopes(&[("teamChannel", json!("#shop"))]);
+        let values = super::super::variable_names::Scopes { page: &page, project: &project, global: &global };
         assert_eq!(render("commit", Some(":rocket: {branch} — {message} ({TEAM_CHANNEL})"), &fields, &values), ":rocket: main — Fix the login (#shop)");
         assert_eq!(render("commit", Some("  "), &fields, &values), "Shop: a commit was pushed to main: Fix the login", "empty: Task Proxy's");
     }

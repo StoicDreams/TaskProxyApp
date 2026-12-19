@@ -33,7 +33,7 @@ pub(crate) fn is_marker(value: &Value) -> bool {
 }
 
 /// App state, rather than a variable: what the app keeps for itself in app data.
-pub(crate) fn is_app_key(key: &str) -> bool {
+pub fn is_app_key(key: &str) -> bool {
     key.starts_with("app-")
         || key.starts_with("session-")
         || key.starts_with("page-")

@@ -5,7 +5,6 @@
 
 use crate::app::AppCtx;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// Where a project lists its servers.
 pub const SERVERS_FILE: &str = ".taskproxy/servers.json";
@@ -124,8 +123,7 @@ pub(crate) async fn server_run(app: AppCtx, server: String, action: String) -> R
     }
     let key = (!found.key.trim().is_empty()).then(|| {
         let (project, global) = crate::shell_view::variable_values(&app);
-        let values: Vec<(String, Value)> = project.into_iter().chain(global).collect();
-        let key = super::logs::fill(found.key.trim(), &values);
+        let key = super::logs::fill(found.key.trim(), &super::variable_names::Scopes { page: &serde_json::Map::new(), project: &project, global: &global });
         let home = crate::os::of(&app).home();
         super::logs::local_path(std::path::Path::new(""), home.as_deref(), &key).to_string_lossy().to_string()
     });

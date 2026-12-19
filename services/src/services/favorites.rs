@@ -15,11 +15,7 @@ use serde_json::Map;
 
 const PAGES_FOLDER: &str = ".taskproxy/pages";
 /// The app-wide switches for each scope, which a favorite's own scopes can only narrow.
-const SCOPE_SWITCHES: [&str; 3] = [
-    "app-env-page-enabled",
-    "app-env-project-enabled",
-    "app-env-global-enabled",
-];
+const SCOPE_SWITCHES: [&str; 3] = super::variable_names::SCOPE_SWITCHES;
 
 /// Where a favorite's script is.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

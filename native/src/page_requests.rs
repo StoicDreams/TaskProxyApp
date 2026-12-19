@@ -144,34 +144,20 @@ fn size(bytes: u64) -> String {
 }
 
 impl Pages {
-    /// The page values a request is sent with: every one the page has (the services fill the `{NAME}`s it names).
-    fn request_values(&self) -> Value {
-        let mut out = serde_json::Map::new();
-        if let Some(loaded) = &self.loaded {
-            for (k, v) in &loaded.now.fields {
-                out.insert(k.clone(), Value::String(v.clone()));
-            }
-        }
-        for (k, v) in &self.values {
-            out.insert(k.clone(), Value::String(v.clone()));
-        }
-        Value::Object(out)
-    }
-
-    /// A request block: a bar with its title, Copy and Send, the request as it'll be sent (secrets masked), and its
-    /// last answer.
-    pub(super) fn request_ui(&mut self, ui: &mut Ui, code: &str, title: &str, index: usize) {
+    /// A request block: a bar with its fence's title (`fence_title`; the line before it names it, `title`, and is already
+    /// shown above it), Copy and Send, the request as it'll be sent (secrets masked), and its last answer.
+    pub(super) fn request_ui(&mut self, ui: &mut Ui, code: &str, fence_title: &str, title: &str, index: usize) {
         for old in std::mem::take(&mut self.requests.to_free) {
             ui.ctx().free_image(old);
         }
         let key = format!("{}#{index}", self.loaded.as_ref().map(|l| l.id.as_str()).unwrap_or_default());
         let preview_key = format!("\u{1}request\u{1}{code}");
-        let shown = self.preview_of(preview_key, "page_request_preview", |pages| json!({ "request": code, "pageValues": pages.request_values() })).unwrap_or_else(|| code.to_string());
+        let shown = self.preview_of(preview_key, "page_request_preview", |pages| json!({ "request": code, "pageValues": Value::Object(pages.page_map()) })).unwrap_or_else(|| code.to_string());
         let theme = ui.theme().clone();
         let busy = self.requests.sent.get(&key).is_some_and(|s| s.busy);
         let mut send = false;
         let name = if title.is_empty() { format!("#{index}") } else { title.to_string() };
-        let copy = crate::code_block::bar(ui, title, "http", "Copy request", |row| {
+        let copy = crate::code_block::bar(ui, fence_title, "http", "Copy request", |row| {
             let r = row.add_enabled(!busy, |row| crate::icons::button_tip(row, "send", theme.row_height, &format!("Send request: {name}"), "Send Request"));
             send = r.clicked();
         });
@@ -230,7 +216,7 @@ impl Pages {
         }
         let (request, answer_key, project) = (code.to_string(), key.to_string(), self.open_project_id());
         let retry = super::PageRetry::Request { code: code.to_string(), key: key.to_string(), confirmed };
-        self.call("page_request", json!({ "request": request, "pageValues": self.request_values(), "confirmed": confirmed }), move |result| {
+        self.call("page_request", json!({ "request": request, "pageValues": Value::Object(self.page_map()), "confirmed": confirmed }), move |result| {
             Some(match result {
                 Err(err) if crate::trust::is_refusal(&err) => Incoming::Refused(retry, err),
                 result => Incoming::Answered { key: answer_key, project, result },

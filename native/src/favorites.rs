@@ -1066,7 +1066,7 @@ impl Favorites {
             ui.weak("This script takes no parameters.");
         }
         let mut changed = params != saved && script != "Loading...";
-        let keys = variable_keys(&self.app);
+        let keys = taskproxy::shell_view::variable_names(&self.app);
         for param in params.iter_mut() {
             let pname = param["name"].as_str().unwrap_or_default().to_string();
             ui.horizontal_wrapped(|ui| {
@@ -1196,15 +1196,6 @@ impl Favorites {
             }
         }
     }
-}
-
-/// The variables a parameter can be read from: the open project's and the global ones, by name.
-fn variable_keys(app: &AppCtx) -> Vec<String> {
-    let (project, global) = taskproxy::shell_view::variable_values(app);
-    let mut keys: Vec<String> = project.keys().chain(global.keys()).filter(|k| !k.starts_with('_') && !k.starts_with("app-") && !k.starts_with("session-")).cloned().collect();
-    keys.sort();
-    keys.dedup();
-    keys
 }
 
 #[cfg(test)]

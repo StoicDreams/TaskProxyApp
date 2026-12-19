@@ -11,6 +11,8 @@
 use crate::prelude::*;
 use crate::services::runs::{self, RunInfo, RunRequest};
 use crate::services::secrets;
+pub(crate) use crate::services::variable_names::value_text;
+use crate::services::variable_names::{js_format, to_snake};
 use regex::Regex;
 use serde_json::Map;
 
@@ -95,37 +97,6 @@ pub(crate) fn proxy_quoted(text: &str, single: bool) -> String {
     out
 }
 pub(crate) const TRUSTED_PROJECTS: &str = "app-trusted-projects";
-const PAGE_ENABLED: &str = "app-env-page-enabled";
-const PROJECT_ENABLED: &str = "app-env-project-enabled";
-const GLOBAL_ENABLED: &str = "app-env-global-enabled";
-
-/// Web UI's `toSnake`: each capital becomes `sep` and its lower case letter, then runs of `-`, `_` and spaces
-/// become one `sep`, so `appName` is `app-name` and `AppName` is `-app-name`.
-pub(crate) fn to_snake(text: &str, sep: &str) -> String {
-    let mut spaced = String::new();
-    for c in text.trim().chars() {
-        if c.is_ascii_uppercase() {
-            spaced.push_str(sep);
-            spaced.push(c.to_ascii_lowercase());
-        } else {
-            spaced.push(c);
-        }
-    }
-    let mut out = String::new();
-    let mut in_run = false;
-    for c in spaced.chars() {
-        if c == '-' || c == '_' || c == ' ' {
-            if !in_run {
-                out.push_str(sep);
-            }
-            in_run = true;
-        } else {
-            out.push(c);
-            in_run = false;
-        }
-    }
-    out
-}
 
 /// Names a script cannot be given a value for: app state such as `app-name`. The Git PAT is filled like any other
 /// secret, since only a trusted project's scripts run.
@@ -195,45 +166,6 @@ fn js_number(text: &str) -> Option<String> {
     Some(js_format(number))
 }
 
-/// How JavaScript writes a number: whole numbers without a decimal point.
-fn js_format(number: f64) -> String {
-    if number == 0.0 {
-        String::from("0")
-    } else if number.fract() == 0.0 && number.abs() < 1e21 {
-        format!("{:.0}", number)
-    } else {
-        format!("{}", number)
-    }
-}
-
-/// A value as JavaScript's `String` writes it, or None for one that is never filled in: missing, null, empty, or
-/// an object or list.
-pub(crate) fn value_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) if !text.is_empty() => Some(text.clone()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        Value::Number(number) => Some(match (number.as_i64(), number.as_u64(), number.as_f64()) {
-            (Some(whole), _, _) => whole.to_string(),
-            (_, Some(whole), _) => whole.to_string(),
-            (_, _, Some(real)) => js_format(real),
-            _ => number.to_string(),
-        }),
-        _ => None,
-    }
-}
-
-/// Whether a scope is switched on. One never set is on, as the app sets each when it starts.
-fn scope_enabled(app: &HashMap<String, Value>, key: &str) -> bool {
-    match app.get(key) {
-        None => true,
-        Some(Value::Bool(on)) => *on,
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
-        Some(Value::Null) => false,
-        Some(_) => true,
-    }
-}
-
 /// Where a script's values come from.
 pub(crate) struct Values<'a> {
     /// Values set for this run alone, such as a favorite script's fixed parameters, which come before every scope.
@@ -255,44 +187,30 @@ pub(crate) enum Scope {
 }
 
 impl Values<'_> {
-    /// A variable's value, from the first scope that has it: the page, then the project, then global, as each is
-    /// switched on. A scope that has it, even as empty, hides the scopes after it.
+    /// A variable's value, from the run's own values, else as every page block finds one (`variable_names::find`):
+    /// the page's, then the project's, then the global one, the first with a value.
     pub(crate) fn lookup(&self, name: &str) -> Option<&Value> {
-        self.lookup_scope(name).map(|(value, _)| value)
+        self.lookup_scope(name).map(|(value, _, _)| value)
     }
 
-    /// A variable's value, as `lookup` finds it, with the scope it came from.
-    pub(crate) fn lookup_scope(&self, name: &str) -> Option<(&Value, Scope)> {
+    /// A variable's value, as `lookup` finds it, with the scope it came from and its name there.
+    pub(crate) fn lookup_scope(&self, name: &str) -> Option<(&Value, Scope, &str)> {
         if never_filled(name) {
             return None;
         }
-        if let Some(value) = self.overrides.and_then(|overrides| any_case(overrides.get(name), overrides, name)) {
-            return Some((value, Scope::Override));
-        }
-        // A page value that is a secret's marker stands for the project or global value it was copied from.
-        if scope_enabled(self.global, PAGE_ENABLED)
-            && let Some(value) = any_case(self.page.get(name), self.page, name)
-                .filter(|value| !secrets::is_marker(value))
+        if let Some(overrides) = self.overrides
+            && let Some((key, value)) = super::variable_names::closest(overrides.iter().filter(|(_, v)| value_text(v).is_some()).map(|(k, v)| (0, k.as_str(), (k.as_str(), v))), name)
         {
-            return Some((value, Scope::Page));
+            return Some((value, Scope::Override, key));
         }
-        if scope_enabled(self.global, PROJECT_ENABLED)
-            && let Some(value) = any_case(self.project.get(name), self.project, name)
-        {
-            return Some((value, Scope::Project));
-        }
-        if scope_enabled(self.global, GLOBAL_ENABLED) {
-            return any_case(self.global.get(name), self.global, name).map(|value| (value, Scope::Global));
-        }
-        None
+        let found = super::variable_names::find(name, &super::variable_names::Scopes { page: self.page, project: self.project, global: self.global })?;
+        let scope = match found.scope {
+            super::variable_names::Scope::Page => Scope::Page,
+            super::variable_names::Scope::Project => Scope::Project,
+            super::variable_names::Scope::Global => Scope::Global,
+        };
+        Some((found.value, scope, found.key))
     }
-}
-
-/// A variable's value in a scope (`all`): by its name as written (`exact`), else by any spelling of it, since a
-/// variable's name ignores case, as PowerShell's do (a block converted to Proxy Terminal has its names in lower case,
-/// and still binds the page's `ProjectName`).
-fn any_case<'a>(exact: Option<&'a Value>, all: impl IntoIterator<Item = (&'a String, &'a Value)>, name: &str) -> Option<&'a Value> {
-    exact.or_else(|| super::variable_names::closest_in_case(all.into_iter().map(|(key, value)| (0, key.as_str(), value)), name))
 }
 
 /// `abc***xyz` for a value longer than 6 characters, so the masked copy hints at it without showing it.
@@ -634,10 +552,8 @@ fn current_values(
             .iter()
             .map(String::as_str)
             .chain(extra.iter().copied())
-            .filter_map(|name| {
-                any_case(data.get(name), data, name)
-                    .map(|value| (name.to_string(), value.clone()))
-            })
+            .flat_map(|name| data.iter().filter(move |(key, _)| super::variable_names::spelled_alike(key, name)))
+            .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
     };
     let (path, project, definitions) = {
@@ -657,9 +573,9 @@ fn current_values(
         pick(
             &app.data,
             &[
-                PAGE_ENABLED,
-                PROJECT_ENABLED,
-                GLOBAL_ENABLED,
+                super::variable_names::PAGE_ON,
+                super::variable_names::PROJECT_ON,
+                super::variable_names::GLOBAL_ON,
                 TRUSTED_PROJECTS,
             ],
         )
@@ -744,9 +660,8 @@ pub(crate) fn secret_fills(
     script_variables(script, language)
         .into_iter()
         .filter_map(|name| {
-            let (value, scope) = values.lookup_scope(&name)?;
-            let is_secret =
-                scope == Scope::Global || (scope == Scope::Project && secret.iter().any(|key| key.eq_ignore_ascii_case(&name)));
+            let (value, scope, key) = values.lookup_scope(&name)?;
+            let is_secret = scope == Scope::Global || (scope == Scope::Project && secret.contains(key));
             if is_secret { value_text(value) } else { None }
         })
         .collect()
@@ -1435,7 +1350,8 @@ mod tests {
             ),
             "$v = 'global'"
         );
-        // A scope that has the value, even empty, hides those after it, as on the page.
+        // A scope whose variable has no value is passed over, as every page block looks a variable up (2026-12-19: an
+        // empty page value hid the project's).
         assert_eq!(
             filled(
                 script,
@@ -1444,7 +1360,7 @@ mod tests {
                 json!({}),
                 false
             ),
-            script
+            "$v = 'project'"
         );
     }
 
@@ -1472,7 +1388,7 @@ mod tests {
                 script,
                 json!({ "v": "page" }),
                 json!({ "v": "project" }),
-                off(PAGE_ENABLED),
+                off(super::variable_names::PAGE_ON),
                 false
             ),
             "$v = 'project'"
@@ -1482,13 +1398,13 @@ mod tests {
                 script,
                 json!({}),
                 json!({ "v": "project" }),
-                off(PROJECT_ENABLED),
+                off(super::variable_names::PROJECT_ON),
                 false
             ),
             "$v = 'global'"
         );
         assert_eq!(
-            filled(script, json!({}), json!({}), off(GLOBAL_ENABLED), false),
+            filled(script, json!({}), json!({}), off(super::variable_names::GLOBAL_ON), false),
             script
         );
     }

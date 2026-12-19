@@ -777,13 +777,7 @@ impl Home {
         if ui.combo("Service", &mut at, &["Slack", "Microsoft Teams", "Discord"]).changed() {
             settings.kind = kinds[at].to_string();
         }
-        let names: Vec<String> = {
-            let (project, global) = taskproxy::shell_view::variable_values(&self.app);
-            let mut names: Vec<String> = project.keys().chain(global.keys()).filter(|k| !k.starts_with('_') && !k.starts_with("app-") && !k.starts_with("session-")).cloned().collect();
-            names.sort();
-            names.dedup();
-            names
-        };
+        let names = taskproxy::shell_view::variable_names(&self.app);
         let labels: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut chosen = names.iter().position(|n| *n == settings.webhook).unwrap_or(usize::MAX);
         if ui.combo("Webhook address (a variable)", &mut chosen, &labels).changed()
@@ -870,7 +864,10 @@ impl Home {
                     "pipeline" => vec![("project", String::from("Shop")), ("repo", String::new()), ("service", String::from("GitHub Actions")), ("result", String::from("failed")), ("url", String::from("https://example.com/runs/1"))],
                     _ => vec![("project", String::from("Shop")), ("line", String::from("app.log: ERROR timeout"))],
                 };
-                let preview = render(kind, wording.get(kind).map(String::as_str), &example, &[]);
+                // (Its variables left as written: a global one is secret, and isn't shown here)
+                let none = std::collections::HashMap::new();
+                let no_variables = taskproxy::services::variable_names::Scopes { page: &serde_json::Map::new(), project: &none, global: &none };
+                let preview = render(kind, wording.get(kind).map(String::as_str), &example, &no_variables);
                 crate::widgets::alert(ui, &format!("Preview: {preview}"), "info", false);
             }
             let changed = wording != settings.messages;

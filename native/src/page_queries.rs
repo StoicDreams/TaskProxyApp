@@ -17,7 +17,7 @@ use serde_json::Map;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use taskproxy::services::databases::SqlVariable;
+use taskproxy::services::databases::{Source, SqlVariable, derived_value};
 use taskproxy::commands::Args;
 
 /// Rows shown at a time.
@@ -118,38 +118,34 @@ pub struct Queries {
     fields_not_kept: Option<(String, String)>,
 }
 
-/// The project data key holding each block's fields, by `{page id}#{block}`, then by variable: `{"text": ...}` typed,
-/// or `{"scope": "page" | "project" | "global", "variable": name}` linked.
+/// The project data key holding what's typed in each block's fields, by `{page id}#{block}`, then by variable. A
+/// variable with nothing typed takes the Page, Project or Global variable of its name.
 pub const SQL_FIELDS: &str = "_sqlFields";
 
 /// A block's variables, with the query and connection kind they were found in.
 type Found = (String, Option<String>, Rc<Vec<SqlVariable>>);
 
-/// Where a field's value comes from, as its Source shows them.
-const SOURCES: [&str; 4] = ["Typed", "Page", "Project", "Global"];
-const SCOPES: [&str; 4] = ["", "page", "project", "global"];
-
-/// A name as a field's variable is matched to a variable's by default: in any case, its `_`s and `-`s left out.
-fn loose(name: &str) -> String {
-    name.chars().filter(|c| *c != '_' && *c != '-').flat_map(char::to_lowercase).collect()
+/// What's typed in a kept field: text, or (as fields were first kept) `{"text": ...}`; nothing for one kept linked to
+/// a variable, which now takes the variable of its name.
+fn typed(field: Option<&Value>) -> String {
+    field.and_then(|f| f.as_str().or_else(|| f["text"].as_str())).unwrap_or_default().to_string()
 }
 
-/// Whether `variable` is named `name`, loosely (`loose`); a `DECLARE` line's also without PL/pgSQL's `v_`, `p_` or `l_`
-/// before it (`v_email` is `email`).
-fn named(variable: &SqlVariable, name: &str) -> bool {
-    let bare = ["v_", "p_", "l_"].iter().find_map(|p| variable.name.get(..2).filter(|s| s.eq_ignore_ascii_case(p)).map(|_| &variable.name[2..]));
-    loose(name) == loose(&variable.name) || (variable.declared && bare.is_some_and(|b| loose(name) == loose(b)))
+/// A value as a field shows where it came from: `abc***xyz` for one longer than 6 characters, as secrets are hinted,
+/// else all of it.
+pub fn shown_value(value: &str) -> String {
+    taskproxy::services::secrets::secret_hint(value).unwrap_or_else(|| value.to_string())
 }
 
-/// A field for `variable` not set yet: linked to the page's, project's or global variable of its name (in that order,
-/// `names` by scope; `named`), else typed, holding its example.
-pub fn default_field(variable: &SqlVariable, names: &[Vec<String>; 3]) -> Value {
-    for (scope, list) in names.iter().enumerate() {
-        if let Some(found) = list.iter().find(|n| named(variable, n)) {
-            return json!({ "scope": SCOPES[scope + 1], "variable": found });
-        }
+/// The variable a field's value came from, as its tooltip names it (`page.name`, `project.name`, `global.name`);
+/// None for one typed or the block's example.
+pub fn source_said(from: &Source) -> Option<String> {
+    match from {
+        Source::Page(name) => Some(format!("page.{name}")),
+        Source::Project(name) => Some(format!("project.{name}")),
+        Source::Global(name) => Some(format!("global.{name}")),
+        Source::Input | Source::Example => None,
     }
-    json!({ "text": variable.example.clone().unwrap_or_default() })
 }
 
 /// The project data key holding the connection chosen for each `sql` block, by `{page id}#{block}`.
@@ -365,20 +361,6 @@ impl Pages {
         self.queries.databases(&self.app, &self.wake, listed).is_some_and(|d| !d.connections.is_empty())
     }
 
-    /// The page's values, as a query's `{NAME}`s are filled from.
-    fn query_values(&self) -> Value {
-        let mut out = serde_json::Map::new();
-        if let Some(loaded) = &self.loaded {
-            for (k, v) in &loaded.now.fields {
-                out.insert(k.clone(), Value::String(v.clone()));
-            }
-        }
-        for (k, v) in &self.values {
-            out.insert(k.clone(), Value::String(v.clone()));
-        }
-        Value::Object(out)
-    }
-
     /// Runs a query block: a change (`judged` one by the block's connection) asks first (`changes`), and in a protected
     /// environment its name typed.
     pub(super) fn run_query(&mut self, key: &str, code: &str, changes: bool, judged: bool) {
@@ -389,7 +371,7 @@ impl Pages {
         let shown = self.queries.shown.entry(key.to_string()).or_default();
         (shown.busy, shown.code) = (true, code.to_string());
         let page = self.loaded.as_ref().map(|l| l.id.clone());
-        let args = json!({ "query": code, "page": page, "pageValues": self.query_values(), "fields": self.fields_for(key), "changes": changes, "confirmed": changes });
+        let args = json!({ "query": code, "page": page, "pageValues": Value::Object(self.page_map()), "fields": self.fields_for(key), "changes": changes, "confirmed": changes });
         let answer_key = key.to_string();
         let retry = super::PageRetry::Query { key: key.to_string(), code: code.to_string(), changes };
         self.queries.call(&self.app, &self.wake, "db_query", args, move |r| match r {
@@ -409,8 +391,10 @@ impl Pages {
     }
 
     /// A query block: its bar (Run, Tables, Write with AI), the query, and its results.
-    /// A `sql` block (`plain`) runs on its own `@connection`, the only one, or the one chosen for it.
-    pub(super) fn query_ui(&mut self, ui: &mut Ui, code: &str, title: &str, index: usize, plain: bool) {
+    /// A `sql` block (`plain`) runs on its own `@connection`, the only one, or the one chosen for it. The bar shows
+    /// only the fence's own title (`shown`): the line before the block names it (`title`) for its buttons, and is
+    /// already shown above it.
+    pub(super) fn query_ui(&mut self, ui: &mut Ui, code: &str, shown: &str, title: &str, index: usize, plain: bool) {
         self.queries.receive();
         let key = format!("{}#{index}", self.loaded.as_ref().map(|l| l.id.as_str()).unwrap_or_default());
         let block = taskproxy::services::databases::read_block(code);
@@ -425,7 +409,7 @@ impl Pages {
         let busy = self.queries.shown.get(&key).is_some_and(|s| s.busy);
         let name = if title.is_empty() { format!("query #{index}") } else { title.to_string() };
         let (mut run, mut tables, mut ask_ai) = (false, false, false);
-        let copy = crate::code_block::bar(ui, title, "sql", "Copy query", |row| {
+        let copy = crate::code_block::bar(ui, shown, "sql", "Copy query", |row| {
             let r = row.add_enabled(!busy, |row| crate::icons::button_tip(row, "play", theme.row_height, &format!("Run query: {name}"), "Run Query"));
             run = r.clicked();
             tables = crate::icons::button_tip(row, "table", theme.row_height, &format!("Tables for {name}"), "The connection's tables and columns").clicked();
@@ -455,7 +439,7 @@ impl Pages {
         });
         let variables = self.queries.variables_for(&key, &sql, self.queries.kind_known(&connection));
         if !variables.is_empty() {
-            self.fields_ui(ui, &key, &name, &variables);
+            self.fields_ui(ui, &key, &variables);
         }
         if let Some((_, err)) = self.queries.not_kept.clone().filter(|(at, _)| *at == key)
             && crate::widgets::alert(ui, &format!("The database chosen couldn't be kept for next time: {err}"), "warning", true)
@@ -511,25 +495,6 @@ impl Pages {
         self.results_ui(ui, &key);
     }
 
-    /// The variables a field can be linked to, by scope: the page's, the project's and the global ones (the app's own
-    /// left out).
-    fn link_names(&self) -> [Vec<String>; 3] {
-        let mut page: Vec<String> = Vec::new();
-        if let Some(loaded) = &self.loaded {
-            page.extend(loaded.now.fields.iter().map(|(k, _)| k.clone()));
-        }
-        page.extend(self.values.keys().cloned());
-        let key_of = |d: &String| d.split('|').next().unwrap_or_default().to_string();
-        let mut project: Vec<String> = taskproxy::shell_view::project_variables(&self.app).map(|(_, d)| d.iter().map(key_of).collect()).unwrap_or_default();
-        let mut global: Vec<String> = taskproxy::shell_view::app_variables(&self.app).iter().map(key_of).filter(|k| !(k.starts_with("app-") || k.starts_with("page-") || k == "webui-version")).collect();
-        for list in [&mut page, &mut project, &mut global] {
-            list.retain(|k| !k.is_empty() && !k.starts_with('_'));
-            list.sort_by_key(|k| k.to_lowercase());
-            list.dedup();
-        }
-        [page, project, global]
-    }
-
     /// The fields set for block `key` in the open project, here or kept with it.
     fn saved_fields(&self, key: &str) -> Map<String, Value> {
         let here = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
@@ -539,11 +504,11 @@ impl Pages {
         }
     }
 
-    /// Block `key`'s field for each of its variables, as its query is sent with: each set, or as it starts.
+    /// What's typed in block `key`'s field for each of its variables, as its query is sent with.
     fn fields_for(&self, key: &str) -> Map<String, Value> {
         let Some((_, _, variables)) = self.queries.variables.get(key) else { return Map::new() };
-        let (saved, names) = (self.saved_fields(key), self.link_names());
-        variables.iter().map(|v| (v.name.clone(), saved.get(&v.name).cloned().unwrap_or_else(|| default_field(v, &names)))).collect()
+        let saved = self.saved_fields(key);
+        variables.iter().map(|v| (v.name.clone(), json!(typed(saved.get(&v.name))))).collect()
     }
 
     /// Keeps block `key`'s `fields`, with the open project so they're there after a restart.
@@ -570,64 +535,54 @@ impl Pages {
         });
     }
 
-    /// A block's fields, one for each of its variables: its name (its help as a tooltip), where its value comes from,
-    /// and the value typed or the variable linked to.
-    fn fields_ui(&mut self, ui: &mut Ui, key: &str, block: &str, variables: &[SqlVariable]) {
-        let names = self.link_names();
+    /// A block's fields, a row for each of its variables, `name: [field] value` on one line: its name (its help as a
+    /// tooltip), what's typed for it (empty unless set; as wide as 10 characters, growing with what's typed), and the
+    /// value it takes when nothing is typed (the page's, project's or global variable of its name, in that order, which
+    /// its tooltip names, else its example), hinted as a secret is when it's long. A field holding several lines takes
+    /// the row's width, and in a container narrower than `widgets::NARROW_FIELDS` each part is on its own line.
+    fn fields_ui(&mut self, ui: &mut Ui, key: &str, variables: &[SqlVariable]) {
         let saved = self.saved_fields(key);
-        let mut fields: Map<String, Value> = variables.iter().map(|v| (v.name.clone(), saved.get(&v.name).cloned().unwrap_or_else(|| default_field(v, &names)))).collect();
+        let mut fields: Map<String, Value> = variables.iter().map(|v| (v.name.clone(), json!(typed(saved.get(&v.name))))).collect();
         let (project, global) = taskproxy::shell_view::variable_values(&self.app);
-        let page = self.query_values();
+        let definitions = taskproxy::shell_view::project_variables(&self.app).map(|(_, d)| d).unwrap_or_default();
+        let page = self.page_map();
+        let narrow = ui.available_width() < crate::widgets::NARROW_FIELDS;
         let mut changed = false;
         ui.push_id(("sql-fields", key), |ui| {
             for variable in variables {
                 let name = variable.name.as_str();
                 let Some(field) = fields.get_mut(name) else { continue };
-                ui.push_id(name, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let r = ui.label(name);
-                        if !variable.help.is_empty() {
-                            ui.tooltip(&r, &variable.help);
-                        }
-                        let scope = field["scope"].as_str().unwrap_or_default();
-                        let mut at = SCOPES.iter().position(|s| *s == scope).unwrap_or(0);
-                        let r = ui.combo(&format!("Source of {name}"), &mut at, &SOURCES);
-                        ui.tooltip(&r, &format!("Where {block}'s {name} comes from: typed here, or a Page, Project or Global variable"));
-                        if r.changed() {
-                            *field = if at == 0 {
-                                json!({ "text": variable.example.clone().unwrap_or_default() })
-                            } else {
-                                let found = names[at - 1].iter().find(|n| named(variable, n)).cloned().unwrap_or_default();
-                                json!({ "scope": SCOPES[at], "variable": found })
-                            };
-                            changed = true;
-                        }
-                        if at == 0 {
-                            let mut text = field["text"].as_str().unwrap_or_default().to_string();
-                            let hint = if variable.declared { format!("Value of {name} (null for none)") } else { format!("Value of {name}") };
-                            // (One row a line, so an address or a note can be typed as it's written; Enter adds a line)
-                            let rows = (text.split('\n').count()).clamp(1, 8);
-                            if ui.text_edit_multiline(&mut text, &hint, rows).changed() {
-                                *field = json!({ "text": text });
-                                changed = true;
-                            }
-                        } else {
-                            let mut linked = field["variable"].as_str().unwrap_or_default().to_string();
-                            if crate::pickers::choose(ui, &format!("{} variable for {name}", SOURCES[at]), "Choose a variable", &names[at - 1], &mut linked) {
-                                *field = json!({ "scope": SCOPES[at], "variable": linked });
-                                changed = true;
-                            }
-                            let has = match at {
-                                1 => page.get(&linked).is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty())),
-                                2 => project.get(&linked).is_some_and(|v| !v.is_null() && v.as_str() != Some("")),
-                                _ => global.get(&linked).is_some_and(|v| !v.is_null() && v.as_str() != Some("")),
-                            };
-                            if linked.is_empty() || !has {
-                                crate::widgets::badge(ui, "No value", "warning");
+                let mut text = field.as_str().unwrap_or_default().to_string();
+                let several = text.contains('\n');
+                let mut row = |ui: &mut Ui| {
+                    let r = ui.label(&format!("{name}:"));
+                    if !variable.help.is_empty() {
+                        ui.tooltip(&r, &variable.help);
+                    }
+                    let full = narrow || several;
+                    let r = crate::widgets::growing_field(ui, &mut text, &format!("Value of {name}"), full, true);
+                    ui.tooltip(&r, &format!("Typed here, this is {name}'s value; left empty, it's the Page, Project or Global variable {name}, in that order"));
+                    if r.changed() {
+                        *field = json!(text);
+                        changed = true;
+                    }
+                    match derived_value(&text, variable, &page, &project, &definitions, &global) {
+                        // (What's typed shows in its field)
+                        Some(derived) if derived.from == Source::Input => {}
+                        Some(derived) => {
+                            let r = ui.label(&shown_value(&derived.text));
+                            if let Some(from) = source_said(&derived.from) {
+                                ui.tooltip(&r, &format!("From {from}"));
                             }
                         }
-                    });
-                });
+                        None => {
+                            crate::widgets::badge(ui, "No value", "warning");
+                        }
+                    }
+                };
+                // (One layout either way, the field taking the whole row when it's full, so typing a line break keeps
+                // the field focused)
+                ui.push_id(name, |ui| ui.horizontal_wrapped(|ui| row(ui)));
             }
         });
         if changed {
@@ -917,19 +872,14 @@ impl Pages {
 mod tests {
     use super::*;
 
+    /// A value shows in full when it's short, else as a secret is hinted: its first and last three characters.
     #[test]
-    fn a_field_not_set_is_linked_to_the_variable_of_its_name_else_holds_its_example() {
-        let variable = |name: &str, example: Option<&str>| SqlVariable { name: name.to_string(), example: example.map(String::from), help: String::new(), declared: false };
-        let names = [vec![String::from("Other")], vec![String::from("customer_id")], vec![String::from("CUSTOMERID"), String::from("Email")]];
-        // (The page's first, then the project's, in any case and spelled with _ or - or not)
-        assert_eq!(default_field(&variable("Customer-Id", None), &names), json!({ "scope": "project", "variable": "customer_id" }));
-        assert_eq!(default_field(&variable("email", Some("x")), &names), json!({ "scope": "global", "variable": "Email" }));
-        assert_eq!(default_field(&variable("who", Some("ana")), &names), json!({ "text": "ana" }));
-        assert_eq!(default_field(&variable("who", None), &names), json!({ "text": "" }));
-        // (A DECLARE line's v_email is email; a parameter's isn't)
-        let declared = SqlVariable { declared: true, ..variable("v_email", Some("x")) };
-        assert_eq!(default_field(&declared, &names), json!({ "scope": "global", "variable": "Email" }));
-        assert_eq!(default_field(&variable("v_email", Some("x")), &names), json!({ "text": "x" }));
+    fn a_fields_value_shows_hinted_when_its_long() {
+        assert_eq!(shown_value("erik"), "erik");
+        assert_eq!(shown_value("abcdef"), "abcdef");
+        assert_eq!(shown_value("someone@example.com"), "som***com");
+        assert_eq!(source_said(&Source::Project(String::from("email"))).as_deref(), Some("project.email"));
+        assert_eq!(source_said(&Source::Example), None);
     }
 
     #[test]
@@ -1003,7 +953,7 @@ mod tests {
         let code = std::rc::Rc::new(std::cell::RefCell::new(String::from("@connection Files\nSELECT * FROM t WHERE path = 'C:\\'")));
         let (drawn, text) = (pages.clone(), code.clone());
         let before = JUDGED.with(|n| n.get());
-        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().query_ui(ui, &text.borrow(), "Paths", 0, false));
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().query_ui(ui, &text.borrow(), "Paths", "Paths", 0, false));
         h.set_size(fabric_ui::vec2(800.0, 600.0)).steps(5);
         assert!(h.query(fabric_ui::Role::Label, "Changes data").is_none(), "SQL Server reads it as a read");
         assert_eq!(JUDGED.with(|n| n.get()) - before, 1, "kept between frames");

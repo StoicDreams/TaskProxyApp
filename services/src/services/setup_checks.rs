@@ -17,7 +17,7 @@ use super::setup_install::{self, TOOLS};
 use crate::os::{Os, Spec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -294,6 +294,12 @@ pub fn missing_for(os: &dyn Os, root: &Path, values: &dyn Fn(&str) -> Option<Str
         .collect()
 }
 
+/// `Some` (empty) when the project's or global variable `name` has a value, as `variable_names::find` looks one up (a
+/// secret a browser is sent as its marker still has one); a requirement only asks whether it's set.
+fn has_value(name: &str, project: &HashMap<String, Value>, global: &HashMap<String, Value>) -> Option<String> {
+    super::variable_names::find(name, &super::variable_names::Scopes { page: &serde_json::Map::new(), project, global }).map(|_| String::new())
+}
+
 /// Before a project's script file runs in the open project: what it needs that's missing, said in its terminal (and as
 /// `MISSING_EVENT`, for the window's alerts), so it's seen before it fails. Nothing when it needs nothing named.
 pub(crate) async fn say_missing(app: &AppCtx, target: &super::runs::RunTarget, script: &str, run: u64) {
@@ -305,7 +311,7 @@ pub(crate) async fn say_missing(app: &AppCtx, target: &super::runs::RunTarget, s
     let (os, root, trusted, name) = (crate::os::of(app), PathBuf::from(&target.project_path), crate::shell_view::open_project_trusted(app), script.to_string());
     let env = super::project_env::for_project(app, &root).await;
     let missing = crate::app::spawn_blocking(move || {
-        let values = |key: &str| -> Option<String> { project.get(key).or_else(|| global.get(key)).filter(|v| !v.is_null() && v.as_str() != Some("")).map(|_| String::new()) };
+        let values = |key: &str| has_value(key, &project, &global);
         missing_for(os.as_ref(), &root, &values, trusted, &name, &env)
     })
     .await
@@ -378,14 +384,7 @@ pub async fn setup_check(app: AppCtx) -> Result<Value, String> {
     let trusted = crate::shell_view::open_project_trusted(&app);
     let env = super::project_env::for_project(&app, &root).await;
     crate::app::spawn_blocking(move || {
-        // (A secret a browser is sent as its marker still has a value)
-        let values = |name: &str| -> Option<String> {
-            project.get(name).or_else(|| global.get(name)).filter(|v| match v {
-                Value::String(s) => !s.is_empty(),
-                Value::Null => false,
-                _ => true,
-            }).map(|_| String::new())
-        };
+        let values = |name: &str| has_value(name, &project, &global);
         let checked: Vec<Value> = setup.requirements.iter().map(|r| check(os.as_ref(), &root, &values, r, trusted, &env)).collect();
         // (The variables without a value, for the configure steps that say to set them)
         let missing: Vec<String> = setup.requirements.iter().zip(&checked).filter(|(r, c)| !r.variable.is_empty() && c["state"] == "missing").map(|(r, _)| r.variable.clone()).collect();

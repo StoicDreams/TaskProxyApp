@@ -1208,6 +1208,29 @@ pub fn icon_buttons_width(ui: &mut Ui, texts: &[&str], gap: f32) -> f32 {
     (each + gap * texts.len().saturating_sub(1) as f32).ceil()
 }
 
+/// How narrow a block's container is before each part of a `name: field` row is on its own line.
+pub const NARROW_FIELDS: f32 = 400.0;
+/// How many characters wide a field starts.
+const FIELD_CHARS: usize = 10;
+
+/// A field as wide as `FIELD_CHARS` characters, growing with what's typed up to the row's width (all of it, on a line
+/// of its own, when `full`), drawn after its name in a `horizontal_wrapped` row, which puts it on the next line once
+/// it's wider than the room left after the name. With `lines`, it's a row tall for each line it holds (up to 8; Enter
+/// adds a line, for an address or a note); without, one line.
+pub fn growing_field(ui: &mut Ui, text: &mut String, hint: &str, full: bool, lines: bool) -> Response {
+    let theme = ui.theme().clone();
+    let rows = if lines { text.split('\n').count().clamp(1, 8) } else { 1 };
+    let least = ui.layout_text(&"0".repeat(FIELD_CHARS), theme.text_size, None).size.x;
+    let widest = text.lines().map(|line| ui.layout_text(line, theme.text_size, None).size.x).fold(0.0, f32::max);
+    let line = ui.layout_text("Ag", theme.text_size, None).size.y;
+    let room = (ui.max_rect().max.x - ui.max_rect().min.x).max(least);
+    let width = if full { room } else { (least.max(widest) + theme.button_padding.x * 2.0 + 4.0).min(room) };
+    let height = if lines { line * rows as f32 + theme.button_padding.y * 2.0 } else { theme.row_height };
+    let rect = ui.allocate(vec2(width, height));
+    let mut child = ui.child_ui(rect, fabric_ui::Direction::Vertical);
+    if lines { child.text_edit_multiline(text, hint, rows) } else { child.text_edit(text, hint) }
+}
+
 /// A one-line text field as Web UI's `webui-input-text` draws one: its `label` before it and the field filling the
 /// rest of the row (the label above it when the row is under 400 points, as Web UI's container query has it),
 /// `hint` showing while it's empty, and its value drawn as dots when `secret`. Named by its label.

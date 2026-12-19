@@ -209,6 +209,53 @@ impl<'a> tokio_postgres::types::FromSql<'a> for Raw {
     }
 }
 
+/// Which columns are booleans, for each statement of `sql` that answers with rows: its column names, and whether each
+/// is a boolean. A query run as text has `t` and `f` for them, and no types (2026-12-19: true and false showed as `t`
+/// and `f`), so each statement is described first, never run. One that can't be (a table an earlier statement makes)
+/// is left out. In a transaction, each is described in a savepoint, as a statement refused would end the transaction.
+async fn pg_column_types(client: &tokio_postgres::Client, sql: &str, in_transaction: bool) -> std::collections::VecDeque<(Vec<String>, Vec<bool>)> {
+    let mut all = std::collections::VecDeque::new();
+    for statement in super::row_statements(sql) {
+        if in_transaction && client.batch_execute("SAVEPOINT task_proxy_types").await.is_err() {
+            break;
+        }
+        let described = client.prepare(&statement).await;
+        if in_transaction {
+            let undo = if described.is_ok() { "RELEASE SAVEPOINT task_proxy_types" } else { "ROLLBACK TO SAVEPOINT task_proxy_types" };
+            if client.batch_execute(undo).await.is_err() {
+                break;
+            }
+        }
+        if let Ok(described) = described {
+            let columns = described.columns();
+            all.push_back((columns.iter().map(|c| c.name().to_string()).collect(), columns.iter().map(|c| *c.type_() == tokio_postgres::types::Type::BOOL).collect()));
+        }
+    }
+    all
+}
+
+/// Which of a result's columns are booleans, from the next described statement with the same column names (any
+/// before it are statements that answered with none), or none known.
+fn take_types(types: &mut std::collections::VecDeque<(Vec<String>, Vec<bool>)>, names: &[String]) -> Vec<bool> {
+    match types.iter().position(|(known, _)| known.as_slice() == names) {
+        Some(at) => {
+            types.drain(..at);
+            types.pop_front().map(|(_, bools)| bools).unwrap_or_default()
+        }
+        None => Vec::new(),
+    }
+}
+
+/// A value PostgreSQL sent as text: a boolean column's `t` and `f` as true and false.
+fn pg_text_value(text: Option<&str>, boolean: bool) -> Value {
+    match (text, boolean) {
+        (None, _) => Value::Null,
+        (Some("t"), true) => Value::Bool(true),
+        (Some("f"), true) => Value::Bool(false),
+        (Some(text), _) => json!(text),
+    }
+}
+
 /// Column `i` of a PostgreSQL row, by its type.
 fn pg_value(row: &tokio_postgres::Row, i: usize) -> Value {
     use tokio_postgres::types::Type;
@@ -235,11 +282,85 @@ fn pg_value(row: &tokio_postgres::Row, i: usize) -> Value {
         Type::TIMESTAMPTZ => get(row, i, |v: chrono::DateTime<chrono::Utc>| json!(v.to_rfc3339())),
         Type::DATE => get(row, i, |v: chrono::NaiveDate| json!(v.to_string())),
         Type::TIME => get(row, i, |v: chrono::NaiveTime| json!(v.to_string())),
+        // avg(), sum() of bigints, round(), and money-like columns are numeric; intervals come from subtracting times.
+        Type::NUMERIC => get(row, i, |v: Raw| pg_numeric(&v.0).map_or_else(|| json!("(numeric)"), |n| json!(n))),
+        Type::INTERVAL => get(row, i, |v: Raw| pg_interval(&v.0).map_or_else(|| json!("(interval)"), |n| json!(n))),
         other => get(row, i, |v: Raw| match std::str::from_utf8(&v.0) {
             Ok(text) if !text.contains('\0') => json!(text),
             _ => json!(format!("({}, {} bytes)", other.name(), v.0.len())),
         }),
     }
+}
+
+/// A PostgreSQL numeric as its exact decimal text, from its binary form: digit count, weight, sign, and display scale,
+/// each 16 bits, then the digits in base 10000, the first of them at 10000^weight.
+fn pg_numeric(raw: &[u8]) -> Option<String> {
+    let word = |at: usize| raw.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let (count, weight, sign, scale) = (word(0)? as usize, word(2)? as i16 as i32, word(4)?, word(6)? as usize);
+    match sign {
+        0xC000 => return Some("NaN".into()),
+        0xD000 => return Some("Infinity".into()),
+        0xF000 => return Some("-Infinity".into()),
+        0x0000 | 0x4000 => {}
+        _ => return None,
+    }
+    let digits = (0..count).map(|k| word(8 + 2 * k)).collect::<Option<Vec<u16>>>()?;
+    let digit = |group: i32| if group < 0 { 0 } else { digits.get(group as usize).copied().unwrap_or(0) };
+    let mut text = String::new();
+    if weight < 0 {
+        text.push('0');
+    } else {
+        text.push_str(&digit(0).to_string());
+        for group in 1..=weight {
+            text.push_str(&format!("{:04}", digit(group)));
+        }
+    }
+    if scale > 0 {
+        let mut fraction = String::new();
+        let mut group = weight + 1;
+        while fraction.len() < scale {
+            fraction.push_str(&format!("{:04}", digit(group)));
+            group += 1;
+        }
+        fraction.truncate(scale);
+        text.push('.');
+        text.push_str(&fraction);
+    }
+    if sign == 0x4000 && text.chars().any(|c| c.is_ascii_digit() && c != '0') {
+        text.insert(0, '-');
+    }
+    Some(text)
+}
+
+/// A PostgreSQL interval as PostgreSQL writes it (`1 mon 2 days 03:04:05.5`), from its binary form: microseconds (64
+/// bits), then days and months (32 bits each).
+fn pg_interval(raw: &[u8]) -> Option<String> {
+    let micros = i64::from_be_bytes(raw.get(0..8)?.try_into().ok()?);
+    let days = i32::from_be_bytes(raw.get(8..12)?.try_into().ok()?);
+    let months = i32::from_be_bytes(raw.get(12..16)?.try_into().ok()?);
+    let mut parts = Vec::new();
+    let (years, months) = (months / 12, months % 12);
+    let unit = |n: i32, one: &str, many: &str| format!("{n} {}", if n == 1 || n == -1 { one } else { many });
+    if years != 0 {
+        parts.push(unit(years, "year", "years"));
+    }
+    if months != 0 {
+        parts.push(unit(months, "mon", "mons"));
+    }
+    if days != 0 {
+        parts.push(unit(days, "day", "days"));
+    }
+    if micros != 0 || parts.is_empty() {
+        let sign = if micros < 0 { "-" } else { "" };
+        let all = micros.unsigned_abs();
+        let (seconds, fraction) = (all / 1_000_000, all % 1_000_000);
+        let mut time = format!("{sign}{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if fraction != 0 {
+            time.push_str(format!(".{fraction:06}").trim_end_matches('0'));
+        }
+        parts.push(time);
+    }
+    Some(parts.join(" "))
 }
 
 async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Result<Vec<ResultSet>, String> {
@@ -285,16 +406,22 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
         use futures_util::TryStreamExt;
         let mut sets = Vec::new();
         if ask.params.is_empty() {
-            // (Several statements, each value as text)
+            // (Several statements, each value as text, the types of each one's columns learned first)
+            let mut types = pg_column_types(&client, &ask.sql, !own).await;
             let mut kept: Option<Keeper> = None;
+            let mut bools: Vec<bool> = Vec::new();
             let messages = client.simple_query_raw(&ask.sql).await.map_err(error)?;
             let mut messages = std::pin::pin!(messages);
             while let Some(message) = messages.try_next().await.map_err(error)? {
                 match message {
-                    tokio_postgres::SimpleQueryMessage::RowDescription(columns) => kept = Some(Keeper::new(columns.iter().map(|c| c.name().to_string()).collect(), ask.rows)),
+                    tokio_postgres::SimpleQueryMessage::RowDescription(columns) => {
+                        let names: Vec<String> = columns.iter().map(|c| c.name().to_string()).collect();
+                        bools = take_types(&mut types, &names);
+                        kept = Some(Keeper::new(names, ask.rows));
+                    }
                     tokio_postgres::SimpleQueryMessage::Row(row) => {
                         let keeper = kept.get_or_insert_with(|| Keeper::new(row.columns().iter().map(|c| c.name().to_string()).collect(), ask.rows));
-                        keeper.push(|| (0..row.len()).map(|i| row.get(i).map_or(Value::Null, |v| json!(v))).collect());
+                        keeper.push(|| (0..row.len()).map(|i| pg_text_value(row.get(i), bools.get(i).copied().unwrap_or(false))).collect());
                         if ask.read_only && keeper.set.truncated {
                             stopped = true;
                             sets.extend(kept.take().map(|k| k.set));
@@ -690,5 +817,44 @@ mod tests {
     fn tls_trusting_the_servers_certificate_is_set_up_with_the_apps_crypto() {
         let config = tls_config(true).expect("TLS sets up");
         assert!(config.crypto_provider().cipher_suites.iter().any(|s| s.version() == &rustls::version::TLS13));
+    }
+
+    /// The binary form of a numeric, as PostgreSQL sends it.
+    fn numeric(weight: i16, sign: u16, scale: u16, digits: &[u16]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for word in [digits.len() as u16, weight as u16, sign, scale].into_iter().chain(digits.iter().copied()) {
+            raw.extend_from_slice(&word.to_be_bytes());
+        }
+        raw
+    }
+
+    /// Numerics, such as avg() and round() return, show as PostgreSQL writes them, not as their size in bytes.
+    #[test]
+    fn numerics_show_their_exact_decimal_value() {
+        assert_eq!(pg_numeric(&numeric(0, 0, 0, &[242])).as_deref(), Some("242"));
+        assert_eq!(pg_numeric(&numeric(1, 0, 0, &[1, 2345])).as_deref(), Some("12345"));
+        assert_eq!(pg_numeric(&numeric(1, 0, 2, &[1, 2345, 6700])).as_deref(), Some("12345.67"));
+        assert_eq!(pg_numeric(&numeric(-1, 0, 4, &[50])).as_deref(), Some("0.0050"));
+        assert_eq!(pg_numeric(&numeric(0, 0x4000, 1, &[3, 1000])).as_deref(), Some("-3.1"));
+        // Bytes PostgreSQL 18's numeric_send gave for 12345.67.
+        assert_eq!(pg_numeric(&[0, 3, 0, 1, 0, 0, 0, 2, 0, 1, 0x09, 0x29, 0x1a, 0x2c]).as_deref(), Some("12345.67"));
+        assert_eq!(pg_numeric(&numeric(2, 0, 0, &[1])).as_deref(), Some("100000000"));
+        assert_eq!(pg_numeric(&numeric(0, 0, 2, &[])).as_deref(), Some("0.00"));
+        assert_eq!(pg_numeric(&numeric(0, 0xC000, 0, &[])).as_deref(), Some("NaN"));
+        assert_eq!(pg_numeric(&[0, 1]), None);
+    }
+
+    /// Intervals, such as subtracting times gives, show as PostgreSQL writes them.
+    #[test]
+    fn intervals_show_as_postgresql_writes_them() {
+        let interval = |micros: i64, days: i32, months: i32| [&micros.to_be_bytes()[..], &days.to_be_bytes(), &months.to_be_bytes()].concat();
+        assert_eq!(pg_interval(&interval(3_723_500_000, 0, 0)).as_deref(), Some("01:02:03.5"));
+        assert_eq!(pg_interval(&interval(0, 2, 14)).as_deref(), Some("1 year 2 mons 2 days"));
+        assert_eq!(pg_interval(&interval(-90_000_000, 1, 0)).as_deref(), Some("1 day -00:01:30"));
+        assert_eq!(pg_interval(&interval(0, 0, 0)).as_deref(), Some("00:00:00"));
+        // Bytes PostgreSQL 18's interval_send gave for '1 year 2 mons 2 days 01:02:03.5'.
+        let sent = [0, 0, 0, 0, 0xdd, 0xf0, 0x19, 0xe0, 0, 0, 0, 2, 0, 0, 0, 0x0e];
+        assert_eq!(pg_interval(&sent).as_deref(), Some("1 year 2 mons 2 days 01:02:03.5"));
+        assert_eq!(pg_interval(&[0; 4]), None);
     }
 }

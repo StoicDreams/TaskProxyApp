@@ -673,39 +673,57 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
     db_query_with(app, text, page, page_values, None, changes, confirmed, redact).await
 }
 
-/// A field's value, by its variable's name: typed (`{"text": ...}`), or linked to a variable
-/// (`{"scope": "page" | "project" | "global", "variable": name}`), with whether it's secret (a global variable's
-/// always is, a project's as its definition says). A link to a variable with no value says so.
-fn field_value(name: &str, field: &Value, page: &Map<String, Value>, project: &std::collections::HashMap<String, Value>, definitions: &[String], global: &std::collections::HashMap<String, Value>) -> Result<super::page_requests::Filled, String> {
-    use super::page_requests::Filled;
-    if let Some(text) = field.get("text") {
-        return Ok(Filled { text: text.as_str().unwrap_or_default().to_string(), secret: false });
-    }
-    let scope = field["scope"].as_str().unwrap_or_default();
-    let variable = field["variable"].as_str().unwrap_or_default();
-    let (value, secret) = match scope {
-        "page" => (page.get(variable), false),
-        "project" => (project.get(variable).filter(|_| !variable.starts_with('_')), crate::services::secrets::secret_keys(definitions, &[]).iter().any(|k| k == variable)),
-        "global" => (global.get(variable), true),
-        other => return Err(format!("{name}'s field is linked to {other}, which isn't Page, Project or Global.")),
-    };
-    let value = value.filter(|_| !crate::services::secrets::is_app_key(variable));
-    let text = match value {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(v @ (Value::Bool(_) | Value::Number(_))) => Some(v.to_string()),
-        _ => None,
-    };
-    let scope_name = match scope {
-        "page" => "Page",
-        "project" => "Project",
-        _ => "Global",
-    };
-    text.map(|text| Filled { text, secret }).ok_or_else(|| format!("{name} is linked to the {scope_name} variable {variable}, which has no value."))
+/// Where a block's variable got its value: typed in its field, a Page, Project or Global variable (named as it's
+/// written there), or its example in the block.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Input,
+    Page(String),
+    Project(String),
+    Global(String),
+    Example,
 }
 
-/// `db_query`, with the block's fields (`fields`, by variable name: see `field_value`) giving its variables' values:
-/// a `{NAME}` without one takes the page's, project's or global value of its name, else its example; a `DO` block's
-/// `DECLARE` line without one stays as written.
+/// A block's variable's value: its text, whether it's secret, and where it came from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Derived {
+    pub text: String,
+    pub secret: bool,
+    pub from: Source,
+}
+
+/// The value `variable` takes, with `input` typed in its field: that, when it's not empty; else the page's,
+/// project's or global variable of its name, in that order (a `DECLARE` line's also without PL/pgSQL's `v_`, `p_` or
+/// `l_` before it, so `v_email` takes `email`); else its example. None when it has none of them.
+pub fn derived_value(input: &str, variable: &SqlVariable, page: &Map<String, Value>, project: &std::collections::HashMap<String, Value>, definitions: &[String], global: &std::collections::HashMap<String, Value>) -> Option<Derived> {
+    use super::variable_names::{Scope, Scopes, find};
+    if !input.is_empty() {
+        return Some(Derived { text: input.to_string(), secret: false, from: Source::Input });
+    }
+    let bare = variable.declared.then(|| ["v_", "p_", "l_"].iter().find_map(|p| variable.name.get(..2).filter(|s| s.eq_ignore_ascii_case(p)).map(|_| &variable.name[2..]))).flatten();
+    for name in std::iter::once(variable.name.as_str()).chain(bare) {
+        if let Some(found) = find(name, &Scopes { page, project, global }) {
+            let key = found.key.to_string();
+            let from = match found.scope {
+                Scope::Page => Source::Page(key),
+                Scope::Project => Source::Project(key),
+                Scope::Global => Source::Global(key),
+            };
+            return Some(Derived { text: found.text(), secret: found.secret(definitions), from });
+        }
+    }
+    variable.example.clone().map(|text| Derived { text, secret: false, from: Source::Example })
+}
+
+/// What's typed in a block's field: kept as text, or (as fields were first kept) `{"text": ...}`; nothing for a field
+/// kept linked to a variable, which now takes the variable of its name unless something is typed.
+fn typed(field: &Value) -> &str {
+    field.as_str().or_else(|| field["text"].as_str()).unwrap_or_default()
+}
+
+/// `db_query`, with what's typed in the block's fields (`fields`, by variable name) giving its variables' values: a
+/// variable with nothing typed takes the page's, project's or global value of its name, else its example
+/// (`derived_value`); a `DO` block's `DECLARE` line left at its example stays as written.
 #[allow(clippy::too_many_arguments)]
 pub async fn db_query_with(app: &AppCtx, text: String, page: Option<String>, page_values: Option<Map<String, Value>>, fields: Option<Map<String, Value>>, changes: bool, confirmed: bool, redact: bool) -> Result<Value, String> {
     let (path, project, definitions, global) = super::page_requests::current(app)?;
@@ -730,32 +748,34 @@ pub async fn db_query_with(app: &AppCtx, text: String, page: Option<String>, pag
         crate::services::page_scripts::require_confirmed(app.state::<crate::datatypes::CurrentProject>(), confirmed)?;
     }
     let target = target_of(&root, &connection, &env, &project, &global)?.through_vpn(app).await?;
-    // The fields' values, by variable
+    // Each variable's value: typed in its field, else the page's, project's or global variable of its name, else its
+    // example
     let page_values = page_values.unwrap_or_default();
     let fields = fields.unwrap_or_default();
     let variables = sql_variables(&block.sql, &target.kind);
-    let mut filled: std::collections::HashMap<String, super::page_requests::Filled> = std::collections::HashMap::new();
+    let mut filled: std::collections::HashMap<String, Derived> = std::collections::HashMap::new();
     for variable in &variables {
-        if let Some((_, field)) = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&variable.name)) {
-            filled.insert(variable.name.to_lowercase(), field_value(&variable.name, field, &page_values, &project, &definitions, &global)?);
+        let input = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&variable.name)).map(|(_, f)| typed(f)).unwrap_or_default();
+        if let Some(derived) = derived_value(input, variable, &page_values, &project, &definitions, &global) {
+            filled.insert(variable.name.to_lowercase(), derived);
         }
     }
-    // A DO block's DECLARE lines set to theirs, then the query's names filled as parameters
-    let declared: std::collections::HashMap<String, String> = variables.iter().filter(|v| v.declared).filter_map(|v| filled.get(&v.name.to_lowercase()).map(|f| (v.name.clone(), f.text.clone()))).collect();
+    // A DO block's DECLARE lines set to theirs (one left at its example stays as written), then the query's names
+    // filled as parameters
+    let declared: std::collections::HashMap<String, String> = variables
+        .iter()
+        .filter(|v| v.declared)
+        .filter_map(|v| filled.get(&v.name.to_lowercase()).filter(|d| d.from != Source::Example).map(|d| (v.name.clone(), d.text.clone())))
+        .collect();
     let (sql, names) = with_parameters(&fill_declared(&block.sql, &declared), &target.kind);
-    let values = super::page_requests::values_for(&names.iter().map(|n| format!("{{{n}}}")).collect::<String>(), &page_values, &project, &definitions, &global);
     let mut params = Vec::new();
     for name in &names {
-        let example = variables.iter().find(|v| v.name.eq_ignore_ascii_case(name)).and_then(|v| v.example.clone());
-        let value = match (filled.get(&name.to_lowercase()), values.get(name), example) {
-            (Some(field), _, _) => field.text.clone(),
-            (None, Some(named), _) => named.text.clone(),
-            (None, None, Some(example)) => example,
-            (None, None, None) => return Err(format!("{{{name}}} has no value: fill in its field, or set it on the page or in Variables.")),
-        };
-        params.push(value);
+        match filled.get(&name.to_lowercase()) {
+            Some(derived) => params.push(derived.text.clone()),
+            None => return Err(format!("{{{name}}} has no value: type one in its field, or set it on the page or in Variables.")),
+        }
     }
-    let mut secrets: Vec<String> = values.values().chain(filled.values()).filter(|f| f.secret && !f.text.is_empty()).map(|f| f.text.clone()).collect();
+    let mut secrets: Vec<String> = filled.values().filter(|f| f.secret && !f.text.is_empty()).map(|f| f.text.clone()).collect();
     if !target.password.is_empty() {
         secrets.push(target.password.clone());
     }
@@ -813,6 +833,29 @@ pub(crate) fn lone_call(sql: &str) -> bool {
     let code: String = chars.iter().map(|&(c, code)| if code { c } else { ' ' }).collect();
     let code = code.trim().trim_end_matches(';');
     clear && !code.contains(';') && code.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("call"))
+}
+
+/// The statements of PostgreSQL `sql` that can answer with rows (a read, or a change `RETURNING` them), split at the
+/// `;` between statements, not those in text, quoted names or comments.
+pub(crate) fn row_statements(sql: &str) -> Vec<String> {
+    const READS: [&str; 7] = ["select", "with", "values", "table", "show", "explain", "fetch"];
+    let (chars, _) = code_chars(sql, readings("postgres")[0]);
+    let mut all = Vec::new();
+    let (mut text, mut code) = (String::new(), String::new());
+    for (c, is_code) in chars.into_iter().chain([(';', true)]) {
+        if c == ';' && is_code {
+            let words: Vec<String> = code.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+            if words.first().is_some_and(|w| READS.contains(&w.as_str())) || words.iter().any(|w| w == "returning") {
+                all.push(text.trim().to_string());
+            }
+            text.clear();
+            code.clear();
+        } else {
+            text.push(c);
+            code.push(if is_code { c } else { ' ' });
+        }
+    }
+    all
 }
 
 /// What starts the error of a read that tried to change data, which can run again as a change.

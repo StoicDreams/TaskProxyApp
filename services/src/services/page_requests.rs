@@ -229,35 +229,12 @@ pub(crate) struct Filled {
     pub(crate) secret: bool,
 }
 
-/// The value each token of `text` takes: the page's first, then the closest spelling of the project's and global ones,
-/// the project's first (as each scope is switched on), never the app's own keys. Global values and the project's secret variables are secret.
+/// The value each token of `text` takes, as every page block looks one up (`variable_names::find`): the page's,
+/// then the project's, then the global one, the first with a value. Global values and the project's secret variables
+/// are secret.
 pub(crate) fn values_for(text: &str, page: &Map<String, Value>, project: &HashMap<String, Value>, definitions: &[String], global: &HashMap<String, Value>) -> HashMap<String, Filled> {
-    let on = |key: &str| global.get(key).is_none_or(|v| v.as_bool() != Some(false));
-    let secret_project = crate::services::secrets::secret_keys(definitions, &[]);
-    let text_of = |v: &Value| match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Null => None,
-        Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
-        _ => None,
-    };
-    use super::variable_names::closest;
-    let find = |token: &str| -> Option<Filled> {
-        let yours = |k: &str| !crate::services::secrets::is_app_key(k);
-        if on("app-env-page-enabled")
-            && let Some(v) = closest(page.iter().filter(|(k, v)| yours(k) && !crate::services::secrets::is_marker(v)).map(|(k, v)| (0, k.as_str(), v)), token)
-        {
-            return text_of(v).map(|text| Filled { text, secret: false });
-        }
-        // (The project's and global ones together, so a global variable named exactly so isn't passed over for a
-        // project's that's only spelled alike)
-        let project = project.iter().filter(|(k, _)| on("app-env-project-enabled") && !k.starts_with('_') && yours(k)).map(|(k, v)| (0, k.as_str(), (v, secret_project.contains(k))));
-        let global = global.iter().filter(|(k, _)| on("app-env-global-enabled") && yours(k)).map(|(k, v)| (1, k.as_str(), (v, true)));
-        if let Some((v, secret)) = closest(project.chain(global), token) {
-            return text_of(v).map(|text| Filled { text, secret });
-        }
-        None
-    };
-    tokens(text).into_iter().filter_map(|t| find(&t).map(|f| (t, f))).collect()
+    let scopes = super::variable_names::Scopes { page, project, global };
+    tokens(text).into_iter().filter_map(|t| super::variable_names::find(&t, &scopes).map(|f| (t, Filled { text: f.text(), secret: f.secret(definitions) }))).collect()
 }
 
 /// An address's scheme, host and port (`https://api.example.com:8443`), lowercased.

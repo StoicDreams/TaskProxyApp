@@ -71,7 +71,7 @@ pub(crate) mod task_manager;
 pub mod tasks;
 pub(crate) mod terminal_controller;
 pub mod updates;
-pub(crate) mod variable_names;
+pub mod variable_names;
 pub mod web_icons;
 pub mod whole_files;
 

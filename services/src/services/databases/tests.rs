@@ -193,26 +193,53 @@ async fn a_query_runs_with_its_values_as_parameters_and_is_kept_with_its_page() 
     assert!(missing.contains("{ORDER_ID} has no value"), "{missing}");
 }
 
-/// A block's fields give its variables' values: typed, or linked to a page, project or global variable; a variable
-/// without a field takes the value of its name, else its example; a link to a variable with no value says so.
+/// A block's variable takes what's typed in its field; with nothing typed, the page's variable of its name, else the
+/// project's, else the global one, passing over one set empty; else its example; else it has no value.
 #[tokio::test]
-async fn a_blocks_fields_give_its_variables_values_typed_or_linked() {
+async fn a_blocks_variables_take_whats_typed_else_the_page_project_then_global_variable() {
     let dir = tempfile::tempdir().unwrap();
     let (app, root) = sqlite_project(dir.path());
     app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([root]));
-    app.state::<CurrentProject>().lock().unwrap().data.insert(String::from("Who"), json!("ana"));
     let query = String::from("SELECT id FROM orders WHERE customer = {who = 'sam'} AND total > {least = 0} ORDER BY id");
     let run = |fields: Value, page: Value| db_query_with(&app, query.clone(), None, page.as_object().cloned(), fields.as_object().cloned(), false, false, false);
     let rows = |answer: Result<Value, String>| answer.unwrap()["sets"][0]["rows"].clone();
-    // (Typed)
-    assert_eq!(rows(run(json!({ "who": { "text": "sam" }, "least": { "text": "5" } }), json!({})).await), json!([[1]]));
-    // (Linked to a page variable, and to a project one)
-    assert_eq!(rows(run(json!({ "WHO": { "scope": "page", "variable": "Customer" } }), json!({ "Customer": "sam" })).await), json!([[1], [3]]));
-    assert_eq!(rows(run(json!({ "who": { "scope": "project", "variable": "Who" } }), json!({})).await), json!([[2]]));
-    // (No field: the project's variable of its name; none for `least`: its example)
-    assert_eq!(rows(run(json!({}), json!({})).await), json!([[2]]));
-    let unset = run(json!({ "who": { "scope": "global", "variable": "Nobody" } }), json!({})).await.unwrap_err();
-    assert_eq!(unset, "who is linked to the Global variable Nobody, which has no value.");
+    // (Nothing set anywhere: the examples)
+    assert_eq!(rows(run(json!({}), json!({})).await), json!([[1], [3]]));
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("who"), json!("ana"));
+    assert_eq!(rows(run(json!({}), json!({})).await), json!([[2]]), "the global variable");
+    app.state::<CurrentProject>().lock().unwrap().data.insert(String::from("who"), json!(""));
+    assert_eq!(rows(run(json!({}), json!({})).await), json!([[2]]), "the project's, set empty, passed over");
+    app.state::<CurrentProject>().lock().unwrap().data.insert(String::from("who"), json!("sam"));
+    assert_eq!(rows(run(json!({}), json!({})).await), json!([[1], [3]]), "the project's before the global one");
+    assert_eq!(rows(run(json!({}), json!({ "who": "ana" })).await), json!([[2]]), "the page's before the project's");
+    // (Typed: before them all, and empty typed is nothing typed)
+    assert_eq!(rows(run(json!({ "WHO": "sam", "least": "5" }), json!({ "who": "ana" })).await), json!([[1]]));
+    assert_eq!(rows(run(json!({ "who": "" }), json!({ "who": "ana" })).await), json!([[2]]));
+    // (No example and no value anywhere)
+    let missing = db_query_with(&app, String::from("SELECT id FROM orders WHERE id = {nobody}"), None, None, None, false, false, false).await.unwrap_err();
+    assert!(missing.contains("{nobody} has no value"), "{missing}");
+}
+
+/// A variable's value says where it came from, with the variable's name as it's written there, and a secret stays
+/// secret: the project's secret variables and every global one.
+#[test]
+fn a_derived_value_says_where_it_came_from() {
+    let variable = |name: &str, example: Option<&str>, declared: bool| SqlVariable { name: name.into(), example: example.map(String::from), help: String::new(), declared };
+    let page = json!({ "Search": "pg" }).as_object().unwrap().clone();
+    let project: std::collections::HashMap<String, Value> = [("token".to_string(), json!("t0ken_value")), ("email".to_string(), json!("a@b.c"))].into();
+    let global: std::collections::HashMap<String, Value> = [("region".to_string(), json!("west"))].into();
+    let definitions = vec![String::from("token|secret|")];
+    let derive = |input: &str, v: &SqlVariable| derived_value(input, v, &page, &project, &definitions, &global);
+    let d = derive("", &variable("search", Some("x"), false)).unwrap();
+    assert_eq!((d.text.as_str(), d.from, d.secret), ("pg", Source::Page(String::from("Search")), false));
+    let d = derive("", &variable("token", None, false)).unwrap();
+    assert_eq!((d.from, d.secret), (Source::Project(String::from("token")), true));
+    let d = derive("", &variable("region", None, false)).unwrap();
+    assert_eq!((d.from, d.secret), (Source::Global(String::from("region")), true));
+    assert_eq!(derive("typed", &variable("region", None, false)).unwrap().from, Source::Input);
+    assert_eq!(derive("", &variable("missing", Some("ex"), false)).unwrap().from, Source::Example);
+    assert_eq!(derive("", &variable("missing", None, false)), None);
+    assert_eq!(derive("", &variable("v_email", Some("x"), true)).unwrap().from, Source::Project(String::from("email")), "a DECLARE line's v_ left out");
 }
 
 /// What ran is kept with the project it ran in: once another project is open, that one's log isn't given it.
@@ -454,6 +481,12 @@ async fn a_sqlite_change_over_its_limit_is_rolled_back() {
 /// rest of a table too large to send. With no rows, a simple query is done at once, but one naming `DeletePost` in a
 /// read-only transaction is refused as PostgreSQL refuses a change there. It says what it was asked.
 async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    played_postgres(rows, 25).await
+}
+
+/// `endless_postgres` with its one column, `n`, of the type numbered `column_type` (25 text, 16 boolean, whose rows are
+/// `t` and `f` by turns).
+async fn played_postgres(rows: usize, column_type: i32) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -464,10 +497,10 @@ async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<
         let message = |kind: u8, body: &[u8]| [&[kind][..], &(body.len() as i32 + 4).to_be_bytes(), body].concat();
         let mut description = 1i16.to_be_bytes().to_vec();
         description.extend_from_slice(b"n\0");
-        description.extend_from_slice(&[0i32.to_be_bytes().as_slice(), &0i16.to_be_bytes(), &25i32.to_be_bytes(), &(-1i16).to_be_bytes(), &(-1i32).to_be_bytes(), &0i16.to_be_bytes()].concat());
+        description.extend_from_slice(&[0i32.to_be_bytes().as_slice(), &0i16.to_be_bytes(), &column_type.to_be_bytes(), &(-1i16).to_be_bytes(), &(-1i32).to_be_bytes(), &0i16.to_be_bytes()].concat());
         let table = |mut out: Vec<u8>| {
             for n in 0..rows {
-                let value = n.to_string();
+                let value = if column_type == 16 { String::from(if n % 2 == 0 { "t" } else { "f" }) } else { n.to_string() };
                 out.extend(message(b'D', &[1i16.to_be_bytes().as_slice(), &(value.len() as i32).to_be_bytes(), value.as_bytes()].concat()));
             }
             out
@@ -496,7 +529,10 @@ async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<
                 b'Q' => {
                     let sql = text(&body);
                     heard.lock().unwrap().push(sql.clone());
-                    if ["BEGIN", "ROLLBACK", "COMMIT"].iter().any(|w| sql.starts_with(w)) {
+                    if ["SAVEPOINT", "RELEASE", "ROLLBACK TO"].iter().any(|w| sql.starts_with(w)) {
+                        let word = sql.split_whitespace().next().unwrap_or_default();
+                        [message(b'C', format!("{word}\0").as_bytes()), message(b'Z', b"T")].concat()
+                    } else if ["BEGIN", "ROLLBACK", "COMMIT"].iter().any(|w| sql.starts_with(w)) {
                         read_only = sql == "BEGIN READ ONLY";
                         let word = sql.split_whitespace().next().unwrap_or_default();
                         [message(b'C', format!("{word}\0").as_bytes()), message(b'Z', b"T")].concat()
@@ -525,6 +561,8 @@ async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<
                     [message(b'1', b""), message(b't', &[1i16.to_be_bytes().as_slice(), &25i32.to_be_bytes()].concat()), message(b'T', &description), message(b'Z', b"T")].concat()
                 }
                 b'S' if executed => table(message(b'2', b"")),
+                // (A statement closed)
+                b'S' => [message(b'3', b""), message(b'Z', b"T")].concat(),
                 b'X' => return,
                 _ => continue,
             };
@@ -556,8 +594,27 @@ async fn a_postgres_read_stops_once_it_has_the_rows_it_keeps() {
         let ask = Ask { sql: String::from(sql), params, read_only: true, rows: 3, timeout: Duration::from_secs(60) };
         let sets = tokio::time::timeout(Duration::from_secs(60), drivers::run(crate::os::of(&app), target, ask)).await.expect("it stops once it has its rows").unwrap();
         assert_eq!((sets[0].rows.clone(), sets[0].truncated), (vec![vec![json!("0")], vec![json!("1")], vec![json!("2")]], true), "{sql}");
-        assert_eq!(asked.lock().unwrap()[..2], [String::from("BEGIN READ ONLY"), String::from(sql)]);
+        let asked = asked.lock().unwrap();
+        assert!(asked[0] == "BEGIN READ ONLY" && asked.last().is_some_and(|last| last == sql), "{asked:?}");
     }
+}
+
+/// A PostgreSQL boolean shows as true or false, not the `t` and `f` a query run as text sends: each statement's columns
+/// are described first, and only a boolean column's values are read as booleans (2026-12-19).
+#[tokio::test]
+async fn a_postgres_boolean_shows_as_true_or_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    crate::os::play(&app);
+    for (column_type, want) in [(16, [json!(true), json!(false)]), (25, [json!("0"), json!("1")])] {
+        let (port, _) = played_postgres(2, column_type).await;
+        let target = Target { kind: String::from("postgres"), host: String::from("127.0.0.1"), port, database: String::from("shop"), user: String::from("pat"), password: String::new(), file: PathBuf::new(), namespace: String::new(), tls: String::from("disable"), trust_cert: false, via: None };
+        let ask = Ask { sql: String::from("SELECT n FROM t"), params: Vec::new(), read_only: true, rows: 1, timeout: Duration::from_secs(60) };
+        let sets = tokio::time::timeout(Duration::from_secs(60), drivers::run(crate::os::of(&app), target, ask)).await.unwrap().unwrap();
+        assert_eq!(sets[0].rows, vec![vec![want[0].clone()]], "column type {column_type}");
+    }
+    assert_eq!(row_statements("select 1; insert into t values (';'); delete from t returning id; -- select\n with a as (select 2) select * from a"), ["select 1", "delete from t returning id", "-- select\n with a as (select 2) select * from a"]);
+    assert!(row_statements("update t set a = 'select'; do $$ begin perform 1; end $$").is_empty());
 }
 
 /// A PostgreSQL change that's only a procedure called runs outside a transaction, as a procedure that commits can't

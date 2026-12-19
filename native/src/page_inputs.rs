@@ -70,24 +70,42 @@ impl Pages {
         };
         let now = self.page_value(&input.variable).unwrap_or_default();
         let mut value = now.clone();
-        ui.label(&input.label);
+        // (`label: field` on one line, the field growing with what's typed and on the next line only once it's too
+        // wide for the room after its label, or narrower than `widgets::NARROW_FIELDS`)
+        let narrow = ui.available_width() < crate::widgets::NARROW_FIELDS;
+        let label = format!("{}:", input.label);
         match &input.kind {
             Kind::Text => {
-                ui.text_edit(&mut value, &input.label);
+                ui.push_id(("input", &input.variable), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&label);
+                        crate::widgets::growing_field(ui, &mut value, &input.label, narrow, false);
+                    })
+                });
             }
+            // (Several lines, as a commit message: the field under its label, the row's width)
             Kind::Message => {
+                ui.label(&label);
                 ui.text_edit_multiline(&mut value, &input.label, 4);
             }
             Kind::Choice(options) => {
                 let labels: Vec<&str> = options.iter().map(String::as_str).collect();
                 let mut at = options.iter().position(|o| *o == value).unwrap_or(usize::MAX);
-                if ui.combo(&input.label, &mut at, &labels).changed()
-                    && let Some(chosen) = options.get(at)
-                {
-                    value = chosen.clone();
-                }
+                ui.push_id(("input", &input.variable), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&label);
+                        if ui.combo(&input.label, &mut at, &labels).changed()
+                            && let Some(chosen) = options.get(at)
+                        {
+                            value = chosen.clone();
+                        }
+                    })
+                });
             }
-            Kind::File(filter) => self.file_input_ui(ui, &input.label, filter, &mut value),
+            Kind::File(filter) => {
+                ui.label(&label);
+                self.file_input_ui(ui, &input.label, filter, &mut value);
+            }
         }
         if value != now {
             self.set_value(&input.variable, &value);

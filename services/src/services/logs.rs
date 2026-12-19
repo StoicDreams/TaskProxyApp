@@ -250,15 +250,11 @@ pub(crate) fn root(app: &AppCtx) -> Result<PathBuf, String> {
     if path.is_empty() { Err(String::from("Open a project to read its logs.")) } else { Ok(PathBuf::from(path)) }
 }
 
-/// `text` with each `{NAME}` of `values` (their names any case) filled with its value, in one pass: a value naming a
-/// `{NAME}` is left as it is, never filled in turn.
-pub(crate) fn fill(text: &str, values: &[(String, Value)]) -> String {
-    let value_of = |name: &str| {
-        super::variable_names::closest_in_case(values.iter().enumerate().filter(|(_, (_, v))| !v.is_null()).map(|(at, (n, v))| (at, n.as_str(), v)), name).map(|value| match value {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-    };
+/// `text` with each `{NAME}` filled with the variable it names (`variable_names::find`: the page's, the project's,
+/// then the global one, the first with a value), in one pass: a value naming a `{NAME}` is left as it is, never filled
+/// in turn.
+pub(crate) fn fill(text: &str, values: &super::variable_names::Scopes) -> String {
+    let value_of = |name: &str| super::variable_names::find(name, values).map(|f| f.text());
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find('{') {
@@ -654,8 +650,7 @@ pub(crate) fn ssh_spec(app: &AppCtx, source: &LogSource, command: &str) -> Resul
     }
     if !source.key.trim().is_empty() {
         let (project, global) = crate::shell_view::variable_values(app);
-        let values: Vec<(String, Value)> = project.into_iter().chain(global).collect();
-        let key = fill(source.key.trim(), &values);
+        let key = fill(source.key.trim(), &super::variable_names::Scopes { page: &serde_json::Map::new(), project: &project, global: &global });
         let home = crate::os::of(app).home();
         let key = local_path(Path::new(""), home.as_deref(), &key);
         spec = spec.args(["-i".to_string(), key.to_string_lossy().to_string()]);
@@ -1057,15 +1052,19 @@ pub(crate) mod tests {
 
     #[test]
     fn every_place_a_value_is_named_is_filled_any_case() {
-        let values = vec![(String::from("Env"), serde_json::json!("prod")), (String::from("loop"), serde_json::json!("{LOOP}"))];
+        let fill = |text: &str, values: &[(&str, Value)]| {
+            let project: HashMap<String, Value> = values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            super::fill(text, &super::super::variable_names::Scopes { page: &serde_json::Map::new(), project: &project, global: &HashMap::new() })
+        };
+        let values = [("Env", serde_json::json!("prod")), ("loop", serde_json::json!("{LOOP}"))];
         assert_eq!(fill("~/.ssh/{env}/{ENV}.pem é {Env}", &values), "~/.ssh/prod/prod.pem é prod");
         assert_eq!(fill("{loop}-{loop}", &values), "{LOOP}-{LOOP}");
         assert_eq!(fill("{", &values), "{");
         // (A value naming another's token is never filled in turn)
-        let chained = vec![(String::from("a"), Value::from("{b}")), (String::from("b"), Value::from("secret"))];
+        let chained = [("a", Value::from("{b}")), ("b", Value::from("secret"))];
         assert_eq!(fill("{a} {B}", &chained), "{b} secret");
         // (Its own name before another case of it, whichever comes first)
-        let alike = vec![(String::from("KEY"), Value::from("one")), (String::from("key"), Value::from("two"))];
+        let alike = [("KEY", Value::from("one")), ("key", Value::from("two"))];
         assert_eq!(fill("{key} {KEY} {Key}", &alike), "two one one");
     }
 

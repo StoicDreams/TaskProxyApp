@@ -9,7 +9,7 @@
 //! as the web one keeps them (`_pageDrafts`), so either app picks up where the other left off.
 
 use fabric_ui::{Color, Direction, Rect, Role, Sense, Ui, vec2};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -408,32 +408,21 @@ pub fn script_vars(script: &str, language: ScriptLanguage) -> Vec<String> {
     taskproxy::shell_view::script_variables(script, language)
 }
 
+/// The page's values, the project's and the global ones, as a page's prose is filled from them.
+type PageScopes = (Map<String, Value>, HashMap<String, Value>, HashMap<String, Value>);
+
 /// A key as its `{PLACEHOLDER}`, as Web UI's `toSnake` then upper case make it (`gitPat` is `GIT_PAT`).
 pub fn token_of(key: &str) -> String {
-    let mut snake = String::new();
-    for c in key.trim().chars() {
-        if c.is_ascii_uppercase() {
-            snake.push('_');
-            snake.push(c.to_ascii_lowercase());
-        } else {
-            snake.push(c);
-        }
-    }
-    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[-_ ]+").expect("pattern"));
-    let collapsed = RE.replace_all(&snake, "_");
-    collapsed.to_uppercase()
+    taskproxy::services::variable_names::to_snake(key, "_").to_uppercase()
 }
 
-/// Prose with its `{PLACEHOLDERS}` filled in from `values` (key, value; earlier ones first), as Web UI fills a
-/// page's: by each key's token, a few passes so values can hold placeholders, a missing value as nothing. The app's
-/// own (`{APP_*}`, `{SESSION_*}`, `{PAGE_PATH}`) are left as written, as `withoutAppTokens` keeps them.
-pub fn fill(text: &str, values: &[(String, Value)]) -> String {
+/// Prose with its `{PLACEHOLDERS}` filled in, each with the variable it names (`variable_names::find`: the page's,
+/// then the project's, then the global one, the first with a value), as Web UI fills a page's: a few passes so values
+/// can hold placeholders, one with no value left as written. The app's own (`{APP_*}`, `{SESSION_*}`, `{PAGE_PATH}`)
+/// are left as written, as `withoutAppTokens` keeps them.
+pub fn fill(text: &str, values: &taskproxy::services::variable_names::Scopes) -> String {
     if !text.contains('{') {
         return text.to_string();
-    }
-    let mut tokens: HashMap<String, &Value> = HashMap::new();
-    for (key, value) in values {
-        tokens.entry(token_of(key)).or_insert(value);
     }
     static APP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:(?:APP|SESSION)_[A-Z0-9_]*|PAGE_PATH)$").expect("pattern"));
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{([^{}\s]+)\}").expect("pattern"));
@@ -444,14 +433,10 @@ pub fn fill(text: &str, values: &[(String, Value)]) -> String {
         let next = re
             .replace_all(&text, |c: &regex::Captures| {
                 let token = &c[1];
-                match tokens.get(token).filter(|_| !app.is_match(token)) {
-                    Some(value) => {
+                match taskproxy::services::variable_names::find(token, values).filter(|_| !app.is_match(token)) {
+                    Some(found) => {
                         replaced = true;
-                        match value {
-                            Value::Null => String::new(),
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        }
+                        found.text()
                     }
                     None => c[0].to_string(),
                 }
@@ -728,7 +713,7 @@ pub struct Pages {
     highlights: crate::code_block::Highlights,
     /// What this frame fills `{PLACEHOLDERS}` with (read once a frame, not once a segment), and each segment's parts
     /// and each prose part filled as they were for it: worked out again only when the text or the values change.
-    values_now: Vec<(String, Value)>,
+    values_now: PageScopes,
     parts_of: HashMap<String, std::rc::Rc<Vec<Part>>>,
     /// Each segment's height as last drawn, by its text's hash: (the width it was drawn at, its height). A segment out
     /// of sight is skipped with it (or an estimate before it's first drawn), and up to `MEASURED_A_FRAME` not drawn yet
@@ -885,7 +870,7 @@ impl Pages {
             tells: HashMap::new(),
             asking_stale: false,
             highlights: crate::code_block::Highlights::new(wake.clone()),
-            values_now: Vec::new(),
+            values_now: PageScopes::default(),
             parts_of: HashMap::new(),
             heights: HashMap::new(),
             measured_now: 0,
@@ -1051,26 +1036,21 @@ impl Pages {
             .collect()
     }
 
-    /// A page variable's value: set on the page, else its front matter's; by its name as written, else any spelling of
-    /// it (a variable's name ignores case, as PowerShell's do, so a block converted to Proxy Terminal, its names in
-    /// lower case, still binds the page's `ProjectName`).
+    /// A page variable's value: set on the page, else its front matter's; the closest spelling of `name`, as the
+    /// services look variables up (`variable_names::closest`: a block converted to Proxy Terminal, its names in lower
+    /// case, still binds the page's `ProjectName`).
     fn page_value(&self, name: &str) -> Option<String> {
-        let set = self.values.get(name).or_else(|| self.values.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v));
-        let fields = || self.loaded.as_ref().and_then(|l| l.now.fields.iter().find(|(k, _)| k == name).or_else(|| l.now.fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))).map(|(_, v)| v.clone()));
-        set.cloned().or_else(fields)
+        let map = self.page_map();
+        taskproxy::services::variable_names::closest(map.iter().map(|(k, v)| (0, k.as_str(), v)), name).and_then(|v| v.as_str().map(String::from))
     }
 
     /// The values the page `id` has, for a favorite run beside it: those set on it, then its front matter's. Its
     /// other variables (`variables` lists them all, empty) aren't here: sent empty, they'd hide the project's values.
     pub fn set_values(&self, id: &str) -> Vec<(String, String)> {
-        let Some(loaded) = self.loaded.as_ref().filter(|l| l.id == id) else { return Vec::new() };
-        let mut values: Vec<(String, String)> = self.values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (key, value) in &loaded.now.fields {
-            if !values.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                values.push((key.clone(), value.clone()));
-            }
+        if !self.loaded.as_ref().is_some_and(|l| l.id == id) {
+            return Vec::new();
         }
-        values
+        self.page_map().into_iter().map(|(k, v)| (k, v.as_str().unwrap_or_default().to_string())).collect()
     }
 
     /// The page values a script is sent with: those of its variables the page has.
@@ -1111,24 +1091,23 @@ impl Pages {
         shown
     }
 
-    /// What `{PLACEHOLDERS}` in the page's prose are filled with: the page's values, then the project's, then the
-    /// global ones.
-    fn fill_values(&self) -> Vec<(String, Value)> {
+    /// What `{PLACEHOLDERS}` in the page's prose are filled from: the page's values, the project's and the global ones.
+    fn fill_values(&self) -> PageScopes {
         let (project, global) = taskproxy::shell_view::variable_values(&self.app);
-        let page_on = taskproxy::shell_view::app_value(&self.app, "app-env-page-enabled") != Value::Bool(false);
-        let mut out: Vec<(String, Value)> = Vec::new();
-        if page_on {
-            if let Some(l) = &self.loaded {
-                out.extend(l.now.fields.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))));
+        (self.page_map(), project, global)
+    }
+
+    /// The page's values, as its blocks are sent them and look variables up in: those set on it, then its front
+    /// matter's (one set on it hides its front matter's of the same name in any case).
+    pub fn page_map(&self) -> Map<String, Value> {
+        let mut out: Map<String, Value> = self.values.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+        if let Some(loaded) = &self.loaded {
+            for (key, value) in &loaded.now.fields {
+                if !out.keys().any(|k| k.eq_ignore_ascii_case(key)) {
+                    out.insert(key.clone(), Value::String(value.clone()));
+                }
             }
-            out.splice(0..0, self.values.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))));
         }
-        let mut project: Vec<(String, Value)> = project.into_iter().collect();
-        project.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut global: Vec<(String, Value)> = global.into_iter().filter(|(k, _)| !k.starts_with("app-") && !k.starts_with("session-")).collect();
-        global.sort_by(|a, b| a.0.cmp(&b.0));
-        out.extend(project);
-        out.extend(global);
         out
     }
 
@@ -1177,8 +1156,9 @@ impl Pages {
         if self.filled.len() > MOST_KEPT {
             self.filled.clear();
         }
-        let values = &self.values_now;
-        self.filled.entry(prose.to_string()).or_insert_with(|| fill(prose, values).into()).clone()
+        let (page, project, global) = &self.values_now;
+        let values = taskproxy::services::variable_names::Scopes { page, project, global };
+        self.filled.entry(prose.to_string()).or_insert_with(|| fill(prose, &values).into()).clone()
     }
 
     /// The page shown's id, once read.
@@ -2720,17 +2700,17 @@ impl Pages {
     fn code_ui(&mut self, ui: &mut Ui, language: &str, title: &str, code: &str, before: &str, index: usize) {
         // An HTTP request, sent from this computer
         if language == "taskproxy-request" {
-            self.request_ui(ui, code, before, index);
+            self.request_ui(ui, code, title, before, index);
             return;
         }
         // A database query, run on one of the project's connections
         if language == "taskproxy-query" {
-            self.query_ui(ui, code, before, index, false);
+            self.query_ui(ui, code, title, before, index, false);
             return;
         }
         // A plain SQL block, run as a query once the project has a database connection
         if language.eq_ignore_ascii_case("sql") && self.sql_runs() {
-            self.query_ui(ui, code, before, index, true);
+            self.query_ui(ui, code, title, before, index, true);
             return;
         }
         // Who to tell, how, and the message drafted (a runbook's step, say)
@@ -3232,10 +3212,13 @@ mod tests {
         assert_eq!(script_vars("Write-Host $Name $null $_ $count $Name $True", ScriptLanguage::PowerShell), vec!["Name", "count"]);
         assert_eq!(token_of("gitPat"), "GIT_PAT");
         assert_eq!(token_of("my-var name"), "MY_VAR_NAME");
-        let values = vec![(String::from("name"), json!("Ada")), (String::from("greeting"), json!("Hi {NAME}")), (String::from("name"), json!("later"))];
+        // (The page's before the project's, one with no value passed over)
+        let page: Map<String, Value> = [(String::from("greeting"), json!("Hi {NAME}")), (String::from("name"), json!(""))].into_iter().collect();
+        let project: HashMap<String, Value> = [(String::from("name"), json!("Ada"))].into();
+        let global: HashMap<String, Value> = [(String::from("name"), json!("later")), (String::from("app-trusted"), json!("secret")), (String::from("pagePath"), json!("/x"))].into();
+        let values = taskproxy::services::variable_names::Scopes { page: &page, project: &project, global: &global };
         assert_eq!(fill("{GREETING}! {MISSING} {APP_TRUSTED}", &values), "Hi Ada! {MISSING} {APP_TRUSTED}");
-        let with_app = vec![(String::from("app-trusted"), json!("secret")), (String::from("pagePath"), json!("/x"))];
-        assert_eq!(fill("{APP_TRUSTED} {PAGE_PATH}", &with_app), "{APP_TRUSTED} {PAGE_PATH}");
+        assert_eq!(fill("{APP_TRUSTED} {PAGE_PATH}", &values), "{APP_TRUSTED} {PAGE_PATH}");
     }
 
     #[test]
@@ -4060,7 +4043,7 @@ mod tests {
         let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
         let segment = "```taskproxy-input\nvariable: Episode\nlabel: Episode number\n```\n```taskproxy-input\nvariable: Stage\nkind: choice\noptions: dev, prod\n```\n```pwsh\nWrite-Host $Episode $Stage\n```";
         let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
-        harness.get(Role::Label, "Episode number");
+        harness.get(Role::Label, "Episode number:");
         harness.focus(Role::TextInput, "Episode number");
         harness.type_text("12");
         harness.step();
@@ -4567,40 +4550,114 @@ mod tests {
         assert!(harness.query(Role::Button, "Run query: Sam's orders").is_none(), "{}", harness.tree().dump());
     }
 
-    /// A SQL block's variable has a field of its own under the block: it starts with the example written with it, can be
-    /// linked to a page variable instead, and what's set is kept for the block across restarts (2026-12-18).
+    /// A SQL block's variable has a field under the block, empty until something's typed: left empty, the variable takes
+    /// the page's variable of its name (then the project's, then the global one), else its example, shown after the
+    /// field; what's typed comes first, shows only in the field, and is kept for the block across restarts (2026-12-19:
+    /// a field was set to Typed or linked to a variable chosen by hand).
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_sql_blocks_variables_have_fields_typed_or_linked_and_kept() {
+    async fn a_sql_blocks_field_takes_whats_typed_else_the_variable_of_its_name() {
         let segment = "```sql:Find\nSELECT id FROM orders WHERE customer = {who = 'ana'} ORDER BY id\n```";
         let dir = tempfile::tempdir().unwrap();
         let (app, _root) = query_project(dir.path(), false).await;
         let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
-        pages.borrow_mut().values.insert(String::from("Customer"), String::from("sam"));
-        step_until(&mut harness, &pages, "its field", |h, _| h.query(Role::ComboBox, "Source of who").is_some()).await;
-        assert_eq!(harness.get(Role::ComboBox, "Source of who").value.as_deref(), Some("Typed"));
-        // Its example: ana's order
+        step_until(&mut harness, &pages, "its field", |h, _| h.query(Role::MultilineTextInput, "Value of who").is_some()).await;
+        assert_eq!(harness.get(Role::MultilineTextInput, "Value of who").value.as_deref(), Some(""));
+        harness.get(Role::Label, "who:");
+        // Nothing set anywhere: its example, ana's order, shown after the field
+        harness.get(Role::Label, "ana");
         harness.click(Role::Button, "Run query: Find").steps(2);
         step_until(&mut harness, &pages, "ran with the example", |h, _| h.query(Role::Cell, "2").is_some()).await;
         assert!(harness.query(Role::Cell, "1").is_none(), "{}", harness.tree().dump());
-        // Linked to the page's Customer: sam's
-        harness.click(Role::ComboBox, "Source of who").steps(2);
-        harness.click(Role::ListBoxOption, "Page").steps(2);
-        harness.click(Role::ComboBox, "Page variable for who").steps(2);
-        harness.click(Role::ListBoxOption, "Customer").steps(2);
+        // The page's who, found by its name: sam's
+        pages.borrow_mut().values.insert(String::from("who"), String::from("sam"));
+        step_until(&mut harness, &pages, "from the page", |h, _| h.query(Role::Label, "sam").is_some()).await;
         harness.click(Role::Button, "Run query: Find").steps(2);
         step_until(&mut harness, &pages, "ran with the page's value", |h, _| h.query(Role::Cell, "3").is_some()).await;
         assert!(harness.query(Role::Cell, "2").is_none(), "{}", harness.tree().dump());
-        // Kept with the project: a page drawn again (as after a restart) is still linked
+        // Typed: before the page's
+        harness.focus(Role::MultilineTextInput, "Value of who");
+        harness.type_text("ana");
+        // (What's typed shows only in its field)
+        step_until(&mut harness, &pages, "typed", |h, _| h.query(Role::Label, "sam").is_none()).await;
+        assert!(harness.query(Role::Label, "ana").is_none(), "{}", harness.tree().dump());
+        harness.click(Role::Button, "Run query: Find").steps(2);
+        step_until(&mut harness, &pages, "ran with what's typed", |h, _| h.query(Role::Cell, "2").is_some()).await;
+        // Kept with the project: a page drawn again (as after a restart) still has it typed
         let kept = |app: &AppCtx| taskproxy::shell_view::project_value(app, super::queries::SQL_FIELDS).map(|(_, v)| v.to_string()).unwrap_or_default();
-        step_until(&mut harness, &pages, "kept", |_, p| kept(&p.app).contains("Customer")).await;
+        step_until(&mut harness, &pages, "kept", |_, p| kept(&p.app).contains("ana")).await;
         let app = pages.borrow().app.clone();
         drop((pages, harness));
         let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
-        pages.borrow_mut().values.insert(String::from("Customer"), String::from("sam"));
-        step_until(&mut harness, &pages, "its field again", |h, _| h.query(Role::ComboBox, "Source of who").is_some()).await;
-        assert_eq!(harness.get(Role::ComboBox, "Source of who").value.as_deref(), Some("Page"));
-        harness.click(Role::Button, "Run query: Find").steps(2);
-        step_until(&mut harness, &pages, "ran linked again", |h, _| h.query(Role::Cell, "3").is_some()).await;
+        step_until(&mut harness, &pages, "its field again", |h, _| h.query(Role::MultilineTextInput, "Value of who").is_some()).await;
+        assert_eq!(harness.get(Role::MultilineTextInput, "Value of who").value.as_deref(), Some("ana"));
+    }
+
+    /// A field's row is on one line, `name: [field] value`; each part on its own line in a narrow container (2026-12-19: the field took the row and its value and source
+    /// ran down beside it a letter a line).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sql_blocks_field_row_is_one_line_unless_narrow() {
+        let segment = "```sql:Find\nSELECT id FROM orders WHERE customer = {who = 'ana'}\n```";
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "its field", |h, _| h.query(Role::MultilineTextInput, "Value of who").is_some()).await;
+        let (name, field, value) = (harness.get(Role::Label, "who:").rect, harness.get(Role::MultilineTextInput, "Value of who").rect, harness.get(Role::Label, "ana").rect);
+        assert!(name.max.x <= field.min.x && field.max.x <= value.min.x, "side by side: {name:?} {field:?} {value:?}");
+        assert!(value.min.y < field.max.y && field.min.y < name.max.y, "on one line: {name:?} {field:?} {value:?}");
+        // (Narrow: each part on its own line)
+        harness.set_size(fabric_ui::vec2(300.0, 600.0));
+        harness.steps(2);
+        let (name, field) = (harness.get(Role::Label, "who:").rect, harness.get(Role::MultilineTextInput, "Value of who").rect);
+        assert!(field.min.y >= name.max.y, "under its name: {name:?} {field:?}");
+    }
+
+    /// An input block is `label: field` on one line, the field moving under its label only once what's typed makes it
+    /// wider than the room after the label (2026-12-19: the label was always above a field the row's width).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_input_blocks_field_is_on_its_labels_line_until_too_wide() {
+        let segment = "```taskproxy-input\nvariable: days\nlabel: Days\n```";
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "its field", |h, _| h.query(Role::TextInput, "Days").is_some()).await;
+        let (label, field) = (harness.get(Role::Label, "Days:").rect, harness.get(Role::TextInput, "Days").rect);
+        assert!(label.max.x <= field.min.x && field.min.y < label.max.y, "on one line: {label:?} {field:?}");
+        pages.borrow_mut().values.insert(String::from("days"), "9".repeat(400));
+        harness.steps(2);
+        let (label, field) = (harness.get(Role::Label, "Days:").rect, harness.get(Role::TextInput, "Days").rect);
+        assert!(field.min.y >= label.max.y, "under its label once too wide: {label:?} {field:?}");
+    }
+
+    /// A long value shows as a secret is hinted, its first and last three characters (2026-12-19).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sql_blocks_long_value_shows_hinted() {
+        let segment = "```sql:Find\nSELECT id FROM orders WHERE customer = {who}\n```";
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "no value yet", |h, _| h.query(Role::Label, "No value").is_some()).await;
+        pages.borrow_mut().values.insert(String::from("who"), String::from("someone@example.com"));
+        step_until(&mut harness, &pages, "hinted", |h, _| h.query(Role::Label, "som***com").is_some()).await;
+        assert!(!harness.tree().dump().contains("someone@example.com"), "{}", harness.tree().dump());
+    }
+
+    /// A SQL or request block named by the line before it shows that line once, above it, not again in its bar; a
+    /// title in its fence still shows in the bar (2026-12-19: the line showed twice).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocks_line_before_it_is_not_repeated_in_its_bar() {
+        let segment = "## Shop\n\nFind every order\n\n```sql\nSELECT id FROM orders\n```\n\nAsk the shop\n\n```taskproxy-request\nGET https://example.com/\n```";
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "drawn", |h, _| h.query(Role::Button, "Run query: Find every order").is_some() && h.query(Role::Button, "Send request: Ask the shop").is_some()).await;
+        let dump = harness.tree().dump();
+        assert_eq!(dump.matches("\"Find every order\"").count(), 1, "{dump}");
+        assert_eq!(dump.matches("\"Ask the shop\"").count(), 1, "{dump}");
+        // (A fence's own title is the bar's)
+        let titled = "## Shop\n\nFind every order\n\n```sql:Orders\nSELECT id FROM orders\n```";
+        let (pages, mut harness) = drawn_page(pages.borrow().app.clone(), &[titled], &[titled]);
+        step_until(&mut harness, &pages, "titled", |h, _| h.query(Role::Button, "Run query: Orders").is_some()).await;
+        harness.get(Role::Label, "Orders");
     }
 
     /// A typed field holds several lines, for values such as an address, and the query gets them all (2026-12-18: a

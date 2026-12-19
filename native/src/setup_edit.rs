@@ -145,11 +145,7 @@ impl SetupPage {
 
     /// The project's and global variables' names, for a variable requirement.
     fn variable_names(&self) -> Vec<String> {
-        let (project, global) = taskproxy::shell_view::variable_values(&self.app);
-        let mut names: Vec<String> = project.keys().chain(global.keys()).filter(|k| !k.starts_with('_') && !k.starts_with("app-") && !k.starts_with("session-")).cloned().collect();
-        names.sort();
-        names.dedup();
-        names
+        taskproxy::shell_view::variable_names(&self.app)
     }
 
     /// The dialog, while a requirement is added or edited: its fields scrolling, Cancel (and Delete Requirement, asked
