@@ -193,6 +193,28 @@ async fn a_query_runs_with_its_values_as_parameters_and_is_kept_with_its_page() 
     assert!(missing.contains("{ORDER_ID} has no value"), "{missing}");
 }
 
+/// A block's fields give its variables' values: typed, or linked to a page, project or global variable; a variable
+/// without a field takes the value of its name, else its example; a link to a variable with no value says so.
+#[tokio::test]
+async fn a_blocks_fields_give_its_variables_values_typed_or_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root) = sqlite_project(dir.path());
+    app.state::<SharedAppData>().lock().unwrap().data.insert(String::from("app-trusted-projects"), json!([root]));
+    app.state::<CurrentProject>().lock().unwrap().data.insert(String::from("Who"), json!("ana"));
+    let query = String::from("SELECT id FROM orders WHERE customer = {who = 'sam'} AND total > {least = 0} ORDER BY id");
+    let run = |fields: Value, page: Value| db_query_with(&app, query.clone(), None, page.as_object().cloned(), fields.as_object().cloned(), false, false, false);
+    let rows = |answer: Result<Value, String>| answer.unwrap()["sets"][0]["rows"].clone();
+    // (Typed)
+    assert_eq!(rows(run(json!({ "who": { "text": "sam" }, "least": { "text": "5" } }), json!({})).await), json!([[1]]));
+    // (Linked to a page variable, and to a project one)
+    assert_eq!(rows(run(json!({ "WHO": { "scope": "page", "variable": "Customer" } }), json!({ "Customer": "sam" })).await), json!([[1], [3]]));
+    assert_eq!(rows(run(json!({ "who": { "scope": "project", "variable": "Who" } }), json!({})).await), json!([[2]]));
+    // (No field: the project's variable of its name; none for `least`: its example)
+    assert_eq!(rows(run(json!({}), json!({})).await), json!([[2]]));
+    let unset = run(json!({ "who": { "scope": "global", "variable": "Nobody" } }), json!({})).await.unwrap_err();
+    assert_eq!(unset, "who is linked to the Global variable Nobody, which has no value.");
+}
+
 /// What ran is kept with the project it ran in: once another project is open, that one's log isn't given it.
 #[test]
 fn what_ran_is_kept_only_with_the_project_it_ran_in() {
@@ -429,7 +451,8 @@ async fn a_sqlite_change_over_its_limit_is_rolled_back() {
 
 /// A PostgreSQL server on this computer's loopback that answers BEGIN, COMMIT and ROLLBACK, and to anything else (a
 /// simple query, or one prepared and run with parameters) a text column `n` of `rows` rows that never ends, as the
-/// rest of a table too large to send. It says what it was asked.
+/// rest of a table too large to send. With no rows, a simple query is done at once, but one naming `DeletePost` in a
+/// read-only transaction is refused as PostgreSQL refuses a change there. It says what it was asked.
 async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -458,6 +481,7 @@ async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<
         // What the extended protocol's messages since its last Sync asked for
         let mut parsed = false;
         let mut executed = false;
+        let mut read_only = false;
         loop {
             let mut kind = [0u8; 1];
             if socket.read_exact(&mut kind).await.is_err() || socket.read_exact(&mut len).await.is_err() {
@@ -473,8 +497,14 @@ async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<
                     let sql = text(&body);
                     heard.lock().unwrap().push(sql.clone());
                     if ["BEGIN", "ROLLBACK", "COMMIT"].iter().any(|w| sql.starts_with(w)) {
+                        read_only = sql == "BEGIN READ ONLY";
                         let word = sql.split_whitespace().next().unwrap_or_default();
                         [message(b'C', format!("{word}\0").as_bytes()), message(b'Z', b"T")].concat()
+                    } else if rows == 0 && read_only && sql.contains("DeletePost") {
+                        let refusal = b"SERROR\0C25006\0Mcannot execute DELETE in a read-only transaction\0\0";
+                        [message(b'E', refusal), message(b'Z', b"E")].concat()
+                    } else if rows == 0 {
+                        [message(b'C', b"CALL\0"), message(b'Z', b"I")].concat()
                     } else {
                         table(message(b'T', &description))
                     }
@@ -498,7 +528,7 @@ async fn endless_postgres(rows: usize) -> (u16, std::sync::Arc<std::sync::Mutex<
                 b'X' => return,
                 _ => continue,
             };
-            let endless = out.first() != Some(&b'C') && !parsed && (kind[0] == b'Q' || executed);
+            let endless = rows > 0 && out.first() != Some(&b'C') && !parsed && (kind[0] == b'Q' || executed);
             socket.write_all(&out).await.unwrap();
             if endless {
                 // (No end: it waits until the client leaves)
@@ -528,6 +558,44 @@ async fn a_postgres_read_stops_once_it_has_the_rows_it_keeps() {
         assert_eq!((sets[0].rows.clone(), sets[0].truncated), (vec![vec![json!("0")], vec![json!("1")], vec![json!("2")]], true), "{sql}");
         assert_eq!(asked.lock().unwrap()[..2], [String::from("BEGIN READ ONLY"), String::from(sql)]);
     }
+}
+
+/// A PostgreSQL change that's only a procedure called runs outside a transaction, as a procedure that commits can't
+/// inside one; any other change runs in one, committed (2026-12-19: `call public.UpdatePendingDomains()` was refused
+/// with "invalid transaction termination").
+#[tokio::test]
+async fn a_postgres_procedure_called_runs_outside_a_transaction() {
+    assert!(lone_call("call public.UpdatePendingDomains();") && lone_call("-- now\nCALL x(1, 'a;b')"));
+    assert!(!lone_call("call x(); delete from t") && !lone_call("select 'call x()'") && !lone_call("delete from t"));
+    assert!(changes_data_in("call public.UpdatePendingDomains();", "postgres"), "a call is a change, asked first");
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    crate::os::play(&app);
+    for (sql, sent) in [("call public.UpdatePendingDomains();", vec!["call public.UpdatePendingDomains();"]), ("DELETE FROM t", vec!["BEGIN", "DELETE FROM t", "COMMIT"])] {
+        let (port, asked) = endless_postgres(0).await;
+        let target = Target { kind: String::from("postgres"), host: String::from("127.0.0.1"), port, database: String::from("shop"), user: String::from("pat"), password: String::new(), file: PathBuf::new(), namespace: String::new(), tls: String::from("disable"), trust_cert: false, via: None };
+        let ask = Ask { sql: String::from(sql), params: Vec::new(), read_only: false, rows: 3, timeout: Duration::from_secs(60) };
+        tokio::time::timeout(Duration::from_secs(60), drivers::run(crate::os::of(&app), target, ask)).await.unwrap().unwrap();
+        assert_eq!(*asked.lock().unwrap(), sent);
+    }
+}
+
+/// A read that tried to change data (a function that deletes, called from a SELECT) is told apart, so it can be run
+/// again as a change (2026-12-19: `SELECT featurerequests.DeletePost(...)` couldn't be run at all).
+#[tokio::test]
+async fn a_read_that_tried_to_change_data_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::app::tests::test_app(dir.path());
+    crate::os::play(&app);
+    let (port, _) = endless_postgres(0).await;
+    let target = Target { kind: String::from("postgres"), host: String::from("127.0.0.1"), port, database: String::from("shop"), user: String::from("pat"), password: String::new(), file: PathBuf::new(), namespace: String::new(), tls: String::from("disable"), trust_cert: false, via: None };
+    let sql = "SELECT featurerequests.DeletePost(1)";
+    assert!(!changes_data_in(sql, "postgres"));
+    let ask = Ask { sql: String::from(sql), params: Vec::new(), read_only: true, rows: 3, timeout: Duration::from_secs(60) };
+    let err = tokio::time::timeout(Duration::from_secs(60), drivers::run(crate::os::of(&app), target, ask)).await.unwrap().unwrap_err();
+    assert!(tried_change(&err), "{err}");
+    assert!(tried_change("Cannot execute statement in a READ ONLY transaction.") && tried_change("attempt to write a readonly database"));
+    assert!(!tried_change("relation \"t\" does not exist"));
 }
 
 /// What a read's transaction can't hold back is a change, asked first: another connection or server reached

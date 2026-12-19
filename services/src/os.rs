@@ -715,6 +715,24 @@ pub fn play(app: &AppCtx) -> Played {
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) static KEPT_AT_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How long git (libgit2) waits to reach a server, and then for each read or write once connected, before it gives up.
+pub const GIT_CONNECT_WAIT_MS: i32 = 20_000;
+pub const GIT_STALL_WAIT_MS: i32 = 60_000;
+
+/// Makes git's fetches, pulls and pushes give up on a server that stops answering, rather than wait for ever
+/// (2026-12-18: libgit2 waits with no limit by default, so a stalled connection to GitHub held the quiet fetch each
+/// minute for good, and closing the app, which waits for such work, froze). Call before the app's threads start.
+pub fn limit_git_network_waits() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: done once, as the app starts, before its threads use libgit2.
+        unsafe {
+            let _ = git2::opts::set_server_connect_timeout_in_milliseconds(GIT_CONNECT_WAIT_MS);
+            let _ = git2::opts::set_server_timeout_in_milliseconds(GIT_STALL_WAIT_MS);
+        }
+    });
+}
+
 /// Under a test build, libgit2 never reads the user's or the system's git configuration (`~/.gitconfig`,
 /// `/etc/gitconfig`), so a test acts the same on any computer: its search paths are emptied before any test runs (a
 /// constructor in the binary), and again when an app is made, in case the constructor was left out.
@@ -739,6 +757,17 @@ pub(crate) fn keep_git_to_its_repos() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Git gives up on a server that stops answering: its waits are limited once the app has set them.
+    #[test]
+    fn git_gives_up_on_a_server_that_stops_answering() {
+        limit_git_network_waits();
+        // SAFETY: reads only; every setter in the process sets the same values
+        unsafe {
+            assert_eq!(git2::opts::get_server_connect_timeout_in_milliseconds().unwrap(), GIT_CONNECT_WAIT_MS);
+            assert_eq!(git2::opts::get_server_timeout_in_milliseconds().unwrap(), GIT_STALL_WAIT_MS);
+        }
+    }
 
     /// A program that's only ever done after `polls` checks.
     struct Slow {

@@ -9,8 +9,10 @@
 //! SELECT * FROM orders WHERE customer = {CUSTOMER}
 //! ```
 //!
-//! runs against the active environment's place. Its `{NAME}`s, outside quotes, are filled from the page's, project's
-//! and global values as page scripts' are, but passed to the database as parameters, never pasted into the text.
+//! runs against the active environment's place. Its `{NAME}`s (or `{NAME = 'example'}`s), outside quotes, are passed
+//! to the database as parameters, never pasted into the text: each from its field under the block (typed, or linked to
+//! a page, project or global variable), else the page's, project's or global value of its name, else its example. A
+//! PostgreSQL `DO` block's `DECLARE` lines set to plain values take their fields' values quoted (`variables`).
 //!
 //! Safety: a query is read only unless it changes data (`changes_data`), and a read runs inside a transaction that's
 //! rolled back (SQLite's is also opened read only), so a read can't change anything even if it's misjudged. A query
@@ -26,6 +28,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod drivers;
+mod variables;
+pub use variables::{SqlVariable, fill_declared, sql_variables};
 
 /// Where a project lists its database connections.
 pub const DATABASES_FILE: &str = ".taskproxy/databases.json";
@@ -453,10 +457,8 @@ pub fn with_parameters(sql: &str, kind: &str) -> (String, Vec<String>) {
     while i < chars.len() {
         let (c, code) = chars[i];
         if code && c == '{' {
-            let rest: String = chars[i + 1..].iter().take_while(|(c, code)| *code && *c != '}' && *c != '\n').map(|(c, _)| *c).collect();
-            let closed = chars.get(i + 1 + rest.chars().count()).is_some_and(|(c, _)| *c == '}');
-            let named = !rest.is_empty() && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-            if closed && named {
+            // (`{NAME}`, or `{NAME = 'example'}` with its example value: see `variables`)
+            if let Some((rest, _, end)) = variables::placeholder_at(&chars, i) {
                 let n = if kind == "mysql" {
                     names.push(rest.clone());
                     names.len()
@@ -470,7 +472,7 @@ pub fn with_parameters(sql: &str, kind: &str) -> (String, Vec<String>) {
                     }
                 };
                 out.push_str(&placeholder(kind, n));
-                i += rest.chars().count() + 2;
+                i = end;
                 continue;
             }
         }
@@ -668,6 +670,44 @@ fn target_of(root: &std::path::Path, connection: &Connection, env: &str, project
 /// too. Answers `{sets, ms, changes, connection, environment}`; with `redact` (a browser), every secret known is masked
 /// in it. What ran is kept with the project's `page`.
 pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_values: Option<Map<String, Value>>, changes: bool, confirmed: bool, redact: bool) -> Result<Value, String> {
+    db_query_with(app, text, page, page_values, None, changes, confirmed, redact).await
+}
+
+/// A field's value, by its variable's name: typed (`{"text": ...}`), or linked to a variable
+/// (`{"scope": "page" | "project" | "global", "variable": name}`), with whether it's secret (a global variable's
+/// always is, a project's as its definition says). A link to a variable with no value says so.
+fn field_value(name: &str, field: &Value, page: &Map<String, Value>, project: &std::collections::HashMap<String, Value>, definitions: &[String], global: &std::collections::HashMap<String, Value>) -> Result<super::page_requests::Filled, String> {
+    use super::page_requests::Filled;
+    if let Some(text) = field.get("text") {
+        return Ok(Filled { text: text.as_str().unwrap_or_default().to_string(), secret: false });
+    }
+    let scope = field["scope"].as_str().unwrap_or_default();
+    let variable = field["variable"].as_str().unwrap_or_default();
+    let (value, secret) = match scope {
+        "page" => (page.get(variable), false),
+        "project" => (project.get(variable).filter(|_| !variable.starts_with('_')), crate::services::secrets::secret_keys(definitions, &[]).iter().any(|k| k == variable)),
+        "global" => (global.get(variable), true),
+        other => return Err(format!("{name}'s field is linked to {other}, which isn't Page, Project or Global.")),
+    };
+    let value = value.filter(|_| !crate::services::secrets::is_app_key(variable));
+    let text = match value {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(v @ (Value::Bool(_) | Value::Number(_))) => Some(v.to_string()),
+        _ => None,
+    };
+    let scope_name = match scope {
+        "page" => "Page",
+        "project" => "Project",
+        _ => "Global",
+    };
+    text.map(|text| Filled { text, secret }).ok_or_else(|| format!("{name} is linked to the {scope_name} variable {variable}, which has no value."))
+}
+
+/// `db_query`, with the block's fields (`fields`, by variable name: see `field_value`) giving its variables' values:
+/// a `{NAME}` without one takes the page's, project's or global value of its name, else its example; a `DO` block's
+/// `DECLARE` line without one stays as written.
+#[allow(clippy::too_many_arguments)]
+pub async fn db_query_with(app: &AppCtx, text: String, page: Option<String>, page_values: Option<Map<String, Value>>, fields: Option<Map<String, Value>>, changes: bool, confirmed: bool, redact: bool) -> Result<Value, String> {
     let (path, project, definitions, global) = super::page_requests::current(app)?;
     if path.is_empty() {
         return Err(String::from("Open a project first."));
@@ -684,19 +724,38 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
     if changing && !changes {
         return Err(format!("{CHANGES}{} in {env}.", connection.name));
     }
+    // (A read asked to run as a change is one: what it changes is kept, and a protected environment confirms it first)
+    let changing = changing || changes;
     if changing {
         crate::services::page_scripts::require_confirmed(app.state::<crate::datatypes::CurrentProject>(), confirmed)?;
     }
     let target = target_of(&root, &connection, &env, &project, &global)?.through_vpn(app).await?;
-    // The query's names, filled as parameters
-    let (sql, names) = with_parameters(&block.sql, &target.kind);
-    let values = super::page_requests::values_for(&names.iter().map(|n| format!("{{{n}}}")).collect::<String>(), &page_values.unwrap_or_default(), &project, &definitions, &global);
+    // The fields' values, by variable
+    let page_values = page_values.unwrap_or_default();
+    let fields = fields.unwrap_or_default();
+    let variables = sql_variables(&block.sql, &target.kind);
+    let mut filled: std::collections::HashMap<String, super::page_requests::Filled> = std::collections::HashMap::new();
+    for variable in &variables {
+        if let Some((_, field)) = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&variable.name)) {
+            filled.insert(variable.name.to_lowercase(), field_value(&variable.name, field, &page_values, &project, &definitions, &global)?);
+        }
+    }
+    // A DO block's DECLARE lines set to theirs, then the query's names filled as parameters
+    let declared: std::collections::HashMap<String, String> = variables.iter().filter(|v| v.declared).filter_map(|v| filled.get(&v.name.to_lowercase()).map(|f| (v.name.clone(), f.text.clone()))).collect();
+    let (sql, names) = with_parameters(&fill_declared(&block.sql, &declared), &target.kind);
+    let values = super::page_requests::values_for(&names.iter().map(|n| format!("{{{n}}}")).collect::<String>(), &page_values, &project, &definitions, &global);
     let mut params = Vec::new();
     for name in &names {
-        let filled = values.get(name).ok_or_else(|| format!("{{{name}}} has no value: set it on the page or in Variables."))?;
-        params.push(filled.text.clone());
+        let example = variables.iter().find(|v| v.name.eq_ignore_ascii_case(name)).and_then(|v| v.example.clone());
+        let value = match (filled.get(&name.to_lowercase()), values.get(name), example) {
+            (Some(field), _, _) => field.text.clone(),
+            (None, Some(named), _) => named.text.clone(),
+            (None, None, Some(example)) => example,
+            (None, None, None) => return Err(format!("{{{name}}} has no value: fill in its field, or set it on the page or in Variables.")),
+        };
+        params.push(value);
     }
-    let mut secrets: Vec<String> = values.values().filter(|f| f.secret && !f.text.is_empty()).map(|f| f.text.clone()).collect();
+    let mut secrets: Vec<String> = values.values().chain(filled.values()).filter(|f| f.secret && !f.text.is_empty()).map(|f| f.text.clone()).collect();
     if !target.password.is_empty() {
         secrets.push(target.password.clone());
     }
@@ -711,6 +770,8 @@ pub async fn db_query(app: &AppCtx, text: String, page: Option<String>, page_val
         Ok(result) => result,
         Err(_) => Err(format!("The query took longer than {} s, and was stopped.", block.timeout.as_secs())),
     };
+    // A read that tried to change data (a function that deletes, called from a SELECT) says it can run as a change
+    let ran = ran.map_err(|err| if !changing && tried_change(&err) { format!("{TRIED_CHANGE}{err}") } else { err });
     let ms = started.elapsed().as_millis() as u64;
     let known = crate::services::secrets::known_values_now(app);
     if let Some(page) = page.filter(|p| !p.is_empty()) {
@@ -745,6 +806,25 @@ fn keep_in_log(app: &AppCtx, path: &str, page: &str, entry: Value) {
 
 /// The start of the refusal of a change not asked for, which the window reads to ask first.
 pub const CHANGES: &str = "This query changes data: ";
+
+/// Whether PostgreSQL `sql` is only a procedure called: one statement, `CALL` (a `;` after it aside).
+pub(crate) fn lone_call(sql: &str) -> bool {
+    let (chars, clear) = code_chars(sql, readings("postgres")[0]);
+    let code: String = chars.iter().map(|&(c, code)| if code { c } else { ' ' }).collect();
+    let code = code.trim().trim_end_matches(';');
+    clear && !code.contains(';') && code.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("call"))
+}
+
+/// What starts the error of a read that tried to change data, which can run again as a change.
+pub const TRIED_CHANGE: &str = "This query tried to change data, which a read can't. Run it as a change to let it: ";
+
+/// Whether `err` is a database refusing a change because it was run as a read: PostgreSQL's and MySQL's read-only
+/// transaction, SQLite's database opened read only (2026-12-19: `SELECT featurerequests.DeletePost(...)` is judged a
+/// read, as only its function deletes, and couldn't be run at all).
+pub fn tried_change(err: &str) -> bool {
+    let err = err.to_lowercase();
+    ["read-only transaction", "read only transaction", "readonly database"].iter().any(|said| err.contains(said))
+}
 
 /// A connection's tables and their columns in the active environment, for writing queries: `[{table, columns: [{name,
 /// type}]}]`.

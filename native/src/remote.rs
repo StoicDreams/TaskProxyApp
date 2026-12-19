@@ -630,7 +630,7 @@ mod tests {
         let drawn = remote.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(fabric_ui::vec2(900.0, 700.0)).step();
-        harness.step();
+        crate::ui::settle(&mut harness);
         let field = harness.get(fabric_ui::Role::TextInput, "This computer's name").rect;
         for button in ["Save Name", "Turn Off"] {
             let b = harness.get(fabric_ui::Role::Button, button).rect;
@@ -655,11 +655,16 @@ mod tests {
         let drawn = remote.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(fabric_ui::vec2(900.0, 2000.0)).step();
+        // (Your Computers' answer lands first: landing between the frame Remove was found in and the click, its note
+        // moved Remove down, and the click missed it on CI)
+        crate::ui::settle(&mut harness);
         let (disconnect, remove) = (harness.get(fabric_ui::Role::Button, "Disconnect").rect, harness.get(fabric_ui::Role::Button, "Remove").rect);
         assert!(remove.min.x > disconnect.max.x, "Remove last: {disconnect:?} {remove:?}");
-        harness.click(fabric_ui::Role::Button, "Remove").steps(2);
+        harness.click(fabric_ui::Role::Button, "Remove");
+        crate::ui::settle(&mut harness);
         harness.get(fabric_ui::Role::AlertDialog, "Remove Browser");
-        harness.click(fabric_ui::Role::Button, "Cancel").steps(2);
+        harness.click(fabric_ui::Role::Button, "Cancel");
+        crate::ui::settle(&mut harness);
         assert!(harness.query(fabric_ui::Role::AlertDialog, "Remove Browser").is_none());
         assert!(remote.borrow().confirm_remove.is_none());
     }

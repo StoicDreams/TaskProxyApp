@@ -115,6 +115,17 @@ impl Tab {
     }
 }
 
+/// A file's problems' fixes, as its language server offers them.
+#[derive(Default)]
+pub struct Fixes {
+    pub generation: u64,
+    pub each: HashMap<ProblemKey, String>,
+    pub all: Option<String>,
+}
+
+/// A problem as its fixes are kept: its line, column and text.
+pub type ProblemKey = (usize, usize, String);
+
 /// A range in a file, in UTF-16 units as the services count, as a match, a definition or a diagnostic has.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
@@ -298,7 +309,12 @@ enum Incoming {
     RenameEdits {
         files: Map<String, Value>,
         revisions: HashMap<String, u64>,
+        /// A language server's fix these edits make (its title), or None for a rename.
+        fix: Option<String>,
     },
+    /// Whether the language server has a fix for a problem (`at`: its place and text), or its Fix All for the file
+    /// (`at` None), asked when the file's problems were `generation`: the fix's title, or None.
+    FixFound { path: String, generation: u64, at: Option<ProblemKey>, title: Option<String> },
     /// Where a definition or the references are.
     Locations {
         kind: String,
@@ -527,6 +543,9 @@ pub struct Files {
     /// The open project's files' errors and warnings, by path, as the language servers said them, each with its
     /// severity before its message (`severity\u{1}message`).
     pub problems: BTreeMap<String, Vec<Place>>,
+    /// The language servers' fixes for the problems: by file, how many times its problems have come (answers for
+    /// older ones are let go), each problem's fix's title, and the title of the file's Fix All.
+    pub fixes: HashMap<String, Fixes>,
     pub references: Vec<Place>,
     /// Places gone from with Go to Definition, for Alt+Left, and those come back from, for Alt+Right.
     pub back: Vec<Place>,
@@ -863,6 +882,7 @@ impl Files {
             confirm: crate::protect::Confirm::default(),
             run_after_trust: None,
             problems: BTreeMap::new(),
+            fixes: HashMap::new(),
             references: Vec::new(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -1567,8 +1587,19 @@ impl Files {
                     self.problems.insert(path.clone(), places);
                 }
                 self.show_problems(&path);
+                self.ask_fixes(&path);
             }
-            Incoming::RenameEdits { files, revisions } => {
+            Incoming::FixFound { path, generation, at, title } => {
+                let Some(fixes) = self.fixes.get_mut(&path).filter(|f| f.generation == generation) else { return };
+                match (at, title) {
+                    (Some(at), Some(title)) => {
+                        fixes.each.insert(at, title);
+                    }
+                    (None, title) => fixes.all = title,
+                    _ => {}
+                }
+            }
+            Incoming::RenameEdits { files, revisions, fix } => {
                 // Edits for text since changed would land in the wrong places: none are made (2026-12-10: they were)
                 let changed: Vec<&String> = files
                     .keys()
@@ -1583,7 +1614,10 @@ impl Files {
                     })
                     .collect();
                 if let Some(first) = changed.first() {
-                    self.note = Some(format!("{first} changed while the language server renamed, so nothing was renamed. Rename again."));
+                    self.note = Some(match &fix {
+                        Some(_) => format!("{first} changed while the language server worked out its fix, so nothing was changed. Fix it again."),
+                        None => format!("{first} changed while the language server renamed, so nothing was renamed. Rename again."),
+                    });
                     return;
                 }
                 // Every file it changes is opened with its changes made, not saved, for the user to check.
@@ -1594,10 +1628,11 @@ impl Files {
                         self.pending_edits.insert(path, edits);
                     }
                 }
-                self.note = Some(format!(
-                    "Renamed in {count} {}, not saved yet.",
-                    if count == 1 { "file" } else { "files" }
-                ));
+                let files_said = if count == 1 { "file" } else { "files" };
+                self.note = Some(match fix {
+                    Some(title) => format!("{title}: changed in {count} {files_said}, not saved yet."),
+                    None => format!("Renamed in {count} {files_said}, not saved yet."),
+                });
                 self.unsynced = Some(Instant::now());
             }
             Incoming::Locations { kind, list } => {
@@ -1947,6 +1982,7 @@ impl Files {
             Ok(found) => Incoming::RenameEdits {
                 files: found["files"].as_object().cloned().unwrap_or_default(),
                 revisions,
+                fix: None,
             },
             Err(err) => Incoming::Failed(err),
         });
@@ -2920,11 +2956,32 @@ impl Files {
         }
         let mut chosen = None;
         let mut fix = None;
+        let mut fix_all_ai = None;
+        let mut auto: Option<(Place, String)> = None;
+        let mut auto_all = None;
         // (One file is written with AI at a time)
         let busy = self.ai.job.is_some() || self.ai.fix.is_some();
         ui.scroll_area("problems", f32::INFINITY, |ui| {
             for (path, list) in &self.problems {
-                ui.label(path);
+                let fixes = self.fixes.get(path);
+                ui.push_id(("problems-of", path), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(path);
+                        // The language server's own Fix All, where it has one, then Fix All with AI
+                        if let Some(title) = fixes.and_then(|f| f.all.clone()) {
+                            let r = crate::widgets::button(ui, "Fix All", "primary");
+                            ui.tooltip(&r, &format!("{title}: the language server's own fixes for this file, made unsaved for you to check"));
+                            if r.clicked() {
+                                auto_all = Some(path.clone());
+                            }
+                        }
+                        let r = ui.add_enabled(!busy, |ui| crate::widgets::button(ui, "Fix All with AI", "info"));
+                        ui.tooltip(&r, "Write the file with AI, asked to fix every problem in it, for you to check");
+                        if r.clicked() {
+                            fix_all_ai = Some(path.clone());
+                        }
+                    });
+                });
                 for (at, place) in list.iter().enumerate() {
                     let (severity, message) = place
                         .text
@@ -2937,10 +2994,19 @@ impl Files {
                         severity,
                         message
                     );
+                    let offered = fixes.and_then(|f| f.each.get(&(place.line, place.ch, place.text.clone())).cloned());
                     ui.push_id(("problem", path, at), |ui| {
                         ui.horizontal(|ui| {
+                            // The language server's quick fix, where it has one
+                            if let Some(title) = offered {
+                                let r = crate::widgets::button(ui, "Fix", "primary");
+                                ui.tooltip(&r, &format!("{title}: the language server's fix, made unsaved for you to check"));
+                                if r.clicked() {
+                                    auto = Some((place.clone(), title));
+                                }
+                            }
                             let r = ui.add_enabled(!busy, |ui| crate::widgets::button(ui, "Fix with AI", "info"));
-                            ui.tooltip(&r, "Write the file with AI, asked to fix this problem, for you to check");
+                            ui.tooltip(&r, "Write the file with AI, asked to fix only this problem, for you to check");
                             if r.clicked() {
                                 fix = Some(place.clone());
                             }
@@ -2955,8 +3021,17 @@ impl Files {
         if let Some(place) = chosen {
             self.go_to_place(place);
         }
+        if let Some((place, title)) = auto {
+            self.fix_problem(&place, &title);
+        }
+        if let Some(path) = auto_all {
+            self.fix_all(&path);
+        }
         if let Some(place) = fix {
             self.fix_with_ai(place);
+        }
+        if let Some(path) = fix_all_ai {
+            self.fix_all_with_ai(&path);
         }
     }
 
@@ -4123,8 +4198,74 @@ mod tests {
         let files = files.borrow();
         assert!(files.ai.job.as_ref().is_none_or(|job| job.path == "src/main.rs"));
         assert!(files.note.as_deref().is_none_or(|note| !note.starts_with("Set up") && !note.starts_with("Say what")), "{:?}", files.note);
-        assert_eq!(files.ai.asked, "Fix this warning at line 2, column 5: The macro is never used.");
+        assert_eq!(files.ai.asked, "Fix only this warning at line 2, column 5: The macro is never used.\n\nChange nothing else: leave every other line as it is, other problems included.");
         assert!(files.tabs.iter().any(|tab| tab.path == "src/main.rs"), "its file opened");
+    }
+
+    /// A file's Fix All with AI writes it with AI asked to fix each of its problems.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fix_all_with_ai_asks_to_fix_every_problem_in_the_file() {
+        let (app, _dir) = project().await;
+        let on = Args::new(json!({ "patch": { "set": { "app-ai-integrations": { "files": true } } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_app_data", on).await.unwrap();
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        files.borrow_mut().open("README.md");
+        until(&files, &mut harness, |files| files.ai.models.is_some()).await;
+        {
+            let mut files = files.borrow_mut();
+            files.ai.models = Some(vec![ai_write::AiModel { provider: "p2".into(), model: "qwen".into(), label: "p2: qwen".into(), command: false }]);
+            let place = |line: usize, text: &str| Place { path: String::from("src/main.rs"), line, ch: 0, end_line: line, end_ch: 3, text: text.to_string() };
+            files.problems.insert(String::from("src/main.rs"), vec![place(0, "error\u{1}No main."), place(2, "warning\u{1}Unused.")]);
+        }
+        harness.step();
+        harness.click(Role::Button, "Fix All with AI").step();
+        until(&files, &mut harness, |files| files.ai.fix.is_none() && (files.ai.job.is_some() || files.note.is_some())).await;
+        let files = files.borrow();
+        assert_eq!(files.ai.asked, "Fix these problems:\n- Line 1, column 1, error: No main.\n- Line 3, column 1, warning: Unused.\n\nChange only what fixing them needs.");
+        assert!(files.tabs.iter().any(|tab| tab.path == "src/main.rs"), "its file opened");
+    }
+
+    /// A problem the language server can fix has Fix, and a file it can fix at once has Fix All, each saying what
+    /// it does; a fix's edits go in unsaved. Fixes found for problems since replaced are let go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_language_servers_fixes_show_by_their_problems_and_go_in_unsaved() {
+        let (app, _dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        files.borrow_mut().open_tab_for_test("a.ts", "let a = 1;\n");
+        let place = Place { path: String::from("a.ts"), line: 0, ch: 0, end_line: 0, end_ch: 3, text: String::from("warning\u{1}Use const.") };
+        let generation = {
+            let mut files = files.borrow_mut();
+            files.problems.insert(String::from("a.ts"), vec![place.clone()]);
+            files.ask_fixes("a.ts");
+            files.fixes["a.ts"].generation
+        };
+        harness.step();
+        assert!(harness.query(Role::Button, "Fix").is_none() && harness.query(Role::Button, "Fix All").is_none(), "none offered yet");
+        {
+            let mut files = files.borrow_mut();
+            let key = (0, 0, place.text.clone());
+            files.receive(Incoming::FixFound { path: String::from("a.ts"), generation: generation - 1, at: Some(key.clone()), title: Some(String::from("Old")) });
+            assert!(files.fixes["a.ts"].each.is_empty(), "an older ask's answer is let go");
+            files.receive(Incoming::FixFound { path: String::from("a.ts"), generation, at: Some(key), title: Some(String::from("Use const")) });
+            files.receive(Incoming::FixFound { path: String::from("a.ts"), generation, at: None, title: Some(String::from("Fix all")) });
+        }
+        harness.step();
+        harness.get(Role::Button, "Fix");
+        harness.get(Role::Button, "Fix All");
+        harness.get(Role::Button, "Fix All with AI");
+        // The fix's edits, as the language server sends them when Fix is clicked
+        let revision = files.borrow().tabs[0].editor.as_ref().unwrap().revision();
+        files.borrow_mut().receive(Incoming::RenameEdits {
+            files: json!({ "a.ts": [{ "line": 0, "ch": 0, "endLine": 0, "endCh": 3, "text": "const" }] }).as_object().unwrap().clone(),
+            revisions: HashMap::from([(String::from("a.ts"), revision)]),
+            fix: Some(String::from("Use const")),
+        });
+        let files = files.borrow();
+        assert_eq!(files.tabs[0].editor.as_ref().unwrap().text(), "const a = 1;\n");
+        assert!(files.tabs[0].dirty, "not saved");
+        assert_eq!(files.note.as_deref(), Some("Use const: changed in 1 file, not saved yet."));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5016,7 +5157,7 @@ mod tests {
             "README.md": [{ "line": 2, "ch": 0, "endLine": 2, "endCh": 5, "text": "Calls" }],
         });
         let revisions = HashMap::from([(String::from("src/main.rs"), files.borrow().tabs[0].editor.as_ref().unwrap().revision())]);
-        files.borrow_mut().receive(Incoming::RenameEdits {
+        files.borrow_mut().receive(Incoming::RenameEdits { fix: None,
             files: edits.as_object().unwrap().clone(),
             revisions,
         });
@@ -5170,7 +5311,7 @@ mod tests {
         files.take_formatted(String::from("a.rs"), asked, Ok(edit.clone()));
         assert_eq!(text(&files), "// typed\nfn a() {}\n");
         assert!(files.note.as_deref().is_some_and(|n| n.contains("changed while it was being formatted")), "{:?}", files.note);
-        files.receive(Incoming::RenameEdits { files: json!({ "a.rs": edit }).as_object().unwrap().clone(), revisions: HashMap::from([(String::from("a.rs"), asked)]) });
+        files.receive(Incoming::RenameEdits { fix: None, files: json!({ "a.rs": edit }).as_object().unwrap().clone(), revisions: HashMap::from([(String::from("a.rs"), asked)]) });
         assert_eq!(text(&files), "// typed\nfn a() {}\n");
         assert!(files.note.as_deref().is_some_and(|n| n.contains("changed while the language server renamed")), "{:?}", files.note);
         // For the text as it is: made

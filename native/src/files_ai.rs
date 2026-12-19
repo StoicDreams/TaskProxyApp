@@ -56,6 +56,31 @@ pub fn integration(path: &str) -> &'static str {
 
 /// What is asked, and the file it is about, as the web Files sends them: the file in a fence longer than any run of
 /// backticks in it, so it can't end its own fence.
+/// The most of a file's problems whose fixes are asked for at once.
+const MOST_FIXES_ASKED: usize = 50;
+
+/// What Fix with AI asks for one problem: that problem fixed, and nothing else changed.
+pub fn fix_one_asked(place: &Place) -> String {
+    let (severity, message) = place.text.split_once('\u{1}').unwrap_or(("error", place.text.as_str()));
+    format!(
+        "Fix only this {severity} at line {}, column {}: {message}\n\nChange nothing else: leave every other line as it is, other problems included.",
+        place.line + 1,
+        place.ch + 1
+    )
+}
+
+/// What Fix All with AI asks for a file: each of its problems fixed.
+pub fn fix_all_asked(list: &[Place]) -> String {
+    let each: Vec<String> = list
+        .iter()
+        .map(|place| {
+            let (severity, message) = place.text.split_once('\u{1}').unwrap_or(("error", place.text.as_str()));
+            format!("- Line {}, column {}, {severity}: {message}", place.line + 1, place.ch + 1)
+        })
+        .collect();
+    format!("Fix these problems:\n{}\n\nChange only what fixing them needs.", each.join("\n"))
+}
+
 pub fn prompt(path: &str, text: &str, asked: &str) -> (String, String) {
     if text.trim().is_empty() {
         return (
@@ -114,11 +139,89 @@ impl Files {
 
     /// A problem's Fix with AI: its file opened at the problem, then written with AI asked to fix it.
     pub fn fix_with_ai(&mut self, place: Place) {
-        let (severity, message) = place.text.split_once('\u{1}').unwrap_or(("error", place.text.as_str()));
-        let asked = format!("Fix this {severity} at line {}, column {}: {message}", place.line + 1, place.ch + 1);
+        let asked = fix_one_asked(&place);
         self.ai.fix = Some((place.path.clone(), asked));
         self.go_to_place(place);
         self.fix_when_open();
+    }
+
+    /// Writes the file at `path` with AI, asked to fix every problem the language servers found in it.
+    pub fn fix_all_with_ai(&mut self, path: &str) {
+        let Some(list) = self.problems.get(path).filter(|l| !l.is_empty()).cloned() else { return };
+        self.ai.fix = Some((path.to_string(), fix_all_asked(&list)));
+        self.go_to_place(list[0].clone());
+        self.fix_when_open();
+    }
+
+    /// Asks the file's language server, when it has fixes, which of the file's problems it can fix, and whether it
+    /// has a Fix All; answers for problems since replaced are let go.
+    pub(super) fn ask_fixes(&mut self, path: &str) {
+        let fixes = self.fixes.entry(path.to_string()).or_default();
+        fixes.generation += 1;
+        fixes.each.clear();
+        fixes.all = None;
+        let generation = fixes.generation;
+        let offers = self.tabs.iter().find(|tab| tab.path == path).and_then(|tab| tab.lsp.as_ref())
+            .is_some_and(|s| s["state"] == "running" && s["features"].as_array().is_some_and(|f| f.iter().any(|f| f == "codeActions")));
+        let list = self.problems.get(path).cloned().unwrap_or_default();
+        if !offers || list.is_empty() {
+            return;
+        }
+        for place in list.iter().take(MOST_FIXES_ASKED) {
+            let at: super::ProblemKey = (place.line, place.ch, place.text.clone());
+            let p = path.to_string();
+            let args = json!({ "path": path, "kind": "codeActions", "line": place.line, "ch": place.ch, "extra": { "endLine": place.end_line, "endCh": place.end_ch } });
+            self.call("lsp_request", args, move |result| Incoming::FixFound {
+                path: p, generation, at: Some(at),
+                title: result.ok().and_then(|found| found["actions"][0]["title"].as_str().map(String::from)),
+            });
+        }
+        let p = path.to_string();
+        self.call("lsp_request", json!({ "path": path, "kind": "fixAll", "line": 0, "ch": 0, "extra": null }), move |result| Incoming::FixFound {
+            path: p, generation, at: None,
+            title: result.ok().and_then(|found| found["title"].as_str().map(String::from)),
+        });
+    }
+
+    /// Makes the language server's fix for `place` (`title`, the one offered), asked again for the text as it is
+    /// now; the edits go in unsaved, for the user to check.
+    pub fn fix_problem(&mut self, place: &Place, title: &str) {
+        let revisions = self.open_revisions();
+        let args = json!({ "path": place.path, "kind": "codeActions", "line": place.line, "ch": place.ch, "extra": { "endLine": place.end_line, "endCh": place.end_ch } });
+        let title = title.to_string();
+        self.call("lsp_request", args, move |result| match result {
+            Ok(found) => {
+                let actions = found["actions"].as_array().cloned().unwrap_or_default();
+                match actions.iter().find(|a| a["title"] == title.as_str()).or(actions.first()) {
+                    Some(action) => Incoming::RenameEdits {
+                        files: action["files"].as_object().cloned().unwrap_or_default(),
+                        revisions,
+                        fix: Some(action["title"].as_str().unwrap_or("Fix").to_string()),
+                    },
+                    None => Incoming::Failed(String::from("The language server has no fix for that problem now.")),
+                }
+            }
+            Err(err) => Incoming::Failed(err),
+        });
+    }
+
+    /// Makes the language server's Fix All in the file at `path`, for its text as it is now, unsaved.
+    pub fn fix_all(&mut self, path: &str) {
+        let revisions = self.open_revisions();
+        self.call("lsp_request", json!({ "path": path, "kind": "fixAll", "line": 0, "ch": 0, "extra": null }), move |result| match result {
+            Ok(found) if found.is_object() => Incoming::RenameEdits {
+                files: found["files"].as_object().cloned().unwrap_or_default(),
+                revisions,
+                fix: Some(found["title"].as_str().unwrap_or("Fix All").to_string()),
+            },
+            Ok(_) => Incoming::Failed(String::from("The language server has nothing to fix all at once now.")),
+            Err(err) => Incoming::Failed(err),
+        });
+    }
+
+    /// The open files' texts' revisions, which edits worked out now are for.
+    fn open_revisions(&self) -> std::collections::HashMap<String, u64> {
+        self.tabs.iter().filter_map(|tab| Some((tab.path.clone(), tab.editor.as_ref()?.revision()))).collect()
     }
 
     /// Writes the fix asked for once its file is open and shown.

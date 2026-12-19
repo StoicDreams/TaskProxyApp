@@ -448,7 +448,7 @@ commands! {
         }
         let changes = a.get::<Option<bool>>("changes")?.unwrap_or(false);
         let confirmed = a.get::<Option<bool>>("confirmed")?.unwrap_or(false);
-        databases::db_query(app, query, a.get("page")?, a.get("pageValues")?, changes, confirmed, from.is_browser()).await
+        databases::db_query_with(app, query, a.get("page")?, a.get("pageValues")?, a.get("fields")?, changes, confirmed, from.is_browser()).await
     };
     Work db_schema => databases::db_schema(app, a.get("connection")?).await;
     View db_query_log => databases::db_query_log(app, a.get("page")?);

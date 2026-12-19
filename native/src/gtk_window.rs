@@ -643,6 +643,18 @@ fn take_own_certificates(view: &webkit2gtk::WebView) {
     });
 }
 
+/// Lets a website keep the cookies its requests to another site set (`site_view::keeps_cross_site_cookies`), as
+/// Chrome and Edge do; WebKitGTK refuses them by default.
+#[cfg(feature = "web-view")]
+fn keep_cross_site_cookies(view: &webkit2gtk::WebView, content: &crate::site_view::Content) {
+    use webkit2gtk::{CookieManagerExt, WebContextExt, WebViewExt};
+    if crate::site_view::keeps_cross_site_cookies(content)
+        && let Some(cookies) = view.context().and_then(|c| c.cookie_manager())
+    {
+        cookies.set_accept_policy(webkit2gtk::CookieAcceptPolicy::Always);
+    }
+}
+
 /// Makes, places, shows and hides the isolated web views as the native page asked this frame (in `layer`, over the
 /// page), and runs what was asked of them.
 #[cfg(feature = "web-view")]
@@ -664,6 +676,7 @@ fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebCo
             match crate::site_view::builder(context, &request.key, &request.content, frame.events.clone(), wake.clone()).with_bounds(bounds).build_gtk(layer) {
                 Ok(view) => {
                     take_own_certificates(&view.webview());
+                    keep_cross_site_cookies(&view.webview(), &request.content);
                     views.insert(request.key.clone(), (view, request.content.clone()));
                 }
                 Err(err) => eprintln!("A website couldn't be shown: {err}"),

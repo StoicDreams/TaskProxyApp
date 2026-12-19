@@ -4567,6 +4567,69 @@ mod tests {
         assert!(harness.query(Role::Button, "Run query: Sam's orders").is_none(), "{}", harness.tree().dump());
     }
 
+    /// A SQL block's variable has a field of its own under the block: it starts with the example written with it, can be
+    /// linked to a page variable instead, and what's set is kept for the block across restarts (2026-12-18).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sql_blocks_variables_have_fields_typed_or_linked_and_kept() {
+        let segment = "```sql:Find\nSELECT id FROM orders WHERE customer = {who = 'ana'} ORDER BY id\n```";
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        pages.borrow_mut().values.insert(String::from("Customer"), String::from("sam"));
+        step_until(&mut harness, &pages, "its field", |h, _| h.query(Role::ComboBox, "Source of who").is_some()).await;
+        assert_eq!(harness.get(Role::ComboBox, "Source of who").value.as_deref(), Some("Typed"));
+        // Its example: ana's order
+        harness.click(Role::Button, "Run query: Find").steps(2);
+        step_until(&mut harness, &pages, "ran with the example", |h, _| h.query(Role::Cell, "2").is_some()).await;
+        assert!(harness.query(Role::Cell, "1").is_none(), "{}", harness.tree().dump());
+        // Linked to the page's Customer: sam's
+        harness.click(Role::ComboBox, "Source of who").steps(2);
+        harness.click(Role::ListBoxOption, "Page").steps(2);
+        harness.click(Role::ComboBox, "Page variable for who").steps(2);
+        harness.click(Role::ListBoxOption, "Customer").steps(2);
+        harness.click(Role::Button, "Run query: Find").steps(2);
+        step_until(&mut harness, &pages, "ran with the page's value", |h, _| h.query(Role::Cell, "3").is_some()).await;
+        assert!(harness.query(Role::Cell, "2").is_none(), "{}", harness.tree().dump());
+        // Kept with the project: a page drawn again (as after a restart) is still linked
+        let kept = |app: &AppCtx| taskproxy::shell_view::project_value(app, super::queries::SQL_FIELDS).map(|(_, v)| v.to_string()).unwrap_or_default();
+        step_until(&mut harness, &pages, "kept", |_, p| kept(&p.app).contains("Customer")).await;
+        let app = pages.borrow().app.clone();
+        drop((pages, harness));
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        pages.borrow_mut().values.insert(String::from("Customer"), String::from("sam"));
+        step_until(&mut harness, &pages, "its field again", |h, _| h.query(Role::ComboBox, "Source of who").is_some()).await;
+        assert_eq!(harness.get(Role::ComboBox, "Source of who").value.as_deref(), Some("Page"));
+        harness.click(Role::Button, "Run query: Find").steps(2);
+        step_until(&mut harness, &pages, "ran linked again", |h, _| h.query(Role::Cell, "3").is_some()).await;
+    }
+
+    /// A read that tried to change data (a function that deletes, called from a SELECT) offers Run as a Change, which
+    /// asks first and runs it as a change (2026-12-19: it couldn't be run at all).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_that_tried_to_change_data_runs_again_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let segment = "```taskproxy-query:Count\nSELECT count(*) AS n FROM orders\n```";
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        harness.click(Role::Button, "Run query: Count").steps(2);
+        step_until(&mut harness, &pages, "ran", |h, _| h.query(Role::ColumnHeader, "n").is_some()).await;
+        assert!(harness.query(Role::Button, "Run as a Change").is_none(), "not for a read that ran");
+        // (As PostgreSQL says it when the SELECT's function deletes)
+        for shown in pages.borrow_mut().queries.shown.values_mut() {
+            shown.answer = Some(Err(format!("{}cannot execute DELETE in a read-only transaction", taskproxy::services::databases::TRIED_CHANGE)));
+        }
+        harness.steps(2);
+        harness.click(Role::Button, "Run as a Change").steps(2);
+        step_until(&mut harness, &pages, "asked first", |h, _| h.query(Role::Button, "Run Change").is_some()).await;
+        harness.click(Role::Button, "Run Change").steps(2);
+        step_until(&mut harness, &pages, "ran as a change", |h, _| h.query(Role::ColumnHeader, "n").is_some()).await;
+        let page = pages.borrow().loaded.as_ref().unwrap().id.clone();
+        let app = pages.borrow().app.clone();
+        let log = taskproxy::commands::from_window(&app, "taskproxy", "db_query_log", Args::new(json!({ "page": page })).unwrap()).await.unwrap();
+        let newest = log.as_array().unwrap().iter().map(|e| e["changes"].clone()).collect::<Vec<_>>();
+        assert!(newest.contains(&json!(true)), "run as a change: {log}");
+    }
+
     /// A query that changes data asks first, and in a protected environment runs only once the environment's name is
     /// typed.
     #[tokio::test(flavor = "multi_thread")]

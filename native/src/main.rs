@@ -186,6 +186,7 @@ fn main() {
         Ok(single::Claim::First { listener, lock }) => (listener, lock),
         Err(_) => (None, None),
     };
+    taskproxy::os::limit_git_network_waits();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -209,12 +210,36 @@ fn main() {
     } else {
         winit_window::run(app, host, listener)
     };
-    drop(runtime);
+    end_runtime(runtime);
     std::process::exit(code);
+}
+
+/// How long the app, once everything is saved, lets work still running finish before it ends.
+const END_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ends the app's runtime once everything is saved, waiting for its work no longer than `END_WAIT`: work stuck
+/// waiting on the network never holds the close (2026-12-18: dropping it waited for every blocking task, and a git
+/// fetch stalled on GitHub froze the app on close for good).
+fn end_runtime(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(END_WAIT);
 }
 
 #[cfg(test)]
 mod tests {
+    /// Work that never ends doesn't keep the app from ending.
+    #[test]
+    fn the_app_ends_though_work_is_stuck() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || {
+            let _ = rx.recv();
+        });
+        let start = std::time::Instant::now();
+        super::end_runtime(runtime);
+        assert!(start.elapsed() < super::END_WAIT * 2, "ended after {:?}", start.elapsed());
+        drop(tx);
+    }
+
     #[test]
     fn linux_uses_gtk_unless_winit_is_asked_for_and_other_systems_winit() {
         let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();

@@ -271,7 +271,13 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
     }
     let _connection = Ends(connection);
     let error = |err: tokio_postgres::Error| pg_why(&err, &target.host);
-    client.batch_execute(if ask.read_only { "BEGIN READ ONLY" } else { "BEGIN" }).await.map_err(error)?;
+    // A read runs in a read-only transaction that's rolled back, a change in one committed once it's done. A change
+    // that's only a procedure called runs on its own, as a procedure that commits (ending in COMMIT) can't inside a
+    // transaction (2026-12-19: `call public.UpdatePendingDomains()` was refused with "invalid transaction termination").
+    let own = !ask.read_only && super::lone_call(&ask.sql);
+    if !own {
+        client.batch_execute(if ask.read_only { "BEGIN READ ONLY" } else { "BEGIN" }).await.map_err(error)?;
+    }
     // Rows read as they come, never all of them first (a table of millions was held whole to keep its first
     // thousand). A read stops once it has a row more than it keeps: what's left isn't read, and leaving rolls it back.
     let mut stopped = false;
@@ -327,7 +333,7 @@ async fn postgres(os: Arc<dyn crate::os::Os>, target: &Target, ask: &Ask) -> Res
         Ok(sets)
     }
     .await;
-    if stopped {
+    if stopped || own {
         return ran;
     }
     let end = if ran.is_ok() && !ask.read_only { "COMMIT" } else { "ROLLBACK" };

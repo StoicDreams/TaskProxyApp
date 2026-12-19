@@ -4,12 +4,20 @@
 //! rows at a time, Copy as CSV and Export. Tables lists the connection's tables and columns beside it, and Write with
 //! AI drafts a query from a question, knowing them. A plain `sql` block runs the same way once the project has a
 //! connection: on the only one, or on the one chosen in a dialog when there are several (2026-12-18).
+//!
+//! Each variable a block uses (`taskproxy::services::databases::sql_variables`: its `{name}`s, and a PostgreSQL `DO`
+//! block's `DECLARE` lines) has a field of its own under the block: a value typed there, or a link to a Page, Project
+//! or Global variable. One not set yet is linked to the variable of its name where there is one, and otherwise holds
+//! the example written with it. What's set is kept for the block with the project on this computer (`SQL_FIELDS`).
 
 use super::Pages;
 use fabric_ui::Ui;
 use serde_json::{Value, json};
+use serde_json::Map;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use taskproxy::services::databases::SqlVariable;
 use taskproxy::commands::Args;
 
 /// Rows shown at a time.
@@ -30,6 +38,8 @@ pub enum Incoming {
     NotKept(String, String),
     /// A block's chosen connection kept.
     Kept,
+    /// A block's fields not kept: its key, and why.
+    FieldsNotKept(String, String),
 }
 
 /// What the connections were asked for: the open project's folder and the page's id.
@@ -39,6 +49,8 @@ type Listed = (Option<String>, String);
 #[derive(Default)]
 pub struct Shown {
     pub busy: bool,
+    /// The block's text as last run, to run again as a change when a read tried to change data.
+    pub code: String,
     /// The answer, shared with each frame that draws it (up to 50,000 rows).
     pub answer: Option<Result<std::rc::Rc<Value>, String>>,
     pub tab: usize,
@@ -96,6 +108,48 @@ pub struct Queries {
     not_kept: Option<(String, String)>,
     /// A `sql` block asking which connection to use: its key, and what to do once one is chosen.
     pub choosing: Option<(String, Then)>,
+    /// Each block's variables, for the query and connection kind they were found in (found again only when either
+    /// changes, not every frame).
+    variables: HashMap<String, Found>,
+    /// The fields set for each block, by project folder and block: kept with the project (`SQL_FIELDS`), and here until
+    /// that save lands.
+    pub fields: HashMap<(String, String), Map<String, Value>>,
+    /// Why a block's fields couldn't be kept: its key, and why.
+    fields_not_kept: Option<(String, String)>,
+}
+
+/// The project data key holding each block's fields, by `{page id}#{block}`, then by variable: `{"text": ...}` typed,
+/// or `{"scope": "page" | "project" | "global", "variable": name}` linked.
+pub const SQL_FIELDS: &str = "_sqlFields";
+
+/// A block's variables, with the query and connection kind they were found in.
+type Found = (String, Option<String>, Rc<Vec<SqlVariable>>);
+
+/// Where a field's value comes from, as its Source shows them.
+const SOURCES: [&str; 4] = ["Typed", "Page", "Project", "Global"];
+const SCOPES: [&str; 4] = ["", "page", "project", "global"];
+
+/// A name as a field's variable is matched to a variable's by default: in any case, its `_`s and `-`s left out.
+fn loose(name: &str) -> String {
+    name.chars().filter(|c| *c != '_' && *c != '-').flat_map(char::to_lowercase).collect()
+}
+
+/// Whether `variable` is named `name`, loosely (`loose`); a `DECLARE` line's also without PL/pgSQL's `v_`, `p_` or `l_`
+/// before it (`v_email` is `email`).
+fn named(variable: &SqlVariable, name: &str) -> bool {
+    let bare = ["v_", "p_", "l_"].iter().find_map(|p| variable.name.get(..2).filter(|s| s.eq_ignore_ascii_case(p)).map(|_| &variable.name[2..]));
+    loose(name) == loose(&variable.name) || (variable.declared && bare.is_some_and(|b| loose(name) == loose(b)))
+}
+
+/// A field for `variable` not set yet: linked to the page's, project's or global variable of its name (in that order,
+/// `names` by scope; `named`), else typed, holding its example.
+pub fn default_field(variable: &SqlVariable, names: &[Vec<String>; 3]) -> Value {
+    for (scope, list) in names.iter().enumerate() {
+        if let Some(found) = list.iter().find(|n| named(variable, n)) {
+            return json!({ "scope": SCOPES[scope + 1], "variable": found });
+        }
+    }
+    json!({ "text": variable.example.clone().unwrap_or_default() })
 }
 
 /// The project data key holding the connection chosen for each `sql` block, by `{page id}#{block}`.
@@ -209,6 +263,7 @@ impl Queries {
                 Incoming::Refused(retry, err) => self.refused.push((retry, err)),
                 Incoming::NotKept(key, err) => self.not_kept = Some((key, err)),
                 Incoming::Kept => {}
+                Incoming::FieldsNotKept(key, err) => self.fields_not_kept = Some((key, err)),
                 Incoming::Exported(key, note) => self.shown.entry(key).or_default().exported = Some(note),
                 Incoming::Connections(listed, result) => {
                     if self.connections.as_ref().is_some_and(|(asked, _)| *asked == listed) {
@@ -230,6 +285,12 @@ impl Queries {
     /// project and page shown); None until then, or when it names none.
     fn kind_for(&mut self, app: &taskproxy::app::AppCtx, wake: &Arc<dyn Fn() + Send + Sync>, listed: Listed, connection: &str) -> Option<String> {
         taskproxy::services::databases::kind_for(self.databases(app, wake, listed)?, connection)
+    }
+
+    /// The kind of database `connection` is, when the connections are already read (none asked for).
+    fn kind_known(&self, connection: &str) -> Option<String> {
+        let databases = self.connections.as_ref().and_then(|(_, d)| d.as_ref())?;
+        taskproxy::services::databases::kind_for(databases, connection)
     }
 
     /// The project's connections, once read (asked for once for each project and page shown).
@@ -255,6 +316,20 @@ impl Queries {
     fn names(&self) -> Vec<String> {
         let databases = self.connections.as_ref().and_then(|(_, d)| d.as_ref());
         databases.map(|d| d.connections.iter().map(|c| c.name.clone()).collect()).unwrap_or_default()
+    }
+
+    /// Block `key`'s variables in `sql` as a `kind` database reads it (any, when it isn't known), found again only when
+    /// the query or the kind changes.
+    fn variables_for(&mut self, key: &str, sql: &str, kind: Option<String>) -> Rc<Vec<SqlVariable>> {
+        if let Some((found, of, variables)) = self.variables.get(key)
+            && found == sql
+            && *of == kind
+        {
+            return variables.clone();
+        }
+        let variables = Rc::new(taskproxy::services::databases::sql_variables(sql, kind.as_deref().unwrap_or_default()));
+        self.variables.insert(key.to_string(), (sql.to_string(), kind, variables.clone()));
+        variables
     }
 
     /// Whether block `key`'s `sql` changes data on a `kind` database (any kind, when it isn't known), worked out
@@ -311,9 +386,10 @@ impl Pages {
             self.queries.asking = Some(Asking { key: key.to_string(), code: code.to_string(), protected: self.protected_now(), typed: String::new() });
             return;
         }
-        self.queries.shown.entry(key.to_string()).or_default().busy = true;
+        let shown = self.queries.shown.entry(key.to_string()).or_default();
+        (shown.busy, shown.code) = (true, code.to_string());
         let page = self.loaded.as_ref().map(|l| l.id.clone());
-        let args = json!({ "query": code, "page": page, "pageValues": self.query_values(), "changes": changes, "confirmed": changes });
+        let args = json!({ "query": code, "page": page, "pageValues": self.query_values(), "fields": self.fields_for(key), "changes": changes, "confirmed": changes });
         let answer_key = key.to_string();
         let retry = super::PageRetry::Query { key: key.to_string(), code: code.to_string(), changes };
         self.queries.call(&self.app, &self.wake, "db_query", args, move |r| match r {
@@ -377,6 +453,10 @@ impl Pages {
                 crate::widgets::badge(ui, "Changes data", "warning");
             }
         });
+        let variables = self.queries.variables_for(&key, &sql, self.queries.kind_known(&connection));
+        if !variables.is_empty() {
+            self.fields_ui(ui, &key, &name, &variables);
+        }
         if let Some((_, err)) = self.queries.not_kept.clone().filter(|(at, _)| *at == key)
             && crate::widgets::alert(ui, &format!("The database chosen couldn't be kept for next time: {err}"), "warning", true)
         {
@@ -429,6 +509,133 @@ impl Pages {
         }
         self.asking_ui(ui, &key);
         self.results_ui(ui, &key);
+    }
+
+    /// The variables a field can be linked to, by scope: the page's, the project's and the global ones (the app's own
+    /// left out).
+    fn link_names(&self) -> [Vec<String>; 3] {
+        let mut page: Vec<String> = Vec::new();
+        if let Some(loaded) = &self.loaded {
+            page.extend(loaded.now.fields.iter().map(|(k, _)| k.clone()));
+        }
+        page.extend(self.values.keys().cloned());
+        let key_of = |d: &String| d.split('|').next().unwrap_or_default().to_string();
+        let mut project: Vec<String> = taskproxy::shell_view::project_variables(&self.app).map(|(_, d)| d.iter().map(key_of).collect()).unwrap_or_default();
+        let mut global: Vec<String> = taskproxy::shell_view::app_variables(&self.app).iter().map(key_of).filter(|k| !(k.starts_with("app-") || k.starts_with("page-") || k == "webui-version")).collect();
+        for list in [&mut page, &mut project, &mut global] {
+            list.retain(|k| !k.is_empty() && !k.starts_with('_'));
+            list.sort_by_key(|k| k.to_lowercase());
+            list.dedup();
+        }
+        [page, project, global]
+    }
+
+    /// The fields set for block `key` in the open project, here or kept with it.
+    fn saved_fields(&self, key: &str) -> Map<String, Value> {
+        let here = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        match self.queries.fields.get(&(here, key.to_string())) {
+            Some(fields) => fields.clone(),
+            None => taskproxy::shell_view::project_value(&self.app, SQL_FIELDS).and_then(|(_, v)| v[key].as_object().cloned()).unwrap_or_default(),
+        }
+    }
+
+    /// Block `key`'s field for each of its variables, as its query is sent with: each set, or as it starts.
+    fn fields_for(&self, key: &str) -> Map<String, Value> {
+        let Some((_, _, variables)) = self.queries.variables.get(key) else { return Map::new() };
+        let (saved, names) = (self.saved_fields(key), self.link_names());
+        variables.iter().map(|v| (v.name.clone(), saved.get(&v.name).cloned().unwrap_or_else(|| default_field(v, &names)))).collect()
+    }
+
+    /// Keeps block `key`'s `fields`, with the open project so they're there after a restart.
+    fn keep_fields(&mut self, key: &str, fields: Map<String, Value>) {
+        let here = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
+        self.queries.fields.insert((here.clone(), key.to_string()), fields);
+        let Some((id, mut kept)) = taskproxy::shell_view::project_value(&self.app, SQL_FIELDS) else { return };
+        if !kept.is_object() {
+            kept = json!({});
+        }
+        // (Every block's set here in this project: one whose save hasn't landed yet would be undone by this save)
+        if let Some(all) = kept.as_object_mut() {
+            for ((project, block), fields) in &self.queries.fields {
+                if *project == here {
+                    all.insert(block.clone(), Value::Object(fields.clone()));
+                }
+            }
+        }
+        self.queries.fields_not_kept = None;
+        let answer = key.to_string();
+        self.queries.call(&self.app, &self.wake, "patch_project_data", json!({ "id": id, "patch": { "set": { SQL_FIELDS: kept } }, "screen": "native-pages" }), move |r| match r {
+            Err(err) => Incoming::FieldsNotKept(answer, err),
+            Ok(_) => Incoming::Kept,
+        });
+    }
+
+    /// A block's fields, one for each of its variables: its name (its help as a tooltip), where its value comes from,
+    /// and the value typed or the variable linked to.
+    fn fields_ui(&mut self, ui: &mut Ui, key: &str, block: &str, variables: &[SqlVariable]) {
+        let names = self.link_names();
+        let saved = self.saved_fields(key);
+        let mut fields: Map<String, Value> = variables.iter().map(|v| (v.name.clone(), saved.get(&v.name).cloned().unwrap_or_else(|| default_field(v, &names)))).collect();
+        let (project, global) = taskproxy::shell_view::variable_values(&self.app);
+        let page = self.query_values();
+        let mut changed = false;
+        ui.push_id(("sql-fields", key), |ui| {
+            for variable in variables {
+                let name = variable.name.as_str();
+                let Some(field) = fields.get_mut(name) else { continue };
+                ui.push_id(name, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let r = ui.label(name);
+                        if !variable.help.is_empty() {
+                            ui.tooltip(&r, &variable.help);
+                        }
+                        let scope = field["scope"].as_str().unwrap_or_default();
+                        let mut at = SCOPES.iter().position(|s| *s == scope).unwrap_or(0);
+                        let r = ui.combo(&format!("Source of {name}"), &mut at, &SOURCES);
+                        ui.tooltip(&r, &format!("Where {block}'s {name} comes from: typed here, or a Page, Project or Global variable"));
+                        if r.changed() {
+                            *field = if at == 0 {
+                                json!({ "text": variable.example.clone().unwrap_or_default() })
+                            } else {
+                                let found = names[at - 1].iter().find(|n| named(variable, n)).cloned().unwrap_or_default();
+                                json!({ "scope": SCOPES[at], "variable": found })
+                            };
+                            changed = true;
+                        }
+                        if at == 0 {
+                            let mut text = field["text"].as_str().unwrap_or_default().to_string();
+                            let hint = if variable.declared { format!("Value of {name} (null for none)") } else { format!("Value of {name}") };
+                            if ui.text_edit(&mut text, &hint).changed() {
+                                *field = json!({ "text": text });
+                                changed = true;
+                            }
+                        } else {
+                            let mut linked = field["variable"].as_str().unwrap_or_default().to_string();
+                            if crate::pickers::choose(ui, &format!("{} variable for {name}", SOURCES[at]), "Choose a variable", &names[at - 1], &mut linked) {
+                                *field = json!({ "scope": SCOPES[at], "variable": linked });
+                                changed = true;
+                            }
+                            let has = match at {
+                                1 => page.get(&linked).is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty())),
+                                2 => project.get(&linked).is_some_and(|v| !v.is_null() && v.as_str() != Some("")),
+                                _ => global.get(&linked).is_some_and(|v| !v.is_null() && v.as_str() != Some("")),
+                            };
+                            if linked.is_empty() || !has {
+                                crate::widgets::badge(ui, "No value", "warning");
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        if changed {
+            self.keep_fields(key, fields);
+        }
+        if let Some((_, err)) = self.queries.fields_not_kept.clone().filter(|(at, _)| at == key)
+            && crate::widgets::alert(ui, &format!("These values couldn't be kept for next time: {err}"), "warning", true)
+        {
+            self.queries.fields_not_kept = None;
+        }
     }
 
     /// The connection chosen for `sql` block `key` in the open project, here or kept with it.
@@ -544,7 +751,7 @@ impl Pages {
         }
         if send && let Some(question) = self.queries.question.remove(key).filter(|q| !q.trim().is_empty()) {
             let tables = self.queries.tables.get(connection).cloned().flatten().and_then(Result::ok).map(|t| t.to_string()).unwrap_or_default();
-            let more = format!("Rewrite only the {language} block whose query is:\n{sql}\nKeep its @ settings. Its tables and columns: {tables}. Write values the page gives as {{NAME}} without quotes; they're sent as parameters.");
+            let more = format!("Rewrite only the {language} block whose query is:\n{sql}\nKeep its @ settings. Its tables and columns: {tables}. Write each value someone fills in as {{name}} without quotes, or {{name = 'example'}} with an example value; they're sent as parameters, and each gets a field under the block. In a PostgreSQL DO block, give each value a DECLARE line set to its example instead.");
             self.write_page_with_ai_about(&format!("A query that finds: {question}"), &more);
         }
     }
@@ -590,6 +797,14 @@ impl Pages {
             None => return,
             Some(Err(err)) => {
                 crate::widgets::alert(ui, err, "danger", false);
+                // A read that tried to change data (a function that deletes, called from a SELECT) runs again as a
+                // change, asked first (2026-12-19: it couldn't be run at all)
+                let again = err.starts_with(taskproxy::services::databases::TRIED_CHANGE).then(|| shown.code.clone());
+                if let Some(code) = again
+                    && crate::widgets::button(ui, "Run as a Change", "warning").clicked()
+                {
+                    self.run_query(key, &code, false, true);
+                }
                 return;
             }
             Some(Ok(answer)) => answer.clone(),
@@ -699,6 +914,21 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_not_set_is_linked_to_the_variable_of_its_name_else_holds_its_example() {
+        let variable = |name: &str, example: Option<&str>| SqlVariable { name: name.to_string(), example: example.map(String::from), help: String::new(), declared: false };
+        let names = [vec![String::from("Other")], vec![String::from("customer_id")], vec![String::from("CUSTOMERID"), String::from("Email")]];
+        // (The page's first, then the project's, in any case and spelled with _ or - or not)
+        assert_eq!(default_field(&variable("Customer-Id", None), &names), json!({ "scope": "project", "variable": "customer_id" }));
+        assert_eq!(default_field(&variable("email", Some("x")), &names), json!({ "scope": "global", "variable": "Email" }));
+        assert_eq!(default_field(&variable("who", Some("ana")), &names), json!({ "text": "ana" }));
+        assert_eq!(default_field(&variable("who", None), &names), json!({ "text": "" }));
+        // (A DECLARE line's v_email is email; a parameter's isn't)
+        let declared = SqlVariable { declared: true, ..variable("v_email", Some("x")) };
+        assert_eq!(default_field(&declared, &names), json!({ "scope": "global", "variable": "Email" }));
+        assert_eq!(default_field(&variable("v_email", Some("x")), &names), json!({ "text": "x" }));
+    }
 
     #[test]
     fn rows_become_csv_quoted_where_they_need_to_be() {

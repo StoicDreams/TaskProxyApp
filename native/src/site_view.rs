@@ -101,6 +101,16 @@ pub fn allowed(url: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://") || lower == "about:blank"
 }
 
+/// Whether a web view showing `content` keeps cookies a page's requests to another site set, as Chrome and Edge do.
+/// A site that signs in through its own API on another domain (www.stoicdreams.com through api.myfi.ws) is kept
+/// signed in only by them (2026-12-18: WebKitGTK refuses them unless told otherwise, so sign-in said it worked, then
+/// found no session). Each view's cookies are its project's (and environment's) own, apart from the browser's. An
+/// HTML preview goes nowhere, so it keeps none.
+#[cfg_attr(not(all(feature = "web-view", target_os = "linux")), allow(dead_code))]
+pub fn keeps_cross_site_cookies(content: &Content) -> bool {
+    matches!(content, Content::Url(_))
+}
+
 /// The host of an https address on this computer itself (`localhost`, a name under it, or a loopback address), as the
 /// address gives it; None for any other. A site a project runs here has a certificate made here, which nothing but
 /// this computer vouches for, so its web view takes that certificate: nothing between the two could stand in for it.
@@ -768,6 +778,13 @@ mod tests {
         PLAYED_PROBLEM.with(|p| *p.borrow_mut() = Some(None));
         harness.step();
         assert_eq!(sites.borrow_mut().take().0.len(), 2);
+    }
+
+    /// A website keeps the cookies its sign-in on another site sets; an HTML preview keeps none.
+    #[test]
+    fn a_website_keeps_cookies_from_the_sites_it_signs_in_through() {
+        assert!(keeps_cross_site_cookies(&Content::Url(String::from("https://www.stoicdreams.com/signin"))));
+        assert!(!keeps_cross_site_cookies(&Content::Html(Arc::from("<p>x</p>"))));
     }
 
     #[test]

@@ -419,11 +419,33 @@ pub(crate) struct Server {
     connection: Arc<Connection>,
     capabilities: Value,
     docs: Mutex<HashMap<String, Doc>>,
+    /// Each file's diagnostics as the server sent them, by URI: a request for its fixes sends back those it is about.
+    sent_diagnostics: SentDiagnostics,
     child: Mutex<Option<Box<dyn crate::os::BlockingProcess>>>,
     /// The pack it was started for, to start it again (None for one made in a test).
     pack: Option<super::languages::LanguagePack>,
     /// The project's variables it was started with (`project_env`), to start it again when they change.
     env: Vec<(String, String)>,
+}
+
+/// Each file's diagnostics as a server sent them, by URI.
+pub(crate) type SentDiagnostics = Arc<Mutex<HashMap<String, Vec<Value>>>>;
+
+/// Keeps a `textDocument/publishDiagnostics` notification's diagnostics, as sent, in `kept`.
+fn keep_diagnostics(kept: &SentDiagnostics, params: &Value) {
+    let (Some(uri), Ok(mut kept)) = (params["uri"].as_str(), kept.lock()) else { return };
+    let list: Vec<Value> = params["diagnostics"].as_array().map(|l| l.iter().take(MOST_ITEMS).cloned().collect()).unwrap_or_default();
+    if list.is_empty() {
+        kept.remove(uri);
+    } else {
+        kept.insert(uri.to_string(), list);
+    }
+}
+
+/// Whether a protocol range (`start`, `end`) and the place from `from` to `to` (line, character) overlap or touch.
+fn touches(range: &Value, from: (u64, u64), to: (u64, u64)) -> bool {
+    let at = |name: &str| (range[name]["line"].as_u64().unwrap_or(0), range[name]["character"].as_u64().unwrap_or(0));
+    at("start") <= to && at("end") >= from
 }
 
 /// What the window needs to know about a server: whether it runs, and what it can be asked.
@@ -441,7 +463,7 @@ pub(crate) struct LspStatus {
     pub signature_triggers: Vec<String>,
 }
 
-const FEATURES: [(&str, &str); 10] = [
+const FEATURES: [(&str, &str); 11] = [
     ("completion", "completionProvider"),
     ("hover", "hoverProvider"),
     ("signatureHelp", "signatureHelpProvider"),
@@ -452,6 +474,7 @@ const FEATURES: [(&str, &str); 10] = [
     ("documentSymbol", "documentSymbolProvider"),
     ("foldingRange", "foldingRangeProvider"),
     ("typeDefinition", "typeDefinitionProvider"),
+    ("codeActions", "codeActionProvider"),
 ];
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -498,6 +521,7 @@ impl Server {
             connection,
             capabilities: result.get("capabilities").cloned().unwrap_or(Value::Null),
             docs: Mutex::new(HashMap::new()),
+            sent_diagnostics: SentDiagnostics::default(),
             child: Mutex::new(None),
             pack: None,
             env: Vec::new(),
@@ -746,11 +770,78 @@ impl Server {
                         .await?,
                 ))
             }
+            "codeActions" => {
+                // The fixes for what is wrong from (line, ch) to (endLine, endCh)
+                let number = |name: &str, or: u32| extra.get(name).and_then(Value::as_u64).unwrap_or(or as u64);
+                let (to_line, to_ch) = (number("endLine", line), number("endCh", ch));
+                let actions = self.fixes(&uri, (line as u64, ch as u64), (to_line, to_ch), "quickfix").await?;
+                Ok(serde_json::json!({ "actions": actions }))
+            }
+            "fixAll" => {
+                // Every fix the server makes at once (Biome's and ESLint's Fix All), over the whole file
+                let end = self.docs.lock().ok().and_then(|docs| docs.get(path).map(|doc| {
+                    let last = doc.lines.len().saturating_sub(1);
+                    (last as u64, doc.lines.get(last).map_or(0, |l| l.encode_utf16().count()) as u64)
+                })).unwrap_or((0, 0));
+                let actions = self.fixes(&uri, (0, 0), end, "source.fixAll").await?;
+                Ok(actions.into_iter().next().unwrap_or(Value::Null))
+            }
             _ => Err(format!(
                 "{} is not something a language server is asked here.",
                 kind
             )),
         }
+    }
+
+    /// The server's code actions of `kind` (and kinds under it) for the place from `from` to `to` in the file at `uri`,
+    /// sent with the diagnostics there: each that comes with edits (resolved when the server sends them only once
+    /// asked) as its title, whether the server prefers it, and its edits by file. Actions that only run a command on
+    /// the server are left out, since they'd change files without the window seeing it first.
+    async fn fixes(&self, uri: &str, from: (u64, u64), to: (u64, u64), kind: &str) -> Result<Vec<Value>, String> {
+        if !self.has("codeActionProvider") {
+            return Ok(Vec::new());
+        }
+        let diagnostics: Vec<Value> = self.sent_diagnostics.lock().ok()
+            .and_then(|kept| kept.get(uri).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| kind != "quickfix" || touches(&d["range"], from, to))
+            .collect();
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri },
+            "range": { "start": { "line": from.0, "character": from.1 }, "end": { "line": to.0, "character": to.1 } },
+            "context": { "diagnostics": diagnostics, "only": [kind], "triggerKind": 1 },
+        });
+        let answer = self.connection.request("textDocument/codeAction", params).await?;
+        let resolves = self.capabilities.pointer("/codeActionProvider/resolveProvider").and_then(Value::as_bool).unwrap_or(false);
+        let mut found = Vec::new();
+        for action in answer.as_array().into_iter().flatten().take(MOST_ITEMS) {
+            // (A bare Command has a string `command` and nothing to look at first)
+            if action["command"].is_string() || action.get("disabled").is_some() {
+                continue;
+            }
+            let of_kind = action["kind"].as_str().is_none_or(|k| k == kind || k.starts_with(&format!("{kind}.")));
+            if !of_kind {
+                continue;
+            }
+            let mut action = action.clone();
+            if action.get("edit").is_none() && resolves {
+                action = self.connection.request("codeAction/resolve", action).await.unwrap_or(Value::Null);
+            }
+            let Some(edit) = action.get("edit").filter(|e| !e.is_null()) else { continue };
+            let Ok(files) = workspace_edit(edit, &self.root) else { continue };
+            if files["files"].as_object().is_none_or(|f| f.values().all(|e| e.as_array().is_none_or(Vec::is_empty))) {
+                continue;
+            }
+            found.push(serde_json::json!({
+                "title": action["title"].as_str().unwrap_or("Fix"),
+                "preferred": action["isPreferred"].as_bool().unwrap_or(false),
+                "files": files["files"],
+            }));
+        }
+        // (The one the server prefers first)
+        found.sort_by_key(|a| !a["preferred"].as_bool().unwrap_or(false));
+        Ok(found)
     }
 
     /// Asks the server to stop, and stops it if it doesn't.
@@ -810,6 +901,11 @@ fn client_capabilities() -> Value {
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
             "foldingRange": { "lineFoldingOnly": true },
             "publishDiagnostics": { "relatedInformation": false },
+            "codeAction": {
+                "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "source", "source.fixAll"] } },
+                "isPreferredSupport": true,
+                "resolveSupport": { "properties": ["edit"] },
+            },
         },
     })
 }
@@ -1137,7 +1233,7 @@ pub(crate) fn workspace_edit(result: &Value, root: &Path) -> Result<Value, Strin
     let mut files = serde_json::Map::new();
     let mut add = |uri: &str, edits: &Value| -> Result<(), String> {
         let path = uri_path(uri, root).ok_or_else(|| {
-            String::from("The rename would change files outside the project, so it wasn't made.")
+            String::from("The change would reach files outside the project, so it wasn't made.")
         })?;
         let entry = files
             .entry(path)
@@ -1151,7 +1247,7 @@ pub(crate) fn workspace_edit(result: &Value, root: &Path) -> Result<Value, Strin
         for change in changes {
             if change.get("kind").is_some() {
                 return Err(String::from(
-                    "The rename would create, rename or delete files, which Task Proxy doesn't do.",
+                    "The change would create, rename or delete files, which Task Proxy doesn't do.",
                 ));
             }
             add(
@@ -1412,6 +1508,8 @@ async fn server_for(
     let root_text = root.to_string_lossy().replace('\\', "/");
     let notify_app = app.clone();
     let notify_root = root.to_path_buf();
+    let sent_diagnostics = SentDiagnostics::default();
+    let keep_sent = sent_diagnostics.clone();
     let end_app = app.clone();
     let (end_state, end_key) = (state.clone(), key(root, &pack.id));
     let (end_pack, end_name, end_root) = (pack.id.clone(), pack.name.clone(), root_text.clone());
@@ -1425,6 +1523,9 @@ async fn server_for(
         pack.server.settings.clone().unwrap_or(Value::Null),
         folders,
         move |method, params| {
+            if method == "textDocument/publishDiagnostics" {
+                keep_diagnostics(&keep_sent, &params);
+            }
             if method == "textDocument/publishDiagnostics"
                 && let Some(mut found) = diagnostics(&params, &notify_root)
             {
@@ -1477,6 +1578,7 @@ async fn server_for(
     }
     server.pack = Some(pack.clone());
     server.env = env;
+    server.sent_diagnostics = sent_diagnostics;
     let server = Arc::new(server);
     keep_server(&state, key(root, &pack.id), server.clone());
     Ok(server)
@@ -2216,6 +2318,7 @@ mod tests {
             connection,
             capabilities: Value::Null,
             docs: Mutex::new(HashMap::new()),
+            sent_diagnostics: SentDiagnostics::default(),
             child: Mutex::new(None),
             pack: None,
             env: Vec::new(),
@@ -2308,6 +2411,101 @@ mod tests {
         tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
         let Err(status) = server_for(&app, &dir.path().join("project"), &pack).await else { panic!("the check failed, so no server") };
         assert!(status.message.as_deref().unwrap_or_default().contains("heard the app while checking"), "{status:?}");
+    }
+
+    /// A fake language server offering fixes: its diagnostic at the first line has a quick fix with its edit, one it
+    /// sends only once resolved, and a command (never offered); Fix All is a `source.fixAll` action. It records what
+    /// it was sent.
+    fn fixing_server() -> (std::io::PipeReader, std::io::PipeWriter, std::sync::mpsc::Receiver<Value>) {
+        let (client_reads, server_writes) = std::io::pipe().unwrap();
+        let (server_reads, client_writes) = std::io::pipe().unwrap();
+        let (seen, record) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut input = BufReader::new(server_reads);
+            let mut out = server_writes;
+            let range = |line: u64, from: u64, to: u64| serde_json::json!({ "start": { "line": line, "character": from }, "end": { "line": line, "character": to } });
+            while let Ok(Some(message)) = read_frame(&mut input) {
+                let _ = seen.send(message.clone());
+                let id = message.get("id").cloned();
+                let uri = message["params"]["textDocument"]["uri"].clone();
+                let answer = |result: Value| serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                match message.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        write_frame(&mut out, &answer(serde_json::json!({ "capabilities": { "textDocumentSync": 2,
+                            "codeActionProvider": { "resolveProvider": true } } }))).unwrap();
+                    }
+                    Some("textDocument/didOpen") => {
+                        write_frame(&mut out, &serde_json::json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                            "params": { "uri": uri, "diagnostics": [
+                                { "range": range(0, 4, 7), "message": "use const", "code": "lint/useConst", "source": "fake" },
+                                { "range": range(1, 0, 3), "message": "other", "code": "lint/other" }] } })).unwrap();
+                    }
+                    Some("textDocument/codeAction") => {
+                        let edit = |text: &str| serde_json::json!({ "changes": { uri.as_str().unwrap(): [{ "range": range(0, 0, 3), "newText": text }] } });
+                        let result = if message["params"]["context"]["only"][0] == "source.fixAll" {
+                            serde_json::json!([{ "title": "Fix all", "kind": "source.fixAll.fake", "edit": edit("const") }])
+                        } else {
+                            serde_json::json!([
+                                { "title": "Run a command", "command": "fake.do" },
+                                { "title": "Later", "kind": "quickfix.fake", "data": 7 },
+                                { "title": "Use const", "kind": "quickfix.fake", "isPreferred": true, "edit": edit("const") },
+                                { "title": "Refactor", "kind": "refactor.fake", "edit": edit("x") }])
+                        };
+                        write_frame(&mut out, &answer(result)).unwrap();
+                    }
+                    Some("codeAction/resolve") => {
+                        let mut action = message["params"].clone();
+                        action["edit"] = serde_json::json!({ "changes": { "file:///elsewhere/x.rs": [{ "range": range(0, 0, 1), "newText": "y" }] } });
+                        write_frame(&mut out, &answer(action)).unwrap();
+                    }
+                    Some("shutdown") => write_frame(&mut out, &answer(Value::Null)).unwrap(),
+                    Some("exit") => return,
+                    _ => {}
+                }
+            }
+        });
+        (client_reads, client_writes, record)
+    }
+
+    /// A problem's quick fixes come with their edits, preferred first, sent with the diagnostics they're for; Fix All
+    /// is the server's own over the whole file. Commands, fixes reaching outside the project and other kinds are left
+    /// out.
+    #[tokio::test]
+    async fn a_problems_fixes_and_fix_all_are_the_servers_own_with_their_edits() {
+        let root = std::env::temp_dir().join("lsp-fixing-project");
+        let (reads, writes, record) = fixing_server();
+        let kept = SentDiagnostics::default();
+        let keep = kept.clone();
+        let connection = Connection::start(reads, writes, Value::Null, Value::Null, move |method, params| {
+            if method == "textDocument/publishDiagnostics" {
+                keep_diagnostics(&keep, &params);
+            }
+        }, || {});
+        let mut server = Server::initialize(connection, &root, "fake", "Fake", None).await.unwrap();
+        server.sent_diagnostics = kept.clone();
+        assert!(server.status().features.contains(&String::from("codeActions")));
+        server.open("src/a.ts", "typescript", "let a = 1;\nlet b = 2;").unwrap();
+        let start = std::time::Instant::now();
+        while kept.lock().unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no diagnostics");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let found = server.ask("src/a.ts", "codeActions", 0, 4, &serde_json::json!({ "endLine": 0, "endCh": 7 })).await.unwrap();
+        assert_eq!(found["actions"].as_array().unwrap().len(), 1, "{found}");
+        assert_eq!(found["actions"][0]["title"], "Use const");
+        assert_eq!(found["actions"][0]["files"]["src/a.ts"][0]["text"], "const");
+        // (Only the diagnostic it was asked about went with it)
+        let asked = next(&record, "textDocument/codeAction");
+        let sent = &asked["params"]["context"]["diagnostics"];
+        assert_eq!(sent.as_array().unwrap().len(), 1);
+        assert_eq!(sent[0]["code"], "lint/useConst");
+        let all = server.ask("src/a.ts", "fixAll", 0, 0, &Value::Null).await.unwrap();
+        assert_eq!(all["title"], "Fix all");
+        assert_eq!(all["files"]["src/a.ts"][0]["text"], "const");
+        let asked = next(&record, "textDocument/codeAction");
+        assert_eq!(asked["params"]["range"]["end"], serde_json::json!({ "line": 1, "character": 10 }));
+        assert_eq!(asked["params"]["context"]["diagnostics"].as_array().unwrap().len(), 2);
+        server.stop().await;
     }
 
     #[tokio::test]
