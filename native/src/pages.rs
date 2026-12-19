@@ -4603,6 +4603,23 @@ mod tests {
         step_until(&mut harness, &pages, "ran linked again", |h, _| h.query(Role::Cell, "3").is_some()).await;
     }
 
+    /// A typed field holds several lines, for values such as an address, and the query gets them all (2026-12-18: a
+    /// field was one line).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sql_blocks_typed_field_holds_several_lines() {
+        let segment = "```sql:Measure\nSELECT length({address = ''}) AS n\n```";
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _root) = query_project(dir.path(), false).await;
+        let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
+        step_until(&mut harness, &pages, "its field", |h, _| h.query(Role::MultilineTextInput, "Value of address").is_some()).await;
+        harness.focus(Role::MultilineTextInput, "Value of address");
+        harness.type_text("123 Main Street\nSpringfield");
+        harness.steps(2);
+        assert_eq!(harness.get(Role::MultilineTextInput, "Value of address").value.as_deref(), Some("123 Main Street\nSpringfield"));
+        harness.click(Role::Button, "Run query: Measure").steps(2);
+        step_until(&mut harness, &pages, "ran with both lines", |h, _| h.query(Role::Cell, "27").is_some()).await;
+    }
+
     /// A read that tried to change data (a function that deletes, called from a SELECT) offers Run as a Change, which
     /// asks first and runs it as a change (2026-12-19: it couldn't be run at all).
     #[tokio::test(flavor = "multi_thread")]

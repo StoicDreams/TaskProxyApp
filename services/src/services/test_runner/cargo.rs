@@ -90,9 +90,45 @@ fn matches_any(at: &str, dir: &str, patterns: &[String]) -> bool {
     })
 }
 
+/// The target a Cargo config (`.cargo/config.toml`, or `.cargo/config`) in the folder `dir` of the repository at
+/// `root`, or in a folder above it up to the root, builds for when it can't be run here: its `build.target` with no
+/// `target.<triple>.runner` (a wasm crate's, say). Cargo reads only the configs above the folder it runs in, so
+/// pointed at such a project's manifest from the root it built for this computer instead (Task Proxy's remote
+/// viewer: wgpu has no canvas surface there), and built for its target its tests couldn't run here either.
+fn cross_target(root: &Path, dir: &str) -> Option<String> {
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    loop {
+        let folder = parts.iter().fold(root.to_path_buf(), |at, p| at.join(p));
+        for name in ["config.toml", "config"] {
+            let Some(config) = std::fs::read_to_string(folder.join(".cargo").join(name)).ok().and_then(|t| t.parse::<toml::Table>().ok()) else { continue };
+            let targets: Vec<String> = match config.get("build").and_then(|b| b.get("target")) {
+                Some(toml::Value::String(t)) => vec![t.clone()],
+                Some(toml::Value::Array(all)) => all.iter().filter_map(|t| t.as_str().map(String::from)).collect(),
+                _ => Vec::new(),
+            };
+            let runs = |t: &str| config.get("target").and_then(|all| all.get(t)).and_then(|t| t.get("runner")).is_some();
+            if let Some(target) = targets.into_iter().find(|t| !runs(t)) {
+                return Some(target);
+            }
+        }
+        parts.pop()?;
+    }
+}
+
+/// The Cargo projects of the repository at `root` that run here (`cross_built` says which don't).
+pub fn projects(root: &Path) -> Vec<Project> {
+    all_projects(root).into_iter().filter(|p| cross_target(root, &p.dir).is_none()).collect()
+}
+
+/// The repository at `root`'s Cargo projects that build for another target, which their tests can't run here, each
+/// with that target.
+pub fn cross_built(root: &Path) -> Vec<(Project, String)> {
+    all_projects(root).into_iter().filter_map(|p| cross_target(root, &p.dir).map(|t| (p, t))).collect()
+}
+
 /// The Cargo projects of the repository at `root`: each workspace, and each crate that's in none, root's first. Its
 /// manifests are found in its folders (not builds' or ignored ones), down to six deep.
-pub fn projects(root: &Path) -> Vec<Project> {
+fn all_projects(root: &Path) -> Vec<Project> {
     let mut manifests: Vec<(String, toml::Table)> = ignore::WalkBuilder::new(root)
         .max_depth(Some(6))
         .filter_entry(|e| !NOT_PROJECTS.contains(&e.file_name().to_string_lossy().as_ref()))
@@ -158,7 +194,7 @@ pub fn projects(root: &Path) -> Vec<Project> {
 
 /// Whether the repository at `root` has a Cargo project: at its root, or in a folder of its.
 pub fn found(root: &Path) -> bool {
-    root.join("Cargo.toml").is_file() || !projects(root).is_empty()
+    !projects(root).is_empty() || (root.join("Cargo.toml").is_file() && cross_built(root).is_empty())
 }
 
 /// A test binary as Cargo's `Running` line names it: its crate's name (from its file, without the hash) and the source
@@ -427,6 +463,10 @@ pub fn measured(root: &Path, all_features: bool) -> Vec<String> {
             out.push(format!("{place}: left out, as its default members leave them out: {}", p.left_out.join(", ")));
         }
     }
+    for (p, target) in cross_built(root) {
+        let place = if p.dir.is_empty() { String::from("The root") } else { p.dir.clone() };
+        out.push(format!("{place}: left out, as its Cargo config builds it for {target}, which can't run here"));
+    }
     out
 }
 
@@ -688,6 +728,35 @@ mod tests {
         ]));
         assert!(measured(root, true)[0].ends_with("built with all features"));
         assert!(found(root));
+    }
+
+    /// A crate whose own Cargo config builds it for another target (Task Proxy's remote viewer, wasm32) is left out
+    /// of lists, runs and coverage, and coverage says why: run from the root, Cargo never read that config and built it
+    /// for this computer, which failed (2026-12-18). A target with a runner still runs, and a repository whose only
+    /// crate builds for another target has no Cargo tests.
+    #[test]
+    fn a_crate_built_for_another_target_is_left_out() {
+        let dir = workspace();
+        let root = dir.path();
+        let write = |path: &str, text: &str| {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        };
+        write("viewer/Cargo.toml", "[package]\nname = \"viewer\"\n\n[workspace]\n");
+        write("viewer/.cargo/config.toml", "[patch.crates-io]\nfabric_ui = { path = \"../ui\" }\n\n[build]\ntarget = \"wasm32-unknown-unknown\"\n");
+        write("emulated/Cargo.toml", "[package]\nname = \"emulated\"\n\n[workspace]\n");
+        write("emulated/.cargo/config", "[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n\n[target.aarch64-unknown-linux-gnu]\nrunner = \"qemu-aarch64\"\n");
+        let names: Vec<String> = projects(root).iter().map(|p| p.name().to_string()).collect();
+        assert_eq!(names, [".", "emulated", "tools/sign"]);
+        assert!(script(root, None).iter().all(|line| !line.contains("viewer")), "{:?}", script(root, None));
+        assert!(coverage_lines(root, Path::new("/data/run"), false).iter().all(|line| !line.contains("viewer")));
+        assert_eq!(measured(root, false).last().map(String::as_str), Some("viewer: left out, as its Cargo config builds it for wasm32-unknown-unknown, which can't run here"));
+
+        let wasm = tempfile::tempdir().unwrap();
+        std::fs::write(wasm.path().join("Cargo.toml"), "[package]\nname = \"viewer\"\n").unwrap();
+        std::fs::create_dir_all(wasm.path().join(".cargo")).unwrap();
+        std::fs::write(wasm.path().join(".cargo/config.toml"), "[build]\ntarget = [\"wasm32-unknown-unknown\"]\n").unwrap();
+        assert!(!found(wasm.path()));
     }
 
     /// A root given with a trailing slash (as a project's saved folder can be) named its own Cargo project by its whole

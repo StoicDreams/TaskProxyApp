@@ -605,7 +605,9 @@ impl Pages {
                         if at == 0 {
                             let mut text = field["text"].as_str().unwrap_or_default().to_string();
                             let hint = if variable.declared { format!("Value of {name} (null for none)") } else { format!("Value of {name}") };
-                            if ui.text_edit(&mut text, &hint).changed() {
+                            // (One row a line, so an address or a note can be typed as it's written; Enter adds a line)
+                            let rows = (text.split('\n').count()).clamp(1, 8);
+                            if ui.text_edit_multiline(&mut text, &hint, rows).changed() {
                                 *field = json!({ "text": text });
                                 changed = true;
                             }

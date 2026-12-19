@@ -252,6 +252,10 @@ fn quoted(value: &str, example_null: bool) -> String {
             '\\' => out.push_str("\\\\"),
             '\'' => out.push_str("''"),
             '$' => out.push_str("\\x24"),
+            // (Line breaks written as escapes, so a value of several lines leaves its DECLARE line one line)
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             c => out.push(c),
         }
     }
@@ -329,5 +333,16 @@ mod tests {
         // (An empty value whose example wasn't null is empty text; one not given stays as written)
         let filled = fill_declared(sql, &HashMap::from([(String::from("v_email"), String::new())]));
         assert!(filled.contains("v_email text := E'';") && filled.contains("v_domain text := '';"));
+    }
+
+    #[test]
+    fn a_value_of_several_lines_fills_its_declare_line_as_one_line() {
+        let sql = "DO $$\nDECLARE\n    v_address text := '';\nBEGIN\n    raise notice '%', v_address;\nEND $$;";
+        let address = "123 Main Street\r\nSpringfield, IL 62701\tUSA";
+        let filled = fill_declared(sql, &HashMap::from([(String::from("v_address"), String::from(address))]));
+        assert!(filled.contains("    v_address text := E'123 Main Street\\r\\nSpringfield, IL 62701\\tUSA';\nBEGIN"), "{filled}");
+        let again = sql_variables(&filled, "postgres");
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].example.as_deref(), Some(address));
     }
 }
