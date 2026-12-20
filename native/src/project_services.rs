@@ -170,6 +170,9 @@ impl ServicesPage {
         self.confirm = crate::protect::Confirm::default();
         self.saves.reset();
         self.saving = false;
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        self.note = None;
+        self.guide.reset();
         self.read();
     }
 

@@ -60,7 +60,7 @@ pub(crate) fn parse_binding_response(packet: &[u8], transaction: &[u8; 12]) -> O
 }
 
 /// The address in a MAPPED-ADDRESS attribute, or in an XOR-MAPPED-ADDRESS one when `xor` gives the transaction.
-fn address(value: &[u8], xor: Option<&[u8; 12]>) -> Option<SocketAddr> {
+pub(crate) fn address(value: &[u8], xor: Option<&[u8; 12]>) -> Option<SocketAddr> {
     let family = *value.get(1)?;
     let mut port = [*value.get(2)?, *value.get(3)?];
     let mut mask = [0u8; 16];

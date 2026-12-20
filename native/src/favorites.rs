@@ -204,6 +204,8 @@ pub struct Favorites {
     pub trust: Option<String>,
     pub removing: Option<String>,
     pub note: Option<(String, Variant)>,
+    /// The project open when `note`, `confirm`, `trust` and `removing` were set: another one's are let go.
+    shown_for: Option<String>,
     /// A run that started, for the window to show in Terminals: its id and project.
     pub started: Option<(String, String)>,
     /// A run that started on another computer, for Terminals to follow.
@@ -245,6 +247,7 @@ impl Favorites {
             trust: None,
             removing: None,
             note: None,
+            shown_for: None,
             started: None,
             icon_pick: None,
             image_pick: None,
@@ -526,6 +529,14 @@ impl Favorites {
     /// Takes what the services answered. `page` is the values the page shown has, for a run's page scope.
     pub fn receive(&mut self, page: &[(String, String)]) {
         self.page = page.to_vec();
+        // Another project opened: what was said and asked about here was the one before's (2026-12-20: alerts stayed
+        // with the screen, not the project they were for)
+        let project = taskproxy::shell_view::open_project_path(&self.app);
+        if project != self.shown_for {
+            self.shown_for = project;
+            (self.note, self.trust, self.removing) = (None, None, None);
+            self.confirm = crate::protect::Confirm::default();
+        }
         let items = self
             .inbox
             .lock()

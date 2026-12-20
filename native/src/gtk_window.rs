@@ -337,9 +337,7 @@ pub fn run(
             sync_views(Some(at), changed);
             // A page dragged from the nav: the nav holds the pointer (GTK's grab), and its moves alone are no input
             // that draws the other areas, so the page area is asked to draw where it would go after each of its frames
-            if at == NAV
-                && !changed
-                && shell.try_borrow().is_ok_and(|s| s.panes.follows_nav())
+            if page_follows_drag(at, changed, || shell.try_borrow().is_ok_and(|s| s.panes.follows_nav()))
                 && let Some(page) = page.upgrade()
             {
                 page.redraw();
@@ -702,9 +700,29 @@ fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebCo
     }
 }
 
+/// Whether the page area draws after a frame of area `at` (`changed`: that frame had input, which draws the others
+/// anyway): while a nav link is dragged from the docked nav or from the start menu, which is the favorites bar's popup
+/// (2026-12-20: only the docked nav's frames counted, so a page dragged from the start menu showed where it would go
+/// only as it was let go of).
+fn page_follows_drag(at: usize, changed: bool, follows_nav: impl FnOnce() -> bool) -> bool {
+    matches!(at, NAV | FAVORITES) && !changed && follows_nav()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page dragged from the docked nav or from the start menu (the favorites bar's popup) draws the page area after
+    /// each of that area's frames, so where it would go shows while it's dragged; no other area's frames, frames with
+    /// input (they draw it anyway), or frames with nothing dragged do.
+    #[test]
+    fn a_page_dragged_from_the_nav_or_the_start_menu_shows_where_it_would_go() {
+        assert!(page_follows_drag(NAV, false, || true));
+        assert!(page_follows_drag(FAVORITES, false, || true), "from the start menu");
+        assert!(!page_follows_drag(PAGE, false, || true));
+        assert!(!page_follows_drag(FAVORITES, true, || true));
+        assert!(!page_follows_drag(NAV, false, || false));
+    }
 
     /// A frame with input in one area draws every other again, the bar included (a nav link's page title), and
     /// never itself; a frame without input (an animation's) draws none, so areas never draw each other for ever.

@@ -12,18 +12,17 @@
 use super::keys::{self, SigningKey};
 use super::protocol::{Assembler, MAX_COMPUTER_MESSAGE, VERSION, split};
 use super::signal::{self, Status};
-use super::webrtc::{self, CHANNEL, Packet};
+use super::webrtc::{self, CHANNEL, Net, Packet, Servers};
 use crate::app::BoxFuture;
 use crate::prelude::*;
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::ChannelId;
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
@@ -44,7 +43,7 @@ const RETRY_WRITE: Duration = Duration::from_millis(5);
 /// The offering side of a WebRTC connection, over real UDP: this computer, or a browser in the tests.
 pub(crate) struct Offerer {
     rtc: Rtc,
-    sockets: Vec<Arc<UdpSocket>>,
+    net: Net,
     incoming: mpsc::Receiver<Packet>,
     readers: Vec<tokio::task::JoinHandle<()>>,
     assembler: Assembler,
@@ -72,26 +71,26 @@ impl Drop for Offerer {
 }
 
 impl Offerer {
-    /// Offers a data channel named `label`, from a socket on each of `addresses` (and each one's public address,
-    /// from the STUN server `stun`). Returns the offerer and its offer's SDP.
+    /// Offers a data channel named `label`, from a socket on each of `addresses`, each one's public address from
+    /// the STUN server, and the TURN server's relayed address (`servers`). Returns the offerer and its offer's SDP.
     pub(crate) async fn new(
         label: &str,
         addresses: &[IpAddr],
-        stun: Option<SocketAddr>,
+        servers: &Servers,
     ) -> Result<(Self, String), String> {
         let mut rtc = Rtc::builder()
             .set_stats_interval(None)
             .build(Instant::now());
-        let sockets = webrtc::bind(&mut rtc, addresses, stun).await?;
+        let net = webrtc::bind(&mut rtc, addresses, servers).await?;
         let mut change = rtc.sdp_api();
         change.add_channel(label.into());
         let (offer, pending) = change
             .apply()
             .ok_or_else(|| String::from("The connection's offer could not be made."))?;
-        let (incoming, readers) = webrtc::read_packets(&sockets);
+        let (incoming, readers) = webrtc::read_packets(&net);
         let offerer = Self {
             rtc,
-            sockets,
+            net,
             incoming,
             readers,
             // (What's read here is the other computer's, never a browser's)
@@ -148,7 +147,7 @@ impl Offerer {
             let wait = loop {
                 match self.rtc.poll_output().map_err(|err| err.to_string())? {
                     Output::Timeout(at) => break at,
-                    Output::Transmit(transmit) => webrtc::transmit(&self.sockets, &transmit).await,
+                    Output::Transmit(transmit) => webrtc::transmit(&self.net, &transmit).await,
                     Output::Event(Event::ChannelOpen(id, _)) if self.data.is_none() => {
                         self.reached.channel = true;
                         self.data = Some(id);
@@ -284,8 +283,8 @@ pub(crate) trait Signal: Send + Sync + 'static {
     fn connect(&self, desktop_id: String, offer: String) -> BoxFuture<'_, Result<String, String>>;
     /// The other computer's answer, once, or None while it hasn't answered.
     fn answer(&self, connection_id: String) -> BoxFuture<'_, Result<Option<String>, String>>;
-    /// The STUN server to find this computer's public addresses with.
-    fn stun(&self) -> BoxFuture<'_, Option<SocketAddr>>;
+    /// The STUN server to find this computer's public addresses with, and the TURN server to relay through.
+    fn servers(&self) -> BoxFuture<'_, Servers>;
     /// The addresses to offer sockets on.
     fn addresses(&self) -> Vec<IpAddr>;
 }
@@ -311,11 +310,11 @@ impl Signal for ApiSignal {
                 .map_err(|err| err.to_string())
         })
     }
-    fn stun(&self) -> BoxFuture<'_, Option<SocketAddr>> {
+    fn servers(&self) -> BoxFuture<'_, Servers> {
         Box::pin(async move {
-            match super::service::stun_servers(&self.0).await {
-                Ok(servers) => super::stun::resolve(&servers).await,
-                Err(_) => None,
+            match super::service::ice_servers(&self.0).await {
+                Ok(servers) => servers.resolve().await,
+                Err(_) => Servers::default(),
             }
         })
     }
@@ -344,8 +343,8 @@ pub(crate) async fn offer_and_wait(
     desktop_id: &str,
     peer_key: &str,
 ) -> Result<Outcome, String> {
-    let stun = signal.stun().await;
-    let (mut offerer, sdp) = Offerer::new(CHANNEL, &signal.addresses(), stun).await?;
+    let servers = signal.servers().await;
+    let (mut offerer, sdp) = Offerer::new(CHANNEL, &signal.addresses(), &servers).await?;
     let offer = signal::make_offer(key, desktop_id, name, super::now_ms(), &sdp)?;
     let connection = signal.connect(desktop_id.to_string(), offer).await?;
     let started = Instant::now();
@@ -524,8 +523,8 @@ pub(crate) mod tests {
                 Ok(())
             })
         }
-        fn stun(&self) -> BoxFuture<'_, Option<SocketAddr>> {
-            Box::pin(async { None })
+        fn servers(&self) -> BoxFuture<'_, Servers> {
+            Box::pin(async { Servers::default() })
         }
         fn addresses(&self) -> Vec<IpAddr> {
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
@@ -550,8 +549,8 @@ pub(crate) mod tests {
         fn answer(&self, connection_id: String) -> BoxFuture<'_, Result<Option<String>, String>> {
             Box::pin(async move { Ok(self.answers.lock().unwrap().remove(&connection_id)) })
         }
-        fn stun(&self) -> BoxFuture<'_, Option<SocketAddr>> {
-            Box::pin(async { None })
+        fn servers(&self) -> BoxFuture<'_, Servers> {
+            Box::pin(async { Servers::default() })
         }
         fn addresses(&self) -> Vec<IpAddr> {
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
@@ -657,7 +656,7 @@ pub(crate) mod tests {
     /// ended the connection.
     #[tokio::test]
     async fn a_reply_larger_than_a_browsers_message_is_read() {
-        let (mut offerer, _) = Offerer::new(CHANNEL, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None).await.unwrap();
+        let (mut offerer, _) = Offerer::new(CHANNEL, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers::default()).await.unwrap();
         let reply = json!({ "id": 1, "ok": true, "value": "x".repeat(crate::remote::protocol::MAX_BROWSER_MESSAGE + 1024) });
         let mut whole = None;
         for frame in split(reply.to_string().as_bytes()) {

@@ -355,6 +355,8 @@ impl SetupPage {
         self.detected = None;
         self.detect_note = None;
         self.script_note = None;
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        self.note = None;
         self.writing = false;
         self.choosing_format = None;
         self.replacing = None;

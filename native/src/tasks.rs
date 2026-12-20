@@ -355,6 +355,8 @@ impl TasksPage {
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's with its id)
         self.confirm_delete = None;
         self.leave = None;
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        self.note = None;
         self.reveal = Some(fabric_ui::widgets::SplitPane::First);
         // What was chosen last time in this project
         let kept = |key: &str| taskproxy::shell_view::project_value(&self.app, key).map(|(_, v)| v);

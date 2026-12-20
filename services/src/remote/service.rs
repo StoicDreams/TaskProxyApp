@@ -10,7 +10,7 @@ use super::browsers::{self, Decision, Level, no_such_browser};
 use super::dispatch::Caller;
 use super::protocol::BrowserMessage;
 use super::signal::{self, Offer, Status};
-use super::{Remote, audit, keys, now_ms, stun, webrtc};
+use super::{Remote, audit, keys, now_ms, webrtc};
 use crate::prelude::*;
 use crate::services::myfi::{self, MyFiApi};
 use reqwest::Method;
@@ -222,16 +222,16 @@ pub(crate) async fn unregister(api: &MyFiApi, desktop_id: &str) -> Result<(), Ap
     }
 }
 
-/// `GET remote/servers`: the STUN servers, each as `host:port`. Read before each connection, since the list can
-/// change.
-pub(crate) async fn stun_servers(api: &MyFiApi) -> Result<Vec<String>, ApiError> {
+/// `GET remote/servers`: the STUN servers, each as `host:port`, and the TURN servers with their credentials. Read
+/// before each connection, since the list and the relay's credentials change.
+pub(crate) async fn ice_servers(api: &MyFiApi) -> Result<webrtc::IceServers, ApiError> {
     let (status, text) = api
         .send(Method::GET, "remote/servers", None)
         .await
         .map_err(ApiError::Failed)?;
     match status {
         200 => serde_json::from_str::<Value>(&text)
-            .map(|json| stun::servers(&json))
+            .map(|json| webrtc::IceServers::read(&json))
             .map_err(|_| unexpected()),
         _ => Err(failed(status, &text, "The server list could not be read.")),
     }
@@ -727,8 +727,9 @@ pub(crate) fn check_request(
 /// Where this computer's answers go and what it offers in them: api.myfi.ws, or a test's stand-in.
 pub(crate) trait Answering: Send + Sync {
     fn send_answer(&self, connection_id: String, answer: String) -> crate::app::BoxFuture<'_, Result<(), String>>;
-    /// The STUN server, read for each connection. Without it, the connection still works on the same network.
-    fn stun(&self) -> crate::app::BoxFuture<'_, Option<std::net::SocketAddr>>;
+    /// The STUN and TURN servers, read for each connection. Without them, the connection still works on the same
+    /// network.
+    fn servers(&self) -> crate::app::BoxFuture<'_, webrtc::Servers>;
     fn addresses(&self) -> Vec<std::net::IpAddr>;
 }
 
@@ -738,11 +739,11 @@ impl Answering for ApiAnswering<'_> {
     fn send_answer(&self, connection_id: String, answer: String) -> crate::app::BoxFuture<'_, Result<(), String>> {
         Box::pin(async move { send_answer(self.0, &connection_id, &answer).await.map_err(|err| err.to_string()) })
     }
-    fn stun(&self) -> crate::app::BoxFuture<'_, Option<std::net::SocketAddr>> {
+    fn servers(&self) -> crate::app::BoxFuture<'_, webrtc::Servers> {
         Box::pin(async move {
-            match stun_servers(self.0).await {
-                Ok(servers) => stun::resolve(&servers).await,
-                Err(_) => None,
+            match ice_servers(self.0).await {
+                Ok(servers) => servers.resolve().await,
+                Err(_) => webrtc::Servers::default(),
             }
         })
     }
@@ -841,8 +842,8 @@ pub(crate) async fn answer_with(app: &AppCtx, desktop_id: &str, request: Connect
             return;
         }
     };
-    let stun = answering.stun().await;
-    let answered = match webrtc::answer_offer(&offer.sdp, &answering.addresses(), stun).await {
+    let servers = answering.servers().await;
+    let answered = match webrtc::answer_offer(&offer.sdp, &answering.addresses(), &servers).await {
         Ok(answered) => answered,
         Err(reason) => {
             let notice = refusal_notice(&format!("{}'s connection couldn't be set up: {reason}", offer.name));
@@ -1338,7 +1339,7 @@ mod tests {
             Answer::from((200, "")),
             Answer::from((404, "This connection request has ended.")),
             Answer::from((200, "Remote Connections is off for this computer.")),
-            Answer::from((200, r#"{"iceServers":[{"urls":"stun:api.myfi.ws:3478"}]}"#)),
+            Answer::from((200, r#"{"iceServers":[{"urls":"stun:api.myfi.ws:3478"},{"urls":"turn:api.myfi.ws:3478?transport=udp","username":"1766300000:42","credential":"c2Vj"}]}"#)),
         ]);
         let api = api(&base);
         send_answer(&api, "c-1", r#"{"v":1,"status":"refused"}"#)
@@ -1361,7 +1362,13 @@ mod tests {
         assert_eq!(request.line, "DELETE /remote/desktop HTTP/1.1");
         assert_eq!(body_of(&request), serde_json::json!({ "desktopId": DESK }));
 
-        assert_eq!(stun_servers(&api).await.unwrap(), vec!["api.myfi.ws:3478"]);
+        let servers = ice_servers(&api).await.unwrap();
+        assert_eq!(servers.stun, vec!["api.myfi.ws:3478"]);
+        assert_eq!(servers.turn.len(), 1);
+        assert_eq!(
+            (servers.turn[0].host_port.as_str(), servers.turn[0].username.as_str(), servers.turn[0].credential.as_str()),
+            ("api.myfi.ws:3478", "1766300000:42", "c2Vj")
+        );
         let request = received.recv().unwrap();
         assert_eq!(request.line, "GET /remote/servers HTTP/1.1");
         assert_eq!(request.headers["cookie"], COOKIE);

@@ -154,6 +154,9 @@ impl AgentsPage {
             // what On Here was set to)
             (self.editing, self.deleting, self.log_searches, self.paths) = (None, None, None, None);
             (self.on_set, self.on_read_after) = (None, None);
+            // (Its alert was the project before's: alerts stay with the project they're for)
+            self.note = None;
+            self.guide.reset();
             self.read();
         }
         let items = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();

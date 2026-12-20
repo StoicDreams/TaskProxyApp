@@ -1,5 +1,5 @@
 {
-  "checked": 1797642556626,
+  "checked": 1797782242670,
   "dependencies": [
     {
       "current": "1.0.157",
@@ -185,13 +185,13 @@
       "vulnerable": []
     },
     {
-      "current": "0.1.101",
+      "current": "0.1.102",
       "dev": false,
       "file": "native/Cargo.toml",
-      "inRange": "0.1.101",
+      "inRange": "0.1.102",
       "manager": "cargo",
       "name": "fabric_ui",
-      "newest": "0.1.101",
+      "newest": "0.1.102",
       "notices": [],
       "range": "0.1",
       "step": "",
@@ -908,13 +908,13 @@
       "vulnerable": []
     },
     {
-      "current": "9.0.0",
+      "current": "9.0.1",
       "dev": false,
       "file": "services/Cargo.toml",
-      "inRange": "9.0.0",
+      "inRange": "9.0.1",
       "manager": "cargo",
       "name": "notify",
-      "newest": "9.0.0",
+      "newest": "9.0.1",
       "notices": [],
       "range": "9.0.0",
       "step": "",

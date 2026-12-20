@@ -163,6 +163,12 @@ impl Review {
         Review { app, wake, inbox: Arc::default(), asking: None, note: None, open: None, saving: false, reload: false }
     }
 
+    /// Another project opened: what was asked, said and proposed was the one before's, so it's let go, answers still
+    /// on their way too (they land in the inbox let go of).
+    pub fn reset(&mut self) {
+        *self = Review::new(self.app.clone(), self.wake.clone());
+    }
+
     fn call(&self, name: &str, args: Value, then: impl FnOnce(Result<Value, String>) -> Reply + Send + 'static) {
         let (app, inbox, wake, name) = (self.app.clone(), self.inbox.clone(), self.wake.clone(), name.to_string());
         crate::ui::spawn_command(app.turns(), false, async move {

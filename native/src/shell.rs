@@ -496,6 +496,10 @@ pub struct Shell {
     pub alerts: Vec<(String, String)>,
     /// What an alert offers (its text, the button's words, the route it opens), such as a log pattern's runbook.
     pub alert_actions: Vec<(String, String, String)>,
+    /// The project `alerts` are for (its id, empty with none open), and the other projects' alerts and their offers,
+    /// kept for when each opens again: alerts stay with the project they were made in.
+    alerts_for: String,
+    other_alerts: std::collections::HashMap<String, ProjectAlerts>,
     pub favorites: crate::favorites::Favorites,
     /// The favorite waiting for trust that Favorites was gone to for (`route_favorite_trust`).
     trust_routed: Option<String>,
@@ -641,6 +645,10 @@ pub struct Shell {
     pub start_menu: bool,
 }
 
+/// A project's alerts (text and variant, newest first) and what they offer (text, button, route), kept while another
+/// project is open.
+type ProjectAlerts = (Vec<(String, String)>, Vec<(String, String, String)>);
+
 /// The Stoic Dreams logo with Task Proxy's name, as the web nav's `webui-stoic-dreams-logo` draws it (a picture of it,
 /// 256 pixels square).
 pub(crate) const LOGO: &[u8] = include_bytes!("../assets/nav-logo.png");
@@ -681,6 +689,8 @@ impl Shell {
             theme_category: 0,
             theme_kept: crate::kept_tab::KeptTab::new("_themeTab"),
             alerts: Vec::new(),
+            alerts_for: String::new(),
+            other_alerts: std::collections::HashMap::new(),
             alert_actions: Vec::new(),
             favorites: crate::favorites::Favorites::new(app.clone(), wake.clone()),
             trust_routed: None,
@@ -962,6 +972,7 @@ impl Shell {
     pub fn window_ui(&mut self, ui: &mut Ui, size: Vec2) {
         // (The app's theme and accessibility settings, as the page has them)
         crate::look::apply(ui, &self.app);
+        self.alerts_follow_project();
         self.restore_drawers();
         let top = title_bar_top(&self.app);
         let laid = |shell: &Self| {
@@ -2268,6 +2279,21 @@ impl Shell {
             }
             LinkFrom::Feedback | LinkFrom::Elsewhere => self.alert(err, String::from("danger")),
         }
+    }
+
+    /// Another project opened: the alerts made in the one before are kept for it, and this one's shown (2026-12-20: a
+    /// file's deleted alert stayed for the next project).
+    fn alerts_follow_project(&mut self) {
+        let open = taskproxy::shell_view::open_project(&self.app).map(|p| p.id).unwrap_or_default();
+        if open == self.alerts_for {
+            return;
+        }
+        let left = (std::mem::take(&mut self.alerts), std::mem::take(&mut self.alert_actions));
+        let before = std::mem::replace(&mut self.alerts_for, open.clone());
+        if !left.0.is_empty() {
+            self.other_alerts.insert(before, left);
+        }
+        (self.alerts, self.alert_actions) = self.other_alerts.remove(&open).unwrap_or_default();
     }
 
     /// An alert the page made, newest first, at most a hundred kept.
@@ -4278,6 +4304,88 @@ mod tests {
     fn same_place(a: Rect, b: Rect) -> bool {
         let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01;
         near(a.min, b.min) && near(a.max, b.max)
+    }
+
+    /// Every screen's alert stays with the project it was said in: none shows in the next project's screen, and the
+    /// Alerts tool lists each project's own, the first project's back once it opens again (2026-12-20: a file's
+    /// deleted alert showed in the next project's Files, and every screen but Git, VPN, Tests and Pages kept theirs).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alerts_stay_with_the_project_they_were_said_in() {
+        let (app, dir) = app();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        let open_at = |root: std::path::PathBuf, name: &'static str| {
+            let app = app.clone();
+            async move {
+                std::fs::create_dir_all(root.join(".taskproxy")).unwrap();
+                std::fs::write(root.join(".taskproxy/Navigation.json"), "[]").unwrap();
+                let path = root.to_string_lossy().replace('\\', "/");
+                let args = taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": name, "path": path } })).unwrap();
+                taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+            }
+        };
+        open_at(first.clone(), "First").await;
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let size = vec2(1400.0, 900.0);
+        let mut window = Harness::new(move |ui| drawn.borrow_mut().window_ui(ui, size));
+        window.set_size(size);
+        const ROUTES: [&str; 13] = ["/logs", "/parts", "/tasks", "/servers", "/databases", "/setup", "/services", "/triggers", "/dependencies", "/runbooks", "/agents", "/nav-manager", "/files"];
+        // Each screen drawn in the first project, then given an alert
+        for route in ROUTES {
+            shell.borrow_mut().go(route);
+            window.steps(2);
+        }
+        shell.borrow_mut().open_screen("variables", None, None);
+        window.steps(2);
+        shell.borrow_mut().open_screen("terminals", None, None);
+        window.steps(2);
+        let said = || (String::from("Said in the first project."), "success");
+        {
+            let mut s = shell.borrow_mut();
+            (s.logs.note, s.parts.note, s.tasks.note, s.servers.note) = (Some(said()), Some(said()), Some(said()), Some(said()));
+            (s.databases.note, s.setup.note, s.services.note, s.triggers.note) = (Some(said()), Some(said()), Some(said()), Some(said()));
+            (s.dependencies.note, s.runbooks.note, s.agents.note) = (Some(said()), Some(said()), Some(said()));
+            (s.parts.guide.note, s.agents.guide.note, s.logs.guide.note, s.services.guide.note, s.triggers.guide.note) = (Some(said()), Some(said()), Some(said()), Some(said()), Some(said()));
+            s.nav_manager.say(said());
+            s.variables.note = Some((said().0, fabric_ui::Variant::Success));
+            s.favorites.note = Some((said().0, fabric_ui::Variant::Success));
+            s.terminals.problem = Some(said().0);
+            s.files.note = Some(said().0);
+            s.alert(String::from("The first project's alert."), String::from("info"));
+        }
+        window.step();
+        // The second project opens, and each screen is drawn in it
+        open_at(second, "Second").await;
+        window.steps(2);
+        assert!(shell.borrow().alerts.is_empty(), "the Alerts tool lists the second project's: {:?}", shell.borrow().alerts);
+        shell.borrow_mut().open_screen("variables", None, None);
+        window.steps(2);
+        shell.borrow_mut().open_screen("terminals", None, None);
+        window.steps(2);
+        for route in ROUTES {
+            shell.borrow_mut().go(route);
+            window.steps(2);
+        }
+        assert!(window.tree().find_label("Said in the first project.").is_none(), "{}", window.tree().dump());
+        {
+            let s = shell.borrow();
+            let left = [
+                ("Logs", s.logs.note.is_some()), ("Parts", s.parts.note.is_some()), ("Tasks", s.tasks.note.is_some()),
+                ("Servers", s.servers.note.is_some()), ("Databases", s.databases.note.is_some()), ("Setup", s.setup.note.is_some()),
+                ("Services", s.services.note.is_some()), ("Triggers", s.triggers.note.is_some()), ("Dependencies", s.dependencies.note.is_some()),
+                ("Runbooks", s.runbooks.note.is_some()), ("Agents", s.agents.note.is_some()), ("Nav Manager", s.nav_manager.said().is_some()),
+                ("Parts' guide", s.parts.guide.note.is_some()), ("Agents' guide", s.agents.guide.note.is_some()), ("Logs' guide", s.logs.guide.note.is_some()),
+                ("Services' guide", s.services.guide.note.is_some()), ("Triggers' guide", s.triggers.guide.note.is_some()),
+                ("Variables", s.variables.note.is_some()), ("Favorites", s.favorites.note.is_some()), ("Terminals", s.terminals.problem.is_some()),
+                ("Files", s.files.note.is_some()),
+            ];
+            let kept: Vec<&str> = left.iter().filter(|(_, kept)| *kept).map(|(name, _)| *name).collect();
+            assert!(kept.is_empty(), "kept the first project's alert: {kept:?}");
+        }
+        // The first project again: its alerts are back in the Alerts tool
+        open_at(first, "First").await;
+        window.steps(2);
+        assert_eq!(shell.borrow().alerts, vec![(String::from("The first project's alert."), String::from("info"))]);
     }
 
     /// The start menu opened in a window 1000 by `height`, with the project `nav` describes.

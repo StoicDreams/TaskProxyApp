@@ -559,8 +559,9 @@ pub struct Terminals {
     pub asking: Option<Option<Key>>,
     /// Kill All asking first.
     pub confirm_kill: bool,
-    /// What went wrong with the last command, said in the panel.
+    /// What went wrong with the last command, said in the panel: in the project open then (`problem_for`).
     pub problem: Option<String>,
+    problem_for: String,
     started: bool,
     /// The runs' changes heard while the runs asked for at the start are on their way, laid over them once they
     /// arrive: that answer was read before them (2026-12-09: it replaced the runs, dropping a run heard of since).
@@ -675,6 +676,7 @@ impl Terminals {
             asking: None,
             confirm_kill: false,
             problem: None,
+            problem_for: String::new(),
             started: false,
             heard_while_asking: None,
             kept_read: false,
@@ -1454,6 +1456,13 @@ impl Terminals {
         self.start();
         self.take_incoming();
         let open = self.open_id();
+        // Another project opened: what went wrong there, and a run of its waiting on a question, stay with it
+        // (2026-12-20: alerts stayed with the screen, not the project they were for)
+        if open != self.problem_for {
+            self.problem_for = open.clone();
+            (self.problem, self.ask_trust) = (None, None);
+            self.confirm = crate::protect::Confirm::default();
+        }
         self.header_ui(ui);
         // PowerShell isn't there: scripts run with Proxy Terminal, and how to install PowerShell for the rest
         if let Some(status) = self.powershell.clone() {

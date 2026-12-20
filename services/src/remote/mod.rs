@@ -5,7 +5,8 @@
 //! - `keys.rs` signs and verifies, and `signal.rs` reads a browser's signed offer and writes this computer's signed
 //!   answer.
 //! - `browsers.rs` keeps the approved browsers and the ones waiting, only on this computer.
-//! - `stun.rs` asks the STUN server for this computer's public address, and `webrtc.rs` answers an offer and runs
+//! - `stun.rs` asks the STUN server for this computer's public address, `turn.rs` gets a relayed address from the
+//!   TURN server for when the two sides can't reach each other directly, and `webrtc.rs` answers an offer and runs
 //!   the connection with `str0m`.
 //! - `client.rs` is the other side: this computer connecting to another of the account's computers, as a browser
 //!   does, and `peers.rs` keeps those computers and the connections to them (Computer to Computer).
@@ -34,6 +35,7 @@ pub(crate) mod service;
 pub(crate) mod signal;
 pub(crate) mod stun;
 pub(crate) mod sync;
+pub(crate) mod turn;
 pub(crate) mod variable_sync;
 pub(crate) mod webrtc;
 

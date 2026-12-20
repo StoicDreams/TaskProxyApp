@@ -462,6 +462,8 @@ impl DependenciesPage {
             self.updating_to.clear();
             self.targets.clear();
             self.chosen = None;
+            // (Its alert was the project before's: alerts stay with the project they're for)
+            self.note = None;
         }
         for item in self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default() {
             match item {

@@ -142,6 +142,8 @@ impl DatabasesPage {
         // (A connection asked to be deleted was the other project's: never one of this one's at its place)
         (self.databases, self.editing, self.deleting, self.files, self.hosts) = (None, None, None, None, None);
         self.tested.clear();
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        self.note = None;
         self.saves.reset();
         self.read();
     }

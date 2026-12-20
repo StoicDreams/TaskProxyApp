@@ -475,8 +475,9 @@ pub struct PluginPage {
     /// which can be within the frames a Harness click draws.
     #[cfg(test)]
     started: Vec<String>,
-    /// What an action said, by the control that ran it.
+    /// What an action said, by the control that ran it: the page's, in the project open then (`notes_for`).
     pub notes: HashMap<String, (String, &'static str)>,
+    notes_for: Option<String>,
     /// (Shared, as `shown` is)
     pub dialog: Option<(String, Rc<Value>)>,
     confirm: Option<(String, Run)>,
@@ -609,6 +610,7 @@ impl PluginPage {
             #[cfg(test)]
             started: Vec::new(),
             notes: HashMap::new(),
+            notes_for: None,
             dialog: None,
             confirm: None,
             menu: None,
@@ -715,6 +717,9 @@ impl PluginPage {
         let same_plugin = plugin == self.plugin;
         if !same_plugin || page != self.page {
             self.close_side_state();
+            // (What the page before said, and asked about, was that page's)
+            self.notes.clear();
+            self.confirm = None;
         }
         self.plugin = plugin.to_string();
         self.page = page.to_string();
@@ -722,6 +727,17 @@ impl PluginPage {
         self.dialog = None;
         self.menu = None;
         self.load_page(false);
+    }
+
+    /// Another project opened: what the page said and asked about there stays with it (2026-12-20: alerts stayed with
+    /// the screen, not the project they were for).
+    fn forget_other_projects(&mut self) {
+        let project = taskproxy::shell_view::open_project_path(&self.app);
+        if project != self.notes_for {
+            self.notes_for = project;
+            self.notes.clear();
+            self.confirm = None;
+        }
     }
 
     fn close_side_state(&mut self) {
@@ -1229,6 +1245,7 @@ impl PluginPage {
         // (The keymap's actions, as bound now, for drawing on its own too)
         crate::keys::apply(ui, &self.app);
         self.take_incoming();
+        self.forget_other_projects();
         self.free_images(ui);
         let mut runs = Vec::new();
         if self.side.is_some() && !self.is_side {
@@ -2679,6 +2696,35 @@ mod tests {
         drop(nav);
         assert_eq!(Arc::strong_count(&stale), 1, "only this one, the app still running");
         drop(app);
+    }
+
+    async fn open_project(app: &AppCtx, root: &std::path::Path, name: &str) {
+        std::fs::create_dir_all(root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        let args = taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": name, "path": path } })).unwrap();
+        taskproxy::commands::from_window(app, "taskproxy", "get_project_data", args).await.unwrap();
+    }
+
+    /// What a plugin's page said and asked about stays with the project and the page it was in (2026-12-20: its notes
+    /// showed in the next project, and on the next plugin page).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugin_pages_notes_stay_with_their_project_and_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        open_project(&app, &dir.path().join("first"), "First").await;
+        let mut page = PluginPage::new(app.clone(), Arc::new(|| {}));
+        page.forget_other_projects();
+        page.notes.insert(String::from("sync"), (String::from("Synced."), "success"));
+        page.forget_other_projects();
+        assert_eq!(page.notes.len(), 1, "kept in its own project");
+        open_project(&app, &dir.path().join("second"), "Second").await;
+        page.forget_other_projects();
+        assert!(page.notes.is_empty(), "let go in the next project");
+        page.notes.insert(String::from("sync"), (String::from("Synced."), "success"));
+        page.open("jira", "issues", Map::new());
+        page.notes.insert(String::from("sync"), (String::from("Synced."), "success"));
+        page.open("jira", "boards", Map::new());
+        assert!(page.notes.is_empty(), "let go on another page");
     }
 
     /// A plugin's page is titled with the plugin's name, then the page's, as the web page handler titles it.

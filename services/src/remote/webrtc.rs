@@ -1,7 +1,8 @@
 //! This computer's side of a WebRTC connection to a browser, with `str0m`.
 //!
 //! `str0m` does no I/O itself. This binds one UDP socket for each of the computer's local addresses, so it knows
-//! which address each packet arrived on, asks the STUN server what public address each socket has, offers all of
+//! which address each packet arrived on, asks the STUN server what public address each socket has, gets a relayed
+//! address from the TURN server (`turn.rs`) for when the two sides can't reach each other directly, offers all of
 //! those addresses in its answer, and runs the connection: packets in and out, timers, and the data channel.
 //!
 //! There is one offer and one answer, with no later exchange of addresses, so every address goes into the answer's
@@ -10,7 +11,7 @@
 
 use super::Outgoing;
 use super::protocol::{Assembler, BrowserMessage, MAX_BROWSER_MESSAGE, split};
-use super::stun;
+use super::{stun, turn};
 use crate::prelude::*;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -80,7 +81,7 @@ pub(crate) fn not_opened(reached: Reached, other: &str) -> String {
     let mut chars = other.chars();
     let other_cap = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
     if reached.packets == 0 {
-        format!("Nothing from {other} reached this computer. A firewall on one side is most likely blocking it: on a Mac, allow Task Proxy in System Settings, Network, Firewall; on Windows, in Windows Defender Firewall; on Linux, let firewalld or ufw accept UDP for it. Between different networks, one of them may not allow a direct connection.")
+        format!("Nothing from {other} reached this computer. A firewall on one side is most likely blocking it: on a Mac, allow Task Proxy in System Settings, Network, Firewall; on Windows, in Windows Defender Firewall; on Linux, let firewalld or ufw accept UDP for it. Between different networks, one of them may not allow a direct connection, and the relay through api.myfi.ws couldn't be reached either.")
     } else if !reached.route {
         format!("This computer and {other} heard each other but found no way through in both directions. A firewall on one side may let only its own traffic out: allow Task Proxy in it.")
     } else if !reached.channel {
@@ -90,22 +91,59 @@ pub(crate) fn not_opened(reached: Reached, other: &str) -> String {
     }
 }
 
+/// The servers `GET remote/servers` lists, as read: STUN servers as `host:port`, and TURN servers with their
+/// credentials.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct IceServers {
+    pub stun: Vec<String>,
+    pub turn: Vec<turn::Url>,
+}
+
+impl IceServers {
+    pub(crate) fn read(ice_servers: &Value) -> Self {
+        IceServers { stun: stun::servers(ice_servers), turn: turn::servers(ice_servers) }
+    }
+
+    /// The first STUN and TURN server each that has an IPv4 address.
+    pub(crate) async fn resolve(&self) -> Servers {
+        let (stun, turn) = join!(stun::resolve(&self.stun), turn::resolve(&self.turn));
+        Servers { stun, turn }
+    }
+}
+
+/// The servers a connection uses, found by address: the STUN server that tells each socket its public address, and
+/// the TURN server that relays. Without either, a connection still works on the same network.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Servers {
+    pub stun: Option<SocketAddr>,
+    pub turn: Option<turn::Server>,
+}
+
+/// A connection's sockets: one on each local address, and the relay's when the TURN server gave one.
+pub(crate) struct Net {
+    pub sockets: Vec<Arc<UdpSocket>>,
+    pub relay: Option<Arc<turn::Relay>>,
+}
+
 /// A connection this computer answered, waiting for the browser to reach it.
 pub(crate) struct Answered {
     rtc: Rtc,
-    sockets: Vec<Arc<UdpSocket>>,
+    net: Net,
+    /// The other side's relayed addresses, from its offer, to say when the connection goes through its relay.
+    their_relays: Vec<SocketAddr>,
     /// The answer's SDP to send the browser.
     pub answer: String,
 }
 
-/// Binds a socket on each of `addresses` and offers it on `rtc`, and beside each the public address `stun` (the
-/// STUN server) sees it at. Each socket asks the server once, all at the same time. The side offering
-/// (`client.rs`) and the side answering use it alike.
+/// Binds a socket on each of `addresses` and offers it on `rtc`, beside each the public address the STUN server
+/// sees it at, and the TURN server's relayed address. Each socket asks the STUN server once, all at the same time
+/// and while the relay is asked for, so the answer waits for the slowest one only. The side offering (`client.rs`)
+/// and the side answering use it alike.
 pub(crate) async fn bind(
     rtc: &mut Rtc,
     addresses: &[IpAddr],
-    stun: Option<SocketAddr>,
-) -> Result<Vec<Arc<UdpSocket>>, String> {
+    servers: &Servers,
+) -> Result<Net, String> {
     if addresses.is_empty() {
         return Err(String::from(
             "This computer has no network address another can reach.",
@@ -129,7 +167,12 @@ pub(crate) async fn bind(
             "No network address on this computer could take a connection.",
         ));
     }
-    if let Some(server) = stun {
+    // A relay that can't be had within the same wait is left out: the connection may still go directly.
+    let allocating = servers
+        .turn
+        .clone()
+        .map(|server| tokio::spawn(async move { turn::allocate(&server, stun::WAIT).await }));
+    if let Some(server) = servers.stun {
         // Every socket asks at the same time, so the answer waits for the slowest one, not for each in turn.
         let asking: Vec<_> = sockets
             .iter()
@@ -152,17 +195,58 @@ pub(crate) async fn bind(
             }
         }
     }
-    Ok(sockets)
+    let mut relay = None;
+    if let Some(allocating) = allocating
+        && let Ok(Some(allocated)) = allocating.await
+        && let Some(local) = allocated.local()
+        && let Ok(candidate) = Candidate::relayed(allocated.relayed(), local, "udp")
+    {
+        rtc.add_local_candidate(candidate);
+        relay = Some(allocated);
+    }
+    Ok(Net { sockets, relay })
 }
 
-/// Reads every socket's packets into one channel, with the local address each arrived on. The readers end when
-/// aborted, or when the channel's receiver is dropped.
-pub(crate) fn read_packets(
-    sockets: &[Arc<UdpSocket>],
-) -> (mpsc::Receiver<Packet>, Vec<tokio::task::JoinHandle<()>>) {
+/// The relayed addresses (`typ relay`) among an SDP's candidates.
+pub(crate) fn relay_addresses(sdp: &str) -> Vec<SocketAddr> {
+    sdp.lines()
+        .filter_map(|line| line.trim().strip_prefix("a=candidate:"))
+        .filter_map(|candidate| {
+            let parts: Vec<&str> = candidate.split_whitespace().collect();
+            let at = parts.iter().position(|part| *part == "typ")?;
+            if parts.get(at + 1) != Some(&"relay") {
+                return None;
+            }
+            let ip: IpAddr = parts.get(4)?.parse().ok()?;
+            Some(SocketAddr::new(ip, parts.get(5)?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Reads every socket's packets into one channel, with the local address each arrived on. What the relay's server
+/// passes on from a peer arrives as from that peer, on the relayed address. The readers end when aborted, or when
+/// the channel's receiver is dropped.
+pub(crate) fn read_packets(net: &Net) -> (mpsc::Receiver<Packet>, Vec<tokio::task::JoinHandle<()>>) {
     let (packets, incoming) = mpsc::channel::<Packet>(256);
     let mut readers = Vec::new();
-    for socket in sockets {
+    if let Some(relay) = &net.relay {
+        let relay = relay.clone();
+        let packets = packets.clone();
+        readers.push(tokio::spawn(async move {
+            let mut buffer = vec![0u8; MAX_DATAGRAM];
+            while let Ok((len, from)) = relay.socket().recv_from(&mut buffer).await {
+                if from != relay.server() {
+                    continue;
+                }
+                if let Some((bytes, peer)) = relay.receive(&buffer[..len]).await
+                    && packets.send((bytes, peer, relay.relayed())).await.is_err()
+                {
+                    return;
+                }
+            }
+        }));
+    }
+    for socket in &net.sockets {
         let socket = socket.clone();
         let packets = packets.clone();
         readers.push(tokio::spawn(async move {
@@ -184,9 +268,12 @@ pub(crate) fn read_packets(
     (incoming, readers)
 }
 
-/// Sends what str0m transmits from the socket it names.
-pub(crate) async fn transmit(sockets: &[Arc<UdpSocket>], transmit: &str0m::net::Transmit) {
-    if let Some(socket) = sockets
+/// Sends what str0m transmits from the socket it names, or through the relay when it names the relayed address.
+pub(crate) async fn transmit(net: &Net, transmit: &str0m::net::Transmit) {
+    if let Some(relay) = net.relay.as_ref().filter(|relay| relay.relayed() == transmit.source) {
+        relay.send(transmit.destination, &transmit.contents).await;
+    } else if let Some(socket) = net
+        .sockets
         .iter()
         .find(|socket| socket.local_addr().is_ok_and(|local| local == transmit.source))
     {
@@ -196,41 +283,54 @@ pub(crate) async fn transmit(sockets: &[Arc<UdpSocket>], transmit: &str0m::net::
     }
 }
 
-/// Answers a browser's offer, offering a socket on each of `addresses`, and beside each the public address `stun`
-/// (the STUN server) sees it at (`bind`).
+/// Answers a browser's offer, offering a socket on each of `addresses`, beside each the public address the STUN
+/// server sees it at, and the TURN server's relayed address (`bind`).
 pub(crate) async fn answer_offer(
     offer: &str,
     addresses: &[IpAddr],
-    stun: Option<SocketAddr>,
+    servers: &Servers,
 ) -> Result<Answered, String> {
     if addresses.is_empty() {
         return Err(String::from(
             "This computer has no network address a browser can reach.",
         ));
     }
+    let their_relays = relay_addresses(offer);
     let offer = SdpOffer::from_sdp_string(offer)
         .map_err(|err| format!("The browser's offer could not be read: {}", err))?;
     let mut rtc = Rtc::builder()
         .set_stats_interval(None)
         .build(Instant::now());
-    let sockets = bind(&mut rtc, addresses, stun).await?;
+    let net = bind(&mut rtc, addresses, servers).await?;
     let answer = rtc
         .sdp_api()
         .accept_offer(offer)
         .map_err(|err| format!("The browser's offer could not be answered: {}", err))?;
     Ok(Answered {
         rtc,
-        sockets,
+        net,
+        their_relays,
         answer: answer.to_sdp_string(),
     })
 }
 
-/// How a connection reached this computer, shown with its browser.
-pub(crate) fn route(local: SocketAddr, remote: SocketAddr) -> &'static str {
-    if is_local(local.ip()) && is_local(remote.ip()) {
-        "Direct (same network)"
+/// How a connection reached this computer, shown with its browser: through this computer's relay (`own`, its
+/// relayed address and server's name) when it sends from there, through the other side's when it sends to one of
+/// `theirs`, or directly.
+pub(crate) fn route(
+    local: SocketAddr,
+    remote: SocketAddr,
+    own: Option<(SocketAddr, &str)>,
+    theirs: &[SocketAddr],
+) -> String {
+    if let Some((_, host)) = own.filter(|(relayed, _)| *relayed == local) {
+        format!("Relayed ({host})")
+    } else if theirs.contains(&remote) {
+        String::from("Relayed")
+    } else if is_local(local.ip()) && is_local(remote.ip()) {
+        String::from("Direct (same network)")
     } else {
-        "Direct (internet)"
+        String::from("Direct (internet)")
     }
 }
 
@@ -280,9 +380,12 @@ pub(crate) fn write_waiting(
 /// Runs a connection until it ends: the browser leaves or goes silent, this computer drops it, or it never opens.
 pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
     let Answered {
-        mut rtc, sockets, ..
+        mut rtc,
+        net,
+        their_relays,
+        ..
     } = answered;
-    let (mut incoming, readers) = read_packets(&sockets);
+    let (mut incoming, readers) = read_packets(&net);
 
     let started = Instant::now();
     let mut reached = Reached::default();
@@ -305,16 +408,17 @@ pub(crate) async fn serve(answered: Answered, mut hooks: impl Hooks) {
                     if open.is_none() {
                         remote_addr = Some((transmit.source, transmit.destination));
                     }
-                    self::transmit(&sockets, &transmit).await;
+                    self::transmit(&net, &transmit).await;
                 }
                 Ok(Output::Event(Event::ChannelOpen(id, label)))
                     if open.is_none() && label == CHANNEL =>
                 {
+                    let own = net.relay.as_ref().map(|relay| (relay.relayed(), relay.host()));
                     let route = remote_addr
-                        .map(|(local, remote)| route(local, remote))
-                        .unwrap_or("Direct (same network)");
+                        .map(|(local, remote)| route(local, remote, own, &their_relays))
+                        .unwrap_or_else(|| String::from("Direct (same network)"));
                     reached.channel = true;
-                    let (connection, outgoing) = hooks.open(route);
+                    let (connection, outgoing) = hooks.open(&route);
                     heard = Instant::now();
                     open = Some((connection, outgoing, id));
                 }
@@ -484,13 +588,13 @@ mod tests {
     /// A browser's side: a WebRTC peer, as a page on www.taskproxy.com is, over real UDP on this computer. It offers
     /// as another computer connecting to this one does (`client.rs`).
     async fn browser(label: &str) -> (Offerer, String) {
-        Offerer::new(label, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None).await.unwrap()
+        Offerer::new(label, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers::default()).await.unwrap()
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_browser_connects_over_webrtc_and_runs_commands_in_frames() {
         let (mut browser, offer) = browser(CHANNEL).await;
-        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None)
+        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers::default())
             .await
             .unwrap();
         browser.accept(&answered.answer).unwrap();
@@ -554,7 +658,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_channel_by_another_name_is_not_served() {
         let (mut browser, offer) = browser("something-else").await;
-        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None)
+        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers::default())
             .await
             .unwrap();
         browser.accept(&answered.answer).unwrap();
@@ -585,7 +689,7 @@ mod tests {
         // its SDP, so a browser refuses this before connecting, and even without that its DTLS refuses this
         // computer's real certificate.
         let (mut browser, offer) = browser(CHANNEL).await;
-        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None)
+        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers::default())
             .await
             .unwrap();
         let swapped = answered
@@ -626,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_browsers_offer_is_answered_with_this_computers_addresses() {
-        let answered = answer_offer(CHROMIUM_OFFER, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None)
+        let answered = answer_offer(CHROMIUM_OFFER, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers::default())
             .await
             .expect("an offer with no addresses of its own");
         assert!(
@@ -652,7 +756,7 @@ mod tests {
              a=candidate:842163049 1 udp 1677729535 203.0.113.9 61234 typ srflx raddr 0.0.0.0 rport 0 generation 0 network-cost 999\r\n\
              a=end-of-candidates\r\n",
         );
-        answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], None)
+        answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers::default())
             .await
             .expect("an offer with a .local candidate and a public one");
     }
@@ -685,7 +789,7 @@ mod tests {
         let answered = answer_offer(
             CHROMIUM_OFFER,
             &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            Some(server),
+            &Servers { stun: Some(server), ..Default::default() },
         )
         .await
         .unwrap();
@@ -695,7 +799,7 @@ mod tests {
             .filter(|line| line.starts_with("a=candidate:"))
             .collect();
         assert_eq!(candidates.len(), 2, "{:?}", candidates);
-        let local = answered.sockets[0].local_addr().unwrap();
+        let local = answered.net.sockets[0].local_addr().unwrap();
         assert!(
             candidates.iter().any(|line| line.contains("typ host")
                 && line.contains(&format!(" 127.0.0.1 {} ", local.port()))),
@@ -723,7 +827,7 @@ mod tests {
         let answered = answer_offer(
             CHROMIUM_OFFER,
             &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            Some(server),
+            &Servers { stun: Some(server), ..Default::default() },
         )
         .await
         .unwrap();
@@ -736,7 +840,7 @@ mod tests {
         // The socket that asked the STUN server is the one the connection then runs on.
         let (server, _asked) = stun_server("203.0.113.7:40000".parse().unwrap()).await;
         let (mut browser, offer) = browser(CHANNEL).await;
-        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], Some(server))
+        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers { stun: Some(server), ..Default::default() })
             .await
             .unwrap();
         browser.accept(&answered.answer).unwrap();
@@ -759,20 +863,165 @@ mod tests {
         desk.abort();
     }
 
+    #[tokio::test]
+    async fn an_answer_offers_the_relayed_address_the_turn_server_gave() {
+        let (turn, log) = turn::tests::fake_server(false).await;
+        let servers = Servers { stun: None, turn: Some(turn) };
+        let answered = answer_offer(CHROMIUM_OFFER, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &servers).await.unwrap();
+        let relayed = answered.net.relay.as_ref().expect("a relay").relayed();
+        assert!(
+            answered.answer.lines().any(|line| line.starts_with("a=candidate:")
+                && line.contains(&format!(" 127.0.0.1 {} typ relay", relayed.port()))),
+            "{}",
+            answered.answer
+        );
+        assert!(answered.answer.contains("typ host"), "the local address is still offered");
+        assert_eq!(log.lock().unwrap().clone(), vec!["401", "allocate"]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_server_that_does_not_answer_leaves_the_relay_out() {
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (mut turn, _) = turn::tests::fake_server(false).await;
+        turn.address = silent.local_addr().unwrap();
+        let servers = Servers { stun: None, turn: Some(turn) };
+        let answered = answer_offer(CHROMIUM_OFFER, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &servers).await.unwrap();
+        assert!(answered.net.relay.is_none());
+        assert!(!answered.answer.contains("typ relay"));
+        assert!(answered.answer.contains("typ host"));
+    }
+
+    /// `sdp` with its host candidates left out, as if the other side can't reach this side's own addresses.
+    fn without_hosts(sdp: &str) -> String {
+        sdp.split("\r\n").filter(|line| !line.contains("typ host")).collect::<Vec<_>>().join("\r\n")
+    }
+
+    /// `sdp` with its host candidate moved to a port nothing reads, as a browser hiding its own address behind a
+    /// `.local` name is to a computer that can't look it up.
+    async fn unreachable_host(sdp: &str) -> (String, UdpSocket) {
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let moved = sdp
+            .split("\r\n")
+            .map(|line| match line.strip_prefix("a=candidate:") {
+                Some(candidate) if line.contains("typ host") => {
+                    let mut parts: Vec<String> = candidate.split(' ').map(String::from).collect();
+                    parts[5] = port.to_string();
+                    format!("a=candidate:{}", parts.join(" "))
+                }
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_ne!(moved, sdp, "the SDP has a host candidate to move");
+        (moved, silent)
+    }
+
+    /// The computer's firewall drops the browser's packets and the browser's address can't be reached from the
+    /// computer (2026-12-19), so the only way through is the computer's relay: the browser sends to the relayed
+    /// address, and the computer answers through the TURN server.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_browser_reaches_this_computer_only_through_its_relay() {
+        let (turn, log) = turn::tests::fake_server(false).await;
+        let (mut browser, offer) = browser(CHANNEL).await;
+        let (offer, _silent) = unreachable_host(&offer).await;
+        let servers = Servers { stun: None, turn: Some(turn) };
+        let answered = answer_offer(&offer, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &servers).await.unwrap();
+        browser.accept(&without_hosts(&answered.answer)).unwrap();
+        let remote = Arc::new(Remote::default());
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let desk = tokio::spawn(serve(answered, hooks(&remote, events)));
+        let mut replies = Vec::new();
+        let done = browser
+            .run(Some(Duration::from_secs(60)), None, |browser, message| {
+                match message {
+                    None => {
+                        browser.send(&json!({ "hello": { "version": VERSION } }));
+                        browser.send(&json!({ "id": 1, "cmd": "echo", "args": { "through": "the relay" } }));
+                    }
+                    Some(message) => replies.push(message),
+                }
+                replies.len() == 2
+            })
+            .await
+            .unwrap_or(false);
+        assert!(done, "the browser heard back {} times", replies.len());
+        assert_eq!(replies[1], json!({ "id": 1, "ok": true, "value": { "through": "the relay" } }));
+        assert_eq!(seen.recv().await.unwrap(), "open Relayed (relay.example)");
+        let log = log.lock().unwrap().clone();
+        assert!(log.contains(&String::from("permission 127.0.0.1")), "{log:?}");
+        assert!(log.contains(&String::from("send")) && log.contains(&String::from("data")), "{log:?}");
+        desk.abort();
+    }
+
+    /// The same for the side offering: another computer connecting from behind a relay to one that can't reach it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_computer_connects_to_another_only_through_its_own_relay() {
+        let (turn, log) = turn::tests::fake_server(false).await;
+        let servers = Servers { stun: None, turn: Some(turn) };
+        let (mut laptop, offer) = Offerer::new(CHANNEL, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &servers).await.unwrap();
+        let answered = answer_offer(&without_hosts(&offer), &[IpAddr::V4(Ipv4Addr::LOCALHOST)], &Servers::default())
+            .await
+            .unwrap();
+        let (answer, _silent) = unreachable_host(&answered.answer).await;
+        laptop.accept(&answer).unwrap();
+        let remote = Arc::new(Remote::default());
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let desk = tokio::spawn(serve(answered, hooks(&remote, events)));
+        let mut reply = None;
+        let done = laptop
+            .run(Some(Duration::from_secs(60)), None, |laptop, message| {
+                match message {
+                    None => laptop.send(&json!({ "hello": { "version": VERSION } })),
+                    Some(message) => reply = Some(message),
+                }
+                reply.is_some()
+            })
+            .await
+            .unwrap_or(false);
+        assert!(done);
+        assert_eq!(reply, Some(json!({ "hello": { "version": 3 } })));
+        assert_eq!(seen.recv().await.unwrap(), "open Relayed", "the other side's relay, named in its offer");
+        assert!(log.lock().unwrap().contains(&String::from("data")));
+        desk.abort();
+    }
+
     #[test]
     fn a_route_is_the_same_network_only_when_both_ends_are_private() {
         let at = |text: &str| text.parse::<SocketAddr>().unwrap();
         assert_eq!(
-            route(at("192.168.1.5:1000"), at("192.168.1.9:2000")),
+            route(at("192.168.1.5:1000"), at("192.168.1.9:2000"), None, &[]),
             "Direct (same network)"
         );
         assert_eq!(
-            route(at("100.64.3.1:1000"), at("100.101.2.3:2000")),
+            route(at("100.64.3.1:1000"), at("100.101.2.3:2000"), None, &[]),
             "Direct (same network)"
         );
         assert_eq!(
-            route(at("192.168.1.5:1000"), at("203.0.113.9:2000")),
+            route(at("192.168.1.5:1000"), at("203.0.113.9:2000"), None, &[]),
             "Direct (internet)"
         );
+    }
+
+    #[test]
+    fn a_route_through_either_sides_relay_says_relayed() {
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let own = Some((at("198.51.100.4:50000"), "api.myfi.ws"));
+        assert_eq!(
+            route(at("198.51.100.4:50000"), at("203.0.113.9:2000"), own, &[]),
+            "Relayed (api.myfi.ws)"
+        );
+        assert_eq!(
+            route(at("192.168.1.5:1000"), at("203.0.113.9:2000"), own, &[at("203.0.113.9:2000")]),
+            "Relayed",
+            "sent to the other side's relayed address"
+        );
+        assert_eq!(
+            route(at("192.168.1.5:1000"), at("192.168.1.9:2000"), own, &[at("203.0.113.9:2000")]),
+            "Direct (same network)"
+        );
+        let offer = "a=candidate:1 1 udp 2113937151 192.168.1.9 5000 typ host\r\n\
+            a=candidate:2 1 udp 16777215 203.0.113.9 2000 typ relay raddr 0.0.0.0 rport 0\r\n";
+        assert_eq!(relay_addresses(offer), vec![at("203.0.113.9:2000")]);
     }
 }

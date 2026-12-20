@@ -707,6 +707,10 @@ impl Variables {
         let project = self.project_definitions().map(|(id, _)| id).unwrap_or_default();
         if project != self.scope_for {
             self.scope_for = project;
+            // (What was shown and asked about was the project before's: alerts stay with the project they're for, and
+            // a variable being changed, renamed or deleted was that one's)
+            (self.note, self.env_note, self.confirm_env_delete, self.ask, self.editing) = (None, None, None, None, None);
+            self.adding = false;
             if let Some(at) = SCOPE_NAMES.iter().position(|n| self.data(SCOPE_KEY) == *n) {
                 self.scope = SCOPES[at];
             }

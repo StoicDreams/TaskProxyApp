@@ -520,6 +520,11 @@ impl Logs {
         self.confirm_delete = None;
         self.editing = None;
         self.form = None;
+        // (So was a watch pattern being changed or asked to be stopped, by its place in that project's list)
+        (self.watch_form, self.confirm_watch) = (None, None);
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        self.note = None;
+        self.guide.reset();
         // (Plugins are set up per project: this one's logs are asked for again)
         self.plugin_sources = None;
         self.clear_lines();

@@ -195,6 +195,8 @@ pub struct Home {
     pub confirm_delete_key: bool,
     /// Notes by the part of the page they're about.
     pub notes: HashMap<&'static str, (String, &'static str)>,
+    /// The project Team Notifications' note was said in: another one's is let go.
+    notify_for: String,
     /// Team Notifications' wording being changed (by message), until saved: for the project it was read for.
     pub notify_wording: Option<(String, std::collections::BTreeMap<String, String>)>,
     /// A page of the app a link went to, for the shell to show.
@@ -288,6 +290,7 @@ impl Home {
             converting: false,
             confirm_delete_key: false,
             notes: HashMap::new(),
+            notify_for: String::new(),
             notify_wording: None,
             follow: None,
             open_tool: None,
@@ -764,6 +767,11 @@ impl Home {
     /// secret variable's value) told of pushed commits and scripts failing or finishing, and a test message.
     fn notify_ui(&mut self, ui: &mut Ui) {
         let Some((id, kept)) = taskproxy::shell_view::project_value(&self.app, NOTIFY_KEY) else { return };
+        // (What it said was about the project open then: alerts stay with the project they're for)
+        if id != self.notify_for {
+            self.notes.remove("notify");
+            self.notify_for = id.clone();
+        }
         // (As chosen here until its save lands: a switch clicked before the one before it landed was saved from the
         // settings without it, and switched it back)
         let now = self.chosen.or(&notify_key(&id), || kept);
@@ -1439,6 +1447,32 @@ mod tests {
     }
 
     /// However many projects, their tiles stay in the settings' pane, within the window.
+    async fn open_project(app: &AppCtx, root: &std::path::Path, name: &str) {
+        std::fs::create_dir_all(root).unwrap();
+        let path = root.to_string_lossy().replace('\\', "/");
+        let args = taskproxy::commands::Args::new(serde_json::json!({ "project": { "name": name, "path": path } })).unwrap();
+        taskproxy::commands::from_window(app, "taskproxy", "get_project_data", args).await.unwrap();
+    }
+
+    /// What Team Notifications said is for the project it was said in: another project's Settings doesn't show it
+    /// (2026-12-20).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn team_notifications_note_stays_with_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        open_project(&app, &dir.path().join("first"), "First").await;
+        let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app.clone(), Arc::new(|| {}))));
+        let drawn = home.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().notify_ui(ui));
+        harness.set_size(vec2(900.0, 900.0)).step();
+        home.borrow_mut().notes.insert("notify", (String::from("Sent. Look for it in the channel."), "success"));
+        harness.step();
+        assert!(harness.tree().find_label("Sent. Look for it in the channel.").is_some(), "{}", harness.tree().dump());
+        open_project(&app, &dir.path().join("second"), "Second").await;
+        harness.step();
+        assert!(harness.tree().find_label("Sent. Look for it in the channel.").is_none(), "{}", harness.tree().dump());
+    }
+
     #[test]
     fn project_tiles_stay_in_the_settings_pane() {
         let dir = tempfile::tempdir().unwrap();

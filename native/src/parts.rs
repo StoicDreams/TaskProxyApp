@@ -139,6 +139,9 @@ impl PartsPage {
         self.editing = None;
         // (A Delete asked about in the project before is that one's: Yes here would delete this one's like it)
         self.confirm_delete = None;
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        self.note = None;
+        self.guide.reset();
         self.read();
     }
 

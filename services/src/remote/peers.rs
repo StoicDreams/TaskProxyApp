@@ -118,8 +118,8 @@ impl Signal for NoPeers {
     fn answer(&self, _connection_id: String) -> crate::app::BoxFuture<'_, Result<Option<String>, String>> {
         Box::pin(async { Err(String::from("That computer isn't on.")) })
     }
-    fn stun(&self) -> crate::app::BoxFuture<'_, Option<std::net::SocketAddr>> {
-        Box::pin(async { None })
+    fn servers(&self) -> crate::app::BoxFuture<'_, super::webrtc::Servers> {
+        Box::pin(async { super::webrtc::Servers::default() })
     }
     fn addresses(&self) -> Vec<std::net::IpAddr> {
         Vec::new()

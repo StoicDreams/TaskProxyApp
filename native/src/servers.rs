@@ -211,6 +211,8 @@ impl ServersPage {
         // confirmed, without asking about this project's environment)
         self.confirm_delete = None;
         self.confirm = crate::protect::Confirm::default();
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        self.note = None;
         self.saves.reset();
         self.read();
     }

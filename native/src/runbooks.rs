@@ -106,6 +106,12 @@ impl RunbooksPage {
         self.project = project.clone();
         self.listed = None;
         self.records = None;
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        self.note = None;
+        // (So was a dialog of notes being typed, unless they were sent: drafting says what came of them)
+        if !self.writing {
+            self.drafting = None;
+        }
         let Some(project) = project else { return };
         let (app, read, wake) = (self.app.clone(), self.read.clone(), self.wake.clone());
         crate::ui::spawn_command(app.turns(), false, async move {

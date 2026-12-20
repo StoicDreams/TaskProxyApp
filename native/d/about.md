@@ -25,7 +25,7 @@ Its pages, navigation, and variable definitions are kept in the project's `.task
 - **Services, Servers, Setup, and more:** start and watch a project's services together, run commands on its servers, check what a computer is missing for it, keep its dependencies current, and run its triggers and runbooks.
 - **Write with AI:** draft commit messages, code reviews, pages, and scripts with the AI provider you choose, from a Claude, ChatGPT, or Copilot plan you already have, a model on your own computer, or an API key, and check every draft before it is used. Agents can take on a project's recurring tasks, asking before they change anything.
 - **Plugins:** add integrations, such as Jira and GitHub, that can only reach what they say they need, and only in the projects you set them up for.
-- **Remote Connections:** use your computer's Task Proxy from a browser at www.taskproxy.com, or from Task Proxy on your other computers, approved by you, limited to what you allow, and connected directly to your computer.
+- **Remote Connections:** use your computer's Task Proxy from a browser at www.taskproxy.com, or from Task Proxy on your other computers, approved by you, limited to what you allow, and connected directly to your computer, or through an encrypted relay when a network won't allow that.
 
 <!-- segment -->
 

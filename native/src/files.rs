@@ -468,8 +468,8 @@ pub struct Files {
     pub media: media::Media,
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
-    /// Raised as another project opens: answers asked for before then are dropped (`Answers`).
-    epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Where answers land. Files starts again with a new one as another project opens, so answers asked for before
+    /// then land in the old one, which is gone (`Answers`).
     wake: Arc<dyn Fn() + Send + Sync>,
     highlight: Highlighter,
     /// The project the files are of: a project opened since starts everything again.
@@ -598,21 +598,18 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// Where an answer lands: in the inbox only while Files is still on the project it was asked in (`epoch`), so an
-/// answer about another project's file (its text, hash, save, tokens) never lands on this one's tab of the same path.
+/// Where an answer lands: the inbox of Files as it was when the answer was asked for, so an answer about another
+/// project's file (its text, hash, save, tokens) never lands on this one's tab of the same path (Files starts again,
+/// with an inbox of its own, as another project opens).
 #[derive(Clone)]
 struct Answers {
     inbox: Arc<Mutex<Vec<Incoming>>>,
-    epoch: Arc<std::sync::atomic::AtomicU64>,
-    asked: u64,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Answers {
     fn push(&self, item: Incoming) {
-        if let Ok(mut inbox) = self.inbox.lock()
-            && self.epoch.load(std::sync::atomic::Ordering::SeqCst) == self.asked
-        {
+        if let Ok(mut inbox) = self.inbox.lock() {
             inbox.push(item);
         }
         (self.wake)();
@@ -623,7 +620,6 @@ impl Answers {
 struct Highlighter {
     app: AppCtx,
     inbox: Arc<Mutex<Vec<Incoming>>>,
-    epoch: Arc<std::sync::atomic::AtomicU64>,
     wake: Arc<dyn Fn() + Send + Sync>,
     /// The highlighter's turns: its edits reach it in order, each before the lines asked for after it.
     turns: Arc<taskproxy::app::OrderedTurns>,
@@ -638,8 +634,6 @@ impl Highlighter {
         let turns = self.turns_for(&job);
         let answers = Answers {
             inbox: self.inbox.clone(),
-            asked: self.epoch.load(std::sync::atomic::Ordering::SeqCst),
-            epoch: self.epoch.clone(),
             wake: self.wake.clone(),
         };
         taskproxy::app::spawn_ordered(turns, highlight_job(self.app.clone(), answers, job));
@@ -789,14 +783,12 @@ impl Files {
 impl Files {
     pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> Files {
         let inbox: Arc<Mutex<Vec<Incoming>>> = Arc::default();
-        let epoch: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         // Each job runs in its turn on Files' own turns, so each edit reaches the highlighter after the ones before
         // it, and each is a piece of work of its own (2026-12-09: one task taking jobs for as long as Files lived was
         // counted as going all that time, so a test holding Files or the Shell could never settle).
         let highlight = Highlighter {
             app: app.clone(),
             inbox: inbox.clone(),
-            epoch: epoch.clone(),
             wake: wake.clone(),
             turns: Arc::default(),
             lsp_turns: Arc::default(),
@@ -838,7 +830,6 @@ impl Files {
             media: media::Media::new(app.clone(), wake.clone()),
             app,
             inbox,
-            epoch,
             wake,
             highlight,
             project: None,
@@ -909,22 +900,8 @@ impl Files {
     fn answers(&self) -> Answers {
         Answers {
             inbox: self.inbox.clone(),
-            asked: self.epoch.load(std::sync::atomic::Ordering::SeqCst),
-            epoch: self.epoch.clone(),
             wake: self.wake.clone(),
         }
-    }
-
-    /// Another project opened: answers asked for until now are dropped, those on their way and those waiting in the
-    /// inbox (what the events listener heard stays: its diagnostics say their project, and coverage is asked again).
-    fn new_epoch(&mut self) {
-        if let Ok(mut inbox) = self.inbox.lock() {
-            self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            inbox.retain(|item| matches!(item, Incoming::Diagnostics { .. } | Incoming::CoverageChanged | Incoming::Wake));
-        }
-        // (The answer it waits for is dropped with the rest)
-        self.ahead_asked = false;
-        self.syncing = 0;
     }
 
     fn call(
@@ -1130,9 +1107,6 @@ impl Files {
         if self.project.as_deref() == Some(id.as_str()) {
             return;
         }
-        self.new_epoch();
-        let unused = self.shown_textures();
-        self.unused_textures = unused;
         for tab in std::mem::take(&mut self.tabs) {
             self.highlight.send(Highlight::LspClose {
                 path: tab.path.clone(),
@@ -1141,8 +1115,24 @@ impl Files {
         }
         // (Nothing of the project left goes on playing)
         self.media.stop();
+        // Nothing of the last project's stays: its alerts, dialogs, problems, places gone back to, previews and
+        // answers still coming (2026-12-20: a file's deleted note showed in the next project's Files). Only what's the
+        // person's own across projects is kept, and the language servers' problems already on their way.
+        let mut fresh = Files::new(self.app.clone(), self.wake.clone());
+        fresh.unused_textures = self.shown_textures();
+        fresh.hide_ignored = self.hide_ignored;
+        fresh.full_path = self.full_path;
+        fresh.wrap_switched = self.wrap_switched;
+        fresh.minimap_switched = self.minimap_switched;
+        fresh.ai.models = self.ai.models.take();
+        // (The same turns, so the old files' closing reaches the highlighter before the new ones open)
+        fresh.highlight.turns = self.highlight.turns.clone();
+        fresh.highlight.lsp_turns = self.highlight.lsp_turns.clone();
+        if let (Ok(mut old), Ok(mut new)) = (self.inbox.lock(), fresh.inbox.lock()) {
+            new.extend(old.drain(..).filter(|item| matches!(item, Incoming::Diagnostics { .. } | Incoming::CoverageChanged)));
+        }
+        *self = fresh;
         self.project = Some(id);
-        self.folders.clear();
         self.expanded = explorer["expanded"]
             .as_array()
             .map(|dirs| {
@@ -2664,18 +2654,21 @@ impl Files {
 
     fn main_ui(&mut self, ui: &mut Ui) {
         // Problems and References show under the file while there are any, as the web Files' panel does
+        // The file is drawn in a part of its own either way, so its widgets keep their ids as the panel comes and goes
+        // (2026-12-19: typing `<#` in a script gave the language server a problem, the panel showed, and the editor,
+        // drawn somewhere else now, lost focus; `#>` did it again as the panel went)
         let panel = !self.problems.is_empty() || !self.references.is_empty();
+        let area = ui.max_rect();
+        let at = ui.cursor();
+        let file_h = if panel { (area.max.y - at.y - IDE_H).max(120.0) } else { (area.max.y - at.y).max(0.0) };
+        let file = Rect::from_min_size(at, vec2(ui.available_width(), file_h));
+        self.file_ui(&mut ui.child_ui(file, Direction::Vertical));
         if panel {
-            let area = ui.max_rect();
-            let at = ui.cursor();
-            let file_h = (area.max.y - at.y - IDE_H).max(120.0);
-            let file = Rect::from_min_size(at, vec2(ui.available_width(), file_h));
-            self.file_ui(&mut ui.child_ui(file, Direction::Vertical));
             let below = Rect::from_min_max(vec2(at.x, file.max.y + 6.0), vec2(file.max.x, area.max.y));
             self.ide_ui(&mut ui.child_ui(below, Direction::Vertical));
             ui.reserve(Rect::from_min_max(at, below.max));
         } else {
-            self.file_ui(ui);
+            ui.reserve(file);
         }
     }
 
@@ -2861,7 +2854,9 @@ impl Files {
         editor.wrap = wrap;
         editor.minimap = minimap;
         let before = editor.primary_selection().head;
-        let response = ui.code_editor(editor);
+        // (An id of its own, not counted from what's drawn before it, so a bar that comes and goes above it, such as the
+        // warning that the file changed on disk, doesn't take its focus)
+        let response = ui.push_id(("file-editor", &path), |ui| ui.code_editor(editor));
         // Its right-click menu, done once the editor's frame is
         let feature_names: Vec<&str> = features.iter().map(String::as_str).collect();
         let menu_ask = ui.context_menu(&response.response, |ui| Files::editor_menu(ui, &feature_names)).flatten();
@@ -5197,6 +5192,34 @@ mod tests {
         );
     }
 
+    /// The editor keeps its focus as a language server's problems come and go, and the Problems panel shows and
+    /// hides under it (2026-12-19: typing `<#` in a script lost focus as the server found it unclosed, and `#>` again
+    /// as the problem went).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_editor_keeps_its_focus_as_problems_come_and_go() {
+        let (app, dir) = project().await;
+        std::fs::write(dir.path().join("repo/run.ps1"), "Write-Host hi\n").unwrap();
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("run.ps1");
+        until(&files, &mut harness, |files| files.tabs.first().is_some_and(|tab| tab.editor.is_some())).await;
+        harness.step();
+        harness.focus(Role::Code, "Contents of run.ps1");
+        harness.type_text("<#");
+        harness.step();
+        let place = Place { path: String::from("run.ps1"), line: 0, ch: 0, end_line: 0, end_ch: 2, text: String::from("error\u{1}Missing closing '#>'.") };
+        files.borrow_mut().problems.insert(String::from("run.ps1"), vec![place]);
+        harness.steps(2);
+        assert!(harness.query(Role::RadioButton, "Problems (1)").is_some(), "the panel shows: {}", harness.tree().dump());
+        harness.type_text(" a ");
+        harness.step();
+        files.borrow_mut().problems.remove("run.ps1");
+        harness.steps(2);
+        harness.type_text("#>");
+        harness.step();
+        let text = files.borrow().tabs[0].editor.as_ref().unwrap().text();
+        assert_eq!(text, "<# a #>Write-Host hi\n", "every key went to the editor");
+    }
+
     /// A script's parameters are read from its text once, and again only once it's edited (its whole text was copied
     /// and read every frame the script showed).
     #[tokio::test(flavor = "multi_thread")]
@@ -5253,6 +5276,38 @@ mod tests {
         let f = files.borrow();
         assert_eq!(text(&f).as_deref(), Some("# Other\n"));
         assert!(f.tabs.iter().all(|t| t.hash != "the other file's"), "{:?}", f.tabs.iter().map(|t| &t.hash).collect::<Vec<_>>());
+    }
+
+    /// Nothing shown for one project stays in the next one's Files: its alerts, an action asked about, references,
+    /// problems (2026-12-20: "Moved … to the trash." showed in the next project's Files).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_projects_alerts_stay_with_it_when_another_opens() {
+        let (app, dir) = project().await;
+        let (files, mut harness) = screen(&app);
+        until(&files, &mut harness, |files| files.folders.contains_key("")).await;
+        {
+            let mut f = files.borrow_mut();
+            f.note = Some(String::from("Moved notes.txt to the trash."));
+            f.media.note = Some(String::from("The sound couldn't be played."));
+            f.action = Some(Action::Delete(String::from("README.md")));
+            let place = Place { path: String::from("README.md"), line: 0, ch: 0, end_line: 0, end_ch: 1, text: String::from("error\u{1}Bad.") };
+            f.references = vec![place.clone()];
+            f.problems.insert(String::from("README.md"), vec![place]);
+        }
+        harness.step();
+        assert!(harness.tree().find_label("Moved notes.txt to the trash.").is_some());
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("README.md"), "# Other\n").unwrap();
+        let args = Args::new(json!({ "project": { "name": "Other", "path": other.to_string_lossy().replace('\\', "/") } })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap();
+        until(&files, &mut harness, |files| files.folders.get("").is_some_and(|e| e.iter().any(|e| e.path == "README.md") && e.len() == 1)).await;
+        harness.step();
+        assert!(harness.tree().find_label("Moved notes.txt to the trash.").is_none(), "{}", harness.tree().dump());
+        let f = files.borrow();
+        assert_eq!(f.note, None);
+        assert_eq!(f.media.note, None);
+        assert!(f.action.is_none() && f.references.is_empty() && f.problems.is_empty());
     }
 
     /// A save asked for while one of the same file is on its way waits for it and goes with the hash it gave, so the

@@ -154,6 +154,20 @@ impl NavManager {
     }
 
     /// Reads the open project's navigation again (Cancel), unless it's the one shown.
+    /// Says `note` in its alert, as an action's answer does (for tests).
+    #[cfg(test)]
+    pub fn say(&mut self, note: (String, &'static str)) {
+        if let Ok(mut said) = self.note.lock() {
+            *said = Some(note);
+        }
+    }
+
+    /// What its alert says (for tests).
+    #[cfg(test)]
+    pub fn said(&self) -> Option<(String, &'static str)> {
+        self.note.lock().ok().and_then(|n| n.clone())
+    }
+
     fn load(&mut self, force: bool) {
         let open = taskproxy::shell_view::open_project(&self.app);
         let id = open.as_ref().map(|o| o.id.clone());
@@ -165,6 +179,10 @@ impl NavManager {
         self.nav = self.saved.clone();
         self.chosen = None;
         self.trash.clear();
+        // (Its alert was the project before's: alerts stay with the project they're for)
+        if let Ok(mut note) = self.note.lock() {
+            *note = None;
+        }
     }
 
     /// Takes a save's answer: what it saved is the navigation as saved, and a failed one's pages are kept for the
