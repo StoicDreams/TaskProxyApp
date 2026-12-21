@@ -43,4 +43,24 @@ Describe 'deploy.yml' {
             foreach ($test in $tests) { $jobs[$publish] | Should -Contain $test -Because "$publish ships only what $test passed" }
         }
     }
+
+    It 'makes on Windows every installer that collect.ps1 collects' {
+        # (cargo-packager makes only the NSIS installer on Windows unless the formats are named, so the MSI collect.ps1
+        # looks for was never made and the Windows build failed)
+        $job = [regex]::Match($workflow, '(?ms)^  build-windows:\n(.*?)(?=^  [a-z-]+:\n)').Groups[1].Value
+        $packager = [regex]::Match($job, '(?m)^ +run: cargo packager (.+)$')
+        $packager.Success | Should -BeTrue -Because 'the Windows build makes its bundles with cargo-packager'
+        $formats = [regex]::Match($packager.Groups[1].Value, '--formats ([a-z,]+)')
+        $formats.Success | Should -BeTrue -Because 'cargo-packager makes only its default formats unless they are named'
+        $named = @($formats.Groups[1].Value -split ',')
+        $collect = (Read-File $Root 'native/packaging/collect.ps1') -replace "`r`n", "`n"
+        $windows = [regex]::Match($collect, '(?ms)^elseif \(\$IsWindows\) \{\n(.*?)^\}').Groups[1].Value
+        $kinds = @{ '*.exe' = 'nsis'; '*.msi' = 'wix' }
+        $wanted = @([regex]::Matches($windows, "Find-Bundle '([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+        $wanted | Should -Not -BeNullOrEmpty
+        foreach ($bundle in $wanted) {
+            $kinds.Keys | Should -Contain $bundle -Because "collect.ps1 collects $bundle"
+            $named | Should -Contain $kinds[$bundle] -Because "collect.ps1 collects $bundle, which $($kinds[$bundle]) makes"
+        }
+    }
 }

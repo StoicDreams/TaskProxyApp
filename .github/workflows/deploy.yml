@@ -12,7 +12,7 @@ permissions:
 # Inline PowerShell runs with Proxy Terminal (proxsh) as GitHub runs it with pwsh: stopping at an error, and failing when
 # the last program did. Only steps using PowerShell's own modules (Azure's signing) still need pwsh.
 env:
-  VERSION: 0.4.29
+  VERSION: 0.4.30
 
 jobs:
   # The tests run side by side, each in its own job. The builds wait for all of them, as they sign and notarize what
@@ -153,7 +153,9 @@ jobs:
         if: true
         shell: proxsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; . ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{0}'))); exit $LASTEXITCODE"
         working-directory: native
-        # The app and its installer are signed by packaging/sign-windows.ps1 (cargo-packager's sign-command).
+        # The app and its installers are signed by packaging/sign-windows.ps1 (cargo-packager's sign-command).
+        # (cargo-packager makes only the NSIS installer on Windows unless asked: the MSI, for copies installed for
+        # everyone, is asked for by name)
         env:
           EV_AZURE_SECRET: ${{ secrets.EV_AZURE_SECRET }}
           EV_AZURE_CLIENT: ${{ secrets.EV_AZURE_CLIENT }}
@@ -161,7 +163,7 @@ jobs:
           EV_AZURE_ENDPOINT: ${{ secrets.EV_AZURE_ENDPOINT }}
           EV_AZURE_ACCOUNT: ${{ secrets.EV_AZURE_ACCOUNT }}
           EV_AZURE_PROFILE: ${{ secrets.EV_AZURE_PROFILE }}
-        run: cargo packager --release
+        run: cargo packager --release --formats nsis,wix
       - name: collect and sign the updates
         if: true
         env:
