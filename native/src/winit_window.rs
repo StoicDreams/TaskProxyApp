@@ -82,7 +82,7 @@ impl Surface {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: crate::graphics::present_mode(crate::graphics::waits()),
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -113,15 +113,25 @@ impl Surface {
         self.surface.configure(&gpu.device, &self.config);
     }
 
-    fn present(&mut self, gpu: &Gpu, out: &FrameOutput, under: fabric_ui::Color) {
+    /// Draws `out` and shows it, saying how long it waited for a picture to draw into, drew, and showed it (None: no
+    /// picture to draw into, so nothing shown).
+    fn present(&mut self, gpu: &Gpu, out: &FrameOutput, under: fabric_ui::Color) -> Option<[std::time::Duration; 3]> {
+        // (Waiting for the screen's refresh or not, as Graphics has it now)
+        let mode = crate::graphics::present_mode(crate::graphics::waits());
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&gpu.device, &self.config);
+        }
+        let began = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             _ => {
                 self.surface.configure(&gpu.device, &self.config);
-                return;
+                return None;
             }
         };
+        let acquired = Instant::now();
         let view = frame.texture.create_view(&Default::default());
         let target = [self.config.width, self.config.height];
         let ppp = self.ctx.pixels_per_point();
@@ -152,7 +162,9 @@ impl Surface {
             self.renderer.paint(&mut pass, target);
         }
         gpu.queue.submit([encoder.finish()]);
+        let drawn = Instant::now();
         gpu.queue.present(frame);
+        Some([acquired - began, drawn - acquired, drawn.elapsed()])
     }
 }
 
@@ -246,6 +258,8 @@ struct App {
     main_pointer: Option<winit::dpi::PhysicalPosition<f64>>,
     /// When help's window last moved: once it rests over the main window, it goes back into the page there.
     help_moved: Option<Instant>,
+    /// When the main window's first input since its last frame came (for Graphics' input waiting for a frame).
+    input_since: Option<Instant>,
     start: Instant,
     closing: bool,
     /// The isolated web views native pages show (websites in pages, HTML previews), and what asks for a frame.
@@ -265,6 +279,7 @@ impl App {
         main.ctx.set_pixels_per_point(ppp);
         main.input.pixels_per_point = ppp;
         let size = main.size();
+        let began = Instant::now();
         let input = main.input.take(self.start.elapsed().as_secs_f64());
         let shell = &mut self.shell;
         let out = main
@@ -272,8 +287,22 @@ impl App {
             .run(input, Rect::from_min_size(vec2(0.0, 0.0), size), |ui| {
                 shell.window_ui(ui, size)
             });
+        let laid_out = began.elapsed();
         let under = main.ctx.theme.panel_bg;
-        main.present(gpu, &out, under);
+        let shown = main.present(gpu, &out, under);
+        // (Measured only while Graphics measures frames)
+        let input_since = self.input_since.take();
+        if crate::graphics::measuring()
+            && let Some([acquire, draw, show]) = shown
+        {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            crate::graphics::record("Window", crate::graphics::Sample {
+                at: Instant::now(),
+                total: ms(began.elapsed()),
+                stages: Some(crate::graphics::Stages { layout: ms(laid_out), acquire: ms(acquire), draw: ms(draw), show: ms(show) }),
+                wait: input_since.map(|at| ms(began.saturating_duration_since(at))),
+            });
+        }
         // The pointer's look and the input method follow the frame, and text copied or pasted goes through the
         // system's clipboard (2026-12-06: the winit window did neither, so nothing copied left the app and Ctrl+V
         // pasted nothing on Windows and macOS)
@@ -628,16 +657,27 @@ impl ApplicationHandler<UiMessage> for App {
                 return;
             }
         };
-        let instance = wgpu::Instance::default();
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("a surface for the window");
-        let options = wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
+        // The graphics API Graphics asked for, else (or where it can't be used here) wgpu's own choice
+        crate::graphics::load(&self.app);
+        let choice = crate::graphics::backend_choice(&taskproxy::shell_view::app_value(&self.app, crate::graphics::BACKEND_KEY));
+        let found = |backends: Option<wgpu::Backends>| {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            if let Some(backends) = backends {
+                descriptor.backends = backends;
+            }
+            let instance = wgpu::Instance::new(descriptor);
+            let surface = instance.create_surface(window.clone()).ok()?;
+            let options = wgpu::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() };
+            let adapter = pollster::block_on(instance.request_adapter(&options)).ok()?;
+            Some((instance, surface, adapter))
         };
-        let adapter =
-            pollster::block_on(instance.request_adapter(&options)).expect("no GPU adapter");
+        let chosen = crate::graphics::backends_for(choice);
+        let (found, fell_back) = match chosen.and_then(|backends| found(Some(backends))) {
+            Some(found) => (Some(found), None),
+            None => (found(None), chosen.and_then(|_| crate::graphics::BACKENDS.iter().find(|(id, _)| *id == choice).map(|(_, name)| *name))),
+        };
+        let (instance, surface, adapter) = found.expect("no GPU adapter");
+        crate::graphics::set_adapter(crate::graphics::Adapter::of(&adapter.get_info(), true, fell_back));
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("no GPU device");
@@ -711,7 +751,12 @@ impl ApplicationHandler<UiMessage> for App {
                     }
                 }
             }
-            event if is_input(event) => crate::screen_saver::local_input(),
+            event if is_input(event) => {
+                crate::screen_saver::local_input();
+                if crate::graphics::measuring() {
+                    self.input_since.get_or_insert_with(Instant::now);
+                }
+            }
             _ => {}
         }
         let Some(main) = &mut self.main else { return };
@@ -889,6 +934,7 @@ pub fn run(
         help_pointer: vec2(0.0, 0.0),
         main_pointer: None,
         help_moved: None,
+        input_since: None,
         start: Instant::now(),
         closing: false,
     };

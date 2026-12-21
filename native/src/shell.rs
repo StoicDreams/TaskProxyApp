@@ -4073,6 +4073,46 @@ mod tests {
         assert!(harness.ctx().theme.reduce_motion);
     }
 
+    /// Each Tools tab fits the panel in a short window: every scroll area in it ends above the panel's controls, so
+    /// all of what it holds can be scrolled to (2026-12-20: Variables' list ran under the controls, its scroll bar's end
+    /// past the panel, and the rest couldn't be reached).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_tools_tab_fits_a_short_panel() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        open_with(&app, &root, "[]").await;
+        // (A project with variables enough to scroll)
+        let names: Vec<String> = (0..30).map(|n| format!("name_{n}")).collect();
+        let id = taskproxy::shell_view::open_project(&app).unwrap().id;
+        let args = taskproxy::commands::Args::new(serde_json::json!({ "id": id, "patch": { "fields": { "variables": names } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", args).await.unwrap();
+        assert_eq!(taskproxy::shell_view::project_variables(&app).unwrap().1.len(), 30);
+        let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+        let drawn = shell.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().panel_ui(ui));
+        let (w, h) = (420.0, 360.0);
+        harness.set_size(vec2(w, h));
+        // (Its Project tab, whose list is the one that ran under)
+        shell.borrow_mut().open_screen("variables", None, None);
+        harness.steps(2);
+        if let Some(tab) = harness.query(Role::RadioButton, "Project").or_else(|| harness.query(Role::Tab, "Project")) {
+            harness.click_at(tab.rect.center()).steps(2);
+        }
+        for tool in ["variables", "terminals", "processes", "alerts", "ai-guide", "settings", "theme", "accessibility", "account", "plugins", "languages", "themes"] {
+            shell.borrow_mut().open_screen(tool, None, None);
+            harness.steps(3);
+            // (The panel's own controls take its last 36 points)
+            let bottom = h - 36.0 + 0.5;
+            let over: Vec<String> = harness
+                .tree()
+                .iter()
+                .filter(|n| n.role == Role::ScrollView && n.rect.height() > 0.0 && n.rect.max.y > bottom)
+                .map(|n| format!("a scroll area ending at {} (of {bottom})", n.rect.max.y))
+                .collect();
+            assert!(over.is_empty(), "{tool}: {over:?}");
+        }
+    }
+
     #[test]
     fn the_pages_alerts_are_listed_newest_first_and_closed_one_or_all_at_once() {
         let (app, _dir) = app();

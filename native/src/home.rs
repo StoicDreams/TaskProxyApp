@@ -2,7 +2,7 @@
 //! is: the current project in the heading (renamed by clicking its name), Start With One Job across the page for a
 //! project until it's put away, then a split (`split_collapsing`, as Terminals' Script | Terminal): the settings with
 //! more to them as tabs down the left (`TABS`) with the chosen one's beside them, and the quick settings (updates,
-//! plugins, performance, tray icon, screen saver) as cards in a grid, the app's links below them.
+//! plugins, performance, graphics, tray icon, screen saver) as cards in a grid, the app's links below them.
 
 use crate::settings::Settings;
 use fabric_ui::{Color, Direction, Rect, Role, Sense, TextureId, Ui, vec2};
@@ -652,12 +652,13 @@ impl Home {
         let card_w = (width - QUICK_GAP * (columns - 1) as f32) / columns as f32;
         let mut heights = vec![0.0_f32; columns];
         type Body = fn(&mut Home, &mut Ui);
-        let cards: [(&str, &str, Body); 7] = [
+        let cards: [(&str, &str, Body); 8] = [
             ("Application Updates", "download|fill", |home, ui| home.settings.updates_ui(ui)),
             ("Title Bar", "window-maximize|fill", |home, ui| home.settings.title_bar_ui(ui)),
             ("Plugins", "puzzle-piece|fill", |home, ui| home.plugins_ui(ui)),
             ("Websites in Pages", "globe|fill", |home, ui| home.settings.websites_ui(ui)),
             ("Performance", "gauge|fill", |home, ui| home.settings.performance_ui(ui)),
+            ("Graphics", "microchip|fill", |home, ui| home.settings.graphics_ui(ui)),
             ("Tray Icon", "inbox|fill", |home, ui| home.settings.tray_ui(ui)),
             ("Screen Saver", "moon|fill", |home, ui| home.settings.screen_saver_ui(ui)),
         ];
@@ -1707,8 +1708,8 @@ mod tests {
         harness.get(Role::Tab, "Team Notifications");
     }
 
-    /// Tools' Settings tool is the quick settings as cards in a grid (Application Updates, Title Bar, Plugins,
-    /// Performance, Tray Icon, Screen Saver), two columns where there's room; Title Bar keeps the bar's side.
+    /// Tools' Settings tool is the quick settings as cards in a grid (Application Updates, Title Bar, Plugins, Websites in Pages,
+    /// Performance, Graphics, Tray Icon, Screen Saver), two columns where there's room; Title Bar keeps the bar's side.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_settings_tool_holds_the_quick_settings_in_a_grid() {
         let dir = tempfile::tempdir().unwrap();
@@ -1717,7 +1718,7 @@ mod tests {
         let drawn = home.clone();
         let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().settings_tool_ui(ui));
         harness.set_size(vec2(760.0, 1400.0)).steps(2);
-        let heads: Vec<Rect> = ["Application Updates", "Title Bar", "Plugins", "Websites in Pages", "Performance", "Tray Icon", "Screen Saver"].iter().map(|h| harness.get(Role::Heading, h).rect).collect();
+        let heads: Vec<Rect> = ["Application Updates", "Title Bar", "Plugins", "Websites in Pages", "Performance", "Graphics", "Tray Icon", "Screen Saver"].iter().map(|h| harness.get(Role::Heading, h).rect).collect();
         let mut columns: Vec<i32> = heads.iter().map(|r| r.min.x.round() as i32).collect();
         columns.sort();
         columns.dedup();

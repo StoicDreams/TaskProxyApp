@@ -8,7 +8,7 @@ BeforeAll {
         $dir = New-TempFolder 'collect-'
         # What cargo-packager makes on each platform; each platform collects its own
         $packages = Join-Path $dir 'packages'
-        foreach ($path in 'appimage/task-proxy_2.3.4_x86_64.AppImage', 'deb/task-proxy_2.3.4_amd64.deb', 'nsis/task-proxy_2.3.4_x64-setup.exe',
+        foreach ($path in 'appimage/task-proxy_2.3.4_x86_64.AppImage', 'deb/task-proxy_2.3.4_amd64.deb', 'nsis/task-proxy_2.3.4_x64-setup.exe', 'wix/task-proxy_2.3.4_x64_en-US.msi',
             'app/Task Proxy.app/Contents/Info.plist', 'dmg/task-proxy_2.3.4_aarch64.dmg') {
             Write-File $packages $path $path
         }
@@ -27,7 +27,7 @@ Describe 'collect.ps1' {
         $expected = if ($IsLinux) {
             @{ 'appimage/Task Proxy_2.3.4_amd64.AppImage' = 'appimage/task-proxy_2.3.4_x86_64.AppImage'; 'deb/Task Proxy_2.3.4_amd64.deb' = 'deb/task-proxy_2.3.4_amd64.deb' }
         }
-        elseif ($IsWindows) { @{ 'nsis/Task Proxy_2.3.4_x64-setup.exe' = 'nsis/task-proxy_2.3.4_x64-setup.exe' } }
+        elseif ($IsWindows) { @{ 'nsis/Task Proxy_2.3.4_x64-setup.exe' = 'nsis/task-proxy_2.3.4_x64-setup.exe'; 'msi/Task Proxy_2.3.4_x64_en-US.msi' = 'wix/task-proxy_2.3.4_x64_en-US.msi' } }
         else { @{ 'dmg/Task Proxy_2.3.4_aarch64.dmg' = 'dmg/task-proxy_2.3.4_aarch64.dmg' } }
         foreach ($path in $expected.Keys) { Read-File $bundle $path | Should -BeExactly $expected[$path] }
         # The .app packed for the updater, on a Mac

@@ -795,7 +795,9 @@ mod tests {
         crate::repo_setup::TEST.init(&root).unwrap();
         crate::repo_setup::TEST.commit_all(&root, "Add the contact form").unwrap();
         std::fs::create_dir_all(root.join("logs")).unwrap();
-        std::fs::write(root.join("logs/app.log"), "2026-12-07 10:00:00 ERROR form=contact failed\n2026-12-07 10:01:00 ERROR form=order failed\n").unwrap();
+        // (Yesterday's, as only the last `ERROR_DAYS` days' errors show: a fixed date failed once it was that long ago)
+        let yesterday = (chrono::Utc::now() - chrono::Duration::days(1)).format("%Y-%m-%d");
+        std::fs::write(root.join("logs/app.log"), format!("{yesterday} 10:00:00 ERROR form=contact failed\n{yesterday} 10:01:00 ERROR form=order failed\n")).unwrap();
         std::fs::create_dir_all(root.join(".taskproxy/logs")).unwrap();
         std::fs::write(root.join(".taskproxy/logs/sources.json"), json!({ "sources": [{ "id": "app", "name": "App", "path": "logs/app.log", "index": true }] }).to_string()).unwrap();
         std::fs::write(root.join(".taskproxy/Navigation.json"), json!([{ "name": "Guides", "icon": "folder", "url": "", "children": [{ "name": "Contact Guide", "icon": "book", "url": "/guide", "children": null }] }]).to_string()).unwrap();

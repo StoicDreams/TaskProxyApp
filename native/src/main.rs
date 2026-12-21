@@ -75,6 +75,7 @@ mod triggers;
 mod remote_screens;
 mod repos;
 mod script;
+mod graphics;
 mod settings;
 mod shell;
 mod single;

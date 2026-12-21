@@ -40,6 +40,8 @@ const NAV: usize = 0;
 const FAVORITES: usize = 1;
 const TOOLS: usize = 2;
 const PAGE: usize = 3;
+/// The areas as Graphics names them, in order.
+const PART_NAMES: [&str; 4] = ["Navigation", "Favorites bar", "Terminals", "Page"];
 
 /// Whether area `at` draws again after a frame of area `from` (None: asked from elsewhere): only after a frame with
 /// input (`changed`), never its own. What one area's input changes shows in the others at once: a nav link's new page
@@ -120,6 +122,11 @@ pub fn run(
             return 1;
         }
     };
+    // What draws the window, for Graphics (the areas share one GPU, which takes no choice of API)
+    crate::graphics::load(&app);
+    if let Ok(gpu) = fabric_gtk::Gpu::shared() {
+        crate::graphics::set_adapter(crate::graphics::Adapter::of(&gpu.adapter.get_info(), false, None));
+    }
     favorites.widget().set_size_request(-1, FAVORITES_H as i32);
     favorites.widget().set_vexpand(false);
     nav.widget().set_size_request(NAV_W as i32, -1);
@@ -334,6 +341,12 @@ pub fn run(
         let (sync_views, sync_sites, this, page, shell) = (sync_views.clone(), sync_sites.clone(), area.downgrade(), native_page.downgrade(), shell.clone());
         area.on_output(move |_| {
             let changed = this.upgrade().is_some_and(|a| a.last_frame_had_input());
+            // (Each area's frame time, while Graphics measures frames: GTK lays out, draws and shows it in one)
+            if crate::graphics::measuring()
+                && let Some(area) = this.upgrade()
+            {
+                crate::graphics::record(PART_NAMES[at], crate::graphics::Sample { at: std::time::Instant::now(), total: area.last_frame_ms(), stages: None, wait: None });
+            }
             sync_views(Some(at), changed);
             // A page dragged from the nav: the nav holds the pointer (GTK's grab), and its moves alone are no input
             // that draws the other areas, so the page area is asked to draw where it would go after each of its frames

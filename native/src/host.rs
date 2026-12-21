@@ -145,7 +145,7 @@ impl Host for NativeHost {
             let bytes = self_update::download(&offer, &key).await?;
             let version = offer.version.clone();
             let restart =
-                taskproxy::app::spawn_blocking(move || self_update::install(&bytes, &version))
+                taskproxy::app::spawn_blocking(move || self_update::install(&bytes, &version, for_everyone()))
                     .await
                     .map_err(|err| err.to_string())??;
             Ok(if restart {
@@ -161,9 +161,20 @@ impl Host for NativeHost {
     }
 }
 
-/// The native app's downloads in update.json, beside the Tauri app's.
+/// The native app's downloads in update.json, beside the Tauri app's: on Windows, the MSI's for a copy installed for
+/// everyone.
 fn platform() -> String {
-    self_update::platform()
+    self_update::platform_for(&self_update::platform(), for_everyone())
+}
+
+/// Whether this copy was installed for everyone, in one of the computer's Program Files folders (the MSI's).
+fn for_everyone() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let os = taskproxy::os::process();
+    let folders: Vec<String> = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"].iter().filter_map(|name| os.var(name)).collect();
+    std::env::current_exe().is_ok_and(|exe| self_update::installed_for_everyone(&exe, &folders))
 }
 
 /// A program started for the desktop, waited for once it ends.

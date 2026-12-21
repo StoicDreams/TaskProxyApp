@@ -33,6 +33,23 @@ pub fn platform() -> String {
     format!("{}-{}", os, std::env::consts::ARCH)
 }
 
+/// Where this copy's updates come from in `update.json`: a Windows copy installed for everyone (by the MSI, in Program
+/// Files) updates with the MSI (`windows-x86_64-msi`), as the per-user installer (`windows-x86_64`) would install a
+/// second copy beside it, in the user's folder, while the shortcuts went on starting this one (2026-12-20: each start
+/// ran the old version, which updated, until the next start).
+pub fn platform_for(platform: &str, for_everyone: bool) -> String {
+    if for_everyone && platform.starts_with("windows-") { format!("{platform}-msi") } else { platform.to_string() }
+}
+
+/// Whether the program at `exe` was installed for everyone: it's in one of the computer's Program Files folders.
+pub fn installed_for_everyone(exe: &Path, program_files: &[String]) -> bool {
+    let exe = exe.to_string_lossy().replace('/', "\\").to_lowercase();
+    program_files.iter().filter(|dir| !dir.trim().is_empty()).any(|dir| {
+        let dir = dir.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        exe.starts_with(&format!("{dir}\\"))
+    })
+}
+
 /// A version's three numbers, or None when it isn't one.
 fn numbers(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version
@@ -211,9 +228,16 @@ pub fn replace_appimage(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// starts the app again once it's installed, as the app says it will.
 pub(crate) const WINDOWS_INSTALLER_ARGS: [&str; 2] = ["/P", "/R"];
 
+/// What runs an MSI update (`msi`, the downloaded file) and starts the app again (`exe`) once it's installed: msiexec
+/// shows its progress without asking anything but Windows' own permission, as installing for everyone needs.
+pub(crate) fn msi_update_command(msi: &Path, exe: &Path) -> Vec<String> {
+    let line = format!("start \"\" /wait msiexec /i \"{}\" /passive /norestart & start \"\" \"{}\"", msi.display(), exe.display());
+    vec![String::from("/c"), line]
+}
+
 /// Installs a verified download for this computer. Returns whether the app should restart into it; on Windows the
-/// installer is started instead, and it replaces the app once this copy ends.
-pub fn install(bytes: &[u8], version: &str) -> Result<bool, String> {
+/// installer is started instead, and it replaces the app once this copy ends (the MSI's, `for_everyone`, in msiexec).
+pub fn install(bytes: &[u8], version: &str, for_everyone: bool) -> Result<bool, String> {
     if cfg!(target_os = "linux") {
         let Some(appimage) = std::env::var_os("APPIMAGE") else {
             return Err(String::from(
@@ -222,6 +246,15 @@ pub fn install(bytes: &[u8], version: &str) -> Result<bool, String> {
         };
         replace_appimage(Path::new(&appimage), bytes)?;
         Ok(true)
+    } else if cfg!(windows) && for_everyone {
+        let msi = std::env::temp_dir().join(format!("Task Proxy {version}.msi"));
+        fs::write(&msi, bytes).map_err(|err| format!("The installer couldn't be written: {err}"))?;
+        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        std::process::Command::new("cmd")
+            .args(msi_update_command(&msi, &exe))
+            .spawn()
+            .map_err(|err| format!("The installer couldn't start: {err}"))?;
+        Ok(false)
     } else if cfg!(windows) {
         let installer = std::env::temp_dir().join(format!("Task Proxy {version} setup.exe"));
         fs::write(&installer, bytes)
@@ -304,6 +337,22 @@ fn swap_bundle(bundle: &Path, new: &Path) -> Result<(), String> {
 mod tests {
     /// An update on Windows restarts the app, as "Update installed and app restarting" says: NSIS starts it again
     /// only when asked with `/R`.
+    #[test]
+    fn a_copy_installed_for_everyone_updates_with_the_msi() {
+        let program_files = [String::from("C:\\Program Files"), String::new(), String::from("C:\\Program Files (x86)\\")];
+        assert!(super::installed_for_everyone(Path::new("C:\\Program Files\\Task Proxy\\taskproxy-native.exe"), &program_files));
+        assert!(super::installed_for_everyone(Path::new("c:/program files (x86)/Task Proxy/Task Proxy.exe"), &program_files));
+        assert!(!super::installed_for_everyone(Path::new("C:\\Users\\me\\AppData\\Local\\Task Proxy\\taskproxy-native.exe"), &program_files));
+        assert!(!super::installed_for_everyone(Path::new("C:\\Program Files Extra\\Task Proxy\\x.exe"), &program_files), "only inside the folder");
+        assert_eq!(super::platform_for("windows-x86_64", true), "windows-x86_64-msi");
+        assert_eq!(super::platform_for("windows-x86_64", false), "windows-x86_64");
+        assert_eq!(super::platform_for("linux-x86_64", true), "linux-x86_64");
+        let command = super::msi_update_command(Path::new("C:\\Temp\\Task Proxy 2.3.4.msi"), Path::new("C:\\Program Files\\Task Proxy\\taskproxy-native.exe"));
+        assert_eq!(command[0], "/c");
+        assert!(command[1].contains("msiexec /i \"C:\\Temp\\Task Proxy 2.3.4.msi\" /passive"), "{}", command[1]);
+        assert!(command[1].ends_with("start \"\" \"C:\\Program Files\\Task Proxy\\taskproxy-native.exe\""), "started again once installed: {}", command[1]);
+    }
+
     #[test]
     fn the_windows_installer_restarts_the_app_without_asking() {
         assert_eq!(super::WINDOWS_INSTALLER_ARGS, ["/P", "/R"]);

@@ -7,9 +7,10 @@ Tauri app's were, and signs the files the app updates from.
 The CDN's app catalog lists the app's downloads from where the release workflow uploads them, as it listed the Tauri
 app's, so the bundles keep its folders and names:
 - Linux: appimage/Task Proxy_<version>_amd64.AppImage and deb/Task Proxy_<version>_amd64.deb;
-- Windows: nsis/Task Proxy_<version>_x64-setup.exe;
+- Windows: nsis/Task Proxy_<version>_x64-setup.exe (installs for the person) and msi/Task Proxy_<version>_x64_en-US.msi (installs
+  for everyone, in Program Files);
 - macOS: macos/Task Proxy.app.tar.gz (the .app, packed for the updater) and dmg/Task Proxy_<version>_aarch64.dmg.
-The updater's files (the AppImage, the installer and the .app.tar.gz) are then signed with tools/sign-update, which
+The updater's files (the AppImage, both Windows installers and the .app.tar.gz) are then signed with tools/sign-update, which
 needs UPDATE_SIGNING_KEY and UPDATE_SIGNING_KEY_PASSWORD, and writes a .sig beside each.
 
 .PARAMETER Version
@@ -63,6 +64,8 @@ if ($IsLinux) {
 }
 elseif ($IsWindows) {
     $updates += Copy-Bundle (Find-Bundle '*.exe') 'nsis' "${product}_${Version}_x64-setup.exe"
+    # (A copy installed for everyone updates with the MSI: the per-user installer would put a second copy beside it)
+    $updates += Copy-Bundle (Find-Bundle '*.msi') 'msi' "${product}_${Version}_x64_en-US.msi"
 }
 elseif ($IsMacOS) {
     $app = Find-Bundle '*.app' -Directory

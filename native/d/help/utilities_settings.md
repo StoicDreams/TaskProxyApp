@@ -76,6 +76,13 @@ subtitle: ""
 - **Website height**: The **Websites in Pages** card, in Tools' **Settings** tool, sets how tall a website in a page is when its block doesn't give a height. It's 900 px until you choose, and applies to every project on this computer. **Reset** goes back to 900 px.
 - **Which websites it changes**: A block that gives its own height keeps it, and so does a website you've sized by dragging the edge under it. Double-click that edge to go back to the block's height, or this one.
 
+<!-- tab: Graphics -->
+
+- **What it shows**: The **Graphics** card, in Tools' **Settings** tool, names what draws Task Proxy's window: the graphics adapter, its kind, and the graphics API it uses. When no graphics card can be used, as on many servers and virtual machines, it says the processor draws every frame.
+- **Measure frames**: Off until you turn it on. While it's on, the card shows how many frames a second the window draws and how long each takes, on average and at its slowest, over its last 120 frames. On Windows and macOS it splits each frame into **Laying out**, **Waiting for the screen**, **Drawing** and **Showing**, and says how long a key or click waited for its frame. On Linux it shows each part of the window: the navigation, the favorites bar, Terminals and the page. Turning it off forgets what was measured.
+- **Graphics API**: On Windows, choose **Automatic**, **DirectX 12**, **Vulkan** or **OpenGL**; on Linux, when the window isn't drawn by GTK, **Vulkan** or **OpenGL**. It's used from the next start. When the chosen one can't be used on the computer, Automatic is used, and the card says so.
+- **Wait for the screen to refresh**: On unless you turn it off. Off, each frame shows as soon as it's drawn, which can help over Remote Desktop. It changes at once.
+
 <!-- tab: Tray Icon -->
 
 - **Tray Icon**: Turn on **Show Task Proxy in the system tray** in the **Tray Icon** card, in Tools' **Settings** tool. Its menu runs the open project's favorite scripts by name, **Show Task Proxy** brings its window back, and **Quit Task Proxy** closes it.

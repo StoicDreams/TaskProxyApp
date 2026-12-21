@@ -1,6 +1,6 @@
-//! Two parts of the native Settings (`home.rs`), as the web Settings has them: Performance (`app-script-performance`,
+//! Parts of the native Settings (`home.rs`), as the web Settings has them: Performance (`app-script-performance`,
 //! the priority and CPU threads scripts started from now on may use) and the Application Updates card (check, install,
-//! and checking every 6 hours, `app-update-auto-check`).
+//! and checking every 6 hours, `app-update-auto-check`), and the native app's own Graphics card (`graphics.rs`).
 
 use fabric_ui::{Ui, Variant};
 use serde_json::{Value, json};
@@ -448,6 +448,64 @@ impl Settings {
         }
         ui.wrapped_label(shell_note(SHELLS[at].0));
         self.not_kept_ui(ui, "performance", &[PERFORMANCE, SCRIPT_SHELL]);
+    }
+
+    /// Graphics (a quick setting's card, under its heading): what draws the window, the graphics API asked for and
+    /// waiting for the screen's refresh where the window takes them, and, once turned on, how long frames take.
+    pub(crate) fn graphics_ui(&mut self, ui: &mut Ui) {
+        use crate::graphics;
+        ui.wrapped_label("What draws Task Proxy's window, and how long its frames take, to find out why it's slow on a computer.");
+        let Some(adapter) = graphics::adapter() else {
+            ui.weak("The window hasn't said what draws it yet.");
+            return;
+        };
+        ui.wrapped_label(&adapter.line());
+        if adapter.software {
+            crate::widgets::alert(ui, "This computer has no graphics card Task Proxy can use, so the processor draws every frame.", "warning", false);
+        }
+        if adapter.choosable {
+            if graphics::BACKENDS.len() > 1 {
+                crate::layout::section(ui, "Graphics API", None, |_| {});
+                let choice = graphics::backend_choice(&self.kept(graphics::BACKEND_KEY));
+                let mut at = graphics::BACKENDS.iter().position(|(id, _)| *id == choice).unwrap_or(0);
+                let labels: Vec<&str> = graphics::BACKENDS.iter().map(|(_, l)| *l).collect();
+                if ui.segmented(&mut at, &labels).changed() {
+                    self.save(graphics::BACKEND_KEY, json!(graphics::BACKENDS[at].0));
+                }
+                ui.wrapped_label("Used from the next time Task Proxy starts.");
+                if let Some(name) = adapter.fell_back {
+                    crate::widgets::alert(ui, &format!("{name} couldn't be used on this computer, so Automatic is used."), "warning", false);
+                }
+            }
+            let mut wait = self.kept(graphics::WAIT_KEY).as_bool().unwrap_or(true);
+            if ui.checkbox(&mut wait, "Wait for the screen to refresh").changed() {
+                graphics::set_waits(wait);
+                self.save(graphics::WAIT_KEY, Value::Bool(wait));
+            }
+            ui.wrapped_label("Turning it off shows each frame as soon as it's drawn, which can help over Remote Desktop.");
+        }
+        let mut on = self.kept(graphics::MEASURE_KEY).as_bool().unwrap_or(false);
+        if ui.checkbox(&mut on, "Measure frames").changed() {
+            graphics::set_measuring(on);
+            self.save(graphics::MEASURE_KEY, Value::Bool(on));
+        }
+        if on {
+            let summary = graphics::summary();
+            if summary.is_empty() {
+                ui.weak("No frames measured yet: move the pointer or type to draw some.");
+            }
+            for part in summary {
+                ui.add_space(4.0);
+                for line in part.lines() {
+                    ui.wrapped_label(&line);
+                }
+            }
+            // (The figures kept up to date while they show)
+            ui.ctx().request_repaint_after(1.0);
+        } else {
+            ui.wrapped_label("Measuring is off, so frames aren't timed.");
+        }
+        self.not_kept_ui(ui, "graphics", &[graphics::BACKEND_KEY, graphics::WAIT_KEY, graphics::MEASURE_KEY]);
     }
 
     /// Websites in Pages (a quick setting's card, under its heading): how tall one is when its block doesn't say.
@@ -1028,6 +1086,37 @@ mod tests {
             priority_note("lowest", true),
             "Scripts only use CPU time nothing else wants. A busy computer can slow them a lot."
         );
+    }
+
+    /// Graphics names what draws the window, warns when the processor draws it, and times frames only once Measure
+    /// Frames is turned on, showing each stage's figures until it's turned off again.
+    #[test]
+    fn graphics_measures_frames_only_once_turned_on() {
+        use crate::graphics;
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let info = wgpu::AdapterInfo { name: "Test Renderer".into(), ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan) };
+        graphics::set_adapter(graphics::Adapter::of(&info, true, None));
+        let settings = Rc::new(RefCell::new(Settings::new(app, Arc::new(|| {}))));
+        let drawn = settings.clone();
+        let mut harness = Harness::new(move |ui| drawn.borrow_mut().graphics_ui(ui));
+        harness.set_size(fabric_ui::vec2(600.0, 800.0)).step();
+        let shows = |harness: &Harness<'_>, text: &str| harness.tree().iter().any(|n| n.label.contains(text));
+        assert!(shows(&harness, "Drawn with Test Renderer"));
+        assert!(shows(&harness, "the processor draws every frame"));
+        assert!(!graphics::measuring(), "off unless turned on");
+        let stages = graphics::Stages { layout: 1.0, acquire: 2.0, draw: 3.0, show: 4.0 };
+        let frame = graphics::Sample { at: std::time::Instant::now(), total: 10.0, stages: Some(stages), wait: None };
+        graphics::record("Window", frame);
+        harness.click(Role::CheckBox, "Measure frames").step();
+        assert!(graphics::measuring());
+        assert!(!shows(&harness, "Waiting for the screen"), "nothing was measured while it was off");
+        graphics::record("Window", frame);
+        harness.step();
+        assert!(shows(&harness, "Waiting for the screen: 2.0 ms average"));
+        harness.click(Role::CheckBox, "Measure frames").step();
+        assert!(!graphics::measuring());
+        assert!(graphics::summary().is_empty(), "what was measured is let go");
     }
 
     /// The CPU threads slider only ever shows whole threads, while it's dragged as well as once let go.

@@ -1033,7 +1033,11 @@ impl Variables {
         let wraps = room - key_w - 4.0 - actions_w - 4.0 < VALUE_MIN;
         let row_h = if wraps { line_h * 2.0 + 2.0 } else { line_h };
         let marked = self.marked_names();
-        let list_h = (rows.len() as f32 * (row_h + theme.item_spacing.y) + 4.0).min((ui.available_height() * 0.45).max((row_h + theme.item_spacing.y) * 3.0));
+        // As tall as its rows, up to about half the room (three rows at least), and never past the room there is: the
+        // three rows' height ran under the panel's controls in a short window, so what was below couldn't be reached
+        // (2026-12-20)
+        let room = ui.available_height().max(0.0);
+        let list_h = (rows.len() as f32 * (row_h + theme.item_spacing.y) + 4.0).min((room * 0.45).max((row_h + theme.item_spacing.y) * 3.0)).min(room);
         ui.scroll_area(("variables", scope as u8), list_h, |ui| {
             for (key, value) in rows {
                 let width = ui.available_width();
