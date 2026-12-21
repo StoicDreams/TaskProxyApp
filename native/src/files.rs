@@ -205,6 +205,17 @@ enum Incoming {
         path: String,
         value: Result<Value, String>,
     },
+    /// Files open here changed on disk.
+    OpenChanged {
+        root: String,
+        files: Vec<String>,
+    },
+    /// An open file read again, for what changed it outside Files: `had` is the hash its tab had when it was asked for.
+    ReadAgain {
+        path: String,
+        had: String,
+        value: Result<Value, String>,
+    },
     Saved {
         path: String,
         text: String,
@@ -492,6 +503,10 @@ pub struct Files {
     view_holder: HashMap<String, Vec<u8>>,
     /// The window's focus count last seen (`FOCUSED`; MAX before the first look).
     focus_seen: u64,
+    /// The open files as the services were last told, which say when one changes.
+    watched: Vec<String>,
+    /// The file last looked at again as it came into view (None: Files itself wasn't in view).
+    in_view: Option<String>,
     pub hide_ignored: bool,
     /// The name filter ("Find files by name"), when it was last changed, and the files it found (None: the tree).
     pub filter: String,
@@ -582,6 +597,19 @@ pub struct Files {
     /// The script shown's parameters, for its path and its text's revision: read again only when either changes
     /// (they were read from the whole text, copied, every frame).
     script_params: Option<(String, u64, Vec<crate::script::Param>)>,
+}
+
+/// The one change that makes `from` into `to`: the lines between those both start and both end with, so carets and
+/// scrolling outside it stay where they are.
+fn change_between(from: &str, to: &str) -> fabric_ui::widgets::code_editor::Change {
+    use fabric_ui::widgets::code_editor::{Change, Pos};
+    let (old, new): (Vec<&str>, Vec<&str>) = (from.split('\n').collect(), to.split('\n').collect());
+    // (The last line of each is always in the change, so there is a line for it to end on)
+    let most = old.len().min(new.len()) - 1;
+    let start = old.iter().zip(&new).take(most).take_while(|(a, b)| a == b).count();
+    let end = old.iter().rev().zip(new.iter().rev()).take(most - start).take_while(|(a, b)| a == b).count();
+    let last = old.len() - 1 - end;
+    Change::new(Pos::new(start, 0), Pos::new(last, old[last].len()), new[start..new.len() - end].join("\n"))
 }
 
 fn parent_of(path: &str) -> String {
@@ -752,6 +780,7 @@ async fn highlight_job(app: AppCtx, answers: Answers, job: Highlight) {
 impl Drop for Files {
     fn drop(&mut self) {
         taskproxy::events::unlisten(&self.app, self.listener);
+        taskproxy::shell_view::watch_open_files(&self.app, self.listener, Vec::new());
     }
 }
 
@@ -805,6 +834,14 @@ impl Files {
                     wake();
                     return;
                 }
+                if event == "open-files-changed" {
+                    let files = payload["files"].as_array().into_iter().flatten().filter_map(|file| file.as_str().map(String::from)).collect();
+                    if let Ok(mut inbox) = inbox.lock() {
+                        inbox.push(Incoming::OpenChanged { root: payload["root"].as_str().unwrap_or_default().to_string(), files });
+                    }
+                    wake();
+                    return;
+                }
                 if event != "lsp-diagnostics" {
                     return;
                 }
@@ -844,6 +881,8 @@ impl Files {
             views: HashMap::new(),
             view_holder: HashMap::new(),
             focus_seen: u64::MAX,
+            in_view: None,
+            watched: Vec::new(),
             hide_ignored: false,
             filter: String::new(),
             filter_changed: None,
@@ -1409,6 +1448,15 @@ impl Files {
                     self.apply_edits(&path, &edits);
                 }
             }
+            Incoming::OpenChanged { root, files } => {
+                let open = taskproxy::shell_view::open_project_path(&self.app).map(|path| path.replace('\\', "/"));
+                if open.as_deref() == Some(root.as_str()) {
+                    for path in &files {
+                        self.read_again(path);
+                    }
+                }
+            }
+            Incoming::ReadAgain { path, had, value } => self.read_again_came(path, &had, value),
             Incoming::Saved { path, text, hash } => {
                 self.highlight.send(Highlight::LspSaved { path: path.clone() });
                 self.drafts.remove(&path);
@@ -2266,6 +2314,8 @@ impl Files {
         for item in incoming {
             self.receive(item);
         }
+        self.look_when_in_view();
+        self.watch_open();
         self.sync();
         self.coverage_tick();
         self.complete_when_due();
@@ -2460,13 +2510,102 @@ impl Files {
         }
     }
 
-    /// Lists the open folders again and reads git's marks, for changes made outside Task Proxy.
+    /// Reads the open file at `path` again, for what may have changed it since. A file on its way, being saved, or
+    /// played rather than shown is left alone.
+    fn read_again(&self, path: &str) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.path == path) else { return };
+        let shown = tab.editor.is_some() || tab.image.is_some() || tab.not_text.is_some();
+        if !shown || tab.saving || sound::plays_natively(path) || preview::media_kind(path).is_some() {
+            return;
+        }
+        let (path, had) = (path.to_string(), tab.hash.clone());
+        self.call("explorer_read", json!({ "path": path }), move |value| Incoming::ReadAgain { path, had, value });
+    }
+
+    /// An open file as it is on disk now. One with no changes of the user's shows it, keeping its place; one with changes
+    /// keeps them and says the file changed. A file that can't be read (deleted, say) keeps what it shows.
+    fn read_again_came(&mut self, path: String, had: &str, value: Result<Value, String>) {
+        let Ok(value) = value else { return };
+        let hash = value["hash"].as_str().unwrap_or_default().to_string();
+        let Some(tab) = self.tab_mut(&path) else { return };
+        // (Saved or read since it was asked for: this answer is older than what the tab has)
+        if tab.saving || tab.hash != had {
+            return;
+        }
+        if hash == tab.hash {
+            // (Changed, and put back since)
+            tab.conflict = false;
+            return;
+        }
+        let now = value["text"].as_str().map(|text| text.replace("\r\n", "\n"));
+        if let Some(editor) = tab.editor.as_mut() {
+            let text = editor.text();
+            let same = now.as_deref() == Some(text.as_str());
+            if text != tab.saved && !same {
+                tab.conflict = true;
+                return;
+            }
+            if let Some(now) = now
+                && (same || (!editor.read_only && now.len() < READ_ONLY_AT))
+            {
+                if !same {
+                    editor.apply_edit(vec![change_between(&text, &now)], Vec::new(), 0.0);
+                }
+                tab.saved = now;
+                tab.hash = hash;
+                tab.eol = value["eol"].as_str().unwrap_or("lf").to_string();
+                (tab.dirty, tab.conflict) = (false, false);
+                self.drafts.remove(&path);
+                self.coverage.asked.remove(&path);
+                self.unsynced = Some(Instant::now());
+                return;
+            }
+        }
+        // An image, a file that wasn't text or isn't any more, or one too large to edit: opened afresh
+        tab.editor = None;
+        tab.not_text = None;
+        tab.conflict = false;
+        if let Some(preview::Preview::Shown { texture, .. }) = tab.image.take() {
+            self.unused_textures.push(texture);
+        }
+        self.receive(Incoming::Read { path, value: Ok(value) });
+    }
+
+    /// Tells the services which files are open, when that changed.
+    fn watch_open(&mut self) {
+        if !self.tabs.iter().map(|tab| &tab.path).eq(self.watched.iter()) {
+            self.watched = self.tabs.iter().map(|tab| tab.path.clone()).collect();
+            taskproxy::shell_view::watch_open_files(&self.app, self.listener, self.watched.clone());
+        }
+    }
+
+    /// Looks at the file shown again as it comes into view: its tab chosen, or Files shown again after another page.
+    fn look_when_in_view(&mut self) {
+        let shown = self.shown_file();
+        if self.in_view != shown {
+            if let Some(path) = &shown {
+                self.read_again(path);
+            }
+            self.in_view = shown;
+        }
+    }
+
+    /// Another page is in view instead of Files.
+    pub fn out_of_view(&mut self) {
+        self.in_view = None;
+    }
+
+    /// Lists the open folders again, reads git's marks and looks at the open files again, for changes made outside
+    /// Task Proxy (2026-12-21: open files were left out, so one changed elsewhere went on showing its old text).
     fn refresh(&mut self) {
         self.list("");
         for dir in self.expanded.clone() {
             self.list(&dir);
         }
         self.read_marks();
+        for tab in &self.tabs {
+            self.read_again(&tab.path);
+        }
     }
 
     /// Refreshes once the window has come back into focus since this screen last looked (`window_focused`).
@@ -2702,9 +2841,9 @@ impl Files {
         let mut wrap = self.wrap();
         let mut minimap = self.minimap();
         let mut covered = self.coverage_on();
-        // The file's path, Word Wrap, Minimap, Show Coverage and Revert at the left edge, Save at the right
+        // The file's path, Word Wrap, Minimap, Show Coverage, Revert and Refresh File at the left edge, Save at the right
         let save = if dirty { "Save" } else { "Saved" };
-        let ((wrapped, mapped, coverage, revert), saved) = crate::widgets::action_row(
+        let ((wrapped, mapped, coverage, revert, again), saved) = crate::widgets::action_row(
             ui,
             |ui| {
                 crate::widgets::row_label(ui, &path);
@@ -2716,7 +2855,8 @@ impl Files {
                 // (What the colours mean: red was read as tests failing, and no colour as untested)
                 ui.tooltip(&shown, &coverage::legend_text());
                 let coverage = shown.changed();
-                (wrapped, mapped, coverage, ui.add_enabled(dirty, |ui| crate::widgets::button(ui, "Revert", "secondary")).clicked())
+                let revert = ui.add_enabled(dirty, |ui| crate::widgets::button(ui, "Revert", "secondary")).clicked();
+                (wrapped, mapped, coverage, revert, crate::widgets::button(ui, "Refresh File", "secondary").clicked())
             },
             &[crate::widgets::Action::new(save, "primary").enabled(dirty)],
         );
@@ -2731,6 +2871,9 @@ impl Files {
         }
         if revert {
             self.revert(at);
+        }
+        if again {
+            self.read_again(&path);
         }
         if saved[0].clicked() {
             self.save(at, false);
@@ -3633,6 +3776,112 @@ mod tests {
         window_focused();
         harness.step();
         until(&files, &mut harness, |files| files.folders[""].iter().any(|e| e.name == "NOTES.md")).await;
+    }
+
+    #[test]
+    fn a_change_between_two_texts_covers_only_the_lines_that_differ() {
+        for (from, to, first, last) in [
+            ("a\nb\nc\nd", "a\nB\nc\nd", 1, 1),
+            ("a\nb\nc", "a\nc", 1, 2),
+            ("a\nc", "a\nb\nc", 1, 1),
+            ("a\na\na", "a\na", 1, 2),
+            ("", "a\nb\n", 0, 0),
+            ("a\nb\n", "", 0, 2),
+            ("one", "two", 0, 0),
+        ] {
+            let change = change_between(from, to);
+            let mut editor = CodeEditor::new(from);
+            assert_eq!((change.from.line, change.to.line), (first, last), "{from:?} to {to:?}");
+            editor.apply_edit(vec![change], Vec::new(), 0.0);
+            assert_eq!(editor.text(), to);
+        }
+    }
+
+    /// Files changed outside Task Proxy show as they are now once the window comes back: the place kept, a file with
+    /// changes of the user's left as it is with the warning, and one deleted left showing what it had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_files_changed_elsewhere_are_shown_again_when_the_window_comes_back() {
+        use fabric_ui::widgets::code_editor::Pos;
+        let (app, dir) = project().await;
+        let at = |name: &str| dir.path().join("repo").join(name);
+        for name in ["clean.txt", "mine.txt", "gone.txt"] {
+            std::fs::write(at(name), "one\ntwo\nthree\n").unwrap();
+        }
+        let (files, mut harness) = screen(&app);
+        for name in ["mine.txt", "gone.txt", "clean.txt"] {
+            files.borrow_mut().open(name);
+        }
+        until(&files, &mut harness, |files| files.tabs.len() == 3 && files.tabs.iter().all(|tab| tab.editor.is_some())).await;
+        let text = |name: &str| {
+            let files = files.borrow();
+            files.tabs.iter().find(|tab| tab.path == name).unwrap().editor.as_ref().unwrap().text()
+        };
+        {
+            let mut files = files.borrow_mut();
+            let caret = Caret { anchor: Pos::new(2, 3), head: Pos::new(2, 3), goal: None, up: false };
+            files.tab_mut("clean.txt").unwrap().editor.as_mut().unwrap().set_selections(vec![caret], None, false);
+            let mine = files.tab_mut("mine.txt").unwrap();
+            mine.editor.as_mut().unwrap().set_text("mine\n");
+            mine.dirty = true;
+        }
+        std::fs::write(at("clean.txt"), "zero\r\none\r\n2\r\nthree\r\n").unwrap();
+        std::fs::write(at("mine.txt"), "theirs\n").unwrap();
+        std::fs::remove_file(at("gone.txt")).unwrap();
+        window_focused();
+        until(&files, &mut harness, |files| {
+            files.tabs.iter().any(|tab| tab.path == "mine.txt" && tab.conflict) && files.tabs.iter().any(|tab| tab.path == "clean.txt" && tab.eol == "crlf")
+        })
+        .await;
+        assert_eq!(text("clean.txt"), "zero\none\n2\nthree\n");
+        assert_eq!(text("mine.txt"), "mine\n");
+        assert_eq!(text("gone.txt"), "one\ntwo\nthree\n");
+        {
+            let files = files.borrow();
+            let clean = files.tabs.iter().find(|tab| tab.path == "clean.txt").unwrap();
+            assert!(!clean.dirty && !clean.conflict);
+            assert_eq!(clean.editor.as_ref().unwrap().primary_selection().head, Pos::new(3, 3), "the caret stays on its text");
+        }
+        // Put back as it was: nothing to warn of any more
+        std::fs::write(at("mine.txt"), "one\ntwo\nthree\n").unwrap();
+        window_focused();
+        until(&files, &mut harness, |files| !files.tabs.iter().any(|tab| tab.conflict)).await;
+        assert_eq!(text("mine.txt"), "mine\n");
+    }
+
+    /// What changed inside Task Proxy, as a pull in the Git Controller does, never takes focus from the window: a file is
+    /// looked at again as its tab is chosen, and as Files comes back into view.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_changed_elsewhere_is_shown_as_it_is_now_when_it_comes_into_view() {
+        let (app, dir) = project().await;
+        let at = |name: &str| dir.path().join("repo").join(name);
+        std::fs::write(at("a.txt"), "a\n").unwrap();
+        std::fs::write(at("b.txt"), "b\n").unwrap();
+        let (files, mut harness) = screen(&app);
+        files.borrow_mut().open("a.txt");
+        files.borrow_mut().open("b.txt");
+        until(&files, &mut harness, |files| files.tabs.len() == 2 && files.tabs.iter().all(|tab| tab.editor.is_some())).await;
+        let shows = |files: &Files, path: &str, text: &str| files.tabs.iter().any(|tab| tab.path == path && tab.editor.as_ref().is_some_and(|editor| editor.text() == text));
+        std::fs::write(at("a.txt"), "a now\n").unwrap();
+        files.borrow_mut().open("a.txt");
+        until(&files, &mut harness, |files| shows(files, "a.txt", "a now\n")).await;
+        std::fs::write(at("a.txt"), "a again\n").unwrap();
+        files.borrow_mut().out_of_view();
+        until(&files, &mut harness, |files| shows(files, "a.txt", "a again\n")).await;
+        // Its own Refresh File
+        std::fs::write(at("a.txt"), "a asked for\n").unwrap();
+        harness.click(Role::Button, "Refresh File").step();
+        until(&files, &mut harness, |files| shows(files, "a.txt", "a asked for\n")).await;
+        // And with nothing done here at all: the services say which open files changed, in this project only
+        std::fs::write(at("a.txt"), "a by itself\n").unwrap();
+        assert_eq!(files.borrow().watched, ["a.txt", "b.txt"]);
+        let root = taskproxy::shell_view::open_project_path(&app).unwrap().replace('\\', "/");
+        let say = |root: &str| taskproxy::shell_view::testing::send_event(&app, "open-files-changed", json!({ "root": root, "files": ["a.txt"] }));
+        say("/another");
+        harness.step();
+        crate::ui::settled(&mut harness).await;
+        assert!(shows(&files.borrow(), "a.txt", "a asked for\n"));
+        say(&root);
+        until(&files, &mut harness, |files| shows(files, "a.txt", "a by itself\n")).await;
     }
 
     /// While the name filter waits for typing to pause, each frame asks for one when it's due (a task a frame

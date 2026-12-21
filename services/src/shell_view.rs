@@ -446,6 +446,12 @@ pub fn project_file_stamp(app: &AppCtx, path: &str) -> Result<(u64, Option<std::
     crate::services::explorer::stamp(&root, path)
 }
 
+/// Says which of the project's files the Files screen with event listener `screen` has open, so it's told
+/// (`open-files-changed`) when one changes. None: the screen has gone.
+pub fn watch_open_files(app: &AppCtx, screen: u64, files: Vec<String>) {
+    crate::services::project_watch::set_open_files(app, screen, files);
+}
+
 /// A file of the open project whole, as bytes, when it's no larger than `most`: for a native screen's preview of an
 /// image. Checked as Files' commands are: a path inside the project, never through a link out of it.
 pub fn project_file_bytes(app: &AppCtx, path: &str, most: u64) -> Result<Vec<u8>, String> {

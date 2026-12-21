@@ -22,6 +22,8 @@ pub(crate) const BROWSER_EVENTS: &[&str] = &[
     "ai-settings-changed",
     crate::remote::service::CHANGED,
     crate::services::project_watch::CHANGED,
+    // (Paths in the project, which View can list)
+    crate::services::project_watch::OPEN_CHANGED,
     // (Which items changed, by id: no text)
     crate::services::tasks::CHANGED,
     // (The project and what ran, or why it couldn't: no values)

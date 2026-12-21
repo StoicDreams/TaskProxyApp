@@ -2,15 +2,47 @@
 //! or Claude, and says which files changed (`project-files-changed`), so the page shown, the navigation and the
 //! variables are read again without leaving the page. The folder is small, so it is looked at once a second rather
 //! than through the system's file events, which differ on each platform.
+//!
+//! The files open in Files are looked at with it, wherever in the project they are, so one changed elsewhere shows as it
+//! is now without the window losing focus (`open-files-changed`).
 
 use crate::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::SystemTime;
 
 /// How often the folder is looked at.
 const EVERY: Duration = Duration::from_secs(1);
 /// The event saying which files changed.
 pub(crate) const CHANGED: &str = "project-files-changed";
+
+/// The event saying which of the files open in Files changed.
+pub(crate) const OPEN_CHANGED: &str = "open-files-changed";
+
+/// The files each Files screen has open, by the screen's event listener.
+#[derive(Default)]
+pub(crate) struct OpenFiles(Mutex<HashMap<u64, Vec<String>>>);
+
+/// Says which files the Files screen with event listener `screen` has open (none: it has gone).
+pub(crate) fn set_open_files(app: &AppCtx, screen: u64, files: Vec<String>) {
+    if let Ok(mut open) = app.state::<OpenFiles>().0.lock() {
+        if files.is_empty() {
+            open.remove(&screen);
+        } else {
+            open.insert(screen, files);
+        }
+    }
+}
+
+/// The size and time of each file open in Files. One that can't be looked at, as when it's deleted, is left out.
+fn open_snapshot(app: &AppCtx) -> Snapshot {
+    let open: BTreeSet<String> = match app.state::<OpenFiles>().0.lock() {
+        Ok(open) => open.values().flatten().cloned().collect(),
+        Err(_) => return Snapshot::new(),
+    };
+    open.into_iter()
+        .filter_map(|path| crate::shell_view::project_file_stamp(app, &path).ok().map(|stamp| (path, stamp)))
+        .collect()
+}
 
 /// Each file under `.taskproxy/`, by its path from the project's root with forward slashes, and its size and time.
 pub(crate) type Snapshot = BTreeMap<String, (u64, Option<SystemTime>)>;
@@ -70,9 +102,11 @@ fn open_root(app: &AppCtx) -> Option<String> {
 /// Looks at the open project's `.taskproxy/` folder once a second for as long as the app runs.
 pub(crate) async fn watch(app: AppCtx) {
     let mut last: Option<(String, Snapshot)> = None;
+    let mut last_open = Snapshot::new();
     loop {
         sleep(EVERY).await;
         look(&app, &mut last).await;
+        look_at_open(&app, &mut last_open).await;
     }
 }
 
@@ -104,6 +138,27 @@ async fn look(app: &AppCtx, last: &mut Option<(String, Snapshot)>) {
         }
     }
     *last = Some((root, now));
+}
+
+/// One look at the files open in Files: those changed since `last`, the look before, are sent. So is one just opened, for
+/// a change between its being read and this look.
+async fn look_at_open(app: &AppCtx, last: &mut Snapshot) {
+    let Some(root) = open_root(app) else {
+        last.clear();
+        return;
+    };
+    let scanned = {
+        let app = app.clone();
+        task::spawn_blocking(move || open_snapshot(&app)).await
+    };
+    let Ok(now) = scanned else {
+        return;
+    };
+    let files: Vec<String> = changes(last, &now).into_iter().filter(|path| now.contains_key(path)).collect();
+    if !files.is_empty() {
+        crate::events::send(app, OPEN_CHANGED, serde_json::json!({ "root": root.replace('\\', "/"), "files": files }));
+    }
+    *last = now;
 }
 
 #[cfg(test)]
@@ -170,6 +225,46 @@ mod tests {
             (1, Some(then + Duration::from_secs(1))),
         );
         assert_eq!(changes(&before, &after), vec![".taskproxy/pages/a.md"]);
+    }
+
+    /// A file open in Files is told of when it changes, wherever it is in the project, and no longer once it's closed.
+    #[tokio::test]
+    async fn a_file_open_in_files_is_told_of_when_it_changes_until_it_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        fs::write(root.join("b.txt"), "b").unwrap();
+        let (app, _host) = crate::app::tests::test_app(dir.path());
+        {
+            let mut project = app.state::<CurrentProject>().lock().unwrap();
+            project.id = "1".into();
+            project.path = root.to_string_lossy().into_owned();
+        }
+        let (heard, mut hear) = tokio::sync::mpsc::unbounded_channel();
+        crate::events::listen(&app, move |event, payload| {
+            if event == OPEN_CHANGED {
+                let _ = heard.send(payload["files"].clone());
+            }
+        });
+        let mut last = Snapshot::new();
+        set_open_files(&app, 7, vec!["a.txt".into(), "../outside.txt".into()]);
+        fs::write(dir.path().join("outside.txt"), "x").unwrap();
+        look_at_open(&app, &mut last).await;
+        assert_eq!(hear.try_recv().unwrap(), serde_json::json!(["a.txt"]), "just opened, and only in the project");
+        look_at_open(&app, &mut last).await;
+        assert!(hear.try_recv().is_err(), "nothing changed");
+        fs::write(root.join("a.txt"), "a now").unwrap();
+        fs::write(root.join("b.txt"), "b now").unwrap();
+        look_at_open(&app, &mut last).await;
+        assert_eq!(hear.try_recv().unwrap(), serde_json::json!(["a.txt"]));
+        fs::remove_file(root.join("a.txt")).unwrap();
+        look_at_open(&app, &mut last).await;
+        assert!(hear.try_recv().is_err(), "a deleted file has nothing to read");
+        fs::write(root.join("a.txt"), "back").unwrap();
+        set_open_files(&app, 7, Vec::new());
+        look_at_open(&app, &mut last).await;
+        assert!(hear.try_recv().is_err(), "closed");
     }
 
     #[tokio::test]

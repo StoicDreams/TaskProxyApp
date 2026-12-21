@@ -1802,6 +1802,9 @@ impl Shell {
 
     /// The page shown, and what it asked of the shell.
     fn page_ui(&mut self, ui: &mut Ui) {
+        if self.native_page != Some(NativePage::Files) {
+            self.files.out_of_view();
+        }
         match self.native_page {
             Some(NativePage::Files) => {
                 self.files.ui(ui);
