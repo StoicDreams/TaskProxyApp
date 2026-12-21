@@ -376,12 +376,19 @@ pub mod settle {
     #[derive(Default)]
     pub struct Work {
         going: AtomicUsize,
+        started: AtomicUsize,
     }
 
     impl Work {
         /// How much of it is still going.
         pub fn going(&self) -> usize {
             self.going.load(Ordering::SeqCst)
+        }
+
+        /// How much of it was ever started, ended or not: work that starts and ends between two looks at `going`
+        /// shows only here.
+        pub fn started(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
         }
     }
 
@@ -417,6 +424,7 @@ pub mod settle {
     impl Going {
         fn start() -> Going {
             let work = current();
+            work.started.fetch_add(1, Ordering::SeqCst);
             work.going.fetch_add(1, Ordering::SeqCst);
             Going(work)
         }

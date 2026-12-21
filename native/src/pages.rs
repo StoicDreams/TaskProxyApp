@@ -4278,9 +4278,8 @@ mod tests {
         harness.click(Role::Button, "Finish Runbook").step();
         let started = std::time::Instant::now();
         let record = loop {
-            let found = std::fs::read_dir(root.join(".taskproxy/runbooks")).ok().and_then(|mut d| d.next()).and_then(|e| e.ok()).map(|e| std::fs::read_to_string(e.path()).unwrap());
-            if let Some(found) = found {
-                break found;
+            if let Some(kept) = crate::ui::page_written(&root.join(".taskproxy/runbooks")) {
+                break std::fs::read_to_string(kept).unwrap();
             }
             assert!(started.elapsed() < std::time::Duration::from_secs(60), "kept");
             harness.step();

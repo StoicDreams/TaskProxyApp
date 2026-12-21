@@ -76,9 +76,10 @@ pub fn settle<S>(harness: &mut fabric_ui::Harness<'_, S>) {
     let work = taskproxy::app::settle::here();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let quiet = work.going() == 0;
+        let (quiet, started) = (work.going() == 0, work.started());
         harness.step();
-        if quiet && work.going() == 0 {
+        // (Work the frame started may have ended within it, its answer not drawn yet: that takes another frame)
+        if quiet && work.started() == started {
             return;
         }
         assert!(std::time::Instant::now() < deadline, "{} pieces of background work never ended", work.going());
@@ -92,14 +93,22 @@ pub async fn settled<S>(harness: &mut fabric_ui::Harness<'_, S>) {
     let work = taskproxy::app::settle::here();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let quiet = work.going() == 0;
+        let (quiet, started) = (work.going() == 0, work.started());
         harness.step();
-        if quiet && work.going() == 0 {
+        // (Work the frame started may have ended within it, its answer not drawn yet: that takes another frame)
+        if quiet && work.started() == started {
             return;
         }
         assert!(std::time::Instant::now() < deadline, "{} pieces of background work never ended", work.going());
         tokio::task::yield_now().await;
     }
+}
+
+/// A markdown page in `folder` once one is written whole, for tests waiting for one: a page is written under a
+/// temporary name beside it, then renamed (2026-12-21: a test on CI took the temporary file, gone when it was read).
+#[cfg(test)]
+pub fn page_written(folder: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(folder).ok()?.filter_map(|e| Some(e.ok()?.path())).find(|p| p.extension().is_some_and(|e| e == "md"))
 }
 
 #[cfg(test)]
@@ -128,5 +137,53 @@ mod settle_tests {
         drop(release);
         super::settle(&mut h);
         assert!(h.query(fabric_ui::Role::Label, "Answered").is_some(), "{}", h.tree().dump());
+    }
+
+    /// A UI whose next frame asks for an answer that lands before that frame ends, after it drew "Waiting".
+    fn answered_within_a_frame() -> fabric_ui::Harness<'static> {
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let mut frame = 0;
+        // (Making the harness draws the first frame)
+        fabric_ui::Harness::new(move |ui| {
+            frame += 1;
+            let text = answer.lock().unwrap().clone().unwrap_or_else(|| String::from("Waiting"));
+            ui.label(&text);
+            if frame == 2 {
+                let answer = answer.clone();
+                drop(taskproxy::app::spawn_blocking(move || *answer.lock().unwrap() = Some(String::from("Answered"))));
+                let work = taskproxy::app::settle::here();
+                while work.going() > 0 {
+                    std::thread::yield_now();
+                }
+            }
+        })
+    }
+
+    /// An answer that lands within the frame that asked for it is drawn too (2026-12-21: settling stopped at that
+    /// frame, nothing going before or after it, and the Tests page still showed "Finding the tests" on CI).
+    #[test]
+    fn settling_draws_an_answer_that_landed_within_the_frame_that_asked() {
+        let mut h = answered_within_a_frame();
+        super::settle(&mut h);
+        assert!(h.query(fabric_ui::Role::Label, "Answered").is_some(), "{}", h.tree().dump());
+    }
+
+    /// The same, on the test's own runtime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settled_draws_an_answer_that_landed_within_the_frame_that_asked() {
+        let mut h = answered_within_a_frame();
+        super::settled(&mut h).await;
+        assert!(h.query(fabric_ui::Role::Label, "Answered").is_some(), "{}", h.tree().dump());
+    }
+
+    /// A page still being written, under its temporary name, isn't one written yet.
+    #[test]
+    fn a_page_being_written_is_not_one_written() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::page_written(&dir.path().join("none")), None);
+        std::fs::write(dir.path().join(".a.md.0123.tmp"), "half").unwrap();
+        assert_eq!(super::page_written(dir.path()), None);
+        std::fs::write(dir.path().join("a.md"), "whole").unwrap();
+        assert_eq!(super::page_written(dir.path()), Some(dir.path().join("a.md")));
     }
 }

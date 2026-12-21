@@ -439,7 +439,7 @@ mod tests {
         let made = taskproxy::app::spawn(async move { save_page(&made_app, &made_project, "v2.4.0", "- Notes").await });
         // (Its page is written before its link is: the turns let go once it is)
         let pages = root.join(".taskproxy/pages");
-        while std::fs::read_dir(&pages).unwrap().next().is_none() {
+        while crate::ui::page_written(&pages).is_none() {
             tokio::task::yield_now().await;
         }
         release.send(()).unwrap();
