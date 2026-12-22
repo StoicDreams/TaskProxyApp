@@ -395,7 +395,7 @@ impl PartsPage {
             crate::layout::ListDetail::new("Parts and the part chosen", ("Parts", "Part")),
             reveal,
             |ui| ui.scroll_area("parts-list", f32::INFINITY, |ui| me.borrow_mut().list_ui(ui, &parts)),
-            |ui| ui.scroll_area("parts-part", f32::INFINITY, |ui| me.borrow_mut().chosen_ui(ui, &parts)),
+            |ui| crate::layout::scroll_clear_of_help(ui, "parts-part", f32::INFINITY, |ui| me.borrow_mut().chosen_ui(ui, &parts)),
         );
     }
 

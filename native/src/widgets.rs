@@ -682,7 +682,14 @@ pub fn alert(ui: &mut Ui, text: &str, variant: &str, closable: bool) -> bool {
         ui.paint_styled_icon(&glyph, &style, icon_rect, &colors);
     }
     let at = vec2(icon_rect.max.x + 8.0, rect.center().y - galley.size.y / 2.0);
-    let id = ui.next_id();
+    // (Ids from what it says, not how many widgets are above it, so one shown or gone never moves the ids of what's
+    // under it, and with them the focus of a field being typed in, 2026-12-21. The same words twice are told apart.)
+    let mut nth = 0;
+    let mut id = ui.make_id(("alert", text, nth));
+    while ui.access_get(id).is_some() {
+        nth += 1;
+        id = ui.make_id(("alert", text, nth));
+    }
     let r = ui.interact(rect, id, Sense::HOVER);
     // (Selected and copied as a page's text is: an error's whole message, say)
     let selected = ui.select_painted(&r, at, &galley, text);
@@ -692,7 +699,7 @@ pub fn alert(ui: &mut Ui, text: &str, variant: &str, closable: bool) -> bool {
         return false;
     }
     let b = Rect::from_min_size(vec2(rect.max.x - close - 4.0, rect.center().y - close / 2.0), vec2(close, close));
-    let bid = ui.next_id();
+    let bid = id.with("close");
     let br = ui.interact(b, bid, Sense::CLICK);
     if br.hovered {
         ui.paint_rect(b, ink.alpha(0.15), theme.radius);
@@ -1319,6 +1326,34 @@ pub fn progress_bar(ui: &mut Ui, done: f32, label: &str, theme: &str) -> Respons
 mod tests {
     use super::*;
     use fabric_ui::Harness;
+
+    /// An alert shown above a field being typed in leaves its focus, so every key goes into it (2026-12-21: only the
+    /// first letter of a page's title was kept). The same words said twice are two alerts, each closed by its own Close.
+    #[test]
+    fn an_alert_shown_above_a_field_keeps_its_focus() {
+        let kept = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let typed = kept.clone();
+        let closed = std::rc::Rc::new(std::cell::Cell::new([false; 2]));
+        let shut = closed.clone();
+        let mut h = Harness::new(move |ui| {
+            if !typed.borrow().is_empty() {
+                let now = [alert(ui, "Not saved", "warning", true), alert(ui, "Not saved", "warning", true)];
+                let was = shut.get();
+                shut.set([was[0] || now[0], was[1] || now[1]]);
+            }
+            ui.text_edit(&mut typed.borrow_mut(), "Title");
+        });
+        h.steps(2);
+        h.focus(Role::TextInput, "Title");
+        for key in ["a", "b", "c"] {
+            h.type_text(key).step();
+        }
+        assert_eq!(*kept.borrow(), "abc");
+        let closes: Vec<Rect> = h.all(Role::Button).into_iter().filter(|b| b.label == "Close").map(|b| b.rect).collect();
+        assert_eq!(closes.len(), 2);
+        h.click_at(closes[1].center()).step();
+        assert_eq!(closed.get(), [false, true]);
+    }
 
     /// An alert's message is selected with the mouse and copied, as a page's text is, and so are quotes, terms and
     /// the other text these widgets paint themselves (2026-12-09: a push's long refusal in the Git Controller

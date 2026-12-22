@@ -40,6 +40,7 @@ pub const PAGE_FILL_LEAST: f32 = 200.0;
 /// (inside the shell's scroll area its room goes on a million points down, so the room left is what the area shows less
 /// what's above, wherever it's scrolled to; drawn on its own, it's the height left).
 pub fn rest_of_page(ui: &Ui, least: f32) -> f32 {
+    FILLED.set(true);
     let (area, clip) = (ui.max_rect(), ui.clip_rect());
     let rest = clip.height().min(area.height()) - (ui.cursor().y - area.min.y);
     // (Only where what's past the bottom can be scrolled to: where the room ends at what's seen, more would be cut off)
@@ -61,10 +62,48 @@ pub fn fill_rest<R>(ui: &mut Ui, least: f32, f: impl FnOnce(&mut Ui) -> R) -> R 
 
 /// A page's scrolled body under its header and forms, filling the rest of the page (`rest_of_page`): as tall as the
 /// room left in a window with room, and `PAGE_FILL_LEAST` in a short one, where the shell's page scroll area brings it
-/// into sight.
+/// into sight. Room for the Help bubble is left after its end, so what's last can be scrolled clear of it (2026-12-21:
+/// on a first run the bubble covered Save Key, with nothing to scroll).
 pub fn page_scroll_area<R>(ui: &mut Ui, id: impl std::hash::Hash, f: impl FnOnce(&mut Ui) -> R) -> R {
     let height = rest_of_page(ui, PAGE_FILL_LEAST);
-    ui.scroll_area(id, height, f)
+    scroll_clear_of_help(ui, id, height, f)
+}
+
+/// A scroll area `height` tall reaching a page's bottom right, where the Help bubble floats, with room for the bubble
+/// after its end.
+pub fn scroll_clear_of_help<R>(ui: &mut Ui, id: impl std::hash::Hash, height: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scroll_area(id, height, |ui| {
+        let r = f(ui);
+        ui.add_space(help_bubble_height(ui) + HELP_MARGIN);
+        r
+    })
+}
+
+thread_local! {
+    /// Whether what's being drawn took the rest of its page (`rest_of_page`), read by `whole_page_scroll_area`.
+    static FILLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The shell's scroll area round a whole page, with room for the Help bubble after the page's end. A page that fills
+/// its rest scrolls its own body, which leaves that room itself, so none is added there (it would only scroll the page
+/// a little for nothing).
+pub fn whole_page_scroll_area<R>(ui: &mut Ui, id: impl std::hash::Hash, f: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scroll_area(id, f32::INFINITY, |ui| {
+        FILLED.set(false);
+        let r = f(ui);
+        if !FILLED.get() {
+            ui.add_space(help_bubble_height(ui) + HELP_MARGIN);
+        }
+        r
+    })
+}
+
+/// How far the Help bubble is from its page's right and bottom until it's dragged elsewhere.
+pub const HELP_MARGIN: f32 = 16.0;
+
+/// The Help bubble's height.
+pub fn help_bubble_height(ui: &Ui) -> f32 {
+    ui.theme().row_height + 16.0
 }
 
 /// A screen's header: `title` as its heading at the left, `actions` (the primary one last) at the right of the same
@@ -768,6 +807,38 @@ mod tests {
         let new = h.get(Role::Button, "New Item").rect;
         assert!(new.min.y >= title.max.y, "below the title: {new:?} {title:?}");
         assert!(new.max.x <= 200.0 + 0.5, "in sight");
+    }
+
+    /// What a page ends with can be scrolled clear of the Help bubble at its bottom right corner (2026-12-21: the bubble
+    /// covered Save Key on a first run, and the page just fit, so nothing scrolled), whether the page scrolls its own
+    /// body or the shell scrolls all of it.
+    #[test]
+    fn a_pages_last_button_scrolls_clear_of_the_help_bubble() {
+        for whole in [false, true] {
+            last_button_scrolls_clear(whole);
+        }
+    }
+
+    fn last_button_scrolls_clear(whole: bool) {
+        let bubble = Rc::new(std::cell::Cell::new(0.0));
+        let measured = bubble.clone();
+        let mut h = Harness::new(move |ui| {
+            measured.set(help_bubble_height(ui) + HELP_MARGIN);
+            let body = |ui: &mut Ui| {
+                ui.add_space(500.0);
+                crate::widgets::button(ui, "Save Key", "primary");
+            };
+            if whole { whole_page_scroll_area(ui, "page", body) } else { page_scroll_area(ui, "page", body) }
+        });
+        let size = vec2(700.0, 540.0);
+        h.set_size(size).steps(2);
+        for _ in 0..20 {
+            h.scroll_at(size * 0.5, vec2(0.0, -60.0));
+        }
+        h.steps(3);
+        let save = h.get(Role::Button, "Save Key").rect;
+        assert!(save.max.y <= size.y - bubble.get() + 0.5, "above the bubble: {save:?}");
+        assert!(save.min.y >= 0.0, "still in sight: {save:?}");
     }
 
     /// A dialog is only as tall as its fields need: a field or two leave the buttons under them however tall the

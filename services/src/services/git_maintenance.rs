@@ -121,7 +121,7 @@ fn without(repo: &Repository, tree: &git2::Tree, paths: &[String]) -> Result<Opt
     }
     let mut update = git2::build::TreeUpdateBuilder::new();
     for p in present {
-        update.remove(p.as_str());
+        update.remove(p.as_str()).map_err(|e| e.to_string())?;
     }
     update.create_updated(repo, tree).map(Some).map_err(|e| e.to_string())
 }

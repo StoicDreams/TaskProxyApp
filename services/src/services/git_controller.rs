@@ -478,7 +478,6 @@ fn fetch_remotes(repository: &Repository, token: impl Fn() -> Option<Pat>) -> Re
             .map_err(|e| e.to_string())?
             .iter()
             .flatten()
-            .flatten()
             .map(String::from)
             .collect(),
     };
@@ -678,7 +677,7 @@ fn switch_branch(repository: &Repository, branch: &str) -> Result<String, String
 
 fn restore_file(repository: &Repository, file: &str) -> Result<String, String> {
     let mut checkout_builder = git2::build::CheckoutBuilder::new();
-    checkout_builder.path(escape_pathspec(file)).force();
+    checkout_builder.path(escape_pathspec(file)).map_err(|e| e.to_string())?.force();
     repository
         .checkout_head(Some(&mut checkout_builder))
         .map_err(|e| e.to_string())?;
@@ -691,7 +690,7 @@ pub(crate) fn file_diff(repository: &Repository, file: &str) -> Result<String, S
         Err(_) => None,
     };
     let mut diff_opts = git2::DiffOptions::new();
-    diff_opts.pathspec(file).disable_pathspec_match(true);
+    diff_opts.pathspec(file).map_err(|e| e.to_string())?.disable_pathspec_match(true);
     let diff = repository
         .diff_tree_to_workdir(tree.as_ref(), Some(&mut diff_opts))
         .map_err(|e| e.to_string())?;
@@ -1590,7 +1589,7 @@ fn list_branches(repository: &Repository) -> Result<GitBranchInfo, String> {
         if branch.get().kind() == Some(git2::ReferenceType::Symbolic) {
             continue;
         }
-        if let Ok(Some(name)) = branch.name() {
+        if let Ok(name) = branch.name() {
             let is_current = head_name == branch.get().name().ok();
             if is_current {
                 current_branch = name.to_string();
@@ -1815,7 +1814,6 @@ fn remote_status(repository: &Repository) -> Result<GitRemoteStatus, String> {
         has_upstream = true;
         upstream_name = upstream
             .name()
-            .unwrap_or(Some(""))
             .unwrap_or("")
             .to_string();
         if let (Some(local_oid), Some(upstream_oid)) =
@@ -3263,7 +3261,7 @@ mod tests {
             .branches(Some(git2::BranchType::Local))
             .unwrap()
             .flatten()
-            .map(|(branch, _)| branch.name().unwrap().unwrap().to_string())
+            .map(|(branch, _)| branch.name().unwrap().to_string())
             .find(|name| name != "merged" && name != "ahead")
             .unwrap();
         repo.set_head(&format!("refs/heads/{}", main)).unwrap();
@@ -3485,7 +3483,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             branch.upstream().unwrap().name().unwrap(),
-            Some("origin/topic/one")
+            "origin/topic/one"
         );
     }
 

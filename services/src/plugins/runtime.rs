@@ -542,7 +542,7 @@ pub(crate) fn git_repos(root: &Path, selected: Option<&str>) -> Vec<GitRepoInfo>
                     let names = repository.remotes().ok();
                     names
                         .iter()
-                        .flat_map(|names| names.iter().flatten().flatten())
+                        .flat_map(|names| names.iter().flatten())
                         .filter_map(|name| {
                             let remote = repository.find_remote(name).ok()?;
                             Some(GitRemoteInfo { name: name.to_string(), url: without_userinfo(remote.url().ok()?) })

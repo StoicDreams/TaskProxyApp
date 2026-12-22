@@ -333,7 +333,7 @@ pub(crate) async fn repos_branches(app: AppCtx, projects: Vec<String>) -> Result
             let Some(repo) = target.repo_path().ok().and_then(|p| Repository::open(p).ok()) else { continue };
             let mut names: HashSet<String> = HashSet::new();
             for (branch, kind) in repo.branches(None).into_iter().flatten().flatten() {
-                let Some(name) = branch.name().ok().flatten().map(String::from) else { continue };
+                let Some(name) = branch.name().ok().map(String::from) else { continue };
                 let name = match kind {
                     git2::BranchType::Local => name,
                     git2::BranchType::Remote => match name.split_once('/') {
@@ -753,7 +753,7 @@ mod tests {
     /// A repository at `path` whose first branch is main.
     fn init(path: &Path, bare: bool) -> Repository {
         let mut options = git2::RepositoryInitOptions::new();
-        options.bare(bare).initial_head("main");
+        options.bare(bare).initial_head("main").unwrap();
         Repository::init_opts(path, &options).unwrap()
     }
 

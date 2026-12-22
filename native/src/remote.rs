@@ -470,15 +470,32 @@ impl Remote {
         if !computers.is_empty() {
             let mut act: Option<(&'static str, String, Value)> = None;
             let width = ui.available_width() - ui.theme().scrollbar_width - 6.0;
-            let (status_w, allow_w, sync_w, connect_w) = (150.0, 70.0, 80.0, 200.0);
-            let columns = [
-                fabric_ui::widgets::Column::new("computer", "Computer", (width - status_w - allow_w - sync_w - connect_w).max(140.0)).unsortable().fixed(),
+            let (status_w, allow_w, sync_w, connect_w) = (150.0, 70.0, 100.0, 200.0);
+            // (Too narrow for every column, as in Tools at its usual width: a computer's status and its Connect go under
+            // its name, never out of sight sideways, 2026-12-21)
+            let narrow = width < 140.0 + status_w + allow_w + sync_w + connect_w;
+            // (Too narrow even for those three, as in Tools at its narrowest: everything about a computer is under its
+            // name, its Allow and Sync on a line of their own, 2026-12-22)
+            let stacked = width < 140.0 + allow_w + sync_w;
+            let name_w = if stacked { width } else if narrow { width - allow_w - sync_w } else { width - status_w - allow_w - sync_w - connect_w };
+            let all = [
+                fabric_ui::widgets::Column::new("computer", "Computer", name_w.max(140.0)).unsortable().fixed(),
                 fabric_ui::widgets::Column::new("status", "Status", status_w).unsortable().fixed(),
                 fabric_ui::widgets::Column::new("allow", "Allow", allow_w).unsortable().fixed(),
                 fabric_ui::widgets::Column::new("sync", "Sync", sync_w).unsortable().fixed(),
                 fabric_ui::widgets::Column::new("connect", "Connect", connect_w).unsortable().fixed(),
             ];
-            let row = crate::widgets::button_height(ui) + 6.0;
+            // What each column's cells show, a line at a time, by its place in `all`
+            let shown: &[&[&[usize]]] = if stacked {
+                &[&[&[0], &[1], &[4], &[2, 3]]]
+            } else if narrow {
+                &[&[&[0], &[1], &[4]], &[&[2]], &[&[3]]]
+            } else {
+                &[&[&[0]], &[&[1]], &[&[2]], &[&[3]], &[&[4]]]
+            };
+            let columns: Vec<_> = shown.iter().map(|lines| all[lines[0][0]]).collect();
+            let line = crate::widgets::button_height(ui) + 6.0;
+            let row = line * shown.iter().map(|lines| lines.len()).max().unwrap_or(1) as f32;
             let theme = ui.theme().clone();
             let height = theme.row_height + 2.0 + theme.item_spacing.y + theme.scrollbar_width + computers.len() as f32 * row + 4.0;
             let (mut sort, mut selection) = (None, fabric_ui::widgets::Selection::new());
@@ -489,7 +506,7 @@ impl Remote {
                 let name = computer["name"].as_str().unwrap_or_default();
                 let state = computer["state"].as_str().unwrap_or("off");
                 let allowed = computer["allowed"] == true;
-                ui.push_id((&id, cell.column), |ui| match cell.column {
+                let mut part_ui = |ui: &mut Ui, part: usize| ui.push_id((&id, part), |ui| match part {
                     0 => {
                         ui.horizontal(|ui| {
                             kind_icon(ui, "desktop", "A computer");
@@ -503,7 +520,8 @@ impl Remote {
                     }
                     2 => {
                         let mut on = allowed;
-                        let r = ui.toggle(&mut on, "");
+                        // (Named beside it where no column's title says what it is)
+                        let r = ui.toggle(&mut on, if stacked { "Allow" } else { "" });
                         let label = format!("Allow {name} to connect to this computer");
                         ui.access(&r, fabric_ui::Role::Switch, &label);
                         ui.tooltip(&r, &label);
@@ -556,6 +574,24 @@ impl Remote {
                         });
                     }
                 });
+                let mut line_ui = |ui: &mut Ui, parts: &[usize]| match parts {
+                    [part] => part_ui(ui, *part),
+                    parts => {
+                        ui.horizontal(|ui| {
+                            for part in parts {
+                                part_ui(ui, *part);
+                            }
+                        });
+                    }
+                };
+                match shown.get(cell.column).copied().unwrap_or_default() {
+                    [parts] => line_ui(ui, parts),
+                    lines => ui.vertical(|ui| {
+                        for parts in lines {
+                            line_ui(ui, parts);
+                        }
+                    }),
+                }
             });
             // What needs saying about a computer, under the table: why it isn't connected, or that it's asking
             for computer in &computers {
@@ -755,6 +791,80 @@ mod tests {
         harness.step();
         assert!(harness.get_label("Studio is asking to connect to this computer. Turn on Allow for it to let it.").rect.width() > 0.0);
         assert!(harness.query(fabric_ui::Role::Label, "Asking to connect").is_some());
+    }
+
+    /// In Tools at its usual width each computer's Connect, and once connected its Disconnect and screen, are in sight
+    /// without scrolling the table sideways (2026-12-21: the Connect column was past its right edge).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn your_computers_connect_is_in_sight_at_tools_usual_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let remote = std::rc::Rc::new(std::cell::RefCell::new(Remote::new(app, Arc::new(|| {}))));
+        let peers = |state: &str| json!({ "code": "ABC-DEF", "computers": [{ "desktopId": "d1", "name": "Studio", "active": true, "allowed": true, "state": state }] });
+        {
+            let mut r = remote.borrow_mut();
+            (r.asked, r.peers_asked) = (true, true);
+            r.status = Some(json!({ "enabled": true, "name": "Desk", "keepAwake": false, "waiting": [], "approved": [] }));
+            r.peers = Some(peers("off"));
+        }
+        let drawn = remote.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
+        let width = crate::shell::PANEL_W - 24.0;
+        harness.set_size(fabric_ui::vec2(width, 2400.0)).steps(2);
+        let row = harness.all(fabric_ui::Role::Row).into_iter().find(|r| r.label.contains("Studio")).unwrap().rect;
+        let shown = |label: &str| {
+            let r = harness.query(fabric_ui::Role::Button, label).unwrap_or_else(|| panic!("{label}: {}", harness.tree().dump())).rect;
+            assert!(r.min.x >= 0.0 && r.max.x <= width && r.min.y >= row.min.y - 0.5 && r.max.y <= row.max.y + 0.5, "{label} in its row, in sight: {r:?} {row:?}");
+            r
+        };
+        shown("Connect to Studio");
+        shown("Sync variables with Studio");
+        remote.borrow_mut().peers = Some(peers("connected"));
+        harness.steps(2);
+        let shown = |label: &str| {
+            let r = harness.query(fabric_ui::Role::Button, label).unwrap_or_else(|| panic!("{label}: {}", harness.tree().dump())).rect;
+            assert!(r.max.x <= width && r.max.y <= row.max.y + 0.5, "{label} in sight: {r:?} {row:?}");
+            r
+        };
+        let (disconnect, screen, sync) = (shown("Disconnect"), shown("Open Studio's screen"), shown("Sync variables with Studio"));
+        assert!(!disconnect.intersect(&sync).is_positive() && !screen.intersect(&sync).is_positive(), "clear of Sync: {disconnect:?} {screen:?} {sync:?}");
+    }
+
+    /// In Tools at its narrowest, everything a computer's row does is in its row and in sight, in each state it can be
+    /// in (2026-12-22: the table was wider than the panel, and Sync was past its right edge).
+    #[test]
+    fn your_computers_controls_are_in_sight_at_tools_narrowest() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let remote = std::rc::Rc::new(std::cell::RefCell::new(Remote::new(app, Arc::new(|| {}))));
+        {
+            let mut r = remote.borrow_mut();
+            (r.asked, r.peers_asked) = (true, true);
+            r.status = Some(json!({ "enabled": true, "name": "Desk", "keepAwake": false, "waiting": [], "approved": [] }));
+        }
+        let drawn = remote.clone();
+        // (In a scroll area, as the Account tab has it, so its scrollbar's room is taken too)
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            ui.scroll_area("account", 2400.0, |ui| drawn.borrow_mut().ui(ui));
+        });
+        let width = crate::shell::TOOLS_MIN_W - 24.0;
+        harness.set_size(fabric_ui::vec2(width, 2400.0));
+        for (state, controls) in [("off", &["Connect to Studio"][..]), ("connected", &["Disconnect", "Open Studio's screen"]), ("connecting", &["Cancel"]), ("keyChanged", &["Trust New Key"])] {
+            remote.borrow_mut().peers = Some(json!({ "code": "ABC-DEF", "computers": [{ "desktopId": "d1", "name": "Studio", "active": true, "allowed": true, "state": state }] }));
+            harness.steps(3);
+            let table = harness.get(fabric_ui::Role::Table, "Your computers").rect;
+            let row = harness.all(fabric_ui::Role::Row).into_iter().find(|r| r.label.contains("Studio")).unwrap().rect;
+            let mut rects: Vec<(&str, fabric_ui::Rect)> = Vec::new();
+            for (role, label) in controls.iter().map(|c| (fabric_ui::Role::Button, *c)).chain([(fabric_ui::Role::Button, "Sync variables with Studio"), (fabric_ui::Role::Switch, "Allow Studio to connect to this computer")]) {
+                let r = harness.query(role, label).unwrap_or_else(|| panic!("{state}: {label}: {}", harness.tree().dump())).rect;
+                assert!(r.min.x >= table.min.x && r.max.x <= table.max.x.min(width) && r.min.y >= row.min.y - 0.5 && r.max.y <= row.max.y + 0.5, "{state}: {label} in its row, in sight: {r:?} {row:?} {table:?}");
+                for (other, taken) in &rects {
+                    assert!(!r.intersect(taken).is_positive(), "{state}: {label} clear of {other}");
+                }
+                rects.push((label, r));
+            }
+        }
+        harness.click(fabric_ui::Role::Switch, "Allow Studio to connect to this computer");
     }
 
     #[test]

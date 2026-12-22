@@ -744,7 +744,6 @@ pub(crate) fn keep_git_to_its_repos() {
             git2::ConfigLevel::System,
             git2::ConfigLevel::XDG,
             git2::ConfigLevel::Global,
-            git2::ConfigLevel::ProgramData,
         ] {
             // SAFETY: done once, before tests use libgit2 (or as an app is made, before it reads any repo).
             unsafe {

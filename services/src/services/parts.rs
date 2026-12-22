@@ -144,7 +144,7 @@ fn repo_commits(repo: &git2::Repository, paths: &[String], limit: usize) -> Resu
         let parent = commit.parent(0).ok().and_then(|p| p.tree().ok());
         let mut options = git2::DiffOptions::new();
         for p in paths {
-            options.pathspec(p);
+            options.pathspec(p).map_err(|e| e.to_string())?;
         }
         let Ok(diff) = repo.diff_tree_to_tree(parent.as_ref(), tree.as_ref(), Some(&mut options)) else { continue };
         if diff.deltas().len() == 0 {

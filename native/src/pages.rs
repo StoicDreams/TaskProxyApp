@@ -2011,7 +2011,9 @@ impl Pages {
             }
         }
         if self.editing_title {
-            self.title_ui(ui);
+            // (Ids of its own: the unsaved warning shown above once a key is typed took the focus, so only the first
+            // letter of a title was kept, 2026-12-21)
+            ui.push_id("page-title", |ui| self.title_ui(ui));
         }
         self.read_values();
         self.count_code_starts();
@@ -4879,6 +4881,26 @@ mod tests {
         harness.type_text(" words");
         harness.get(Role::Label, UNSAVED_NOTE);
         assert_eq!(segments(&pages), vec!["Saved words"]);
+    }
+
+    /// Typing a saved page's title keeps going into it once the unsaved-changes warning shows above it (2026-12-21: only
+    /// the first letter was kept).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn typing_a_saved_pages_title_keeps_focus_when_the_unsaved_warning_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let (pages, mut harness) = drawn_page(app, &["Saved"], &["Saved"]);
+        pages.borrow_mut().loaded.as_mut().unwrap().now.title.clear();
+        pages.borrow_mut().loaded.as_mut().unwrap().saved.title.clear();
+        pages.borrow_mut().editing_title = true;
+        harness.steps(2);
+        assert!(harness.query(Role::Label, UNSAVED_NOTE).is_none());
+        harness.focus(Role::TextInput, "Page Title");
+        for key in "Reset".chars() {
+            harness.type_text(&key.to_string()).step();
+        }
+        harness.get(Role::Label, UNSAVED_NOTE);
+        assert_eq!(pages.borrow().loaded.as_ref().unwrap().now.title, "Reset");
     }
 
     /// A page just made (New Page) opens with a segment ready to type in; another empty page says how to start.

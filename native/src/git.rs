@@ -1662,7 +1662,7 @@ impl Git {
             if tab == Tab::Review {
                 draw(&mut child);
             } else {
-                child.scroll_area(("git-tab", tab.id()), f32::INFINITY, draw);
+                crate::layout::scroll_clear_of_help(&mut child, ("git-tab", tab.id()), f32::INFINITY, draw);
             }
             child.used_rect()
         };

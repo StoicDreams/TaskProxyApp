@@ -1276,9 +1276,9 @@ impl Shell {
         let theme = ui.theme().clone();
         let (bg, _) = Self::help_colors(ui);
         let label = ui.layout_text("Help", theme.text_size * 1.1, None);
-        let h = theme.row_height + 16.0;
+        let h = crate::layout::help_bubble_height(ui);
         let w = label.size.x + h + 24.0;
-        let off = self.help_at.unwrap_or(vec2(area.max.x - page.max.x + 16.0, area.max.y - page.max.y + 16.0));
+        let off = self.help_at.unwrap_or(area.max - page.max + vec2(crate::layout::HELP_MARGIN, crate::layout::HELP_MARGIN));
         let x = (area.max.x - w - off.x).clamp(area.min.x, (area.max.x - w).max(area.min.x));
         let y = (area.max.y - h - off.y).clamp(area.min.y, (area.max.y - h).max(area.min.y));
         let pill = Rect::from_min_size(vec2(x, y), vec2(w, h));
@@ -1811,7 +1811,7 @@ impl Shell {
         match self.native_page {
             Some(page) if !page.scrolls_itself() => {
                 let key = page_key(self.native_page, &self.page.path);
-                ui.scroll_area(("page", key), f32::INFINITY, |ui| self.page_ui(ui));
+                crate::layout::whole_page_scroll_area(ui, ("page", key), |ui| self.page_ui(ui));
             }
             _ => self.page_ui(ui),
         }
@@ -2615,13 +2615,15 @@ impl Shell {
             }
             Some(Panel::Theme) => {
                 // Get More Themes: theme packages are installed from Tools' Plugins, on its Themes tab
-                if crate::look::theme_ui(ui, &self.app, &mut self.theme_category, &mut self.theme_kept) {
+                // (Scrolled: a short window, or a category with many themes, left its last ones and Adjust Colors out
+                // of reach below it, 2026-12-22)
+                if ui.scroll_area("theme", f32::INFINITY, |ui| crate::look::theme_ui(ui, &self.app, &mut self.theme_category, &mut self.theme_kept)) {
                     self.plugins_tab = 2;
                     self.keep_project_value(PLUGINS_TAB_KEY, serde_json::json!("themes"));
                     self.set_panel(Some(Panel::Plugins));
                 }
             }
-            Some(Panel::Accessibility) => crate::look::accessibility_ui(ui, &self.app),
+            Some(Panel::Accessibility) => ui.scroll_area("accessibility", f32::INFINITY, |ui| crate::look::accessibility_ui(ui, &self.app)),
             Some(Panel::Account) => {
                 self.account.ui(ui);
                 if let Some(desktop_id) = self.account.remote.open_screen.take() {
@@ -4921,6 +4923,34 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "these pages reach past the window outside their own scroll areas, so the shell scrolls them too: {wrong:#?}");
+    }
+
+    /// In a short window the Theme and Accessibility tools scroll, so what's at their end can be reached.
+    #[test]
+    fn the_theme_and_accessibility_tools_scroll_to_their_end() {
+        let (app, _dir) = app();
+        for panel in [Panel::Theme, Panel::Accessibility] {
+            let shell = Rc::new(RefCell::new(Shell::new(app.clone(), std::sync::Arc::new(|| {}))));
+            shell.borrow_mut().set_panel(Some(panel));
+            let drawn = shell.clone();
+            let mut harness = Harness::new(move |ui| drawn.borrow_mut().panel_ui(ui));
+            let size = vec2(PANEL_W, 400.0);
+            harness.set_size(size).steps(2);
+            // (The foot's Close Tools stays at the bottom, below what scrolls)
+            let foot = harness.get(Role::Button, "Close Tools").rect;
+            let last = |h: &Harness| {
+                let buttons = h.tree().nodes().iter().filter(|n| n.clickable || n.focusable).filter(|n| n.rect.min.y > 100.0 && !["Close Tools", "Dock Tools", "Undock Tools", "Set Tools to left"].contains(&n.label.as_str()));
+                buttons.max_by(|a, b| a.rect.max.y.total_cmp(&b.rect.max.y)).cloned().unwrap()
+            };
+            let before = last(&harness);
+            assert!(before.rect.max.y > foot.min.y, "{panel:?}: more than fits: {before:?}");
+            for _ in 0..40 {
+                harness.scroll_at(vec2(size.x * 0.5, 250.0), vec2(0.0, -200.0));
+            }
+            harness.steps(3);
+            let after = last(&harness);
+            assert!(after.rect.max.y <= foot.min.y + 1.0, "{panel:?}: its end in sight: {after:?} {foot:?}");
+        }
     }
 
     /// The Theme tool's Get More Themes opens the Plugins tool on its Themes tab, which shows the theme packages.

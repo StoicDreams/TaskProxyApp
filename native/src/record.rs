@@ -15,7 +15,7 @@
 use crate::shell::Shell;
 use fabric_ui::offscreen::Layer;
 use fabric_ui::widgets::Icon;
-use fabric_ui::{Color, Context, Harness, ImageFormat, OffscreenRenderer, Rect, Role, UiInput, Vec2, vec2};
+use fabric_ui::{AccessNode, Color, Context, Harness, ImageFormat, OffscreenRenderer, Rect, Role, UiInput, Vec2, vec2};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -61,6 +61,8 @@ pub struct Recorder<'a> {
     pointer_ctx: Context,
     pointer_icon: Option<Icon>,
     pointer: Vec2,
+    /// The widget the pointer was last moved to, which a click then has to reach (None: a point on the screen).
+    aimed: Option<AccessNode>,
     pressed: bool,
     /// Frames since the last recorded one, and the encoder while recording.
     odd: bool,
@@ -96,6 +98,7 @@ impl<'a> Recorder<'a> {
             pointer_ctx: Context::new(),
             pointer_icon: Icon::from_svg(POINTER).ok(),
             pointer: vec2(W as f32 * 0.6, H as f32 * 0.7),
+            aimed: None,
             pressed: false,
             odd: false,
             encoder: None,
@@ -195,10 +198,10 @@ impl<'a> Recorder<'a> {
     }
 
     /// The widget with `role` and `label` once it shows (up to 10 seconds of frames).
-    pub fn find(&mut self, role: Role, label: &str) -> Result<Rect, String> {
+    pub fn find(&mut self, role: Role, label: &str) -> Result<AccessNode, String> {
         for _ in 0..600 {
             if let Some(node) = self.harness.query(role, label) {
-                return Ok(node.rect);
+                return Ok(node);
             }
             self.frame(UiInput::default())?;
         }
@@ -208,10 +211,10 @@ impl<'a> Recorder<'a> {
     }
 
     /// The widget with `role` whose label starts with `start` once it shows (a row, labelled by everything in it).
-    pub fn find_starting(&mut self, role: Role, start: &str) -> Result<Rect, String> {
+    pub fn find_starting(&mut self, role: Role, start: &str) -> Result<AccessNode, String> {
         for _ in 0..600 {
             if let Some(node) = self.harness.all(role).into_iter().find(|n| n.label.trim_start().starts_with(start)) {
-                return Ok(node.rect);
+                return Ok(node);
             }
             self.frame(UiInput::default())?;
         }
@@ -232,17 +235,24 @@ impl<'a> Recorder<'a> {
         Err(format!("No {role:?} {label:?} came to hold {start:?}.{shown}"))
     }
 
+    /// Moves to the widget with `role` whose label starts with `start`, scrolling it into view first as `move_to` does
+    /// (2026-12-21: Stop with children was below what its process's details showed, and the click landed on the help).
+    pub fn move_to_starting(&mut self, role: Role, start: &str) -> Result<(), String> {
+        let node = self.find_starting(role, start)?;
+        self.move_to_node(&node)
+    }
+
     /// Moves to the widget with `role` whose label starts with `start`, and clicks it.
     pub fn click_starting(&mut self, role: Role, start: &str, after: u64) -> Result<(), String> {
-        let rect = self.find_starting(role, start)?;
-        self.move_to_point(rect.center())?;
+        self.move_to_starting(role, start)?;
         self.click_here()?;
         self.wait(after)
     }
 
-    /// Drags from `from` to `to` as a hand does: pressed, moved over about half a second, let go.
-    pub fn drag(&mut self, from: Vec2, to: Vec2) -> Result<(), String> {
+    /// Drags `node` from `from`, a point on it, to `to` as a hand does: pressed, moved over about half a second, let go.
+    pub fn drag(&mut self, node: &AccessNode, from: Vec2, to: Vec2) -> Result<(), String> {
         self.move_to_point(from)?;
+        self.check_reached(node)?;
         self.pressed = true;
         let mut down = UiInput::default();
         down.primary.change(true);
@@ -261,13 +271,15 @@ impl<'a> Recorder<'a> {
     /// Drags the slider named `label` from `from` to `to`, each a share of its track (0 to 1).
     pub fn drag_slider(&mut self, label: &str, from: f32, to: f32) -> Result<(), String> {
         // Scrolled into view first, as a hand would, or the drag happens where nobody watching can see it
-        let rect = self.scroll_into_view(Role::Slider, label)?;
+        let node = self.scroll_into_view(Role::Slider, label)?;
+        let rect = node.rect;
         let at = |share: f32| vec2(rect.min.x + 8.0 + (rect.width() - 16.0) * share, rect.center().y);
-        self.drag(at(from), at(to))
+        self.drag(&node, at(from), at(to))
     }
 
     /// Moves the pointer to `to` over about half a second.
     pub fn move_to_point(&mut self, to: Vec2) -> Result<(), String> {
+        self.aimed = None;
         let from = self.pointer;
         let frames = ((from - to).length() / 40.0).clamp(12.0, 36.0) as usize;
         for i in 1..=frames {
@@ -279,9 +291,53 @@ impl<'a> Recorder<'a> {
 
     /// Moves the pointer to the widget with `role` and `label`, scrolling it into view first when it's out of it.
     pub fn move_to(&mut self, role: Role, label: &str) -> Result<(), String> {
-        let rect = self.scroll_into_view(role, label)?;
-        self.uncover(rect)?;
-        self.move_to_point(rect.center())
+        self.find(role, label)?;
+        self.move_to_nth(role, label, 0)
+    }
+
+    /// Moves the pointer to the `n`th widget (from 0) with `role` and `label`, as `move_to` does.
+    pub fn move_to_nth(&mut self, role: Role, label: &str, n: usize) -> Result<(), String> {
+        let node = self.scroll_into_view_nth(role, label, n)?;
+        self.move_to_node(&node)
+    }
+
+    /// Moves the pointer to `node`, scrolling it into view first when it's out of it, and followed when it moves
+    /// meanwhile. Fails when it's gone, or when something else is over it (2026-12-22: a button that couldn't scroll
+    /// clear of Help opened Help, and one gone while scrolling was clicked where it had been).
+    pub fn move_to_node(&mut self, node: &AccessNode) -> Result<(), String> {
+        let mut node = self.bring_into_view(node)?;
+        self.uncover(node.rect)?;
+        for _ in 0..4 {
+            node = self.fresh(&node)?;
+            self.move_to_point(node.rect.center())?;
+            node = self.fresh(&node)?;
+            if node.rect.contains(self.pointer) {
+                break;
+            }
+        }
+        self.check_reached(&node)?;
+        self.aimed = Some(node);
+        Ok(())
+    }
+
+    /// `node` as it's drawn now, or why it can't be pointed at.
+    fn fresh(&self, node: &AccessNode) -> Result<AccessNode, String> {
+        drawn_now(self.harness.tree(), node).ok_or_else(|| format!("{:?} {:?} went away before it could be pointed at.", node.role, node.label))
+    }
+
+    /// Whether the pointer is on `node` with nothing over it, or what's there instead.
+    fn check_reached(&mut self, node: &AccessNode) -> Result<(), String> {
+        reached(&mut self.harness, node, self.pointer).map_err(|err| {
+            let shown = if std::env::var_os("RECORD_DEBUG").is_some() { format!("\n{}", self.harness.tree().dump()) } else { String::new() };
+            format!("{err} It is at {:?}, and the pointer at {:?}.{shown}", node.rect, self.pointer)
+        })
+    }
+
+    /// Before a press: the widget the pointer was moved to is still under it, moved to again when it has moved.
+    fn aim_again(&mut self) -> Result<(), String> {
+        let Some(node) = self.aimed.take() else { return Ok(()) };
+        let node = self.fresh(&node)?;
+        if node.rect.contains(self.pointer) { self.check_reached(&node) } else { self.move_to_node(&node) }
     }
 
     /// Dismisses the alerts over `rect`, as a person would before clicking what's under one (2026-12-21: Setup's notice
@@ -291,6 +347,7 @@ impl<'a> Recorder<'a> {
             let dismiss = self.harness.all(Role::Button).into_iter().find(|b| b.label == "Dismiss" && alert.contains(b.rect.center()));
             if let Some(dismiss) = dismiss {
                 self.move_to_point(dismiss.rect.center())?;
+                self.aimed = Some(dismiss);
                 self.click_here()?;
                 self.wait(400)?;
             }
@@ -300,43 +357,45 @@ impl<'a> Recorder<'a> {
 
     /// The widget with `role` and `label`, scrolled into view as a hand would: the pointer over its column, the wheel
     /// turned a notch at a time until it shows above the favorites bar.
-    pub fn scroll_into_view(&mut self, role: Role, label: &str) -> Result<Rect, String> {
+    pub fn scroll_into_view(&mut self, role: Role, label: &str) -> Result<AccessNode, String> {
         self.scroll_into_view_nth(role, label, 0)
     }
 
     /// The `n`th widget (from 0) with `role` and `label`, scrolled into view as `scroll_into_view` does.
-    pub fn scroll_into_view_nth(&mut self, role: Role, label: &str, n: usize) -> Result<Rect, String> {
-        let nth = |r: &Recorder| r.harness.all(role).into_iter().filter(|node| node.label == label).nth(n).map(|node| node.rect);
+    pub fn scroll_into_view_nth(&mut self, role: Role, label: &str, n: usize) -> Result<AccessNode, String> {
         self.find(role, label)?;
-        let Some(mut rect) = nth(self) else {
-            return Err(format!("No {role:?} {label:?} number {} showed.", n + 1));
-        };
+        let node = self.harness.all(role).into_iter().filter(|node| node.label == label).nth(n);
+        self.bring_into_view(&node.ok_or_else(|| format!("No {role:?} {label:?} number {} showed.", n + 1))?)
+    }
+
+    /// `node` scrolled into view, as it's drawn once it's there.
+    fn bring_into_view(&mut self, node: &AccessNode) -> Result<AccessNode, String> {
+        let mut node = self.fresh(node)?;
+        let mut rect = node.rect;
         // Shown only within every scroll area it's in, as well as below the header and above the favorites bar: a
         // tab's own scroll area can start well down the window, and a widget above it is clipped, so a click there
         // reaches whatever is drawn over it (2026-12-09: Settings' AI tab, under the Start With One Job card)
         let (mut top, mut bottom) = (60.0f32, H as f32 - 70.0);
         let tree = self.harness.tree();
-        if let Some(node) = tree.all(role).into_iter().filter(|node| node.label == label).nth(n) {
-            let mut parent = node.parent;
-            while let Some(id) = parent {
-                let Some(up) = tree.get(id) else { break };
-                if up.role == Role::ScrollView {
-                    top = top.max(up.rect.min.y + 8.0);
-                    bottom = bottom.min(up.rect.max.y - 8.0);
-                }
-                parent = up.parent;
+        let mut parent = node.parent;
+        while let Some(id) = parent {
+            let Some(up) = tree.get(id) else { break };
+            if scrolls(up.role) {
+                top = top.max(up.rect.min.y + 8.0);
+                bottom = bottom.min(up.rect.max.y - 8.0);
             }
+            parent = up.parent;
         }
         // Clear of the Help bubble floating over the bottom right too, which a click there opens instead (2026-12-09:
         // Tasks' Save Item, which then left Help over Choose This Solution)
-        if let Some(help) = tree.find(Role::Button, "Help").filter(|_| !(role == Role::Button && label == "Help"))
+        if let Some(help) = tree.find(Role::Button, "Help").filter(|_| !(node.role == Role::Button && node.label == "Help"))
             && rect.max.x > help.rect.min.x
             && rect.min.x < help.rect.max.x
         {
             bottom = bottom.min(help.rect.min.y - 8.0);
         }
         if rect.min.y >= top && rect.max.y <= bottom {
-            return Ok(rect);
+            return Ok(node);
         }
         // (The wheel turned over the middle of the area it scrolls)
         self.move_to_point(vec2(rect.center().x.clamp(220.0, W as f32 - 40.0), (top + bottom) * 0.5))?;
@@ -349,8 +408,8 @@ impl<'a> Recorder<'a> {
             let notch = if rect.max.y > bottom { -(60.0f32.min(rect.max.y - bottom + 20.0)) } else { 60.0f32.min(top - rect.min.y + 20.0) };
             self.frame(UiInput { wheel: vec2(0.0, notch), ..Default::default() })?;
             self.wait(30)?;
-            let Some(now) = nth(self) else { break };
-            if now == rect {
+            node = self.fresh(&node)?;
+            if node.rect == rect {
                 // Nothing scrolled under the pointer (a few notches: the area under it is known from the frame before):
                 // it can't be brought nearer
                 still += 1;
@@ -360,15 +419,22 @@ impl<'a> Recorder<'a> {
             } else {
                 still = 0;
             }
-            rect = now;
+            rect = node.rect;
         }
         self.wait(200)?;
         // Measured again once it has settled: a scroll still easing moved it on, and a click where it was misses
-        Ok(nth(self).unwrap_or(rect))
+        let node = self.fresh(&node)?;
+        // (One a scroll area still hides fails the loop: pointed at anyway, the loop recorded a click on whatever was
+        // there, and said it was recorded, 2026-12-21)
+        if hidden_by_scrolling(self.harness.tree(), node.id) {
+            return Err(format!("{:?} {:?} is out of sight, and scrolling doesn't bring it into view.", node.role, node.label));
+        }
+        Ok(node)
     }
 
     /// Clicks where the pointer is, held as a hand would.
     pub fn click_here(&mut self) -> Result<(), String> {
+        self.aim_again()?;
         self.pressed = true;
         let mut down = UiInput::default();
         down.primary.change(true);
@@ -384,6 +450,7 @@ impl<'a> Recorder<'a> {
 
     /// Clicks the secondary button where the pointer is: the context menu of what's there.
     pub fn right_click_here(&mut self) -> Result<(), String> {
+        self.aim_again()?;
         let mut down = UiInput::default();
         down.secondary.change(true);
         self.frame(down)?;
@@ -495,6 +562,12 @@ impl<'a> Recorder<'a> {
     /// after it ends (a loop's result held: its poster).
     pub fn record_held(&mut self, folder: &std::path::Path, name: &str, held: (u64, u64), action: impl FnOnce(&mut Recorder) -> Result<(), String>) -> Result<(), String> {
         self.settle(Duration::from_secs(8))?;
+        // Setup's notice of the demo project closed, or it floats over what's recorded, the pointer back where it was
+        let at = self.pointer;
+        for alert in self.harness.all(Role::Status).into_iter().filter(|n| n.label.contains("Setup doesn't list yet")) {
+            self.uncover(alert.rect)?;
+        }
+        self.pointer = at;
         // (Written under another name until it's whole, so a loop that fails leaves the one there as it was; a name
         // with a folder in it, such as jira/issue, goes in that folder)
         let video = folder.join(format!("{name}.part.mp4"));
@@ -635,6 +708,82 @@ fn route(r: &mut Recorder, path: &str) -> Result<(), String> {
     r.settle(Duration::from_secs(8))
 }
 
+/// Whether a widget with `role` scrolls what it holds: a scroll area, or a table's rows (2026-12-21: a process's
+/// details, under its row in the Processes table, hid Stop with children).
+fn scrolls(role: Role) -> bool {
+    matches!(role, Role::ScrollView | Role::Table)
+}
+
+/// Whether the middle of widget `id` is past the edge of a scroll area it's in, so a click there reaches something else.
+fn hidden_by_scrolling(tree: &fabric_ui::AccessTree, id: fabric_ui::Id) -> bool {
+    let Some(node) = tree.get(id) else { return true };
+    let middle = node.rect.center();
+    let mut parent = node.parent;
+    while let Some(up) = parent.and_then(|id| tree.get(id)) {
+        // (A menu, a choice's list or a dialog opened from inside a scroll area is drawn over it, past its edges too)
+        if matches!(up.role, Role::Menu | Role::ListBox | Role::Dialog | Role::AlertDialog) {
+            return false;
+        }
+        if scrolls(up.role) && !up.rect.expand(1.0).contains(middle) {
+            return true;
+        }
+        parent = up.parent;
+    }
+    false
+}
+
+/// `node` as `tree` has it now: the widget with its id and label, else the nearest of its role and label (an automatic
+/// id counts the widgets above, so it changes when one appears there), else the one with its id (a label that counts).
+fn drawn_now(tree: &fabric_ui::AccessTree, node: &AccessNode) -> Option<AccessNode> {
+    let same = tree.get(node.id).filter(|now| now.role == node.role);
+    if let Some(now) = same.filter(|now| now.label == node.label) {
+        return Some(now.clone());
+    }
+    let away = |n: &AccessNode| (n.rect.center() - node.rect.center()).length();
+    let nearest = tree.all(node.role).into_iter().filter(|n| n.label == node.label).min_by(|a, b| away(a).total_cmp(&away(b)));
+    nearest.or(same).cloned()
+}
+
+/// Whether the pointer, at `at` in the last frame, is on `node` with nothing over it, or what's there instead.
+fn reached(h: &mut Harness, node: &AccessNode, at: Vec2) -> Result<(), String> {
+    let missed = |why: String| Err(format!("{:?} {:?} can't be pointed at: {why}.", node.role, node.label));
+    if !node.rect.contains(at) {
+        return missed(String::from("it moved from under the pointer"));
+    }
+    let Some(hit) = h.ctx().pointer_target() else {
+        // (Text, or a button that's off, takes no press itself)
+        return if node.clickable && !node.disabled { missed(String::from("a press there reaches nothing")) } else { Ok(()) };
+    };
+    if hit == node.id {
+        return Ok(());
+    }
+    let tree = h.tree();
+    let over = tree.get(hit);
+    // (Text in a row or a card: the press is that row's, all round the text)
+    let passive = !node.clickable || node.disabled;
+    if passive && over.is_none_or(|o| o.rect.expand(1.0).contains(node.rect.min) && o.rect.expand(1.0).contains(node.rect.max)) {
+        return Ok(());
+    }
+    missed(over.map_or_else(|| String::from("something else is over it"), |o| format!("{:?} {:?} is over it", o.role, o.label)))
+}
+
+/// The page's own Save (the topmost: the title bar along the window's bottom has a Save too, 2026-12-21).
+fn page_save(r: &mut Recorder) -> Result<AccessNode, String> {
+    r.find(Role::Button, "Save")?;
+    let saves = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Save").map(|n| n.rect.min.y);
+    let topmost = saves.enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |(n, _)| n);
+    r.scroll_into_view_nth(Role::Button, "Save", topmost)
+}
+
+/// Tools open on its Settings tab, the quick settings (the last button of that name: the nav has a Settings too).
+fn settings_tool(r: &mut Recorder) -> Result<(), String> {
+    r.open_tools(900)?;
+    let tab = r.harness.all(Role::ToggleButton).into_iter().filter(|n| n.label == "Settings").max_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x)).ok_or("No Settings tab in Tools")?;
+    r.move_to_node(&tab)?;
+    r.click_here()?;
+    r.wait(900)
+}
+
 /// Files with `path` open in it.
 fn files_on(r: &mut Recorder, path: &str) -> Result<(), String> {
     r.shell.borrow_mut().go("/files");
@@ -741,13 +890,13 @@ fn github(r: &mut Recorder, path: &str) -> Result<(), String> {
 }
 
 /// The reply box of the review thread on line 81 (the first after its title), scrolled into view.
-fn thread_reply(r: &mut Recorder) -> Result<Rect, String> {
+fn thread_reply(r: &mut Recorder) -> Result<AccessNode, String> {
     let title = r.scroll_into_view(Role::Link, "▾ Line 81 · priya-shah")?;
-    let reply = r.harness.all(Role::MultilineTextInput).into_iter().filter(|n| n.rect.min.y > title.max.y).min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y)).ok_or("No reply box under the thread")?;
+    let reply = r.harness.all(Role::MultilineTextInput).into_iter().filter(|n| n.rect.min.y > title.rect.max.y).min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y)).ok_or("No reply box under the thread")?;
     if reply.rect.max.y <= H as f32 - 70.0 {
-        return Ok(reply.rect);
+        return Ok(reply);
     }
-    r.scroll_into_view_nth(Role::MultilineTextInput, &reply.label, r.harness.all(Role::MultilineTextInput).iter().filter(|n| n.label == reply.label && n.rect.min.y < reply.rect.min.y).count())
+    r.bring_into_view(&reply)
 }
 
 /// Processes open in Tools, on the dashboard.
@@ -838,7 +987,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("git-auth", git_page, |r| {
         r.click(Role::Tab, "Auth", 900)?;
         let field = r.find(Role::TextInput, "Personal Access Token (PAT)")?;
-        r.move_to_point(field.center())?;
+        r.move_to_node(&field)?;
         r.click_here()?;
         r.type_text("ghp_example_token_for_this_demo", 35)
     }),
@@ -883,18 +1032,18 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to(Role::Button, "Trust Project & Run")
     }),
     ("page-convert-proxy", onboarding, |r| {
-        // The environment script's PWSH label clicked: its Proxy Terminal version beside it, then Save Proxy, leaving
-        // the page to be saved
+        // The environment script's PWSH label clicked: its Proxy Terminal version beside it, then Convert to Proxy,
+        // leaving the page to be saved
         let label = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Convert to Proxy Terminal").nth(1).ok_or("No second PowerShell block to convert")?;
-        r.move_to_point(label.rect.center())?;
+        r.move_to_node(&label)?;
         r.click_here()?;
         r.wait(1400)?;
-        r.click(Role::Button, "Save Proxy", 1200)?;
+        r.click(Role::Button, "Convert to Proxy", 1200)?;
         r.wait(600)
     }),
     ("page-edit-segment", |r| route(r, &format!("/{}", crate::demo::RELEASE)), |r| {
         let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment to edit")?;
-        r.move_to_point(edit.rect.center())?;
+        r.move_to_node(&edit)?;
         r.click_here()?;
         r.wait(900)?;
         r.move_to(Role::MultilineTextInput, "Segment content")?;
@@ -910,9 +1059,8 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.press(fabric_ui::Key::A, CTRL, 100)?;
         r.type_text("Database Reset", 60)?;
         r.wait(500)?;
-        // (The Navigation Manager's Save, the second: the first is the header's)
-        let save = r.scroll_into_view_nth(Role::Button, "Save", 1)?;
-        r.move_to_point(save.center())
+        let save = page_save(r)?;
+        r.move_to_node(&save)
     }),
     ("page-picture", |r| route(r, &format!("/{}", crate::demo::RELEASE)), |r| {
         // A screenshot dropped onto a segment from the file manager: kept in .taskproxy/media and shown in the page
@@ -921,7 +1069,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         std::fs::create_dir_all(shot.parent().ok_or("No folder for the picture")?).map_err(|err| err.to_string())?;
         std::fs::write(&shot, crate::shell::LOGO).map_err(|err| err.to_string())?;
         let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment to edit")?;
-        r.move_to_point(edit.rect.center())?;
+        r.move_to_node(&edit)?;
         r.click_here()?;
         r.wait(700)?;
         r.move_to(Role::MultilineTextInput, "Segment content")?;
@@ -982,7 +1130,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.type_into(Role::TextInput, "Search the project", "cartTotal", 80)?;
         let found = r.find_starting(Role::ToggleButton, "1  export function cartTotal")?;
         r.wait(1200)?;
-        r.move_to_point(found.center())?;
+        r.move_to_node(&found)?;
         r.click_here()?;
         r.find(Role::Code, "Contents of src/cart.js")?;
         r.wait(1200)?;
@@ -1050,8 +1198,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::ComboBox, "Filter", 600)?;
         r.click(Role::ListBoxOption, "Orphaned", 900)?;
         r.click_starting(Role::Row, "node 1300", 1200)?;
-        let stop = r.find_starting(Role::Button, "Stop with children")?;
-        r.move_to_point(stop.center())?;
+        r.move_to_starting(Role::Button, "Stop with children")?;
         r.wait(800)
     }),
     ("processes-search", processes, |r| {
@@ -1073,7 +1220,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }, |r| {
         r.click(Role::ToggleButton, "Tree", 1400)?;
         let row = r.find_starting(Role::Row, "└ esbuild 1230")?;
-        r.move_to_point(row.center())?;
+        r.move_to_node(&row)?;
         r.wait(900)
     }),
     ("processes-stop", processes, |r| {
@@ -1081,14 +1228,21 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::ListBoxOption, "Orphaned", 900)?;
         r.click_starting(Role::Row, "node 1300", 1000)?;
         r.click_starting(Role::Button, "Stop with children", 1000)?;
+        r.find(Role::Dialog, "Stop Process")?;
         let confirm = r.harness.all(Role::Button).into_iter().rfind(|b| b.label == "Stop").ok_or("No Stop in the question")?;
-        r.move_to_point(confirm.rect.center())?;
+        r.move_to_node(&confirm)?;
         r.wait(1200)
     }),
     ("settings", |r| route(r, "/"), |r| {
-        r.click(Role::Button, "Check for Updates", 1500)
+        // Its tabs, then the quick settings, Tools' Settings tab (never a check for updates: a recording has no network,
+        // and the loop ended on the error, 2026-12-21)
+        r.click(Role::Tab, "Keymap", 1200)?;
+        r.click(Role::Tab, "Projects", 900)?;
+        settings_tool(r)?;
+        r.find(Role::Heading, "Application Updates")?;
+        r.wait(1200)
     }),
-    ("screen-saver", |r| route(r, "/"), |r| {
+    ("screen-saver", |r| route(r, "/").and_then(|_| settings_tool(r)), |r| {
         r.move_to(Role::Image, "Preview of Rainbow Shimmer")?;
         r.wait(2400)?;
         for saver in ["Drifting Stars", "Drifting Clock"] {
@@ -1098,8 +1252,8 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::CheckBox, "Start when this computer is idle", 900)?;
         r.move_to(Role::Button, "Start Now")
     }),
-    ("script-performance", |r| route(r, "/"), |r| {
-        // Performance is one of Settings' quick settings, a card under its heading, not a tab
+    ("script-performance", |r| route(r, "/").and_then(|_| settings_tool(r)), |r| {
+        // Performance is one of the quick settings, a card under its heading on Tools' Settings tab
         r.move_to(Role::Heading, "Performance")?;
         r.wait(700)?;
         r.click(Role::RadioButton, "Low", 900)?;
@@ -1135,13 +1289,13 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }),
     ("ai-page-draft", |r| with_ai(r, |r| route(r, &format!("/{}", crate::demo::RELEASE))), |r| {
         let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment to edit")?;
-        r.move_to_point(edit.rect.center())?;
+        r.move_to_node(&edit)?;
         r.click_here()?;
         r.wait(900)?;
         r.type_into(Role::TextInput, "What should this part of the page say? Describe it, or how to change what is there now.", "Add the steps to tag and publish the release after these checks", 30)?;
         // (The segment's own Write with AI, after the page's)
         let write = r.harness.all(Role::Button).into_iter().rfind(|b| b.label == "Write with AI").ok_or("No Write with AI for the segment")?;
-        r.move_to_point(write.rect.center())?;
+        r.move_to_node(&write)?;
         r.click_here()?;
         r.wait_for_value(Role::MultilineTextInput, "Segment content", "Check these")?;
         r.wait(600)
@@ -1183,14 +1337,14 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Manage favorite scripts", 1000)?;
         r.click(Role::Button, "Add Script", 1000)?;
         let add = r.find_starting(Role::Button, "Add Start")?;
-        r.move_to_point(add.center())?;
+        r.move_to_node(&add)?;
         r.click_here()?;
         r.wait(1200)?;
         r.move_to(Role::TextInput, "Name")?;
         r.wait(800)?;
         // The new favorite, last in the bar, clicked: its run played
         let icon = r.harness.all(Role::Button).into_iter().rfind(|b| b.rect.min.y > H as f32 - 80.0).ok_or("No favorite in the bar")?;
-        r.move_to_point(icon.rect.center())?;
+        r.move_to_node(&icon)?;
         r.show_click()?;
         let app = r.app.clone();
         r.play(&app, "favorite-dev", "npm run dev", crate::demo::DEV_RUN, None)?;
@@ -1223,7 +1377,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         route(r, "/")
     }, |r| {
         let icon = r.find_starting(Role::Button, "Acme Storefront's icon")?;
-        r.move_to_point(icon.center())?;
+        r.move_to_node(&icon)?;
         r.click_here()?;
         r.wait(900)?;
         r.move_to(Role::Button, "storefront-mono.svg")?;
@@ -1265,7 +1419,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         // Gemma 3 12B, the seventh model not pulled yet
         let pull = r.scroll_into_view_nth(Role::Button, "Pull", 6)?;
         r.wait(900)?;
-        r.move_to_point(pull.center())?;
+        r.move_to_node(&pull)?;
         r.click_here()?;
         r.wait(3600)?;
         r.click(Role::Tab, "Installed Models", 1800)
@@ -1327,13 +1481,13 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Review Changes", 1400)?;
         r.click(Role::Link, "Diff", 1800)?;
         let commit = r.find_starting(Role::Button, "Commit in ")?;
-        r.move_to_point(commit.center())?;
+        r.move_to_node(&commit)?;
         r.click_here()?;
         r.wait(2600)?;
         r.click(Role::Tab, "Pull Requests", 700)?;
         r.type_into(Role::TextInput, "Title", "Link the shared header", 50)?;
         let open = r.find_starting(Role::Button, "Open ")?;
-        r.move_to_point(open.center())?;
+        r.move_to_node(&open)?;
         r.click_here()?;
         r.click(Role::Button, "Open Them", 2600)
     }),
@@ -1349,7 +1503,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         // (A browser signed in to the account connects without asking, and is listed)
         taskproxy::shell_view::testing::play_browser_asking(&r.app, "Chrome on Pixel 8")?;
         let browser = r.find_starting(Role::Label, "Chrome on Pixel 8")?;
-        r.move_to_point(browser.center())?;
+        r.move_to_node(&browser)?;
         r.wait(1000)?;
         r.move_to(Role::Button, "Disconnect").or_else(|_| r.move_to(Role::Button, "Remove"))
     }),
@@ -1391,7 +1545,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.wait(2200)?;
         taskproxy::shell_view::testing::approve_myfi("Sam Rivera");
         let signed_in = r.find_starting(Role::Button, "Signed in as Sam Rivera").or_else(|_| r.find_starting(Role::Label, "Signed in as Sam Rivera"))?;
-        r.move_to_point(signed_in.center())?;
+        r.move_to_node(&signed_in)?;
         r.wait(600)
     }),
     ("page-import", |r| with_ai(r, |r| {
@@ -1400,7 +1554,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }), |r| {
         r.click(Role::ComboBox, "Folder", 700)?;
         let docs = r.find_starting(Role::ListBoxOption, "docs (")?;
-        r.move_to_point(docs.center())?;
+        r.move_to_node(&docs)?;
         r.click_here()?;
         r.wait(800)?;
         r.click(Role::Button, "Suggest with AI", 400)?;
@@ -1418,10 +1572,10 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("jira/change-in-place", |r| jira(r, "/plugin/jira/issues"), |r| {
         r.click(Role::Button, "In Progress ▾", 900)?;
         let options = r.harness.all(Role::ListBoxOption);
-        let (first, second) = (options.first().ok_or("No status options")?.rect, options.get(1).ok_or("One status option")?.rect);
-        r.move_to_point(first.center())?;
+        let (first, second) = (options.first().ok_or("No status options")?, options.get(1).ok_or("One status option")?);
+        r.move_to_node(first)?;
         r.wait(400)?;
-        r.move_to_point(second.center())?;
+        r.move_to_node(second)?;
         r.wait(500)?;
         r.press(fabric_ui::Key::Escape, fabric_ui::Modifiers::NONE, 400)
     }),
@@ -1434,18 +1588,18 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Link, "ATL-142", 1600)?;
         r.find_starting(Role::Heading, "ATL-142").or_else(|_| r.find_starting(Role::Label, "ATL-142 Show CI"))?;
         let section = r.find_starting(Role::Link, "▾").or_else(|_| r.find_starting(Role::Link, "▸"))?;
-        r.move_to_point(section.center())?;
+        r.move_to_node(&section)?;
         r.wait(800)?;
         r.click(Role::Button, "Close", 600)
     }),
     ("jira/issue-parents", |r| jira(r, "/plugin/jira/issue?key=ATL-142"), |r| {
         let first = r.find_starting(Role::Link, "▾").or_else(|_| r.find_starting(Role::Link, "▸"))?;
-        r.move_to_point(first.center())?;
+        r.move_to_node(&first)?;
         r.click_here()?;
         r.wait(900)?;
         for at in 1..3 {
             if let Some(next) = r.harness.all(Role::Link).into_iter().filter(|b| b.label.starts_with('▸') || b.label.starts_with('▾')).nth(at) {
-                r.move_to_point(next.rect.center())?;
+                r.move_to_node(&next)?;
                 r.wait(600)?;
             }
         }
@@ -1453,15 +1607,15 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     }),
     ("jira/views", |r| jira(r, "/plugin/jira/views"), |r| {
         let row = r.find(Role::Label, "Team view")?;
-        r.move_to_point(row.center())?;
+        r.move_to_node(&row)?;
         r.wait(500)?;
-        let edit = r.harness.all(Role::Link).into_iter().filter(|l| l.label == "Edit").find(|l| (l.rect.center().y - row.center().y).abs() < 20.0).ok_or("No Edit on Team view's row")?;
-        r.move_to_point(edit.rect.center())
+        let edit = r.harness.all(Role::Link).into_iter().filter(|l| l.label == "Edit").find(|l| (l.rect.center().y - row.rect.center().y).abs() < 20.0).ok_or("No Edit on Team view's row")?;
+        r.move_to_node(&edit)
     }),
     ("jira/create-issue", |r| jira(r, "/plugin/jira/create?project=ATL"), |r| {
         r.type_into(Role::TextInput, "Summary", "Show deploy status beside CI", 45)?;
         let description = r.find_starting(Role::MultilineTextInput, "Markdown:")?;
-        r.move_to_point(description.center())?;
+        r.move_to_node(&description)?;
         r.click_here()?;
         r.type_text("Teams want to see **deploys** next to builds.", 30)?;
         r.move_to(Role::Button, "Create issue")
@@ -1470,10 +1624,10 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click_starting(Role::Link, "Sam Lee: Icons are in.", 1000)?;
         r.find_starting(Role::Paragraph, "Design is in the Release Visibility doc").or_else(|_| r.find_starting(Role::Label, "Design is in the Release Visibility doc"))?;
         let body = r.harness.all(Role::MultilineTextInput).into_iter().last().ok_or("No comment box")?;
-        r.move_to_point(body.rect.center())?;
+        r.move_to_node(&body)?;
         r.click_here()?;
         r.type_text("Ready for review @pr", 60)?;
-        r.find_starting(Role::ListBoxOption, "Priya").or_else(|_| r.harness.all(Role::ListBoxOption).first().map(|o| o.rect).ok_or_else(|| String::from("No mention suggested")))?;
+        r.find_starting(Role::ListBoxOption, "Priya").or_else(|_| r.harness.all(Role::ListBoxOption).first().cloned().ok_or_else(|| String::from("No mention suggested")))?;
         r.wait(700)?;
         r.press(fabric_ui::Key::Enter, fabric_ui::Modifiers::NONE, 200)?;
         r.type_text("can you take a look?", 60)?;
@@ -1511,16 +1665,16 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("jira/view-editor", |r| jira(r, "/plugin/jira/views?edit=1"), |r| {
         // The Grandparent layer's own field list and Add, the third of each
         let field = r.scroll_into_view_nth(Role::ComboBox, "Add a field", 2)?;
-        r.move_to_point(field.center())?;
+        r.move_to_node(&field)?;
         r.click_here()?;
         r.wait(400)?;
         r.click(Role::ListBoxOption, "Status", 500)?;
         let add = r.scroll_into_view_nth(Role::Button, "Add", 2)?;
-        r.move_to_point(add.center())?;
+        r.move_to_node(&add)?;
         r.click_here()?;
         r.wait(1200)?;
         let added = r.harness.all(Role::Label).into_iter().rfind(|l| l.label == "Status").ok_or("No Status row")?;
-        r.move_to_point(added.rect.center())
+        r.move_to_node(&added)
     }),
     ("github/issues", |r| github(r, "/plugin/github/issues"), |r| {
         // (Over the issues, then a label added to one in place)
@@ -1537,7 +1691,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
     ("github/issue", |r| github(r, "/plugin/github/issues"), |r| {
         // (A row opens its issue beside the list)
         let row = r.find(Role::Label, "#12")?;
-        r.move_to_point(row.center())?;
+        r.move_to_node(&row)?;
         r.click_here()?;
         r.wait(1200)?;
         r.move_to(Role::TextInput, "Branch name")?;
@@ -1552,7 +1706,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to(Role::Link, "▾ Line 81 · priya-shah")?;
         r.wait(700)?;
         let reply = thread_reply(r)?;
-        r.move_to_point(reply.center())?;
+        r.move_to_node(&reply)?;
         r.click_here()?;
         r.type_text("Done: 0 now means the default, 30 seconds.", 40)?;
         r.move_to(Role::Button, "Reply")
@@ -1562,7 +1716,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Write with AI", 1400)?;
         r.find(Role::Button, "Clear the draft")?;
         let description = r.find_starting(Role::MultilineTextInput, "Markdown.")?;
-        r.move_to_point(description.center())?;
+        r.move_to_node(&description)?;
         r.wait(900)?;
         r.move_to(Role::Button, "Open pull request")
     }),
@@ -1581,12 +1735,12 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.move_to(Role::Link, "▾ Line 81 · priya-shah")?;
         r.wait(600)?;
         let reply = thread_reply(r)?;
-        r.move_to_point(reply.center())
+        r.move_to_node(&reply)
     }),
     ("github/actions", |r| github(r, "/plugin/github/actions"), |r| {
         // (A row opens its run beside the list, and Show log its failed job's log in the run's place)
         let row = r.find_starting(Role::Label, "Wait up to 30 seconds for a login #412")?;
-        r.move_to_point(row.center())?;
+        r.move_to_node(&row)?;
         r.click_here()?;
         r.wait(1000)?;
         r.click(Role::Button, "Show log", 1200)?;
@@ -1595,12 +1749,12 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.type_into(Role::TextInput, "Search the log", "login", 80)?;
         // (The log's own Search, on its field's row, not the header's)
         let field = r.find(Role::TextInput, "Search the log")?;
-        let search = r.harness.all(Role::Button).into_iter().find(|b| b.label == "Search" && b.rect.min.x >= field.max.x && b.rect.min.y < field.max.y && b.rect.max.y > field.min.y).ok_or("No Search beside the log's field")?;
-        r.move_to_point(search.rect.center())?;
+        let search = r.harness.all(Role::Button).into_iter().find(|b| b.label == "Search" && b.rect.min.x >= field.rect.max.x && b.rect.min.y < field.rect.max.y && b.rect.max.y > field.rect.min.y).ok_or("No Search beside the log's field")?;
+        r.move_to_node(&search)?;
         r.click_here()?;
         r.wait(1000)?;
         let found = r.find_starting(Role::Paragraph, "4 lines contain 'login'")?;
-        r.move_to_point(found.center())
+        r.move_to_node(&found)
     }),
     ("tools-drawer", onboarding, |r| {
         r.open_tools(1000)?;
@@ -1672,7 +1826,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Preview Replace", 1600)?;
         r.click(Role::Link, "Changes", 1800)?;
         let replace = r.find_starting(Role::Button, "Replace in ")?;
-        r.move_to_point(replace.center())?;
+        r.move_to_node(&replace)?;
         r.click_here()?;
         r.wait(1600)?;
         r.type_into(Role::MultilineTextInput, "Commit message", "Feature: Use the API's new address", 40)?;
@@ -1716,7 +1870,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::RadioButton, "Tasks", 1000)?;
         let from = r.find(Role::ToggleButton, "Task Renew the staging certificate")?;
         let to = r.find(Role::ToggleButton, "Task Sort codes by when they apply")?;
-        r.drag(from.center(), fabric_ui::vec2(to.center().x, to.min.y + 4.0))?;
+        r.drag(&from, from.rect.center(), vec2(to.rect.center().x, to.rect.min.y + 4.0))?;
         r.wait(1800)
     }),
     ("tasks-story", tasks_page, |r| {
@@ -1912,7 +2066,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Save Connection", 1200)?;
         r.click(Role::Button, "Test Orders", 0)?;
         let tested = r.find_starting(Role::Label, "Connected: ")?;
-        r.move_to_point(tested.center())?;
+        r.move_to_node(&tested)?;
         r.wait(1200)
     }),
     ("page-query", |r| {
@@ -1961,7 +2115,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         status["domains"] = serde_json::json!(["acme.internal"]);
         taskproxy::shell_view::testing::send_event(&app, taskproxy::services::vpn::CHANGED, status);
         let connected = r.find_starting(Role::Label, "Connected for ")?;
-        r.move_to_point(connected.center())?;
+        r.move_to_node(&connected)?;
         r.wait(1200)
     }),
     ("agents", |r| with_ai(r, |r| {
@@ -1977,7 +2131,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Save Agent", 1200)?;
         r.click(Role::Button, "Run Release notes", 0)?;
         let running = r.find(Role::Label, "Running")?;
-        r.move_to_point(running.center())?;
+        r.move_to_node(&running)?;
         r.find(Role::Label, "Done")?;
         r.wait(800)?;
         r.click_starting(Role::Button, "Steps (", 1800)
@@ -1994,7 +2148,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.find(Role::Label, "Waiting for you").map(|_| ())
     }), |r| {
         let asked = r.find_starting(Role::Label, "It wants to use write_file")?;
-        r.move_to_point(asked.center())?;
+        r.move_to_node(&asked)?;
         r.wait(1800)?;
         r.click(Role::Button, "Approve", 0)?;
         r.find(Role::Label, "Done")?;
@@ -2008,14 +2162,14 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.open_tools(700)?;
         r.click(Role::ToggleButton, "AI", 1400)?;
         r.click(Role::Button, "Suggest the project's parts", 300)?;
-        // (Tools closed while AI answers, so the dialog and the list show whole)
-        r.click(Role::Button, "Close Tools", 0)?;
         r.find(Role::Dialog, "Suggest Parts with AI")?;
         r.wait(1600)?;
         // (Left out: only what's ticked is saved)
         r.click(Role::CheckBox, "Navigation", 900)?;
         r.click(Role::Button, "Apply", 0)?;
         r.find(Role::Label, "Parts saved.")?;
+        // (Tools closed once the dialog, which covers it, is done, so the list shows whole)
+        r.click(Role::Button, "Close Tools", 0)?;
         r.wait(1200)
     }),
     ("ai-chats", |r| with_ai(r, |r| {
@@ -2131,9 +2285,9 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         // row, scrolls the table's columns there)
         let row = r.find_starting(Role::Row, "Replace")?;
         let table = r.find(Role::Table, "Keyboard shortcuts")?;
-        r.move_to_point(vec2(row.min.x + 120.0, row.center().y))?;
+        r.move_to_point(vec2(row.rect.min.x + 120.0, row.rect.center().y))?;
         for _ in 0..30 {
-            if r.harness.query(Role::Button, "Done").is_some_and(|n| n.rect.min.x > table.min.x && n.rect.max.x < table.max.x - 24.0) {
+            if r.harness.query(Role::Button, "Done").is_some_and(|n| n.rect.min.x > table.rect.min.x && n.rect.max.x < table.rect.max.x - 24.0) {
                 break;
             }
             r.frame(UiInput { wheel: vec2(-60.0, 0.0), ..Default::default() })?;
@@ -2145,7 +2299,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.wait(1800)?;
         r.click(Role::Button, "Swap", 900)?;
         // (Scrolled back to the actions' names, to show which has which key now: over the row, where it was)
-        r.move_to_point(vec2(row.min.x + 120.0, row.center().y))?;
+        r.move_to_point(vec2(row.rect.min.x + 120.0, row.rect.center().y))?;
         for _ in 0..30 {
             r.frame(UiInput { wheel: vec2(60.0, 0.0), ..Default::default() })?;
             r.wait(30)?;
@@ -2165,7 +2319,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.wait(600)?;
         r.click(Role::Button, "Send request: Recent orders", 0)?;
         let status = r.find_starting(Role::Label, "200 OK")?;
-        r.move_to_point(status.center())?;
+        r.move_to_node(&status)?;
         r.wait(1500)?;
         r.move_to(Role::RadioButton, "Tree")?;
         r.wait(1500)
@@ -2198,7 +2352,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Save Messages", 0)?;
         r.find(Role::Label, "The messages' wording is saved.")?;
         let saved = r.scroll_into_view(Role::Label, "The messages' wording is saved.")?;
-        r.move_to_point(saved.center())?;
+        r.move_to_node(&saved)?;
         r.wait(600)
     }),
     ("jira/start-timer", |r| {
@@ -2208,7 +2362,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Start Timer", 900)?;
         // (The header's timer running on the issue)
         let timer = r.find_starting(Role::Button, "ATL-142 0:")?;
-        r.move_to_point(timer.center())?;
+        r.move_to_node(&timer)?;
         r.wait(3500)?;
         r.click(Role::Button, "Stop the ticket's timer", 900)?;
         r.move_to(Role::TextInput, "Minutes")?;
@@ -2321,7 +2475,7 @@ pub const VIDEOS: &[(&str, Loop, Loop)] = &[
     ("page-script-environment", onboarding, |r| {
         r.caption("Team pages hold the steps, and the scripts that do them", 2400)?;
         let run = r.scroll_into_view(Role::Button, RUN)?;
-        r.move_to_point(run.center() + vec2(0.0, 40.0))?;
+        r.move_to_point(run.rect.center() + vec2(0.0, 40.0))?;
         r.caption("This script uses the apiBaseUrl variable", 2200)?;
         r.caption("Open the Variables tab of Tools to choose an environment", 0)?;
         r.open_tools(900)?;
@@ -2385,9 +2539,8 @@ pub const VIDEOS: &[(&str, Loop, Loop)] = &[
         r.type_into(Role::TextInput, "Search / Filter Icons", "database", 70)?;
         r.wait(1500)?;
         r.click_starting(Role::Button, "database", 800)?;
-        // (The Navigation Manager's Save, the second: the first is the header's)
-        let save = r.scroll_into_view_nth(Role::Button, "Save", 1)?;
-        r.move_to_point(save.center())?;
+        let save = page_save(r)?;
+        r.move_to_node(&save)?;
         r.click_here()?;
         r.wait(1500)?;
         r.caption("Open the new page and add content", 0)?;
@@ -2402,18 +2555,22 @@ pub const VIDEOS: &[(&str, Loop, Loop)] = &[
         r.type_into(Role::TextInput, "Heading text", "Reset your local database", 22)?;
         r.wait(700)?;
         r.click(Role::Button, "Edit segment", 900)?;
-        r.click(Role::Button, "Add", 900)?;
+        // (The Add under the segments: the one above them puts the steps before their heading, 2026-12-21)
+        let last = r.harness.all(Role::Button).iter().filter(|n| n.label == "Add").count().saturating_sub(1);
+        let add = r.scroll_into_view_nth(Role::Button, "Add", last)?;
+        r.move_to_node(&add)?;
+        r.click_here()?;
+        r.wait(900)?;
         r.caption("Write steps in markdown. A pwsh block becomes a script with a Run button", 0)?;
-        r.type_into(Role::MultilineTextInput, "Segment content", "Drops and reseeds the local database. Your data is lost.\n\n```pwsh\n$databaseName = 'acme_dev'\nnpm run db:reset -- --database $databaseName\n```", 22)?;
+        r.type_into(Role::MultilineTextInput, "Segment content", "Drops and reseeds the local database. Your data is lost.\n\n```pwsh\n$ErrorActionPreference = 'Stop'\n$databaseName = 'acme_dev'\nif (-not (Get-Command npm -ErrorAction SilentlyContinue)) { throw 'npm was not found. Install Node.js first.' }\nnpm run db:reset -- --database $databaseName\nif ($LASTEXITCODE -ne 0) { throw \"The reset failed with exit code $LASTEXITCODE.\" }\n```", 22)?;
         r.wait(700)?;
         let edit = r.harness.all(Role::Button).into_iter().filter(|n| n.label == "Edit segment").nth(1).ok_or("No second segment")?;
-        r.move_to_point(edit.rect.center())?;
+        r.move_to_node(&edit)?;
         r.click_here()?;
         r.wait(1200)?;
         r.caption("Save, and commit the page to share it with your team", 0)?;
-        // (The page's Save, the second: the first is the header's)
-        let save = r.scroll_into_view_nth(Role::Button, "Save", 1)?;
-        r.move_to_point(save.center())?;
+        let save = page_save(r)?;
+        r.move_to_node(&save)?;
         r.click_here()?;
         r.wait(2500)?;
         r.caption("", 0)
@@ -2522,6 +2679,83 @@ mod tests {
         for empty in [&["--record", "out", "--only", " "][..], &["--record", "out", "--only"], &["--only", "--record", "out"]] {
             assert_eq!(only_of(&args(empty), false), Err(String::from("--only needs the name of a loop or video.")), "{empty:?}");
         }
+    }
+
+    /// A widget past the edge of the scroll area it's in is known to be out of sight until it's scrolled to.
+    #[test]
+    fn a_widget_scrolled_out_of_sight_is_known() {
+        let mut h = Harness::new(|ui| {
+            ui.scroll_area("list", 200.0, |ui| {
+                ui.button("First");
+                ui.add_space(400.0);
+                ui.button("Last");
+            });
+        });
+        h.set_size(vec2(300.0, 600.0)).steps(2);
+        let hidden = |h: &Harness, label: &str| hidden_by_scrolling(h.tree(), h.get(Role::Button, label).id);
+        assert!(!hidden(&h, "First") && hidden(&h, "Last"), "{}", h.tree().dump());
+        h.scroll_at(vec2(100.0, 100.0), vec2(0.0, -2000.0)).steps(3);
+        assert!(hidden(&h, "First") && !hidden(&h, "Last"), "{}", h.tree().dump());
+    }
+
+    /// A button under one that floats over it isn't reached, though it's in sight, and one clear of it is.
+    #[test]
+    fn a_widget_covered_by_another_is_not_reached() {
+        let mut h = Harness::new(|ui| {
+            ui.button("Save");
+            ui.add_space(100.0);
+            ui.button("Cancel");
+            ui.label("Saved just now");
+            ui.floating_area("help", Rect::from_min_size(vec2(0.0, 0.0), vec2(200.0, 60.0)), |ui| ui.button("Help"));
+        });
+        h.set_size(vec2(400.0, 400.0)).steps(2);
+        let mut to = |role: Role, label: &str| {
+            let node = h.get(role, label);
+            h.hover_at(node.rect.center());
+            reached(&mut h, &node, node.rect.center())
+        };
+        assert_eq!(to(Role::Button, "Cancel"), Ok(()));
+        assert_eq!(to(Role::Label, "Saved just now"), Ok(()));
+        assert_eq!(to(Role::Button, "Save"), Err(String::from("Button \"Save\" can't be pointed at: Button \"Help\" is over it.")));
+    }
+
+    /// A widget looked for again is found where it is now, whatever was added above it, and one that's gone isn't.
+    #[test]
+    fn a_widget_that_moved_or_went_is_known() {
+        let mut h = Harness::new_state(|ui, shown: &mut (bool, bool)| {
+            if shown.0 {
+                ui.button("Notice");
+            }
+            if shown.1 {
+                ui.button("Save");
+            }
+        }, (false, true));
+        h.set_size(vec2(400.0, 400.0)).step();
+        let save = h.get(Role::Button, "Save");
+        h.state_mut().0 = true;
+        h.step();
+        let now = drawn_now(h.tree(), &save).unwrap();
+        assert!(now.label == "Save" && now.rect.min.y > save.rect.min.y, "{now:?}");
+        h.state_mut().1 = false;
+        h.step();
+        assert!(drawn_now(h.tree(), &save).is_none_or(|n| n.label != "Save"));
+    }
+
+    /// A dialog opened from inside a scroll area is drawn over it, so its buttons aren't hidden by it.
+    #[test]
+    fn a_dialog_opened_from_a_scroll_area_is_in_sight() {
+        let mut h = Harness::new(|ui| {
+            ui.scroll_area("page", 60.0, |ui| {
+                let mut open = true;
+                crate::layout::DialogForm::new("Choose a File", &[crate::widgets::Action::new("Choose", "primary")]).show(ui, &mut open, |ui| {
+                    ui.add_space(200.0);
+                });
+            });
+        });
+        h.set_size(vec2(600.0, 600.0)).steps(3);
+        let choose = h.get(Role::Button, "Choose");
+        assert!(choose.rect.min.y > 60.0, "past the scroll area's edge");
+        assert!(!hidden_by_scrolling(h.tree(), choose.id), "{}", h.tree().dump());
     }
 
     /// The Dependencies loop's notice is a button on the Vulnerable list, and opens the notice (2026-12-09: the

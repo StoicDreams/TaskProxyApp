@@ -145,7 +145,10 @@ param(
 $answer = Read-Host "Deploy the current branch to $Environment? [y/N]"
 if ($answer -ne 'y') { Write-Host 'Cancelled'; exit 1 }
 
-if (-not $SkipBuild) { npm run build }
+if (-not $SkipBuild) {
+    npm run build
+    if ($LASTEXITCODE -ne 0) { throw "The build failed with exit code $LASTEXITCODE." }
+}
 Write-Host "Deploying to $Environment" -ForegroundColor Cyan
 ./tools/publish.ps1 -Target $Environment -Token $Token
 "#;

@@ -387,7 +387,7 @@ async fn a_coding_job_that_cant_make_its_worktree_leaves_no_branch() {
     let id = agent_run(app.clone(), String::from("fixer"), scripted(Vec::new(), Arc::default())).unwrap();
     until("ended", || job_of(&app, &id).state != "running").await;
     assert_eq!(job_of(&app, &id).state, "failed", "{:?}", job_of(&app, &id));
-    let left: Vec<String> = repo.branches(Some(git2::BranchType::Local)).unwrap().flatten().filter_map(|(branch, _)| branch.name().ok().flatten().map(String::from)).filter(|name| name.starts_with("agent/")).collect();
+    let left: Vec<String> = repo.branches(Some(git2::BranchType::Local)).unwrap().flatten().filter_map(|(branch, _)| branch.name().ok().map(String::from)).filter(|name| name.starts_with("agent/")).collect();
     assert!(left.is_empty(), "{left:?}");
 }
 

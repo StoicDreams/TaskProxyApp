@@ -45,8 +45,9 @@ fn last_changes(repo: &git2::Repository, paths: &BTreeSet<String>) -> BTreeMap<S
         let tree = commit.tree().ok();
         let parent = commit.parent(0).ok().and_then(|p| p.tree().ok());
         let mut options = git2::DiffOptions::new();
+        // (A path git can't take is in no commit)
         for p in paths.iter().filter(|p| !found.contains_key(*p)) {
-            options.pathspec(p);
+            let _ = options.pathspec(p);
         }
         options.disable_pathspec_match(true);
         let Ok(diff) = repo.diff_tree_to_tree(parent.as_ref(), tree.as_ref(), Some(&mut options)) else { continue };
@@ -129,7 +130,7 @@ pub fn changes_since_page(root: &Path, id: &str) -> Result<String, String> {
         let tree = commit.tree().ok();
         let parent = commit.parent(0).ok().and_then(|p| p.tree().ok());
         let mut options = git2::DiffOptions::new();
-        options.pathspec(&page_path).disable_pathspec_match(true);
+        options.pathspec(&page_path).map_err(|e| e.to_string())?.disable_pathspec_match(true);
         if repo.diff_tree_to_tree(parent.as_ref(), tree.as_ref(), Some(&mut options)).is_ok_and(|d| d.deltas().len() > 0) {
             page_commit = Some(commit);
             break;
@@ -144,7 +145,7 @@ pub fn changes_since_page(root: &Path, id: &str) -> Result<String, String> {
     }
     let mut options = git2::DiffOptions::new();
     for path in &named {
-        options.pathspec(path);
+        options.pathspec(path).map_err(|e| e.to_string())?;
     }
     options.disable_pathspec_match(true);
     let diff = repo.diff_tree_to_tree(page_commit.tree().ok().as_ref(), Some(&head), Some(&mut options)).map_err(|e| e.to_string())?;

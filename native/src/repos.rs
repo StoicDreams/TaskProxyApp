@@ -795,7 +795,7 @@ impl Repos {
             self.refresh();
             self.call("plugin_list", json!({}), |r| Incoming::Plugins(r.unwrap_or(Value::Null)));
         }
-        ui.scroll_area("repos", f32::INFINITY, |ui| {
+        crate::layout::scroll_clear_of_help(ui, "repos", f32::INFINITY, |ui| {
             let idle = !self.going();
             let pressed = crate::layout::screen_header(
                 ui,

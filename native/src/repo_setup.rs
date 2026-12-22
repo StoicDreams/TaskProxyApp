@@ -36,12 +36,12 @@ impl Author {
 
     /// Makes `dir` a repository on `branch` with nothing committed.
     pub fn init_on(&self, dir: &Path, branch: &str) -> Result<(), String> {
-        Repository::init_opts(dir, RepositoryInitOptions::new().initial_head(branch)).map(|_| ()).map_err(|e| err("init", dir, e))
+        RepositoryInitOptions::new().initial_head(branch).and_then(|options| Repository::init_opts(dir, options)).map(|_| ()).map_err(|e| err("init", dir, e))
     }
 
     /// Makes `dir` a bare repository on `main`, as a remote is.
     pub fn init_bare(&self, dir: &Path) -> Result<(), String> {
-        Repository::init_opts(dir, RepositoryInitOptions::new().bare(true).initial_head("main")).map(|_| ()).map_err(|e| err("init --bare", dir, e))
+        RepositoryInitOptions::new().bare(true).initial_head("main").and_then(|options| Repository::init_opts(dir, options)).map(|_| ()).map_err(|e| err("init --bare", dir, e))
     }
 
     /// Stages everything in `dir`, as `git add -A`: new, changed and removed files, leaving out what's ignored.
@@ -120,7 +120,7 @@ impl Author {
     pub fn clone(&self, remote: &str, dir: &Path, branch: Option<&str>) -> Result<(), String> {
         let mut builder = git2::build::RepoBuilder::new();
         if let Some(branch) = branch {
-            builder.branch(branch);
+            builder.branch(branch).map_err(|e| err("clone", dir, e))?;
         }
         builder.clone(remote, dir).map(|_| ()).map_err(|e| err("clone", dir, e))
     }
@@ -220,7 +220,7 @@ mod tests {
         let theirs = repo.find_reference("refs/remotes/origin/feature").unwrap().peel_to_commit().unwrap();
         assert_eq!(theirs.summary().unwrap(), Some("Theirs"));
         let upstream = repo.find_branch("feature", BranchType::Local).unwrap().upstream().unwrap();
-        assert_eq!(upstream.name().unwrap(), Some("origin/feature"));
+        assert_eq!(upstream.name().unwrap(), "origin/feature");
         assert_eq!(theirs.author().name().ok(), Some("Test"));
     }
 }

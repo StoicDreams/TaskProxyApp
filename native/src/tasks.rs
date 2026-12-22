@@ -832,7 +832,7 @@ impl TasksPage {
             crate::layout::ListDetail::new("Items and the item chosen", ("Items", "Item")),
             reveal,
             |ui| ui.scroll_area("tasks-list", f32::INFINITY, |ui| me.borrow_mut().list_ui(ui, &items)),
-            |ui| ui.scroll_area("tasks-item", f32::INFINITY, |ui| me.borrow_mut().item_ui(ui, &list)),
+            |ui| crate::layout::scroll_clear_of_help(ui, "tasks-item", f32::INFINITY, |ui| me.borrow_mut().item_ui(ui, &list)),
         );
     }
 
@@ -1221,7 +1221,7 @@ impl TasksPage {
                 })
             },
             |ui| {
-                ui.scroll_area("stories-story", f32::INFINITY, |ui| {
+                crate::layout::scroll_clear_of_help(ui, "stories-story", f32::INFINITY, |ui| {
                     let me = me.borrow();
                     match stories.iter().find(|s| s["id"].as_str() == me.story_chosen.as_deref()) {
                         Some(story) => {
