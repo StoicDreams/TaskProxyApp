@@ -867,8 +867,10 @@ impl Variables {
             .collect();
         // The environment chosen at the left, Manage Environments at the right
         let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+        let icons = env_icons(&environments);
+        let icons: Vec<&str> = icons.iter().map(String::as_str).collect();
         let mut at = names.iter().position(|n| *n == active).unwrap_or(0);
-        let (chose, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::select(ui, "Environment:", &mut at, &labels).changed(), &[crate::widgets::Action::icon("Manage Environments", "sliders", "")]);
+        let (chose, pressed) = crate::widgets::action_row(ui, |ui| crate::widgets::select_with(ui, "Environment:", &mut at, &labels, &icons, fabric_ui::TileSelect::default()).changed(), &[crate::widgets::Action::icon("Manage Environments", "sliders", "")]);
         if chose {
             let name = names[at].clone();
             self.choose_environment(&name);
@@ -1158,6 +1160,11 @@ pub fn env_color(env: &Value) -> String {
     } else {
         String::from("info")
     }
+}
+
+/// Each environment's icon where one is chosen, the title bar and the Project tab alike: a dot in its colour.
+pub fn env_icons(environments: &[Value]) -> Vec<String> {
+    environments.iter().map(|env| format!("circle|fill|theme:{}", env_color(env))).collect()
 }
 
 /// The scope tabs, in order, and their names as each project keeps the one last shown (`_varScope`).

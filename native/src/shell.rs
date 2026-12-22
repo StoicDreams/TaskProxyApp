@@ -17,6 +17,9 @@ pub const FAVORITES_H: f32 = 50.0;
 /// Where it's kept which side of the window the title bar is along: "top", or the bottom (anything else).
 pub const TITLE_BAR_KEY: &str = "app-title-bar";
 
+/// The least room in the title bar for the environment's "This computer:" label, shown over another computer's screen.
+const OURS_LABEL_ROOM: f32 = 800.0;
+
 /// Whether the title bar is along the window's top (Settings' Title Bar), rather than its bottom.
 pub fn title_bar_top(app: &AppCtx) -> bool {
     shell_view::app_value(app, TITLE_BAR_KEY) == "top"
@@ -596,6 +599,8 @@ pub struct Shell {
     tools_button: Option<Rect>,
     /// How wide the bar's buttons were last drawn, for placing them against its right end.
     bar_buttons_w: f32,
+    /// The bar's room for its title, favorites and buttons, as last drawn.
+    bar_room: f32,
     /// The nav's pages' height and the project picker's, as last drawn, for laying the nav out from the bottom up.
     nav_list_h: f32,
     nav_picker_h: f32,
@@ -745,6 +750,7 @@ impl Shell {
             tools_button: None,
             // (Until they're measured: about as wide as eight of them)
             bar_buttons_w: 352.0,
+            bar_room: 0.0,
             nav_list_h: 0.0,
             nav_picker_h: 44.0,
             nav_scrolled_for: None,
@@ -2994,11 +3000,12 @@ impl Shell {
     }
 
     /// The open project's environment, chosen in the header: each in its colour (Variables, Manage), a protected one
-    /// saying so.
+    /// saying so. While another computer's screen is shown, which has a bar and an environment of its own, this one says
+    /// it's this computer's (2026-12-22: it was taken for the other's, missing its environments).
     fn environment_ui(&mut self, ui: &mut Ui) {
         let (environments, active) = self.variables.environments();
         let names: Vec<String> = environments.iter().filter_map(|e| e["name"].as_str().map(String::from)).collect();
-        let icons: Vec<String> = environments.iter().map(|e| format!("circle|fill|theme:{}", crate::variables::env_color(e))).collect();
+        let icons = crate::variables::env_icons(&environments);
         let titles: Vec<String> = environments
             .iter()
             .map(|e| {
@@ -3011,9 +3018,15 @@ impl Shell {
         let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
         let mut at = names.iter().position(|n| *n == active).unwrap_or(0);
         let look = fabric_ui::TileSelect { item_size: Some(ui.theme().text_size * 6.0), titles: Some(&titles), width_chars: Some(8.0), ..Default::default() };
-        let r = ui.push_id("environment", |ui| crate::widgets::select_with(ui, "", &mut at, &labels, &icons, look));
-        ui.access(&r, Role::ComboBox, "Environment");
-        ui.tooltip(&r, &format!("Environment: {}", titles.get(at).copied().unwrap_or(active.as_str())));
+        let ours = !self.peer_screen.desktop_id.is_empty();
+        // (In a narrow bar only its tooltip and name say so, so the buttons after it keep their room)
+        let label = if ours && self.bar_room >= OURS_LABEL_ROOM { "This computer:" } else { "" };
+        let r = ui.push_id("environment", |ui| crate::widgets::select_with(ui, label, &mut at, &labels, &icons, look));
+        let name = if ours { "This computer's environment" } else { "Environment" };
+        ui.access(&r, Role::ComboBox, name);
+        let shown = titles.get(at).copied().unwrap_or(active.as_str());
+        let more = if ours { ". The other computer's is in its own title bar" } else { "" };
+        ui.tooltip(&r, &format!("{name}: {shown}{more}"));
         if r.changed()
             && let Some(name) = names.get(at)
         {
@@ -3105,6 +3118,7 @@ impl Shell {
         }
         // The buttons against the bar's right end (where they were last measured), the title in the bar's middle
         // between the favorites and them, and the favorites in what's left
+        self.bar_room = bar_rect.width();
         let buttons_w = self.bar_buttons_w.min(bar_rect.width());
         let buttons_rect = Rect::from_min_max(vec2(bar_rect.max.x - buttons_w, bar_rect.min.y), bar_rect.max);
         let mut buttons = ui.child_ui(buttons_rect, Direction::Horizontal { wrap: false });
@@ -3832,6 +3846,36 @@ mod tests {
     use fabric_ui::{Harness, Role};
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    /// While another computer's screen is shown, the bar's environment says it's this computer's, with the Tools button
+    /// still in the window when it's narrow; gone from that screen, it's the environment again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_environment_says_it_is_this_computers_over_anothers_screen() {
+        let (app, dir) = app();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let args = serde_json::json!({ "project": { "name": "Repo", "path": root.to_string_lossy().replace('\\', "/") } });
+        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", taskproxy::commands::Args::new(args).unwrap()).await.unwrap();
+        let shell = Rc::new(RefCell::new(Shell::new(app, std::sync::Arc::new(|| {}))));
+        let header = shell.clone();
+        let mut harness = Harness::new(move |ui| header.borrow_mut().favorites_ui(ui));
+        harness.set_size(vec2(1400.0, 48.0)).steps(3);
+        // (The label is part of the choice, between it and Search before it)
+        let label_room = |h: &Harness, name: &str| h.get(Role::ComboBox, name).rect.min.x - h.get(Role::Button, "Search").rect.max.x;
+        let without = label_room(&harness, "Environment");
+        shell.borrow_mut().peer_screen.desktop_id = String::from("desk-1");
+        harness.steps(3);
+        assert!(label_room(&harness, "This computer's environment") > without + 40.0, "labelled");
+        for width in [1400.0, 1000.0, 700.0] {
+            harness.set_size(vec2(width, 48.0)).steps(3);
+            harness.get(Role::ComboBox, "This computer's environment");
+            let tools = harness.get(Role::Button, "Tools").rect;
+            assert!(tools.max.x <= width, "{width}: {tools:?}");
+        }
+        shell.borrow_mut().peer_screen.desktop_id.clear();
+        harness.set_size(vec2(1400.0, 48.0)).steps(3);
+        assert_eq!(label_room(&harness, "Environment"), without);
+    }
 
     /// The header shows the open project's environment, chosen there, which switches the project's values to it.
     #[tokio::test(flavor = "multi_thread")]
