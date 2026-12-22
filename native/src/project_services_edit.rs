@@ -188,7 +188,7 @@ impl ServicesPage {
                     e.service.run.clear();
                 }
                 if e.does == 0 {
-                    if script_ui(ui, &mut script, "Find a script", &mut e.service.run) && e.service.name.trim().is_empty() {
+                    if script_ui(ui, &mut script, "Choose a Script", &mut e.service.run) && e.service.name.trim().is_empty() {
                         e.service.name = e.service.run.rsplit('/').next().unwrap_or_default().trim_end_matches(".ps1").to_string();
                     }
                 } else {

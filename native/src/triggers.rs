@@ -1001,14 +1001,12 @@ mod tests {
         until(&mut h, "read", &|h| h.query(Role::Button, "Add Trigger").is_some());
         h.click(Role::Button, "Add Trigger").step();
         h.pass_time(1.0).steps(2);
-        until(&mut h, "the project's scripts", &|h| h.query(Role::Button, "scripts/Build.ps1").is_some());
-        click_until(&mut h, Role::Button, "scripts/Build.ps1", &|_| page.borrow().editing.as_ref().unwrap().trigger.name == "Build");
+        crate::path_picker::tests::choose(&mut h, "Choose a Script", &["Build.ps1"]);
+        assert_eq!(page.borrow().editing.as_ref().unwrap().trigger.name, "Build", "named after it");
         h.click(Role::ComboBox, "Each day at").steps(2);
         h.click(Role::ListBoxOption, "08:30").steps(2);
-        until(&mut h, "the project's folders", &|h| h.query(Role::Button, "src").is_some());
-        h.click(Role::Button, "src").step();
-        until(&mut h, "src's folders", &|h| h.query(Role::Button, "Choose src/styles").is_some());
-        click_until(&mut h, Role::Button, "Choose src/styles", &|_| page.borrow().editing.as_ref().unwrap().trigger.files == "src/styles/**");
+        crate::path_picker::tests::choose(&mut h, "Choose a File or Folder: When files change", &["src", "styles"]);
+        assert_eq!(page.borrow().editing.as_ref().unwrap().trigger.files, "src/styles/**");
         click_until(&mut h, Role::Button, "Save Trigger", &|h| h.query(Role::Dialog, "Add Trigger").is_none());
         until(&mut h, "saved", &|h| h.query(Role::Button, "Edit Build").is_some());
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join(TRIGGERS_FILE)).unwrap()).unwrap();
@@ -1111,6 +1109,9 @@ mod tests {
         assert_eq!(saved, json!({ "triggers": [{ "id": "install-packages", "name": "Install packages", "run": "npm ci", "git": ["pull"], "changed": "package-lock.json" }] }));
         assert!(sent.lock().unwrap().contains("- package-lock.json"), "{}", sent.lock().unwrap());
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| h.query(fabric_ui::Role::Label, crate::ai_guide::TRIGGERS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::TRIGGERS.title).is_none());
+        crate::ui::settle(&mut h);
+        h.steps(3);
+        h.get(fabric_ui::Role::Label, crate::ai_guide::TRIGGERS.saved);
     }
 
     /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.

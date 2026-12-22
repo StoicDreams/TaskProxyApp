@@ -533,8 +533,7 @@ impl ServersPage {
                 if !remote && crate::widgets::icon_button(ui, "folder-open", "Choose a Key File on This Computer", "secondary").clicked() {
                     pick = true;
                 }
-                ui.small("Or one kept in the project:");
-                if let Some(picked) = form.key.ui(ui, "Find a key file in the project", std::slice::from_ref(&e.server.key)) {
+                if let Some(picked) = form.key.ui(ui, "Choose a Key File in the Project", std::slice::from_ref(&e.server.key)).pop() {
                     e.server.key = picked.path;
                 }
                 crate::widgets::text_field(ui, "Key file path", &mut e.server.key, "~/.ssh/id_ed25519", false);

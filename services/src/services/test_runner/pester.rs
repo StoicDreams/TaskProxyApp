@@ -1,5 +1,5 @@
 //! PowerShell's tests through Pester 5: listed by Pester's own discovery (`Run.SkipRun`), run by file or by each test's
-//! line (`Filter.Line`), and read from the results Pester passes back, written as JSON by the run's script.
+//! line (`Filter.Line`), found by its name as the run starts, and read from the results Pester passes back, written as JSON by the run's script.
 
 use super::{Filter, Framework, Lister, Outcome, TestCase, Verdict, q};
 use regex::Regex;
@@ -144,17 +144,36 @@ pub fn list(lister: &Lister) -> Result<Vec<TestCase>, String> {
     parse_list(lister.root, &lister.command(&script)?)
 }
 
-/// One run of Pester over `paths` (absolute), only the tests at `lines` when there are any, its results written to
-/// `out`.
-fn invoke(paths: &[String], lines: &[String], out: &Path) -> Vec<String> {
-    let list = |items: &[String]| format!("@({})", items.iter().map(|i| q(i)).collect::<Vec<_>>().join(", "));
-    let mut script = vec![
-        String::from("Import-Module Pester -MinimumVersion 5.0"),
-        String::from("$c = New-PesterConfiguration"),
-        format!("$c.Run.Path = @({})", paths.iter().map(|p| pester_path(p)).collect::<Vec<_>>().join(", ")),
-    ];
-    if !lines.is_empty() {
-        script.push(format!("$c.Filter.Line = {}", list(lines)));
+/// What parts a test's file, blocks and name in the names `invoke` looks for.
+const BETWEEN: &str = " \u{203a} ";
+
+/// One run of Pester over `paths` (absolute), only `tests` (each its absolute file, blocks and name, `BETWEEN` them)
+/// when there are any, its results written to `out`. Pester finds those itself first, for the lines they're at now: the
+/// ones listed move as their file is edited (2026-12-21), and running by line runs a skipped test asked for, where
+/// running by name doesn't. A -ForEach test's name is found as written, each `<key>` in it anything.
+fn invoke(paths: &[String], tests: &[String], out: &Path) -> Vec<String> {
+    let paths = format!("@({})", paths.iter().map(|p| pester_path(p)).collect::<Vec<_>>().join(", "));
+    let mut script = vec![String::from("Import-Module Pester -MinimumVersion 5.0")];
+    if !tests.is_empty() {
+        script.extend([
+            String::from("$find = New-PesterConfiguration"),
+            format!("$find.Run.Path = {paths}"),
+            String::from("$find.Run.SkipRun = $true"),
+            String::from("$find.Run.PassThru = $true"),
+            String::from("$find.Output.Verbosity = 'None'"),
+            String::from("$found = Invoke-Pester -Configuration $find"),
+            format!("$wanted = @({})", tests.iter().map(|t| q(t)).collect::<Vec<_>>().join(", ")),
+            format!(
+                "$lines = @($found.Tests | Where-Object {{ $name = '^' + ([regex]::Escape((@($_.ScriptBlock.File -replace '\\\\', '/') + @($_.Path | Select-Object -SkipLast 1) + @($_.ExpandedName)) -join {}) -replace '<[^<>]+>', '[\\s\\S]*') + '$'; @($wanted -match $name).Count -gt 0 }} | ForEach-Object {{ \"$($_.ScriptBlock.File):$($_.StartLine)\" }} | Select-Object -Unique)",
+                q(BETWEEN)
+            ),
+            // (No line would run every test of the files)
+            String::from("if ($lines.Count -eq 0) { Write-Host 'None of these tests are in their files now: find the tests again.'; exit 1 }"),
+        ]);
+    }
+    script.extend([String::from("$c = New-PesterConfiguration"), format!("$c.Run.Path = {paths}")]);
+    if !tests.is_empty() {
+        script.push(String::from("$c.Filter.Line = $lines"));
     }
     script.extend([
         String::from("$c.Run.PassThru = $true"),
@@ -167,7 +186,7 @@ fn invoke(paths: &[String], lines: &[String], out: &Path) -> Vec<String> {
 }
 
 /// The PowerShell that runs `filters` of the project at `root`'s Pester tests (None: all), writing results in `dir`:
-/// whole files in one run, tests by their lines in another.
+/// whole files in one run, tests by their names in another.
 pub fn script(root: &Path, filters: Option<&[Filter]>, dir: &Path) -> Vec<String> {
     let Some(filters) = filters else {
         return invoke(&test_files(root), &[], &dir.join("pester-0.json"));
@@ -175,21 +194,22 @@ pub fn script(root: &Path, filters: Option<&[Filter]>, dir: &Path) -> Vec<String
     let abs = |file: &str| root.join(file).to_string_lossy().to_string();
     let mut whole: Vec<String> = filters.iter().filter(|f| matches!(f, Filter::Unit(_))).map(|f| abs(&f.first().unit)).collect();
     whole.dedup();
-    let (mut files, mut lines) = (Vec::new(), Vec::new());
+    let (mut files, mut tests) = (Vec::new(), Vec::new());
     for filter in filters.iter().filter(|f| !matches!(f, Filter::Unit(_))) {
         for test in filter.tests() {
             if !files.contains(&abs(&test.unit)) {
                 files.push(abs(&test.unit));
             }
-            lines.push(format!("{}:{}", abs(&test.unit), test.line.unwrap_or(0)));
+            // (With / whatever the system parts folders with, as the names found are written)
+            tests.push([abs(&test.unit).replace('\\', "/")].into_iter().chain(test.suite.iter().cloned()).chain([test.name.clone()]).collect::<Vec<_>>().join(BETWEEN));
         }
     }
     let mut script = Vec::new();
     if !whole.is_empty() {
         script.extend(invoke(&whole, &[], &dir.join("pester-1.json")));
     }
-    if !lines.is_empty() {
-        script.extend(invoke(&files, &lines, &dir.join("pester-2.json")));
+    if !tests.is_empty() {
+        script.extend(invoke(&files, &tests, &dir.join("pester-2.json")));
     }
     script
 }
@@ -249,7 +269,9 @@ mod tests {
         assert_eq!(tests.len(), 2);
         let out = dir.path().join("out");
         let lines = script(dir.path(), Some(&[Filter::Test(tests[1].clone())]), &out).join("\n");
-        assert!(lines.contains(&format!("$c.Filter.Line = @({})", q(&format!("{file}:9")))), "{lines}");
+        // (By its name, at whatever line it's found as the run starts, not the one it was listed at)
+        assert!(lines.contains(&format!("$wanted = @({})", q(&format!("{} \u{203a} Build \u{203a} on Windows \u{203a} signs it", file.replace('\\', "/"))))), "{lines}");
+        assert!(lines.contains("$c.Filter.Line = $lines") && !lines.contains(":9"), "{lines}");
         assert!(lines.contains(&format!("$c.Run.Path = @({})", q(&file))), "{lines}");
         let whole = script(dir.path(), Some(&[Filter::Unit(tests.clone())]), &out).join("\n");
         assert!(!whole.contains("Filter.Line"), "{whole}");

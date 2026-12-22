@@ -220,6 +220,12 @@ pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
         if redacted.contains(secret.as_str()) {
             redacted = redacted.replace(secret.as_str(), "***");
         }
+        // (And as JSON writes it, its quotes, backslashes and new lines escaped)
+        let written = Value::from(secret.as_str()).to_string();
+        let written = &written[1..written.len() - 1];
+        if written != secret && redacted.contains(written) {
+            redacted = redacted.replace(written, "***");
+        }
         // (And its hint, `abc***xyz`, as previews and run details show a secret on this computer: a browser sees
         // none of a secret, not even its ends)
         if let Some(hint) = secret_hint(secret)

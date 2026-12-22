@@ -191,7 +191,7 @@ pub const TOOLS: &[(&str, &str, &str, Option<Panel>)] = &[
     ("processes", "Processes", "gauge", Some(Panel::Processes)),
     ("variables", "Variables", "dollar", Some(Panel::Variables)),
     ("alerts", "Alerts", "bell", Some(Panel::Alerts)),
-    ("ai-guide", "AI Guide", "sparkles", Some(Panel::AiGuide)),
+    ("ai-guide", crate::ai_chat::TAB, "sparkles", Some(Panel::AiGuide)),
     ("plugins", "Plugins", "cloud_puzzle-piece", Some(Panel::Plugins)),
     ("settings", "Settings", "gear", Some(Panel::Settings)),
     ("theme", "Theme", "palette", Some(Panel::Theme)),
@@ -478,8 +478,10 @@ pub struct Shell {
     pub timer: crate::ticket_timer::TimerView,
     /// The header's Search, a floating panel over the page.
     pub search: crate::search::SearchPanel,
-    /// The AI Guide, a tab of Tools.
+    /// The AI Guide, the first tab of Tools' AI tab.
     pub ai_guide: crate::ai_guide::GuidePanel,
+    /// Tools' AI tab: the Guide, the chats, and every chat running.
+    pub ai_chats: crate::ai_chat::ChatsPanel,
     /// The project's tests and their coverage.
     pub tests: crate::tests_page::TestsPage,
     pub runbooks: crate::runbooks::RunbooksPage,
@@ -520,6 +522,8 @@ pub struct Shell {
     pub notifications: crate::notifications::Notifications,
     /// Alerts to pop up over the page: text and variant.
     toasts: Vec<(String, String)>,
+    /// Where the Help button was last drawn, for alerts to stay off it.
+    help_pill: Option<Rect>,
     /// The project is being closed (it was removed, or the current project cleared).
     closing: bool,
     /// The Tools drawer's Account tab.
@@ -680,6 +684,7 @@ impl Shell {
             timer: crate::ticket_timer::TimerView::default(),
             search: crate::search::SearchPanel::new(app.clone(), wake.clone()),
             ai_guide: crate::ai_guide::GuidePanel::new(app.clone(), wake.clone()),
+            ai_chats: crate::ai_chat::ChatsPanel::new(app.clone(), wake.clone()),
             tests: crate::tests_page::TestsPage::new(app.clone(), wake.clone()),
             runbooks: crate::runbooks::RunbooksPage::new(app.clone(), wake.clone()),
             agents: crate::agents::AgentsPage::new(app.clone(), wake.clone()),
@@ -705,6 +710,7 @@ impl Shell {
             core: crate::core::Core::new(app.clone(), wake.clone()),
             notifications: crate::notifications::Notifications::new(app.clone(), wake.clone()),
             toasts: Vec::new(),
+            help_pill: None,
             closing: false,
             plugins: crate::plugins::Plugins::new(app.clone(), wake.clone()),
             languages: crate::languages::Languages::new(app.clone(), wake.clone()),
@@ -1238,7 +1244,7 @@ impl Shell {
             NativePage::Agents => ("Agents Help", vec![("", "d/help/agents.md")]),
             NativePage::Page => ("Page Help", vec![("", "d/help/page_guide.md")]),
             NativePage::Nav => ("Documentation & Navigation Help", vec![("", "d/help/docs_nav.md")]),
-            NativePage::Home => ("Settings Help", vec![("Project Management", "d/help/project_management.md"), ("Utilities & Settings", "d/help/utilities_settings.md"), ("AI Guide", "d/help/ai_guide.md")]),
+            NativePage::Home => ("Settings Help", vec![("Project Management", "d/help/project_management.md"), ("Utilities & Settings", "d/help/utilities_settings.md"), ("AI", "d/help/ai.md")]),
             _ => return None,
         })
     }
@@ -1252,6 +1258,7 @@ impl Shell {
             return;
         };
         self.restore_help();
+        self.help_pill = None;
         // (Detached, it shows in its own window, `help_window_ui`)
         if self.help_detached {
             self.help_grab = None;
@@ -1283,6 +1290,7 @@ impl Shell {
             self.help_panel_ui(ui, (area, page), heading, &parts, open, pill);
             return;
         }
+        self.help_pill = Some(pill);
         // On a floating layer over the page, taking the pointer only where it is: drawn after the page, it's still the
         // one pressed when something on the page under it takes presses too (2026-12-07: on the Git Controller it
         // neither opened nor moved)
@@ -1779,9 +1787,18 @@ impl Shell {
         // What shows over the page, for the focused pane's
         let mut padded = ui.child_ui(page_inner(page), Direction::Vertical);
         self.over_page_ui(&mut padded);
-        // In the page's corner away from the title bar (its top while the bar is along the window's bottom, its bottom
-        // while the bar is along the top), never over the bars around it: 2026-12-11, one covered the Tools button
-        ui.show_toasts_in(toast_area(page, &self.floating), !title_bar_top(&self.app));
+        // In the page's bottom right corner, wherever the title bar is, never over the bars around it (2026-12-11, one
+        // covered the Tools button) nor the page's own buttons at its top right (2026-12-21, one covered Add Trigger),
+        // and above the Help button and the logo when they're in that corner
+        let logo = (!self.nav_open && self.nav_right && !title_bar_top(&self.app)).then(|| {
+            let side = vec2(LOGO_SIDE, LOGO_SIDE + 4.0 - FAVORITES_H);
+            Rect::from_min_size(page.max - side, side)
+        });
+        let corner: Vec<Rect> = self.help_pill.into_iter().chain(logo).collect();
+        // (With no room beside the drawers they wait, their time not counting, until one closes; Alerts lists them)
+        if let Some(area) = toast_area(page, &self.floating, &corner) {
+            ui.show_toasts_in(area, false);
+        }
     }
 
     /// The page the shell holds (a pane's), drawn.
@@ -2134,7 +2151,11 @@ impl Shell {
         };
         let help = self.help_of().map(|(_, parts)| parts.into_iter().map(|(_, path)| path).collect()).unwrap_or_default();
         let here = crate::ai_guide::Here { route, title, help, actions: self.guide_actions() };
-        match self.ai_guide.tool_ui(ui, &here) {
+        // (The Guide is the AI tab's first tab, beside the chats)
+        let mut asked = None;
+        let guide = &mut self.ai_guide;
+        self.ai_chats.ui(ui, |ui| asked = guide.tool_ui(ui, &here));
+        match asked {
             Some(crate::ai_guide::Asked::Run(id)) => self.guide_run(&id),
             Some(crate::ai_guide::Asked::Go(link)) => self.follow_link(&link, LinkFrom::Elsewhere),
             Some(crate::ai_guide::Asked::Settings) => {
@@ -3658,8 +3679,9 @@ fn nav_least(ui: &mut Ui) -> f32 {
 }
 
 /// Where alerts pop up: the page, beside any floating drawer open over it (the Tools drawer's tabs and buttons stay
-/// clickable), or the whole page when that leaves too little room.
-fn toast_area(page: Rect, floating: &[Rect]) -> Rect {
+/// clickable), and above what's at its bottom right (`corner`: the Help button, the logo). None when a drawer leaves too
+/// little room for one (2026-12-21: they covered the drawer then).
+fn toast_area(page: Rect, floating: &[Rect], corner: &[Rect]) -> Option<Rect> {
     let mut area = page;
     for drawer in floating {
         if drawer.max.y <= page.min.y || drawer.min.y >= page.max.y {
@@ -3671,7 +3693,16 @@ fn toast_area(page: Rect, floating: &[Rect]) -> Rect {
             area.min.x = area.min.x.max(drawer.max.x);
         }
     }
-    if area.width() < 240.0 { page } else { area }
+    // (The narrowest an alert is drawn, with its margins)
+    if area.width() < 160.0 && area != page {
+        return None;
+    }
+    // (An alert's width with its margins; one of these moved well up the page leaves the corner free)
+    let column = Rect::from_min_max(vec2(area.max.x - 360.0, area.max.y - 160.0), area.max);
+    if let Some(top) = corner.iter().filter(|r| r.min.y >= column.min.y && r.intersect(&column).is_positive()).map(|r| r.min.y).reduce(f32::min) {
+        area.max.y = top;
+    }
+    Some(area)
 }
 
 /// Where each part of a window of `size` points goes.
@@ -3859,13 +3890,13 @@ mod tests {
         harness.get(Role::Button, "Search");
         assert!(harness.query(Role::Button, crate::ai_guide::BUTTON).is_none());
         // It's a Tools tab, which its keys open and close
-        assert!(TOOLS.iter().any(|(id, name, _, panel)| *id == "ai-guide" && *name == crate::ai_guide::BUTTON && *panel == Some(Panel::AiGuide)));
+        assert!(TOOLS.iter().any(|(id, name, _, panel)| *id == "ai-guide" && *name == crate::ai_chat::TAB && *panel == Some(Panel::AiGuide)));
         shell.borrow_mut().open_screen("ai-guide", None, None);
         assert_eq!(shell.borrow().panel, Some(Panel::AiGuide));
         let tools = shell.clone();
         let mut panel = Harness::new(move |ui| tools.borrow_mut().panel_ui(ui));
         panel.set_size(vec2(600.0, 900.0)).steps(2);
-        panel.get(Role::TextInput, crate::ai_guide::ASK_HINT);
+        panel.get(Role::MultilineTextInput, crate::ai_guide::ASK_HINT);
         assert!(shell.borrow().ai_guide.open);
         let ids = |route: &str| {
             shell.borrow_mut().go(route);
@@ -3889,8 +3920,8 @@ mod tests {
         assert!(!shell.borrow().ai_guide.open, "its tab closed");
         // Its help is with Settings', which covers the header's tools
         shell.borrow_mut().go("/");
-        assert!(shell.borrow().help_of().is_some_and(|(_, parts)| parts.contains(&("AI Guide", "d/help/ai_guide.md"))));
-        assert!(crate::assets::page("d/help/ai_guide.md").is_some());
+        assert!(shell.borrow().help_of().is_some_and(|(_, parts)| parts.contains(&("AI", "d/help/ai.md"))));
+        assert!(crate::assets::page("d/help/ai.md").is_some());
     }
 
     /// Parts is one of the project's screens, at its own route with its help.
@@ -5014,9 +5045,10 @@ mod tests {
         assert!(shell.borrow().alerts.iter().any(|(text, variant)| text.ends_with("is the newest Task Proxy.") && variant == "info"), "{:?}", shell.borrow().alerts);
     }
 
-    /// An alert pops up at the top of the page while the title bar is along the window's bottom, and at the page's
-    /// bottom while the bar is along the top, never over the bar, so the Tools button there still opens Tools
-    /// (2026-12-11: the alert covered it, and a click on Tools did nothing until it was dismissed).
+    /// An alert pops up at the bottom of the page wherever the title bar is, never over the bar, so the Tools button
+    /// there still opens Tools (2026-12-11: the alert covered it, and a click on Tools did nothing until it was
+    /// dismissed), nor over the Help button; the page's own buttons at its top right stay clear (2026-12-21: Add
+    /// Trigger was covered).
     #[tokio::test(flavor = "multi_thread")]
     async fn alerts_pop_up_away_from_the_title_bar_leaving_tools_clickable() {
         const SAID: &str = "Acme Storefront's files show 2 requirements Setup doesn't list yet: open Setup to review them.";
@@ -5037,7 +5069,9 @@ mod tests {
             let tools = window.get(Role::Button, "Tools").rect;
             let overlap = alert.intersect(&tools);
             assert!(overlap.width() <= 0.0 || overlap.height() <= 0.0, "{bar_top}: {alert:?} {tools:?}");
-            assert_eq!(alert.center().y < size.y / 2.0, !bar_top, "{bar_top}: {alert:?}");
+            assert!(alert.min.y > size.y / 2.0, "{bar_top}: {alert:?}");
+            let help = window.get(Role::Button, "Help").rect;
+            assert!(!alert.intersect(&help).is_positive(), "{bar_top}: {alert:?} {help:?}");
             window.click(Role::Button, "Tools").step();
             assert!(shell.borrow().panel.is_some(), "{bar_top}: Tools opened");
             // With Tools open over the page, the alert stays beside it, and its tools can be clicked
@@ -5049,6 +5083,22 @@ mod tests {
             window.click(Role::ToggleButton, "Theme").step();
             assert_eq!(shell.borrow().panel, Some(Panel::Theme), "{bar_top}");
         }
+    }
+
+    #[test]
+    fn alerts_stay_above_whats_in_the_pages_bottom_right_corner() {
+        let page = Rect::from_min_max(vec2(200.0, 0.0), vec2(1000.0, 660.0));
+        let at = |x: f32, y: f32| Rect::from_min_size(vec2(x, y), vec2(90.0, 40.0));
+        assert_eq!(toast_area(page, &[], &[]), Some(page));
+        assert_eq!(toast_area(page, &[], &[at(894.0, 604.0)]).unwrap().max.y, 604.0);
+        assert_eq!(toast_area(page, &[], &[at(894.0, 604.0), at(894.0, 580.0)]).unwrap().max.y, 580.0, "above them all");
+        assert_eq!(toast_area(page, &[], &[at(210.0, 604.0)]), Some(page), "at the other side");
+        assert_eq!(toast_area(page, &[], &[at(894.0, 200.0)]), Some(page), "well up the page");
+        let tools = Rect::from_min_max(vec2(600.0, 0.0), vec2(1000.0, 660.0));
+        assert_eq!(toast_area(page, &[tools], &[at(894.0, 604.0)]), Some(Rect::from_min_max(page.min, vec2(600.0, 660.0))), "beside Tools, clear of it");
+        let narrow = |left: f32| toast_area(page, &[Rect::from_min_max(vec2(left, 0.0), page.max)], &[]);
+        assert_eq!(narrow(400.0).unwrap().max.x, 400.0, "narrower beside a wide one, never over it");
+        assert_eq!(narrow(300.0), None, "waiting when there's no room beside it");
     }
 
     #[test]

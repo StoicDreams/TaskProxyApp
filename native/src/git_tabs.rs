@@ -61,6 +61,10 @@ pub(crate) enum Incoming {
         result: Result<Value, String>,
     },
     Models(Vec<crate::ai::AiModel>),
+    /// The other projects with a Git token of their own, asked for open project `.0`.
+    ProjectTokens(String, Result<Value, String>),
+    /// Project `.0`'s token was given to the open one.
+    TokenUsed(String, Result<Value, String>),
     /// What saving a review as a page did.
     ReviewSaved(String, Variant),
     /// What a tab's action did, said beside its buttons (as the web tabs' own alerts), then what to read again.
@@ -89,6 +93,9 @@ pub(crate) struct State {
     pub token: String,
     pub token_host: String,
     pub token_global: bool,
+    /// The other projects with a token of their own, by the open project they were asked for, and the one chosen.
+    project_tokens: crate::pickers::Ask,
+    project_token: usize,
     /// The project's scripts, to run before a commit.
     pub scripts: Vec<String>,
     /// The script chosen for this repo, its text read and its parameters.
@@ -437,6 +444,15 @@ impl Git {
                 self.tabs.saving_review = false;
                 self.say(Tab::Review, text, variant);
             }
+            Incoming::ProjectTokens(project, result) => self.tabs.project_tokens.answer(project, result),
+            Incoming::TokenUsed(name, result) => match result {
+                Ok(_) => {
+                    self.load_token();
+                    self.note = None;
+                    self.say(Tab::Auth, format!("This project now uses {name}'s Git token, saved at Project Level."), Variant::Success);
+                }
+                Err(err) => self.say(Tab::Auth, err, Variant::Error),
+            },
             Incoming::Said { tab, result, reload } => {
                 match result {
                     Ok(text) if text.is_empty() => {}
@@ -863,12 +879,9 @@ impl Git {
         crate::layout::section(ui, "Check a path", Some("Whether git leaves a file or folder out, and which pattern says so."), |_| {});
         {
             let repo = self.repo.clone().unwrap_or_default();
-            let picker = self.tabs.check_picker.get_or_insert_with(|| {
-                let mut p = crate::pickers::PathPicker::new(self.app.clone(), self.wake.clone()).with_ignored();
-                p.go(&repo);
-                p
-            });
-            if let Some(picked) = picker.ui(ui, "Find a file or folder to check", &[]).and_then(|p| in_repo(&repo, &p.path)) {
+            let picker = self.tabs.check_picker.get_or_insert_with(|| crate::pickers::PathPicker::new(self.app.clone(), self.wake.clone()).with_ignored());
+            picker.set_base(&repo);
+            if let Some(picked) = picker.ui(ui, "Choose a File or Folder to Check", &[]).pop().and_then(|p| in_repo(&repo, &p.path)) {
                 self.tabs.check_path = picked;
             }
         }
@@ -909,12 +922,9 @@ impl Git {
             .width(560.0)
             .hint(outside.then_some("A folder cannot be outside the repo."))
             .show(ui, &mut open, |ui| {
-                let picker = self.tabs.ignore_picker.get_or_insert_with(|| {
-                    let mut p = crate::pickers::PathPicker::new(self.app.clone(), self.wake.clone()).folders_only();
-                    p.go(&repo);
-                    p
-                });
-                if let Some(picked) = picker.ui(ui, "Find a folder for the new .gitignore", &[]).and_then(|p| in_repo(&repo, &p.path)) {
+                let picker = self.tabs.ignore_picker.get_or_insert_with(|| crate::pickers::PathPicker::new(self.app.clone(), self.wake.clone()).folders_only());
+                picker.set_base(&repo);
+                if let Some(picked) = picker.ui(ui, "Choose a Folder", &[]).pop().and_then(|p| in_repo(&repo, &p.path)) {
                     folder = picked;
                 }
                 let r = crate::widgets::text_field_above(ui, "Folder", &mut folder, "Such as src. Leave empty for the top level", false);
@@ -1014,7 +1024,34 @@ impl Git {
         if pressed[1].clicked() {
             self.save_token();
         }
+        self.project_token_ui(ui);
         self.said_ui(ui, Tab::Auth);
+    }
+
+    /// Another project's token, used in this one: for a repo moved here from it. None shows when no other has one.
+    fn project_token_ui(&mut self, ui: &mut Ui) {
+        let Some(project) = self.project.clone() else { return };
+        if self.tabs.project_tokens.start(&project) {
+            self.tabs.project_token = 0;
+            let asked = project.clone();
+            self.call("git_project_tokens", json!({}), move |result| Outer::Tab(Incoming::ProjectTokens(asked, result)));
+        }
+        let Some(Ok(found)) = self.tabs.project_tokens.of(&project) else { return };
+        let found: Vec<(String, String, String)> = found.as_array().into_iter().flatten().map(|p| {
+            let text = |key: &str| p[key].as_str().unwrap_or_default().to_string();
+            (text("name"), text("path"), text("server"))
+        }).collect();
+        if found.is_empty() {
+            return;
+        }
+        crate::layout::section(ui, "Use another project's token", Some("For a repo moved here from another project. Its token is saved for this project too, at Project Level."), |_| {});
+        let labels: Vec<String> = found.iter().map(|(name, _, server)| format!("{name} ({server})")).collect();
+        let shown: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let at = &mut self.tabs.project_token;
+        let (_, pressed) = crate::widgets::action_row(ui, |ui| ui.combo("Project", at, &shown).changed(), &[crate::widgets::Action::new("Use Its Token", "success")]);
+        if pressed[0].clicked() && let Some((name, path, _)) = found.get(self.tabs.project_token).cloned() {
+            self.call("git_use_project_token", json!({ "id": project, "from": path, "screen": "native-git" }), move |result| Outer::Tab(Incoming::TokenUsed(name, result)));
+        }
     }
 
     fn save_token(&mut self) {

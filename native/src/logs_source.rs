@@ -159,8 +159,8 @@ impl Logs {
             source.path.clear();
         }
         let picker = if folder { &mut form.folder } else { &mut form.file };
-        let label = if folder { "Find a log folder" } else { "Find a log file" };
-        if let Some(picked) = picker.ui(ui, label, std::slice::from_ref(&source.path)) {
+        let label = if folder { "Choose a Log Folder" } else { "Choose a Log File" };
+        if let Some(picked) = picker.ui(ui, label, std::slice::from_ref(&source.path)).pop() {
             if source.name.trim().is_empty() {
                 source.name = name_from(&picked.path);
             }

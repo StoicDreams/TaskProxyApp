@@ -28,6 +28,6 @@ subtitle: ""
 - **Its health**: `health` with a `url` that answers, a `port` that opens, or a `line` its output prints (as `"line": "Listening on"`). With none, it's healthy while it runs.
 - **Docker Compose**: A `compose.yaml` (or `docker-compose.yml`) in the project's folder adds its services, each started with `docker compose up` and its name, after those it `depends_on`, healthy once the first port it publishes opens. Leave them out with `"compose": false` beside `"services"`.
 - **Order**: `after`, the ids of the services it waits for, as `"after": ["db"]`.
-- **With the AI Guide**: Tools' **AI Guide** tab (or **{key:ai.guide}**) offers **Suggest the project's services** here: AI reads the project's compose file, `package.json` scripts, Procfile, scripts and config with ports (secret values masked), and proposes services with what starts them, their port, health check and order. They show in a dialog, new and changed ones checked with why; only those you leave checked are saved, with **Apply**.
+- **With the AI Guide**: the **Guide** in Tools' **AI** tab (or **{key:ai.guide}**) offers **Suggest the project's services** here: AI reads the project's compose file, `package.json` scripts, Procfile, scripts and config with ports (secret values masked), and proposes services with what starts them, their port, health check and order. They show in a dialog, new and changed ones checked with why; only those you leave checked are saved, with **Apply**.
 
 <!-- /tabs -->

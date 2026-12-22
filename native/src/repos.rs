@@ -1202,7 +1202,7 @@ impl Repos {
             let mut script = std::mem::take(&mut self.script);
             // The open project's scripts offered (the same path runs in each), another typed
             let picker = self.script_picker.get_or_insert_with(|| crate::pickers::PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]));
-            crate::pickers::script_ui(ui, picker, "Find one of this project's scripts", &mut script);
+            crate::pickers::script_ui(ui, picker, "Choose One of This Project's Scripts", &mut script);
             crate::widgets::text_field(ui, "Script in each project", &mut script, "PowerShell/Build.ps1", false);
             self.script = script;
         } else {
@@ -1839,17 +1839,7 @@ mod tests {
         let mut harness = Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         harness.set_size(vec2(1200.0, 1200.0)).step();
         harness.click(Role::Tab, "Scripts").step();
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while {
-                harness.step();
-                harness.query(Role::Button, "PowerShell/Build.ps1").is_none()
-            } {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the open project's scripts");
-        harness.click(Role::Button, "PowerShell/Build.ps1").step();
+        crate::path_picker::tests::choose(&mut harness, "Choose One of This Project's Scripts", &["Build.ps1"]);
         assert_eq!(repos.borrow().script, "PowerShell/Build.ps1");
     }
 }

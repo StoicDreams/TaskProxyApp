@@ -1063,6 +1063,11 @@ impl Git {
                         ));
                         self.tab = Tab::Auth;
                     }
+                    // (The token can't see the repo: the Auth tab too, to give this project one that can)
+                    Err(err) if err.starts_with("The Git token can't see this repo") => {
+                        self.note = Some((err, Variant::Warning));
+                        self.tab = Tab::Auth;
+                    }
                     Err(err) => self.note = Some((err, Variant::Error)),
                 }
                 match reload {
@@ -3984,6 +3989,53 @@ mod tests {
             reload: Reload::Nothing,
         });
         assert_eq!(git.borrow().tab, Tab::Auth);
+        harness.step();
+        assert!(harness.query(Role::Button, "Save Token").is_some());
+    }
+
+    /// A repo moved here from another project is pulled with that project's token, once chosen in the Auth tab.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_projects_token_is_used_from_the_auth_tab() {
+        let (app, dir) = project().await;
+        let here = dir.path().join("repo").to_string_lossy().replace('\\', "/");
+        let old = dir.path().join("old").to_string_lossy().replace('\\', "/");
+        std::fs::create_dir_all(&old).unwrap();
+        for (name, path) in [("Repo", &here), ("Old", &old)] {
+            taskproxy::shell_view::testing::remember_project(&app, name, path);
+        }
+        let open = async |name: &str, path: &str| {
+            let args = Args::new(json!({ "project": { "name": name, "path": path } })).unwrap();
+            taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap()["id"].as_str().unwrap().to_string()
+        };
+        let id = open("Old", &old).await;
+        let args = Args::new(json!({ "id": id, "patch": { "set": { "git_pat": "ghp_of_the_old_project" } }, "screen": "test" })).unwrap();
+        taskproxy::commands::from_window(&app, "taskproxy", "patch_project_data", args).await.unwrap();
+        open("Repo", &here).await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes_repo.is_some()).await;
+        git.borrow_mut().tab = Tab::Auth;
+        let started = std::time::Instant::now();
+        while harness.query(Role::Button, "Use Its Token").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", harness.tree().dump());
+            harness.step();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!harness.tree().dump().contains("ghp_of"), "its value is never shown");
+        harness.click(Role::Button, "Use Its Token").step();
+        until(&git, &mut harness, |g| g.data("git_pat") == json!("ghp_of_the_old_project") && !g.tabs.token_global).await;
+        harness.step();
+        harness.get_label("This project now uses Old's Git token, saved at Project Level.");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_that_cant_see_the_repo_opens_auth_and_says_why() {
+        let (app, _dir) = project().await;
+        let (git, mut harness) = screen(&app);
+        until(&git, &mut harness, |g| g.changes_repo.is_some()).await;
+        let why = "The Git token can't see this repo, or the repo isn't at its remote URL any more.";
+        git.borrow_mut().receive(Incoming::Done { result: Err(String::from(why)), reload: Reload::Nothing });
+        assert_eq!(git.borrow().tab, Tab::Auth);
+        assert!(git.borrow().note.as_ref().is_some_and(|(said, _)| said == why));
         harness.step();
         assert!(harness.query(Role::Button, "Save Token").is_some());
     }

@@ -28,6 +28,8 @@ const SEPARATE_WINDOW_CLEANUP_DELAY: Duration = Duration::from_secs(30);
 const TEMP_SCRIPT_DIR: &str = "script-tmp";
 
 pub(crate) struct RunningScript {
+    /// Which run it is (`RunInfo::run`), so a stop meant for one never reaches the next in its terminal.
+    run: u64,
     kill: Option<oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<()>,
     /// Only scripts running in a pseudo-terminal take input and resize.
@@ -919,6 +921,7 @@ pub(crate) async fn spawn_script(
     processes.insert(
         key,
         RunningScript {
+            run,
             kill: Some(kill_tx),
             handle,
             pty: control,
@@ -1012,10 +1015,18 @@ fn request_kill(script: &mut RunningScript) {
     }
 }
 
-/// Forces the script running under `key` to end, with everything it started. Returns whether one was running.
-pub(crate) async fn force_stop(processes: &ProcessMap, key: &str) -> bool {
+/// Presses Ctrl+C in the terminal `key` for its run `run`: not when another runs there by now.
+pub(crate) async fn interrupt_run(processes: &ProcessMap, key: &str, run: u64) -> Result<(), String> {
+    if processes.lock().await.get(key).is_none_or(|script| script.run != run) {
+        return Err(String::from("That run has ended."));
+    }
+    send_input(processes, key, String::from("\x03")).await
+}
+
+/// Forces run `run` of the script under `key` to end, with everything it started. Returns whether it was running.
+pub(crate) async fn force_stop(processes: &ProcessMap, key: &str, run: u64) -> bool {
     let mut processes = processes.lock().await;
-    match processes.get_mut(key) {
+    match processes.get_mut(key).filter(|script| script.run == run) {
         Some(script) => {
             request_kill(script);
             true
@@ -1498,7 +1509,7 @@ mod tests {
         let child = child_rx.recv().unwrap();
         assert!(played.is_running(child));
         let key = script_key(&target.project_id, &started.id);
-        assert!(force_stop(&app.state::<TerminalManager>().processes, &key).await);
+        assert!(force_stop(&app.state::<TerminalManager>().processes, &key, started.run).await);
         let (info, _) = ended(&app, &target, &started).await;
         assert_eq!(info.exit_code, None);
         assert!(!played.is_running(child));
@@ -1528,7 +1539,7 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot take input")
         );
-        assert!(force_stop(&app.state::<TerminalManager>().processes, &key).await);
+        assert!(force_stop(&app.state::<TerminalManager>().processes, &key, started.run).await);
         let (info, output) = ended(&app, &target, &started).await;
         assert_eq!(info.exit_code, None);
         assert!(!played.is_running(child), "its process group was ended");
@@ -1798,6 +1809,7 @@ mod tests {
         processes.lock().await.insert(
             script_key("a", "b"),
             RunningScript {
+                run: 1,
                 kill: Some(kill_tx),
                 handle,
                 pty: None,

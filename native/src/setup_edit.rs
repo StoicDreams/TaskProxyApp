@@ -125,7 +125,7 @@ impl SetupPage {
     /// Opens the dialog on `r` (at `at`; None for a new one).
     pub(super) fn open_editor(&mut self, at: Option<usize>, r: &Requirement) {
         self.editing = Some(Editing::of(at, r));
-        self.form = Some(Form { file: PathPicker::new(self.app.clone(), self.wake.clone()), scripts: PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]) });
+        self.form = Some(Form { file: PathPicker::new(self.app.clone(), self.wake.clone()), scripts: PathPicker::new(self.app.clone(), self.wake.clone()).files_with(&[".ps1"]).many() });
     }
 
     /// Saves `requirements` (the dialogs build on them at once) against the setup file as read: one save at a time,
@@ -192,7 +192,7 @@ impl SetupPage {
                         if !r.file.trim().is_empty() && chip(ui, "file", r.file.trim()) {
                             r.file.clear();
                         }
-                        if let Some(picked) = form.file.ui(ui, "Find a file or folder", std::slice::from_ref(&r.file)) {
+                        if let Some(picked) = form.file.ui(ui, "Choose a File or Folder", std::slice::from_ref(&r.file)).pop() {
                             r.file = picked.path;
                         }
                         crate::widgets::text_field(ui, "Or one made later, by its path", &mut r.file, ".env", false);
@@ -220,7 +220,7 @@ impl SetupPage {
                 if let Some(i) = chips(ui, "scripts", "file", &r.scripts, str::to_string) {
                     r.scripts.remove(i);
                 }
-                if let Some(picked) = form.scripts.ui(ui, "Find a script that needs it", &r.scripts) {
+                for picked in form.scripts.ui(ui, "Choose Scripts That Need It", &r.scripts) {
                     r.scripts.push(picked.path);
                 }
             });

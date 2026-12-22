@@ -670,8 +670,7 @@ mod tests {
         // When it runs: a time chosen, and a folder of the project's whose files changing run it
         h.click(Role::ComboBox, "Each day at").steps(2);
         h.click(Role::ListBoxOption, "07:30").steps(2);
-        until(&mut h, "the project's folders", &|h, _| h.query(Role::Button, "Choose src").is_some());
-        h.click(Role::Button, "Choose src").steps(2);
+        crate::path_picker::tests::choose(&mut h, "Choose a File or Folder: When files change", &["src"]);
         h.click(Role::Button, "Save Agent").step();
         until(&mut h, "made", &|h, _| h.query(Role::Button, "Run Nightly Check").is_some());
         let made: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".taskproxy/agents/nightly-check.json")).unwrap()).unwrap();
@@ -849,6 +848,9 @@ mod tests {
         assert!(!root.join(".taskproxy/agents/triage.json").exists(), "the one unchecked isn't saved");
         assert!(sent.lock().unwrap().contains("- scripts/Check.ps1"), "{}", sent.lock().unwrap());
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| h.query(fabric_ui::Role::Label, crate::ai_guide::AGENTS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::AGENTS.title).is_none());
+        crate::ui::settle(&mut h);
+        h.steps(3);
+        h.get(fabric_ui::Role::Label, crate::ai_guide::AGENTS.saved);
     }
 
     /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.

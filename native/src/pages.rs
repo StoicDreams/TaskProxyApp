@@ -4724,7 +4724,7 @@ mod tests {
         assert_eq!(left, 2);
     }
 
-    /// A file input lists the project's files its filter finds, and the one chosen is the page variable's value.
+    /// A file input's dialog lists the project's files its filter finds, and the one chosen is the page variable's value.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_input_offers_the_projects_files_its_filter_finds() {
         let dir = tempfile::tempdir().unwrap();
@@ -4737,16 +4737,12 @@ mod tests {
         taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
         let segment = "```taskproxy-input\nvariable: Script\nkind: file\nfilter: *.ps1\n```";
         let (pages, mut harness) = drawn_page(app, &[segment], &[segment]);
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            while harness.query(Role::Button, "scripts/build.ps1").is_none() {
-                harness.step();
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the files listed: {}", harness.tree().dump()));
-        assert!(harness.query(Role::Button, "notes.md").is_none(), "only what the filter finds");
-        harness.click(Role::Button, "scripts/build.ps1").step();
+        step_until(&mut harness, &pages, "the files read", |h, _| h.query(Role::Button, "Choose Script").is_some()).await;
+        harness.click(Role::Button, "Choose Script").step();
+        step_until(&mut harness, &pages, "the files listed", |h, _| h.query(Role::TreeItem, "build.ps1").is_some()).await;
+        assert!(harness.query(Role::TreeItem, "notes.md").is_none(), "only what the filter finds");
+        harness.click(Role::TreeItem, "build.ps1").step();
+        harness.click(Role::Button, "Choose").step();
         assert_eq!(pages.borrow().values.get("Script").map(String::as_str), Some("scripts/build.ps1"));
     }
 

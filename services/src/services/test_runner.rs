@@ -485,16 +485,17 @@ pub fn tests_stop(app: &AppCtx) -> Result<(), String> {
     let root = open_root(app)?;
     let target = runs::run_target(app.state(), app.state(), None)?;
     let key = path_key(&root.to_string_lossy());
-    let terminals: Vec<String> = {
+    let going: Vec<(String, u64)> = {
         let mut live = live(app)?;
         if !live.running.contains_key(&key) {
             return Err(String::from("No tests are running."));
         }
         live.stopping.insert(key.clone());
-        live.parts.get(&key).map(|parts| parts.iter().filter(|p| p.state == "running").map(|p| p.terminal.clone()).collect()).unwrap_or_default()
+        live.part_runs.get(&key).cloned().unwrap_or_default()
     };
-    for terminal in terminals {
-        runs::stop(app, app.state(), app.state(), &target.project_id, &terminal)?;
+    // (Its own runs only, not one started since in a terminal whose part has ended)
+    for (terminal, run) in going {
+        runs::stop_this_run(app, &target.project_id, &terminal, run)?;
     }
     Ok(())
 }
@@ -711,6 +712,8 @@ struct Live {
     running: HashMap<String, String>,
     /// The parts of what runs now in each project, as they go.
     parts: HashMap<String, Vec<PartState>>,
+    /// The terminal and run of each part running now, by its project's path key.
+    part_runs: HashMap<String, Vec<(String, u64)>>,
     /// The projects whose run was asked to stop: its parts waiting don't start.
     stopping: HashSet<String>,
     /// Run on Save: the folder watched (its path key), and the files saved there not yet run for.
@@ -1340,6 +1343,7 @@ async fn run_now(app: &AppCtx, root: &Path, scope: &[String], target: &runs::Run
     let stopping = || live(app).is_ok_and(|live| live.stopping.contains(&key));
     let ran_parts = parts.iter().enumerate().map(|(at, part)| {
         let (turns, set_part, stopping, env, groups, group_of) = (turns.clone(), &set_part, &stopping, &env, &groups, &group_of);
+        let key = &key;
         async move {
             let _turn = turns.acquire().await;
             if stopping() {
@@ -1361,7 +1365,21 @@ async fn run_now(app: &AppCtx, root: &Path, scope: &[String], target: &runs::Run
                 content_only: true,
                 language: Default::default(),
             };
-            let ran = runs::run_and_wait(app, target, &request).await;
+            let ran = runs::run_and_wait_as(app, target, &request, |info| {
+                if let Ok(mut live) = live(app) {
+                    live.part_runs.entry(key.clone()).or_default().push((info.id.clone(), info.run));
+                }
+                // (Stopped just before its run was known)
+                if stopping() {
+                    let _ = runs::stop_this_run(app, &info.project_id, &info.id, info.run);
+                }
+            })
+            .await;
+            if let Ok(mut live) = live(app)
+                && let Some(going) = live.part_runs.get_mut(key)
+            {
+                going.retain(|(t, _)| *t != terminal);
+            }
             let (outcomes, ended, error) = match ran {
                 Ok(info) => {
                     let output = app.state::<Runs>().lock().ok().and_then(|runs| runs.output(&target.project_id, &terminal, Some(info.run), None)).map(|o| o.data).unwrap_or_default();

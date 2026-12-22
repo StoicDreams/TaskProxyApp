@@ -10,8 +10,7 @@
 
 use crate::prelude::*;
 use crate::services::git_controller;
-use crate::services::runs::{self, RunRequest, RunTarget, Runs};
-use crate::services::terminal_controller::TerminalManager;
+use crate::services::runs::{self, RunRequest, RunTarget};
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -207,8 +206,8 @@ pub(crate) struct CommitJobs {
 pub(crate) enum Cancelled {
     /// It was taken out of the queue.
     Dequeued,
-    /// Its script was asked to stop, which ends the job.
-    StopScript { project_id: String },
+    /// Its script is to be stopped, which ends the job: which run it is, once it runs.
+    StopScript { project_id: String, run: Option<u64> },
     /// It's started, and ends at its next step without committing.
     Marked,
     /// It has ended, or is unknown.
@@ -224,6 +223,8 @@ pub(crate) struct CommitStore {
     worker_busy: bool,
     finished: VecDeque<CommitJob>,
     rev: u64,
+    /// The run of each job's script, by job, while it runs.
+    script_runs: std::collections::HashMap<String, u64>,
 }
 
 fn now_ms() -> u64 {
@@ -336,6 +337,7 @@ impl CommitStore {
         match job.state {
             JobState::Script => Cancelled::StopScript {
                 project_id: job.project_id,
+                run: self.script_runs.get(id).copied(),
             },
             JobState::Queued if self.queue.contains(&job.id) => {
                 self.finish(
@@ -560,7 +562,22 @@ async fn run_job(app: &AppCtx, job: &CommitJob) -> (JobOutcome, bool) {
         if cancelled(app, &job.id) {
             return (cancelled_outcome(), false);
         }
-        match runs::run_and_wait(app, &target, &request).await {
+        // (Which run it is, so cancelling stops this one, not another commit's script in the same terminal. Cancelled
+        // just before it was known, it's stopped here)
+        let ran = runs::run_and_wait_as(app, &target, &request, |info| {
+            let stop = app.state::<CommitQueue>().lock().is_ok_and(|mut store| {
+                store.script_runs.insert(job.id.clone(), info.run);
+                store.is_cancelled(&job.id)
+            });
+            if stop {
+                let _ = runs::stop_this_run(app, &info.project_id, &info.id, info.run);
+            }
+        })
+        .await;
+        if let Ok(mut store) = app.state::<CommitQueue>().lock() {
+            store.script_runs.remove(&job.id);
+        }
+        match ran {
             Err(err) => {
                 let text = format!(
                     "{} could not run, so nothing was committed: {}",
@@ -850,8 +867,6 @@ pub(crate) fn commit_jobs(commits: &CommitQueue) -> Result<CommitJobs, String> {
 pub(crate) fn commit_cancel(
     app_handle: AppCtx,
     commits: &CommitQueue,
-    runs: &Runs,
-    manager: &TerminalManager,
     id: String,
 ) -> Result<bool, String> {
     let cancelled = commits.lock()?.cancel(&id, now_ms());
@@ -860,14 +875,10 @@ pub(crate) fn commit_cancel(
             emit_jobs(&app_handle);
             Ok(true)
         }
-        Cancelled::StopScript { project_id } => {
-            runs::stop(
-                &app_handle,
-                runs,
-                manager,
-                &project_id,
-                BEFORE_COMMIT_TERMINAL,
-            )?;
+        Cancelled::StopScript { project_id, run } => {
+            if let Some(run) = run {
+                runs::stop_this_run(&app_handle, &project_id, BEFORE_COMMIT_TERMINAL, run)?;
+            }
             Ok(true)
         }
         Cancelled::Marked => {
@@ -1103,10 +1114,11 @@ mod tests {
         assert_eq!(store.cancel("2", 5), Cancelled::Dequeued);
         assert_eq!(
             store.cancel("1", 5),
-            Cancelled::StopScript {
-                project_id: "id-/repo".into()
-            }
+            Cancelled::StopScript { project_id: "id-/repo".into(), run: None },
+            "another commit's script may be the one running"
         );
+        store.script_runs.insert("1".into(), 7);
+        assert_eq!(store.cancel("1", 5), Cancelled::StopScript { project_id: "id-/repo".into(), run: Some(7) }, "its own run");
         store.set_state("1", JobState::Committing, None);
         assert_eq!(store.cancel("1", 5), Cancelled::Marked);
         assert!(store.is_cancelled("1"));

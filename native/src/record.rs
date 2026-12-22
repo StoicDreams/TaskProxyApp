@@ -280,7 +280,22 @@ impl<'a> Recorder<'a> {
     /// Moves the pointer to the widget with `role` and `label`, scrolling it into view first when it's out of it.
     pub fn move_to(&mut self, role: Role, label: &str) -> Result<(), String> {
         let rect = self.scroll_into_view(role, label)?;
+        self.uncover(rect)?;
         self.move_to_point(rect.center())
+    }
+
+    /// Dismisses the alerts over `rect`, as a person would before clicking what's under one (2026-12-21: Setup's notice
+    /// covered Add Trigger, at the page's top right, and the click never reached it).
+    fn uncover(&mut self, rect: Rect) -> Result<(), String> {
+        for alert in self.harness.all(Role::Status).into_iter().map(|n| n.rect).filter(|r| r.intersect(&rect).is_positive()) {
+            let dismiss = self.harness.all(Role::Button).into_iter().find(|b| b.label == "Dismiss" && alert.contains(b.rect.center()));
+            if let Some(dismiss) = dismiss {
+                self.move_to_point(dismiss.rect.center())?;
+                self.click_here()?;
+                self.wait(400)?;
+            }
+        }
+        Ok(())
     }
 
     /// The widget with `role` and `label`, scrolled into view as a hand would: the pointer over its column, the wheel
@@ -1824,14 +1839,13 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Add Trigger", 900)?;
         r.type_into(Role::TextInput, "Name", "Install packages", 45)?;
         r.wait(300)?;
-        r.find(Role::Button, "scripts/install.ps1")?;
-        r.wait(500)?;
-        r.click(Role::Button, "scripts/install.ps1", 700)?;
+        r.click(Role::Button, "Choose a Script", 900)?;
+        r.click(Role::TreeItem, "install.ps1", 700)?;
+        r.click(Role::Button, "Choose", 700)?;
         r.click(Role::CheckBox, "pull", 700)?;
-        r.type_into(Role::TextInput, "Find a folder or file for only when these files changed", "package-lock", 60)?;
-        r.find(Role::Button, "package-lock.json")?;
-        r.wait(600)?;
-        r.click(Role::Button, "package-lock.json", 900)?;
+        r.click(Role::Button, "Choose a File or Folder: Only when these files changed", 900)?;
+        r.click(Role::TreeItem, "package-lock.json", 700)?;
+        r.click(Role::Button, "Choose", 900)?;
         // (On here already: a trigger made here starts on, so the dialog's On here is shown, and the switch it set,
         // never clicked, which turned it off)
         r.move_to(Role::CheckBox, "On here: it runs on this computer")?;
@@ -1992,7 +2006,7 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.find(Role::Button, "Add Part").map(|_| ())
     }), |r| {
         r.open_tools(700)?;
-        r.click(Role::ToggleButton, "AI Guide", 1400)?;
+        r.click(Role::ToggleButton, "AI", 1400)?;
         r.click(Role::Button, "Suggest the project's parts", 300)?;
         // (Tools closed while AI answers, so the dialog and the list show whole)
         r.click(Role::Button, "Close Tools", 0)?;
@@ -2003,6 +2017,36 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Apply", 0)?;
         r.find(Role::Label, "Parts saved.")?;
         r.wait(1200)
+    }),
+    ("ai-chats", |r| with_ai(r, |r| {
+        // (Claude Code as itself, so the chat runs it as a conversation; played, `demo::play_ai`)
+        let answers = r.app.data_dir()?.join("ai-answers");
+        let (mut providers, _) = crate::demo::ai_settings(&answers.to_string_lossy());
+        for provider in providers["providers"].as_array_mut().into_iter().flatten().filter(|p| p["id"] == "claude") {
+            provider["command"] = serde_json::json!(crate::demo::CHAT_COMMAND);
+        }
+        call(&r.app, "ai_save_settings", serde_json::json!({ "settings": providers }))?;
+        route(r, "/parts")?;
+        r.open_tools(0)?;
+        r.click(Role::ToggleButton, "AI", 0)?;
+        r.find(Role::Button, crate::ai_chat::NEW_CHAT).map(|_| ())
+    }), |r| {
+        r.click(Role::Button, crate::ai_chat::NEW_CHAT, 700)?;
+        r.type_into(Role::TextInput, "Name", "Cart total", 45)?;
+        r.wait(500)?;
+        r.click(Role::Button, "Start Chat", 900)?;
+        r.click(Role::Button, "Add Files", 700)?;
+        r.click(Role::TreeItem, "src", 500)?;
+        r.click(Role::TreeItem, "cart.js", 600)?;
+        r.click(Role::Button, "Add", 700)?;
+        r.type_into(Role::MultilineTextInput, crate::ai_chat::MESSAGE_HINT, "The total is NaN for some items. Find out why and fix it.", 28)?;
+        r.wait(400)?;
+        r.click(Role::Button, "Send", 0)?;
+        r.find(Role::Button, "Allow")?;
+        r.wait(1500)?;
+        r.click(Role::Button, "Allow", 0)?;
+        r.find(Role::Button, "Send")?;
+        r.wait(2200)
     }),
     ("parts", |r| {
         let app = r.app.clone();
@@ -2187,7 +2231,9 @@ pub const LOOPS: &[(&str, Loop, Loop)] = &[
         r.click(Role::Button, "Add Log Source", 900)?;
         r.type_into(Role::TextInput, "Name", "Web app", 60)?;
         r.click(Role::RadioButton, "A folder's newest file", 900)?;
-        r.click(Role::Button, "Choose logs", 900)?;
+        r.click(Role::Button, "Choose a Log Folder", 900)?;
+        r.click(Role::TreeItem, "logs", 700)?;
+        r.click(Role::Button, "Choose", 900)?;
         r.click(Role::ToggleButton, "*.log", 700)?;
         r.click(Role::ComboBox, "Format", 500)?;
         r.click(Role::ListBoxOption, "JSON lines", 700)?;

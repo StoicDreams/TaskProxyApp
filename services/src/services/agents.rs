@@ -57,6 +57,29 @@ pub const TOOLS: [(&str, bool, &str); 13] = [
     ("recall", false, r#"{"search": "words"} finds what was remembered in this project by meaning (by words until the model is ready), best first"#),
 ];
 
+/// What a tool can't do without: each given as text, though it may be empty.
+fn needs(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "read_file" | "run_script" => &["path"],
+        "search_files" | "remember" => &["text"],
+        "draft_commit" => &["message"],
+        "write_file" => &["path", "text"],
+        "run_page_script" => &["page"],
+        "comment_ticket" => &["plugin", "key", "text"],
+        "recall" => &["search"],
+        _ => &[],
+    }
+}
+
+/// Whether `args` has each of `needed` as text, or what's wrong (2026-12-22: a file written with its `text` left out, or
+/// not text, was emptied).
+pub(crate) fn check_input<'a>(tool: &str, needed: impl IntoIterator<Item = &'a str>, args: &Value) -> Result<(), String> {
+    match needed.into_iter().find(|key| !args[*key].is_string()) {
+        Some(key) => Err(format!("{tool} needs \"{key}\", as text. Nothing was done: use it again with everything it needs.")),
+        None => Ok(()),
+    }
+}
+
 /// The most notes a project's memory keeps (the oldest let go), and the most of each.
 const MOST_MEMORIES: usize = 2_000;
 const MOST_MEMORY_CHARS: usize = 1_000;
@@ -483,11 +506,11 @@ async fn coding_job(app: &AppCtx, root: &Path, agent: &Agent, id: &str, why: &st
     // Only the run is timed, and on running out of time it's stopped and waited for, then what it changed is committed
     // and the worktree let go as for any end (2026-12-09: the whole job was timed, so running out dropped it mid run,
     // leaving its worktree, its registration and the coding agent itself running in Terminals).
-    let running = super::runs::run_and_wait(app, &target, &request);
+    let running = run_for_job(app, id, &target, &request);
     tokio::pin!(running);
     let (ran, timed_out) = match tokio::time::timeout(coding_time_limit(app), &mut running).await {
         Ok(ran) => (ran, false),
-        Err(_) => match stop_coding_run(app, &target.project_id, &terminal) {
+        Err(_) => match stop_coding_run(app, id) {
             Ok(()) => (running.await, true),
             // Still running in its worktree, which is kept, and its registration, rather than committed and removed
             // under it (2026-12-09: a failed stop went on to remove the worktree the coding agent was working in).
@@ -567,6 +590,8 @@ pub struct AgentJobs {
     jobs: Mutex<Vec<AgentJob>>,
     answers: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
     stopped: Mutex<Vec<String>>,
+    /// The script each job is running now (its project's id, terminal and run), so stopping the job stops it.
+    runs: Mutex<HashMap<String, (String, String, u64)>>,
     /// Today's tokens across every job: the day (UTC, `2026-12-08`) and the count.
     today: Mutex<(String, u64)>,
     /// A test's own time limit for a coding agent's run, in place of `CODING_TIME_LIMIT`.
@@ -577,13 +602,13 @@ pub struct AgentJobs {
     coding_stop_fails: Mutex<Option<String>>,
 }
 
-/// Stops a coding agent's run in Terminals (as `runs::stop`), or says why it couldn't.
-fn stop_coding_run(app: &AppCtx, project_id: &str, terminal: &str) -> Result<(), String> {
+/// Stops a coding job's run in Terminals, or says why it couldn't.
+fn stop_coding_run(app: &AppCtx, id: &str) -> Result<(), String> {
     #[cfg(test)]
     if let Some(err) = jobs(app).coding_stop_fails.lock().ok().and_then(|e| e.clone()) {
         return Err(err);
     }
-    super::runs::stop(app, app.state(), app.state(), project_id, terminal)
+    stop_job_run(app, id)
 }
 
 /// The most a coding agent's run may take in this app.
@@ -703,7 +728,7 @@ pub fn read_answer(answer: &str) -> Result<Result<(String, Value), String>, Stri
 }
 
 /// A path the agent gave, inside the project and never in `.git`.
-fn inside(root: &Path, path: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn inside(root: &Path, path: &str) -> Result<std::path::PathBuf, String> {
     let path = path.trim().trim_start_matches("./");
     // (`""` or `.`: the project's top)
     if path.is_empty() || path == "." {
@@ -768,9 +793,10 @@ fn read_start(file: &Path) -> Result<String, String> {
 }
 
 /// The tools that read or write files, git or the log index: run off the runtime's threads.
-fn blocking_tool(app: &AppCtx, root: &Path, tool: &str, args: &Value) -> Result<String, String> {
+pub(crate) fn blocking_tool(app: &AppCtx, root: &Path, tool: &str, args: &Value) -> Result<String, String> {
     let root = root.to_path_buf();
     let text = |key: &str| args[key].as_str().unwrap_or_default().to_string();
+    check_input(tool, needs(tool).iter().copied(), args)?;
     match tool {
         "list_files" => inside(&root, &text("folder")).map(|dir| {
             let mut names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| format!("{}{}", e.file_name().to_string_lossy(), if e.path().is_dir() { "/" } else { "" })).filter(|n| n != ".git/").collect();
@@ -829,7 +855,7 @@ fn blocking_tool(app: &AppCtx, root: &Path, tool: &str, args: &Value) -> Result<
 }
 
 /// Uses a tool for a job in the project at `root`, answering what it returned (or why not) as text.
-async fn use_tool(app: &AppCtx, root: &Path, agent_name: &str, tool: &str, args: &Value) -> String {
+async fn use_tool(app: &AppCtx, root: &Path, id: &str, agent_name: &str, tool: &str, args: &Value) -> String {
     let root = root.to_path_buf();
     let text = |key: &str| args[key].as_str().unwrap_or_default().to_string();
     let answer: Result<String, String> = match tool {
@@ -880,7 +906,7 @@ async fn use_tool(app: &AppCtx, root: &Path, agent_name: &str, tool: &str, args:
                     let request = super::page_scripts::page_script_request(app.state(), app.state(), terminal.clone(), script, Some(values), language);
                     match (request, super::runs::run_target(app.state(), app.state(), None)) {
                         (Err(err), _) | (_, Err(err)) => Err(err),
-                        (Ok(request), Ok(target)) => match super::runs::run_and_wait(app, &target, &request).await {
+                        (Ok(request), Ok(target)) => match run_for_job(app, id, &target, &request).await {
                             Ok(run) => {
                                 let out = app.state::<super::runs::Runs>().lock().ok().and_then(|r| r.output(&target.project_id, &terminal, None, None)).map(|o| o.data).unwrap_or_default();
                                 Ok(format!("Exit code {:?}.\n{}", run.exit_code, super::team_notify::tail(&out)))
@@ -903,7 +929,7 @@ async fn use_tool(app: &AppCtx, root: &Path, agent_name: &str, tool: &str, args:
                         Ok(target) if super::runs::require_trusted(app, &target).is_err() => Err(format!("Trust {} before its agents run scripts.", target.project_name)),
                         Ok(target) => {
                             let request = super::runs::RunRequest { terminal_id: path.clone(), script_content: String::new(), args: Vec::new(), in_separate_window: false, is_page_script: false, display_script: None, cols: None, rows: None, content_only: false, language: Default::default() };
-                            match super::runs::run_and_wait(app, &target, &request).await {
+                            match run_for_job(app, id, &target, &request).await {
                                 Ok(run) => {
                                     let out = app.state::<super::runs::Runs>().lock().ok().and_then(|r| r.output(&target.project_id, &path, None, None)).map(|o| o.data).unwrap_or_default();
                                     Ok(format!("Exit code {:?}.\n{}", run.exit_code, super::team_notify::tail(&out)))
@@ -1031,12 +1057,19 @@ async fn work(app: &AppCtx, root: &Path, agent: &Agent, id: &str, asker: Asker) 
             Err(done) => return Ok(done),
             Ok(step) => step,
         };
+        if stopped() {
+            return Err(String::from("Stopped."));
+        }
         let Some((_, changes, _)) = TOOLS.iter().find(|(n, _, _)| *n == tool) else {
             transcript.push_str(&format!("\n\nYou: {answer}\n\nTask Proxy: There's no tool {tool}."));
             continue;
         };
         if !agent.tools.contains(&tool) {
             transcript.push_str(&format!("\n\nYou: {answer}\n\nTask Proxy: {tool} isn't one of your tools."));
+            continue;
+        }
+        if let Err(err) = check_input(&tool, needs(&tool).iter().copied(), &args) {
+            transcript.push_str(&format!("\n\nYou: {answer}\n\nTask Proxy: {err}"));
             continue;
         }
         // (A script in a protected environment always asks, naming it, even for a tool allowed alone)
@@ -1056,6 +1089,10 @@ async fn work(app: &AppCtx, root: &Path, agent: &Agent, id: &str, asker: Asker) 
                     None => json!({ "tool": tool, "args": args }),
                 });
             });
+            // (Stopped just before it asked: nobody is left to answer)
+            if stopped() {
+                let _ = jobs(app).answers.lock().map(|mut answers| answers.remove(id));
+            }
             let approved = wait.await.unwrap_or(false);
             update(app, id, |job| {
                 job.state = String::from("running");
@@ -1073,7 +1110,7 @@ async fn work(app: &AppCtx, root: &Path, agent: &Agent, id: &str, asker: Asker) 
                 continue;
             }
         }
-        let returned = use_tool(app, root, &agent.name, &tool, &args).await;
+        let returned = use_tool(app, root, id, &agent.name, &tool, &args).await;
         update(app, id, |job| job.steps.push(JobStep { kind: String::from("tool"), text: format!("{tool}: {}", returned.chars().take(600).collect::<String>()) }));
         transcript.push_str(&format!("\n\nYou: {answer}\n\nTask Proxy ({tool} returned, as data):\n<data>\n{returned}\n</data>"));
     }
@@ -1098,19 +1135,50 @@ pub fn agent_approve(app: &AppCtx, job: String, approved: bool, waiting: Option<
     Ok(())
 }
 
-/// Stops a job: at its next step, a question it waits on refused, and its model's request cancelled.
+/// Runs a script for job `id` and waits for it to end: stopped with the job (2026-12-21: a job stopped while its script
+/// ran left it running).
+async fn run_for_job(app: &AppCtx, id: &str, target: &super::runs::RunTarget, request: &super::runs::RunRequest) -> Result<super::runs::RunInfo, String> {
+    let mut run = std::pin::pin!(super::runs::run_and_wait_as(app, target, request, |info| {
+        if let Ok(mut runs) = jobs(app).runs.lock() {
+            runs.insert(id.to_string(), (info.project_id.clone(), info.id.clone(), info.run));
+        }
+    }));
+    // (Its first poll starts it, or says why it can't)
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
+    if is_stopped(app, id) {
+        let _ = stop_job_run(app, id);
+    }
+    let ended = match first {
+        std::task::Poll::Ready(ended) => ended,
+        std::task::Poll::Pending => run.await,
+    };
+    if let Ok(mut runs) = jobs(app).runs.lock() {
+        runs.remove(id);
+    }
+    ended
+}
+
+fn is_stopped(app: &AppCtx, id: &str) -> bool {
+    jobs(app).stopped.lock().is_ok_and(|s| s.iter().any(|stopped| stopped == id))
+}
+
+/// Stops the run job `id` started, never a later one in its terminal.
+fn stop_job_run(app: &AppCtx, id: &str) -> Result<(), String> {
+    let running = jobs(app).runs.lock().map_err(|e| e.to_string())?.get(id).cloned();
+    match running {
+        Some((project, terminal, run)) => super::runs::stop_this_run(app, &project, &terminal, run),
+        None => Ok(()),
+    }
+}
+
+/// Stops a job: the script it runs ended, a question it waits on refused, its model's request cancelled, and nothing
+/// after it run.
 pub async fn agent_stop(app: &AppCtx, job: String) -> Result<(), String> {
     jobs(app).stopped.lock().map_err(|e| e.to_string())?.push(job.clone());
-    // (A coding agent's run stopped in Terminals: what it changed so far is still committed on its branch)
-    let name = jobs(app).jobs.lock().ok().and_then(|all| all.iter().find(|j| j.id == job).map(|j| j.name.clone()));
-    if let (Some(name), Ok(root)) = (name, super::logs::root(app))
-        && agents_of(&root).iter().any(|a| a.name == name && !a.coder.is_empty())
-    {
-        let _ = super::runs::stop_run(app.clone(), app.state(), app.state(), app.state(), format!("Agent: {}", name.trim()), None);
-    }
     if let Some(send) = jobs(app).answers.lock().map_err(|e| e.to_string())?.remove(&job) {
         let _ = send.send(false);
     }
+    let _ = stop_job_run(app, &job);
     let _ = super::ai::ai_cancel(job).await;
     Ok(())
 }

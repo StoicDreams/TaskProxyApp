@@ -66,6 +66,9 @@ subtitle: ""
 
 - **Setting a PAT**: Enter your Personal Access Token in the **Auth** tab and click **Save Token** to enable remote operations (Push, Pull, Fetch). A token saved shows only its start and end. Set **Server** to the server it is for, such as `gitlab.example.com`; it is github.com when left empty. The token is only ever sent to that server, and only over https, so a repo whose remote names another server never receives it.
 - **Scoping**: Under **Scope**, choose **Project Level** to apply the token only to the current project, or **Global Level** to use it across all Task Proxy projects.
+- **A plugin's token is separate**: The GitHub plugin's token, like any plugin's, is used only by that plugin. Push, Pull and Fetch use the token saved here: the project's own, or the global one when the project has none. A new project needs its own here when the global token can't see its repos.
+- **Another project's token**: When another of your projects has a token of its own, **Use another project's token** lists it by the project's name: choose the project and **Use Its Token** to save the same token for this project, at Project Level. A repo moved to a new project needs this, as its token stays with the project it came from.
+- **"The Git token can't see this repo"**: The server answered that the repo doesn't exist, which GitHub also says for a private repo the token has no access to. The Auth tab opens: choose **Use Its Token** for a project whose token has access, or enter one, set **Scope** to **Project Level**, and **Save Token**. If the token is right, check the **Remote URL**: the repo may have been renamed, moved or deleted.
 - **Deleting a PAT**: Click **Delete Token** to remove the token saved at the scope chosen. It is off when that scope has none.
 
 <!-- tab: AI -->

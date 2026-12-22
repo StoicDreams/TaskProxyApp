@@ -1456,19 +1456,7 @@ mod tests {
         h.focus(Role::TextInput, "Name");
         h.type_text("App");
         // The file chosen from the project's folders
-        let started = Instant::now();
-        while h.query(Role::Button, "logs").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
-            h.step();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        h.click(Role::Button, "logs").step();
-        while h.query(Role::Button, "app.log").is_none() {
-            assert!(started.elapsed() < Duration::from_secs(60), "{}", h.tree().dump());
-            h.step();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        h.click(Role::Button, "app.log").step();
+        crate::path_picker::tests::choose(&mut h, "Choose a Log File", &["logs", "app.log"]);
         h.get(Role::Label, "logs/app.log");
         h.click(Role::Button, "Save Source").step();
         until(&mut h, "saved", &|l| l.editing.is_none() && l.settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 1)));
@@ -1554,14 +1542,7 @@ mod tests {
         crate::ui::settle(&mut h);
         h.click(Role::RadioButton, "A folder's newest file");
         crate::ui::settle(&mut h);
-        wait_for(&mut h, "the project's folders", |h| h.query(Role::Button, "var").is_some());
-        crate::ui::settle(&mut h);
-        h.click(Role::Button, "var");
-        crate::ui::settle(&mut h);
-        wait_for(&mut h, "var's folders", |h| h.query(Role::Button, "Choose var/logs").is_some());
-        crate::ui::settle(&mut h);
-        h.click(Role::Button, "Choose var/logs");
-        crate::ui::settle(&mut h);
+        crate::path_picker::tests::choose(&mut h, "Choose a Log Folder", &["var", "logs"]);
         assert_eq!(logs.borrow().editing.as_ref().map(|(_, s)| (s.path.clone(), s.name.clone())), Some((String::from("var/logs"), String::from("logs"))), "named after it while unnamed");
         wait_for(&mut h, "its files' patterns", |h| h.query(Role::ToggleButton, "*.log").is_some());
         assert!(h.query(Role::ToggleButton, "web-2.log").is_some());
@@ -1953,6 +1934,9 @@ mod tests {
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| {
             h.query(fabric_ui::Role::Label, crate::ai_guide::LOGS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::LOGS.title).is_none() && page.borrow().settings.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.sources.len() == 2))
         });
+        crate::ui::settle(&mut h);
+        h.steps(3);
+        h.get(fabric_ui::Role::Label, crate::ai_guide::LOGS.saved);
     }
 
     /// A watched pattern's alert the team couldn't be told of says why with the alerts (2026-12-09: the failure was

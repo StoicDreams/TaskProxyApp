@@ -2177,7 +2177,8 @@ impl PluginPage {
                     _ => crate::widgets::text_field(ui, label, &mut text, placeholder, kind == "password"),
                 };
                 let changed = r.changed();
-                focused = r.has_focus.then_some(r.id);
+                // (A field of more than one line isn't one Enter sends from: it adds a line there)
+                focused = (r.has_focus && kind != "textarea").then_some(r.id);
                 *value = json!(text);
                 if !help.is_empty() {
                     ui.small(help);
@@ -2876,6 +2877,7 @@ mod tests {
             page.shown = Some(Ok(std::rc::Rc::new(json!({ "type": "stack", "children": [
                 { "type": "form", "inline": true, "fields": [{ "name": "q", "label": "Search", "kind": "text" }], "submit": { "id": "search", "label": "Search" } },
                 { "type": "form", "inline": true, "fields": [{ "name": "c", "label": "Comment", "kind": "text" }], "submit": { "id": "comment", "label": "Add" } },
+                { "type": "form", "inline": true, "fields": [{ "name": "n", "label": "Notes", "kind": "textarea", "placeholder": "Notes" }], "submit": { "id": "notes", "label": "Keep" } },
             ] }))));
         }
         let mut plugins = crate::plugins::Plugins::new(app.clone(), Arc::new(|| {}));
@@ -2886,6 +2888,14 @@ mod tests {
         harness.set_size(vec2(900.0, 600.0)).step();
         // Enter with no field typed in sends nothing
         harness.press(fabric_ui::Key::Enter).step();
+        assert!(page.borrow().started.is_empty(), "{:?}", page.borrow().started);
+        // Enter in a field of more than one line only adds a line, in an inline form too
+        harness.focus(Role::MultilineTextInput, "Notes");
+        harness.type_text("One");
+        harness.press(fabric_ui::Key::Enter).step();
+        harness.type_text("Two");
+        harness.step();
+        assert_eq!(harness.get(Role::MultilineTextInput, "Notes").value.as_deref(), Some("One\nTwo"));
         assert!(page.borrow().started.is_empty(), "{:?}", page.borrow().started);
         harness.focus(Role::TextInput, "Comment");
         harness.type_text("Looks good");

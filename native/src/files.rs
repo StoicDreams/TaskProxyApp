@@ -460,14 +460,82 @@ pub fn window_focused() {
     FOCUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A row of the Files tree as drawn: its path, widget, whether it's a folder and open, and how deep.
+/// A row of a file tree as drawn: its path, widget, whether it's a folder and open, and how deep.
 #[derive(Clone, Debug)]
-struct TreeKeyRow {
-    path: String,
-    id: fabric_ui::Id,
-    dir: bool,
-    open: bool,
-    depth: usize,
+pub struct TreeKeyRow {
+    pub path: String,
+    pub id: fabric_ui::Id,
+    pub dir: bool,
+    pub open: bool,
+    pub depth: usize,
+}
+
+/// What a key pressed on a file tree's row does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeStep {
+    /// Goes to the row at this place.
+    To(usize),
+    /// Opens (or closes) the folder it's on.
+    Open(bool),
+}
+
+/// The keys every file tree moves by (Files', and the one files are chosen from), on the row at `at`: Up and Down
+/// (Home, End) go to the row before or after, Right opens a folder (then goes into it) and Left closes it (else goes
+/// to its folder).
+pub fn tree_step(ui: &mut Ui, rows: &[TreeKeyRow], at: usize) -> Option<TreeStep> {
+    use fabric_ui::Key;
+    let row = rows.get(at)?;
+    let to = |to: usize| (to < rows.len()).then_some(TreeStep::To(to));
+    if ui.consume_plain_key(Key::Down) {
+        to(at + 1)
+    } else if ui.consume_plain_key(Key::Up) {
+        at.checked_sub(1).and_then(to)
+    } else if ui.consume_plain_key(Key::Home) {
+        to(0)
+    } else if ui.consume_plain_key(Key::End) {
+        to(rows.len() - 1)
+    } else if ui.consume_plain_key(Key::Right) {
+        if row.dir && !row.open {
+            return Some(TreeStep::Open(true));
+        }
+        to(at + 1).filter(|_| row.dir && rows.get(at + 1).is_some_and(|next| next.depth > row.depth))
+    } else if ui.consume_plain_key(Key::Left) {
+        if row.dir && row.open {
+            return Some(TreeStep::Open(false));
+        }
+        let parent = parent_of(&row.path);
+        rows[..at].iter().rposition(|r| r.path == parent).and_then(to)
+    } else {
+        None
+    }
+}
+
+/// The icon of a file tree's entry: a folder's, open or closed, or a file's.
+pub fn entry_icon(dir: bool, open: bool) -> &'static str {
+    match (dir, open) {
+        (true, true) => "folder-open|theme:warning",
+        (true, false) => "folder|theme:warning",
+        _ => "file|theme:info",
+    }
+}
+
+/// Git's marks for the open project's files, from every repo in it (none when its repos can't be read).
+pub async fn read_git_marks(app: &AppCtx) -> Option<BTreeMap<String, char>> {
+    let ask = |name: &'static str, args: Value| async move {
+        let args = Args::new(args)?;
+        taskproxy::commands::from_window(app, crate::host::WINDOW, name, args).await
+    };
+    let repos = ask("get_git_repos", json!({})).await.ok()?;
+    let mut lines = Vec::new();
+    for repo in repos.as_array().cloned().unwrap_or_default() {
+        let repo = repo.as_str().unwrap_or_default().replace('\\', "/");
+        if let Ok(changes) = ask("get_git_changes", json!({ "path": repo })).await {
+            for line in changes.as_array().cloned().unwrap_or_default() {
+                lines.push((repo.clone(), line.as_str().unwrap_or_default().to_string()));
+            }
+        }
+    }
+    Some(marks_of(&lines))
 }
 
 pub struct Files {
@@ -612,7 +680,7 @@ fn change_between(from: &str, to: &str) -> fabric_ui::widgets::code_editor::Chan
     Change::new(Pos::new(start, 0), Pos::new(last, old[last].len()), new[start..new.len() - end].join("\n"))
 }
 
-fn parent_of(path: &str) -> String {
+pub fn parent_of(path: &str) -> String {
     path.rsplit_once('/')
         .map(|(dir, _)| dir.to_string())
         .unwrap_or_default()
@@ -966,24 +1034,9 @@ impl Files {
     fn read_marks(&self) {
         let (app, answers) = (self.app.clone(), self.answers());
         taskproxy::app::spawn(async move {
-            let ask = |name: &'static str, args: Value| {
-                let app = app.clone();
-                async move {
-                    let args = Args::new(args)?;
-                    taskproxy::commands::from_window(&app, crate::host::WINDOW, name, args).await
-                }
-            };
-            let Ok(repos) = ask("get_git_repos", json!({})).await else { return };
-            let mut lines = Vec::new();
-            for repo in repos.as_array().cloned().unwrap_or_default() {
-                let repo = repo.as_str().unwrap_or_default().replace('\\', "/");
-                if let Ok(changes) = ask("get_git_changes", json!({ "path": repo })).await {
-                    for line in changes.as_array().cloned().unwrap_or_default() {
-                        lines.push((repo.clone(), line.as_str().unwrap_or_default().to_string()));
-                    }
-                }
+            if let Some(marks) = read_git_marks(&app).await {
+                answers.push(Incoming::Marks(marks));
             }
-            answers.push(Incoming::Marks(marks_of(&lines)));
         });
     }
 
@@ -2649,40 +2702,20 @@ impl Files {
         let Some(at) = self.tree_focus else { return };
         let rows = self.tree_rows.clone();
         let Some(row) = rows.get(at).cloned() else { return };
-        let go = |files: &mut Files, ui: &mut Ui, to: usize| {
-            if let Some(next) = rows.get(to) {
-                files.chosen = Some(next.path.clone());
-                ui.ctx().request_focus_visible(next.id);
+        match tree_step(ui, &rows, at) {
+            Some(TreeStep::To(to)) => {
+                self.chosen = Some(rows[to].path.clone());
+                ui.ctx().request_focus_visible(rows[to].id);
+                return;
             }
-        };
-        if ui.consume_plain_key(Key::Down) {
-            go(self, ui, at + 1);
-        } else if ui.consume_plain_key(Key::Up) {
-            if at > 0 {
-                go(self, ui, at - 1);
-            }
-        } else if ui.consume_plain_key(Key::Home) {
-            go(self, ui, 0);
-        } else if ui.consume_plain_key(Key::End) {
-            go(self, ui, rows.len().saturating_sub(1));
-        } else if ui.consume_plain_key(Key::Right) {
-            if row.dir && !row.open {
+            Some(TreeStep::Open(open)) => {
                 self.chosen = Some(row.path.clone());
-                self.set_open(&row.path, true);
-            } else if row.dir && rows.get(at + 1).is_some_and(|next| next.depth > row.depth) {
-                go(self, ui, at + 1);
+                self.set_open(&row.path, open);
+                return;
             }
-        } else if ui.consume_plain_key(Key::Left) {
-            if row.dir && row.open {
-                self.chosen = Some(row.path.clone());
-                self.set_open(&row.path, false);
-            } else {
-                let parent = parent_of(&row.path);
-                if let Some(up) = rows[..at].iter().rposition(|r| r.path == parent) {
-                    go(self, ui, up);
-                }
-            }
-        } else if ui.consume_plain_key(Key::Enter) {
+            None => {}
+        }
+        if ui.consume_plain_key(Key::Enter) {
             self.chosen = Some(row.path.clone());
             if row.dir {
                 self.set_open(&row.path, !row.open);
@@ -2746,11 +2779,7 @@ impl Files {
             }
             let chosen = self.chosen.as_deref() == Some(entry.path.as_str());
             let open = entry.dir && self.expanded.contains(&entry.path);
-            let icon = match (entry.dir, open) {
-                (true, true) => "folder-open|theme:warning",
-                (true, false) => "folder|theme:warning",
-                _ => "file|theme:info",
-            };
+            let icon = entry_icon(entry.dir, open);
             let row = crate::widgets::TreeRow {
                 depth,
                 icon,

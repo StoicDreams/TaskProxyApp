@@ -199,7 +199,7 @@ fn modified_ms(metadata: &fs::Metadata) -> u64 {
 /// The entries of the folders a walk from the root shows below `dir`, which are the ones no `.gitignore` leaves
 /// out. The walk only goes down the folders leading to `dir`, so it reads the same `.gitignore` files that
 /// `walk_project_files` would, and nothing else.
-fn visible_children(root: &Path, dir: &Path) -> HashSet<PathBuf> {
+pub(super) fn visible_children(root: &Path, dir: &Path) -> HashSet<PathBuf> {
     let depth = dir.components().count();
     let target = dir.to_path_buf();
     let base = root.to_path_buf();

@@ -261,22 +261,72 @@ pub fn ai_settings(answers: &str) -> (serde_json::Value, serde_json::Value) {
         { "id": "claude", "name": "Claude Code", "kind": "command", "command": command, "models": [{ "id": "sonnet", "name": "Claude Sonnet" }, { "id": "opus", "name": "Claude Opus" }, { "id": "haiku", "name": "Claude Haiku" }] },
     ] });
     let app_data = serde_json::json!({
-        "app-ai-integrations": { "git": true, "review": true, "pages": true, "scripts": true, "files": true, "markdown": true, "ai-guide": true },
+        "app-ai-integrations": { "git": true, "review": true, "pages": true, "scripts": true, "files": true, "markdown": true, "ai-chat": true, "ai-guide": true },
         "app-ai-models": {
             "default": { "provider": "ollama", "model": "qwen2.5-coder:7b" },
             "pages": { "provider": "ollama", "model": "llama3.2:3b" },
             "review": { "provider": "claude", "model": "sonnet" },
             "markdown": { "provider": "claude", "model": "opus" },
             "ai-guide": { "provider": "claude", "model": "haiku" },
+            "ai-chat": { "provider": "claude", "model": "opus" },
         },
     });
     (providers, app_data)
+}
+
+/// Claude Code's own command for the demo's Claude Code, which a chat runs as a conversation (`chat_claude_code`
+/// plays it).
+pub const CHAT_COMMAND: &str = "claude -p --model {model}";
+
+/// Plays Claude Code answering a chat, in `chat_command`'s stream-json: it says what it will change, asks to edit
+/// `src/cart.js`, edits it when allowed, and says what it did. Nothing runs or reaches a real provider.
+fn chat_claude_code(call: &mut taskproxy::os::Call) -> i32 {
+    use serde_json::{Value, json};
+    const RAN_AS: &str = "claude-opus-5-5";
+    let out = |call: &mut taskproxy::os::Call, message: Value| call.print(&format!("{message}\n"));
+    // Text as it's written, a few words at a time
+    let write = |call: &mut taskproxy::os::Call, text: &str| {
+        for word in text.split_inclusive(' ') {
+            out(call, json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": word } } }));
+            std::thread::sleep(std::time::Duration::from_millis(45));
+        }
+    };
+    let edit = json!({ "file_path": "src/cart.js", "old_string": "item.quantity", "new_string": "(item.quantity ?? 1)" });
+    while let Some(line) = call.read_line() {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        match message["type"].as_str() {
+            Some("control_request") => out(call, json!({ "type": "control_response", "response": { "subtype": "success", "request_id": message["request_id"], "response": { "models": [{ "value": "opus", "resolvedModel": RAN_AS }] } } })),
+            Some("user") => {
+                out(call, json!({ "type": "system", "subtype": "init", "session_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "model": RAN_AS }));
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let text = "An item saved without a quantity makes the total `NaN`. I'll count it as 1.";
+                write(call, text);
+                out(call, json!({ "type": "assistant", "message": { "model": RAN_AS, "content": [{ "type": "text", "text": text }, { "type": "tool_use", "id": "toolu_1", "name": "Edit", "input": edit }] } }));
+                out(call, json!({ "type": "control_request", "request_id": "edit-1", "request": { "subtype": "can_use_tool", "tool_name": "Edit", "input": edit } }));
+            }
+            Some("control_response") => {
+                let allowed = message["response"]["response"]["behavior"] == "allow";
+                if allowed && let Some(file) = call.cwd.as_ref().map(|dir| dir.join("src/cart.js")) && let Ok(code) = std::fs::read_to_string(&file) {
+                    let _ = std::fs::write(&file, code.replace("item.quantity", "(item.quantity ?? 1)"));
+                }
+                out(call, json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": if allowed { "Edited src/cart.js." } else { "Refused." } }] } }));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                write(call, if allowed { "Done: `src/cart.js` counts an item with no quantity as 1." } else { "I left `src/cart.js` as it was." });
+                out(call, json!({ "type": "result", "subtype": "success", "is_error": false, "result": "Done." }));
+            }
+            _ => {}
+        }
+    }
+    0
 }
 
 /// Plays the PowerShell `ai_settings`' command runs in, for `app`: after a moment, as a model takes, it prints
 /// `AI_REPLIES`' answer for the model asked (`TASKPROXY_AI_MODEL`), so nothing runs or reaches a real provider.
 pub fn play_ai(app: &taskproxy::app::AppCtx) {
     taskproxy::os::play(app).pwsh(|mut call| {
+        if call.args.iter().any(|arg| arg.contains("--input-format stream-json")) {
+            return chat_claude_code(&mut call);
+        }
         let model = call.var("TASKPROXY_AI_MODEL").unwrap_or_default().to_string();
         let Some((_, answer)) = AI_REPLIES.iter().find(|(asked, _)| *asked == model) else {
             call.eprint(&format!("No answer for {model}"));

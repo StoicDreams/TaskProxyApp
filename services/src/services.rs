@@ -1,6 +1,7 @@
 pub(crate) mod across_repos;
 pub(crate) mod across_search;
 pub(crate) mod ai;
+pub(crate) mod ai_chat;
 pub mod ai_guide;
 pub(crate) mod browser;
 pub mod cdn_docs;

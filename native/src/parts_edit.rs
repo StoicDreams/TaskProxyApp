@@ -50,6 +50,8 @@ pub struct Editing {
     pub part: Part,
     /// The pickers of its code, its scripts and its docs.
     pub code: PathPicker,
+    /// A pattern typed for its code.
+    pub code_pattern: String,
     pub scripts: PathPicker,
     pub docs: PagePicker,
     /// The log source and field whose values are offered ("" source: every indexed one).
@@ -139,7 +141,8 @@ impl Editing {
             was: at.map(|_| part.clone()),
             part,
             code: PathPicker::new(app.clone(), wake.clone()),
-            scripts: PathPicker::new(app.clone(), wake.clone()).files_with(&[".ps1"]),
+            code_pattern: String::new(),
+            scripts: PathPicker::new(app.clone(), wake.clone()).files_with(&[".ps1"]).many(),
             docs: PagePicker::default(),
             log_source: String::new(),
             log_field: String::new(),
@@ -224,20 +227,21 @@ impl Editing {
     }
 
     fn code_ui(&mut self, ui: &mut Ui) {
-        section(ui, "Code", "Its files and folders: go through the project's folders or search them, or type a pattern such as site/forms/contact*.");
+        section(ui, "Code", "Its files and folders: choose them from the project's, or type a pattern such as site/forms/contact*.");
         if let Some(i) = chips(ui, "code", "code", &self.part.code, str::to_string) {
             let gone = self.part.code.remove(i);
             if self.suggest_folder.as_deref() == Some(gone.as_str()) {
                 self.suggest_folder = None;
             }
         }
-        if let Some(picked) = self.code.ui(ui, "Find files and folders", &self.part.code) {
+        for picked in self.code.ui(ui, "Choose a File or Folder", &self.part.code) {
             self.add_code(&picked.path, picked.folder);
         }
-        let typed = self.code.search.trim().replace('\\', "/");
-        if !typed.is_empty() && !self.part.code.contains(&typed) && crate::widgets::icon_button(ui, "plus", &format!("Add “{typed}” as typed"), "secondary").clicked() {
+        crate::widgets::text_field(ui, "Or a pattern", &mut self.code_pattern, "site/forms/contact*", false);
+        let typed = self.code_pattern.trim().replace('\\', "/");
+        if !typed.is_empty() && !self.part.code.contains(&typed) && crate::widgets::icon_button(ui, "plus", &format!("Add “{typed}”"), "secondary").clicked() {
             self.add_code(&typed, false);
-            self.code.search.clear();
+            self.code_pattern.clear();
         }
     }
 
@@ -290,7 +294,7 @@ impl Editing {
         if let Some(i) = chips(ui, "script", "terminal", &self.part.scripts, str::to_string) {
             self.part.scripts.remove(i);
         }
-        if let Some(picked) = self.scripts.ui(ui, "Find scripts", &self.part.scripts) {
+        for picked in self.scripts.ui(ui, "Choose Scripts", &self.part.scripts) {
             self.part.scripts.push(picked.path);
         }
     }

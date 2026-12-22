@@ -13,8 +13,7 @@
 use crate::prelude::*;
 use crate::services::commit_queue::{self, CommitQueue, JobScript};
 use crate::services::git_controller::{self, credentials_for, other_project_values};
-use crate::services::runs::{self, RunRequest, Runs};
-use crate::services::terminal_controller::TerminalManager;
+use crate::services::runs::{self, RunRequest};
 use git2::Repository;
 use std::collections::HashSet;
 
@@ -103,7 +102,7 @@ pub(crate) struct CommitItem {
 pub(crate) struct Batch {
     cancelled: AtomicBool,
     /// Scripts running: project id and terminal id.
-    scripts: Mutex<Vec<(String, String)>>,
+    scripts: Mutex<Vec<(String, String, u64)>>,
     commits: Mutex<Vec<String>>,
 }
 
@@ -540,8 +539,6 @@ fn cancel_commit(app: &AppCtx, id: &str) -> Result<bool, String> {
     commit_queue::commit_cancel(
         app.clone(),
         app.state::<CommitQueue>(),
-        app.state::<Runs>(),
-        app.state::<TerminalManager>(),
         id.to_string(),
     )
 }
@@ -608,23 +605,25 @@ pub(crate) async fn repos_script(
                     language: Default::default(),
                 },
             };
-            if let Ok(mut scripts) = batch.scripts.lock() {
-                scripts.push((run_target.project_id.clone(), request.terminal_id.clone()));
-            }
             #[cfg(test)]
             tests::before_run(&app, &id);
             #[cfg(not(test))]
             let _ = &id;
-            // (Cancelled while it was being added: `repos_cancel` may have read the scripts before this one)
             if batch.cancelled() {
                 return Err(String::from("Cancelled before it started."));
             }
-            let mut run = std::pin::pin!(runs::run_and_wait(&app, &run_target, &request));
+            let ours = std::sync::OnceLock::new();
+            let mut run = std::pin::pin!(runs::run_and_wait_as(&app, &run_target, &request, |info| {
+                let _ = ours.set(info.run);
+                if let Ok(mut scripts) = batch.scripts.lock() {
+                    scripts.push((info.project_id.clone(), info.id.clone(), info.run));
+                }
+            }));
             // Its first poll lists the run as running, before anything it waits on, so a cancel from here on finds it
             // to stop; one that came between the check above and now is caught here.
             let first = std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
-            if batch.cancelled() {
-                let _ = runs::stop(&app, app.state::<Runs>(), app.state::<TerminalManager>(), &run_target.project_id, &request.terminal_id);
+            if let Some(run) = ours.get().filter(|_| batch.cancelled()) {
+                let _ = runs::stop_this_run(&app, &run_target.project_id, &request.terminal_id, *run);
             }
             let run = match first {
                 std::task::Poll::Ready(run) => run,
@@ -709,8 +708,8 @@ pub(crate) fn repos_cancel(app: AppCtx, batch: String) -> Result<bool, String> {
     };
     going.cancelled.store(true, Ordering::SeqCst);
     let scripts = going.scripts.lock().map(|s| s.clone()).unwrap_or_default();
-    for (project_id, terminal_id) in scripts {
-        let _ = runs::stop(&app, app.state::<Runs>(), app.state::<TerminalManager>(), &project_id, &terminal_id);
+    for (project_id, terminal_id, run) in scripts {
+        let _ = runs::stop_this_run(&app, &project_id, &terminal_id, run);
     }
     let commits = going.commits.lock().map(|c| c.clone()).unwrap_or_default();
     for id in commits {
@@ -1110,6 +1109,35 @@ mod tests {
         assert!(played.calls().is_empty(), "nothing ran: {:?}", played.calls());
     }
 
+    /// Cancelling a batch leaves alone what the user has since run in the terminal of one of its scripts that ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_batch_leaves_a_later_run_in_its_terminal_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = test_app(&dir.path().join("data"));
+        let ran = AtomicBool::new(false);
+        crate::os::play(&app).pwsh(move |call| {
+            let first = call.cwd.as_ref().is_some_and(|cwd| cwd.ends_with("one")) && !ran.swap(true, Ordering::SeqCst);
+            if !first {
+                call.wait_until_ended();
+            }
+            0
+        });
+        let paths = projects(dir.path(), &["one"]);
+        save(&app, &paths);
+        trust(&app, &paths);
+        let batch = begin(&app, "b").unwrap();
+        let target = runs::run_target(app.state(), app.state(), Some(&paths[0])).unwrap();
+        let request = RunRequest { terminal_id: TERMINAL.into(), script_content: String::from("exit 0"), args: Vec::new(), in_separate_window: false, is_page_script: false, display_script: None, cols: None, rows: None, content_only: true, language: Default::default() };
+        let ended = runs::run_and_wait(&app, &target, &request).await.unwrap();
+        batch.scripts.lock().unwrap().push((target.project_id.clone(), TERMINAL.into(), ended.run));
+        let later = runs::start_now(&app, &target, &request).await.unwrap();
+        assert!(repos_cancel(app.clone(), String::from("b")).unwrap());
+        let now = app.state::<runs::Runs>().lock().unwrap().info(&target.project_id, TERMINAL).unwrap();
+        assert!(now.run == later.run && !now.stopped, "{now:?}");
+        runs::stop_this_run(&app, &target.project_id, TERMINAL, later.run).unwrap();
+        end(&app, "b");
+    }
+
     #[tokio::test]
     async fn a_command_runs_in_each_project_with_each_ones_output_kept_apart() {
         let dir = tempfile::tempdir().unwrap();
@@ -1129,10 +1157,10 @@ mod tests {
         let results = repos_script(app.clone(), String::from("r1"), paths.clone(), command).await.unwrap();
         assert!(results[0].ok, "{results:?}");
         assert_eq!((results[1].ok, results[1].text.as_str()), (false, "Failed with exit code 3."));
-        let runs = runs::get_runs(app.state::<Runs>()).unwrap();
+        let runs = runs::get_runs(app.state::<runs::Runs>()).unwrap();
         for (path, name) in paths.iter().zip(["one", "two"]) {
             let run = runs.iter().find(|r| r.project_path.replace('\\', "/") == *path && r.id == TERMINAL).unwrap();
-            let output = runs::get_run_output(app.state::<Runs>(), app.state::<CurrentProject>(), TERMINAL.into(), Some(run.project_id.clone()), None, None).unwrap().unwrap();
+            let output = runs::get_run_output(app.state::<runs::Runs>(), app.state::<CurrentProject>(), TERMINAL.into(), Some(run.project_id.clone()), None, None).unwrap().unwrap();
             assert!(output.data.contains(&format!("in {name}")), "{name}: {}", output.data);
             let other = if name == "one" { "in two" } else { "in one" };
             assert!(!output.data.contains(other), "{name}'s output is its own");

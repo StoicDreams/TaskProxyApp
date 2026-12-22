@@ -289,6 +289,7 @@ pub fn with_app_states(builder: AppCtxBuilder) -> AppCtxBuilder {
         .manage(crate::services::triggers::TriggersState::default())
         .manage(crate::services::test_runner::TestsState::default())
         .manage(crate::services::agents::AgentJobs::default())
+        .manage(crate::services::ai_chat::AiChats::default())
         .manage(crate::services::log_reports::LogIndexState::default())
         .manage(crate::services::tasks::TasksState::default())
         .manage(crate::services::project_watch::OpenFiles::default())

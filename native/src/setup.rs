@@ -985,8 +985,7 @@ mod tests {
         h.pass_time(1.0).steps(2);
         h.click(Role::ComboBox, "Tool").steps(2);
         h.click(Role::ListBoxOption, ".NET SDK").steps(2);
-        until(&mut h, "the project's scripts", &|h| h.query(Role::Button, "scripts/Build.ps1").is_some());
-        h.click(Role::Button, "scripts/Build.ps1").steps(2);
+        crate::path_picker::tests::choose_with(&mut h, "Choose Scripts That Need It", &["Build.ps1"], "Add");
         h.click(Role::Button, "Save Requirement").step();
         until(&mut h, "saved", &|h| h.query(Role::Button, "Edit .NET SDK").is_some());
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join(SETUP_FILE)).unwrap()).unwrap();

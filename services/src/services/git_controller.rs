@@ -2,6 +2,9 @@ use crate::prelude::*;
 use git2::{Cred, FetchOptions, PushOptions, RemoteCallbacks, Repository};
 
 const CREDENTIALS_ERROR: &str = "Credentials Missing/Invalid";
+/// A server's 404 for a repo, in words: GitHub answers so for a private repo the token can't see, as if it weren't there.
+/// The window opens the Auth tab for it, by its first words.
+const NO_ACCESS_ERROR: &str = "The Git token can't see this repo, or the repo has moved. Git uses the project's own token, or the global one when it has none: another project's token, or a plugin's, isn't used. In the Git Controller's Auth tab, use another project's token here too, or save one with access to this repo at Project Level.";
 const LOCAL_CHANGES_ERROR: &str =
     "Local changes would be overwritten. Commit or stash them first, then try again.";
 
@@ -259,6 +262,34 @@ pub(crate) fn credentials_for(
     }
 }
 
+/// The other saved projects with a Git token of their own, as `[{name, path, server}]` (never the token), for the open
+/// project to use one: a repo moved to a new project leaves its token behind with the old one (2026-12-21).
+pub(crate) async fn git_project_tokens(app_handle: &AppCtx) -> Vec<Value> {
+    let open = crate::shell_view::open_project_path(app_handle).unwrap_or_default().replace('\\', "/");
+    let mut found = Vec::new();
+    for project in crate::shell_view::projects(app_handle) {
+        if project.path.replace('\\', "/") == open {
+            continue;
+        }
+        if let Some(pat) = saved_project_values(app_handle, &project.path).await.and_then(|values| token_in(&values)) {
+            found.push(serde_json::json!({ "name": project.name, "path": project.path, "server": pat.host }));
+        }
+    }
+    found
+}
+
+/// What gives the open project the token (and its server) that saved project `from` has.
+pub(crate) async fn token_patch_from(app_handle: &AppCtx, from: &str) -> Result<super::shared_data::DataPatch, String> {
+    let known = crate::shell_view::projects(app_handle).into_iter().find(|p| p.path.replace('\\', "/") == from.replace('\\', "/"));
+    let known = known.ok_or("That project isn't one of Task Proxy's any more.")?;
+    let values = read_saved_project_values(app_handle, &known.path).await?;
+    let pat = token_in(&values).ok_or_else(|| format!("{} has no Git token of its own any more.", known.name))?;
+    let mut patch = super::shared_data::DataPatch::default();
+    patch.set.insert(String::from(PAT_KEYS[0]), Value::String(pat.token));
+    patch.set.insert(String::from(PAT_HOST_KEY), Value::String(pat.host));
+    Ok(patch)
+}
+
 /// Helper to construct Git2 remote callbacks for authentication injections.
 fn create_remote_callbacks<'a>(token: impl Fn() -> Option<Pat> + 'a) -> RemoteCallbacks<'a> {
     let mut callbacks = RemoteCallbacks::new();
@@ -288,6 +319,8 @@ fn remote_error(err: git2::Error) -> String {
         || message.contains("authentication replays")
     {
         String::from(CREDENTIALS_ERROR)
+    } else if err.class() == git2::ErrorClass::Http && message.contains("status code: 404") {
+        String::from(NO_ACCESS_ERROR)
     } else {
         err.to_string()
     }
@@ -3555,6 +3588,62 @@ mod tests {
         assert_eq!(remote_error(err), CREDENTIALS_ERROR);
         let err = git2::Error::from_str("network down");
         assert_ne!(remote_error(err), CREDENTIALS_ERROR);
+    }
+
+    /// Another project's token is listed by its project alone, never its value, and used here with its server.
+    #[tokio::test]
+    async fn another_projects_token_is_offered_by_name_and_used_with_its_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        for (name, token) in [("old", Some("ghp_moved")), ("bare", None)] {
+            let path = dir.path().join(name).to_string_lossy().replace('\\', "/");
+            app.state::<SharedProjects>().lock().unwrap().push(crate::datatypes::Project::new(name, &path));
+            let mut data = ProjectData { id: crate::services::projects::project_id(&path), path: path.clone(), ..ProjectData::new() };
+            if let Some(token) = token {
+                data.data.insert(String::from("git_pat"), Value::String(String::from(token)));
+                data.data.insert(String::from(PAT_HOST_KEY), Value::String(String::from("git.example.com")));
+            }
+            crate::services::projects::persist_project_data(data, &app).await.unwrap();
+        }
+        let listed = git_project_tokens(&app).await;
+        let old = dir.path().join("old").to_string_lossy().replace('\\', "/");
+        assert_eq!(listed, [serde_json::json!({ "name": "old", "path": old, "server": "git.example.com" })]);
+        let patch = token_patch_from(&app, &old).await.unwrap();
+        assert_eq!((patch.set["git_pat"].as_str(), patch.set[PAT_HOST_KEY].as_str()), (Some("ghp_moved"), Some("git.example.com")));
+        let bare = dir.path().join("bare").to_string_lossy().to_string();
+        assert!(token_patch_from(&app, &bare).await.unwrap_err().contains("no Git token of its own"));
+        assert!(token_patch_from(&app, "/elsewhere").await.is_err(), "only a saved project's");
+        // The open project isn't offered its own
+        app.state::<CurrentProject>().lock().unwrap().path = old.clone();
+        app.state::<CurrentProject>().lock().unwrap().id = crate::services::projects::project_id(&old);
+        assert!(git_project_tokens(&app).await.is_empty());
+    }
+
+    /// A server that answers 404, as GitHub does for a private repo the token can't see, is explained: which token
+    /// Git uses and where to set it, not the bare status code (2026-12-21).
+    #[test]
+    fn a_repo_the_token_cant_see_says_which_token_to_set() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut asked = Vec::new();
+                let mut part = [0; 1024];
+                while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match stream.read(&mut part) {
+                        Ok(read) if read > 0 => asked.extend_from_slice(&part[..read]),
+                        _ => break,
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let repository = Repository::init(dir.path()).unwrap();
+        repository.remote("origin", &format!("http://{address}/team/private.git")).unwrap();
+        assert_eq!(fetch_remotes(&repository, || None).unwrap_err(), NO_ACCESS_ERROR);
     }
 
     #[test]

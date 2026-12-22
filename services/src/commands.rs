@@ -17,7 +17,7 @@ use crate::remote::dispatch::{
 use crate::services::secrets::{self, redact_app_data, redact_project_data};
 use crate::services::shared_data::DataPatch;
 use crate::services::{
-    across_repos, across_search, beside, ai, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
+    across_repos, across_search, beside, ai, ai_chat, ci_status, clipboard, commit_queue, emojis, explorer, favorites, file_server,
     git_controller, git_maintenance, highlight, languages, theme_packages, log_reports, logs, lsp, parts, servers, setup_checks, setup_detect, setup_script, setup_suggest, ai_guide, project_services, triggers, dependencies, runbooks, doc_staleness, team_notify, agents, myfi, ollama, page_export, page_format, page_import, page_requests, databases,
     page_scripts, performance, project_icons, projects, runs, script_controller, shared_data, test_runner,
     task_manager, tasks, terminal_controller, updates, whole_files,
@@ -558,6 +558,15 @@ commands! {
             app, &patch, shared_data::apply_project_patch(app.clone(), app.state(), app.state(), a.get("id")?, patch.clone(), screen, from.window()),
         ).await
     };
+    // Another project's Git token used in the open one (its value never given to a screen)
+    Desktop git_project_tokens => { let r: Result<_, String> = Ok(git_controller::git_project_tokens(app).await); r };
+    Desktop git_use_project_token => {
+        let patch = git_controller::token_patch_from(app, &a.get::<String>("from")?).await?;
+        let screen = screen(from, a)?;
+        crate::remote::variable_sync::edit(
+            app, &patch, shared_data::apply_project_patch(app.clone(), app.state(), app.state(), a.get("id")?, patch.clone(), screen, from.window()),
+        ).await
+    };
     Work set_env_variable => crate::services::project_env::set_env_variable(app, &a.get::<String>("name")?, a.get("on")?);
     Work set_project_icon => project_icons::set_project_icon(app.state(), app.state(), a.get("project")?, a.get("icon")?).await;
     // Never over a file changed since it was read (`base`: its hash, or `whole_files::NO_FILE` for a new file) unless
@@ -747,7 +756,7 @@ commands! {
     Work release_write => crate::services::release_notes::release_write(app.clone(), a.get("repo")?, a.get("notes")?, a.get::<Option<String>>("requestId")?.unwrap_or_default()).await;
     Commit release_save => crate::services::release_notes::release_save(app.clone(), a.get("repo")?, a.get("ask")?).await;
     Commit release_publish => crate::services::release_notes::release_publish(app.clone(), a.get("repo")?, a.get("plugin")?, a.get("ask")?).await;
-    Commit commit_cancel => commit_queue::commit_cancel(app.clone(), app.state(), app.state(), app.state(), a.get("id")?);
+    Commit commit_cancel => commit_queue::commit_cancel(app.clone(), app.state(), a.get("id")?);
     View git_big_files => git_maintenance::git_big_files(app.clone(), a.get("repo")?).await;
     Desktop git_remove_from_history => git_maintenance::git_remove_from_history(app.clone(), a.get("repo")?, a.get("paths")?).await;
     Desktop git_squash_history => git_maintenance::git_squash_history(app.clone(), a.get("repo")?, a.get::<Option<String>>("message")?.unwrap_or_default()).await;
@@ -891,6 +900,19 @@ commands! {
     Desktop ai_save_settings => ai::ai_save_settings(app.clone(), a.get("settings")?).await;
     Desktop ai_models => ai::ai_models(app.clone(), a.get("providerId")?).await;
     Desktop ai_test => ai::ai_test(app.clone(), a.get("model")?).await;
+    // What each of Claude Code's models runs as now, from its handshake, which asks no model
+    Desktop ai_model_versions => ai::ai_model_versions(app.clone(), a.get("providerId")?).await;
+    // Tools' AI chats: on the computer only, since a chat's model may change the project's files and run commands
+    Desktop ai_chats => ai_chat::ai_chats(app, a.get("project")?);
+    Desktop ai_chat_get => ai_chat::ai_chat_get(app, a.get("project")?, a.get("chat")?);
+    Desktop ai_chat_new => ai_chat::ai_chat_new(app, a.get("name")?, a.get("model")?, a.get("project")?, a.get("message")?, a.get::<Option<Vec<ai_chat::Attachment>>>("attachments")?.unwrap_or_default(), a.get::<Option<bool>>("auto")?.unwrap_or_default()).await;
+    Desktop ai_chat_rename => ai_chat::ai_chat_rename(app, a.get("project")?, a.get("chat")?, a.get("name")?);
+    Desktop ai_chat_delete => ai_chat::ai_chat_delete(app, a.get("project")?, a.get("chat")?).await;
+    Desktop ai_chat_send => ai_chat::ai_chat_send(app, a.get("project")?, a.get("chat")?, a.get("text")?, a.get::<Option<Vec<ai_chat::Attachment>>>("attachments")?.unwrap_or_default()).await;
+    Desktop ai_chat_model => ai_chat::ai_chat_model(app, a.get("project")?, a.get("chat")?, a.get("model")?).await;
+    Desktop ai_chat_auto => ai_chat::ai_chat_auto(app, a.get("project")?, a.get("chat")?, a.get("auto")?);
+    Desktop ai_chat_stop => ai_chat::ai_chat_stop(app, a.get("chat")?).await;
+    Desktop ai_chat_approve => ai_chat::ai_chat_approve(app, a.get("chat")?, a.get("approved")?, a.get("waiting")?);
     // The Git Controller's .gitignore files, which are read and changed on the computer only.
     Desktop git_list_gitignores => git_controller::git_list_gitignores(a.get("repo")?, app.state()).await;
     Desktop git_read_gitignore => git_controller::git_read_gitignore(a.get("repo")?, a.get("file")?, app.state()).await;

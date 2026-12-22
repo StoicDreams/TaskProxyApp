@@ -878,8 +878,7 @@ mod tests {
         until(&mut h, "read", &|h| h.query(Role::Button, "Edit Database").is_some());
         h.click(Role::Button, "Add Service").step();
         h.pass_time(1.0).steps(2);
-        until(&mut h, "the project's scripts", &|h| h.query(Role::Button, "scripts/Api.ps1").is_some());
-        h.click(Role::Button, "scripts/Api.ps1").steps(2);
+        crate::path_picker::tests::choose(&mut h, "Choose a Script", &["Api.ps1"]);
         h.click(Role::ComboBox, "Port it listens on").steps(2);
         h.click(Role::ListBoxOption, "Port 5000").steps(2);
         h.click(Role::RadioButton, "An address answers").steps(2);
@@ -923,6 +922,9 @@ mod tests {
         assert_eq!(saved, json!({ "services": [{ "id": "web", "name": "Web", "run": "npm run dev --prefix web", "port": 5173 }] }));
         assert!(sent.lock().unwrap().contains("- dev: vite"), "{}", sent.lock().unwrap());
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| h.query(fabric_ui::Role::Label, crate::ai_guide::SERVICES.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::SERVICES.title).is_none());
+        crate::ui::settle(&mut h);
+        h.steps(3);
+        h.get(fabric_ui::Role::Label, crate::ai_guide::SERVICES.saved);
     }
 
     /// Each remote screen makes its own: dropping it removes its event listener, while the app lives on.

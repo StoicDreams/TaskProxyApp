@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use taskproxy::app::AppCtx;
 use taskproxy::commands::Args;
 
-pub const INTEGRATIONS: [(&str, &str, &str); 11] = [
+pub const INTEGRATIONS: [(&str, &str, &str); 12] = [
     ("git", "Git commit messages", "Writes the commit message from the files you include."),
     ("review", "Code reviews", "A Review tab in the Git Controller reviews the changes or the whole project."),
     ("pages", "Pages", "Writes or rewrites a part of a page as you edit it."),
@@ -21,11 +21,14 @@ pub const INTEGRATIONS: [(&str, &str, &str); 11] = [
     ("plugins", "Plugins", "Lets plugins set up for a project write drafts with AI, such as a pull request's description, sending what they ask about to your provider."),
     ("tasks", "Tasks", "Suggests which problem each solution answers when pages are imported on the Tasks page."),
     ("setup", "Setup", "The AI Guide on a project's Setup page reads its manifests, CI workflows, scripts and README, and proposes the requirements to add or change."),
-    ("ai-guide", "AI Guide", "The AI Guide, a tab of Tools, answers questions about the screen shown and Task Proxy, and proposes a project's services, parts, triggers and agents from its files, saved only as you choose."),
+    ("ai-chat", "AI Chats", "Chats in Tools' AI tab, each about a project, which can read its files and, as you allow each time, change them and run commands there."),
+    ("ai-guide", "AI Guide", "The AI Guide, in Tools' AI tab, answers questions about the screen shown and Task Proxy, and proposes a project's services, parts, triggers and agents from its files, saved only as you choose."),
     ("release", "Release notes", "The Git Controller's Release tab rewrites a release's notes from its commits for the people who use the software."),
 ];
 const PRIVACY: &str = "AI drafts send what you are working on to the provider you choose: the files you include in a commit or review, the page or script you are editing, or the files you import. Ollama and LM Studio keep it on this computer. The tools you use with a subscription, such as Claude Code, Codex, and GitHub Copilot, and the API and cloud providers send it to their servers. Task Proxy's variables and their values, secrets included, are never sent, but with Look at the project on, Claude Code can read any file in the project, such as a .env file or a key kept there, and send it too, as Codex, GitHub Copilot, Cursor, and Qwen Code always can. Every draft lands where you can change it before anything is saved or committed.";
 const UNSAVED: &str = "You have changes that aren't saved. Choose Save Providers to keep them. Until then they are lost when Task Proxy closes.";
+/// The choices of whose tools Claude Code works with in a chat.
+const CHAT_TOOLS: [&str; 2] = ["Its Own", "Task Proxy's"];
 
 /// One provider being set up, with what's typed in its fields.
 #[derive(Clone)]
@@ -35,6 +38,8 @@ pub struct Card {
     pub preset: Option<&'static str>,
     pub name: String,
     pub reads: bool,
+    /// For Claude Code: whether a chat uses Task Proxy's tools only, rather than its own.
+    pub task_proxy_tools: bool,
     pub claude: [bool; 3],
     pub here: bool,
     pub host: String,
@@ -85,6 +90,7 @@ impl Card {
         let mut card = Card {
             name: text("name"),
             reads: presets::claude_reads(&text("command")).unwrap_or(true),
+            task_proxy_tools: provider["chatTools"] == "taskProxy",
             claude: CLAUDE_MODELS.map(|(id, ..)| if has || restored { models.iter().any(|m| m.1 == id) } else { true }),
             here: presets::is_local_host(&host),
             host: if presets::is_local_host(&host) { String::new() } else { host },
@@ -180,8 +186,7 @@ impl Card {
                 self.rows
                     .iter()
                     .filter_map(|(shown, value)| {
-                        let (shown, value) = (shown.trim(), value.trim());
-                        let id = if value.is_empty() { shown } else { value };
+                        let (shown, id) = (shown.trim(), row_model(shown, value));
                         (!id.is_empty()).then(|| json!({ "name": if shown == id { "" } else { shown }, "id": id }))
                     })
                     .collect(),
@@ -277,6 +282,9 @@ impl Card {
         }
         if let Some(models) = self.typed_models() {
             update["models"] = json!(models);
+        }
+        if p.is_some_and(|p| p.key == "claude") {
+            update["chatTools"] = json!(if self.task_proxy_tools { "taskProxy" } else { "own" });
         }
         if !self.key.trim().is_empty() {
             update["apiKey"] = json!(self.key.trim());
@@ -699,6 +707,7 @@ impl AiSettings {
         let mut dirty = false;
         let mut remove = false;
         let mut refresh = None;
+        let mut versions = None;
         let mut test = None;
         let mut run = None;
         let mut open = None;
@@ -783,13 +792,26 @@ impl AiSettings {
                             card.reads = choice == 0;
                             dirty = true;
                         }
-                        ui.wrapped_label("Yes lets Claude Code read other files in the project to understand what changed, for better reviews and messages. It can read any file in the project, including a .env file, keys, or local settings kept there, and what it reads is sent to Anthropic. Choose No for a project with secrets in its files. It can never change files or run commands from here.");
+                        ui.wrapped_label("Yes lets Claude Code read other files in the project to understand what changed, for better reviews and messages. It can read any file in the project, including a .env file, keys, or local settings kept there, and what it reads is sent to Anthropic. Choose No for a project with secrets in its files. It can never change files or run commands in a draft; a chat in Tools' AI tab asks you before each change or command.");
                     });
-                    form_row(ui, "Models", |ui| {
-                        for (i, (_, name, help)) in CLAUDE_MODELS.iter().enumerate() {
-                            dirty |= ui.push_id(("claude-model", i), |ui| model_check(ui, &mut card.claude[i], name, help));
+                    form_row(ui, "Tools in chats", |ui| {
+                        let mut choice = usize::from(card.task_proxy_tools);
+                        if ui.segmented(&mut choice, &CHAT_TOOLS).changed() {
+                            card.task_proxy_tools = choice == 1;
+                            dirty = true;
                         }
-                        ui.wrapped_label("Each is always Claude Code's newest of its kind.");
+                        ui.wrapped_label("Claude Code's own reads, edits and runs commands as it does, and its replies show as they're written. Each change and command asks you first, but what it reads itself, such as a .env file, isn't masked before it's sent to Anthropic. Task Proxy's turns its own off: it works step by step with Task Proxy's tools, every secret Task Proxy knows is masked in what it's given, and each reply shows once it's whole.");
+                    });
+                    let seen_in = seen_of(&view, &card.provider["id"]);
+                    form_row(ui, "Models", |ui| {
+                        for (i, (id, name, help)) in CLAUDE_MODELS.iter().enumerate() {
+                            dirty |= ui.push_id(("claude-model", i), |ui| model_check(ui, &mut card.claude[i], name, help));
+                            ui.small(&seen_line(&seen_in, id));
+                        }
+                        ui.wrapped_label("Each is always Claude Code's newest of its kind: under each is the exact model it ran as last, which Check Versions asks Claude Code for without using your plan.");
+                        if !card.is_new() && crate::widgets::icon_button(ui, "refresh", "Check Versions", "secondary").clicked() && !card.busy {
+                            versions = card.provider["id"].as_str().map(String::from);
+                        }
                     });
                 }
                 "ollama" | "lmstudio" => {
@@ -872,6 +894,7 @@ impl AiSettings {
                 let value_label = if azure { "Deployment name" } else if preset.kind == "command" { "Value for {model}" } else { "Model ID" };
                 form_row(ui, if azure { "Deployments" } else { "Models" }, |ui| {
                     let mut gone = None;
+                    let seen_in = seen_of(&view, &card.provider["id"]);
                     for (i, (shown, value)) in card.rows.iter_mut().enumerate() {
                         ui.push_id(("model-row", i), |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -881,6 +904,10 @@ impl AiSettings {
                                     gone = Some(i);
                                 }
                             });
+                            let id = row_model(shown, value);
+                            if !id.is_empty() {
+                                ui.small(&seen_line(&seen_in, id));
+                            }
                         });
                     }
                     if let Some(i) = gone {
@@ -917,16 +944,18 @@ impl AiSettings {
                     if listed.is_empty() {
                         ui.wrapped_label(if card.is_new() { "Listed once you Save." } else { "None listed yet. Choose Refresh Models." });
                     }
+                    let seen_in = seen_of(&view, &card.provider["id"]);
                     for model in &listed {
                         let id = model["id"].as_str().unwrap_or_default().to_string();
                         let mut on = !card.hidden.contains(&id);
                         if ui.checkbox(&mut on, model["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id)).changed() {
                             card.hidden.retain(|h| *h != id);
                             if !on {
-                                card.hidden.push(id);
+                                card.hidden.push(id.clone());
                             }
                             dirty = true;
                         }
+                        ui.small(&seen_line(&seen_in, &id));
                     }
                     ui.wrapped_label("Uncheck any you don't want to choose from.");
                 });
@@ -980,6 +1009,14 @@ impl AiSettings {
         }
         if let Some(id) = refresh {
             self.refresh(&id);
+        }
+        if let Some(id) = versions {
+            if let Some(card) = self.cards.iter_mut().find(|c| c.provider["id"] == id) {
+                card.busy = true;
+                card.status = Some((String::from("Asking Claude Code which models it runs…"), "info"));
+            }
+            let then = id.clone();
+            self.call("ai_model_versions", json!({ "providerId": id }), move |r| Some(Incoming::Refreshed(then, r)));
         }
         if test.is_some() {
             self.test(at);
@@ -1243,6 +1280,27 @@ fn text_row(ui: &mut Ui, label: &str, text: &mut String, hint: &str, help: &str)
 
 /// A model to choose, on one line as the web tab has it: its checkbox, its name in bold, then what it's for, wrapping
 /// under. Whether it was switched.
+/// What the services last saw provider `id`'s models run as (`seen`, by model).
+fn seen_of(view: &Value, id: &Value) -> Value {
+    view["providers"].as_array().and_then(|all| all.iter().find(|p| p["id"] == *id)).map(|p| p["seen"].clone()).unwrap_or(Value::Null)
+}
+
+/// The model a typed row is saved as: its value, or its name when it has none.
+fn row_model<'a>(shown: &'a str, value: &'a str) -> &'a str {
+    if value.trim().is_empty() { shown.trim() } else { value.trim() }
+}
+
+/// The exact model `model` ran as, and the day it was seen: "claude-opus-5-5, seen 2026-12-21".
+fn seen_line(seen: &Value, model: &str) -> String {
+    match seen[model]["ranAs"].as_str().filter(|r| !r.is_empty()) {
+        Some(ran_as) => {
+            let day = seen[model]["at"].as_str().unwrap_or_default().get(..10).unwrap_or_default().to_string();
+            if day.is_empty() { format!("Runs as {ran_as}") } else { format!("Runs as {ran_as}, seen {day}") }
+        }
+        None => String::from("Not run yet"),
+    }
+}
+
 fn model_check(ui: &mut Ui, on: &mut bool, name: &str, about: &str) -> bool {
     let t = ui.theme().clone();
     ui.horizontal(|ui| {
@@ -1419,11 +1477,15 @@ mod tests {
     #[test]
     fn use_ai_for_says_where_the_ai_guide_is() {
         let (_, _, said) = INTEGRATIONS.iter().find(|(id, _, _)| *id == "ai-guide").unwrap();
-        assert!(said.contains("a tab of Tools") && !said.contains("header"), "{said}");
+        assert!(said.contains("in Tools' AI tab") && !said.contains("header"), "{said}");
     }
 
     #[test]
     fn a_card_reads_back_what_it_was_saved_as_so_it_has_no_changes() {
+        // (Claude Code's chats with Task Proxy's tools, read back as saved)
+        let steps = Card::new(json!({ "id": "c", "name": "Claude Code", "kind": "command", "command": presets::claude_command(true), "models": [{ "id": "opus", "name": "Claude Opus" }], "chatTools": "taskProxy" }), false);
+        assert!(steps.task_proxy_tools);
+        assert_eq!(steps.read()["chatTools"], json!("taskProxy"));
         let saved = json!({ "id": "p1", "name": "Ollama", "kind": "openAi", "baseUrl": "http://localhost:11434/v1", "command": "", "keySet": false, "models": [{ "id": "llama3", "name": "" }], "hidden": [], "limits": { "llama3": { "timeoutSecs": 300 } } });
         let card = Card::new(saved, false);
         assert_eq!(card.preset, Some("ollama"));
@@ -1553,6 +1615,45 @@ mod tests {
             assert!(crate::ai_instructions::BLOCKS.iter().any(|block| block.0 == key), "{key}");
         }
         assert!(INTEGRATIONS.iter().any(|(key, label, _)| *key == "plugins" && *label == "Plugins"));
+    }
+
+    /// Under each model is the exact model it last ran as, and the day, or that it hasn't run; Claude Code's card
+    /// offers Check Versions.
+    #[test]
+    fn each_model_shows_the_exact_model_it_ran_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let mut settings = AiSettings::new(app, Arc::new(|| {}));
+        settings.asked = true;
+        let claude = json!({ "id": "c", "name": "Claude Code", "kind": "command", "command": presets::claude_command(true), "models": [{ "id": "opus", "name": "Claude Opus" }, { "id": "sonnet", "name": "Claude Sonnet" }], "hidden": [], "limits": {}, "seen": { "opus": { "ranAs": "claude-opus-5-5", "at": "2026-12-21T10:00:00Z" } } });
+        settings.view = Some(json!({ "providers": [claude.clone()], "suggestions": [], "fallback": { "name": "Other models", "timeoutSecs": 120, "maxChars": 40000 } }));
+        settings.cards = vec![Card::new(claude, false)];
+        let settings = std::rc::Rc::new(std::cell::RefCell::new(settings));
+        let drawn = settings.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().card_ui(ui, 0));
+        harness.set_size(fabric_ui::vec2(900.0, 1600.0)).step();
+        harness.get_label("Runs as claude-opus-5-5, seen 2026-12-21");
+        assert_eq!(harness.all(fabric_ui::Role::Label).iter().filter(|l| l.label == "Not run yet").count(), 2, "Sonnet and Haiku");
+        harness.click(fabric_ui::Role::Button, "Check Versions").step();
+        assert!(settings.borrow().cards[0].busy, "asked");
+    }
+
+    /// A model typed in shows what it ran as too, by the value it's saved as, or its name without one.
+    #[test]
+    fn a_typed_model_shows_the_exact_model_it_ran_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
+        let mut settings = AiSettings::new(app, Arc::new(|| {}));
+        settings.asked = true;
+        let command = json!({ "id": "c", "name": "Mine", "kind": "command", "command": "llm -m {model}", "models": [{ "id": "gpt-main", "name": "Main" }, { "id": "small", "name": "" }, { "id": "new", "name": "" }], "hidden": [], "limits": {}, "seen": { "gpt-main": { "ranAs": "gpt-5.5-2026-11-01", "at": "2026-12-21T10:00:00Z" }, "small": { "ranAs": "small-2", "at": "2026-12-20T10:00:00Z" } } });
+        settings.view = Some(json!({ "providers": [command.clone()], "suggestions": [], "fallback": { "name": "Other models", "timeoutSecs": 120, "maxChars": 40000 } }));
+        settings.cards = vec![Card::new(command, false)];
+        let settings = std::rc::Rc::new(std::cell::RefCell::new(settings));
+        let mut harness = fabric_ui::Harness::new(move |ui| settings.borrow_mut().card_ui(ui, 0));
+        harness.set_size(fabric_ui::vec2(900.0, 1600.0)).step();
+        harness.get_label("Runs as gpt-5.5-2026-11-01, seen 2026-12-21");
+        harness.get_label("Runs as small-2, seen 2026-12-20");
+        harness.get_label("Not run yet");
     }
 
     #[test]

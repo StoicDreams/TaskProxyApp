@@ -30,7 +30,7 @@ pub fn actions() -> Vec<Action> {
         Action::new("files.goToLine", "Go to Line", "files", &["Ctrl+G"]),
         Action::new("files.goToSymbol", "Go to Symbol", "files", &["Ctrl+Shift+O"]),
         Action::new("search.open", "Search", "everywhere", &["Ctrl+Shift+F"]),
-        Action::new("ai.guide", "AI Guide", "everywhere", &["Ctrl+Shift+I"]),
+        Action::new("ai.guide", "AI", "everywhere", &["Ctrl+Shift+I"]),
         Action::new("files.definition", "Go to Definition", "files", &["F12"]),
         Action::new("files.references", "Find References", "files", &["Shift+F12"]),
         Action::new("files.back", "Go Back", "files", &["Alt+Left"]),

@@ -359,8 +359,7 @@ impl PartsPage {
         }
         // The AI Guide's proposal, and the list read again once what was chosen is saved
         if self.guide.ui(ui) {
-            self.project = None;
-            self.load();
+            self.read();
         }
         let parts = match (&self.parts, parts) {
             (_, Some(parts)) => parts,
@@ -811,9 +810,11 @@ mod tests {
         h.focus(Role::TextInput, "Name");
         h.type_text("Contact form");
         // Its code, found by a word of its path
-        h.focus(Role::TextInput, "Find files and folders");
+        click_shown(&mut h, Role::Button, "Choose a File or Folder");
+        h.focus(Role::TextInput, "Find files by name");
         h.type_text("contact");
-        click_shown(&mut h, Role::Button, "site/forms/contact.cfm");
+        click_shown(&mut h, Role::TreeItem, "contact.cfm");
+        click_shown(&mut h, Role::Button, "Choose");
         h.get(Role::Label, "site/forms/contact.cfm");
         // Its log search, from a field's values the index knows, with its count
         click_shown(&mut h, Role::ComboBox, "Field");
@@ -826,7 +827,8 @@ mod tests {
         h.focus(Role::TextInput, "Find pages");
         h.type_text("guides");
         click_shown(&mut h, Role::Button, "Guides / Contact Guide");
-        click_shown(&mut h, Role::Button, "scripts/Deploy.ps1");
+        h.request(Role::Button, "Choose Scripts", fabric_ui::AccessAction::ScrollIntoView).step();
+        crate::path_picker::tests::choose_with(&mut h, "Choose Scripts", &["Deploy.ps1"], "Add");
         h.click(Role::Button, "Save Part");
         crate::ui::settle(&mut h);
         until(&mut h, "saved and shown", &|h| h.query(Role::Heading, "Contact form").is_some());
@@ -873,9 +875,7 @@ mod tests {
         let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().ui(ui));
         h.set_size(vec2(1200.0, 1400.0)).step();
         click_shown(&mut h, Role::Button, "Edit Shop");
-        h.focus(Role::TextInput, "Find files and folders");
-        h.type_text("shop");
-        click_shown(&mut h, Role::Button, "Choose site/shop");
+        crate::path_picker::tests::choose(&mut h, "Choose a File or Folder", &["site", "shop"]);
         click_shown(&mut h, Role::Button, "Add script site/shop/tools/Reset.ps1");
         click_shown(&mut h, Role::Button, "Add page Shop Guide");
         assert!(h.query(Role::Button, "Add page Shop Guide").is_none(), "added once");
@@ -1055,5 +1055,9 @@ mod tests {
         assert_eq!(parts.parts, vec![Part { id: String::from("checkout"), name: String::from("Checkout"), group: String::from("Apps"), code: vec![String::from("site/checkout")], ..Default::default() }]);
         assert!(sent.lock().unwrap().contains("- site/checkout (1)"), "{}", sent.lock().unwrap());
         crate::ai_guide::tests::until(&mut h, "said and read again", &|h| h.query(fabric_ui::Role::Label, crate::ai_guide::PARTS.saved).is_some() && h.query(fabric_ui::Role::Dialog, crate::ai_guide::PARTS.title).is_none());
+        crate::ui::settle(&mut h);
+        h.steps(3);
+        // (2026-12-21: reading the list again took the message away in the next frame)
+        h.get(fabric_ui::Role::Label, crate::ai_guide::PARTS.saved);
     }
 }

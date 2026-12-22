@@ -263,8 +263,7 @@ pub fn parse_playwright_list(root: &Path, listed: &str) -> Result<Vec<TestCase>,
         .map(|(file, suite, spec)| {
             let name = spec["title"].as_str().unwrap_or_default();
             let line = spec["line"].as_u64().map(|l| l as u32);
-            let run = format!("{file}:{}", line.unwrap_or(0));
-            TestCase::new(Framework::Playwright, &file, &file, suite, name, Some(file.clone()), line, &run, Vec::new())
+            TestCase::new(Framework::Playwright, &file, &file, suite, name, Some(file.clone()), line, name, Vec::new())
         })
         .collect())
 }
@@ -273,23 +272,51 @@ pub fn list_playwright(lister: &Lister) -> Result<Vec<TestCase>, String> {
     parse_playwright_list(lister.root, &lister.command("& npx playwright test --list --reporter=json")?)
 }
 
-/// The PowerShell that runs `filters` of Playwright's tests (None: all), writing results in `dir`.
+/// A pattern matching the name Playwright's `--grep` looks in (the project, the file, its blocks and the test, spaced,
+/// with any tags after what they're on) of a filter's test exactly, or of every test under a block's path. The file's
+/// name is in it, so a test of the same name in another file asked for isn't run too.
+fn grep_pattern(filter: &Filter) -> String {
+    const TAGS: &str = r"( @\S+)*";
+    let test = filter.first();
+    let file = test.unit.rsplit('/').next().unwrap_or(&test.unit);
+    let (blocks, name) = match filter {
+        Filter::Prefix(_, suite) => (suite, None),
+        _ => (&test.suite, Some(&test.name)),
+    };
+    // (A block without a title isn't in the name)
+    let path: Vec<String> = [file].into_iter().chain(blocks.iter().map(String::as_str).filter(|b| !b.is_empty())).chain(name.map(String::as_str)).map(js_escape).collect();
+    let end = if name.is_some() { "$" } else { " " };
+    format!(r"(^|[ /\\]){}{TAGS}{end}", path.join(&format!("{TAGS} ")))
+}
+
+/// The PowerShell that runs `filters` of Playwright's tests (None: all), writing results in `dir`: whole files in one
+/// run, tests by their names in another. Never by their lines, which move as their file is edited after it was listed
+/// (2026-12-21: running a failed test again after editing its file found no tests, or ran another one).
 pub fn playwright_script(filters: Option<&[Filter]>, dir: &Path) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-    for filter in filters.into_iter().flatten() {
-        match filter {
-            Filter::Unit(tests) => args.push(tests[0].unit.clone()),
-            _ => args.extend(filter.tests().iter().map(|t| t.run.clone())),
-        }
+    let run = |report: &str, args: &str| {
+        [
+            format!("$env:PLAYWRIGHT_JSON_OUTPUT_NAME = {}", q(&dir.join(report).to_string_lossy())),
+            // (Quoted: a bare comma joins words into a list, given to Playwright as two arguments where the shell running
+            // it splits it, which took `json` for a test file and found none)
+            format!("& npx playwright test{args} '--reporter=list,json'"),
+        ]
+    };
+    let Some(filters) = filters else { return run("playwright.json", "").to_vec() };
+    let (whole, partial): (Vec<&Filter>, Vec<&Filter>) = filters.iter().partition(|f| matches!(f, Filter::Unit(_)));
+    let files = |of: &[&Filter]| {
+        let mut files: Vec<&str> = of.iter().map(|f| f.first().unit.as_str()).collect();
+        files.dedup();
+        files.iter().map(|f| format!(" {}", q(f))).collect::<String>()
+    };
+    let mut lines = Vec::new();
+    if !whole.is_empty() {
+        lines.extend(run("playwright-1.json", &files(&whole)));
     }
-    args.dedup();
-    let args: String = args.iter().map(|a| format!(" {}", q(a))).collect();
-    vec![
-        format!("$env:PLAYWRIGHT_JSON_OUTPUT_NAME = {}", q(&dir.join("playwright.json").to_string_lossy())),
-        // (Quoted: a bare comma joins words into a list, given to Playwright as two arguments where the shell running
-        // it splits it, which took `json` for a test file and found none)
-        format!("& npx playwright test{args} '--reporter=list,json'"),
-    ]
+    if !partial.is_empty() {
+        let pattern = partial.iter().map(|f| grep_pattern(f)).collect::<Vec<_>>().join("|");
+        lines.extend(run("playwright-2.json", &format!("{} --grep {}", files(&partial), q(&pattern))));
+    }
+    lines
 }
 
 /// What Playwright's JSON results in `dir` say of the project at `root`'s tests: a spec failed when any of its runs
@@ -445,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn playwrights_specs_are_listed_run_by_their_lines_and_read_from_its_report() {
+    fn playwrights_specs_are_listed_run_by_their_names_and_read_from_its_report() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("playwright.config.ts"), "").unwrap();
         assert!(playwright_found(dir.path()));
@@ -456,7 +483,17 @@ mod tests {
         assert_eq!((tests[0].group.as_str(), tests[0].suite.clone(), tests[0].name.as_str(), tests[0].line), ("tests/browser/home.spec.ts", vec![String::from("Home")], "opens", Some(7)));
         let out = dir.path().join("out");
         let lines = playwright_script(Some(&[Filter::Test(tests[0].clone())]), &out);
-        assert_eq!(lines[1], "& npx playwright test 'tests/browser/home.spec.ts:7' '--reporter=list,json'");
+        assert_eq!(lines[1], r"& npx playwright test 'tests/browser/home.spec.ts' --grep '(^|[ /\\])home\.spec\.ts( @\S+)* Home( @\S+)* opens( @\S+)*$' '--reporter=list,json'");
+        // (What Playwright looks in: the project, file, blocks and test, with their tags)
+        let named = Regex::new(&grep_pattern(&Filter::Test(tests[0].clone()))).unwrap();
+        assert!(named.is_match("chromium home.spec.ts Home opens") && named.is_match(" pages/home.spec.ts Home @slow opens @smoke @nav"));
+        assert!(!named.is_match("chromium home.spec.ts Home opens twice") && !named.is_match("chromium away.spec.ts Home opens"));
+        let under = Regex::new(&grep_pattern(&Filter::Prefix(tests.clone(), vec![String::from("Home")]))).unwrap();
+        assert!(under.is_match(" home.spec.ts Home opens twice") && !under.is_match(" home.spec.ts Homes open"));
+        // (Whole files and single tests run apart, each with a report of its own)
+        let both = playwright_script(Some(&[Filter::Unit(tests.clone()), Filter::Test(tests[0].clone())]), &out);
+        assert_eq!((both.len(), both[1].as_str()), (4, "& npx playwright test 'tests/browser/home.spec.ts' '--reporter=list,json'"));
+        assert!(both[0].contains("playwright-1.json") && both[2].contains("playwright-2.json"));
         assert!(lines[0].starts_with("$env:PLAYWRIGHT_JSON_OUTPUT_NAME = "));
         assert_eq!(playwright_script(None, &out)[1], "& npx playwright test '--reporter=list,json'");
         std::fs::create_dir_all(&out).unwrap();

@@ -233,7 +233,7 @@ impl TriggersPage {
                 ui.segmented(&mut e.does, &DOES[..offered]);
                 match e.does {
                     0 => {
-                        if script_ui(ui, &mut form.script, "Find a script", &mut e.trigger.run) && e.trigger.name.trim().is_empty() {
+                        if script_ui(ui, &mut form.script, "Choose a Script", &mut e.trigger.run) && e.trigger.name.trim().is_empty() {
                             e.trigger.name = e.trigger.run.rsplit('/').next().unwrap_or_default().trim_end_matches(".ps1").to_string();
                         }
                     }

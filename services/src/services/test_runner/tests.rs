@@ -577,6 +577,32 @@ async fn stopping_a_run_ends_every_part() {
     assert!(list(&app)["lastRun"]["parts"].as_array().unwrap().iter().all(|p| p["state"] == "stopped"), "{}", list(&app)["lastRun"]);
 }
 
+/// Stop ends the run's own parts, not what the user has since run in the terminal of a part that ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_run_leaves_a_later_run_in_its_terminal_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, root, _played) = listed_project(dir.path(), Arc::new(|_, _, call, _| {
+        call.wait_until_ended();
+        1
+    }))
+    .await;
+    let target = runs::run_target(app.state(), app.state(), None).unwrap();
+    let terminal = String::from("Tests: Cargo");
+    let request = RunRequest { terminal_id: terminal.clone(), script_content: String::from("cargo run"), args: Vec::new(), in_separate_window: false, is_page_script: false, display_script: None, cols: None, rows: None, content_only: true, language: Default::default() };
+    let later = runs::start_now(&app, &target, &request).await.unwrap();
+    {
+        // (Its part has ended there, its results being read)
+        let mut live = live(&app).unwrap();
+        let key = path_key(&root.to_string_lossy());
+        live.running.insert(key.clone(), String::from("all"));
+        live.parts.insert(key, vec![PartState { name: String::from("Cargo"), terminal: terminal.clone(), state: String::from("running"), ..Default::default() }]);
+    }
+    tests_stop(&app).unwrap();
+    let now = app.state::<Runs>().lock().unwrap().info(&target.project_id, &terminal).unwrap();
+    assert!(now.run == later.run && !now.stopped, "{now:?}");
+    runs::stop_this_run(&app, &target.project_id, &terminal, later.run).unwrap();
+}
+
 /// Cargo's part is split by Cargo project (each with its own build), each a part of its own named for its folder;
 /// the other frameworks are a part each.
 #[test]
@@ -595,8 +621,8 @@ fn cargo_is_a_part_for_each_project() {
 /// Pester runs a file's tests one at a time, so its tests are shared out into parts that run at once, each in
 /// PowerShell of its own writing its results in a folder of its own (so a part reads only its own). A whole run's parts
 /// each find the tests themselves as they start and run their share, never the listed lines: a file changed since the
-/// list (its lines moved) had every part select nothing, 2026-12-11. Chosen tests are shared out by their lines, each
-/// file's in line order; with coverage, one part, whose report covers them all.
+/// list (its lines moved) had every part select nothing, 2026-12-11. Chosen tests are shared out in line order,
+/// each file's apart, and found by their names as their part starts; with coverage, one part, whose report covers them all.
 #[test]
 fn pesters_tests_are_shared_out_into_parts_that_run_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -620,7 +646,7 @@ fn pesters_tests_are_shared_out_into_parts_that_run_at_once() {
     // (Never more parts than tests listed, and one when none are listed yet)
     assert_eq!(parts_for(root, &[(Framework::Pester, None)], &tests[..2], 8, &out, None).len(), 2);
     assert_eq!(parts_for(root, &[(Framework::Pester, None)], &[], 8, &out, None).iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["Pester"]);
-    // (Chosen tests, by their lines, each file's in line order)
+    // (Chosen tests, by their names, each file's in line order)
     let chosen = parts_for(root, &[(Framework::Pester, Some(tests.iter().cloned().map(Filter::Test).collect()))], &tests, 3, &out, None);
     assert_eq!(chosen.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec![
         "Pester (tests/powershell/Build.Tests.ps1, 1 of 2)",
@@ -628,14 +654,14 @@ fn pesters_tests_are_shared_out_into_parts_that_run_at_once() {
         "Pester (tests/powershell/Publish.Tests.ps1)",
     ]);
     let script = |at: usize| chosen[at].lines.join("\n");
-    assert!(script(0).contains("Build.Tests.ps1:10") && script(0).contains("Build.Tests.ps1:20") && !script(0).contains(":30"), "{}", script(0));
-    assert!(script(1).contains("Build.Tests.ps1:30") && script(1).contains("Build.Tests.ps1:40"), "{}", script(1));
+    assert!(script(0).contains("Build.Tests.ps1 › x › t10'") && script(0).contains("Build.Tests.ps1 › x › t20'") && !script(0).contains("t30"), "{}", script(0));
+    assert!(script(1).contains("Build.Tests.ps1 › x › t30'") && script(1).contains("Build.Tests.ps1 › x › t40'"), "{}", script(1));
     let one = parts_for(root, &[(Framework::Pester, Some(vec![Filter::Test(tests[4].clone())]))], &tests, 3, &out, None);
     assert_eq!(one.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["Pester (tests/powershell/Publish.Tests.ps1)"]);
     // (A -ForEach test's cases share a line, which runs them all: they're kept in one part)
     let cases = vec![test("Build.Tests.ps1", 10), test("Build.Tests.ps1", 20), test("Build.Tests.ps1", 20), test("Build.Tests.ps1", 30)];
     let split = parts_for(root, &[(Framework::Pester, Some(cases.iter().cloned().map(Filter::Test).collect()))], &cases, 4, &out, None);
-    let at_20: Vec<usize> = split.iter().enumerate().filter(|(_, p)| p.lines.join("\n").contains("Build.Tests.ps1:20")).map(|(i, _)| i).collect();
+    let at_20: Vec<usize> = split.iter().enumerate().filter(|(_, p)| p.lines.join("\n").contains("Build.Tests.ps1 › x › t20'")).map(|(i, _)| i).collect();
     assert_eq!(at_20.len(), 1, "{split:?}");
     let covered = parts_for(root, &[(Framework::Pester, None)], &tests, 3, &out, Some(coverage::Settings::default()));
     assert_eq!(covered.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["Pester"]);

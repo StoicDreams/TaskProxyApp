@@ -470,10 +470,7 @@ async fn keep(app: AppCtx, list: Services, target: super::runs::RunTarget, servi
         };
         // (Stopped while it was starting: this run is ended here, since the stop may have come before it was listed)
         if !current(&app) {
-            let ours = app.state::<super::runs::Runs>().lock().is_ok_and(|r| r.is_running(&target.project_id, &request.terminal_id, run));
-            if ours {
-                let _ = super::runs::stop(&app, app.state(), app.state(), &target.project_id, &request.terminal_id);
-            }
+            let _ = super::runs::stop_this_run(&app, &target.project_id, &request.terminal_id, run);
             return;
         }
         if let Ok(mut all) = state(&app).0.lock() {

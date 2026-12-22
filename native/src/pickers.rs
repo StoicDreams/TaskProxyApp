@@ -1,14 +1,13 @@
 //! Pickers any screen can use in place of a typed path or route (Erik's rule: offer choices, never ask for what the
-//! app can list): `PathPicker` goes through the project's folders as a tree or searches them (`project_paths`),
-//! choosing a file or a folder, filtered by kind and extension; `PagePicker` finds the project's pages by title and
+//! app can list): `PathPicker` (`path_picker.rs`) chooses files and folders in a dialog; `PagePicker` finds the project's pages by title and
 //! nav folder; `chips` show what's chosen, each removable; `Ask` asks a question again only when what it's asked with
 //! changes, one at a time.
 
 use fabric_ui::{CursorIcon, Rect, Role, Sense, Ui, vec2};
-use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use serde_json::Value;
 use taskproxy::app::AppCtx;
-use taskproxy::commands::Args;
+
+pub use crate::path_picker::{PathPicker, Picked, choose_given};
 
 /// The most entries a picker lists at once.
 pub const SHOWN: usize = 12;
@@ -98,191 +97,6 @@ pub fn chips(ui: &mut Ui, id: &str, icon: &str, items: &[String], name: impl Fn(
         }
     });
     removed
-}
-
-/// Answers come back to a picker on: what each was asked with, and the answer.
-type Answers = Arc<Mutex<Vec<(String, Result<Value, String>)>>>;
-
-/// A file or folder chosen.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Picked {
-    pub path: String,
-    pub folder: bool,
-}
-
-/// A picker of the open project's files and folders: the folder shown's entries (a folder's name goes into it, the
-/// path above goes back up), or, once words are typed, every entry whose path holds them. Files offered can be kept
-/// to some extensions (then listed from the whole project at once), and folders can be chosen too.
-pub struct PathPicker {
-    app: AppCtx,
-    wake: Arc<dyn Fn() + Send + Sync>,
-    inbox: Answers,
-    ask: Ask,
-    /// Files can be chosen.
-    pub files: bool,
-    /// Folders can be chosen.
-    pub folders: bool,
-    /// Only files ending with these (`.ps1`).
-    pub extensions: Vec<String>,
-    /// Ignored and hidden entries are offered too (logs usually are ignored).
-    pub ignored: bool,
-    /// The folder shown, from the project's ("" its own).
-    pub dir: String,
-    /// The words typed.
-    pub search: String,
-}
-
-impl PathPicker {
-    /// A picker of files and folders.
-    pub fn new(app: AppCtx, wake: Arc<dyn Fn() + Send + Sync>) -> PathPicker {
-        PathPicker { app, wake, inbox: Arc::default(), ask: Ask::default(), files: true, folders: true, extensions: Vec::new(), ignored: false, dir: String::new(), search: String::new() }
-    }
-
-    /// Only files ending with `extensions` can be chosen.
-    pub fn files_with(mut self, extensions: &[&str]) -> PathPicker {
-        self.folders = false;
-        self.extensions = extensions.iter().map(|e| e.to_string()).collect();
-        self
-    }
-
-    /// Only files can be chosen (folders still gone into to find them).
-    pub fn files_only(mut self) -> PathPicker {
-        self.folders = false;
-        self
-    }
-
-    /// Only folders can be chosen.
-    pub fn folders_only(mut self) -> PathPicker {
-        self.files = false;
-        self
-    }
-
-    /// What git ignores and hidden entries are offered too.
-    pub fn with_ignored(mut self) -> PathPicker {
-        self.ignored = true;
-        self
-    }
-
-    /// Listed from the whole project at once rather than folder by folder.
-    fn flat(&self) -> bool {
-        !self.extensions.is_empty()
-    }
-
-    /// What a listing is asked with: the open project too, so a picker kept while another opens lists that one's.
-    fn key(&self) -> String {
-        let project = taskproxy::shell_view::open_project_path(&self.app).unwrap_or_default();
-        format!("{project}\n{}\n{}", self.dir, self.search.trim())
-    }
-
-    fn receive_and_ask(&mut self) {
-        let got = self.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default();
-        for (key, result) in got {
-            self.ask.answer(key, result);
-        }
-        let key = self.key();
-        if !self.ask.start(&key) {
-            return;
-        }
-        // (Folders are offered while searching for one, or to go into; with extensions, only files)
-        let query = json!({ "dir": self.dir, "search": self.search.trim(), "files": self.files, "folders": !self.flat(), "extensions": self.extensions, "ignored": self.ignored, "limit": 60 });
-        let (app, inbox, wake) = (self.app.clone(), self.inbox.clone(), self.wake.clone());
-        crate::ui::spawn_command(app.turns(), false, async move {
-            let result = match Args::new(json!({ "query": query })) {
-                Ok(args) => taskproxy::commands::from_window(&app, crate::host::WINDOW, "project_paths", args).await,
-                Err(err) => Err(err),
-            };
-            if let Ok(mut inbox) = inbox.lock() {
-                inbox.push((key, result));
-            }
-            wake();
-        });
-    }
-
-    /// Goes to folder `dir` (from the project's), the words typed cleared.
-    pub fn go(&mut self, dir: &str) {
-        self.dir = dir.trim_matches('/').to_string();
-        self.search.clear();
-    }
-
-    /// The picker, its search field named `label`; what was chosen this frame. Entries in `chosen` aren't offered.
-    pub fn ui(&mut self, ui: &mut Ui, label: &str, chosen: &[String]) -> Option<Picked> {
-        // (Under an id of its own, so two pickers on one form listing the same files keep their entries apart)
-        ui.push_id(("picker", label), |ui| self.draw(ui, label, chosen))
-    }
-
-    fn draw(&mut self, ui: &mut Ui, label: &str, chosen: &[String]) -> Option<Picked> {
-        self.receive_and_ask();
-        let mut picked = None;
-        let mut go_to: Option<String> = None;
-        let hint = if self.flat() { "Type to narrow them" } else { "Type to search, or go through the folders below" };
-        crate::widgets::text_field(ui, label, &mut self.search, hint, false);
-        let searching = !self.search.trim().is_empty();
-        if !self.flat() && !searching {
-            // Where it is: the project's folder, then each folder down to the one shown
-            ui.horizontal_wrapped(|ui| {
-                if !self.dir.is_empty() && crate::widgets::icon_button(ui, "folder-open", "Project", "secondary").clicked() {
-                    go_to = Some(String::new());
-                }
-                let segments: Vec<&str> = self.dir.split('/').filter(|s| !s.is_empty()).collect();
-                for (i, seg) in segments.iter().enumerate() {
-                    let path = segments[..=i].join("/");
-                    if i + 1 == segments.len() {
-                        crate::widgets::strong(ui, &format!("/ {seg}"));
-                    } else if ui.push_id(("up", i), |ui| crate::widgets::icon_button(ui, "folder", seg, "secondary")).clicked() {
-                        go_to = Some(path);
-                    }
-                }
-                if self.folders && !self.dir.is_empty() && !chosen.contains(&self.dir) && crate::widgets::icon_button(ui, "check", &format!("Choose {}", self.dir), "success").clicked() {
-                    picked = Some(Picked { path: self.dir.clone(), folder: true });
-                }
-            });
-        }
-        match self.ask.last() {
-            None => {
-                ui.small("Reading the project's files…");
-            }
-            Some(Err(err)) => {
-                ui.small(&err.clone());
-            }
-            Some(Ok(list)) => {
-                let listed: Vec<(String, String, bool)> = list.as_array().into_iter().flatten().filter_map(|p| Some((p["path"].as_str()?.to_string(), p["name"].as_str().unwrap_or_default().to_string(), p["folder"] == true))).collect();
-                let any = !listed.is_empty();
-                let entries: Vec<(String, String, bool)> = listed.into_iter().filter(|(path, _, _)| !chosen.contains(path)).collect();
-                // (Every one chosen already isn't a project with none)
-                if entries.is_empty() {
-                    ui.small(if any { "Every one is chosen." } else if searching { "Nothing matches." } else if self.flat() { "The project has none." } else { "This folder is empty." });
-                }
-                for (path, name, folder) in entries.iter().take(SHOWN) {
-                    let shown = if searching || self.flat() { path.as_str() } else { name.as_str() };
-                    ui.push_id(("entry", path.as_str()), |ui| {
-                        ui.horizontal(|ui| {
-                            if *folder {
-                                if crate::widgets::icon_button(ui, "folder", shown, "secondary").clicked() {
-                                    go_to = Some(path.clone());
-                                }
-                                if self.folders && crate::widgets::icon_only_button(ui, "check", &format!("Choose {path}"), "success").clicked() {
-                                    picked = Some(Picked { path: path.clone(), folder: true });
-                                }
-                            } else if self.files && crate::widgets::icon_button(ui, "file", shown, "secondary").clicked() {
-                                picked = Some(Picked { path: path.clone(), folder: false });
-                            }
-                        });
-                    });
-                }
-                if entries.len() > SHOWN {
-                    ui.small(&format!("{} more: type to narrow them.", entries.len() - SHOWN));
-                }
-            }
-        }
-        if let Some(dir) = go_to {
-            self.go(&dir);
-        }
-        // (What was searched for is found: the field's free for the next)
-        if picked.is_some() && searching {
-            self.search.clear();
-        }
-        picked
-    }
 }
 
 /// A page of the project's: its title, its route, and the nav folders it's in ("Guides / Setup").
@@ -502,7 +316,8 @@ pub fn pattern_ui(ui: &mut Ui, picker: &mut PathPicker, label: &str, pattern: &m
         pattern.clear();
         changed = true;
     }
-    if let Some(picked) = picker.ui(ui, &format!("Find a folder or file for {}", label.to_lowercase()), std::slice::from_ref(pattern)) {
+    let now = pattern.trim_end_matches("/**").to_string();
+    if let Some(picked) = picker.ui_named(ui, "Choose a File or Folder", &format!("Choose a File or Folder: {label}"), &[now]).pop() {
         *pattern = pattern_of(&picked);
         changed = true;
     }
@@ -518,7 +333,7 @@ pub fn script_ui(ui: &mut Ui, picker: &mut PathPicker, label: &str, script: &mut
         script.clear();
         changed = true;
     }
-    if let Some(picked) = picker.ui(ui, label, std::slice::from_ref(script)) {
+    if let Some(picked) = picker.ui(ui, label, std::slice::from_ref(script)).pop() {
         *script = picked.path;
         changed = true;
     }
@@ -529,7 +344,7 @@ pub fn script_ui(ui: &mut Ui, picker: &mut PathPicker, label: &str, script: &mut
 mod tests {
     use super::*;
     use fabric_ui::{Harness, Role};
-    use std::time::{Duration, Instant};
+    use serde_json::json;
 
     #[test]
     fn a_unique_id_is_the_name_made_plain_numbered_past_those_taken() {
@@ -632,126 +447,5 @@ mod tests {
         h.get(Role::Label, "site/forms");
         h.click(Role::Button, "Remove site/forms").step();
         assert_eq!(*items.borrow(), ["api"]);
-    }
-
-    /// The picker goes into a folder by its name and back up by the path above, chooses a folder or a file there, and
-    /// finds one by the words of its path.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_file_or_folder_is_chosen_by_going_through_folders_or_searching() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("repo");
-        for file in ["site/forms/contact.cfm", "site/forms/order.cfm", "scripts/Deploy.ps1"] {
-            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
-            std::fs::write(root.join(file), "x").unwrap();
-        }
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
-        let path = root.to_string_lossy().replace('\\', "/");
-        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
-        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Picked>::new()));
-        let kept = picked.clone();
-        let mut picker = PathPicker::new(app, Arc::new(|| {}));
-        let mut h = Harness::new(move |ui| {
-            if let Some(p) = picker.ui(ui, "Find files and folders", &[]) {
-                kept.borrow_mut().push(p);
-            }
-        });
-        h.set_size(vec2(900.0, 900.0)).step();
-        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
-            let started = Instant::now();
-            while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            crate::ui::settle(h);
-        };
-        until(&mut h, "the project's folders", &|h| h.query(Role::Button, "site").is_some());
-        h.click(Role::Button, "site").step();
-        until(&mut h, "site's folders", &|h| h.query(Role::Button, "forms").is_some());
-        h.click(Role::Button, "Choose site/forms").step();
-        assert_eq!(picked.borrow().last(), Some(&Picked { path: String::from("site/forms"), folder: true }));
-        h.click(Role::Button, "forms").step();
-        until(&mut h, "its files", &|h| h.query(Role::Button, "order.cfm").is_some());
-        h.click(Role::Button, "order.cfm").step();
-        assert_eq!(picked.borrow().last(), Some(&Picked { path: String::from("site/forms/order.cfm"), folder: false }));
-        h.click(Role::Button, "Project").step();
-        until(&mut h, "back at the project's folder", &|h| h.query(Role::Button, "scripts").is_some());
-        h.focus(Role::TextInput, "Find files and folders");
-        h.type_text("deploy");
-        until(&mut h, "found by its words", &|h| h.query(Role::Button, "scripts/Deploy.ps1").is_some());
-        h.click(Role::Button, "scripts/Deploy.ps1").step();
-        assert_eq!(picked.borrow().last(), Some(&Picked { path: String::from("scripts/Deploy.ps1"), folder: false }));
-    }
-
-    /// A picker kept while another project opens (Git Across Repos' script picker lives as long as its screen) went
-    /// on listing the project open before.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_picker_kept_while_another_project_opens_lists_that_ones_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
-        std::fs::create_dir_all(&first).unwrap();
-        std::fs::create_dir_all(&second).unwrap();
-        std::fs::write(first.join("First.ps1"), "x").unwrap();
-        std::fs::write(second.join("Second.ps1"), "x").unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
-        let open = |root: &std::path::Path, name: &str| {
-            let args = Args::new(json!({ "project": { "name": name, "path": root.to_string_lossy().replace('\\', "/") } })).unwrap();
-            let app = app.clone();
-            async move { taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", args).await.unwrap() }
-        };
-        open(&first, "First").await;
-        let mut picker = PathPicker::new(app.clone(), Arc::new(|| {})).files_with(&[".ps1"]);
-        let mut h = Harness::new(move |ui| {
-            picker.ui(ui, "Find a script", &[]);
-        });
-        h.set_size(vec2(900.0, 900.0)).step();
-        let until = |h: &mut Harness<'_>, what: &str, done: &dyn Fn(&Harness<'_>) -> bool| {
-            let started = Instant::now();
-            while !done(h) {
-                assert!(started.elapsed() < Duration::from_secs(60), "{what}: {}", h.tree().dump());
-                h.step();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            crate::ui::settle(h);
-        };
-        until(&mut h, "the first project's script", &|h| h.query(Role::Button, "First.ps1").is_some());
-        open(&second, "Second").await;
-        until(&mut h, "the second project's script", &|h| h.query(Role::Button, "Second.ps1").is_some());
-        assert!(h.query(Role::Button, "First.ps1").is_none(), "the project open before's");
-    }
-
-    /// Two pickers on one form (a trigger's "Only when these files changed" and "When files change") list the same
-    /// files apart: each entry its own widget, and a click on one picks only in its picker (2026-12-09: their entries
-    /// shared ids, so the two package-lock.json buttons read as one stretching over both lists).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn two_pickers_on_one_form_keep_their_entries_apart() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("repo");
-        std::fs::create_dir_all(root.join("docs")).unwrap();
-        std::fs::write(root.join("package-lock.json"), "{}").unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
-        let path = root.to_string_lossy().replace('\\', "/");
-        taskproxy::commands::from_window(&app, "taskproxy", "get_project_data", Args::new(json!({ "project": { "name": "Repo", "path": path } })).unwrap()).await.unwrap();
-        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(usize, Picked)>::new()));
-        let kept = picked.clone();
-        let mut pickers = [PathPicker::new(app.clone(), Arc::new(|| {})), PathPicker::new(app, Arc::new(|| {}))];
-        let mut h = Harness::new(move |ui| {
-            for (i, (picker, label)) in pickers.iter_mut().zip(["Find a file for only when these changed", "Find a file for when files change"]).enumerate() {
-                if let Some(p) = picker.ui(ui, label, &[]) {
-                    kept.borrow_mut().push((i, p));
-                }
-            }
-        });
-        h.set_size(vec2(900.0, 900.0)).step();
-        let started = Instant::now();
-        while h.all(Role::Button).iter().filter(|n| n.label == "package-lock.json").count() < 2 {
-            assert!(started.elapsed() < Duration::from_secs(60), "both lists: {}", h.tree().dump());
-            h.step();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let both: Vec<fabric_ui::Rect> = h.all(Role::Button).into_iter().filter(|n| n.label == "package-lock.json").map(|n| n.rect).collect();
-        assert!(!both[0].intersect(&both[1]).is_positive(), "each in its own list, not one over both: {both:?}");
-        h.click(Role::Button, "package-lock.json").step();
-        assert_eq!(picked.borrow().as_slice(), &[(0, Picked { path: String::from("package-lock.json"), folder: false })]);
     }
 }

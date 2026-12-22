@@ -254,7 +254,7 @@ impl RunStore {
             .get_mut(terminal_id)
     }
 
-    fn info(&self, project_id: &str, terminal_id: &str) -> Option<RunInfo> {
+    pub(crate) fn info(&self, project_id: &str, terminal_id: &str) -> Option<RunInfo> {
         Some(
             self.projects
                 .get(project_id)?
@@ -479,10 +479,16 @@ impl RunStore {
 
     /// Marks a running script as stopped, before it is asked to end.
     pub fn mark_stopped(&mut self, project_id: &str, terminal_id: &str) -> Option<RunInfo> {
+        let run = self.info(project_id, terminal_id)?.run;
+        self.mark_run_stopped(project_id, terminal_id, run)
+    }
+
+    /// The same for run `run` only: None when it has ended, whatever runs in its terminal now.
+    pub fn mark_run_stopped(&mut self, project_id: &str, terminal_id: &str, run: u64) -> Option<RunInfo> {
         let rev = self.rev + 1;
         let entry = self
             .run_mut(project_id, terminal_id)
-            .filter(|entry| entry.info.status == RunStatus::Running)?;
+            .filter(|entry| entry.info.run == run && entry.info.status == RunStatus::Running)?;
         entry.info.stopped = true;
         entry.info.rev = rev;
         let info = entry.info.clone();
@@ -780,7 +786,7 @@ async fn launch(
             // ran on for good)
             let stopped = runs.lock()?.info(&target.project_id, &info.id).is_some_and(|now| now.run == info.run && now.stopped);
             if stopped {
-                force(&processes, &script_key(&target.project_id, &info.id)).await;
+                force(&processes, &script_key(&target.project_id, &info.id), info.run).await;
             }
             let updated = runs.lock()?.set_interactive(
                 &target.project_id,
@@ -1008,11 +1014,24 @@ pub(crate) async fn start_now(
     launch(app, target, request, *info).await
 }
 
-/// Runs a script now, in the project `target` names, and resolves with the run once it ends.
+/// `run_and_wait_as` for a run that nothing will stop.
+#[cfg(test)]
 pub(crate) async fn run_and_wait(
     app: &AppCtx,
     target: &RunTarget,
     request: &RunRequest,
+) -> Result<RunInfo, String> {
+    run_and_wait_as(app, target, request, |_| {}).await
+}
+
+/// Runs a script now, in the project `target` names, and resolves with the run once it ends. Tells `started` which run
+/// it is as soon as it's listed (in the first poll), so whoever may stop it stops this run (`stop_this_run`), never a
+/// later one in its terminal.
+pub(crate) async fn run_and_wait_as(
+    app: &AppCtx,
+    target: &RunTarget,
+    request: &RunRequest,
+    started: impl FnOnce(&RunInfo) + Send,
 ) -> Result<RunInfo, String> {
     let runs = app.state::<Runs>();
     let (info, ended) = {
@@ -1023,6 +1042,7 @@ pub(crate) async fn run_and_wait(
         let ended = store.wait(&target.project_id, &info.id, info.run);
         (*info, ended)
     };
+    started(&info);
     emit_changed(app, &info);
     launch(app, target, request, info).await?;
     ended
@@ -1070,12 +1090,25 @@ pub(crate) fn stop(
     project_id: &str,
     terminal_id: &str,
 ) -> Result<(), String> {
-    let Some(info) = runs.lock()?.mark_stopped(project_id, terminal_id) else {
-        return Ok(());
-    };
+    let marked = runs.lock()?.mark_stopped(project_id, terminal_id);
+    end_marked(app_handle, manager, marked);
+    Ok(())
+}
+
+/// Asks run `run` of a terminal to stop: nothing happens when it has ended, though another may run there by now
+/// (2026-12-22: a stop that came late ended the run that had taken its place).
+pub(crate) fn stop_this_run(app: &AppCtx, project_id: &str, terminal_id: &str, run: u64) -> Result<(), String> {
+    let marked = app.state::<Runs>().lock()?.mark_run_stopped(project_id, terminal_id, run);
+    end_marked(app, app.state::<TerminalManager>(), marked);
+    Ok(())
+}
+
+/// Ends the run just marked as stopped, and only that one.
+fn end_marked(app_handle: &AppCtx, manager: &TerminalManager, marked: Option<RunInfo>) {
+    let Some(info) = marked else { return };
     emit_changed(app_handle, &info);
     let processes = manager.processes.clone();
-    let key = script_key(project_id, terminal_id);
+    let key = script_key(&info.project_id, &info.id);
     let app = app_handle.clone();
     crate::app::spawn(async move {
         let still_running = || {
@@ -1086,18 +1119,17 @@ pub(crate) fn stop(
         };
         stop_sequence(
             info.interactive,
-            terminal_controller::send_input(&processes, &key, "\x03".into()),
+            terminal_controller::interrupt_run(&processes, &key, info.run),
             still_running,
-            force(&processes, &key),
+            force(&processes, &key, info.run),
             STOP_GRACE,
         )
         .await;
     });
-    Ok(())
 }
 
-async fn force(processes: &ProcessMap, key: &str) {
-    terminal_controller::force_stop(processes, key).await;
+async fn force(processes: &ProcessMap, key: &str, run: u64) {
+    terminal_controller::force_stop(processes, key, run).await;
 }
 
 /// Sends Ctrl+C to a script in a terminal and gives it `grace` to end, then forces it. A script without a
@@ -1194,6 +1226,35 @@ pub(crate) fn remove_finished_page_scripts(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// A stop meant for a run that has ended leaves the one that took its terminal alone (2026-12-22: it ended it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_stop_leaves_the_next_run_in_the_terminal_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::app::tests::test_app(&dir.path().join("data"));
+        let played = crate::os::play(&app);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        played.pwsh(move |call| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                call.wait_until_ended();
+            }
+            0
+        });
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let target = RunTarget { project_id: String::from("p"), project_path: project.to_string_lossy().into_owned(), project_name: String::from("Project") };
+        let request = RunRequest { terminal_id: String::from("web"), script_content: String::from("npm run dev"), args: Vec::new(), in_separate_window: false, is_page_script: false, display_script: None, cols: None, rows: None, content_only: true, language: Default::default() };
+        let first = run_and_wait(&app, &target, &request).await.unwrap();
+        let next = start_now(&app, &target, &request).await.unwrap();
+        stop_this_run(&app, "p", "web", first.run).unwrap();
+        let (processes, key) = (app.state::<TerminalManager>().processes.clone(), script_key("p", "web"));
+        assert!(!terminal_controller::force_stop(&processes, &key, first.run).await && terminal_controller::interrupt_run(&processes, &key, first.run).await.is_err());
+        let now = app.state::<Runs>().lock().unwrap().info("p", "web").unwrap();
+        assert!(now.run == next.run && now.status == RunStatus::Running && !now.stopped);
+        let ended = app.state::<Runs>().lock().unwrap().wait("p", "web", next.run);
+        stop_this_run(&app, "p", "web", next.run).unwrap();
+        assert!(ended.await.unwrap().stopped);
+    }
 
     /// A run stopped while it's starting (listed as running, its process not yet there) ends once its process is,
     /// rather than running on with nothing left to stop it (2026-12-09: a service stopped as it started ran for good,

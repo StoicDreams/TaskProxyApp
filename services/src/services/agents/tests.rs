@@ -801,3 +801,37 @@ fn agents_linked_out_of_the_project_are_not_read() {
     std::os::unix::fs::symlink(&outside, linked.join(AGENTS_DIR)).unwrap();
     assert!(agents_of(&linked).is_empty());
 }
+
+/// Stopping a job ends the script it's running, and nothing after it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_job_ends_the_script_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = project(dir.path(), true);
+    let root = dir.path().join("repo");
+    std::fs::write(root.join("build.ps1"), "npm run build").unwrap();
+    std::fs::write(root.join(AGENTS_DIR).join("builder.json"), r#"{ "name": "Builder", "instructions": "Build.", "tools": ["run_script"], "alone": ["run_script"] }"#).unwrap();
+    let os = crate::os::play(&app);
+    os.pwsh(|call| {
+        call.wait_until_ended();
+        1
+    });
+    let heard = Arc::default();
+    let id = agent_run(app.clone(), String::from("builder"), scripted(vec![r#"{"tool": "run_script", "args": {"path": "build.ps1"}}"#, r#"{"done": "ok"}"#], Arc::clone(&heard))).unwrap();
+    until("the script running", || !os.calls_of("pwsh").is_empty() && !jobs(&app).runs.lock().unwrap().is_empty()).await;
+    agent_stop(&app, id.clone()).await.unwrap();
+    until("the job's end", || job_of(&app, &id).state != "running").await;
+    assert!(os.calls_of("pwsh").iter().all(|call| !os.is_running(call.pid)), "the script ended with it");
+    assert_eq!(heard.lock().unwrap().len(), 1, "the model isn't asked again");
+}
+
+/// An agent's file written without its text, or with something else, is left as it was, and nothing is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_without_what_it_needs_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = project(dir.path(), true);
+    let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+    let id = agent_run(app.clone(), String::from("tidy"), scripted(vec![r#"{"tool": "write_file", "args": {"path": "notes.txt"}}"#, r#"{"done": "ok"}"#], heard.clone())).unwrap();
+    until("the job's end", || job_of(&app, &id).state == "done").await;
+    assert!(heard.lock().unwrap()[1].contains("write_file needs \"text\", as text"));
+    assert_eq!(std::fs::read_to_string(dir.path().join("repo/notes.txt")).unwrap(), "The deploy key is tok-secret-1234.");
+}

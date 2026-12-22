@@ -14,7 +14,7 @@
 //! what's checked when Apply is chosen.
 
 use crate::layout::DialogForm;
-use fabric_ui::{Id, Role, Ui};
+use fabric_ui::{Role, Ui};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -421,7 +421,6 @@ pub struct GuidePanel {
     inbox: Arc<Mutex<Vec<Incoming>>>,
     pub open: bool,
     focus_field: bool,
-    field: Option<Id>,
     pub question: String,
     /// The conversation by screen (its route), while the panel is open.
     talks: HashMap<String, Vec<Asking>>,
@@ -435,7 +434,7 @@ pub struct GuidePanel {
 
 impl GuidePanel {
     pub fn new(app: AppCtx, wake: Wake) -> GuidePanel {
-        GuidePanel { app, wake, inbox: Arc::default(), open: false, focus_field: false, field: None, question: String::new(), talks: HashMap::new(), asked: None, serial: 0, models: None, project: None }
+        GuidePanel { app, wake, inbox: Arc::default(), open: false, focus_field: false, question: String::new(), talks: HashMap::new(), asked: None, serial: 0, models: None, project: None }
     }
 
     /// Opened (its Tools tab shown): the question field focused, the models read again.
@@ -599,11 +598,9 @@ impl GuidePanel {
                 });
             }
             ui.add_space(crate::layout::ROW_GAP);
-            // Enter in the field asks (taken before the field would end its edit)
-            let enter = self.field.is_some_and(|id| ui.ctx().has_focus(id)) && ui.consume_plain_key(fabric_ui::Key::Enter);
-            let field = ui.text_edit(&mut self.question, ASK_HINT);
-            ui.access(&field, Role::TextInput, ASK_HINT);
-            self.field = Some(field.id);
+            // (More than one line, where Enter adds a line: only Ask asks)
+            let field = crate::widgets::message_field(ui, &mut self.question, None, ASK_HINT, 3, "");
+            ui.access(&field, Role::MultilineTextInput, ASK_HINT);
             if self.focus_field {
                 ui.ctx().request_focus(field.id);
                 self.focus_field = false;
@@ -618,7 +615,7 @@ impl GuidePanel {
             if !talk.is_empty() && pressed[0].clicked() && self.asked.is_none() {
                 self.talks.remove(&here.route);
             }
-            if (enter || pressed.last().is_some_and(|p| p.clicked())) && ready {
+            if pressed.last().is_some_and(|p| p.clicked()) && ready {
                 let keymap = ui.ctx().keymap.clone();
                 self.ask(here, &keymap);
             }
@@ -731,7 +728,7 @@ pub(crate) mod tests {
         h.set_size(vec2(1200.0, 900.0)).step();
         h.pass_time(1.0).steps(2);
         crate::ui::settle(&mut h);
-        h.focus(Role::TextInput, ASK_HINT);
+        h.focus(Role::MultilineTextInput, ASK_HINT);
         h.type_text("How do I start them all?");
         h.step();
         h.click(Role::Button, "Ask").step();
@@ -745,9 +742,14 @@ pub(crate) mod tests {
         h.click(Role::Link, "Setup").step();
         assert_eq!(asked.borrow().clone(), vec![Asked::Go(String::from("/setup"))]);
         // A follow-up carries the conversation
-        h.focus(Role::TextInput, ASK_HINT);
+        h.focus(Role::MultilineTextInput, ASK_HINT);
         h.type_text("And then?");
+        // (Enter only adds a line: Ask alone asks)
         h.press(fabric_ui::Key::Enter).step();
+        h.type_text("After that?");
+        h.step();
+        assert_eq!(panel.borrow().question, "And then?\nAfter that?");
+        h.click(Role::Button, "Ask").step();
         let started = Instant::now();
         while !sent.lock().unwrap().contains("And then?") {
             assert!(started.elapsed() < Duration::from_secs(60));
