@@ -762,41 +762,4 @@ mod tests {
         assert!(!begin_close(&closing), "a second waits for it");
         assert!(!begin_close(&closing));
     }
-
-    #[test]
-    fn zz_probe() {
-        let secs = |s: u64| std::time::Duration::from_secs(s);
-        gtk::init().unwrap();
-        let mode = std::env::var("MODE").unwrap_or_default();
-        let window = gtk::Window::new(gtk::WindowType::Toplevel);
-        window.set_default_size(1200, 900);
-        let over = gtk::Overlay::new();
-        let area = mode.contains("fabric").then(|| fabric_gtk::FabricArea::new(|ui| { ui.label("hi"); }).unwrap());
-        if let Some(a) = &area { over.add(a.widget()); }
-        let layer = gtk::Fixed::new();
-        over.add_overlay(&layer);
-        window.add(&over);
-        window.show_all();
-        let dir = tempfile::tempdir().unwrap();
-        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().to_path_buf()), crate::host::TestHost::default());
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let hosted = RefCell::new(crate::site_view::Hosted::default());
-        let frame = crate::shell::SiteFrame { requests: vec![crate::site_view::Request { key: "a".into(), content: crate::site_view::Content::Url("http://10.168.168.154:8104/games/gloop".into()), rect: fabric_ui::Rect::from_min_size(fabric_ui::vec2(0.0, 0.0), fabric_ui::vec2(1100.0, 800.0)), data: "d".into() }], commands: vec![], open: vec![], events: Default::default() };
-        let start = std::time::Instant::now();
-        let mut next = 5;
-        while start.elapsed() < secs(26) {
-            while gtk::events_pending() { gtk::main_iteration(); }
-            host_sites(&hosted, &layer, &app, &wake, &frame);
-            if start.elapsed().as_secs() >= next {
-                next += 6;
-                if let Some((v, _)) = hosted.borrow().views.get("a") {
-                    let _ = v.evaluate_script_with_callback("document.title+' | game '+(()=>{const f=r=>[...r.querySelectorAll('*')].flatMap(e=>[...(e.localName=='app-game'?[(e.shadowRoot||e).textContent.trim().slice(-120)]:[]),...(e.shadowRoot?f(e.shadowRoot):[])]);return f(document).join()})()", |r| println!("RES {r}"));
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        println!("RES gpu helper {} cwd {:?}", crate::webkit_check::has_graphics_process(), std::env::current_dir());
-        let out = std::process::Command::new("sh").args(["-c", &format!("ps -o comm= --ppid {}", std::process::id())]).output().unwrap();
-        println!("RES children {}", String::from_utf8_lossy(&out.stdout).replace('\n', " "));
-    }
 }

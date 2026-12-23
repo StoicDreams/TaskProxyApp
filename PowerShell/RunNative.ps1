@@ -98,6 +98,22 @@ function Build-Native {
     $false
 }
 
+# The newest change the last build was started with.
+$rustSeen = [datetime]::MinValue
+# Builds the app as its sources are now: again when they changed while it built, since the build may have read them
+# before (2026-12-23: the app started was a build of a change half made, and nothing said so). While they keep
+# changing, the third build is run as it is, and watching builds the rest.
+function Build-Latest {
+    for ($build = 1; $build -le 3; $build++) {
+        $script:rustSeen = Get-Latest $rustSources
+        if (-not (Build-Native)) { return $false }
+        if ((Get-Latest $rustSources) -le $script:rustSeen) { return $true }
+        if ($build -lt 3) { Write-Step 'Files changed during the build: building again.' }
+    }
+    Write-Step 'Files kept changing during the builds: this app may be missing the last changes.' 'Yellow'
+    $true
+}
+
 $app = $null
 function Stop-App {
     if (-not $script:app -or $script:app.HasExited) { return }
@@ -125,7 +141,7 @@ function Start-App {
     }
 }
 
-if (-not (Build-Native)) { exit 1 }
+if (-not (Build-Latest)) { exit 1 }
 if ($BuildOnly) {
     Write-Step 'Built.' 'Green'
     exit 0
@@ -134,7 +150,6 @@ Start-App
 if ($NoWatch) { exit 0 }
 
 Write-Step 'Watching for changes. Ctrl+C stops watching (the app keeps running).'
-$rustSeen = Get-Latest $rustSources
 while ($true) {
     Start-Sleep -Milliseconds 700
     $rust = Get-Latest $rustSources
@@ -149,8 +164,7 @@ while ($true) {
             $newest = [datetime]::UtcNow
         }
     } while (([datetime]::UtcNow - $newest) -lt $settle)
-    $rustSeen = Get-Latest $rustSources
-    if (Build-Native) {
+    if (Build-Latest) {
         Stop-App
         Start-App
     }

@@ -2,9 +2,9 @@
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Support.ps1')
-    # Its Write-Step and Invoke-Program, defined here from the script's text
+    # Its functions tested here, defined here from the script's text
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Scripts 'RunNative.ps1'), [ref]$null, [ref]$null)
-    foreach ($name in 'Write-Step', 'Invoke-Program') {
+    foreach ($name in 'Write-Step', 'Invoke-Program', 'Get-Latest', 'Build-Latest') {
         $function = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
         . ([scriptblock]::Create($function.Extent.Text))
     }
@@ -31,6 +31,30 @@ Describe 'RunNative.ps1' {
         $result = Invoke-Program $pwsh @('-NoProfile', '-Command', "[System.IO.File]::WriteAllText('ran.txt', (Get-Location).ProviderPath)") $dir
         $result | Should -Be 'ok'
         [System.IO.File]::ReadAllText($said) | Should -BeExactly $dir
+    }
+
+    # (2026-12-23: the app started was a build of a change half made: files changed during the first build were missed)
+    It 'builds again when a file changes during the build, and not when none does' {
+        $file = Join-Path (New-TempFolder 'run-native-') 'main.rs'
+        Set-Content -LiteralPath $file -Value 'half'
+        $script:rustSources = @($file)
+        $script:built = @()
+        function Build-Native {
+            $script:built += (Get-Content -LiteralPath $file -Raw).Trim()
+            if ($script:built.Count -eq 1) {
+                Set-Content -LiteralPath $file -Value 'whole'
+                [System.IO.File]::SetLastWriteTimeUtc($file, [datetime]::UtcNow.AddSeconds(5))
+            }
+            $true
+        }
+        Build-Latest | Should -BeTrue
+        $script:built | Should -Be @('half', 'whole')
+        Build-Latest | Should -BeTrue
+        $script:built | Should -Be @('half', 'whole', 'whole') -Because 'nothing changed during that one'
+        # A build that fails isn't made again: watching waits for the next change
+        function Build-Native { $script:built += 'failed'; $false }
+        Build-Latest | Should -BeFalse
+        $script:built[-2..-1] | Should -Be @('whole', 'failed')
     }
 
     # (2026-12-09: a stuck build stopped every rust-lld and ld.lld on the computer, other projects' builds included)
