@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy-native"
-version = "0.4.37"
+version = "0.4.38"
 description = "Stoic Dreams Task Proxy"
 license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"

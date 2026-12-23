@@ -58,6 +58,25 @@ fn line_naming(root: &Path, file: &str, title: &str, texts: &mut HashMap<String,
     lines.iter().position(|l| quoted.iter().any(|q| l.contains(q.as_str()))).map(|at| at as u32 + 1)
 }
 
+/// Whether what Vitest listed as a test named `name` (as written) is only a call in `lines` on something whose name
+/// starts with "test", as `tested.includes(name)` is: Vitest finds tests by reading the source, takes every such call
+/// for one, and no run ever has a result for it (2026-12-23). `location` is where Vitest says it is. A call on what makes
+/// tests (`test.only('…')`, `testKit.describe('…')`) is one, and so is any whose place can't be read.
+fn only_a_call(lines: &[String], location: &Value, name: &str) -> bool {
+    static MEMBER_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*\s*\??\.\s*([A-Za-z_$][\w$]*)\s*\(\s*['\x22`]?").unwrap());
+    const MAKES_TESTS: &[&str] = &["test", "it", "describe", "suite", "skip", "only", "todo", "concurrent", "sequential", "fails", "shuffle", "each", "for", "skipIf", "runIf"];
+    let (Some(line), Some(column)) = (location["line"].as_u64().and_then(|l| usize::try_from(l).ok()), location["column"].as_u64().and_then(|c| usize::try_from(c).ok())) else { return false };
+    let Some(first) = line.checked_sub(1).and_then(|at| lines.get(at)) else { return false };
+    // (Its column counts as JavaScript does, in UTF-16 units from 1; a call's name may be a few lines on)
+    let units: Vec<u16> = first.encode_utf16().skip(column.saturating_sub(1)).collect();
+    let mut from = String::from_utf16_lossy(&units);
+    for next in lines.iter().skip(line).take(4) {
+        from.push('\n');
+        from.push_str(next);
+    }
+    MEMBER_CALL.captures(&from).is_some_and(|c| !MAKES_TESTS.contains(&&c[1]) && from[c[0].len()..].starts_with(name))
+}
+
 /// Vitest's tests in `listed` (`vitest list --json`'s answer) of the project at `root`.
 pub fn parse_vitest_list(root: &Path, listed: &str) -> Result<Vec<TestCase>, String> {
     let list = json_in(listed, '[', ']')?;
@@ -72,6 +91,9 @@ pub fn parse_vitest_list(root: &Path, listed: &str) -> Result<Vec<TestCase>, Str
             // the run names them, its escapes undone)
             let written: Vec<&str> = t["name"].as_str()?.split(" > ").collect();
             let line = line_naming(root, &file, written.last()?, &mut texts);
+            if texts.get(&file).is_some_and(|lines| only_a_call(lines, &t["location"], written[written.len() - 1])) {
+                return None;
+            }
             let parts: Vec<String> = written.iter().map(|p| js_unescape(p)).collect();
             let (name, suite) = parts.split_last()?;
             Some(TestCase::new(Framework::Vitest, &file, &file, suite.to_vec(), name, Some(file.clone()), line, &parts.join(" "), Vec::new()))
@@ -469,6 +491,27 @@ mod tests {
         let found = vitest_outcomes(dir.path(), &tests, &out);
         let ids: Vec<&str> = found.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, vec![tests[0].id.as_str(), tests[0].id.as_str(), tests[1].id.as_str()]);
+    }
+
+    /// A call on something whose name starts with "test" isn't a test, though Vitest lists it as one (2026-12-23:
+    /// `tested.includes(name)` in MyFiCDN showed as a test that never ran). Every real one stays listed.
+    #[test]
+    fn a_call_vitest_takes_for_a_test_isnt_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "test('é has tests', () => {\n  const é = all.filter(name => !tested.includes(name));\n  tests\n    .push('one');\n  names.some(test => test.startsWith('web'));\n});\ntest.only('alone', () => {});\ntestKit.describe('kit', () => {});\nfor (const url of urls) test.skip(url, () => {});\nmyTest('mine', () => {});\n";
+        std::fs::write(dir.path().join("a.test.mjs"), source).unwrap();
+        let file = dir.path().join("a.test.mjs").to_string_lossy().to_string();
+        let at = |name: &str, line: usize, call: &str| {
+            let column = source.lines().nth(line - 1).unwrap().split(call).next().unwrap().encode_utf16().count() + 1;
+            json!({ "name": name, "file": file, "location": { "line": line, "column": column } })
+        };
+        let listed = json!([
+            at("é has tests", 1, "test("), at("name", 2, "tested."), at("one", 3, "tests"), at("web", 5, "test.starts"),
+            at("alone", 7, "test.only"), at("kit", 8, "testKit"), at("url", 9, "test.skip"), at("mine", 10, "myTest"),
+            { "name": "nowhere", "file": file }, { "name": "past", "file": file, "location": { "line": 99, "column": 1 } }
+        ]);
+        let tests = parse_vitest_list(dir.path(), &listed.to_string()).unwrap();
+        assert_eq!(tests.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["é has tests", "alone", "kit", "url", "mine", "nowhere", "past"]);
     }
 
     #[test]
