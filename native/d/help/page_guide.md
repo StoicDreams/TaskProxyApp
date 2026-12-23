@@ -176,6 +176,8 @@ The team's status page: check it's green before deploying.
 
 An address without `https://` is taken as https, and `localhost` as http, with its port before the height: `web:localhost:3000:80vh`. For a local site on https, write the `https://`; on Linux its development certificate needn't be trusted first, when the site is on this computer itself (`localhost`, a name ending in `.localhost`, or `127.0.0.1`). Every other site's certificate must be trusted. In a project not trusted, the website waits for **Load Website** (see **Editing Pages**).
 
+Sites that draw with WebGL work, games that draw in the background included. On Linux, those need a WebKitGTK that has its graphics process, as current distributions' do, and `WEBKIT_DISABLE_DMABUF_RENDERER` not set.
+
 The **key** button beside a website's address is for its sign-ins (**Logins**):
 
 - **Save Login…** keeps what's typed in the site's sign-in fields. Give the login a name, and save it. With nothing typed there, type the username and password in the dialog.

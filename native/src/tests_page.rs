@@ -854,7 +854,8 @@ impl TestsPage {
                     ui.scroll_to_rect(r.rect);
                 } else {
                     let view = ui.clip_rect();
-                    *seen = r.rect.min.y >= view.min.y && r.rect.max.y <= view.max.y;
+                    // (Scrolled to the view's edge, it can be a rounding past it)
+                    *seen = r.rect.min.y >= view.min.y - 0.5 && r.rect.max.y <= view.max.y + 0.5;
                 }
             }
             if r.clicked() {
@@ -1467,6 +1468,16 @@ mod tests {
         }
         h.steps(3);
         assert!(in_sight(&h), "still in sight with the run's parts above: {:?}", h.get(Role::Button, &run).rect);
+        // And as more comes above it, a line at a time, each drawn before the next (2026-12-22: scrolled to the view's
+        // edge, it could be a ten-thousandth of a point past it, so it was taken as out of sight and left there by what
+        // came next, as when a run's part came after its Running was drawn: CI failed on it now and then)
+        for lines in 1..=8 {
+            shell.borrow_mut().tests.note = Some((vec!["More above."; lines].join("\n"), "info"));
+            h.steps(3);
+            assert!(in_sight(&h), "{lines} lines above: {:?}", h.query(Role::Button, &run).map(|b| b.rect));
+        }
+        shell.borrow_mut().tests.note = None;
+        h.steps(3);
         // Its last result, with the failure
         h.click(Role::Button, &last);
         crate::ui::settle(&mut h);

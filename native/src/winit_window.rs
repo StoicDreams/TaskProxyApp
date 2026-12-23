@@ -575,6 +575,7 @@ impl App {
                 let context = contexts.entry(request.data.clone()).or_insert_with(|| WebContext::new(Some(crate::site_view::data_folder(&data_dir, &request.data))));
                 match crate::site_view::builder(context, &request.key, &request.content, frame.events.clone(), self.wake.clone()).with_bounds(bounds(request.rect)).build_as_child(&*main.window) {
                     Ok(view) => {
+                        crate::site_view::load_address(&view, &request.content);
                         views.insert(request.key.clone(), (view, request.content.clone()));
                     }
                     Err(err) => eprintln!("A website couldn't be shown: {err}"),

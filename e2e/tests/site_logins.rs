@@ -45,29 +45,6 @@ fn serve() -> String {
     site
 }
 
-/// A headless display for this process alone, ended once it is.
-fn private_display() {
-    use std::os::unix::process::CommandExt;
-    let name = format!("taskproxy-e2e-{}", std::process::id());
-    let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR, where a display's socket goes"));
-    let watched = format!("dbus-run-session -- kwin_wayland --virtual --socket {name} --width 1280 --height 800 --no-lockscreen --no-global-shortcuts & while kill -0 {} 2>/dev/null; do sleep 1; done; kill 0", std::process::id());
-    let null = std::process::Stdio::null;
-    // (Never waited for: it outlives this process to end the display after it)
-    #[allow(clippy::zombie_processes)]
-    std::process::Command::new("sh").args(["-c", &watched]).process_group(0).env_remove("WAYLAND_DISPLAY").env_remove("DISPLAY").stdin(null()).stdout(null()).stderr(null()).spawn().expect("sh");
-    let start = Instant::now();
-    while !runtime.join(&name).exists() {
-        assert!(start.elapsed() < GUARD, "No headless display: these tests need KWin (kwin_wayland), so nothing shows on the desktop.");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // SAFETY: the process's one test, before anything that reads the environment on another thread
-    unsafe {
-        std::env::set_var("WAYLAND_DISPLAY", name);
-        std::env::set_var("GDK_BACKEND", "wayland");
-        std::env::remove_var("DISPLAY");
-    }
-}
-
 /// Runs the main loop until `done` gives something.
 fn wait<T>(what: &str, done: impl Fn() -> Option<T>) -> T {
     let start = Instant::now();
@@ -118,7 +95,7 @@ impl Page {
 
 #[test]
 fn a_login_is_filled_into_a_sites_sign_in_fields_and_read_back() {
-    private_display();
+    taskproxy_e2e::private_display();
     gtk::init().expect("GTK starts");
     let site = serve();
     let window = gtk::Window::new(gtk::WindowType::Toplevel);

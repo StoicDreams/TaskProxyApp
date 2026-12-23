@@ -30,3 +30,10 @@ fabric_media = { version = "0.1", default-features = false, features = ["mp4", "
 # The native app's web views, as it makes them (its versions), for the script that fills a website's login
 wry = "0.58.2"
 gtk = "0.19"
+webkit2gtk = { version = "3", features = ["v2_38"] }
+webkit2gtk-sys = { version = "3", features = ["v2_42"] }
+
+[features]
+default = ["web-view"]
+# (The native app's own feature, for its web view code these tests run)
+web-view = []

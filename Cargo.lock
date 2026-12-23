@@ -7322,7 +7322,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taskproxy"
-version = "0.4.34"
+version = "0.4.35"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7400,6 +7400,8 @@ dependencies = [
  "taskproxy",
  "tempfile",
  "tokio",
+ "webkit2gtk",
+ "webkit2gtk-sys",
  "wry",
 ]
 
@@ -7413,7 +7415,7 @@ dependencies = [
 
 [[package]]
 name = "taskproxy-native"
-version = "0.4.34"
+version = "0.4.35"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -7439,6 +7441,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "webkit2gtk",
+ "webkit2gtk-sys",
  "wgpu",
  "windows-sys 0.101.0",
  "winit",

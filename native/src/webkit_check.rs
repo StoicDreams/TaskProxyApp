@@ -8,9 +8,30 @@ use std::path::{Path, PathBuf};
 /// path of the computer it was made on, and WebKit aborted the app the first time it made a web view.
 #[cfg(target_os = "linux")]
 pub fn webkit_problem() -> Option<String> {
+    problem_with(&loaded_library()?, &std::env::current_dir().ok()?)
+}
+
+/// The WebKitGTK library loaded in this process.
+#[cfg(target_os = "linux")]
+fn loaded_library() -> Option<PathBuf> {
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    let library = maps.lines().filter_map(|line| line.split_whitespace().nth(5)).find(|path| path.rsplit('/').next().is_some_and(|name| name.starts_with("libwebkit2gtk-")))?;
-    problem_with(Path::new(library), &std::env::current_dir().ok()?)
+    maps.lines().filter_map(|line| line.split_whitespace().nth(5)).find(|path| path.rsplit('/').next().is_some_and(|name| name.starts_with("libwebkit2gtk-"))).map(PathBuf::from)
+}
+
+/// Whether the WebKit loaded in this process has its graphics process (WebKitGPUProcess) where it starts it from,
+/// which older versions and some distributions' packages leave out.
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(feature = "web-view"), allow(dead_code))]
+pub fn has_graphics_process() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (Read once: the library is large)
+    *HAS.get_or_init(|| loaded_library().zip(std::env::current_dir().ok()).is_some_and(|(library, working)| graphics_process_of(&library, &working)))
+}
+
+/// Whether the WebKit `library` has its graphics process, started from `working` (the folder the app runs in).
+#[cfg_attr(not(all(target_os = "linux", feature = "web-view")), allow(dead_code))]
+pub fn graphics_process_of(library: &Path, working: &Path) -> bool {
+    std::fs::read(library).ok().and_then(|bytes| helpers_folder(&bytes)).is_some_and(|folder| working.join(folder).join("WebKitGPUProcess").is_file())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -97,6 +118,10 @@ mod tests {
         std::fs::write(usr.join("lib/libwebkit2gtk-4.1.so.0"), b"\0././/lib/webkit2gtk-4.1\0").unwrap();
         assert_eq!(problem_with(&usr.join("lib/libwebkit2gtk-4.1.so.0"), &usr), None);
         assert!(problem_with(&usr.join("lib/libwebkit2gtk-4.1.so.0"), dir.path()).is_some(), "started elsewhere, it can't find them");
+        // Its graphics process isn't needed for web views, and is looked for in the same folder
+        assert!(!graphics_process_of(&usr.join("lib/libwebkit2gtk-4.1.so.0"), &usr));
+        std::fs::write(usr.join("lib/webkit2gtk-4.1/WebKitGPUProcess"), b"").unwrap();
+        assert!(graphics_process_of(&usr.join("lib/libwebkit2gtk-4.1.so.0"), &usr));
         std::fs::write(usr.join("lib/libwebkit2gtk-4.1.so.0"), b"\0/nowhere/lib/x86_64-linux-gnu/webkit2gtk-4.1\0").unwrap();
         assert!(problem_with(&usr.join("lib/libwebkit2gtk-4.1.so.0"), &usr).is_some());
     }

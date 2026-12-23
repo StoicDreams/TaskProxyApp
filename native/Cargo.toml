@@ -1,6 +1,6 @@
 [package]
 name = "taskproxy-native"
-version = "0.4.34"
+version = "0.4.35"
 description = "Stoic Dreams Task Proxy"
 license = "MIT OR Apache-2.0"
 repository = "https://www.github.com/StoicDreams/TaskProxyApp"
@@ -60,7 +60,7 @@ path = "src/main.rs"
 
 [dependencies]
 taskproxy = { path = "../services" }
-fabric_ui = { version = "0.1.105", features = ["intl", "winit", "images", "themes"] }
+fabric_ui = { version = "0.1.107", features = ["intl", "winit", "images", "themes"] }
 fabric_media = { version = "0.1", default-features = false, features = ["wav", "flac", "ogg", "vorbis", "opus", "mp3", "mp4", "matroska", "vp8", "vp9", "av1", "output", "system-codecs"] }
 fabric_recorder = { version = "0.1", optional = true }
 wry = { version = "0.58.2", optional = true }
@@ -84,13 +84,14 @@ tempfile = { version = "3", optional = true }
 
 [features]
 default = []
-web-view = ["dep:wry", "dep:webkit2gtk"]
+web-view = ["dep:wry", "dep:webkit2gtk", "dep:webkit2gtk-sys"]
 snapshot = ["dep:tempfile", "taskproxy/test-support"]
 record = ["snapshot", "dep:fabric_recorder", "dep:git2"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fabric_gtk = "0.1"
+fabric_gtk = "0.1.70"
 webkit2gtk = { version = "3", features = ["v2_38"], optional = true }
+webkit2gtk-sys = { version = "3", features = ["v2_42"], optional = true }
 zbus = "6.6.0"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

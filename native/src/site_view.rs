@@ -526,8 +526,20 @@ pub fn builder<'a>(context: &'a mut wry::WebContext, key: &str, content: &Conten
         wake();
     });
     match content {
-        Content::Url(url) => builder.with_url(if allowed(url) { url.as_str() } else { "about:blank" }),
+        // (Its address waits for `load_address`)
+        Content::Url(_) => builder,
         Content::Html(html) => builder.with_javascript_disabled().with_html(sealed_html(html)),
+    }
+}
+
+/// Goes to a new view's website, once the window has set the view up: WebKit reads some settings as a page loads, so
+/// those given after its address came too late for it (2026-12-23).
+#[cfg(feature = "web-view")]
+pub fn load_address(view: &wry::WebView, content: &Content) {
+    if let Content::Url(url) = content
+        && let Err(err) = view.load_url(if allowed(url) { url.as_str() } else { "about:blank" })
+    {
+        eprintln!("A website couldn't be opened: {err}");
     }
 }
 
