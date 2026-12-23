@@ -444,14 +444,14 @@ impl Home {
             && renaming == path
         {
             let mut text = text;
-            let r = ui.text_edit(&mut text, &format!("New name for {name}"));
+            let (_, entered) = crate::widgets::entered(ui, |ui| ui.text_edit(&mut text, &format!("New name for {name}")));
             self.renaming = Some((path.to_string(), text.clone()));
             // Cancel at the left edge, Rename at the right
             let (cancel, rename) = crate::widgets::action_row(ui, |ui| ui.small_button("Cancel"), &[crate::widgets::Action::new("Rename", "primary")]);
             if cancel.clicked() {
                 self.renaming = None;
             }
-            if (rename[0].clicked() || (r.lost_focus && ui.key_pressed(fabric_ui::Key::Enter))) && !text.trim().is_empty() {
+            if (rename[0].clicked() || entered) && !text.trim().is_empty() {
                 self.renaming = None;
                 let path = path.to_string();
                 self.call("rename_project", json!({ "path": path, "newName": text.trim() }), |r| {
@@ -1411,6 +1411,23 @@ mod tests {
         assert_eq!(home.borrow().notes["convert"], (String::from("Updated 1 page to the current page format.\nSite: 1 page"), "success"));
         harness.step();
         assert!(harness.query(Role::Button, "Update All Pages").is_some(), "it can be run again");
+    }
+
+    /// Enter in a project's new name renames it, as its button does (2026-12-23: it did nothing).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enter_in_a_projects_new_name_renames_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        let home = std::rc::Rc::new(std::cell::RefCell::new(Home::new(app, Arc::new(|| {}))));
+        home.borrow_mut().renaming = Some((String::from("/p/site"), String::from("Site")));
+        let drawn = home.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().name_ui(ui, "/p/site", "Site", false));
+        harness.set_size(vec2(600.0, 200.0)).step();
+        harness.focus(Role::TextInput, "New name for Site");
+        harness.type_text("Games").step();
+        assert!(home.borrow().renaming.is_some(), "still being named");
+        harness.press(fabric_ui::Key::Enter).step();
+        assert!(home.borrow().renaming.is_none(), "renamed");
     }
 
     /// Let go (a remote screen's shell closing), Settings stops listening for the projects' markers.

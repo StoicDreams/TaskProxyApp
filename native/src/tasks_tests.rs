@@ -465,6 +465,39 @@ async fn an_items_details_say_whats_left_before_its_story_and_table_its_links() 
     assert_eq!(shown["publishable"], true);
 }
 
+/// The status of each item in a table is chosen there: a problem's solutions, and a solution's tasks (never Concept),
+/// without leaving the item shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_items_status_is_changed_in_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = project(dir.path()).await;
+    let problem = call(&app, "tasks_new", json!({ "kind": "problem", "name": "Slow start" })).await;
+    let cache = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Cache it", "filter": { "tags": [problem["ownTag"]], "statuses": ["status:planned"] } })).await;
+    let lazy = call(&app, "tasks_new", json!({ "kind": "solution", "name": "Load lazily", "filter": { "tags": [problem["ownTag"]], "statuses": ["status:planned"] } })).await;
+    let task = call(&app, "tasks_new", json!({ "kind": "task", "name": "Measure it", "filter": { "tags": [cache["ownTag"]], "statuses": ["status:planned"] } })).await;
+    let (mut h, page) = harness(&app);
+    let shows = |h: &Harness<'_>, name: &str, status: &str| h.query(Role::ComboBox, &format!("Status of {name}")).is_some_and(|c| c.value.as_deref() == Some(status));
+    until(&mut h, &page, "listed", &|h, _| row(h, "Problem Slow start"));
+    h.click(Role::ToggleButton, "Problem Slow start").step();
+    until(&mut h, &page, "its solutions", &|h, _| shows(h, "Cache it", "Planned") && shows(h, "Load lazily", "Planned"));
+    h.click(Role::ComboBox, "Status of Cache it").steps(2);
+    h.click(Role::ListBoxOption, "In Review").steps(2);
+    until(&mut h, &page, "in review", &|h, _| shows(h, "Cache it", "In Review"));
+    assert!(shows(&h, "Load lazily", "Planned"), "the other as it was");
+    assert_eq!(page.borrow().chosen.as_deref(), problem["id"].as_str(), "still on the problem");
+    assert_eq!(call(&app, "tasks_get", json!({ "id": cache["id"] })).await["status"], "status:in-review");
+    assert_eq!(call(&app, "tasks_get", json!({ "id": lazy["id"] })).await["status"], "status:planned");
+
+    h.click(Role::Link, "Cache it").step();
+    until(&mut h, &page, "the solution's tasks", &|h, _| shows(h, "Measure it", "Planned"));
+    assert!(h.query(Role::ComboBox, "Status of Slow start").is_none(), "a problem has no status");
+    h.click(Role::ComboBox, "Status of Measure it").steps(2);
+    assert!(h.query(Role::ListBoxOption, "Concept").is_none(), "a task is never a Concept");
+    h.click(Role::ListBoxOption, "Done").steps(2);
+    until(&mut h, &page, "done", &|h, _| shows(h, "Measure it", "Done"));
+    assert_eq!(call(&app, "tasks_get", json!({ "id": task["id"] })).await["status"], "status:done");
+}
+
 /// The Next Step box walks an item through the flow: a problem asks for a proposal (New Item made for it, a
 /// Concept), a proposal is chosen (Planned, the other one Cancelled), and the chosen solution asks for its tasks
 /// (a task made for it, Planned, carrying its problem too).

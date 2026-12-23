@@ -608,13 +608,27 @@ pub fn select_pill(ui: &mut Ui, text: &str, theme_name: Option<&str>) -> Respons
     r
 }
 
+/// A one-line field and whether Enter was pressed in it, to do what it's for. `field` draws it. (The field takes Enter
+/// to end its edit and gives focus up, so asking after it whether it has focus and Enter was pressed is never so:
+/// 2026-12-23, Enter did nothing in a website's address, nor in four other fields.)
+pub fn entered(ui: &mut Ui, field: impl FnOnce(&mut Ui) -> Response) -> (Response, bool) {
+    let m = ui.modifiers();
+    let enter = ui.key_pressed(fabric_ui::Key::Enter) && !(m.command || m.ctrl || m.alt);
+    let r = field(ui);
+    let done = enter && r.lost_focus && !ui.key_pressed(fabric_ui::Key::Enter);
+    (r, done)
+}
+
 /// Text that's a link: in the text's own colour (white or black for the page, never a decorative colour: Erik's
 /// standard, as the web app's `.plugin-link { color: inherit }`), underlined, and a link to a screen reader. Longer
 /// than the room left on its row, it ends with "…", its whole text the tooltip (a plugin's long link ran past its
-/// alert).
+/// alert). In a row that wraps it goes onto the next line instead, and is cut only when a whole line is too short for it
+/// (2026-12-23: a task's Open link after a long sentence was only "…").
 pub fn link(ui: &mut Ui, text: &str) -> Response {
     let theme = ui.theme().clone();
-    let most = ui.available_width();
+    let left = ui.available_width();
+    let wraps = matches!(ui.direction(), fabric_ui::Direction::Horizontal { wrap: true });
+    let most = if wraps && ui.layout_text(text, theme.text_size, None).size.x > left { ui.max_rect().width() } else { left };
     let (galley, cut) = if most.is_finite() { ui.layout_text_fitted(text, theme.text_size, most.max(0.0)) } else { (ui.layout_text(text, theme.text_size, None), false) };
     let rect = ui.allocate(vec2(galley.size.x, galley.size.y));
     let id = ui.next_id();
@@ -1694,6 +1708,24 @@ mod tests {
         harness.set_size(fabric_ui::vec2(160.0, 100.0)).step();
         let node = harness.get(Role::Link, text);
         assert_eq!(node.description.as_deref(), Some(text), "its whole text as its tooltip");
+    }
+
+    /// In a row that wraps, a link that doesn't fit after what's before it goes onto the next line whole (2026-12-23:
+    /// "Open" and a task's name after a long sentence was only "…"); longer than a whole line, it's cut to the line.
+    #[test]
+    fn a_link_in_a_wrapping_row_goes_onto_the_next_line_before_its_cut() {
+        for (text, cut) in [("Open the pull request", false), ("Open the pull request for the branch that fixes the build on every platform", true)] {
+            let mut harness = Harness::new(move |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("It needs to be Done or");
+                    link(ui, text);
+                });
+            });
+            harness.set_size(fabric_ui::vec2(240.0, 200.0)).step();
+            let (before, node) = (harness.get(Role::Label, "It needs to be Done or").rect, harness.get(Role::Link, text));
+            assert!(node.rect.min.y >= before.max.y, "{text}: on the next line, {:?} after {before:?}", node.rect);
+            assert_eq!(node.description.as_deref(), cut.then_some(text), "{text}");
+        }
     }
 
     #[test]

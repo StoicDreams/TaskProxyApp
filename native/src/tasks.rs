@@ -1228,8 +1228,10 @@ impl TasksPage {
             if list.is_empty() {
                 continue;
             }
-            if let Some(id) = ui.push_id(("linked-table", key), |ui| linked_table(ui, title, key, &list)) {
-                go = Some(id);
+            let (followed, set) = ui.push_id(("linked-table", key), |ui| linked_table(ui, title, key, &list));
+            go = followed.or(go);
+            if let Some((id, tag)) = set {
+                self.tag(&id, &tag, true);
             }
         }
         if go.is_some() {
@@ -1704,13 +1706,15 @@ fn story_ui(ui: &mut Ui, item: &Value) -> Option<String> {
 }
 
 /// The items linked one way (a problem's solutions, a solution's problems, the rest linked here) as a table under
-/// `title`: each one's name (a link to it), type, status and tags. The id of the one followed.
-fn linked_table(ui: &mut Ui, title: &str, key: &str, list: &[Value]) -> Option<String> {
+/// `title`: each one's name (a link to it), type, status (chosen there) and tags. The id of the one followed, and the
+/// one given another status, with its tag.
+fn linked_table(ui: &mut Ui, title: &str, key: &str, list: &[Value]) -> (Option<String>, Option<(String, String)>) {
     use fabric_ui::widgets::{Column, ListOptions, Selection};
     ui.add_space(6.0);
     crate::widgets::strong(ui, &format!("{title} ({})", list.len()));
     let w = ui.available_width().max(320.0);
-    let (kind_w, status_w) = (90.0, 110.0);
+    // (The status with room for its longest and the arrow)
+    let (kind_w, status_w) = (90.0, 140.0);
     let rest = (w - kind_w - status_w - 24.0).max(200.0);
     let columns = [
         Column::new("name", "Name", rest * 0.6).unsortable(),
@@ -1718,11 +1722,12 @@ fn linked_table(ui: &mut Ui, title: &str, key: &str, list: &[Value]) -> Option<S
         Column::new("status", "Status", status_w).unsortable(),
         Column::new("tags", "Tags", rest * 0.4).unsortable(),
     ];
+    // (Room for the status's dropdown, whole, in its row)
     let row_h = ui.theme().row_height + 10.0;
     let height = ((list.len() as f32 + 1.0) * row_h + 8.0).min(row_h * 13.0);
     let (mut selection, mut sort) = (Selection::new(), None);
-    let mut go = None;
-    let table = ui.table(("linked", key), ListOptions::new(title, list.len()).height(height).not_selectable(), &columns, &mut sort, &mut selection, |ui, cell| {
+    let (mut go, mut set) = (None, None);
+    let table = ui.table(("linked", key), ListOptions::new(title, list.len()).height(height).row_height(row_h).not_selectable(), &columns, &mut sort, &mut selection, |ui, cell| {
         let Some(l) = list.get(cell.row) else { return };
         match cell.column {
             0 => {
@@ -1734,8 +1739,8 @@ fn linked_table(ui: &mut Ui, title: &str, key: &str, list: &[Value]) -> Option<S
                 ui.label(l["kindLabel"].as_str().unwrap_or_default());
             }
             2 => {
-                if let Some(status) = l["status"].as_str() {
-                    crate::widgets::badge(ui, l["statusLabel"].as_str().unwrap_or(status), status_theme(status));
+                if let Some(tag) = status_cell(ui, l) {
+                    set = l["id"].as_str().map(|id| (id.to_string(), tag));
                 }
             }
             _ => {
@@ -1748,7 +1753,28 @@ fn linked_table(ui: &mut Ui, title: &str, key: &str, list: &[Value]) -> Option<S
             }
         }
     });
-    go.or_else(|| table.list.activated.and_then(|at| list.get(at)).and_then(|l| l["id"].as_str().map(String::from)))
+    (go.or_else(|| table.list.activated.and_then(|at| list.get(at)).and_then(|l| l["id"].as_str().map(String::from))), set)
+}
+
+/// A table's status cell: the item's status in its colour, and the statuses its kind is offered to choose from. The tag
+/// of one chosen. Blank for a problem, which has none.
+fn status_cell(ui: &mut Ui, item: &Value) -> Option<String> {
+    let statuses = statuses_for(Kind::from_name(item["kind"].as_str()?)?);
+    if statuses.is_empty() {
+        return None;
+    }
+    let status = item["status"].as_str();
+    let mut labels: Vec<&str> = statuses.iter().map(|s| s.label()).collect();
+    // (One without a status, or with one its kind isn't offered, says so until it's given another)
+    let now = statuses.iter().position(|s| Some(s.tag().as_str()) == status).unwrap_or_else(|| {
+        labels.push(item["statusLabel"].as_str().or(status).unwrap_or("No status"));
+        labels.len() - 1
+    });
+    let mut at = now;
+    let width = ui.available_width();
+    let label = format!("Status of {}", item["name"].as_str().unwrap_or_default());
+    crate::widgets::themed_combo(ui, &label, status.map_or("", status_theme), width, &mut at, &labels);
+    (at != now).then(|| statuses.get(at).map(|s| s.tag())).flatten()
 }
 
 /// A row of the list: the kind's icon and the item's name (wrapped), then its status and quick tags as chips and its

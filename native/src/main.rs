@@ -84,6 +84,8 @@ mod single;
 mod site_logins;
 mod site_view;
 mod webkit_check;
+#[cfg(all(target_os = "linux", feature = "web-view"))]
+mod webkit_address;
 #[cfg(all(target_os = "linux", any(test, feature = "web-view")))]
 mod webkit_webgl;
 #[cfg(feature = "snapshot")]

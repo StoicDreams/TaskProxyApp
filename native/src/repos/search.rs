@@ -324,12 +324,12 @@ impl Repos {
         let idle = !self.going();
         let mut go = false;
         let typed = !self.search.text.is_empty();
-        let (field, pressed) = crate::widgets::action_row(
+        let ((_, entered), pressed) = crate::widgets::action_row(
             ui,
-            |ui| crate::widgets::text_field(ui, "Find", &mut self.search.text, "Text, or a pattern with Pattern on", false),
+            |ui| crate::widgets::entered(ui, |ui| crate::widgets::text_field(ui, "Find", &mut self.search.text, "Text, or a pattern with Pattern on", false)),
             &[crate::widgets::Action::icon("Search", "search", "primary").enabled(typed)],
         );
-        if (field.has_focus && ui.consume_plain_key(fabric_ui::Key::Enter)) || pressed.first().is_some_and(|p| p.clicked()) {
+        if entered || pressed.first().is_some_and(|p| p.clicked()) {
             go = true;
         }
         let options = [("Match Case", self.search.case_sensitive), ("Whole Word", self.search.whole_word), ("Pattern", self.search.regex)];
@@ -569,6 +569,23 @@ mod tests {
         repos.search.with = String::from("new.example.com");
         repos.apply_replace();
         assert!(repos.batch.is_some(), "sent as previewed");
+    }
+
+    /// Enter in Find searches, as its button does (2026-12-23: it did nothing).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enter_in_find_searches() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = taskproxy::app::with_app_states(taskproxy::app::AppCtx::builder()).build(Ok(dir.path().join("data")), crate::host::TestHost::default());
+        taskproxy::shell_view::testing::remember_project(&app, "Web", &dir.path().join("web").to_string_lossy());
+        let repos = std::rc::Rc::new(std::cell::RefCell::new(Repos::new(app, std::sync::Arc::new(|| {}))));
+        let drawn = repos.clone();
+        let mut h = fabric_ui::Harness::new(move |ui| drawn.borrow_mut().search_tab(ui));
+        h.set_size(fabric_ui::vec2(900.0, 700.0)).step();
+        h.focus(fabric_ui::Role::TextInput, "Find");
+        h.type_text("old").step();
+        let asked = repos.borrow().search.asked;
+        h.press(fabric_ui::Key::Enter).step();
+        assert_eq!(repos.borrow().search.asked, asked + 1);
     }
 
     /// The files replaced are committed from their repo's folder; a file outside it, a project with no repo or a script

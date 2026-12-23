@@ -2600,9 +2600,8 @@ impl Files {
             .show(ui, &mut open, |ui| {
                 ui.wrapped_label(&prompt);
                 if !deleting {
-                    let r = crate::widgets::text_field_above(ui, "Name", &mut self.name, "Name", false);
                     // (Enter in the name does the action)
-                    r.has_focus && ui.consume_plain_key(fabric_ui::Key::Enter)
+                    crate::widgets::entered(ui, |ui| crate::widgets::text_field_above(ui, "Name", &mut self.name, "Name", false)).1
                 } else {
                     false
                 }
@@ -4034,6 +4033,13 @@ mod tests {
         harness.right_click(Role::TreeItem, "README.md").step();
         harness.click(Role::MenuItem, "Rename").step();
         assert!(matches!(files.borrow().action, Some(Action::Rename(ref path)) if path == "README.md"));
+        // Enter in the name renames it (2026-12-23: only the button did)
+        harness.step();
+        harness.focus(Role::TextInput, "Name");
+        harness.type_text("GUIDE.md");
+        harness.press(fabric_ui::Key::Enter).steps(2);
+        assert!(files.borrow().action.is_none(), "asked and done");
+        until(&files, &mut harness, |_| _dir.path().join("repo/GUIDE.md").exists() || _dir.path().join("GUIDE.md").exists()).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

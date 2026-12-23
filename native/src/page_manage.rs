@@ -432,7 +432,7 @@ impl PageManage {
                 }
                 _ => {
                     ui.wrapped_label(if matches!(ask, Ask::New { .. }) { "The name shows in the navigation and as the page's title." } else { "The name shows in the navigation and, for a page, as its title." });
-                    let r = ui.text_edit(&mut name, "Name");
+                    let (r, entered) = crate::widgets::entered(ui, |ui| ui.text_edit(&mut name, "Name"));
                     // (Asked until it has it: a menu closing as the question opens gives focus back to its opener)
                     if self.focus_name {
                         if r.has_focus {
@@ -441,7 +441,7 @@ impl PageManage {
                             ui.ctx().request_focus(r.id);
                         }
                     }
-                    if r.has_focus && ui.consume_plain_key(fabric_ui::Key::Enter) && !name.trim().is_empty() {
+                    if entered && !name.trim().is_empty() {
                         go = true;
                     }
                 }
@@ -607,8 +607,9 @@ mod tests {
         h.step();
         h.step();
         h.focus(Role::TextInput, "Name");
+        // (Enter in the name does it, as the button)
         h.type_text("Getting Started");
-        h.click(Role::Button, "Rename").step();
+        h.press(fabric_ui::Key::Enter).step();
         wait(&mut h, &manage, |m| m.renamed.is_some()).await;
         assert_eq!(nav(), "Home,Getting Started,Docs[]");
         assert_eq!(page_format::parse(&std::fs::read_to_string(&file).unwrap()).title, "Getting Started");

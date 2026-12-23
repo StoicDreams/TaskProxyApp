@@ -265,6 +265,13 @@ struct App {
     /// The isolated web views native pages show (websites in pages, HTML previews), and what asks for a frame.
     #[cfg(feature = "web-view")]
     sites: crate::site_view::Hosted<WebView, WebContext>,
+    /// Their addresses as last told, where that's told, and when they're next looked at (while any shows a website).
+    #[cfg(feature = "web-view")]
+    addresses: crate::site_view::Addresses,
+    #[cfg(feature = "web-view")]
+    site_events: Option<crate::site_view::Events>,
+    #[cfg(feature = "web-view")]
+    addresses_next: Option<Instant>,
     /// Asks for a frame (a web view's page loaded).
     #[cfg_attr(not(feature = "web-view"), allow(dead_code))]
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -597,6 +604,28 @@ impl App {
                 crate::site_view::run(view, key, command, &frame.events, &self.wake);
             }
         }
+        self.site_events = Some(frame.events.clone());
+        // (Only while one shows: nothing wakes the app for sites out of sight)
+        if !frame.requests.iter().any(|r| matches!(r.content, crate::site_view::Content::Url(_))) {
+            self.addresses_next = None;
+        } else if self.addresses_next.is_none() {
+            self.addresses_next = Some(Instant::now() + crate::site_view::Addresses::EVERY);
+        }
+    }
+
+    /// Tells the websites' addresses that changed since they were last looked at: a site that changes its pages itself
+    /// loads nothing that would tell it.
+    #[cfg(feature = "web-view")]
+    fn tell_addresses(&mut self) {
+        let Some(events) = &self.site_events else { return };
+        let now = self.sites.views.iter().filter(|(_, (_, content))| matches!(content, crate::site_view::Content::Url(_))).filter_map(|(key, (view, _))| Some((key.clone(), view.url().ok()?))).collect();
+        let changed = self.addresses.changed(now);
+        if !changed.is_empty() {
+            if let Ok(mut events) = events.lock() {
+                events.extend(changed);
+            }
+            (self.wake)();
+        }
     }
 
 }
@@ -832,6 +861,15 @@ impl ApplicationHandler<UiMessage> for App {
                 soonest = Some(soonest.map_or(due, |at| at.min(due)));
             }
         }
+        #[cfg(feature = "web-view")]
+        if let Some(due) = self.addresses_next {
+            if due <= now {
+                self.tell_addresses();
+            }
+            let due = if due <= now { now + crate::site_view::Addresses::EVERY } else { due };
+            self.addresses_next = Some(due);
+            soonest = Some(soonest.map_or(due, |at| at.min(due)));
+        }
         // Help's window resting over the main window after a move: back in the page, where it was let go
         if let Some(moved) = self.help_moved {
             let due = moved + HELP_REST;
@@ -928,6 +966,12 @@ pub fn run(
         shell,
         #[cfg(feature = "web-view")]
         sites: crate::site_view::Hosted::default(),
+        #[cfg(feature = "web-view")]
+        addresses: crate::site_view::Addresses::default(),
+        #[cfg(feature = "web-view")]
+        site_events: None,
+        #[cfg(feature = "web-view")]
+        addresses_next: None,
         wake,
         app: app.clone(),
         ui,

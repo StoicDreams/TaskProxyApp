@@ -57,6 +57,8 @@ impl std::fmt::Debug for Secret {
 pub enum SiteEvent {
     Loading(String),
     Loaded(String),
+    /// The page's address changed with nothing loaded, as sites that change their pages themselves do.
+    Moved(String),
     Title(String),
     /// What a login's script answered, as JSON.
     Login(Secret),
@@ -71,6 +73,10 @@ pub struct SiteState {
     pub url: String,
     pub title: String,
     pub loading: bool,
+    /// When its address was last typed in, by the window's clock, until it's gone to or let go.
+    pub typed_at: Option<f64>,
+    /// Whether the address is to show the page it's on, once nobody is typing in it.
+    pub follow: bool,
     /// While its bottom edge is dragged: where the pointer was pressed, and how tall it was then.
     pub dragged_from: Option<(f32, f32)>,
 }
@@ -84,6 +90,38 @@ pub enum Resize {
     Done(f32),
     /// Back to the height its block gives.
     Reset,
+}
+
+/// How long an address being typed is kept, in seconds from its last key, when the page goes elsewhere meanwhile. (Not
+/// for as long as the field has focus: a click in the site doesn't take that.)
+const TYPING: f64 = 4.0;
+
+impl SiteState {
+    /// It's on the page at `url`.
+    fn on(&mut self, url: String) {
+        self.url = url;
+        self.follow = true;
+    }
+
+    /// Shows the page it's on in the address, unless one is being typed (`now`, by the window's clock): then how many
+    /// seconds until it's to be asked again.
+    fn follow_page(&mut self, now: f64) -> Option<f64> {
+        if !self.follow {
+            return None;
+        }
+        if let Some(left) = self.typed_at.map(|at| at + TYPING - now).filter(|left| *left > 0.0) {
+            return Some(left);
+        }
+        self.address = self.url.clone();
+        self.typed_at = None;
+        self.follow = false;
+        None
+    }
+}
+
+/// Whether two addresses are of one site: the same scheme, host and port.
+fn same_site(a: &str, b: &str) -> bool {
+    matches!((url::Url::parse(a), url::Url::parse(b)), (Ok(a), Ok(b)) if a.origin().is_tuple() && a.origin() == b.origin())
 }
 
 /// The edge under a site, dragged to size it.
@@ -252,6 +290,9 @@ pub fn data_folder(data_dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// What web views did, by key, from the window to the screens that show them.
+pub type Events = Arc<Mutex<Vec<(String, SiteEvent)>>>;
+
 /// The most events kept for web views no screen has taken yet.
 const MOST_WAITING: usize = 200;
 
@@ -262,7 +303,7 @@ pub struct Sites {
     pub requests: Vec<Request>,
     pub commands: Vec<(String, Command)>,
     /// What the web views did, by key, from the window.
-    pub events: Arc<Mutex<Vec<(String, SiteEvent)>>>,
+    pub events: Events,
     /// Addresses to open in the system's browser.
     pub open: Vec<String>,
     /// What logins' scripts answered, by key, until their site is drawn.
@@ -294,14 +335,16 @@ impl Sites {
             match event {
                 SiteEvent::Loading(url) => {
                     state.loading = true;
-                    state.url = url.clone();
-                    state.address = url;
+                    state.on(url);
                 }
                 SiteEvent::Loaded(url) => {
                     state.loading = false;
-                    state.url = url.clone();
-                    state.address = url;
+                    state.on(url);
                 }
+                // (Only within the site it's on, as a page can: another site's address is told as it's loading, before
+                // its page is there, and the logins offered are the address's)
+                SiteEvent::Moved(url) if same_site(&state.url, &url) => state.on(url),
+                SiteEvent::Moved(_) => {}
                 SiteEvent::Title(title) => state.title = title,
                 SiteEvent::Login(_) => {}
             }
@@ -317,7 +360,12 @@ impl Sites {
         let most = (view.height() - SIZE_BAR).clamp(LEAST_HEIGHT, MOST_HEIGHT);
         let height = height.min(most);
         self.take_events();
-        let state = self.states.entry(key.to_string()).or_insert_with(|| SiteState { address: start.to_string(), url: start.to_string(), ..SiteState::default() }).clone();
+        let now = ui.ctx().input().time;
+        let state = self.states.entry(key.to_string()).or_insert_with(|| SiteState { address: start.to_string(), url: start.to_string(), ..SiteState::default() });
+        if let Some(left) = state.follow_page(now) {
+            ui.request_repaint_after(left);
+        }
+        let state = state.clone();
         let mut command = None;
         // (A browser's screen shows no website to sign in to, and is given no logins)
         let offers_logins = !crate::remote_screens::is_remote();
@@ -339,11 +387,13 @@ impl Sites {
             // (The field takes the row but the buttons after it: filling it all put them off the page's edge)
             let room = ui.available_width() - (OPEN_SIDE + ui.theme().item_spacing.x) * if offers_logins { 2.0 } else { 1.0 };
             let rect = ui.allocate(vec2(room.max(0.0), ui.theme().row_height));
-            let field = ui.child_ui(rect, fabric_ui::Direction::Vertical).text_edit(&mut address, "Address");
+            let (field, entered) = crate::widgets::entered(&mut ui.child_ui(rect, fabric_ui::Direction::Vertical), |ui| ui.text_edit(&mut address, "Address"));
             if field.changed() {
-                self.states.entry(key.to_string()).or_default().address = address.clone();
+                let s = self.states.entry(key.to_string()).or_default();
+                s.address = address.clone();
+                s.typed_at = Some(now);
             }
-            if field.has_focus && ui.consume_plain_key(fabric_ui::Key::Enter)
+            if entered
                 && let Some(url) = normalize(&address)
             {
                 command = Some(Command::Load(url));
@@ -371,10 +421,12 @@ impl Sites {
             self.commands.extend(logins.take_script(key).map(|script| (key.to_string(), Command::Login(script))));
         }
         if let Some(command) = command {
+            self.states.entry(key.to_string()).or_default().typed_at = None;
             if let Command::Load(url) = &command {
                 let s = self.states.entry(key.to_string()).or_default();
-                s.url = url.clone();
+                // (The page it's on is still the last one, until the web view says the new one is there)
                 s.address = url.clone();
+                s.follow = false;
             }
             self.commands.push((key.to_string(), command));
         }
@@ -495,7 +547,7 @@ impl Sites {
 /// pages only, new windows in the browser, downloads and permissions refused, and an HTML preview with no scripts.
 /// What it does is told to `events` under `key`, and `wake` asks for a frame.
 #[cfg(feature = "web-view")]
-pub fn builder<'a>(context: &'a mut wry::WebContext, key: &str, content: &Content, events: Arc<Mutex<Vec<(String, SiteEvent)>>>, wake: Arc<dyn Fn() + Send + Sync>) -> wry::WebViewBuilder<'a> {
+pub fn builder<'a>(context: &'a mut wry::WebContext, key: &str, content: &Content, events: Events, wake: Arc<dyn Fn() + Send + Sync>) -> wry::WebViewBuilder<'a> {
     // (A preview goes nowhere: only the HTML it was given)
     let preview = matches!(content, Content::Html(_));
     let builder = wry::WebViewBuilder::new_with_web_context(context)
@@ -581,7 +633,7 @@ pub fn covered(site: Rect, popups: &[(Rect, Option<Vec<Rect>>)]) -> bool {
 
 /// Runs a command on the web view at `key`, telling what a login's script answered to `events`.
 #[cfg(feature = "web-view")]
-pub fn run(view: &wry::WebView, key: &str, command: &Command, events: &Arc<Mutex<Vec<(String, SiteEvent)>>>, wake: &Arc<dyn Fn() + Send + Sync>) {
+pub fn run(view: &wry::WebView, key: &str, command: &Command, events: &Events, wake: &Arc<dyn Fn() + Send + Sync>) {
     let _ = match command {
         Command::Load(url) if allowed(url) => view.load_url(url),
         Command::Load(_) => Ok(()),
@@ -598,6 +650,25 @@ pub fn run(view: &wry::WebView, key: &str, command: &Command, events: &Arc<Mutex
             })
         }
     };
+}
+
+/// What each web view's address was last told as, for a window whose web views don't say when it changes: it's looked at
+/// now and then instead.
+#[cfg(any(test, feature = "web-view"))]
+#[derive(Default)]
+pub struct Addresses(HashMap<String, String>);
+
+#[cfg(any(test, feature = "web-view"))]
+impl Addresses {
+    /// How often they're looked at.
+    #[cfg_attr(not(feature = "web-view"), allow(dead_code))]
+    pub const EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// What to tell of the web views' addresses `now`, by key: each that isn't as last told.
+    pub fn changed(&mut self, now: Vec<(String, String)>) -> Vec<(String, SiteEvent)> {
+        self.0.retain(|key, _| now.iter().any(|(k, _)| k == key));
+        now.into_iter().filter(|(key, url)| self.0.insert(key.clone(), url.clone()).as_ref() != Some(url)).map(|(key, url)| (key, SiteEvent::Moved(url))).collect()
+    }
 }
 
 /// The web views a window holds (`V`), by key, with their data folders' contexts (`C`) and what each shows.
@@ -889,6 +960,83 @@ mod tests {
         assert_eq!(height.get(), 200.0);
         harness.focus(fabric_ui::Role::Splitter, "Website height").press(fabric_ui::Key::Down).step();
         assert_eq!(height.get(), 220.0, "the keys move it");
+    }
+
+    type Shown = (std::rc::Rc<std::cell::RefCell<Sites>>, fabric_ui::Harness<'static>);
+
+    /// A site at `http://localhost:3000/` with its bar, drawn once.
+    fn shown_site() -> Shown {
+        let sites = std::rc::Rc::new(std::cell::RefCell::new(Sites::default()));
+        let drawn = sites.clone();
+        let mut harness = fabric_ui::Harness::new(move |ui| {
+            drawn.borrow_mut().ui(ui, "dev", "http://localhost:3000/", 200.0, "repo/default", &mut crate::site_logins::SiteLogins::for_test());
+        });
+        harness.set_size(vec2(600.0, 400.0)).step();
+        (sites, harness)
+    }
+
+    fn told(sites: &std::cell::RefCell<Sites>, event: SiteEvent) {
+        sites.borrow().events.lock().unwrap().push((String::from("dev"), event));
+    }
+
+    fn address(harness: &fabric_ui::Harness<'_>) -> String {
+        harness.get(fabric_ui::Role::TextInput, "Address").value.clone().unwrap_or_default()
+    }
+
+    /// Enter in the address goes to it (2026-12-23: the field took the Enter, and nothing happened).
+    #[test]
+    fn enter_in_the_address_goes_to_it() {
+        let (sites, mut harness) = shown_site();
+        sites.borrow_mut().take();
+        harness.focus(fabric_ui::Role::TextInput, "Address");
+        harness.type_text("http://localhost:3000/games/gloop").step();
+        assert!(sites.borrow_mut().take().1.is_empty(), "not before Enter");
+        harness.press(fabric_ui::Key::Enter).steps(2);
+        assert_eq!(sites.borrow_mut().take().1, vec![(String::from("dev"), Command::Load(String::from("http://localhost:3000/games/gloop")))]);
+        assert_eq!(address(&harness), "http://localhost:3000/games/gloop");
+    }
+
+    /// The address follows a site that changes its pages itself, with nothing loaded (2026-12-23: it stayed at the
+    /// first page), and never takes another site's before its page is there.
+    #[test]
+    fn the_address_follows_a_site_that_changes_its_own_pages() {
+        let (sites, mut harness) = shown_site();
+        told(&sites, SiteEvent::Moved(String::from("http://localhost:3000/games/puddles")));
+        harness.steps(2);
+        assert_eq!(address(&harness), "http://localhost:3000/games/puddles");
+        for other in ["https://bank.example.com/", "http://localhost:4000/", "https://localhost:3000/", "about:blank"] {
+            told(&sites, SiteEvent::Moved(String::from(other)));
+            harness.steps(2);
+            assert_eq!(sites.borrow().states["dev"].url, "http://localhost:3000/games/puddles", "{other}");
+        }
+        told(&sites, SiteEvent::Loading(String::from("https://bank.example.com/")));
+        harness.steps(2);
+        assert_eq!(address(&harness), "https://bank.example.com/");
+    }
+
+    /// An address being typed isn't replaced by the page going elsewhere, until its typing has stopped a while.
+    #[test]
+    fn an_address_being_typed_is_kept_a_while() {
+        let (sites, mut harness) = shown_site();
+        harness.focus(fabric_ui::Role::TextInput, "Address");
+        harness.type_text("example.com").step();
+        told(&sites, SiteEvent::Moved(String::from("http://localhost:3000/next")));
+        harness.steps(2);
+        assert_eq!(address(&harness), "example.com");
+        harness.pass_time(TYPING + 1.0).steps(2);
+        assert_eq!(address(&harness), "http://localhost:3000/next");
+    }
+
+    /// A window that looks at its web views' addresses tells each once as it changes, and again for one made anew.
+    #[test]
+    fn addresses_looked_at_are_told_as_they_change() {
+        let mut addresses = Addresses::default();
+        let at = |key: &str, url: &str| (String::from(key), String::from(url));
+        let moved = |key: &str, url: &str| (String::from(key), SiteEvent::Moved(String::from(url)));
+        assert_eq!(addresses.changed(vec![at("a", "1"), at("b", "1")]), vec![moved("a", "1"), moved("b", "1")]);
+        assert!(addresses.changed(vec![at("a", "1"), at("b", "1")]).is_empty());
+        assert_eq!(addresses.changed(vec![at("a", "2")]), vec![moved("a", "2")]);
+        assert_eq!(addresses.changed(vec![at("a", "2"), at("b", "1")]), vec![moved("b", "1")]);
     }
 
     /// Reset loads the block's own address, wherever the site has gone since.

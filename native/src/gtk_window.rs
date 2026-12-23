@@ -691,6 +691,13 @@ fn host_sites(hosted: &RefCell<crate::site_view::Hosted<wry::WebView, wry::WebCo
                     // (A preview runs no scripts)
                     if matches!(request.content, crate::site_view::Content::Url(_)) {
                         crate::webkit_webgl::allow_in_workers(&view.webview());
+                        let (key, events, wake) = (request.key.clone(), frame.events.clone(), wake.clone());
+                        crate::webkit_address::on_change(&view.webview(), move |url| {
+                            if let Ok(mut events) = events.lock() {
+                                events.push((key.clone(), crate::site_view::SiteEvent::Moved(url)));
+                            }
+                            wake();
+                        });
                     }
                     crate::site_view::load_address(&view, &request.content);
                     views.insert(request.key.clone(), (view, request.content.clone()));
